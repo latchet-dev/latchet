@@ -1,0 +1,17 @@
+[package]
+name = "customer-connector"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# A standalone project, not a workspace member: it is the example's own
+# program, built against the protocol crate from this checkout.
+[workspace]
+
+[dependencies]
+latchet-proto = { path = "../../../crates/latchet-proto", features = ["cross-org"] }
+serde_json = "1"
+# The revocation helper signs the canonical bytes with the operator key; the
+# version matches the repository's single crypto provider.
+ring = "0.17"

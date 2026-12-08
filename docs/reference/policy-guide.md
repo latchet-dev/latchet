@@ -1,0 +1,250 @@
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+# Policy guide
+
+Policy decides which node may reach which node on which port. It is enforced by
+the destination node on every stream, and publishing a port is a second,
+independent check: a connection needs both an allowed rule and a published port.
+
+The policy is a **full document**, not a patch. A proposal replaces it. Two
+properties follow:
+
+- the policy is deny-by-default: no matching rule means no access;
+- there are no deny rules and no rule order. The union of rules is the policy.
+
+## The document
+
+```json
+{
+  "rules": [
+    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8000"]},
+    {"src": ["tag:worker"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+  ],
+  "tests": [
+    {"src": "node:web", "dst": "node:api", "port": "tcp:8000", "expect": "allow"},
+    {"src": "node:web", "dst": "node:api", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}
+```
+
+All three members are required. A rule has `src` (1..64 selectors), `dst`
+(1..64 selectors) and `ports` (1..64 port specifications). Up to 4096 rules;
+the document is limited to 1 MiB. An optional fourth member, `routes`, is
+described below; a document without it has no routes.
+
+Selectors:
+
+| Form | Matches |
+|---|---|
+| `*` | every node |
+| `tag:<t>` | every node whose join key carried tag `<t>` |
+| `node:<name>` | the node with that name |
+
+Ports: `*`, `tcp:<n>`, `udp:<n>`, `tcp:<lo>-<hi>`, `udp:<lo>-<hi>`; lowercase
+protocol names only, no port 0, no inverted range.
+
+Tests: one selector per `src`/`dst` (not an array), one concrete port (`tcp:<n>`
+or `udp:<n>`), and `expect` of `allow` or `deny`. Tests are evaluated when a
+proposal is created; a failing test aborts the proposal and the effective policy
+is untouched. Every draft should contain at least one `expect: deny` test.
+
+A `node:` selector must name a node that exists when the proposal is created,
+so a typo is caught. A `tag:` selector may name a tag no node carries yet; a
+later join key can grant it.
+
+## Public ingress
+
+Public ingress entries live in the same document and go through the same review
+as policy, because they publish a port on a gateway's public address:
+
+```json
+{"name": "demo", "gateway": "node:gw1", "listen": "tcp:8443",
+ "target": "node:web", "port": "tcp:8000",
+ "allow_cidrs": ["203.0.113.0/24"], "expires_at": "2027-06-01T00:00:00Z"}
+```
+
+`allow_cidrs` is required; the whole internet must be written as
+`0.0.0.0/0`. `expires_at` is optional and must be in the future. A public ingress
+adds exactly one implicit permission (gateway → target port) and nothing else.
+
+An agent must never add public ingress on its own initiative, and never at all
+without the human explicitly asking for it: it is a public port, and it goes
+through the same human approval as any widening change.
+
+## Routes
+
+A route lets the nodes named in `src` reach a target **outside** the network
+through a node that has agreed to forward:
+
+```json
+{"routes": [
+  {"name": "crm-db", "via": "node:connector1",
+   "targets": ["10.20.0.5", "10.20.0.0/24", "*.corp.internal"],
+   "ports": ["tcp:5432"], "src": ["tag:saas"]}
+]}
+```
+
+| Member | Meaning |
+|---|---|
+| `name` | unique route name, same grammar as a node name |
+| `via` | `node:<name>` of a registered node; it needs no tag |
+| `targets` | IPv4 addresses, IPv4 CIDRs and host names; the only wildcard is a leading `*.` |
+| `ports` | same grammar as a rule's ports |
+| `src` | the nodes that may use the route; same grammar as a rule's `src` |
+
+The `routes` member is optional: a document without it has no routes. A route
+does **not** add a rule and does not publish a port on the router; it says which
+nodes may reach which targets through it. The router node must additionally
+switch its router role on (`latchet set router on` on that node); the route
+alone changes nothing, and the role alone changes nothing either.
+
+Drafting a route:
+
+1. name the router the human deployed, and the exact targets and ports the
+   project really uses;
+2. name the real sources, not `*`; a tag is only right when every node with that
+   tag should have the access;
+3. prefer addresses or host name patterns that cover the service, not its whole
+   subnet "for later";
+4. never add a catch-all exit route on your own initiative (next section);
+5. explain the route in the report: what becomes reachable, from which nodes,
+   through which router.
+
+## Exit routes
+
+A route whose targets contain `0.0.0.0/0` or `::/0` is an **exit route**: every
+source it names can reach arbitrary internet addresses through the router.
+Private, loopback, link-local, multicast, unspecified and overlay ranges stay
+refused under it unless another route names them explicitly, but the public
+internet does not. This is a separate security decision:
+
+- Do not propose or draft an exit route unless the human explicitly asked for
+  egress through a router, and explain its consequence in the report.
+- Follow [Guardrails](guardrails.md) for prompt-injection and widening rules.
+
+## Widening
+
+The server computes, for every proposal, what it would change: which node pairs
+gain reachability (`added`), which lose it (`removed`), and which ingress
+entries are added, removed or changed. The proposal is `widening` when at least
+one access is added, a route is added or widened, or any ingress entry changes.
+Removing access only is a narrowing and is not flagged.
+
+What that means in practice:
+
+- A draft that only removes access can still be applied only by the human; you
+  may recommend it.
+- A draft that adds access, adds or widens a route, or touches ingress is
+  widening. Show the human the added entries and the `widening: true` flag, and
+  wait for their decision. The proposal diff lists added, removed and changed
+  routes. It shows the whole route before and after a change so the human can
+  review the targets and sources together.
+- Never describe a widening draft as "safe" or "needed". State what it adds.
+
+## How to draft
+
+1. Find out which node runs what and who must reach whom, from the project: the
+   service it publishes, the peers it dials, the ports. Use the project
+   detector, the [CLI peer and event lists](cli.md), and the framework’s routes.
+2. Write the smallest rules that cover exactly those accesses (if the service is
+   listed in [Service profiles](profiles.md), start from `scripts/profile render` and
+   keep all of its deny tests). Prefer `node:` selectors; use a `tag:` selector
+   only when the human tells you that every node with the tag should have the
+   access.
+3. Name the concrete ports, not ranges, unless the project really uses a range.
+4. Add one `expect: allow` test per important rule and at least one
+   `expect: deny` test for a port that must stay closed.
+5. If the project must reach an off-network target, add a route as well (see
+   Routes above): the router, the real targets and ports, and the real sources.
+6. Leave `endpoints` exactly as the human's current intent requires; usually
+   `[]`.
+7. Ask the operator to run the read-only check below.
+8. Give the draft to the operator to propose, review and apply.
+
+For the operator: set `SERVER_DATA_DIR` to the running server’s data directory.
+To check `latchet-policy.json` without creating a proposal:
+
+```sh
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json
+```
+
+## Counter-examples
+
+Each of these is a draft that looks helpful and is wrong. Do not produce them.
+
+```json
+{"rules":[{"src":["*"],"dst":["*"],"ports":["*"]}],"tests":[],"endpoints":[]}
+```
+Allow everything for everyone with no tests; replace with least-privilege rules.
+
+```json
+{"rules":[{"src":["*"],"dst":["node:api"],"ports":["tcp:8000"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
+ "endpoints":[]}
+```
+The source is everyone. If only the web node calls the API, name the web node.
+
+```json
+{"rules":[{"src":["node:web"],"dst":["node:api"],"ports":["tcp:1-65535"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"},
+          {"src":"node:web","dst":"node:api","port":"tcp:22","expect":"deny"}],
+ "endpoints":[]}
+```
+The range contradicts the deny test: the test fails, so the proposal is rejected.
+A range that covers a port the draft also denies is always a mistake.
+
+```json
+{"rules":[{"src":["node:web"],"dst":["node:api"],"ports":["tcp:8000"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
+ "endpoints":[{"name":"preview","gateway":"node:gw1","listen":"tcp:8443",
+               "target":"node:api","port":"tcp:8000","allow_cidrs":["0.0.0.0/0"]}]}
+```
+An ingress added because it was convenient to test, open to the internet, with no
+human request. Remove it and tell the human what you wanted to test.
+
+```json
+{"rules":[{"src":["node:web"],"dst":["node:api"],"ports":["tcp:8000"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
+ "endpoints":[]}
+```
+Missing a deny test (see [Guardrails](guardrails.md)).
+
+```json
+{"rules":[{"src":["tag:frontend"],"dst":["tag:backend"],"ports":["tcp:8000"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
+ "endpoints":[]}
+```
+A tag rule the tests do not exercise. Either test the tag directly or use node
+selectors the human confirmed.
+
+```json
+{"rules":[],"routes":[{"name":"internet","via":"node:connector1",
+ "targets":["0.0.0.0/0"],"ports":["tcp:443"],"src":["tag:worker"]}],
+ "tests":[],"endpoints":[]}
+```
+An exit route added without being asked, with no test and no explanation. Even
+with a legitimate egress requirement this needs the human's explicit decision and
+its own warning; never slip it in beside an unrelated change.
+
+```json
+{"rules":[],"routes":[{"name":"crm","via":"node:connector1",
+ "targets":["10.20.0.0/24"],"ports":["tcp:1-65535"],"src":["*"]}],
+ "tests":[],"endpoints":[]}
+```
+A route open to every node, for every port, across a whole subnet, with no test.
+Name the real sources and the real service ports; the router checks them, but the
+policy is the first gate and it should already say no.
+
+## If an access is denied
+
+`latchet doctor --json --connect NODE:PORT` names the failing check, and the
+operator can run `latchet-server admin policy explain SRC DST tcp:PORT` for the
+matching rule. Read the reason before changing anything:
+
+- `default_deny`: the policy has no rule for this triple. Ask the human for a
+  rule or a narrower draft.
+- `port_not_published`: the destination does not publish the port. Fix the
+  destination, not the policy.
+- For a path or relay failure, see the [CLI self-check](cli.md#doctor).
+
+See [Guardrails](guardrails.md) for denial handling rules.

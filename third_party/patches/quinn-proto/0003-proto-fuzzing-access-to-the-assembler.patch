@@ -1,0 +1,113 @@
+From: Latchet contributors
+Subject: [PATCH 3/4] proto: fuzzing access to the stream assembler
+
+Not upstream. Under `cfg(fuzzing)` only, `quinn_proto::fuzzing::Assembler`
+wraps the stream assembler and checks that its counters match its chunks and
+that the chunk count stays within the bounds patch 1 sets. Builds without
+`cfg(fuzzing)` are unchanged. It exists for the `quic_assembler` fuzz target;
+drop it together with patch 1.
+License: MIT OR Apache-2.0, as quinn-proto.
+
+diff --git a/src/connection/assembler.rs b/src/connection/assembler.rs
+--- a/src/connection/assembler.rs
++++ b/src/connection/assembler.rs
+@@ -426,6 +426,73 @@
+ /// per frame.
+ const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
+ 
++/// The assembler behind a fuzzing interface, with its bookkeeping checked
++#[cfg(fuzzing)]
++pub(super) mod fuzzing {
++    use bytes::Bytes;
++
++    use super::{COMPACT_THRESHOLD, MAX_SPANS, MIN_RETAINED_CHUNK_SIZE};
++
++    /// A stream assembler
++    #[derive(Debug, Default)]
++    pub struct Assembler(super::Assembler);
++
++    impl Assembler {
++        /// Insert `data` at `offset` as a slice of a received buffer of `allocation_size`
++        /// bytes; false when the assembler rejects it
++        pub fn insert(&mut self, offset: u64, data: &[u8], allocation_size: usize) -> bool {
++            let mut buffer = vec![0; allocation_size.max(data.len())];
++            buffer[..data.len()].copy_from_slice(data);
++            let bytes = Bytes::from(buffer).slice(..data.len());
++            self.0
++                .insert(offset, bytes, allocation_size.max(data.len()))
++                .is_ok()
++        }
++
++        /// Next chunk, as its offset and data
++        pub fn read(&mut self, max_length: usize, ordered: bool) -> Option<(u64, Bytes)> {
++            self.0
++                .read(max_length, ordered)
++                .map(|chunk| (chunk.offset, chunk.bytes))
++        }
++
++        /// Switch to ordered or unordered reads; false if not allowed
++        pub fn ensure_ordering(&mut self, ordered: bool) -> bool {
++            self.0.ensure_ordering(ordered).is_ok()
++        }
++
++        /// Bytes consumed by reads
++        pub fn bytes_read(&self) -> u64 {
++            self.0.bytes_read()
++        }
++
++        /// Panics unless the counters match the chunks and the chunk count is bounded
++        pub fn check(&self) {
++            let x = &self.0;
++            let buffered = x.data.iter().map(|chunk| chunk.bytes.len()).sum::<usize>();
++            let allocated = x.data.iter().map(|chunk| chunk.allocation_size).sum::<usize>();
++            let fresh = x.data.iter().filter(|chunk| !chunk.owned).count();
++            assert_eq!(x.buffered, buffered, "buffered");
++            assert_eq!(x.allocated, allocated, "allocated");
++            assert_eq!(x.fresh, fresh, "fresh");
++            assert!(fresh <= COMPACT_THRESHOLD, "{fresh} chunks not copied");
++            for chunk in &x.data {
++                assert!(chunk.allocation_size >= chunk.bytes.len());
++            }
++            // Owned chunks come from a compaction that left at most `MAX_SPANS` spans (or one
++            // batch of fresh ones more, when switching to unordered reads), and
++            // within a span all but the last hold `MIN_RETAINED_CHUNK_SIZE` bytes of their own
++            let owned = x.data.iter().filter(|chunk| chunk.owned);
++            let owned_allocated = owned.clone().map(|chunk| chunk.allocation_size).sum::<usize>();
++            assert!(
++                owned.count()
++                    <= MAX_SPANS + COMPACT_THRESHOLD + 1 + owned_allocated / MIN_RETAINED_CHUNK_SIZE,
++                "too many owned chunks"
++            );
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod test {
+     use super::*;
+diff --git a/src/connection/mod.rs b/src/connection/mod.rs
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -42,6 +42,8 @@
+ 
+ mod assembler;
+ pub use assembler::Chunk;
++#[cfg(fuzzing)]
++pub use assembler::fuzzing::Assembler;
+ 
+ mod cid_state;
+ use cid_state::CidState;
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -111,7 +111,9 @@
+ 
+ #[cfg(fuzzing)]
+ pub mod fuzzing {
+-    pub use crate::connection::{Retransmits, State as ConnectionState, StreamsState};
++    pub use crate::connection::{
++        Assembler, Retransmits, State as ConnectionState, StreamsState,
++    };
+     pub use crate::frame::ResetStream;
+     pub use crate::packet::PartialDecode;
+     pub use crate::transport_parameters::TransportParameters;

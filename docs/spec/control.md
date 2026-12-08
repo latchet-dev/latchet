@@ -1,0 +1,442 @@
+# Control channel
+
+Every node maintains one TLS 1.3 connection to the server for registration,
+network maps, endpoint and service announcements, liveness, and connection
+event batches.
+
+## 1. Transport
+
+* TCP to the server's control endpoint.
+* Mutual TLS 1.3 ([Identity and credentials](identity.md) section 7). The node verifies the
+  server certificate's Ed25519 key against the pinned server key; the server
+  extracts the NodeId from the client certificate. TLS 1.2 and earlier and
+  0-RTT MUST be rejected.
+* Both sides negotiate ALPN `latchet-ctl/1`. A server closes a connection that
+  negotiated no ALPN without sending a frame, and a client closes one whose
+  server selected none and reports `version_unsupported`
+  ([Protocol version](compat.md)).
+* The server enforces a 10-second TLS handshake timeout. After a successful
+  `register`, the server closes any older control connection for the same NodeId.
+
+## 2. Framing
+
+| Field | Type | Size | Encoding |
+|---|---|---|---|
+| length | u32 | 4 bytes | big-endian length of the JSON payload in bytes |
+| payload | bytes | `length` bytes | UTF-8 JSON object |
+
+Rules:
+
+* `length` MUST be between 2 and 1048576 (1 MiB) inclusive. Receivers MUST
+  close the connection immediately without an error frame when `length` is out
+  of bounds, the payload is invalid JSON, or the payload is not a single JSON
+  object conforming to [Latchet protocol specification](README.md).
+* Frames are independent and requests, responses, and events may interleave.
+  Responses correlate by `id`, not position.
+* At most 64 requests may be in flight per connection; excess requests receive
+  `resource_limit`.
+
+## 3. Message envelopes
+
+### 3.1 Request
+
+~~~
+{"id": <integer>, "method": "<string>", "params": {<object>}}
+~~~
+
+* `id`: integer in `1..(2^53-1)`, unique among in-flight requests on the
+  connection (reusable after response). Out-of-range, non-integer, or duplicate
+  in-flight `id` values elicit `invalid_request` (when recoverable) and close
+  the connection.
+* `method`: one of the methods in section 6.
+* `params`: strict object matching the method's parameters (`{}` when empty);
+  unknown parameters produce `invalid_params`.
+* Only clients send requests; a server frame shaped as a request triggers a
+  connection close. Unknown fields on the request envelope produce
+  `invalid_request`.
+
+### 3.2 Response
+
+Success:
+
+~~~
+{"id": <integer>, "result": {<object>}}
+~~~
+
+Failure:
+
+~~~
+{"id": <integer>, "error": {"code": "<string>", "message": "<string>", "hint": "<string>"}}
+~~~
+
+* `id` echoes the request `id`. Exactly one of `result` and `error` is present.
+* `result` uses a lenient schema: clients MUST ignore unknown fields.
+* `error.code` comes from [Error codes](errors.md); unknown codes map to
+  `unknown` while retaining `message` and `hint` (each at most 512 bytes and
+  free of credentials).
+* Clients ignore responses whose `id` is not in flight and treat a request
+  without a response after 15 seconds as a failed connection (section 4.4).
+
+### 3.3 Event
+
+~~~
+{"event": "<string>", "data": {<object>}}
+~~~
+
+* Defined events are `netmap` (section 7), `map_error` (section 7.1),
+  `netmap_delta` (section 7.2), and `netmap_part` (section 7.3). Receivers MUST
+  ignore unknown event names and unknown envelope members. The `data` of
+  `netmap`, `netmap_delta`, `netmap_part` and `map_error` is strict: an unknown
+  member at any depth makes the event undecodable, so a receiver cannot
+  apply it (an unknown member in `netmap_delta` or `netmap_part` is a protocol
+  violation that drops the control connection).
+
+## 4. Connection lifecycle
+
+### 4.1 Connect
+
+1. Dial control endpoints from the join key in order (`u`, then each `m` entry)
+   using a 5-second TCP connect timeout and 10-second TLS 1.3 handshake
+   timeout, verifying the pinned server key on each endpoint.
+2. Re-resolve DNS hostnames on every connection attempt.
+3. Send `register` as the first request; any other first request fails with
+   `unauthorized` and closes the connection.
+4. Servers close unauthenticated connections that send no frame within 10
+   seconds after TLS handshake completion.
+
+### 4.2 Register outcome
+
+* On success, the node calls `watch_netmap` and starts the 30-second ping
+  timer.
+* Permanent failures (stop retrying): `join_secret_invalid`,
+  `join_secret_expired`, `join_secret_revoked`, `join_secret_exhausted`,
+  `invalid_join_token`, `node_removed`, `node_expired`, `version_unsupported`,
+  `name_taken`.
+* Transient failures (retry per section 4.4): `internal`, `rate_limited`,
+  `resource_limit`, `control_unavailable`, and TCP/TLS errors.
+
+### 4.3 Liveness
+
+* Nodes send `ping` every 30 seconds.
+* Either side declares the connection lost after 90 seconds with no received
+  frame, on write failure, or on a 15-second request timeout.
+* On `logout`, the server answers `{}` and closes the connection; the node does
+  not reconnect automatically.
+* On `pause` (silent power mode), the server answers `{}`, marks the node
+  offline with `paused: true`, clears its endpoints and `home_relay`, preserves
+  registration, and closes the connection.
+
+### 4.4 Reconnect
+
+The first reconnect after connection loss waits a uniform random delay in 0–5 s.
+Subsequent attempts wait `1, 2, 4, 8, 16, 32, 60, 60, ...` seconds with ±20%
+uniform jitter, capped at 60 s. Backoff resets after a successful `register`.
+
+### 4.5 Disconnect timers
+
+* When the control connection closes, the server immediately marks `online` as
+  `false` and clears published endpoints in subsequent maps.
+* Ephemeral nodes are deleted 60 seconds after disconnect unless they
+  disconnected via `pause` (which preserves membership) or `logout` (which
+  deletes immediately).
+* Removed or expired nodes disappear from every peer's map, and their relay
+  tickets stop renewing.
+
+## 5. Version check
+
+The version is checked during `register`:
+
+* `protocol` is a required integer: the one protocol version the client speaks
+  (`1` for this specification).
+* The server reads `protocol` and `version` before it validates the other
+  parameters. Unless `protocol` equals its own version, it responds with
+  `version_unsupported`, whose `message` names both releases and whose `hint`
+  names the side to upgrade and the release to upgrade it to, and closes the
+  connection ([Protocol version](compat.md) section 2).
+
+## 6. Methods
+
+All methods are client-to-server requests with strict parameter schemas.
+
+### 6.1 `register`
+
+Parameters:
+
+| Member | Type | Presence | Limits and meaning |
+|---|---|---|---|
+| `join_secret` | string | optional | `s` member of a join key; required for unknown or removed NodeIds, forbidden for already-registered NodeIds |
+| `name` | string | optional | Requested node name (1..63 DNS label chars); ignored when already registered |
+| `hostname` | string | required | OS host name, 1..253 printable ASCII (`0x21..0x7E`), informational |
+| `os` | string | required | Recommended `linux`, `macos`, `windows`, `other`, 1..32 printable ASCII, informational |
+| `arch` | string | required | Recommended `x86_64`, `aarch64`, `armv7`, `x86`, `other`, 1..32 printable ASCII, informational |
+| `version` | string | required | Client software version, 1..64 printable ASCII, informational |
+| `ephemeral` | bool | optional | Advisory; the server determines ephemerality from the join key |
+| `protocol` | integer | required | The protocol version the client speaks; `1` |
+
+Result:
+
+| Member | Type | Meaning |
+|---|---|---|
+| `name` | string | Assigned node name |
+| `ip` | string | Assigned overlay IPv4 address |
+| `tags` | array of string | Granted tags, sorted and unique |
+| `network` | object | `{"id": <22 base64url chars>, "suffix": <string>, "range": <string>}`, all required; `range` is the IPv4 range the server allocates overlay addresses from, in CIDR form with no host bits (`"10.235.0.0/24"`). It is informational: a node shows it and routes nothing by it |
+| `expires_at` | integer or null | UNIX seconds of node expiry, or null |
+
+Behaviour:
+
+* MUST be the first request on the connection. Only a new NodeId registration
+  consumes one use of a join key.
+* If the server has no record (or tombstone) for a `register` without `join_secret`, it
+  returns `node_removed` (`unauthorized` is reserved for requests sent before
+  `register`).
+* Rate limit: 1 per 5 seconds per connection and 10 attempts per minute per
+  source IP.
+
+Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,
+`join_secret_revoked`, `join_secret_exhausted`, `node_removed`,
+`node_expired`, `name_taken`, `invalid_params`, `rate_limited`,
+`resource_limit`, `unauthorized`, `internal`.
+
+### 6.2 `watch_netmap`
+
+Subscribes to network map pushes. Parameters: `{}`. Result: `{}`.
+
+Immediately after the response, the server sends the current `netmap` event and
+subsequently pushes updates as described in section 7. Rate limit: 1 per second.
+
+Errors: `rate_limited`, `internal`.
+
+### 6.3 `set_endpoints`
+
+Publishes reachability candidates and chosen home relay.
+
+Every node MUST call it after registering, including a node that only dials out
+and accepts nothing: peers send relayed packets to a node only through its
+published `home_relay`, and a node with neither a `home_relay` nor candidates in
+the map has no path at all, so peers cannot answer on a connection it opened. An
+empty `candidates` list with a `home_relay` is valid. A node publishes again
+whenever its candidates or home relay change.
+
+Parameters:
+
+| Member | Type | Presence | Limits and meaning |
+|---|---|---|---|
+| `candidates` | array of object | required | 0..16 entries: `{"addr": "<ip>:<port>", "kind": "host"\|"reflexive"\|"manual"}` |
+| `home_relay` | string or null | required | Chosen relay id or null |
+
+Validation: rejects unspecified (`0.0.0.0`, `::`), multicast, broadcast
+(`255.255.255.255`), and port 0 with `address_invalid`; rejects duplicate
+addresses with `invalid_endpoint`; requires `home_relay` to match a relay in the
+network or null (`invalid_params`). Result: `{}`. Rate limit: 1 per second.
+
+Errors: `address_invalid`, `invalid_endpoint`, `invalid_params`,
+`rate_limited`, `internal`.
+
+### 6.4 `set_services`
+
+Publishes TCP and UDP ports accepted from the network and consented node roles.
+
+Parameters:
+
+| Member | Type | Presence | Limits and meaning |
+|---|---|---|---|
+| `services` | array of object | required | 0..256 entries: `{"proto": "tcp"\|"udp", "port": <1..65535>, "available": <bool, optional>}` |
+| `offers` | array of string | optional | Sorted unique role names; the only role is `router`; omitted means empty |
+
+* Duplicate `(proto, port)` pairs are rejected with `service_invalid`.
+* `available` MAY be included only on `tcp` entries (`udp` entries with
+  `available` fail with `service_invalid`). Absent `available` means no health
+  state, never unavailable.
+* `offers` replaces any previous offers as a whole.
+* Result: `{}`. Rate limit: 1 per second.
+
+Errors: `service_invalid`, `invalid_params`, `rate_limited`, `internal`.
+
+### 6.5 `ping`
+
+Parameters: `{}`. Result: `{}`. Sent every 30 seconds. Rate limit: 2 per second.
+
+Errors: `rate_limited`, `internal`.
+
+### 6.6 `report_events`
+
+Reports observed connection outcomes (`1..500` entries).
+
+| Member | Type | Meaning |
+|---|---|---|
+| `peer` | string | Peer NodeId, 64 lowercase hex |
+| `proto` | string | `tcp` or `udp` |
+| `port` | integer | `1..65535` |
+| `result` | string | `allowed`, `denied`, or `not_published` |
+| `ts` | integer | UNIX seconds of attempt |
+
+Events older than 7 days or more than 60 seconds in the future are dropped
+silently without failing the batch. Result: `{}`. Rate limit: 1 per 5 seconds.
+
+Errors: `invalid_params`, `rate_limited`, `internal`.
+
+### 6.7 `logout`
+
+Parameters: `{}`. Result: `{}`. Server replies and closes; ephemeral nodes are
+deleted immediately and persistent nodes marked offline. Errors: `internal`.
+
+### 6.8 `mint_child_key`
+
+Mints a single-level child join key within the caller's delegation scope. A
+locked network returns `unsupported`.
+
+Parameters:
+
+| Member | Type | Presence | Limits and meaning |
+|---|---|---|---|
+| `tags` | array of string | required | 1..16 unique tags inside caller's delegation scope |
+| `ttl` | integer | required | `1..2592000` seconds, within caller scope's `max_ttl` |
+| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children` |
+
+Result:
+
+| Member | Type | Meaning |
+|---|---|---|
+| `token` | string | Complete join key ([Identity and credentials](identity.md) section 6.1) |
+| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at` |
+
+Minted tokens admit `ephemeral`, non-delegable nodes whose membership ends when
+the parent is removed or expires.
+
+Errors: `delegation_denied`, `delegation_tag_denied`, `delegation_ttl_denied`,
+`delegation_limit`, `unauthorized`, `node_expired`, `invalid_params`,
+`unsupported`, `internal`.
+
+### 6.9 `netmap_resync`
+
+Requests a full `netmap` event after discarding an unapplicable `netmap_delta` or
+incomplete `netmap_part` sequence.
+
+Parameters: `{}`. Result: `{}`. The server sends a full `netmap` event with the
+current map even if its version matches the node's last received version, and
+nodes apply it unconditionally. Rate limit: 1 per second.
+
+Errors: `rate_limited`, `internal`.
+
+### 6.10 `pause`
+
+Signals transition into silent power mode before clean disconnect.
+
+Parameters: `{}`. Result: `{}`. Server answers `{}`, marks the node offline
+(`online: false`, `paused: true`), clears `endpoints` and `home_relay`, preserves
+registration, and updates the peers' maps. The client enters silent mode
+whatever the answer.
+
+Errors: `internal`.
+
+There are no other control methods. Unknown methods return `unknown_method` and
+keep the connection open; control channels never mutate policy, remove nodes, or
+create public ingress.
+
+## 7. The `netmap` event
+
+~~~
+{"event": "netmap", "data": {<network map object>}}
+~~~
+
+Sent immediately after `watch_netmap`, on relevant membership, service,
+endpoint, policy, ingress, or relay changes, and on relay ticket refresh
+([Network map](netmap.md)).
+
+* `version` increases monotonically; nodes ignore non-resync updates whose
+  `version` is not greater than the last applied version.
+* Maps apply atomically and MUST be enforced within 5 seconds.
+* Map events exceeding 1 MiB are delivered as `netmap_part` events, up to
+  32 MiB; a larger map is answered with `map_error` (`netmap_too_large`).
+
+### 7.1 The `map_error` event
+
+~~~
+{"event": "map_error", "data": {<error object>}}
+~~~
+
+Sent at most once before closing the connection:
+
+* `netmap_too_large`: map exceeds 32 MiB.
+* `node_removed`: node or network removed (permanent; stop reconnecting).
+* `node_expired`: node membership expired (permanent; stop reconnecting).
+
+### 7.2 The `netmap_delta` event
+
+~~~
+{"event": "netmap_delta", "data": {
+   "base": 41, "version": 42,
+   "upsert": [{<peer object>}, ...],
+   "remove": ["<64 lowercase hex>", ...]}}
+~~~
+
+May be sent instead of `netmap` when only `peers[]` changed since `base`.
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `base` | integer | `1..(2^53-2)` | Expected previously applied version |
+| `version` | integer | `base+1..(2^53-1)` | Resulting map version |
+| `upsert` | array | 0..10000 entries | Peer entries to insert or replace, sorted by `name`, unique by `key` |
+| `remove` | array | 0..10000 keys | Peer NodeIds to remove, sorted ascending, disjoint from `upsert` |
+
+If `base` does not match the node's applied version or validation fails, the
+node discards the delta, keeps its previous view, and requests `netmap_resync`.
+Removing an absent key is a no-op. Delta application preserves unchanged fields
+(including `server_time` and `relay_ticket`); whole maps are sent whenever a
+ticket refreshes or non-peer fields change.
+
+### 7.3 The `netmap_part` event
+
+~~~
+{"event": "netmap_part", "data": {"version": 42, "index": 0, "count": 3,
+ "data": "<base64url without padding>"}}
+~~~
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `version` | integer | `1..(2^53-1)` | Reassembled event version |
+| `index` | integer | `0..count-1` | Zero-based slice index |
+| `count` | integer | `1..64` | Total parts in sequence |
+| `data` | string | unpadded base64url, at most 700000 decoded bytes (933334 chars) | Raw event JSON payload slice |
+
+Parts `0..count-1` MUST arrive consecutively with no intervening event.
+Concatenating decoded `data` yields one serialized `netmap` or `netmap_delta`
+event payload (at most 32 MiB). Out-of-order, interrupted, >32 MiB, or timed-out
+(30 s) sequences are discarded and trigger `netmap_resync`.
+
+## 8. Rejection and error behaviour
+
+| Situation | Behaviour |
+|---|---|
+| frame length out of range, invalid JSON, non-object payload, duplicate JSON key | close connection without response |
+| request envelope malformed, unknown member, bad `id` | `invalid_request` (if `id` recoverable), then close |
+| unknown method | `unknown_method`, connection stays open |
+| invalid params for known method | `invalid_params`, connection stays open |
+| pre-`register` method other than `register` | `unauthorized`, then close |
+| `register.protocol` differs from the server's version | `version_unsupported` naming the side to upgrade, then close |
+| connection negotiated no `latchet-ctl/1` | close after the TLS handshake without a frame |
+| rate limit exceeded | `rate_limited`, connection stays open |
+| internal server error | `internal` |
+| client sends response or event frame | close connection |
+
+## 9. Timers and limits
+
+| Constant | Value |
+|---|---|
+| TCP connect timeout | 5 s |
+| TLS handshake timeout | 10 s |
+| maximum frame size | 1 MiB (1048576 bytes) |
+| minimum frame size | 2 bytes |
+| maximum in-flight requests per connection | 64 |
+| client request timeout | 15 s |
+| pre-`register` first-frame deadline | 10 s |
+| ping interval / rate limit | 30 s / 2 per second |
+| liveness idle timeout (no received frame) | 90 s |
+| reconnect delay | 0–5 s initial random, then 1, 2, 4, 8, 16, 32, 60 s (±20% jitter, max 60 s) |
+| ephemeral disconnect grace (non-paused) | 60 s |
+| registration rate limits | 1 per 5 s per connection; 10 per minute per source IP |
+| maximum candidates / services per node | 16 / 256 |
+| maximum events per `report_events` batch | 500 |
+| `netmap_resync` rate limit | 1 per second |
+| `netmap_part` count / slice / total / timeout | 64 parts / 700000 bytes (933334 b64url chars) / 32 MiB / 30 s |

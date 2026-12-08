@@ -1,0 +1,14 @@
+{
+  "rules": [],
+  "tests": [],
+  "endpoints": [],
+  "routes": [
+    {
+      "name": "crm-db",
+      "via": "node:connector1",
+      "targets": ["10.20.0.5", "10.20.0.0/24", "*.corp.internal"],
+      "ports": ["tcp:5432", "tcp:8080", "udp:9300"],
+      "src": ["tag:saas"]
+    }
+  ]
+}

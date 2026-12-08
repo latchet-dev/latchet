@@ -1,0 +1,55 @@
+[package]
+name = "latchet-cli"
+description = "Latchet command line tool and daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license = "Apache-2.0"
+readme = "../../README.md"
+keywords = ["latchet", "cli", "networking", "private-network", "tunnel"]
+categories = ["command-line-utilities", "network-programming"]
+include = ["Cargo.toml", "src/**"]
+
+[[bin]]
+name = "latchet"
+path = "src/main.rs"
+
+[dependencies]
+latchet = { version = "0.1.0", path = "../latchet" }
+latchet-audit = { version = "0.1.0", path = "../latchet-audit" }
+latchet-core = { version = "0.1.0", path = "../latchet-core", features = ["cross-org"] }
+latchet-proto = { version = "0.1.0", path = "../latchet-proto", features = ["cross-org"] }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+# The doctor proves that a relay answers on its TCP fallback as well as on UDP;
+# the pinned-key TLS client is the same one latchet-core uses.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# The Windows named pipe name is derived from the state directory path; hashing
+# it needs one stable digest and ring is already in the dependency closure.
+ring = { workspace = true }
+# The Kubernetes secret output encodes its values with the standard alphabet.
+base64 = { workspace = true }
+webpki-roots = { workspace = true }
+
+# TUN mode is Unix only: Windows cross builds must not pull the device crate in.
+[target.'cfg(unix)'.dependencies]
+latchet-tun = { version = "0.1.0", path = "../latchet-tun" }
+tokio-tun = { workspace = true }
+
+# The TUN bridge unit tests build IPv4 packets with the same wire types the
+# stack uses. Unix only, like TUN mode itself, so Windows never builds it.
+[target.'cfg(unix)'.dev-dependencies]
+smoltcp = { workspace = true }
+
+[dev-dependencies]
+# Used by the Kubernetes Secret store unit tests to stand up an in-process TLS mock API server.
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }

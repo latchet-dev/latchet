@@ -1,0 +1,815 @@
+//! Stable JSON shapes the daemon returns and the CLI prints.
+//!
+//! Every command with --json prints one of these structures. They are part of
+//! the tool's contract: fields are never renamed or removed, and a new field is
+//! only added when both sides of the tool ship together. The human output is
+//! rendered from the same values, so the two cannot drift apart.
+
+use std::path::Path;
+
+use latchet_core::node::{ConnectionState, Node};
+pub use latchet_proto::control::EventResult;
+use latchet_proto::errors::ErrorObject;
+use latchet_proto::netmap::{PathInfo, Peer};
+use latchet_proto::policy::Proto;
+use serde::{Deserialize, Serialize};
+
+use crate::daemon::publications::Publications;
+use crate::daemon::saved::SavedPublications;
+use crate::tun_check::TunChecks;
+
+/// The network this node joined.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkView {
+    /// Network identifier.
+    pub id: String,
+    /// Domain suffix of node names.
+    pub suffix: String,
+}
+
+/// State of the control connection, as the CLI shows it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlView {
+    /// One of waiting, connecting, registered, reconnecting, paused, failed, stopped.
+    pub state: String,
+    /// Consecutive failed attempts while reconnecting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// Delay before the next attempt, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
+    /// Error code that ended the previous attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Permanent failure, when the node cannot register.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+}
+
+impl ControlView {
+    /// Builds the view from the node state.
+    pub fn from_state(state: &ConnectionState) -> Self {
+        match state {
+            ConnectionState::Connecting => Self {
+                state: "connecting".to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            },
+            ConnectionState::Registered => Self {
+                state: "registered".to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            },
+            ConnectionState::Reconnecting {
+                attempt,
+                delay_ms,
+                code,
+            } => Self {
+                state: "reconnecting".to_owned(),
+                attempt: Some(*attempt),
+                delay_ms: Some(*delay_ms),
+                code: code.map(|code| code.as_str().to_owned()),
+                error: None,
+            },
+            ConnectionState::Paused => Self {
+                state: "paused".to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            },
+            ConnectionState::Failed(error) => Self {
+                state: "failed".to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: Some(error.code.as_str().to_owned()),
+                error: Some(error.clone()),
+            },
+            ConnectionState::Stopped => Self {
+                state: "stopped".to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            },
+        }
+    }
+
+    /// True when the node holds a registered control connection.
+    pub fn is_registered(&self) -> bool {
+        self.state == "registered"
+    }
+}
+
+/// The TUN bridge of the daemon, when it runs one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TunView {
+    /// Interface name the kernel assigned.
+    pub device: String,
+    /// Overlay subnet in CIDR form.
+    pub overlay: String,
+    /// IPv6 overlay /48 prefix in CIDR form, when active on the TUN device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay6: Option<String>,
+    /// File that carries the managed hosts block.
+    pub hosts_file: String,
+    /// Termination mode in use: "system-stack" or "userspace".
+    pub mode: String,
+    /// How the DNS answerer is connected: "off", "hosts" when the machine has
+    /// no per-domain resolver, otherwise the name of the connection.
+    pub dns: String,
+    /// The extra address the answerer is served on, for containers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_listen: Option<String>,
+    /// Address conflicts found on this host and where overlay traffic goes.
+    pub checks: TunChecks,
+}
+
+/// A snapshot of the running node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatusView {
+    /// Version of the binary.
+    pub version: String,
+    /// Short git commit identifier of this build, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// This node's NodeId.
+    pub node: String,
+    /// Registered node name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Overlay address assigned by the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// Derived IPv6 overlay address, when present in the network map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip6: Option<String>,
+    /// The network.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkView>,
+    /// Control connection state.
+    pub control: ControlView,
+    /// Key exchange group of the control connection, such as `X25519MLKEM768`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_kx: Option<String>,
+    /// True when the node is registered and holds a network map, which is
+    /// when peers can be reached. The same test as `latchet status --ready`.
+    pub ready: bool,
+    /// Version of the network map in force.
+    pub map_version: u64,
+    /// Number of visible peers.
+    pub peers: usize,
+    /// Number of ports this daemon publishes.
+    pub published: usize,
+    /// The state directory the daemon serves.
+    pub state_dir: String,
+    /// The local control endpoint.
+    pub socket: String,
+    /// UNIX seconds when the daemon started.
+    pub started_unix: u64,
+    /// True when this node forwards routed requests.
+    pub router: bool,
+    /// Routes this node may use whose router has not turned the router role on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes_waiting: Vec<String>,
+    /// TUN bridge details, when --tun is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tun: Option<TunView>,
+    /// Ports and forwards the expose and forward commands saved, which the
+    /// next start restores.
+    #[serde(default, skip_serializing_if = "SavedPublications::is_empty")]
+    pub saved: SavedPublications,
+    /// The settings `latchet set` changes, once the node runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<crate::daemon::settings::SettingsView>,
+}
+
+/// One published port.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ServiceView {
+    /// Transport protocol.
+    pub proto: String,
+    /// Port number.
+    pub port: u16,
+}
+
+impl ServiceView {
+    /// Builds the view from the protocol types.
+    pub fn new(proto: Proto, port: u16) -> Self {
+        Self {
+            proto: proto.as_str().to_owned(),
+            port,
+        }
+    }
+
+    /// The text form used in human output and in policy messages.
+    pub fn text(&self) -> String {
+        format!("{}:{}", self.proto, self.port)
+    }
+}
+
+/// A visible peer with what this node knows about it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerView {
+    /// Peer NodeId.
+    pub key: String,
+    /// Peer name.
+    pub name: String,
+    /// Peer overlay address.
+    pub ip: String,
+    /// Peer derived IPv6 overlay address, when present in the network map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip6: Option<String>,
+    /// Tags the network granted the peer.
+    pub tags: Vec<String>,
+    /// Whether the peer holds a control connection.
+    pub online: bool,
+    /// Whether the peer is intentionally paused in silent power mode.
+    pub paused: bool,
+    /// Selected path, when one is established.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Smoothed round trip time of the selected path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    /// Key exchange group of the live session with the peer, such as
+    /// `X25519MLKEM768`; absent when there is no session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kx: Option<String>,
+    /// Ports the peer may reach on this node.
+    pub allow_in: Vec<String>,
+    /// Ports this node may reach on the peer.
+    pub allow_out: Vec<String>,
+    /// Ports the peer publishes.
+    pub services: Vec<ServiceView>,
+}
+
+/// A port published by one node, for the services command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerServicesView {
+    /// Peer NodeId.
+    pub key: String,
+    /// Peer name.
+    pub name: String,
+    /// Ports the peer publishes.
+    pub services: Vec<ServiceView>,
+}
+
+/// An expose helper.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExposeView {
+    /// Transport protocol.
+    pub proto: String,
+    /// Overlay port published to the network.
+    pub overlay_port: u16,
+    /// Local service that receives the connections.
+    pub local: String,
+    /// Whether a PROXY protocol header is written before the forwarded bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_protocol: bool,
+}
+
+/// A forward helper.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForwardView {
+    /// Local endpoint that accepts connections: a loopback address or a socket path.
+    pub local: String,
+    /// Target node name, or the router node name for a routed forward.
+    pub node: String,
+    /// Target port.
+    pub port: u16,
+    /// Router node name, for a forward through a route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// External target, for a forward through a route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Whether the local endpoint is a Unix stream socket file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unix: bool,
+    /// Whether the loopback endpoint forwards UDP datagrams.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp: bool,
+}
+
+/// One route this node may use, for the routes command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteView {
+    /// Route name.
+    pub name: String,
+    /// Router node name.
+    pub via: String,
+    /// Targets, as written in the route.
+    pub targets: Vec<String>,
+    /// Ports the route allows, canonical.
+    pub ports: Vec<String>,
+    /// False while the router node has not turned the router role on, so the
+    /// route carries nothing yet.
+    #[serde(default)]
+    pub router_enabled: bool,
+}
+
+/// The routes of a node in the authored terms the command shows.
+pub fn route_views(node: &Node) -> Vec<RouteView> {
+    let names: Vec<(latchet_proto::identity::NodeId, String)> = node
+        .peers()
+        .into_iter()
+        .map(|peer| (peer.key, peer.name.to_string()))
+        .collect();
+    // The router's own statement of consent, as the network map carries it.
+    let enabled: Vec<latchet_proto::identity::NodeId> = node
+        .netmap()
+        .map(|map| {
+            map.peers
+                .iter()
+                .filter(|peer| peer.offers.router())
+                .map(|peer| peer.key)
+                .collect()
+        })
+        .unwrap_or_default();
+    node.routes()
+        .into_iter()
+        .map(|route| RouteView {
+            name: route.name,
+            via: names
+                .iter()
+                .find(|(key, _)| *key == route.via)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| route.via.short()),
+            targets: route.targets.iter().map(ToString::to_string).collect(),
+            ports: route
+                .ports
+                .as_slice()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            router_enabled: enabled.contains(&route.via),
+        })
+        .collect()
+}
+
+/// The loopback proxy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyView {
+    /// HTTP CONNECT proxy URL.
+    pub http_url: String,
+    /// SOCKS5 proxy URL.
+    pub socks5_url: String,
+    /// Port the proxy listens on.
+    pub port: u16,
+}
+
+/// The local proxy for browsers and proxy applications.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalProxyView {
+    /// True when the daemon was started with `--local-proxy`.
+    pub enabled: bool,
+    /// The address of the proxy, its documents and its DNS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// HTTP proxy URL (CONNECT and plain requests).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_url: Option<String>,
+    /// SOCKS5 proxy URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socks5_url: Option<String>,
+    /// The documents of the port, by name.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub endpoints: std::collections::BTreeMap<String, String>,
+    /// The DNS on the same address, when it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<LocalDnsView>,
+}
+
+/// The DNS of the local proxy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalDnsView {
+    /// The UDP address it answers on.
+    pub address: String,
+    /// What a private name resolves to: `mapped` (the TUN device's own
+    /// answerer) or `placeholder` (an address nothing routes to).
+    pub answers: String,
+    /// The placeholder address, when `answers` is `placeholder`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+}
+
+/// Everything the services command shows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServicesView {
+    /// Ports this daemon publishes to the network.
+    pub published: Vec<ServiceView>,
+    /// Expose helpers.
+    pub expose: Vec<ExposeView>,
+    /// Forward helpers.
+    pub forward: Vec<ForwardView>,
+    /// The loopback proxy, when it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyView>,
+    /// Published ports of visible peers.
+    pub peers: Vec<PeerServicesView>,
+}
+
+/// One connection, public ingress or UDP drop event.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventView {
+    /// Monotonic sequence number inside one daemon run.
+    pub seq: u64,
+    /// UNIX seconds of the attempt.
+    pub ts: u64,
+    /// connection, ingress or udp_drop.
+    pub kind: String,
+    /// Peer NodeId, or the target NodeId for an ingress, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Peer name, when it is still in the network map.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Transport protocol.
+    pub proto: String,
+    /// Service port, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Connection result or UDP drop reason.
+    pub result: String,
+    /// Name of the public ingress entry, for an ingress event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingress: Option<String>,
+    /// Public source address, for an ingress event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// The answer of the events command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventsView {
+    /// Events in sequence order.
+    pub events: Vec<EventView>,
+    /// Sequence number of the last event in the daemon buffer.
+    pub last_seq: u64,
+}
+
+/// The result of one dial probe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DialCheckView {
+    /// Target node name.
+    pub node: String,
+    /// Target port.
+    pub port: u16,
+    /// Transport protocol.
+    pub proto: String,
+    /// ok, policy_denied, port_not_published or unreachable.
+    pub result: String,
+    /// Error code behind the result, for unreachable cases.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// How long the probe took.
+    pub elapsed_ms: u64,
+}
+
+/// The answer of a session ping.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PingView {
+    /// Peer NodeId.
+    pub node: String,
+    /// Peer name.
+    pub name: String,
+    /// Selected path, when one is established.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Round trip time of the selected path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    /// How long the ping took.
+    pub elapsed_ms: u64,
+}
+
+/// One relay of the network.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayView {
+    /// Relay identifier.
+    pub id: String,
+    /// Relay public key, for a pinned connection check.
+    pub key: String,
+    /// UDP addresses.
+    pub udp: Vec<String>,
+    /// TCP/TLS addresses.
+    pub tcp: Vec<String>,
+}
+
+/// This node's own entry in the network map.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelfView {
+    /// NodeId.
+    pub key: String,
+    /// Name.
+    pub name: String,
+    /// Overlay address.
+    pub ip: String,
+    /// Derived IPv6 overlay address, when present in the network map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip6: Option<String>,
+    /// Tags.
+    pub tags: Vec<String>,
+    /// UNIX seconds when the node expires, or absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+/// Whether this router node can send unprivileged ICMP echo probes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IcmpSupportView {
+    /// True when the OS allows unprivileged ICMP echo sockets.
+    pub supported: bool,
+    /// Why unprivileged ICMP echo is unavailable, when `supported` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Command or action that enables unprivileged ICMP echo on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_hint: Option<String>,
+}
+
+/// Everything the doctor needs to judge one node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoctorSnapshot {
+    /// The status snapshot.
+    pub status: StatusView,
+    /// This node's own network map entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_node: Option<SelfView>,
+    /// Relays of the network.
+    pub relays: Vec<RelayView>,
+    /// Visible peers.
+    pub peers: Vec<PeerView>,
+    /// Local service helpers.
+    pub expose: Vec<ExposeView>,
+    /// Local forward helpers.
+    pub forward: Vec<ForwardView>,
+    /// The loopback proxy, when it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyView>,
+    /// Routes this node may use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<RouteView>,
+    /// True when this node was started with the router role.
+    #[serde(default)]
+    pub router: bool,
+    /// Routes this node serves as a router, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes_in: Vec<String>,
+    /// Whether this router node can open an unprivileged ICMP echo socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icmp_support: Option<IcmpSupportView>,
+    /// What TUN mode would find on this host, when it is not running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_check: Option<TunChecks>,
+    /// The custom names this node sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
+/// Builds the status view of a running node.
+pub fn status_view(
+    node: &Node,
+    state_dir: &Path,
+    socket: &str,
+    publications: &Publications,
+    tun: Option<&TunView>,
+    started_unix: u64,
+) -> StatusView {
+    let status = node.status();
+    StatusView {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        commit: Some(latchet_proto::naming::BUILD_COMMIT.to_owned()),
+        node: node.node_id().to_hex(),
+        name: status.name.as_ref().map(|name| name.as_str().to_owned()),
+        ip: status.ip.map(|ip| ip.to_string()),
+        ip6: status.ip6.map(|ip6| ip6.to_string()),
+        network: status.network.as_ref().map(|network| NetworkView {
+            id: network.id.to_string(),
+            suffix: network.suffix.clone(),
+        }),
+        control: ControlView::from_state(&status.state),
+        control_kx: status.control_kx.clone(),
+        ready: status.state.is_registered() && status.map_version > 0,
+        map_version: status.map_version,
+        peers: status.peers.len(),
+        published: publications.published_ports().len(),
+        state_dir: state_dir.display().to_string(),
+        socket: socket.to_owned(),
+        started_unix,
+        router: node.is_router(),
+        routes_waiting: route_views(node)
+            .into_iter()
+            .filter(|route| !route.router_enabled)
+            .map(|route| route.name)
+            .collect(),
+        tun: tun.cloned(),
+        saved: publications.saved().clone(),
+        settings: None,
+    }
+}
+
+/// Builds the peer list of a running node.
+pub fn peer_views(node: &Node) -> Vec<PeerView> {
+    let status = node.status();
+    let paths: std::collections::HashMap<_, _> = status
+        .peers
+        .iter()
+        .map(|peer| {
+            (
+                peer.peer.key,
+                (peer.online, peer.path.clone(), peer.kx.clone()),
+            )
+        })
+        .collect();
+    let Some(map) = node.netmap() else {
+        return Vec::new();
+    };
+    map.peers
+        .iter()
+        .map(|peer: &Peer| {
+            let (online, path, kx) =
+                paths
+                    .get(&peer.key)
+                    .cloned()
+                    .unwrap_or((peer.online, None, None));
+            PeerView {
+                key: peer.key.to_hex(),
+                name: peer.name.as_str().to_owned(),
+                ip: peer.ip.to_string(),
+                ip6: peer.ip6.map(|ip6| ip6.to_string()),
+                tags: peer
+                    .tags
+                    .iter()
+                    .map(|tag| tag.as_str().to_owned())
+                    .collect(),
+                online,
+                paused: peer.paused,
+                path: path.as_ref().map(path_text),
+                rtt_ms: path.as_ref().and_then(rtt_ms),
+                kx,
+                allow_in: allow_list(&peer.allow_in),
+                allow_out: allow_list(&peer.allow_out),
+                services: peer
+                    .services
+                    .iter()
+                    .map(|service| ServiceView::new(service.proto, service.port))
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// Builds the services view of a running node.
+pub fn services_view(node: &Node, publications: &Publications) -> ServicesView {
+    let peers = peer_views(node)
+        .into_iter()
+        .filter(|peer| !peer.services.is_empty())
+        .map(|peer| PeerServicesView {
+            key: peer.key,
+            name: peer.name,
+            services: peer.services,
+        })
+        .collect();
+    ServicesView {
+        published: publications.published_ports(),
+        expose: publications.expose_views(),
+        forward: publications.forward_views(),
+        proxy: publications.proxy_view(),
+        peers,
+    }
+}
+
+/// Builds the doctor snapshot of a running node.
+pub fn doctor_snapshot(
+    node: &Node,
+    state_dir: &Path,
+    socket: &str,
+    publications: &Publications,
+    tun: Option<&TunView>,
+    started_unix: u64,
+) -> DoctorSnapshot {
+    let self_node = node.netmap().map(|map| SelfView {
+        key: map.self_node.key.to_hex(),
+        name: map.self_node.name.as_str().to_owned(),
+        ip: map.self_node.ip.to_string(),
+        ip6: map.self_node.ip6.map(|ip6| ip6.to_string()),
+        tags: map
+            .self_node
+            .tags
+            .iter()
+            .map(|tag| tag.as_str().to_owned())
+            .collect(),
+        expires_at: map.self_node.expires_at,
+    });
+    let relays = node
+        .netmap()
+        .map(|map| {
+            map.relays
+                .iter()
+                .map(|relay| RelayView {
+                    id: relay.id.to_string(),
+                    key: relay.key.to_hex(),
+                    udp: relay.udp.iter().map(|addr| addr.to_string()).collect(),
+                    tcp: relay.tcp.iter().map(|addr| addr.to_string()).collect(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let router = node.is_router();
+    let routes_in: Vec<String> = node
+        .netmap()
+        .map(|map| {
+            map.self_node
+                .routes_in
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|route| route.name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let icmp_support = (router || !routes_in.is_empty()).then(|| {
+        let probed = latchet_core::sys::probe_unprivileged_icmp();
+        IcmpSupportView {
+            supported: probed.supported,
+            reason: probed.reason,
+            fix_hint: probed.fix_hint,
+        }
+    });
+    DoctorSnapshot {
+        status: status_view(node, state_dir, socket, publications, tun, started_unix),
+        self_node,
+        relays,
+        peers: peer_views(node),
+        expose: publications.expose_views(),
+        forward: publications.forward_views(),
+        proxy: publications.proxy_view(),
+        routes: route_views(node),
+        tun_check: if tun.is_some() {
+            None
+        } else {
+            host_tun_check(node, state_dir)
+        },
+        names: node
+            .netmap()
+            .and_then(|map| {
+                map.names
+                    .as_ref()
+                    .map(|names| names.iter().map(|entry| entry.name.clone()).collect())
+            })
+            .unwrap_or_default(),
+        router,
+        routes_in,
+        icmp_support,
+    }
+}
+
+/// What TUN mode would find on this host. Only Unix hosts can be inspected.
+#[cfg(unix)]
+fn host_tun_check(node: &Node, state_dir: &Path) -> Option<TunChecks> {
+    use latchet_tun::mapping::{FLOW_IDENTITY_CIDR, HOST_MAPPING_CIDR};
+
+    Some(crate::tun_guard::preflight_report(
+        node,
+        control_host(state_dir).as_deref(),
+        vec![
+            (String::from("mapped host range"), HOST_MAPPING_CIDR),
+            (String::from("flow identity range"), FLOW_IDENTITY_CIDR),
+        ],
+    ))
+}
+
+#[cfg(not(unix))]
+fn host_tun_check(_node: &Node, _state_dir: &Path) -> Option<TunChecks> {
+    None
+}
+
+/// The control plane host this state directory registered with.
+pub fn control_host(state_dir: &Path) -> Option<String> {
+    let location = latchet_core::state::StateLocation::directory(state_dir);
+    let state = latchet_core::state::load(&location).ok().flatten()?;
+    let endpoint = state.endpoint().ok()?;
+    Some(endpoint.host().to_owned())
+}
+
+/// Renders one path for output.
+pub fn path_text(path: &PathInfo) -> String {
+    path.kind.to_string()
+}
+
+fn rtt_ms(path: &PathInfo) -> Option<u32> {
+    path.rtt_ms
+}
+
+fn allow_list(list: &latchet_proto::policy::AllowList) -> Vec<String> {
+    list.as_slice()
+        .iter()
+        .map(|spec| spec.to_string())
+        .collect()
+}

@@ -1,0 +1,23 @@
+# Windows build and test. TUN mode, the server and the relay are not part of the
+# Windows support range; the SDK, the CLI and the daemon are.
+name: windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy -p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun --all-targets -- -D warnings
+      - run: cargo test -p latchet-proto -p latchet-core -p latchet -p latchet-cli

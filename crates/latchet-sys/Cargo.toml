@@ -1,0 +1,18 @@
+[package]
+name = "latchet-sys"
+description = "Platform layer for batched UDP I/O and UDP segmentation offload"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license = "Apache-2.0"
+readme = "../../README.md"
+keywords = ["latchet", "networking", "udp", "gso", "gro"]
+categories = ["network-programming", "os"]
+include = ["Cargo.toml", "src/**"]
+
+[dependencies]
+libc = { workspace = true }

@@ -1,0 +1,168 @@
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+# Recipe: agent frameworks behind the loopback proxy
+
+An agent framework (an OpenAI-compatible client, LangChain, LlamaIndex, the
+Vercel AI SDK, or a retrieval tool) talks to HTTP endpoints in the private network.
+Most of them accept only a **base URL** or an **HTTP client**, so the smallest
+integration is the node's loopback proxy or a forwarded local port.
+
+Two shapes:
+
+| Shape | Best for | Target the framework sees |
+|---|---|---|
+| `proxy()` | clients that accept an HTTP proxy, and off-network targets reached through a route | the in-network name, e.g. `http://llm.latchet.internal:8080` |
+| `forward()` | clients that take only a base URL, or libraries that cannot be configured with a proxy | `http://127.0.0.1:<local port>` |
+
+The proxy is a loopback HTTP CONNECT and SOCKS5 listener: use **SOCKS5** for
+plain HTTP targets and **HTTP CONNECT** for HTTPS targets. Targets outside the
+network map and routes are refused.
+
+## Python: OpenAI SDK and anything built on it
+
+LangChain, LlamaIndex, CrewAI and most tool-calling frameworks build on the
+`openai` package, so configuring that package is enough.
+
+```python
+import asyncio
+
+import httpx
+import latchet
+from openai import AsyncOpenAI
+
+async def main() -> None:
+    node = await latchet.up(name="agent", state_dir="./latchet-state")
+    socks = await node.socks5_proxy()          # plain http:// target
+
+    # The framework's own HTTP client, routed through the node's proxy.
+    http_client = httpx.AsyncClient(proxy=socks, timeout=60)
+    client = AsyncOpenAI(base_url="http://llm.latchet.internal:8080/v1",
+                         api_key="in-network",    # the endpoint's own key, if any
+                         http_client=http_client)
+
+    reply = await client.chat.completions.create(
+        model="local",
+        messages=[{"role": "user", "content": "hello"}],
+    )
+    print(reply.choices[0].message.content)
+
+    await http_client.aclose()
+    await node.shutdown()
+
+asyncio.run(main())
+```
+
+LangChain takes the same objects:
+
+```python
+from langchain_openai import ChatOpenAI
+
+llm = ChatOpenAI(base_url="http://llm.latchet.internal:8080/v1",
+                 api_key="in-network",
+                 http_async_client=http_client)
+```
+
+Set `HTTPS_PROXY` only on a child process you launch for this purpose; the URL
+holds a token.
+
+## Node.js: the Vercel AI SDK and fetch
+
+`@ai-sdk/openai` and plain `fetch` take a base URL. With `forward` the
+framework needs no proxy support at all:
+
+```js
+import { up } from 'latchet'
+import { createOpenAI } from '@ai-sdk/openai'
+
+const node = await up({ name: 'agent', stateDir: './latchet-state' })
+// 127.0.0.1:18080 reaches llm:8080 inside the network; keep `forwarded` while it is used.
+const forwarded = await node.forward(18080, 'llm', 8080)
+
+const openai = createOpenAI({
+  baseURL: 'http://127.0.0.1:18080/v1',
+  apiKey: 'in-network',
+})
+```
+
+A client that needs a proxy instead uses the HTTP CONNECT URL with an undici
+dispatcher. `node.proxy()` returns that URL (the Node.js SDK does not print the
+SOCKS5 form), and the dispatcher sends both `http://` and `https://` requests
+through it; the base URL stays the in-network name:
+
+```js
+import { ProxyAgent, setGlobalDispatcher } from 'undici'
+
+const proxyUrl = await node.proxy()
+setGlobalDispatcher(new ProxyAgent(proxyUrl))
+const openai = createOpenAI({
+  baseURL: 'http://llm.latchet.internal:8080/v1',
+  apiKey: 'in-network',
+})
+```
+
+Installing the dispatcher globally affects every request of the process, so
+prefer `forward()` in a process that also talks to services outside the network.
+
+## Rust
+
+```rust
+let node = latchet::Node::builder().join_from_env().state_dir("./latchet-state").build().await?;
+let forward = node.forward("127.0.0.1:18080", "llm", 8080).await?;
+let base = format!("http://{}", forward.local_addr());
+```
+
+## Targets outside the network: let the proxy use the route
+
+When the model endpoint is inside a customer's network and reached through a
+connector node, write the route in the policy (the human approves it) and keep
+the framework pointed at the endpoint's host name:
+
+```python
+node = await latchet.up(name="agent", state_dir="./latchet-state")
+# The route "llm-api" admits tag:agent to *.corp.internal through connector1.
+socks = await node.socks5_proxy()
+# The framework's base URL is the customer-internal name:
+#   http://llm.corp.internal:8080/v1
+```
+
+The proxy matches `llm.corp.internal` against the node's routes and dials it
+through the named router.
+
+## Guardrails
+
+- The proxy URL and the forwarded port are loopback-only. Do not bind them
+  anywhere else, and do not put the proxy URL in a shared configuration file.
+- The proxy URL carries a random token: treat it as a credential and keep it out
+  of logs, commits, and services outside the machine.
+- Do not set `HTTP_PROXY`/`HTTPS_PROXY` globally for the host or the container
+  to "make the framework work": it reroutes everything the process does, including
+  calls that should not go through the network. Pass a client or a proxy into the
+  framework instead.
+- Do not add a direct `http://<public address>` fallback when the in-network call
+  fails. A failure is a policy, route or publication problem; report it.
+- Never add a public ingress so a framework can reach a service from outside. If
+  the endpoint must be reachable from elsewhere, that is the human's decision.
+
+## Policy
+
+Add one rule for the caller and the endpoint port, and a deny test:
+
+```json
+{"rules": [{"src": ["tag:agent"], "dst": ["node:llm"], "ports": ["tcp:8080"]}],
+ "tests": [{"src": "node:agent", "dst": "node:llm", "port": "tcp:8080", "expect": "allow"},
+           {"src": "node:agent", "dst": "node:llm", "port": "tcp:22", "expect": "deny"}],
+ "endpoints": []}
+```
+
+For an off-network endpoint, the access is a route instead of a rule; see
+[Recipe: deploy a router node](recipe-router.md).
+
+## What goes wrong
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `connect error` from the framework | the framework did not receive the proxy or the forward stopped | pass the proxy object or keep the forward handle alive for the client's lifetime |
+| a 403 or `policy_denied` in the node's events | no rule for caller → endpoint on the port | ask the human for a rule |
+| `not_found` or a refused request through the proxy | the target is neither a member nor covered by a route | use a member name, or ask for a route; do not point the framework at the host network |
+| TLS errors on a plain in-network endpoint | the client forces `https://` | the endpoint is plain HTTP inside the network; use `http://` |
+| proxy 407 | the proxy token was dropped from the URL | pass the URL exactly as the SDK printed it |
+| the endpoint's own API key leaked into a log | the framework logs the request | configure the framework's redaction; the key is the endpoint's, not the network's |

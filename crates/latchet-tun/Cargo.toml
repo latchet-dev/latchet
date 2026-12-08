@@ -1,0 +1,25 @@
+[package]
+name = "latchet-tun"
+description = "Device independent IP packet handling for Latchet TUN mode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license = "Apache-2.0"
+readme = "../../README.md"
+keywords = ["latchet", "networking", "tun", "ip", "smoltcp"]
+categories = ["network-programming"]
+include = ["Cargo.toml", "src/**"]
+
+[dependencies]
+# The DNS records and route targets come from the network map types, so this
+# crate uses the same parsing and matching code as the node instead of a second
+# copy of it.
+latchet-proto = { version = "0.1.0", path = "../latchet-proto" }
+smoltcp = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

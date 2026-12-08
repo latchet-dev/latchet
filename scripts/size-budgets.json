@@ -1,0 +1,138 @@
+{
+  "notes": "Measured SDK size increment, release artifact, and idle memory ceilings (v0.1.0). Increase only with justification in the commit message.",
+  "sdk_size_increments": {
+    "rust": {
+      "x86_64-unknown-linux-gnu": {
+        "max_increment_bytes": 4300000,
+        "max_default_increment_bytes": 7580000
+      },
+      "aarch64-unknown-linux-gnu": {
+        "max_increment_bytes": 3600000,
+        "max_default_increment_bytes": 6880000
+      },
+      "x86_64-pc-windows-msvc": {
+        "max_increment_bytes": 4700000,
+        "max_default_increment_bytes": 7750000
+      },
+      "aarch64-pc-windows-msvc": {
+        "max_increment_bytes": 4100000,
+        "max_default_increment_bytes": 6450000
+      },
+      "aarch64-apple-darwin": {
+        "max_increment_bytes": 3450000,
+        "max_default_increment_bytes": 6150000
+      }
+    },
+    "python": {
+      "linux_x86_64": {
+        "max_native_lib_bytes": 5700000,
+        "max_wheel_bytes": 2700000
+      }
+    },
+    "node": {
+      "linux-x64-gnu": {
+        "max_native_addon_bytes": 5600000,
+        "max_package_tgz_bytes": 2700000
+      },
+      "darwin-arm64": {
+        "max_native_addon_bytes": 4800000,
+        "max_package_tgz_bytes": 2350000
+      }
+    },
+    "go": {
+      "linux-amd64": {
+        "max_increment_bytes": 7400000,
+        "max_stripped_increment_bytes": 6700000,
+        "max_archive_bytes": 11800000
+      },
+      "darwin-arm64": {
+        "max_increment_bytes": 8300000,
+        "max_stripped_increment_bytes": 5550000,
+        "max_archive_bytes": 13500000
+      }
+    },
+    "android": {
+      "max_aar_bytes": 4650000,
+      "arm64-v8a": {
+        "max_increment_bytes": 4350000,
+        "max_native_so_bytes": 4570000
+      },
+      "x86_64": {
+        "max_increment_bytes": 4950000,
+        "max_native_so_bytes": 4920000
+      }
+    },
+    "swift": {
+      "linux-x86_64": {
+        "max_increment_bytes": 5250000,
+        "max_archive_bytes": 13400000
+      },
+      "macos-arm64": {
+        "max_increment_bytes": 4400000,
+        "max_archive_bytes": 7100000
+      },
+      "ios-arm64": {
+        "max_increment_bytes": 3850000,
+        "max_archive_bytes": 7150000
+      },
+      "ios-arm64-simulator": {
+        "max_archive_bytes": 7100000
+      },
+      "x86_64-ios-simulator": {
+        "max_archive_bytes": 7350000
+      }
+    },
+    "packages": {
+      "max_go_targz_bytes": 1150000,
+      "max_rust_targz_bytes": 980000,
+      "max_swift_src_targz_bytes": 40000
+    }
+  },
+  "release_artifacts": {
+    "cli_binary_bytes": {
+      "x86_64-unknown-linux-gnu": 8500000,
+      "aarch64-unknown-linux-gnu": 7600000,
+      "riscv64gc-unknown-linux-gnu": 7500000,
+      "x86_64-unknown-linux-musl": 8650000,
+      "aarch64-unknown-linux-musl": 7390000,
+      "x86_64-pc-windows-msvc": 8790000,
+      "aarch64-pc-windows-msvc": 7670000
+    },
+    "installer_archive_bytes": {
+      "latchet-linux-amd64.tar.gz": 3940000,
+      "latchet-linux-arm64.tar.gz": 3720000,
+      "latchet-linux-riscv64.tar.gz": 3800000,
+      "latchet-linux-amd64-musl.tar.gz": 4040000,
+      "latchet-linux-arm64-musl.tar.gz": 3710000,
+      "latchet-darwin-amd64.tar.gz": 3800000,
+      "latchet-darwin-arm64.tar.gz": 3710000,
+      "latchet-windows-amd64.zip": 3700000,
+      "latchet-windows-arm64.zip": 3530000,
+      "latchet-skill.tar.gz": 100000
+    }
+  },
+  "sdk_idle_memory_kb": {
+    "network_sizes": {
+      "10": {
+        "rust": { "max_idle_increment_kb": 7500 },
+        "cli": { "max_idle_increment_kb": 10800 },
+        "python": { "max_idle_increment_kb": 13800 },
+        "node": { "max_idle_increment_kb": 19800 },
+        "go": { "max_idle_increment_kb": 9100 },
+        "kotlin": { "max_idle_increment_kb": 20500 },
+        "swift": { "max_idle_increment_kb": 8500 },
+        "android": { "max_idle_pss_increment_kb": 7200 }
+      },
+      "200": {
+        "rust": { "max_idle_increment_kb": 8800 },
+        "cli": { "max_idle_increment_kb": 11500 },
+        "python": { "max_idle_increment_kb": 15000 },
+        "node": { "max_idle_increment_kb": 20500 },
+        "go": { "max_idle_increment_kb": 10200 },
+        "kotlin": { "max_idle_increment_kb": 21200 },
+        "swift": { "max_idle_increment_kb": 9500 },
+        "android": { "max_idle_pss_increment_kb": 9500 }
+      }
+    }
+  }
+}

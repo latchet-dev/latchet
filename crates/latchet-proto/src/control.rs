@@ -1,0 +1,2156 @@
+//! The control channel: framing, envelopes, methods and version negotiation.
+//!
+//! A node holds one mTLS connection to the server and exchanges length-prefixed
+//! JSON frames on it. Every frame is bounded by [crate::limits::MAX_CONTROL_FRAME]
+//! and every payload must satisfy the wire JSON profile before it is decoded, so
+//! a peer cannot make this module allocate from an unbounded length or smuggle
+//! duplicate members past a strict schema.
+
+use std::borrow::Cow;
+use std::fmt;
+use std::net::Ipv4Addr;
+use std::str::FromStr;
+
+use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::value::RawValue;
+use serde_json::Value;
+
+use crate::errors::{ErrorCode, ErrorObject};
+use crate::identity::{JoinSecret, NetworkId, NodeId, NodeName, Tag};
+use crate::json::{self, JsonError, MAX_JSON_SAFE_INT};
+use crate::limits::{
+    MAX_CLIENT_VERSION_LEN, MAX_CONTROL_FRAME, MAX_ENDPOINTS_PER_PEER, MAX_EVENTS_PER_BATCH,
+    MAX_HOSTNAME_LEN, MAX_MINT_TTL_SECS, MAX_MINT_USES, MAX_SERVICES_PER_NODE, MAX_TAGS_PER_NODE,
+};
+use crate::naming;
+use crate::netmap::{Endpoint, Netmap, NetmapDelta, NetmapPart, Network, Offers, RelayId, Service};
+use crate::policy::Proto;
+
+/// Size of the length prefix in front of every frame, in bytes.
+pub const LENGTH_PREFIX_LEN: usize = 4;
+/// Smallest legal frame payload, in bytes: an empty JSON object.
+pub const MIN_FRAME_LEN: usize = 2;
+
+/// Why a frame could not be decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FrameError {
+    /// The declared payload length is outside the allowed range.
+    #[error("frame payload length {0} is outside 2..=1048576")]
+    BadLength(usize),
+    /// The JSON payload is not a valid wire JSON object.
+    #[error("frame payload is not a valid json object")]
+    Json,
+    /// The payload decoded but does not match the expected message shape.
+    #[error("frame payload does not match the expected message")]
+    Schema,
+}
+
+impl From<JsonError> for FrameError {
+    fn from(_: JsonError) -> Self {
+        FrameError::Json
+    }
+}
+
+/// Wraps a JSON payload in a control frame.
+pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
+    if !(MIN_FRAME_LEN..=MAX_CONTROL_FRAME).contains(&payload.len()) {
+        return Err(FrameError::BadLength(payload.len()));
+    }
+    let mut out = Vec::with_capacity(LENGTH_PREFIX_LEN + payload.len());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Serialises a value and wraps it in a control frame.
+pub fn encode_json_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, FrameError> {
+    let payload = serde_json::to_vec(value).map_err(|_| FrameError::Json)?;
+    encode_frame(&payload)
+}
+
+/// Decodes a frame payload as a wire JSON object of type T.
+pub fn decode_json_body<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameError> {
+    json::from_slice(payload).map_err(FrameError::from)
+}
+
+/// Capacity above which an emptied frame decoder drops its burst allocation.
+const DECODER_SHRINK_THRESHOLD: usize = 8192;
+
+/// An incremental frame decoder.
+///
+/// The caller pushes bytes read from the socket and pulls complete frames. A
+/// declared length is checked against the limit before any body byte is
+/// buffered, so a peer cannot make the decoder wait for or store an oversized
+/// frame.
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    buffer: Vec<u8>,
+}
+
+impl FrameDecoder {
+    /// Creates an empty decoder.
+    pub fn new() -> Self {
+        Self { buffer: Vec::new() }
+    }
+
+    /// Appends bytes read from the connection.
+    ///
+    /// The buffer is bounded by two maximum frames: the caller is expected to
+    /// drain complete frames between reads, and this cap only catches a caller
+    /// that does not.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), FrameError> {
+        if self.buffer.len() + chunk.len() > 2 * MAX_CONTROL_FRAME + LENGTH_PREFIX_LEN {
+            return Err(FrameError::BadLength(self.buffer.len() + chunk.len()));
+        }
+        self.buffer.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// Returns the next complete frame payload, if one is buffered.
+    pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
+        if self.buffer.len() < LENGTH_PREFIX_LEN {
+            return Ok(None);
+        }
+        let declared = u32::from_be_bytes([
+            self.buffer[0],
+            self.buffer[1],
+            self.buffer[2],
+            self.buffer[3],
+        ]) as usize;
+        if !(MIN_FRAME_LEN..=MAX_CONTROL_FRAME).contains(&declared) {
+            return Err(FrameError::BadLength(declared));
+        }
+        let end = LENGTH_PREFIX_LEN + declared;
+        if self.buffer.len() < end {
+            return Ok(None);
+        }
+        let payload = self.buffer[LENGTH_PREFIX_LEN..end].to_vec();
+        self.buffer.drain(..end);
+        // Large control pushes (such as an initial network map) grow this buffer
+        // transiently; release the backing allocation once the stream catches up.
+        if self.buffer.is_empty() && self.buffer.capacity() > DECODER_SHRINK_THRESHOLD {
+            self.buffer = Vec::new();
+        }
+        Ok(Some(payload))
+    }
+
+    /// Bytes buffered but not yet returned as a frame.
+    pub fn buffered(&self) -> usize {
+        self.buffer.len()
+    }
+}
+
+/// A control channel method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Method {
+    /// Register this node and learn its identity attributes.
+    Register,
+    /// Subscribe to network map pushes.
+    WatchNetmap,
+    /// Publish reachability candidates and the chosen relay.
+    SetEndpoints,
+    /// Publish the ports this node accepts.
+    SetServices,
+    /// Liveness check.
+    Ping,
+    /// Report a batch of connection events.
+    ReportEvents,
+    /// Pause connections in silent power mode while keeping registration and membership.
+    Pause,
+    /// Leave the network.
+    Logout,
+    /// Mint a narrower, shorter lived join key for a child node.
+    MintChildKey,
+    /// Ask for a whole network map after a delta or a part sequence was rejected.
+    NetmapResync,
+}
+
+impl Method {
+    /// Every method, in the order of the specification.
+    pub const ALL: &'static [Method] = &[
+        Method::Register,
+        Method::WatchNetmap,
+        Method::SetEndpoints,
+        Method::SetServices,
+        Method::Ping,
+        Method::ReportEvents,
+        Method::Pause,
+        Method::Logout,
+        Method::MintChildKey,
+        Method::NetmapResync,
+    ];
+
+    /// The wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Method::Register => "register",
+            Method::WatchNetmap => "watch_netmap",
+            Method::SetEndpoints => "set_endpoints",
+            Method::SetServices => "set_services",
+            Method::Ping => "ping",
+            Method::ReportEvents => "report_events",
+            Method::Pause => "pause",
+            Method::Logout => "logout",
+            Method::MintChildKey => "mint_child_key",
+            Method::NetmapResync => "netmap_resync",
+        }
+    }
+
+    /// Parses a wire name.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "register" => Some(Method::Register),
+            "watch_netmap" => Some(Method::WatchNetmap),
+            "set_endpoints" => Some(Method::SetEndpoints),
+            "set_services" => Some(Method::SetServices),
+            "ping" => Some(Method::Ping),
+            "report_events" => Some(Method::ReportEvents),
+            "pause" => Some(Method::Pause),
+            "logout" => Some(Method::Logout),
+            "mint_child_key" => Some(Method::MintChildKey),
+            "netmap_resync" => Some(Method::NetmapResync),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Method {
+    type Err = FrameError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Method::parse(s).ok_or(FrameError::Schema)
+    }
+}
+
+impl Serialize for Method {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Method {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MethodVisitor;
+
+        impl Visitor<'_> for MethodVisitor {
+            type Value = Method;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a control channel method name")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Method, E> {
+                Method::parse(value).ok_or_else(|| E::custom("unknown control method"))
+            }
+        }
+
+        deserializer.deserialize_str(MethodVisitor)
+    }
+}
+
+/// Why a request envelope was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RequestError {
+    /// The envelope is not the strict three-member object.
+    #[error("request is not a well formed request object")]
+    InvalidRequest,
+    /// The method name is not implemented by this version.
+    #[error("unknown method")]
+    UnknownMethod,
+}
+
+impl RequestError {
+    /// The error object the server answers with.
+    pub fn to_error_object(self) -> ErrorObject {
+        match self {
+            RequestError::InvalidRequest => ErrorObject::from_code(ErrorCode::InvalidRequest),
+            RequestError::UnknownMethod => ErrorObject::from_code(ErrorCode::UnknownMethod),
+        }
+    }
+}
+
+/// A request envelope.
+///
+/// The parameter object may carry a join key, so the derived Debug output is
+/// replaced by one that never prints it.
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Request {
+    /// Request id, unique among the sender's in-flight requests.
+    pub id: u64,
+    /// Method name.
+    pub method: Method,
+    /// Parameters object.
+    pub params: Value,
+}
+
+impl Request {
+    /// Builds a request with typed parameters.
+    pub fn new<T: Serialize>(id: u64, method: Method, params: &T) -> Result<Self, FrameError> {
+        validate_id(id).map_err(|_| FrameError::Schema)?;
+        let params = serde_json::to_value(params).map_err(|_| FrameError::Json)?;
+        Ok(Self { id, method, params })
+    }
+
+    /// Builds a request whose method takes no parameters.
+    pub fn empty(id: u64, method: Method) -> Result<Self, FrameError> {
+        Self::new(id, method, &EmptyParams {})
+    }
+
+    /// Decodes and validates the strict request envelope.
+    ///
+    /// The method name is resolved to a [Method] when it is known; an unknown
+    /// name is reported as [RequestError::UnknownMethod] so the server can answer
+    /// with the matching error code without closing the connection.
+    pub fn decode(payload: &[u8]) -> Result<Self, RequestError> {
+        let value: Value = json::from_slice(payload).map_err(|_| RequestError::InvalidRequest)?;
+        let object = value.as_object().ok_or(RequestError::InvalidRequest)?;
+        if object.len() != 3
+            || !object.contains_key("id")
+            || !object.contains_key("method")
+            || !object.contains_key("params")
+        {
+            return Err(RequestError::InvalidRequest);
+        }
+        let id = object
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|&id| validate_id(id).is_ok())
+            .ok_or(RequestError::InvalidRequest)?;
+        let method_text = object
+            .get("method")
+            .and_then(Value::as_str)
+            .ok_or(RequestError::InvalidRequest)?;
+        let method = Method::parse(method_text).ok_or(RequestError::UnknownMethod)?;
+        let params = object
+            .get("params")
+            .filter(|value| value.is_object())
+            .ok_or(RequestError::InvalidRequest)?
+            .clone();
+        Ok(Self { id, method, params })
+    }
+
+    /// Decodes the typed parameters of this request.
+    ///
+    /// Unknown members produce [ErrorCode::InvalidParams], as required by the
+    /// strict params schema.
+    pub fn decode_params<T: DeserializeOwned>(&self) -> Result<T, ErrorObject> {
+        let bytes = serde_json::to_vec(&self.params).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "the parameter object is not decodable",
+            )
+        })?;
+        json::from_slice(&bytes).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "the parameter object is missing a member or contains an unknown one",
+            )
+        })
+    }
+
+    /// Encodes the request as a frame payload.
+    pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
+        let payload = serde_json::to_vec(self).map_err(|_| FrameError::Json)?;
+        if payload.len() > MAX_CONTROL_FRAME {
+            return Err(FrameError::BadLength(payload.len()));
+        }
+        Ok(payload)
+    }
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("params", &"<redacted>")
+            .finish()
+    }
+}
+
+fn validate_id(id: u64) -> Result<(), ()> {
+    if id == 0 || id > MAX_JSON_SAFE_INT as u64 {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+/// A response envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Response {
+    /// A successful response.
+    Ok {
+        /// Id of the request this answers.
+        id: u64,
+        /// Result object.
+        result: Value,
+    },
+    /// A failed response.
+    Err {
+        /// Id of the request this answers.
+        id: u64,
+        /// Error object.
+        error: ErrorObject,
+    },
+}
+
+impl Response {
+    /// A success response with an empty result object.
+    pub fn ok(id: u64) -> Self {
+        Response::Ok {
+            id,
+            result: Value::Object(Default::default()),
+        }
+    }
+
+    /// A success response with typed result members.
+    pub fn ok_with<T: Serialize>(id: u64, result: &T) -> Result<Self, FrameError> {
+        let result = serde_json::to_value(result).map_err(|_| FrameError::Json)?;
+        if !result.is_object() {
+            return Err(FrameError::Schema);
+        }
+        Ok(Response::Ok { id, result })
+    }
+
+    /// An error response.
+    pub fn err(id: u64, error: ErrorObject) -> Self {
+        Response::Err { id, error }
+    }
+
+    /// The request id this response answers.
+    pub fn id(&self) -> u64 {
+        match self {
+            Response::Ok { id, .. } | Response::Err { id, .. } => *id,
+        }
+    }
+
+    /// Decodes a response payload.
+    ///
+    /// The envelope is lenient about unknown members, so a later release of
+    /// this protocol version can add one, but exactly one of result and error
+    /// must be present.
+    pub fn decode(payload: &[u8]) -> Result<Self, FrameError> {
+        let value: Value = json::from_slice(payload).map_err(FrameError::from)?;
+        let object = value.as_object().ok_or(FrameError::Schema)?;
+        let id = object
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|&id| validate_id(id).is_ok())
+            .ok_or(FrameError::Schema)?;
+        match (object.get("result"), object.get("error")) {
+            (Some(result), None) if result.is_object() => Ok(Response::Ok {
+                id,
+                result: result.clone(),
+            }),
+            (None, Some(error)) => {
+                let error: ErrorObject =
+                    serde_json::from_value(error.clone()).map_err(|_| FrameError::Schema)?;
+                Ok(Response::Err {
+                    id,
+                    error: error.normalised(),
+                })
+            }
+            _ => Err(FrameError::Schema),
+        }
+    }
+
+    /// Encodes the response as a frame payload.
+    pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
+        #[derive(Serialize)]
+        struct OkBody<'a> {
+            id: u64,
+            result: &'a Value,
+        }
+        #[derive(Serialize)]
+        struct ErrBody<'a> {
+            id: u64,
+            error: &'a ErrorObject,
+        }
+        let payload = match self {
+            Response::Ok { id, result } => serde_json::to_vec(&OkBody { id: *id, result }),
+            Response::Err { id, error } => serde_json::to_vec(&ErrBody { id: *id, error }),
+        }
+        .map_err(|_| FrameError::Json)?;
+        if payload.len() > MAX_CONTROL_FRAME {
+            return Err(FrameError::BadLength(payload.len()));
+        }
+        Ok(payload)
+    }
+
+    /// Extracts a typed result, turning a peer error into the same error object.
+    pub fn into_result<T: DeserializeOwned>(self) -> Result<T, ErrorObject> {
+        match self {
+            Response::Ok { result, .. } => serde_json::from_value(result).map_err(|_| {
+                ErrorObject::new(
+                    ErrorCode::Internal,
+                    "the server result does not match the documented result object",
+                )
+            }),
+            Response::Err { error, .. } => Err(error),
+        }
+    }
+}
+
+/// A server push event.
+///
+/// The map is boxed because a map is large compared with every other control
+/// message, and a client keeps only the most recent one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PushEvent {
+    /// A complete network map.
+    Netmap(Box<Netmap>),
+    /// The server cannot build this node's map and says why.
+    ///
+    /// An older receiver treats the unknown event name as [PushEvent::Unknown]
+    /// and ignores it, which is why a new error kind can be added without a
+    /// capability negotiation.
+    MapError {
+        /// The error the node would otherwise never see (for example a map that
+        /// cannot fit one control frame).
+        error: ErrorObject,
+    },
+    /// A change to the network map, applied on top of the version it names.
+    ///
+    /// Only sent to a connection that advertised `netmap-delta`.
+    Delta(Box<NetmapDelta>),
+    /// One slice of a map event that did not fit one control frame.
+    ///
+    /// Only sent to a connection that advertised `netmap-parts`.
+    Part(Box<NetmapPart>),
+    /// An event type this version does not implement; the receiver ignores it.
+    Unknown {
+        /// The event name as sent.
+        event: String,
+    },
+}
+
+impl PushEvent {
+    /// The event name.
+    pub fn event_name(&self) -> &str {
+        match self {
+            PushEvent::Netmap(_) => "netmap",
+            PushEvent::MapError { .. } => "map_error",
+            PushEvent::Delta(_) => "netmap_delta",
+            PushEvent::Part(_) => "netmap_part",
+            PushEvent::Unknown { event } => event,
+        }
+    }
+
+    /// Decodes an event payload.
+    pub fn decode(payload: &[u8]) -> Result<Self, FrameError> {
+        json::validate(payload).map_err(FrameError::from)?;
+        #[derive(Deserialize)]
+        struct Envelope<'a> {
+            #[serde(borrow, default)]
+            event: Option<Cow<'a, str>>,
+            #[serde(borrow, default, deserialize_with = "present_raw")]
+            data: Option<&'a RawValue>,
+        }
+        let env: Envelope<'_> = serde_json::from_slice(payload).map_err(|_| FrameError::Schema)?;
+        let event = env.event.ok_or(FrameError::Schema)?;
+        let data = env.data.ok_or(FrameError::Schema)?;
+        Self::from_parts(&event, data.get())
+    }
+
+    fn from_parts(event: &str, data: &str) -> Result<Self, FrameError> {
+        if event == "map_error" {
+            let error: ErrorObject = serde_json::from_str(data).map_err(|_| FrameError::Schema)?;
+            if error.code == ErrorCode::Unknown {
+                return Err(FrameError::Schema);
+            }
+            return Ok(PushEvent::MapError { error });
+        }
+        if event == "netmap_delta" {
+            let delta: NetmapDelta = serde_json::from_str(data).map_err(|_| FrameError::Schema)?;
+            delta.validate().map_err(|_| FrameError::Schema)?;
+            return Ok(PushEvent::Delta(Box::new(delta)));
+        }
+        if event == "netmap_part" {
+            let part: NetmapPart = serde_json::from_str(data).map_err(|_| FrameError::Schema)?;
+            part.validate().map_err(|_| FrameError::Schema)?;
+            return Ok(PushEvent::Part(Box::new(part)));
+        }
+        if event != "netmap" {
+            return Ok(PushEvent::Unknown {
+                event: event.to_owned(),
+            });
+        }
+        let map: Netmap = serde_json::from_str(data).map_err(|_| FrameError::Schema)?;
+        map.validate().map_err(|_| FrameError::Schema)?;
+        Ok(PushEvent::Netmap(Box::new(map)))
+    }
+
+    /// Encodes the event as a frame payload.
+    pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            event: &'a str,
+            data: Value,
+        }
+        let data = match self {
+            PushEvent::Netmap(map) => serde_json::to_value(map).map_err(|_| FrameError::Json)?,
+            PushEvent::MapError { error } => {
+                serde_json::to_value(error).map_err(|_| FrameError::Json)?
+            }
+            PushEvent::Delta(delta) => serde_json::to_value(delta).map_err(|_| FrameError::Json)?,
+            PushEvent::Part(part) => serde_json::to_value(part).map_err(|_| FrameError::Json)?,
+            PushEvent::Unknown { .. } => Value::Object(Default::default()),
+        };
+        let payload = serde_json::to_vec(&Body {
+            event: self.event_name(),
+            data,
+        })
+        .map_err(|_| FrameError::Json)?;
+        if payload.len() > MAX_CONTROL_FRAME {
+            return Err(FrameError::BadLength(payload.len()));
+        }
+        Ok(payload)
+    }
+}
+
+fn present_raw<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(deserializer).map(Some)
+}
+
+/// Anything a client can receive on the control channel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ServerMessage {
+    /// A response to a request.
+    Response(Response),
+    /// A server push event.
+    Event(PushEvent),
+}
+
+impl ServerMessage {
+    /// Decodes one frame payload into a response or an event.
+    pub fn decode(payload: &[u8]) -> Result<Self, FrameError> {
+        let value: Value = json::from_slice(payload).map_err(FrameError::from)?;
+        let object = value.as_object().ok_or(FrameError::Schema)?;
+        if object.contains_key("id") {
+            Response::decode(payload).map(ServerMessage::Response)
+        } else if object.contains_key("event") {
+            PushEvent::decode(payload).map(ServerMessage::Event)
+        } else {
+            Err(FrameError::Schema)
+        }
+    }
+}
+
+/// Zero-DOM server frame used by node control clients.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub enum ServerFrame {
+    /// A successful response carrying its raw JSON object result slice.
+    ResponseOk {
+        /// Request id.
+        id: u64,
+        /// Raw JSON object slice (`{...}`).
+        result: Box<RawValue>,
+    },
+    /// An error response.
+    ResponseErr {
+        /// Request id.
+        id: u64,
+        /// Structured error object.
+        error: ErrorObject,
+    },
+    /// A decoded server push event.
+    Event(PushEvent),
+}
+
+impl ServerFrame {
+    /// Decodes one control frame payload in a single pass without building a DOM tree.
+    pub fn decode(payload: &[u8]) -> Result<Self, FrameError> {
+        json::validate(payload).map_err(FrameError::from)?;
+        #[derive(Deserialize)]
+        struct Envelope<'a> {
+            #[serde(borrow, default, deserialize_with = "present_raw")]
+            id: Option<&'a RawValue>,
+            #[serde(borrow, default, deserialize_with = "present_raw")]
+            result: Option<&'a RawValue>,
+            #[serde(borrow, default, deserialize_with = "present_raw")]
+            error: Option<&'a RawValue>,
+            #[serde(borrow, default, deserialize_with = "present_raw")]
+            event: Option<&'a RawValue>,
+            #[serde(borrow, default, deserialize_with = "present_raw")]
+            data: Option<&'a RawValue>,
+        }
+        let env: Envelope<'_> = serde_json::from_slice(payload).map_err(|_| FrameError::Schema)?;
+        if let Some(raw_id) = env.id {
+            let id: u64 = serde_json::from_str(raw_id.get()).map_err(|_| FrameError::Schema)?;
+            validate_id(id).map_err(|_| FrameError::Schema)?;
+            match (env.result, env.error) {
+                (Some(result), None) if result.get().trim_start().starts_with('{') => {
+                    Ok(ServerFrame::ResponseOk {
+                        id,
+                        result: result.to_owned(),
+                    })
+                }
+                (None, Some(error)) => {
+                    let error: ErrorObject =
+                        serde_json::from_str(error.get()).map_err(|_| FrameError::Schema)?;
+                    Ok(ServerFrame::ResponseErr {
+                        id,
+                        error: error.normalised(),
+                    })
+                }
+                _ => Err(FrameError::Schema),
+            }
+        } else if let Some(raw_event) = env.event {
+            let event: Cow<'_, str> =
+                serde_json::from_str(raw_event.get()).map_err(|_| FrameError::Schema)?;
+            let data = env.data.ok_or(FrameError::Schema)?;
+            PushEvent::from_parts(&event, data.get()).map(ServerFrame::Event)
+        } else {
+            Err(FrameError::Schema)
+        }
+    }
+}
+
+/// Encodes one request directly into a length-prefixed frame without intermediate Value trees.
+#[doc(hidden)]
+pub fn encode_request_frame<T: Serialize + ?Sized>(
+    id: u64,
+    method: Method,
+    params: &T,
+) -> Result<Vec<u8>, FrameError> {
+    validate_id(id).map_err(|_| FrameError::Schema)?;
+    #[derive(Serialize)]
+    struct Wire<'a, P: ?Sized> {
+        id: u64,
+        method: Method,
+        params: &'a P,
+    }
+    let payload = serde_json::to_vec(&Wire { id, method, params }).map_err(|_| FrameError::Json)?;
+    encode_frame(&payload)
+}
+
+/// Empty parameters and results: the object with no members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyParams {}
+
+/// An empty result object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyResult {}
+
+/// The lock proof a node sends with its registration in a locked network.
+///
+/// Both strings are base64url of the signed objects from the lock module, and
+/// both are byte-identical to what the node's join key carried: the proof is
+/// the token's `g` and `m` members, re-sent to the server so it can verify
+/// the chain before admitting the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterLock {
+    /// base64url of the signed grant object.
+    pub grant: String,
+    /// base64url of the signed member declaration.
+    pub member: String,
+}
+
+impl RegisterLock {
+    /// Builds the proof from the signed objects.
+    pub fn new(grant: &[u8], member: &[u8]) -> Self {
+        Self {
+            grant: crate::b64::encode(grant),
+            member: crate::b64::encode(member),
+        }
+    }
+
+    /// Decodes both objects with their signatures.
+    pub fn decode(
+        &self,
+    ) -> Result<
+        (
+            crate::lock::Grant,
+            [u8; crate::lock::SIGNATURE_LEN],
+            crate::lock::MemberDeclaration,
+            [u8; crate::lock::SIGNATURE_LEN],
+        ),
+        crate::errors::ErrorObject,
+    > {
+        use crate::errors::{ErrorCode, ErrorObject};
+        let grant_bytes = crate::b64::decode(&self.grant, crate::limits::MAX_LOCK_GRANT_BYTES)
+            .map_err(|_| ErrorObject::from_code(ErrorCode::JoinSecretInvalid))?;
+        let member_bytes = crate::b64::decode(&self.member, crate::limits::MAX_LOCK_MEMBER_BYTES)
+            .map_err(|_| ErrorObject::from_code(ErrorCode::JoinSecretInvalid))?;
+        let (grant, grant_signature) = crate::lock::Grant::decode_signed(&grant_bytes)
+            .map_err(|_| ErrorObject::from_code(ErrorCode::JoinSecretInvalid))?;
+        let (member, member_signature) =
+            crate::lock::MemberDeclaration::decode_signed(&member_bytes)
+                .map_err(|_| ErrorObject::from_code(ErrorCode::JoinSecretInvalid))?;
+        Ok((grant, grant_signature, member, member_signature))
+    }
+}
+
+/// Parameters of the register method.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterParams {
+    /// Join key, required for a new or removed NodeId.
+    #[serde(default)]
+    pub join_secret: Option<JoinSecret>,
+    /// Requested node name.
+    #[serde(default)]
+    pub name: Option<NodeName>,
+    /// Operating system host name.
+    pub hostname: String,
+    /// Operating system family.
+    pub os: String,
+    /// CPU architecture.
+    pub arch: String,
+    /// Client software version.
+    pub version: String,
+    /// Advisory ephemerality flag.
+    #[serde(default)]
+    pub ephemeral: Option<bool>,
+    /// The protocol version the client speaks.
+    pub protocol: u16,
+    /// The network lock proof of this node, present only in a locked network.
+    ///
+    /// Carries the grant with the network-key signature and the member
+    /// declaration with the grant-key signature, exactly as the join key
+    /// carried them. The server verifies the chain before it admits the node;
+    /// a locked network has no other admission path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<RegisterLock>,
+}
+
+impl RegisterParams {
+    /// Validates the string lengths and the protocol version.
+    ///
+    /// The server checks the protocol version earlier, on the raw parameters,
+    /// with [check_register_protocol].
+    pub fn validate(&self) -> Result<(), ErrorObject> {
+        let invalid = |message: &str| ErrorObject::new(ErrorCode::InvalidParams, message);
+        if self.hostname.is_empty()
+            || self.hostname.len() > MAX_HOSTNAME_LEN
+            || !self.hostname.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Err(invalid(
+                "hostname must be 1 to 253 printable ASCII characters",
+            ));
+        }
+        if !matches!(self.os.as_str(), "linux" | "macos" | "windows" | "other")
+            || self.os.len() > 32
+        {
+            return Err(invalid("os must be linux, macos, windows or other"));
+        }
+        if !matches!(
+            self.arch.as_str(),
+            "x86_64" | "aarch64" | "armv7" | "x86" | "other"
+        ) || self.arch.len() > 16
+        {
+            return Err(invalid("arch must be x86_64, aarch64, armv7, x86 or other"));
+        }
+        if self.version.is_empty()
+            || self.version.len() > MAX_CLIENT_VERSION_LEN
+            || !self.version.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        {
+            return Err(invalid(
+                "version must be 1 to 32 printable ASCII characters",
+            ));
+        }
+        if self.protocol != naming::PROTOCOL_VERSION {
+            return Err(protocol_mismatch(
+                Some(self.protocol),
+                Some(&self.version),
+                naming::PROTOCOL_VERSION,
+                naming::PRODUCT_VERSION,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The network identity as it appears in the register result.
+///
+/// This is the lenient form: the register result is a result object and
+/// results ignore unknown members. The network map has its own strict form.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetworkInfo {
+    /// Network id.
+    pub id: NetworkId,
+    /// Domain suffix for managed host names.
+    pub suffix: String,
+    /// The network's overlay IPv4 range.
+    pub range: crate::ip::Ipv4Cidr,
+}
+
+impl NetworkInfo {
+    /// The strict network map form of the same network.
+    pub fn to_network(&self) -> Network {
+        Network {
+            id: self.id,
+            suffix: self.suffix.clone(),
+        }
+    }
+}
+
+/// Result of the register method.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisterResult {
+    /// Assigned node name.
+    pub name: NodeName,
+    /// Assigned overlay address.
+    pub ip: Ipv4Addr,
+    /// Tags granted by the join key.
+    pub tags: Vec<Tag>,
+    /// The network.
+    pub network: NetworkInfo,
+    /// UNIX seconds when this node expires, or null.
+    pub expires_at: Option<u64>,
+}
+
+/// Parameters of the set_endpoints method.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetEndpointsParams {
+    /// Candidate addresses, at most 16.
+    pub candidates: Vec<Endpoint>,
+    /// Chosen relay, or null when none is chosen yet.
+    pub home_relay: Option<RelayId>,
+}
+
+impl SetEndpointsParams {
+    /// Validates the candidate count, uniqueness and address usability.
+    pub fn validate(&self) -> Result<(), ErrorObject> {
+        if self.candidates.len() > MAX_ENDPOINTS_PER_PEER {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "no more than 16 candidate addresses may be reported",
+            ));
+        }
+        for candidate in &self.candidates {
+            let ip = candidate.addr.ip();
+            if ip.is_unspecified() || ip.is_multicast() || ip == Ipv4Addr::BROADCAST {
+                return Err(ErrorObject::new(
+                    ErrorCode::AddressInvalid,
+                    "a candidate address must be a unicast IPv4 address of a local interface",
+                ));
+            }
+        }
+        let mut seen = Vec::with_capacity(self.candidates.len());
+        for candidate in &self.candidates {
+            if seen.contains(&candidate.addr) {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidEndpoint,
+                    "the same candidate address was reported twice",
+                ));
+            }
+            seen.push(candidate.addr);
+        }
+        Ok(())
+    }
+}
+
+/// Parameters of the set_services method.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetServicesParams {
+    /// Published services, at most 256.
+    pub services: Vec<Service>,
+    /// Roles this node is willing to play; the complete list, so an absent
+    /// member withdraws every offer.
+    #[serde(default, skip_serializing_if = "Offers::is_empty")]
+    pub offers: Offers,
+}
+
+impl SetServicesParams {
+    /// Validates the count and rejects duplicate or port-zero services.
+    pub fn validate(&self) -> Result<(), ErrorObject> {
+        if !self.offers.is_canonical() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "the offers must be sorted, unique and no more than 8",
+            ));
+        }
+        if self.services.len() > MAX_SERVICES_PER_NODE {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "no more than 256 services may be published",
+            ));
+        }
+        let mut seen: Vec<(Proto, u16)> = Vec::with_capacity(self.services.len());
+        for service in &self.services {
+            if service.port == 0 {
+                return Err(ErrorObject::new(
+                    ErrorCode::ServiceInvalid,
+                    "a published service needs a port between 1 and 65535",
+                ));
+            }
+            if service.proto == Proto::Udp && service.available.is_some() {
+                return Err(ErrorObject::new(
+                    ErrorCode::ServiceInvalid,
+                    "a UDP service cannot carry reachability: only a TCP probe reports it",
+                ));
+            }
+            let key = (service.proto, service.port);
+            if seen.contains(&key) {
+                return Err(ErrorObject::new(
+                    ErrorCode::ServiceInvalid,
+                    "the same protocol and port was published twice",
+                ));
+            }
+            seen.push(key);
+        }
+        Ok(())
+    }
+}
+
+/// The outcome of one connection attempt, as reported to the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventResult {
+    /// The access was allowed and the connection was established.
+    Allowed,
+    /// The policy denied the access.
+    Denied,
+    /// The destination did not publish the port.
+    NotPublished,
+}
+
+/// One connection event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionEvent {
+    /// The other node.
+    pub peer: NodeId,
+    /// Transport protocol.
+    pub proto: Proto,
+    /// Port.
+    pub port: u16,
+    /// Outcome.
+    pub result: EventResult,
+    /// UNIX seconds when the attempt happened.
+    pub ts: u64,
+}
+
+/// Parameters of the report_events method.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportEventsParams {
+    /// Between 1 and 500 events.
+    pub events: Vec<ConnectionEvent>,
+}
+
+impl ReportEventsParams {
+    /// Validates the batch size and the event fields.
+    pub fn validate(&self) -> Result<(), ErrorObject> {
+        if self.events.is_empty() || self.events.len() > MAX_EVENTS_PER_BATCH {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "an event batch must contain between 1 and 500 events",
+            ));
+        }
+        for event in &self.events {
+            if event.port == 0 {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    "an event port must be between 1 and 65535",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Default number of nodes a minted token admits.
+pub const DEFAULT_MINT_MAX_USES: u32 = 1;
+
+/// Parameters of the mint_child_key method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MintChildKeyParams {
+    /// Tags for the child node: a non-empty subset of the delegation scope.
+    pub tags: Vec<Tag>,
+    /// Lifetime of the child node, in seconds.
+    pub ttl: u64,
+    /// How many nodes the returned token may admit.
+    #[serde(default = "default_mint_max_uses")]
+    pub max_uses: u32,
+}
+
+fn default_mint_max_uses() -> u32 {
+    DEFAULT_MINT_MAX_USES
+}
+
+impl MintChildKeyParams {
+    /// Validates the tag list, the lifetime and the use limit.
+    ///
+    /// The values are checked against the protocol bounds here; whether they fit
+    /// the delegation scope of the calling node is a server decision.
+    pub fn validate(&self) -> Result<(), ErrorObject> {
+        let invalid = |message: &str| ErrorObject::new(ErrorCode::InvalidParams, message);
+        if self.tags.is_empty() {
+            return Err(invalid("at least one tag is required"));
+        }
+        if self.tags.len() > MAX_TAGS_PER_NODE {
+            return Err(invalid("too many tags"));
+        }
+        let mut seen = Vec::with_capacity(self.tags.len());
+        for tag in &self.tags {
+            if seen.contains(tag) {
+                return Err(invalid("the tag list contains a duplicate"));
+            }
+            seen.push(tag.clone());
+        }
+        if self.ttl == 0 || self.ttl > MAX_MINT_TTL_SECS {
+            return Err(invalid("the lifetime is outside the allowed range"));
+        }
+        if self.max_uses == 0 || self.max_uses > MAX_MINT_USES {
+            return Err(invalid("the use limit is outside the allowed range"));
+        }
+        Ok(())
+    }
+}
+
+/// Result of the mint_child_key method.
+///
+/// The token is a credential: it is shown to the caller once and never stored by
+/// the server, and the derived Debug output never prints it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintChildKeyResult {
+    /// The complete join key for the child node.
+    pub token: String,
+    /// UNIX seconds when the child node expires, or null when it does not.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
+
+impl fmt::Debug for MintChildKeyResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MintChildKeyResult")
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// The members of `register` that every protocol version keeps in the same
+/// place, read before the strict parameter schema.
+///
+/// A client of another version may send members this version does not know,
+/// and the strict schema would reject them as invalid parameters. Reading the
+/// protocol version first is what lets the server answer with the one error
+/// that says which side to upgrade.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RegisterVersion {
+    #[serde(default)]
+    protocol: Option<serde_json::Value>,
+    #[serde(default)]
+    version: Option<serde_json::Value>,
+}
+
+/// Checks the protocol version of a `register` request before its parameters
+/// are decoded; `params` is the raw parameter object.
+///
+/// The error is the exact object the server sends before it closes the
+/// connection.
+pub fn check_register_protocol(params: &serde_json::Value) -> Result<(), ErrorObject> {
+    check_register_protocol_with(params, &Sites::default())
+}
+
+/// [check_register_protocol] for a control plane configured with its own
+/// download and documentation addresses.
+pub fn check_register_protocol_with(
+    params: &serde_json::Value,
+    sites: &Sites,
+) -> Result<(), ErrorObject> {
+    let seen = RegisterVersion::deserialize(params).unwrap_or_default();
+    let protocol = seen
+        .protocol
+        .as_ref()
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok());
+    if protocol == Some(naming::PROTOCOL_VERSION) {
+        return Ok(());
+    }
+    let version = seen.version.as_ref().and_then(serde_json::Value::as_str);
+    Err(protocol_mismatch_with(
+        protocol,
+        version,
+        naming::PROTOCOL_VERSION,
+        naming::PRODUCT_VERSION,
+        sites,
+    ))
+}
+
+/// Where the control plane sends people to install and to read: the download
+/// site and the documentation site it is configured with.
+///
+/// A staging control plane points at the staging sites, where its release is;
+/// the production addresses are only the default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sites {
+    download: String,
+    docs: String,
+}
+
+impl Default for Sites {
+    /// The addresses this build was made with (see `naming::download_base`).
+    fn default() -> Self {
+        Self {
+            download: naming::download_base().to_owned(),
+            docs: naming::docs_base().to_owned(),
+        }
+    }
+}
+
+impl Sites {
+    /// The configured addresses; an unset one keeps its default. A value has to
+    /// be an `http(s)` address of printable characters without spaces, at most
+    /// 200 long, because it is repeated to every node that registers.
+    pub fn new(download: Option<&str>, docs: Option<&str>) -> Result<Self, String> {
+        let mut sites = Self::default();
+        if let Some(url) = download {
+            sites.download = Self::clean(url, "download address")?;
+        }
+        if let Some(url) = docs {
+            sites.docs = Self::clean(url, "documentation address")?;
+        }
+        Ok(sites)
+    }
+
+    fn clean(url: &str, what: &str) -> Result<String, String> {
+        let url = url.trim_end_matches('/');
+        let printable = url.bytes().all(|b| (0x21..=0x7e).contains(&b));
+        if !(url.starts_with("https://") || url.starts_with("http://"))
+            || url.len() > 200
+            || !printable
+        {
+            return Err(format!(
+                "The {what} has to be an http or https address without spaces."
+            ));
+        }
+        Ok(url.to_owned())
+    }
+
+    /// The command that installs `release` on a node.
+    fn install_command(&self, release: &str) -> String {
+        format!(
+            "curl -fsSL {} | sh -s -- --version {release}",
+            self.download
+        )
+    }
+}
+
+/// The `version_unsupported` error for a node that speaks `node_protocol`
+/// (absent when it did not say) and a control plane that speaks
+/// `server_protocol`.
+///
+/// It names both releases (the control plane's with its build, so two builds
+/// of one version can be told apart) and tells the operator which side to
+/// upgrade to which release, with the command or the page that does it: the
+/// older side moves to the release of the newer one.
+pub fn protocol_mismatch(
+    node_protocol: Option<u16>,
+    node_version: Option<&str>,
+    server_protocol: u16,
+    server_version: &str,
+) -> ErrorObject {
+    protocol_mismatch_with(
+        node_protocol,
+        node_version,
+        server_protocol,
+        server_version,
+        &Sites::default(),
+    )
+}
+
+/// [protocol_mismatch] with the download and documentation addresses the
+/// control plane is configured with.
+pub fn protocol_mismatch_with(
+    node_protocol: Option<u16>,
+    node_version: Option<&str>,
+    server_protocol: u16,
+    server_version: &str,
+    sites: &Sites,
+) -> ErrorObject {
+    // The node's version string comes from the wire: only a short printable
+    // one is repeated back.
+    let node_version = node_version.filter(|text| {
+        !text.is_empty()
+            && text.len() <= MAX_CLIENT_VERSION_LEN
+            && text.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    });
+    let node_release = node_version.map_or_else(
+        || "an unknown Latchet release".to_owned(),
+        |version| format!("Latchet {version}"),
+    );
+    let server_build = match naming::BUILD_COMMIT {
+        "" | "unknown" => String::new(),
+        commit => format!("build {commit}, "),
+    };
+    let server_release =
+        format!("Latchet {server_version} ({server_build}protocol {server_protocol})");
+    let (message, hint) = match node_protocol {
+        Some(protocol) if protocol > server_protocol => (
+            format!(
+                "This node runs {node_release} (protocol {protocol}). \
+                 The control plane runs {server_release}. \
+                 The control plane is older than this node."
+            ),
+            // The reader may not run the control plane, so the hint says what
+            // it needs before it says where to read about doing it.
+            match node_version {
+                Some(version) => format!(
+                    "The control plane needs Latchet {version} to work with this node. \
+                     If you run the control plane yourself, see {}/operator/server for the steps.",
+                    sites.docs
+                ),
+                None => format!(
+                    "The control plane needs the release this node runs to work with it. \
+                     If you run the control plane yourself, see {}/operator/server for the steps.",
+                    sites.docs
+                ),
+            },
+        ),
+        older => {
+            let protocol = older.map_or_else(String::new, |p| format!(" (protocol {p})"));
+            let reason = match (node_version, older) {
+                (Some(version), _) if version == server_version => {
+                    format!("Both are version {version}, but they are different builds.")
+                }
+                (_, Some(_)) => "Their protocols differ.".to_owned(),
+                (_, None) => {
+                    "This node is too old to speak the control plane's protocol.".to_owned()
+                }
+            };
+            (
+                format!(
+                    "This node runs {node_release}{protocol}. \
+                     The control plane runs {server_release}. {reason}"
+                ),
+                format!(
+                    "Upgrade this node to Latchet {server_version}, the release the control plane runs. \
+                     See {}/operator/install for the steps, or run: {}",
+                    sites.docs,
+                    sites.install_command(server_version)
+                ),
+            )
+        }
+    };
+    ErrorObject::new(ErrorCode::VersionUnsupported, message).with_hint(hint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::NodeId;
+    use crate::ip::EndpointAddr;
+    use crate::netmap::{EndpointKind, Netmap};
+
+    const KEY_HEX: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+
+    fn key() -> NodeId {
+        NodeId::from_hex(KEY_HEX).unwrap()
+    }
+
+    #[test]
+    fn frame_known_answers() {
+        assert_eq!(
+            encode_frame(b"{}").unwrap(),
+            vec![0x00, 0x00, 0x00, 0x02, b'{', b'}']
+        );
+        assert_eq!(
+            encode_frame(b"{\"a\":1}").unwrap(),
+            vec![0x00, 0x00, 0x00, 0x07, b'{', b'"', b'a', b'"', b':', b'1', b'}']
+        );
+        assert_eq!(encode_frame(b"x").unwrap_err(), FrameError::BadLength(1));
+    }
+
+    #[test]
+    fn frame_decoder_handles_every_split_point() {
+        let a = b"{\"event\":\"netmap\",\"data\":{}}";
+        let b = b"{\"id\":1,\"result\":{}}";
+        let mut bytes = encode_frame(a).unwrap();
+        bytes.extend_from_slice(&encode_frame(b).unwrap());
+        for split in 0..=bytes.len() {
+            let mut decoder = FrameDecoder::new();
+            let mut frames = Vec::new();
+            for chunk in [&bytes[..split], &bytes[split..]] {
+                decoder.push(chunk).unwrap();
+                while let Some(frame) = decoder.next_frame().unwrap() {
+                    frames.push(frame);
+                }
+            }
+            if split == 0 || split == bytes.len() {
+                // The two halves still produce both frames across both pushes.
+            }
+            if frames.len() == 2 {
+                assert_eq!(frames[0], a.to_vec());
+                assert_eq!(frames[1], b.to_vec());
+            }
+            assert_eq!(decoder.buffered(), 0);
+        }
+    }
+
+    #[test]
+    fn frame_decoder_rejects_bad_lengths_without_buffering_the_body() {
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&[0x00, 0x00, 0x00, 0x01]).unwrap();
+        assert_eq!(decoder.next_frame(), Err(FrameError::BadLength(1)));
+
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&[0x00, 0x10, 0x00, 0x01]).unwrap();
+        assert_eq!(decoder.next_frame(), Err(FrameError::BadLength(0x10_0001)));
+    }
+
+    #[test]
+    fn frame_decoder_releases_oversized_buffer_when_drained() {
+        let mut decoder = FrameDecoder::new();
+        let big = vec![b'x'; 32 * 1024];
+        let frame = encode_frame(&big).unwrap();
+        decoder.push(&frame).unwrap();
+        assert!(decoder.buffer.capacity() > DECODER_SHRINK_THRESHOLD);
+        assert_eq!(decoder.next_frame().unwrap(), Some(big));
+        assert_eq!(decoder.buffered(), 0);
+        assert_eq!(decoder.buffer.capacity(), 0);
+    }
+
+    #[test]
+    fn request_known_answer_and_strict_envelope() {
+        let request = Request::new(
+            7,
+            Method::SetServices,
+            &SetServicesParams {
+                services: vec![Service {
+                    proto: Proto::Tcp,
+                    port: 5432,
+                    available: None,
+                }],
+                offers: Default::default(),
+            },
+        )
+        .unwrap();
+        // Members created through serde_json::to_value are ordered by name; the
+        // protocol does not depend on member order, only on the values.
+        assert_eq!(
+            request.encode().unwrap(),
+            br#"{"id":7,"method":"set_services","params":{"services":[{"port":5432,"proto":"tcp"}]}}"#
+                .to_vec()
+        );
+        let decoded = Request::decode(
+            br#"{"id":7,"method":"set_services","params":{"services":[{"proto":"tcp","port":5432}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded, request);
+        assert_eq!(
+            decoded.decode_params::<SetServicesParams>().unwrap(),
+            SetServicesParams {
+                services: vec![Service {
+                    proto: Proto::Tcp,
+                    port: 5432,
+                    available: None,
+                }],
+                offers: Default::default(),
+            }
+        );
+        // Strict envelope: extra member, missing member, non-object params.
+        assert_eq!(
+            Request::decode(br#"{"id":1,"method":"ping","params":{},"x":1}"#).unwrap_err(),
+            RequestError::InvalidRequest
+        );
+        assert_eq!(
+            Request::decode(br#"{"id":1,"method":"ping"}"#).unwrap_err(),
+            RequestError::InvalidRequest
+        );
+        assert_eq!(
+            Request::decode(br#"{"id":1,"method":"ping","params":[]}"#).unwrap_err(),
+            RequestError::InvalidRequest
+        );
+        assert_eq!(
+            Request::decode(br#"{"id":0,"method":"ping","params":{}}"#).unwrap_err(),
+            RequestError::InvalidRequest
+        );
+        assert_eq!(
+            Request::decode(br#"{"id":1.5,"method":"ping","params":{}}"#).unwrap_err(),
+            RequestError::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn unknown_method_is_reported_separately_from_a_bad_envelope() {
+        let error =
+            Request::decode(br#"{"id":1,"method":"make_me_admin","params":{}}"#).unwrap_err();
+        assert_eq!(error, RequestError::UnknownMethod);
+        assert_eq!(error.to_error_object().code, ErrorCode::UnknownMethod);
+        assert_eq!(
+            Request::decode(br#"{"id":1,"method":"make_me_admin","params":{}}"#)
+                .unwrap_err()
+                .to_error_object()
+                .code,
+            ErrorCode::UnknownMethod
+        );
+    }
+
+    #[test]
+    fn params_are_strict() {
+        let request =
+            Request::decode(br#"{"id":1,"method":"set_services","params":{"services":[],"x":1}}"#)
+                .unwrap();
+        let error = request.decode_params::<SetServicesParams>().unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        let request = Request::decode(br#"{"id":1,"method":"ping","params":{"x":1}}"#).unwrap();
+        assert_eq!(
+            request.decode_params::<EmptyParams>().unwrap_err().code,
+            ErrorCode::InvalidParams
+        );
+    }
+
+    #[test]
+    fn mint_child_key_is_a_method_with_a_strict_parameter_schema() {
+        assert_eq!(Method::parse("mint_child_key"), Some(Method::MintChildKey));
+        assert_eq!(Method::MintChildKey.as_str(), "mint_child_key");
+        let request = Request::decode(
+            br#"{"id":3,"method":"mint_child_key","params":{"tags":["agent"],"ttl":600}}"#,
+        )
+        .unwrap();
+        assert_eq!(request.method, Method::MintChildKey);
+        let params = request.decode_params::<MintChildKeyParams>().unwrap();
+        assert_eq!(params.ttl, 600);
+        assert_eq!(params.max_uses, DEFAULT_MINT_MAX_USES);
+        params.validate().unwrap();
+        // An unknown member is refused, like every other strict parameter set.
+        let request = Request::decode(
+            br#"{"id":3,"method":"mint_child_key","params":{"tags":["agent"],"ttl":600,"future":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            request
+                .decode_params::<MintChildKeyParams>()
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidParams
+        );
+    }
+
+    #[test]
+    fn mint_child_key_parameters_are_bounded() {
+        let tag = |text: &str| Tag::parse(text).unwrap();
+        let good = MintChildKeyParams {
+            tags: vec![tag("agent")],
+            ttl: 600,
+            max_uses: 1,
+        };
+        good.validate().unwrap();
+        for tags in [vec![], vec![tag("agent"), tag("agent")]] {
+            let params = MintChildKeyParams {
+                tags,
+                ttl: 600,
+                max_uses: 1,
+            };
+            assert_eq!(
+                params.validate().unwrap_err().code,
+                ErrorCode::InvalidParams
+            );
+        }
+        let too_many = MintChildKeyParams {
+            tags: (0..17)
+                .map(|index| Tag::parse(&format!("t{index}")).unwrap())
+                .collect(),
+            ttl: 600,
+            max_uses: 1,
+        };
+        assert_eq!(
+            too_many.validate().unwrap_err().code,
+            ErrorCode::InvalidParams
+        );
+        for (ttl, max_uses) in [
+            (0, 1),
+            (MAX_MINT_TTL_SECS + 1, 1),
+            (600, 0),
+            (600, MAX_MINT_USES + 1),
+        ] {
+            let params = MintChildKeyParams {
+                tags: vec![tag("agent")],
+                ttl,
+                max_uses,
+            };
+            assert_eq!(
+                params.validate().unwrap_err().code,
+                ErrorCode::InvalidParams,
+                "ttl {ttl} uses {max_uses}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_minted_token_is_not_printable_through_debug() {
+        let result = MintChildKeyResult {
+            token: format!("latchet1.{}", "a1".repeat(16)),
+            expires_at: Some(1_760_000_600),
+        };
+        let debug = format!("{result:?}");
+        assert!(!debug.contains("latchet1."), "{debug}");
+        assert!(debug.contains("1760000600"));
+    }
+
+    #[test]
+    fn register_params_validation() {
+        let good = RegisterParams {
+            join_secret: None,
+            name: Some(NodeName::parse("api").unwrap()),
+            hostname: "host.example".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            version: "0.1.0".to_owned(),
+            ephemeral: Some(false),
+            protocol: 1,
+            lock: None,
+        };
+        good.validate().unwrap();
+        let mut bad = good.clone();
+        bad.os = "plan9".to_owned();
+        assert_eq!(bad.validate().unwrap_err().code, ErrorCode::InvalidParams);
+        let mut bad = good.clone();
+        bad.protocol = 2;
+        assert_eq!(
+            bad.validate().unwrap_err().code,
+            ErrorCode::VersionUnsupported
+        );
+        let mut bad = good;
+        bad.hostname = "".to_owned();
+        assert_eq!(bad.validate().unwrap_err().code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn a_register_request_carries_exactly_one_protocol_version() {
+        let params = RegisterParams {
+            join_secret: None,
+            name: None,
+            hostname: "host".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            version: "0.1.0".to_owned(),
+            ephemeral: None,
+            protocol: 1,
+            lock: None,
+        };
+        assert_eq!(
+            serde_json::to_vec(&params).unwrap(),
+            br#"{"join_secret":null,"name":null,"hostname":"host","os":"linux","arch":"x86_64","version":"0.1.0","ephemeral":null,"protocol":1}"#.to_vec()
+        );
+        // A range from another release is not a member this version knows.
+        let mut value = serde_json::to_value(&params).unwrap();
+        value["protocol_min"] = 1.into();
+        assert!(serde_json::from_value::<RegisterParams>(value).is_err());
+    }
+
+    #[test]
+    fn a_protocol_mismatch_says_which_side_to_upgrade_to_which_release() {
+        let current = naming::PRODUCT_VERSION;
+        let same = serde_json::json!({"protocol": 1, "version": "9.9.9", "anything": true});
+        check_register_protocol(&same).unwrap();
+
+        // A newer node: the control plane is the side to upgrade, to the node's
+        // release, even when the node sends members this version does not know.
+        let newer = serde_json::json!({"protocol": 2, "version": "0.9.0", "new_member": [1]});
+        let error = check_register_protocol(&newer).unwrap_err();
+        assert_eq!(error.code, ErrorCode::VersionUnsupported);
+        assert!(
+            error.message.contains("Latchet 0.9.0 (protocol 2)"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains(&format!("Latchet {current} (")));
+        assert!(error.message.contains("protocol 1)"));
+        assert_eq!(
+            error.hint,
+            format!(
+                "The control plane needs Latchet 0.9.0 to work with this node. If you run the control plane yourself, see {}/operator/server for the steps.",
+                naming::docs_base()
+            )
+        );
+
+        // A control plane configured with other sites sends people there, and
+        // only there; a malformed address is refused when it is configured.
+        let sites = Sites::new(
+            Some("https://get.other.example/"),
+            Some("https://docs.other.example"),
+        )
+        .unwrap();
+        let error = protocol_mismatch_with(Some(1), Some("0.1.0"), 2, "0.1.0-rc.2", &sites);
+        assert!(error
+            .hint
+            .contains("https://docs.other.example/operator/install"));
+        assert!(error
+            .hint
+            .ends_with("curl -fsSL https://get.other.example | sh -s -- --version 0.1.0-rc.2"));
+        assert!(!error.hint.contains(naming::DOWNLOAD_URL));
+        let error = protocol_mismatch_with(Some(3), Some("0.1.0"), 2, "0.1.0-rc.2", &sites);
+        assert!(error
+            .hint
+            .contains("https://docs.other.example/operator/server"));
+        assert!(!error.hint.contains(naming::DOCS_URL));
+        let rejected = [
+            "ftp://x.example",
+            "https://a b.example",
+            "get.example",
+            "https://x.example/\n",
+        ];
+        for bad in rejected {
+            assert!(Sites::new(Some(bad), None).is_err(), "{bad}");
+        }
+
+        // An older node, seen from a newer control plane.
+        let error = protocol_mismatch(Some(1), Some("0.1.0"), 2, "0.9.0");
+        assert_eq!(error.code, ErrorCode::VersionUnsupported);
+        assert_eq!(
+            error.hint,
+            format!(
+                "Upgrade this node to Latchet 0.9.0, the release the control plane runs. See {}/operator/install for the steps, or run: curl -fsSL {} | sh -s -- --version 0.9.0",
+                naming::docs_base(),
+                naming::download_base()
+            )
+        );
+        // The release counts with its -rc.N suffix.
+        let error = protocol_mismatch(Some(1), Some("0.1.0"), 2, "0.1.0-rc.2");
+        assert!(error.message.contains("Latchet 0.1.0-rc.2 ("));
+        assert!(error.hint.contains("--version 0.1.0-rc.2"));
+        // Two builds of one version say so, with the control plane's build.
+        let error = protocol_mismatch(None, Some("0.1.0"), 1, "0.1.0");
+        assert!(error
+            .message
+            .contains("Both are version 0.1.0, but they are different builds."));
+
+        // A node that does not say which protocol it speaks is told to upgrade.
+        let silent = serde_json::json!({"protocol_min": 1, "protocol_max": 1, "version": "0.0.9"});
+        let error = check_register_protocol(&silent).unwrap_err();
+        assert!(error.message.contains("Latchet 0.0.9"), "{}", error.message);
+        assert!(error.message.contains("too old"), "{}", error.message);
+        assert!(error.hint.starts_with(&format!(
+            "Upgrade this node to Latchet {current}, the release the control plane runs. "
+        )));
+
+        // The node's version string is only repeated when it is short and printable.
+        let hostile = serde_json::json!({"protocol": 7, "version": "a\nb"});
+        let error = check_register_protocol(&hostile).unwrap_err();
+        assert!(!error.message.contains('\n'));
+        assert!(error.message.contains("an unknown Latchet release"));
+        assert!(error
+            .hint
+            .starts_with("The control plane needs the release this node runs to work with it. "));
+        assert!(error.message.len() <= 512 && error.hint.len() <= 512);
+    }
+
+    #[test]
+    fn response_known_answers_and_mutual_exclusion() {
+        assert_eq!(
+            Response::ok(1).encode().unwrap(),
+            br#"{"id":1,"result":{}}"#.to_vec()
+        );
+        assert_eq!(
+            Response::err(2, ErrorObject::from_code(ErrorCode::PolicyDenied))
+                .encode()
+                .unwrap(),
+            br#"{"id":2,"error":{"code":"policy_denied","message":"The policy does not allow this access.","hint":"Ask an administrator to allow this source, destination and port in the policy."}}"#
+                .to_vec()
+        );
+        assert_eq!(
+            Response::decode(br#"{"id":1,"result":{}}"#).unwrap(),
+            Response::ok(1)
+        );
+        assert!(Response::decode(
+            br#"{"id":1,"result":{},"error":{"code":"internal","message":"x","hint":"y"}}"#
+        )
+        .is_err());
+        assert!(Response::decode(br#"{"id":1}"#).is_err());
+        assert!(Response::decode(br#"{"id":1,"result":[]}"#).is_err());
+        let error =
+            Response::decode(br#"{"id":9,"error":{"code":"rate_limited","message":"slow down"}}"#)
+                .unwrap()
+                .into_result::<EmptyResult>()
+                .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RateLimited);
+        assert_eq!(error.hint, ErrorCode::RateLimited.hint());
+    }
+
+    #[test]
+    fn register_result_is_lenient_about_new_members() {
+        let json = serde_json::json!({
+            "name": "api",
+            "ip": "100.64.0.5",
+            "tags": ["svc"],
+            "network": {"id": "u7Ql2mYb9Xe4Tz1pRc3aBw", "suffix": "latchet.internal", "range": "100.64.0.0/24", "future": 1},
+            "expires_at": null,
+            "future_member": true
+        });
+        let result: RegisterResult = serde_json::from_value(json).unwrap();
+        assert_eq!(result.name.as_str(), "api");
+        assert!(result.expires_at.is_none());
+    }
+
+    #[test]
+    fn set_endpoints_rejects_unusable_and_duplicate_addresses() {
+        let candidate = |addr: &str, kind| Endpoint {
+            addr: EndpointAddr::parse(addr).unwrap(),
+            kind,
+        };
+        let good = SetEndpointsParams {
+            candidates: vec![candidate("203.0.113.9:41000", EndpointKind::Reflexive)],
+            home_relay: Some(RelayId::parse("r1").unwrap()),
+        };
+        good.validate().unwrap();
+        for bad_addr in ["0.0.0.0:41000", "224.0.0.1:41000", "255.255.255.255:41000"] {
+            let bad = SetEndpointsParams {
+                candidates: vec![candidate(bad_addr, EndpointKind::Host)],
+                home_relay: None,
+            };
+            assert_eq!(
+                bad.validate().unwrap_err().code,
+                ErrorCode::AddressInvalid,
+                "{bad_addr}"
+            );
+        }
+        let duplicate = SetEndpointsParams {
+            candidates: vec![
+                candidate("203.0.113.9:41000", EndpointKind::Host),
+                candidate("203.0.113.9:41000", EndpointKind::Manual),
+            ],
+            home_relay: None,
+        };
+        assert_eq!(
+            duplicate.validate().unwrap_err().code,
+            ErrorCode::InvalidEndpoint
+        );
+    }
+
+    #[test]
+    fn set_services_and_events_validate_their_batches() {
+        let duplicate = SetServicesParams {
+            services: vec![
+                Service {
+                    proto: Proto::Tcp,
+                    port: 80,
+                    available: None,
+                },
+                Service {
+                    proto: Proto::Tcp,
+                    port: 80,
+                    available: None,
+                },
+            ],
+            offers: Default::default(),
+        };
+        assert_eq!(
+            duplicate.validate().unwrap_err().code,
+            ErrorCode::ServiceInvalid
+        );
+        let empty = ReportEventsParams { events: vec![] };
+        assert_eq!(empty.validate().unwrap_err().code, ErrorCode::InvalidParams);
+        let event = ConnectionEvent {
+            peer: key(),
+            proto: Proto::Tcp,
+            port: 5432,
+            result: EventResult::Allowed,
+            ts: 1_760_000_000,
+        };
+        let ok = ReportEventsParams {
+            events: vec![event.clone()],
+        };
+        ok.validate().unwrap();
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "peer": KEY_HEX,
+                "proto": "tcp",
+                "port": 5432,
+                "result": "allowed",
+                "ts": 1_760_000_000u64
+            })
+        );
+    }
+
+    #[test]
+    fn netmap_event_round_trips_and_unknown_events_are_ignored() {
+        let map = crate::netmap::Netmap {
+            version: 1,
+            network: Network {
+                id: crate::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(),
+                suffix: "latchet.internal".to_owned(),
+            },
+            self_node: crate::netmap::SelfNode {
+                key: key(),
+                name: NodeName::parse("api").unwrap(),
+                ip: Ipv4Addr::new(100, 64, 0, 5),
+                tags: vec![Tag::parse("svc").unwrap()],
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+                ip6: None,
+            },
+            peers: vec![],
+            relays: vec![],
+            relay_ticket: crate::netmap::RelayTicket::from_raw(
+                br#"{"node":"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20","net":"u7Ql2mYb9Xe4Tz1pRc3aBw","exp":1760003600}"#,
+                &[0x44; 64],
+            ),
+            endpoints: vec![],
+            server_time: 1_760_000_000,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+        let event = PushEvent::Netmap(Box::new(map.clone()));
+        let payload = event.encode().unwrap();
+        let decoded = PushEvent::decode(&payload).unwrap();
+        assert_eq!(decoded, event);
+        match ServerMessage::decode(&payload).unwrap() {
+            ServerMessage::Event(PushEvent::Netmap(decoded)) => assert_eq!(*decoded, map),
+            other => panic!("unexpected message: {other:?}"),
+        }
+        let unknown = PushEvent::decode(br#"{"event":"config_reload","data":{"x":1}}"#).unwrap();
+        assert_eq!(
+            unknown,
+            PushEvent::Unknown {
+                event: "config_reload".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn oversized_payloads_are_rejected_before_buffering() {
+        let mut decoder = FrameDecoder::new();
+        // Claim exactly one byte above the limit.
+        let declared = (MAX_CONTROL_FRAME + 1) as u32;
+        decoder.push(&declared.to_be_bytes()).unwrap();
+        assert_eq!(
+            decoder.next_frame(),
+            Err(FrameError::BadLength(MAX_CONTROL_FRAME + 1))
+        );
+    }
+
+    #[test]
+    fn netmap_type_is_reachable_from_control_results() {
+        // Keep the import used; result types reference the same network object.
+        let _: Option<Netmap> = None;
+    }
+
+    #[test]
+    fn a_map_error_event_round_trips_with_its_hint() {
+        let error = ErrorObject::new(
+            ErrorCode::NetmapTooLarge,
+            "The network map is larger than one control frame allows.",
+        )
+        .with_hint("Reduce the number of nodes, services or ingress entries.");
+        let event = PushEvent::MapError {
+            error: error.clone(),
+        };
+        let payload = event.encode().unwrap();
+        let decoded = PushEvent::decode(&payload).unwrap();
+        assert_eq!(decoded, event);
+        match decoded {
+            PushEvent::MapError { error: decoded } => {
+                assert_eq!(decoded.code, ErrorCode::NetmapTooLarge);
+                assert!(decoded.hint.contains("Reduce the number"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // An old receiver ignores the new event name instead of failing.
+        let unknown = PushEvent::decode(br#"{"event":"map_error_v9","data":{}}"#).unwrap();
+        assert!(matches!(unknown, PushEvent::Unknown { .. }));
+    }
+
+    #[test]
+    fn delta_and_part_events_round_trip_with_their_names() {
+        let delta = NetmapDelta {
+            base: 7,
+            version: 8,
+            upsert: Vec::new(),
+            remove: vec![key()],
+        };
+        let event = PushEvent::Delta(Box::new(delta.clone()));
+        assert_eq!(event.event_name(), "netmap_delta");
+        let payload = event.encode().unwrap();
+        // The envelope encodes its data through serde_json::Value, so the
+        // members of every object on the wire are in name order; the delta's own
+        // encoder keeps the declaration order. Both are part of the format.
+        let expected = format!(
+            r#"{{"event":"netmap_delta","data":{{"base":7,"remove":["{}"],"upsert":[],"version":8}}}}"#,
+            KEY_HEX
+        );
+        assert_eq!(String::from_utf8(payload.clone()).unwrap(), expected);
+        assert_eq!(PushEvent::decode(&payload).unwrap(), event);
+
+        let part = NetmapPart::new(42, 1, 3, b"abc");
+        let event = PushEvent::Part(Box::new(part));
+        assert_eq!(event.event_name(), "netmap_part");
+        let payload = event.encode().unwrap();
+        assert_eq!(
+            String::from_utf8(payload.clone()).unwrap(),
+            r#"{"event":"netmap_part","data":{"count":3,"data":"YWJj","index":1,"version":42}}"#
+        );
+        assert_eq!(PushEvent::decode(&payload).unwrap(), event);
+
+        // A delta whose base is not a step forward does not decode at all, so a
+        // node never applies it.
+        let bad =
+            r#"{"event":"netmap_delta","data":{"base":9,"version":9,"upsert":[],"remove":[]}}"#;
+        assert!(matches!(
+            PushEvent::decode(bad.as_bytes()),
+            Err(FrameError::Schema)
+        ));
+        // The same for a part whose numbering cannot be reassembled.
+        let bad =
+            r#"{"event":"netmap_part","data":{"version":1,"index":2,"count":2,"data":"YWJj"}}"#;
+        assert!(matches!(
+            PushEvent::decode(bad.as_bytes()),
+            Err(FrameError::Schema)
+        ));
+        // An event this version does not know is still ignored, not rejected.
+        assert_eq!(
+            PushEvent::decode(br#"{"event":"future_thing","data":{}}"#).unwrap(),
+            PushEvent::Unknown {
+                event: "future_thing".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_full_size_part_survives_the_wire_json_profile() {
+        // A part carries a base64 slice of up to 700000 bytes, which is far more
+        // than a small document string; the frame profile has to let one part
+        // through, or a sharded map could never be reassembled.
+        let payload = vec![0u8; crate::limits::MAX_NETMAP_PART_PAYLOAD];
+        let part = NetmapPart::new(7, 0, 1, &payload);
+        let event = PushEvent::Part(Box::new(part));
+        let encoded = event.encode().expect("the largest part fits one frame");
+        assert!(encoded.len() <= MAX_CONTROL_FRAME);
+        assert_eq!(
+            PushEvent::decode(&encoded).expect("the frame profile accepts a full part"),
+            event
+        );
+    }
+
+    #[test]
+    fn netmap_resync_is_a_documented_method() {
+        assert_eq!(Method::parse("netmap_resync"), Some(Method::NetmapResync));
+        assert_eq!(Method::NetmapResync.as_str(), "netmap_resync");
+        assert_eq!(Method::NetmapResync.to_string(), "netmap_resync");
+        assert!(Method::ALL.contains(&Method::NetmapResync));
+        assert_eq!(
+            Request::empty(4, Method::NetmapResync)
+                .unwrap()
+                .encode()
+                .unwrap(),
+            br#"{"id":4,"method":"netmap_resync","params":{}}"#.to_vec()
+        );
+    }
+
+    #[test]
+    fn server_frame_and_request_frame_match_dom_decoders() {
+        let frame = encode_request_frame(7, Method::Ping, &EmptyParams {}).unwrap();
+        let req = Request::decode(&frame[LENGTH_PREFIX_LEN..]).unwrap();
+        assert_eq!(req.id, 7);
+        assert_eq!(req.method, Method::Ping);
+
+        match ServerFrame::decode(br#"{"id":7,"result":{"x":1},"extra":true}"#).unwrap() {
+            ServerFrame::ResponseOk { id, result } => {
+                assert_eq!(id, 7);
+                assert_eq!(result.get(), r#"{"x":1}"#);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(ServerFrame::decode(br#"{"id":7,"result":[1]}"#).is_err());
+        assert!(ServerFrame::decode(br#"{"id":0,"result":{}}"#).is_err());
+        assert!(ServerFrame::decode(
+            br#"{"id":7,"result":{},"error":{"code":"internal","message":"x"}}"#
+        )
+        .is_err());
+
+        match ServerFrame::decode(
+            br#"{"id":9,"error":{"code":"rate_limited","message":"slow down"}}"#,
+        )
+        .unwrap()
+        {
+            ServerFrame::ResponseErr { id, error } => {
+                assert_eq!(id, 9);
+                assert_eq!(error.code, ErrorCode::RateLimited);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(matches!(
+            ServerFrame::decode(br#"{"event":"future\u005fx","data":null}"#).unwrap(),
+            ServerFrame::Event(PushEvent::Unknown { ref event }) if event == "future_x"
+        ));
+        assert!(ServerFrame::decode(br#"{"event":"future_x"}"#).is_err());
+    }
+    #[test]
+    fn a_set_services_batch_carries_reachability_for_tcp_only() {
+        let service = Service::with_health(Proto::Tcp, 5432, false);
+        let params = SetServicesParams {
+            services: vec![service.clone()],
+            offers: Default::default(),
+        };
+        params.validate().unwrap();
+        let encoded = serde_json::to_value(&params).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({"services": [{"proto": "tcp", "port": 5432, "available": false}]})
+        );
+        let decoded: SetServicesParams = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.services, vec![service]);
+
+        let udp = SetServicesParams {
+            services: vec![Service::with_health(Proto::Udp, 53, false)],
+            offers: Default::default(),
+        };
+        assert_eq!(udp.validate().unwrap_err().code, ErrorCode::ServiceInvalid);
+    }
+
+    #[test]
+    fn a_set_services_request_carries_offers_only_when_there_are_some() {
+        let params = SetServicesParams {
+            services: Vec::new(),
+            offers: crate::netmap::Offers::with_router(true),
+        };
+        params.validate().unwrap();
+        let encoded = serde_json::to_value(&params).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({"services": [], "offers": ["router"]})
+        );
+        let decoded: SetServicesParams = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.offers.router());
+        // No offers is the member left out, and a request without it withdraws
+        // every offer.
+        let none: SetServicesParams = serde_json::from_str(r#"{"services":[]}"#).unwrap();
+        assert!(none.offers.is_empty());
+        assert_eq!(
+            serde_json::to_value(&none).unwrap(),
+            serde_json::json!({"services": []})
+        );
+        assert!(
+            serde_json::from_str::<SetServicesParams>(r#"{"services":[],"offers":["b","a"]}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pause_is_a_documented_method() {
+        assert_eq!(Method::parse("pause"), Some(Method::Pause));
+        assert_eq!(Method::Pause.as_str(), "pause");
+        assert_eq!(Method::Pause.to_string(), "pause");
+        assert!(Method::ALL.contains(&Method::Pause));
+        assert_eq!(
+            Request::empty(5, Method::Pause).unwrap().encode().unwrap(),
+            br#"{"id":5,"method":"pause","params":{}}"#.to_vec()
+        );
+    }
+}

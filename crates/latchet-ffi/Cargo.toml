@@ -1,0 +1,48 @@
+[package]
+name = "latchet-ffi"
+description = "C ABI for the Latchet SDK"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license = "Apache-2.0"
+readme = "../../README.md"
+keywords = ["latchet", "ffi", "c-abi", "networking", "bindings"]
+categories = ["api-bindings", "network-programming"]
+include = ["Cargo.toml", "include/**", "src/**"]
+
+[dependencies]
+latchet = { version = "0.1.0", path = "../latchet" }
+# The worker-thread configuration helper is shared with the daemon and the
+# bindings so every runtime this project creates reads the same variable.
+latchet-core = { version = "0.1.0", path = "../latchet-core" }
+# Only the packet feature needs the device independent stack; the base library
+# carries streams and datagrams and no IP stack at all.
+latchet-tun = { version = "0.1.0", path = "../latchet-tun", optional = true }
+latchet-proto = { version = "0.1.0", path = "../latchet-proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+libc = { workspace = true }
+
+[features]
+# The base library has streams and datagrams only. Packet mode, for a host that
+# owns a virtual network interface itself, is a separate artifact built with
+# this feature; its symbols are declared in include/latchet_packet.h.
+default = []
+packet = ["dep:latchet-tun"]
+# Enables the opt-in global allocation counter for memory lab runs; off in shipped builds.
+track-alloc = ["latchet/track-alloc"]
+
+[lib]
+name = "latchet_ffi"
+# cdylib and staticlib are the shipped artifacts; rlib lets the crate own
+# integration tests and fuzz targets without a second package.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "latchet-ffi-header"
+path = "src/bin/header.rs"

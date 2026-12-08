@@ -1,0 +1,3313 @@
+//! Node side of the control channel.
+//!
+//! One task owns the connection: it registers, subscribes to network map
+//! pushes, answers liveness pings and reconnects with the backoff the protocol
+//! prescribes. The rest of the node talks to it through a handle that sends
+//! requests and receives events on a channel, so no other module needs to know
+//! about framing, correlation ids or TLS.
+//!
+//! Nothing here logs a join key, a join key or a relay ticket: the
+//! protocol types already redact those, and the request that carries a join
+//! secret is built from the token without ever formatting it.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::io;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use latchet_proto::control::{
+    encode_request_frame, ConnectionEvent, EmptyParams, FrameDecoder, Method, MintChildKeyParams,
+    MintChildKeyResult, PushEvent, RegisterLock, RegisterParams, RegisterResult,
+    ReportEventsParams, ServerFrame, SetEndpointsParams, SetServicesParams,
+};
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::{ControlEndpoint, JoinSecret, JoinToken, NodeId, NodeName, Tag};
+use latchet_proto::limits::MAX_INFLIGHT_REQUESTS;
+use latchet_proto::naming;
+use latchet_proto::netmap::{Endpoint, Netmap, Offers, RelayId, Service};
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
+use tracing::debug;
+
+use crate::netmap_view::{MapView, ResyncReason, ViewOutcome};
+use crate::proxy::{ProxySettings, TargetAddr};
+use crate::server_key::{self, ServerKeyTrust};
+use crate::tls::{self, Identity};
+
+/// Deadline for the TCP connection to one control endpoint.
+///
+/// A token may name several addresses, and a node tries them in order, so each
+/// one gets a short deadline instead of one long deadline for the whole dial: a
+/// black-holed first address must not stall the attempt for long enough that a
+/// healthy second address times out behind it.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for the TLS handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Deadline for one request or response.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long pausing waits for the server to acknowledge `pause` before
+/// shutting down the control socket anyway.
+const PAUSE_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Interval between liveness pings.
+pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// A connection that delivers no frame for this long is treated as lost.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Window of the first reconnect attempt after a connection was lost, in
+/// milliseconds.
+///
+/// A server restart drops every node at the same instant. A fixed first delay
+/// would bring them all back within one second of each other, which is exactly
+/// the burst that overwhelms the control plane; spreading the first attempt
+/// over five seconds turns the restart into an even arrival process.
+pub const FIRST_RECONNECT_SPREAD_MS: u64 = 5_000;
+/// Largest reconnect delay in seconds; the exponential stops here.
+pub const MAX_BACKOFF_SECS: u64 = 60;
+/// Uniform jitter applied to every delay after the first, in percent.
+pub const JITTER_PERCENT: u64 = 20;
+/// Size of the buffer used to read frames from the socket.
+const READ_BUFFER: usize = 8192;
+
+/// The error for a control plane that negotiated no control channel ALPN.
+///
+/// Every release of the control plane negotiates it, so a server that does not
+/// is one this node cannot talk to at all; the node's own release is the one to
+/// move the control plane to.
+fn control_alpn_missing() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::VersionUnsupported,
+        format!(
+            "This node runs Latchet {} (protocol {}). \
+             The control plane is too old to speak the protocol of this node.",
+            naming::PRODUCT_VERSION,
+            naming::PROTOCOL_VERSION
+        ),
+    )
+    .with_hint(format!(
+        "The control plane needs Latchet {} to work with this node. \
+         If you run the control plane yourself, see {}/operator/server for the steps.",
+        naming::PRODUCT_VERSION,
+        naming::docs_base()
+    ))
+}
+
+/// State the application can observe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlState {
+    /// The client is establishing a connection.
+    Connecting,
+    /// The server accepted the registration.
+    Registered {
+        /// Assigned node name.
+        name: NodeName,
+        /// Assigned overlay address.
+        ip: Ipv4Addr,
+    },
+    /// The connection intentionally paused in silent mode.
+    Paused,
+    /// The connection was lost and is retried after the given delay.
+    Reconnecting {
+        /// Consecutive failed attempts so far.
+        attempt: u32,
+        /// Delay before the next attempt, in milliseconds, after jitter.
+        delay_ms: u64,
+        /// Error code that ended the previous attempt, when one was reported.
+        code: Option<ErrorCode>,
+    },
+    /// The client stopped on request or after a logout.
+    Stopped,
+    /// A permanent failure; the client task has stopped and will not retry.
+    Failed(ErrorObject),
+}
+
+/// Something the control connection produced.
+#[derive(Debug, Clone)]
+pub enum ControlEvent {
+    /// A connection state change.
+    State(ControlState),
+    /// The identity attributes assigned by the server.
+    Identity(RegisterResult),
+    /// A complete network map that passed validation and is now applied.
+    ///
+    /// The map is shared with the view that merges the next delta onto it, so
+    /// the node holds one copy of the wire map.
+    Netmap(Arc<Netmap>),
+    /// A map that arrived but was rejected; the node keeps its previous view.
+    NetmapRejected(ErrorObject),
+    /// A connection authenticated the announced next server key and the client
+    /// pinned it. The node persists the new key before anything else.
+    ServerKeyPinned(NodeId),
+    /// The key exchange group the control connection just negotiated.
+    KeyExchange(Option<String>),
+}
+
+/// Largest number of non-map events held for an application that is not
+/// draining its event channel.
+///
+/// Network maps are not queued: only the newest one matters, because every map
+/// is complete and carries its own version. State and identity events are small
+/// and rare; the cap only exists so that a stalled receiver cannot make the
+/// client grow without bound.
+const MAX_QUEUED_EVENTS: usize = 64;
+
+/// Minimum spacing between two `netmap_resync` requests on one connection.
+///
+/// A node that cannot apply a change asks for a whole map; asking again for
+/// every following delta would only add load to a server that is already sending
+/// the map, so the requests are spaced out and the server's own rate limit is
+/// never the thing that stops the repair.
+const RESYNC_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many resyncs one connection may need before it is replaced.
+///
+/// A server that keeps sending changes the node cannot apply is either broken or
+/// out of step with the version the node holds; reconnecting starts from a whole
+/// map and is the one repair the node can make on its own.
+const MAX_RESYNC_STREAK: u32 = 3;
+
+/// Events waiting for the application to read them.
+///
+/// The connection never blocks on event delivery: a client that stops reading
+/// its channel would otherwise also stop answering pings, and the server would
+/// drop the connection. Delivery is attempted after every protocol step and on
+/// the watchdog tick; a full channel keeps the newest map and the queued state
+/// events until the next attempt.
+#[derive(Debug, Default)]
+struct Outbox {
+    queue: VecDeque<ControlEvent>,
+    map: Option<Arc<Netmap>>,
+    closed: bool,
+}
+
+impl Outbox {
+    /// Queues an event for the application.
+    fn push(&mut self, event: ControlEvent) {
+        match event {
+            ControlEvent::Netmap(map) => self.map = Some(map),
+            other => {
+                // A queued map predating a rejection cannot reopen admission.
+                if matches!(other, ControlEvent::NetmapRejected(_)) {
+                    self.map = None;
+                }
+                if self.queue.len() >= MAX_QUEUED_EVENTS {
+                    self.queue.pop_front();
+                }
+                self.queue.push_back(other);
+            }
+        }
+    }
+
+    /// Tries to hand the queued events to the application without blocking.
+    ///
+    /// Returns false when the application dropped its receiver, which the
+    /// client reports as a stop.
+    fn flush(&mut self, events: &mpsc::Sender<ControlEvent>) -> bool {
+        while let Some(event) = self.queue.front() {
+            match events.try_send(event.clone()) {
+                Ok(()) => {
+                    self.queue.pop_front();
+                }
+                Err(TrySendError::Full(_)) => return true,
+                Err(TrySendError::Closed(_)) => {
+                    self.closed = true;
+                    return false;
+                }
+            }
+        }
+        crate::shrink_deque_if_empty(&mut self.queue, 16);
+        if let Some(map) = self.map.as_ref() {
+            match events.try_send(ControlEvent::Netmap(map.clone())) {
+                Ok(()) => self.map = None,
+                Err(TrySendError::Full(_)) => return true,
+                Err(TrySendError::Closed(_)) => {
+                    self.closed = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// True when the application dropped its receiver.
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.queue.is_empty() || self.map.is_some()
+    }
+}
+
+/// Why the client task stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlEnd {
+    /// A logout was sent and answered, or a shutdown was requested.
+    Stopped,
+    /// A permanent registration error; retrying cannot help.
+    Failed(ErrorObject),
+    /// Membership ended after the node had registered.
+    MembershipEnded(ErrorObject),
+}
+
+/// Why one connection attempt ended.
+enum Attempt {
+    /// The client was told to stop or logged out.
+    Stopped,
+    /// The client paused in silent mode and holds the socket closed.
+    Paused,
+    /// A permanent error: the whole task stops.
+    Permanent(ErrorObject),
+    /// A transient error: the task reconnects.
+    Transient {
+        /// Whether registration succeeded before the error.
+        registered: bool,
+        /// The error code the server reported, when it reported one.
+        code: Option<ErrorCode>,
+        cause: RetryCause,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RetryCause {
+    ProtocolDesign,
+    HandshakeTimeout,
+    RequestTimeout,
+    ServerClosed,
+    ServerError,
+    IdleTimeout,
+    TransportError,
+}
+
+impl RetryCause {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ProtocolDesign => "protocol_design",
+            Self::HandshakeTimeout => "handshake_timeout",
+            Self::RequestTimeout => "request_timeout",
+            Self::ServerClosed => "server_closed",
+            Self::ServerError => "server_error",
+            Self::IdleTimeout => "idle_timeout",
+            Self::TransportError => "transport_error",
+        }
+    }
+}
+
+/// Why one connection attempt ended internally.
+#[derive(Debug, thiserror::Error)]
+enum ConnectionError {
+    /// The socket or TLS layer failed.
+    #[error("control connection I/O failed: {0}")]
+    Io(io::Error),
+    /// The TLS configuration was rejected locally.
+    #[error("control channel TLS setup failed: {0}")]
+    Tls(#[from] tls::TlsError),
+    /// The peer sent bytes that are not a valid message.
+    #[error("the server sent a message this client cannot decode")]
+    Protocol,
+    /// The TCP connection opened but the TLS handshake missed its deadline.
+    #[error("the control endpoint did not finish the TLS handshake in time")]
+    HandshakeTimeout,
+    /// A request was not answered in time.
+    #[error("the server did not answer within 15 seconds")]
+    RequestTimeout,
+    /// Nothing arrived for too long.
+    #[error("the server sent nothing for 90 seconds")]
+    Idle,
+    /// The connection was closed by the server.
+    #[error("the server closed the control connection")]
+    Closed,
+    /// The server presented a key this node does not trust.
+    #[error("the server presented a key this node does not trust")]
+    ServerKeyChanged,
+    /// The server kept sending map changes the node could not apply.
+    #[error("the server sent network map changes this node could not apply")]
+    MapStreamBroken,
+}
+
+impl ConnectionError {
+    /// The code reported to the application for a transient failure.
+    fn code(&self) -> ErrorCode {
+        match self {
+            ConnectionError::Io(_)
+            | ConnectionError::Tls(_)
+            | ConnectionError::HandshakeTimeout
+            | ConnectionError::Closed => ErrorCode::ControlUnavailable,
+            ConnectionError::Protocol => ErrorCode::InvalidRequest,
+            ConnectionError::RequestTimeout | ConnectionError::Idle => ErrorCode::Timeout,
+            ConnectionError::ServerKeyChanged => ErrorCode::ServerKeyChanged,
+            ConnectionError::MapStreamBroken => ErrorCode::NetmapInvalid,
+        }
+    }
+
+    fn retry_cause(&self) -> RetryCause {
+        match self {
+            Self::Protocol | Self::MapStreamBroken | Self::ServerKeyChanged => {
+                RetryCause::ProtocolDesign
+            }
+            Self::HandshakeTimeout => RetryCause::HandshakeTimeout,
+            Self::RequestTimeout => RetryCause::RequestTimeout,
+            Self::Closed => RetryCause::ServerClosed,
+            Self::Idle => RetryCause::IdleTimeout,
+            Self::Io(_) | Self::Tls(_) => RetryCause::TransportError,
+        }
+    }
+
+    /// The error object reported to the application when a request fails.
+    fn to_error_object(&self) -> ErrorObject {
+        ErrorObject::new(self.code(), self.to_string())
+    }
+}
+
+/// Everything the client needs to reach and authenticate to the control plane.
+pub struct ControlConfig {
+    /// Control endpoint from the join key or the node state file.
+    pub endpoint: ControlEndpoint,
+    /// Other control endpoints from the join key, in its order.
+    ///
+    /// Empty for a token that names one address, and for a node that reconnects
+    /// from saved state without a token.
+    pub additional_endpoints: Vec<ControlEndpoint>,
+    /// The server keys this connection may trust.
+    ///
+    /// Holds the pinned key and, while a rotation is in flight, the announced
+    /// next key. The node passes its own shared trust state so pinning the next
+    /// key here is visible to the path layer too.
+    pub server_keys: Arc<ServerKeyTrust>,
+    /// This node's key and certificate.
+    pub identity: Arc<Identity>,
+    /// Join key used for the first registration, if any.
+    pub join_secret: Option<JoinSecret>,
+    /// Name the node asks for at its first registration.
+    pub requested_name: Option<NodeName>,
+    /// Whether the node keeps its identity only in memory.
+    pub ephemeral: bool,
+    /// Operating system host name; informational only.
+    pub hostname: String,
+    /// Operating system family; informational only.
+    pub os: String,
+    /// CPU architecture; informational only.
+    pub arch: String,
+    /// Client software version; informational only.
+    pub version: String,
+    /// Outbound proxy the TCP connection to the control endpoint goes through.
+    pub proxy: Option<Arc<ProxySettings>>,
+    /// The lock proof sent with the first registration of a locked network.
+    ///
+    /// None in an unlocked network, which is every network that was not
+    /// initialised with a network key.
+    pub lock_proof: Option<RegisterLock>,
+}
+
+impl ControlConfig {
+    /// Builds a configuration from a join key and a node identity.
+    ///
+    /// The lock proof, when the network is locked, is set by the caller with
+    /// [ControlConfig::with_lock_proof]: it is signed by the node at start, not
+    /// carried ready-made in the token.
+    pub fn from_token(token: &JoinToken, identity: Arc<Identity>) -> Self {
+        Self {
+            endpoint: token.endpoint().clone(),
+            additional_endpoints: token.additional_endpoints().to_vec(),
+            server_keys: ServerKeyTrust::new(token.server_key(), None),
+            identity,
+            join_secret: Some(token.secret().clone()),
+            requested_name: None,
+            ephemeral: false,
+            hostname: hostname(),
+            os: platform_os(),
+            arch: platform_arch(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            proxy: None,
+            lock_proof: None,
+        }
+    }
+
+    /// Attaches the lock proof of a locked network's first registration.
+    pub fn with_lock_proof(mut self, proof: Option<RegisterLock>) -> Self {
+        self.lock_proof = proof;
+        self
+    }
+
+    /// Builds a configuration for a node that reconnects from saved state.
+    ///
+    /// A node that already registered keeps the control endpoint and the server
+    /// key in its state directory, so it can reconnect without the join key.
+    pub fn from_saved(
+        endpoint: ControlEndpoint,
+        server_key: NodeId,
+        identity: Arc<Identity>,
+    ) -> Self {
+        Self {
+            endpoint,
+            additional_endpoints: Vec::new(),
+            server_keys: ServerKeyTrust::new(server_key, None),
+            identity,
+            join_secret: None,
+            requested_name: None,
+            ephemeral: false,
+            hostname: hostname(),
+            os: platform_os(),
+            arch: platform_arch(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            proxy: None,
+            lock_proof: None,
+        }
+    }
+
+    /// Routes the control connection through an outbound proxy.
+    pub fn with_proxy(mut self, proxy: Option<Arc<ProxySettings>>) -> Self {
+        self.proxy = proxy;
+        self
+    }
+
+    /// Replaces the requested node name.
+    pub fn with_name(mut self, name: NodeName) -> Self {
+        self.requested_name = Some(name);
+        self
+    }
+
+    /// Attaches the additional control endpoints of a multi-address token.
+    pub fn with_additional_endpoints(mut self, endpoints: Vec<ControlEndpoint>) -> Self {
+        self.additional_endpoints = endpoints;
+        self
+    }
+
+    /// Uses the node's shared server key trust state.
+    pub fn with_server_keys(mut self, keys: Arc<ServerKeyTrust>) -> Self {
+        self.server_keys = keys;
+        self
+    }
+
+    /// The name presented in the TLS SNI field for one endpoint.
+    ///
+    /// The receiver ignores it; the control channel specification asks for the
+    /// token host when it is a name and for the network suffix when it is an
+    /// address literal, because TLS requires a syntactically valid server name.
+    fn server_name_for(endpoint: &ControlEndpoint) -> ServerName<'static> {
+        let suffix = || {
+            ServerName::try_from(naming::DOMAIN_SUFFIX.to_owned())
+                .expect("the network suffix is a valid server name")
+        };
+        if endpoint.host().parse::<Ipv4Addr>().is_ok() {
+            // An IP literal is not a valid DNS name, so the network suffix is
+            // presented instead; the receiver ignores the value either way.
+            return suffix();
+        }
+        ServerName::try_from(endpoint.host().to_owned()).unwrap_or_else(|_| suffix())
+    }
+}
+
+impl fmt::Debug for ControlConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlConfig")
+            .field("endpoint", &self.endpoint.to_string())
+            .field("server_key", &self.server_keys.pinned().short())
+            .field(
+                "node_key",
+                &NodeId::from_bytes(self.identity.node_key()).short(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// The reply channel of a pending request.
+enum Reply {
+    /// A regular request.
+    Request(oneshot::Sender<Result<Box<RawValue>, ErrorObject>>),
+    /// The logout request, which stops the connection once answered.
+    Logout(oneshot::Sender<Result<(), ErrorObject>>),
+}
+
+/// A pending request on the current connection.
+struct Pending {
+    reply: Reply,
+    deadline: Instant,
+}
+
+/// Commands the node side sends to the connection task.
+enum Command {
+    /// One request with pre-encoded JSON parameters and a matching reply channel.
+    Request {
+        method: Method,
+        params: Box<RawValue>,
+        reply: oneshot::Sender<Result<Box<RawValue>, ErrorObject>>,
+    },
+    /// Send logout, wait for the answer, then stop.
+    Logout {
+        reply: oneshot::Sender<Result<(), ErrorObject>>,
+    },
+    /// Stop without logging out.
+    Shutdown,
+}
+
+/// The handle the rest of the node uses to talk to the control plane.
+#[derive(Debug, Clone)]
+pub struct ControlHandle {
+    commands: mpsc::Sender<Command>,
+    paused: watch::Sender<bool>,
+}
+
+impl ControlHandle {
+    /// Publishes the reachability candidates and the chosen home relay.
+    pub async fn set_endpoints(
+        &self,
+        candidates: Vec<Endpoint>,
+        home_relay: Option<RelayId>,
+    ) -> Result<(), ErrorObject> {
+        let params = SetEndpointsParams {
+            candidates,
+            home_relay,
+        };
+        self.request(Method::SetEndpoints, &params)
+            .await
+            .map(|_| ())
+    }
+
+    /// Publishes the ports this node accepts.
+    pub async fn set_services(
+        &self,
+        services: Vec<Service>,
+        offers: Offers,
+    ) -> Result<(), ErrorObject> {
+        let params = SetServicesParams { services, offers };
+        self.request(Method::SetServices, &params).await.map(|_| ())
+    }
+
+    /// Reports a batch of connection events.
+    pub async fn report_events(&self, events: Vec<ConnectionEvent>) -> Result<(), ErrorObject> {
+        let params = ReportEventsParams { events };
+        self.request(Method::ReportEvents, &params)
+            .await
+            .map(|_| ())
+    }
+
+    /// Mints a narrower, shorter lived join key for a child node.
+    ///
+    /// The request is answered by the control plane, which checks it against the
+    /// delegation scope a human set on this node's join key: the tags must be a
+    /// non-empty subset, the lifetime must not exceed the scope's maximum and the
+    /// node must stay below its child limit.
+    pub async fn mint_child_key(
+        &self,
+        tags: Vec<Tag>,
+        ttl_secs: u64,
+        max_uses: u32,
+    ) -> Result<MintChildKeyResult, ErrorObject> {
+        let params = MintChildKeyParams {
+            tags,
+            ttl: ttl_secs,
+            max_uses,
+        };
+        let result = self.request(Method::MintChildKey, &params).await?;
+        serde_json::from_str(result.get()).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "The control server returned an invalid child key response.",
+            )
+        })
+    }
+
+    /// Logs out and stops the client task.
+    pub async fn logout(&self) -> Result<(), ErrorObject> {
+        let (reply, wait) = oneshot::channel();
+        self.send(Command::Logout { reply }).await?;
+        wait_for_logout(wait).await
+    }
+
+    /// Stops the client task without logging out.
+    pub fn shutdown(&self) {
+        let _ = self.commands.try_send(Command::Shutdown);
+    }
+
+    /// Pauses or resumes the control connection without logging out.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.send_if_modified(|current| {
+            if *current == paused {
+                false
+            } else {
+                *current = paused;
+                true
+            }
+        });
+    }
+
+    async fn request<T: Serialize>(
+        &self,
+        method: Method,
+        params: &T,
+    ) -> Result<Box<RawValue>, ErrorObject> {
+        let params = serde_json::value::to_raw_value(params).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "The request parameters could not be encoded.",
+            )
+        })?;
+        let (reply, wait) = oneshot::channel();
+        self.send(Command::Request {
+            method,
+            params,
+            reply,
+        })
+        .await?;
+        wait_for(wait).await
+    }
+
+    async fn send(&self, command: Command) -> Result<(), ErrorObject> {
+        self.commands.send(command).await.map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "The control client is not running.",
+            )
+        })
+    }
+}
+
+async fn wait_for(
+    wait: oneshot::Receiver<Result<Box<RawValue>, ErrorObject>>,
+) -> Result<Box<RawValue>, ErrorObject> {
+    match tokio::time::timeout(REQUEST_TIMEOUT, wait).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(ErrorObject::new(
+            ErrorCode::ControlUnavailable,
+            "The control connection ended before the request was answered.",
+        )),
+        Err(_) => Err(ErrorObject::new(
+            ErrorCode::Timeout,
+            "The control server did not answer within 15 seconds.",
+        )),
+    }
+}
+
+async fn wait_for_logout(
+    wait: oneshot::Receiver<Result<(), ErrorObject>>,
+) -> Result<(), ErrorObject> {
+    match tokio::time::timeout(REQUEST_TIMEOUT, wait).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(ErrorObject::new(
+            ErrorCode::ControlUnavailable,
+            "The control connection ended before the logout was answered.",
+        )),
+        Err(_) => Err(ErrorObject::new(
+            ErrorCode::Timeout,
+            "The control server did not answer the logout within 15 seconds.",
+        )),
+    }
+}
+
+/// The client task. It owns the connection and is driven by the caller.
+pub struct ControlClient {
+    config: ControlConfig,
+    registered_once: bool,
+    /// The lock proof, taken from the config and sent once.
+    lock_proof: Option<RegisterLock>,
+    /// Index of the endpoint that answered last, if any.
+    ///
+    /// A network may be reachable through more than one control address. The
+    /// address that worked is tried first on the next connection, so a
+    /// reconnecting node does not pay a timeout on the addresses that do not
+    /// answer from where it is now; the rest follow in the token's order. The
+    /// index is an index into the token's endpoint list, which never changes
+    /// for one client.
+    last_good: Option<usize>,
+}
+
+impl ControlClient {
+    /// Creates a client for one network.
+    pub fn new(config: ControlConfig) -> Self {
+        let lock_proof = config.lock_proof.clone();
+        Self {
+            config,
+            registered_once: false,
+            lock_proof,
+            last_good: None,
+        }
+    }
+
+    /// Every control endpoint in the token's order: the primary one first.
+    fn endpoints(&self) -> Vec<ControlEndpoint> {
+        std::iter::once(self.config.endpoint.clone())
+            .chain(self.config.additional_endpoints.iter().cloned())
+            .collect()
+    }
+
+    /// The order to try the endpoints in for one connection attempt.
+    ///
+    /// The address that worked last time comes first, then the token's order.
+    /// An index that no longer exists (a client rebuilt with a shorter list)
+    /// falls back to the token's order.
+    fn attempt_order(&self, count: usize) -> Vec<usize> {
+        match self.last_good {
+            Some(last) if last < count => std::iter::once(last)
+                .chain((0..count).filter(|index| *index != last))
+                .collect(),
+            _ => (0..count).collect(),
+        }
+    }
+
+    /// Starts the client and returns its handle and the task to drive.
+    pub fn start(
+        mut self,
+        events: mpsc::Sender<ControlEvent>,
+    ) -> (
+        ControlHandle,
+        impl std::future::Future<Output = ControlEnd> + Send,
+    ) {
+        let (sender, commands) = mpsc::channel(32);
+        let (paused_tx, paused_rx) = watch::channel(false);
+        let handle = ControlHandle {
+            commands: sender,
+            paused: paused_tx,
+        };
+        let task = async move { self.run(events, commands, paused_rx).await };
+        (handle, task)
+    }
+
+    /// Starts the client on the current runtime.
+    pub fn spawn(self, events: mpsc::Sender<ControlEvent>) -> ControlHandle {
+        let (handle, task) = self.start(events);
+        tokio::spawn(task);
+        handle
+    }
+
+    async fn run(
+        &mut self,
+        events: mpsc::Sender<ControlEvent>,
+        mut commands: mpsc::Receiver<Command>,
+        mut paused: watch::Receiver<bool>,
+    ) -> ControlEnd {
+        let mut attempt: u32 = 0;
+        let mut outbox = Outbox::default();
+        loop {
+            if *paused.borrow_and_update() {
+                attempt = 0;
+                if !wait_paused(&mut paused, &mut outbox, &events, &mut commands).await {
+                    return ControlEnd::Stopped;
+                }
+                continue;
+            }
+            outbox.push(ControlEvent::State(ControlState::Connecting));
+            if !outbox.flush(&events) {
+                return ControlEnd::Stopped;
+            }
+            match self
+                .connect_and_serve(&events, &mut outbox, &mut commands, &mut paused)
+                .await
+            {
+                Ok(Attempt::Stopped) => {
+                    outbox.push(ControlEvent::State(ControlState::Stopped));
+                    let _ = outbox.flush(&events);
+                    return ControlEnd::Stopped;
+                }
+                Ok(Attempt::Paused) => {
+                    attempt = 0;
+                    if !wait_paused(&mut paused, &mut outbox, &events, &mut commands).await {
+                        return ControlEnd::Stopped;
+                    }
+                }
+                Ok(Attempt::Permanent(error)) => {
+                    outbox.push(ControlEvent::State(ControlState::Failed(error.clone())));
+                    let _ = outbox.flush(&events);
+                    if self.registered_once
+                        && matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
+                    {
+                        return ControlEnd::MembershipEnded(error);
+                    }
+                    return ControlEnd::Failed(error);
+                }
+                Ok(Attempt::Transient {
+                    registered,
+                    code,
+                    cause,
+                }) => {
+                    if *paused.borrow_and_update() {
+                        attempt = 0;
+                        if !wait_paused(&mut paused, &mut outbox, &events, &mut commands).await {
+                            return ControlEnd::Stopped;
+                        }
+                        continue;
+                    }
+                    attempt = if registered {
+                        1
+                    } else {
+                        attempt.saturating_add(1)
+                    };
+                    match Self::reconnect(
+                        &events,
+                        &mut outbox,
+                        &mut commands,
+                        &mut paused,
+                        attempt,
+                        code,
+                        cause,
+                    )
+                    .await
+                    {
+                        BackoffOutcome::Resume => {}
+                        BackoffOutcome::Paused => {
+                            attempt = 0;
+                            if !wait_paused(&mut paused, &mut outbox, &events, &mut commands).await
+                            {
+                                return ControlEnd::Stopped;
+                            }
+                        }
+                        BackoffOutcome::Stopped => return ControlEnd::Stopped,
+                    }
+                }
+                Err(ConnectionError::ServerKeyChanged) => {
+                    // Retrying cannot help: the server's identity changed and
+                    // this node only has the old key. The node reports the
+                    // error and stops instead of looping forever.
+                    let error = ErrorObject::new(
+                        ErrorCode::ServerKeyChanged,
+                        "The server presented a key this node does not trust, so the network has rotated its server key.",
+                    )
+                    .with_hint(
+                        "Ask the network administrator for a new join key that carries the current server key.",
+                    );
+                    outbox.push(ControlEvent::State(ControlState::Failed(error.clone())));
+                    let _ = outbox.flush(&events);
+                    return ControlEnd::Failed(error);
+                }
+                Err(error) => {
+                    if *paused.borrow_and_update() {
+                        attempt = 0;
+                        if !wait_paused(&mut paused, &mut outbox, &events, &mut commands).await {
+                            return ControlEnd::Stopped;
+                        }
+                        continue;
+                    }
+                    attempt = if self.registered_once {
+                        1
+                    } else {
+                        attempt.saturating_add(1)
+                    };
+                    debug!(%error, attempt, "control connection failed");
+                    match Self::reconnect(
+                        &events,
+                        &mut outbox,
+                        &mut commands,
+                        &mut paused,
+                        attempt,
+                        Some(error.code()),
+                        error.retry_cause(),
+                    )
+                    .await
+                    {
+                        BackoffOutcome::Resume => {}
+                        BackoffOutcome::Paused => {
+                            attempt = 0;
+                            if !wait_paused(&mut paused, &mut outbox, &events, &mut commands).await
+                            {
+                                return ControlEnd::Stopped;
+                            }
+                        }
+                        BackoffOutcome::Stopped => return ControlEnd::Stopped,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reports the reconnect delay and waits it out.
+    async fn reconnect(
+        events: &mpsc::Sender<ControlEvent>,
+        outbox: &mut Outbox,
+        commands: &mut mpsc::Receiver<Command>,
+        paused: &mut watch::Receiver<bool>,
+        attempt: u32,
+        code: Option<ErrorCode>,
+        cause: RetryCause,
+    ) -> BackoffOutcome {
+        let delay = jittered_delay(attempt, random_jitter_sample());
+        outbox.push(ControlEvent::State(ControlState::Reconnecting {
+            attempt,
+            delay_ms: delay.as_millis() as u64,
+            code,
+        }));
+        if !outbox.flush(events) {
+            return BackoffOutcome::Stopped;
+        }
+        debug!(
+            target: "latchet_core::control::retry",
+            cause = cause.label(),
+            attempt,
+            delay_ms = delay.as_millis() as u64,
+            "waiting before the next control connection"
+        );
+        wait_backoff(delay, outbox, events, commands, paused).await
+    }
+
+    /// Dials one endpoint and authenticates the server on it.
+    ///
+    /// The TCP connection and the TLS handshake are separate deadlines: a name
+    /// that resolves but does not answer must not hold the attempt longer than
+    /// one connect timeout, and the handshake deadline covers a peer that
+    /// completes the TCP connection but never speaks.
+    async fn connect_transport(
+        &self,
+        endpoint: &ControlEndpoint,
+    ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NodeId>), ConnectionError> {
+        // An IPv6 control endpoint is an address literal, which a socket
+        // address string has to write in brackets.
+        let host = endpoint.host();
+        let address = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{host}]:{}", endpoint.port())
+        } else {
+            format!("{host}:{}", endpoint.port())
+        };
+        let stream = match &self.config.proxy {
+            Some(proxy) => {
+                let target = TargetAddr::new(host, endpoint.port())
+                    .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?;
+                proxy
+                    .connect(&target, CONNECT_TIMEOUT)
+                    .await
+                    .map_err(|error| ConnectionError::Io(io::Error::other(error.to_string())))?
+            }
+            None => tokio::time::timeout(CONNECT_TIMEOUT, crate::egress::connect_tcp(&address))
+                .await
+                .map_err(|_| {
+                    ConnectionError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "the control endpoint {endpoint} did not accept a connection within {} seconds",
+                            CONNECT_TIMEOUT.as_secs()
+                        ),
+                    ))
+                })?
+                .map_err(ConnectionError::Io)?,
+        };
+        stream.set_nodelay(true).ok();
+
+        // While a rotation is in flight more than one server key is accepted,
+        // and the handshake reports which one answered: a connection that landed
+        // on the announced next key pins it.
+        let now = server_key::unix_now();
+        let accepted: Vec<tls::NodeKey> = self
+            .config
+            .server_keys
+            .accepted(now)
+            .into_iter()
+            .map(|key| *key.as_bytes())
+            .collect();
+        let outcome = tls::ServerKeyOutcome::new();
+        let tls_config = tls::client_config_control_accepting(
+            &self.config.identity,
+            accepted,
+            Arc::clone(&outcome),
+        )?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+        let tls = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            connector.connect(ControlConfig::server_name_for(endpoint), stream),
+        )
+        .await
+        .map_err(|_| ConnectionError::HandshakeTimeout)?
+        .map_err(|error| {
+            // A handshake that failed after the server presented a key this node
+            // does not accept is the rotation case, not a broken peer: the caller
+            // reports it as a changed server key.
+            if outcome.rejected() {
+                ConnectionError::ServerKeyChanged
+            } else {
+                ConnectionError::Io(io::Error::other(error.to_string()))
+            }
+        })?;
+        let matched = outcome.matched().map(NodeId::from_bytes);
+        Ok((tls, matched))
+    }
+
+    async fn connect_and_serve(
+        &mut self,
+        events: &mpsc::Sender<ControlEvent>,
+        outbox: &mut Outbox,
+        commands: &mut mpsc::Receiver<Command>,
+        paused: &mut watch::Receiver<bool>,
+    ) -> Result<Attempt, ConnectionError> {
+        if *paused.borrow_and_update() {
+            return Ok(Attempt::Paused);
+        }
+        // Connect to the first address that answers. Every address is dialed and
+        // authenticated on its own attempt: its name is resolved again here (a
+        // domain may point somewhere else than it did last time), and its
+        // certificate has to carry the pinned server key, so an address that
+        // answers with another key fails exactly like an unreachable one. The
+        // address that answered last time is tried first.
+        let endpoints = self.endpoints();
+        let mut first_error = None;
+        let mut saw_key_change = false;
+        let mut connected = None;
+        for index in self.attempt_order(endpoints.len()) {
+            let dialed = tokio::select! {
+                biased;
+                _ = wait_until_paused(paused) => return Ok(Attempt::Paused),
+                result = self.connect_transport(&endpoints[index]) => result,
+            };
+            match dialed {
+                Ok((tls, matched)) => {
+                    connected = Some((index, tls, matched));
+                    break;
+                }
+                Err(error) => {
+                    debug!(
+                        endpoint = %endpoints[index],
+                        %error,
+                        "control endpoint attempt failed"
+                    );
+                    saw_key_change |= matches!(error, ConnectionError::ServerKeyChanged);
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        let Some((index, tls, matched)) = connected else {
+            // Every address answered with a key this node does not trust: the
+            // network rotated its server key and this node was left behind.
+            if saw_key_change {
+                return Err(ConnectionError::ServerKeyChanged);
+            }
+            return Err(first_error.expect("a token names at least one endpoint"));
+        };
+        debug!(endpoint = %endpoints[index], "control connection established");
+        outbox.push(ControlEvent::KeyExchange(tls::kx_group_name(
+            tls.get_ref().1.negotiated_key_exchange_group(),
+        )));
+        // A connection that landed on the announced next key pins it now: the
+        // node reports the new key so it is persisted, and the old one is never
+        // accepted again.
+        if let Some(matched) = matched {
+            if self.config.server_keys.pin(matched) {
+                outbox.push(ControlEvent::ServerKeyPinned(matched));
+                if !outbox.flush(events) {
+                    return Ok(Attempt::Stopped);
+                }
+            }
+        }
+        let last_good = Some(index);
+
+        // A server that negotiated no control ALPN does not speak this
+        // protocol, and nothing it would answer can be read.
+        if tls.get_ref().1.alpn_protocol() != Some(naming::CONTROL_ALPN) {
+            return Ok(Attempt::Permanent(control_alpn_missing()));
+        }
+        let (read_half, mut write_half) = tokio::io::split(tls);
+        let mut reader = FrameReader::new(read_half);
+
+        // Registration is the first request on every connection.
+        let params = RegisterParams {
+            // The restored server recognizes registered nodes by their key.
+            join_secret: self.config.join_secret.take(),
+            name: if self.registered_once {
+                None
+            } else {
+                self.config.requested_name.clone()
+            },
+            hostname: self.config.hostname.clone(),
+            os: self.config.os.clone(),
+            arch: self.config.arch.clone(),
+            version: self.config.version.clone(),
+            ephemeral: self.config.ephemeral.then_some(true),
+            protocol: naming::PROTOCOL_VERSION,
+            // The lock proof is sent on the first registration of this client:
+            // later ones are recognised by the saved identity.
+            lock: if !self.registered_once {
+                self.lock_proof.take()
+            } else {
+                None
+            },
+        };
+        let result: RegisterResult = match self
+            .request_once(&mut write_half, &mut reader, 1, Method::Register, &params)
+            .await?
+        {
+            Ok(raw) => serde_json::from_str(raw.get()).map_err(|_| ConnectionError::Protocol)?,
+            Err(error) => {
+                if is_permanent(error.code) {
+                    return Ok(Attempt::Permanent(error));
+                }
+                return Ok(Attempt::Transient {
+                    registered: false,
+                    code: Some(error.code),
+                    cause: RetryCause::ServerError,
+                });
+            }
+        };
+        self.registered_once = true;
+        // From now on the address that answered is the first one tried, so a
+        // reconnect does not spend time on the ones that did not answer.
+        self.last_good = last_good;
+        outbox.push(ControlEvent::Identity(result.clone()));
+        outbox.push(ControlEvent::State(ControlState::Registered {
+            name: result.name.clone(),
+            ip: result.ip,
+        }));
+        if !outbox.flush(events) {
+            return Ok(Attempt::Stopped);
+        }
+
+        // Subscribe before anything else can change, so no map update is
+        // missed between registration and the first push.
+        match self
+            .request_once(
+                &mut write_half,
+                &mut reader,
+                2,
+                Method::WatchNetmap,
+                &EmptyParams {},
+            )
+            .await?
+        {
+            Ok(_) => {}
+            Err(error) if is_permanent(error.code) => return Ok(Attempt::Permanent(error)),
+            Err(error) => {
+                return Ok(Attempt::Transient {
+                    registered: true,
+                    code: Some(error.code),
+                    cause: RetryCause::ServerError,
+                })
+            }
+        }
+
+        let self_id = NodeId::from_bytes(self.config.identity.node_key());
+        let server_keys = Arc::clone(&self.config.server_keys);
+
+        let mut pending: HashMap<u64, Pending> = HashMap::new();
+        let mut next_id: u64 = 3;
+        let mut ping = tokio::time::interval(PING_INTERVAL);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick of an interval completes immediately; the connection
+        // just registered, so the first ping is due one interval from now.
+        ping.tick().await;
+        let mut watchdog = tokio::time::interval(Duration::from_millis(250));
+        watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_frame = Instant::now();
+        let mut stop = false;
+        // The view turns whole maps, deltas and parts back into one map. It is
+        // per connection: the first map of every connection is whole and clears
+        // whatever the previous connection left behind.
+        let mut view = MapView::new(self_id);
+        let mut resync_streak: u32 = 0;
+        let mut last_resync: Option<Instant> = None;
+
+        while !stop {
+            if *paused.borrow_and_update() {
+                return self
+                    .pause_connection(&mut write_half, &mut reader, next_id, &mut pending)
+                    .await;
+            }
+            tokio::select! {
+                biased;
+                // Entering silent mode closes the control connection cleanly
+                // after informing the server, rather than letting the TCP
+                // session look unexpectedly dropped.
+                _ = wait_until_paused(paused) => {
+                    return self
+                        .pause_connection(&mut write_half, &mut reader, next_id, &mut pending)
+                        .await;
+                }
+                // Reading directly in this select, instead of from a detached
+                // reader task, means the TLS stream is closed the moment this
+                // loop ends: both halves live here, so the server sees the
+                // disconnect and marks the node offline immediately.
+                message = reader.next_message() => {
+                    match message {
+                        Ok(frame @ (ServerFrame::ResponseOk { .. } | ServerFrame::ResponseErr { .. })) => {
+                            last_frame = Instant::now();
+                            stop = resolve(&mut pending, frame);
+                        }
+                        Ok(ServerFrame::Event(event)) => {
+                            last_frame = Instant::now();
+                            // Any event other than a part ends a running part
+                            // sequence: the parts of one version arrive back to
+                            // back, so an event in between means the rest cannot
+                            // be trusted.
+                            let outcome = match event {
+                                PushEvent::Netmap(map) => {
+                                    let _ = view.on_other_event();
+                                    Some(view.on_full(*map))
+                                }
+                                PushEvent::Delta(delta) => {
+                                    let _ = view.on_other_event();
+                                    Some(view.on_delta(&delta))
+                                }
+                                PushEvent::Part(part) => {
+                                    Some(view.on_part(&part, std::time::Instant::now()))
+                                }
+                                PushEvent::MapError { error } => {
+                                    if is_permanent(error.code) {
+                                        return Ok(Attempt::Permanent(error));
+                                    }
+                                    // The server cannot build a map this node can
+                                    // receive. Surface it like a rejected map so
+                                    // the application and the event stream see
+                                    // the reason instead of a silent reconnect
+                                    // loop.
+                                    let _ = view.on_other_event();
+                                    outbox.push(ControlEvent::NetmapRejected(error));
+                                    None
+                                }
+                                PushEvent::Unknown { .. } => {
+                                    let _ = view.on_other_event();
+                                    None
+                                }
+                            };
+                            if let Some(outcome) = outcome {
+                                let mut resync_reason = None;
+                                match outcome {
+                                    ViewOutcome::Apply(map) => {
+                                        resync_streak = 0;
+                                        match verify_netmap(&map, self_id, &server_keys) {
+                                            Ok(()) => {
+                                                outbox.push(ControlEvent::Netmap(map));
+                                            }
+                                            Err(error) => {
+                                                outbox.push(ControlEvent::NetmapRejected(error));
+                                                // The view already moved to this
+                                                // version; a delta arriving next would
+                                                // merge onto a map this node did not
+                                                // accept. Ask for a whole map instead.
+                                                resync_reason =
+                                                    view.on_verification_failed().needs_resync();
+                                            }
+                                        }
+                                    }
+                                    ViewOutcome::Reject(error) => {
+                                        outbox.push(ControlEvent::NetmapRejected(error));
+                                    }
+                                    ViewOutcome::Ignore => {}
+                                    ViewOutcome::Resync(reason) => resync_reason = Some(reason),
+                                }
+                                if let Some(reason) = resync_reason {
+                                    if let Err(error) = note_resync(reason, &mut resync_streak) {
+                                        return Ok(self.transient(&error));
+                                    }
+                                    if let Err(error) = request_resync(
+                                        &mut write_half,
+                                        &mut next_id,
+                                        &mut pending,
+                                        &mut last_resync,
+                                    )
+                                    .await
+                                    {
+                                        return Ok(self.transient(&error));
+                                    }
+                                }
+                                if !outbox.flush(events) {
+                                    return Ok(Attempt::Stopped);
+                                }
+                            }
+                        }
+                        Err(error) => return Ok(self.transient(&error)),
+                    }
+                }
+                command = commands.recv() => {
+                    match command {
+                        None | Some(Command::Shutdown) => return Ok(Attempt::Stopped),
+                        Some(Command::Logout { reply }) => {
+                            let id = next_id;
+                            next_id += 1;
+                            match write_request(&mut write_half, id, Method::Logout, &empty_params()).await {
+                                Ok(()) => {
+                                    pending.insert(id, Pending {
+                                        reply: Reply::Logout(reply),
+                                        deadline: Instant::now() + REQUEST_TIMEOUT,
+                                    });
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(Err(error.to_error_object()));
+                                    return Ok(self.transient(&error));
+                                }
+                            }
+                        }
+                        Some(Command::Request { method, params, reply }) => {
+                            // The specification caps in-flight requests on one
+                            // connection; once the pending map is full, refuse
+                            // locally instead of queueing without bound. The
+                            // caller sees the same code the server uses when a
+                            // rate limit is hit, so retry policy is unchanged.
+                            if pending.len() >= MAX_INFLIGHT_REQUESTS {
+                                debug!(
+                                    method = method.as_str(),
+                                    limit = MAX_INFLIGHT_REQUESTS,
+                                    "control request refused locally: too many in flight"
+                                );
+                                let _ = reply.send(Err(ErrorObject::from_code(ErrorCode::RateLimited)));
+                            } else {
+                                let id = next_id;
+                                next_id += 1;
+                                match write_request(&mut write_half, id, method, &params).await {
+                                    Ok(()) => {
+                                        pending.insert(id, Pending {
+                                            reply: Reply::Request(reply),
+                                            deadline: Instant::now() + REQUEST_TIMEOUT,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        let _ = reply.send(Err(error.to_error_object()));
+                                        return Ok(self.transient(&error));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ = ping.tick() => {
+                    // A saturated connection keeps its map at the limit: the
+                    // ping is skipped rather than allowed to grow it past the
+                    // cap. The watchdog already fails the pending requests if
+                    // the connection is dead.
+                    if pending.len() < MAX_INFLIGHT_REQUESTS {
+                        let id = next_id;
+                        next_id += 1;
+                        if let Err(error) = write_request(&mut write_half, id, Method::Ping, &empty_params()).await {
+                            return Ok(self.transient(&error));
+                        }
+                        // The ping answer is not used; its deadline is, because a
+                        // missing answer means the connection is no longer usable.
+                        let (reply, _discard) = oneshot::channel();
+                        pending.insert(id, Pending {
+                            reply: Reply::Request(reply),
+                            deadline: Instant::now() + REQUEST_TIMEOUT,
+                        });
+                    }
+                }
+                _ = watchdog.tick() => {
+                    if !outbox.flush(events) {
+                        return Ok(Attempt::Stopped);
+                    }
+                    // A part sequence that never finished is dropped, and the
+                    // node asks for a whole map instead of waiting for parts that
+                    // are not coming.
+                    if let ViewOutcome::Resync(reason) = view.on_timeout(std::time::Instant::now()) {
+                        if let Err(error) = note_resync(reason, &mut resync_streak) {
+                            return Ok(self.transient(&error));
+                        }
+                        if let Err(error) = request_resync(
+                            &mut write_half,
+                            &mut next_id,
+                            &mut pending,
+                            &mut last_resync,
+                        )
+                        .await
+                        {
+                            return Ok(self.transient(&error));
+                        }
+                    }
+                    if last_frame.elapsed() >= IDLE_TIMEOUT {
+                        return Ok(self.transient(&ConnectionError::Idle));
+                    }
+                    if let Some(deadline) = pending.values().map(|entry| entry.deadline).min() {
+                        if Instant::now() >= deadline {
+                            fail_pending(&mut pending, &ConnectionError::RequestTimeout);
+                            return Ok(self.transient(&ConnectionError::RequestTimeout));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Attempt::Stopped)
+    }
+
+    /// Notifies the server that the node is pausing for silent mode, waits
+    /// briefly for acknowledgement (tolerating `unknown_method` on older
+    /// servers), and shuts down the TLS write side cleanly.
+    async fn pause_connection<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
+        &self,
+        write_half: &mut W,
+        reader: &mut FrameReader<R>,
+        pause_id: u64,
+        pending: &mut HashMap<u64, Pending>,
+    ) -> Result<Attempt, ConnectionError> {
+        if write_request(write_half, pause_id, Method::Pause, &empty_params())
+            .await
+            .is_ok()
+        {
+            let deadline = Instant::now() + PAUSE_ACK_TIMEOUT;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, reader.next_message()).await {
+                    Ok(Ok(ServerFrame::ResponseOk { id, .. })) if id == pause_id => {
+                        break;
+                    }
+                    Ok(Ok(ServerFrame::ResponseErr { id, error })) if id == pause_id => {
+                        // Silent mode starts locally whatever the server said:
+                        // it then marks the node offline when the connection
+                        // closes.
+                        debug!(%error, "pause request failed before silent sleep");
+                        break;
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+        }
+        fail_pending(pending, &ConnectionError::Closed);
+        let _ = tokio::time::timeout(Duration::from_millis(200), write_half.shutdown()).await;
+        Ok(Attempt::Paused)
+    }
+
+    /// Reports a transient failure that ended the connection.
+    fn transient(&self, error: &ConnectionError) -> Attempt {
+        debug!(%error, "control connection ended");
+        Attempt::Transient {
+            registered: self.registered_once,
+            code: Some(error.code()),
+            cause: error.retry_cause(),
+        }
+    }
+
+    /// One request before the main loop exists.
+    async fn request_once<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        reader: &mut FrameReader<impl AsyncRead + Unpin>,
+        id: u64,
+        method: Method,
+        params: &impl Serialize,
+    ) -> Result<Result<Box<RawValue>, ErrorObject>, ConnectionError> {
+        write_request(writer, id, method, params).await?;
+        let message = tokio::time::timeout(REQUEST_TIMEOUT, reader.next_message())
+            .await
+            .map_err(|_| ConnectionError::RequestTimeout)??;
+        match message {
+            ServerFrame::ResponseOk { id: got, result } if got == id => Ok(Ok(result)),
+            ServerFrame::ResponseErr { id: got, error } if got == id => Ok(Err(error)),
+            ServerFrame::Event(PushEvent::MapError { error })
+                if method == Method::WatchNetmap && is_permanent(error.code) =>
+            {
+                Ok(Err(error))
+            }
+            _ => Err(ConnectionError::Protocol),
+        }
+    }
+}
+
+/// The empty parameter object of a method that takes none.
+const fn empty_params() -> EmptyParams {
+    EmptyParams {}
+}
+
+/// Resolves one response against the pending requests. Returns true when the
+/// answered request was the logout that stops the connection.
+fn resolve(pending: &mut HashMap<u64, Pending>, frame: ServerFrame) -> bool {
+    let id = match &frame {
+        ServerFrame::ResponseOk { id, .. } | ServerFrame::ResponseErr { id, .. } => *id,
+        ServerFrame::Event(_) => return false,
+    };
+    let Some(entry) = pending.remove(&id) else {
+        // A response to an id this client is not waiting for is ignored.
+        return false;
+    };
+    crate::shrink_map_if_sparse(pending, 16);
+    match (entry.reply, frame) {
+        (Reply::Request(reply), ServerFrame::ResponseOk { result, .. }) => {
+            let _ = reply.send(Ok(result));
+            false
+        }
+        (Reply::Request(reply), ServerFrame::ResponseErr { error, .. }) => {
+            let _ = reply.send(Err(error));
+            false
+        }
+        (Reply::Logout(reply), ServerFrame::ResponseOk { .. }) => {
+            let _ = reply.send(Ok(()));
+            true
+        }
+        (Reply::Logout(reply), ServerFrame::ResponseErr { error, .. }) => {
+            let _ = reply.send(Err(error));
+            false
+        }
+        (_, ServerFrame::Event(_)) => false,
+    }
+}
+
+/// Counts one repair the node had to ask for.
+///
+/// A repeated need for a whole map means the changes arriving do not fit the
+/// version the node holds; replacing the connection is the only repair left, so
+/// the streak is bounded. A delta that arrives while a resync is already
+/// outstanding is not a new attempt.
+fn note_resync(reason: ResyncReason, streak: &mut u32) -> Result<(), ConnectionError> {
+    if reason == ResyncReason::ResyncPending {
+        return Ok(());
+    }
+    *streak += 1;
+    if *streak > MAX_RESYNC_STREAK {
+        return Err(ConnectionError::MapStreamBroken);
+    }
+    Ok(())
+}
+
+/// Sends one `netmap_resync` request, at most once per [RESYNC_INTERVAL].
+///
+/// The answer carries nothing; the repair is the whole map the server pushes
+/// next. The request is tracked as a pending request so its answer is consumed
+/// and a server that never answers still trips the request timeout.
+async fn request_resync<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    next_id: &mut u64,
+    pending: &mut HashMap<u64, Pending>,
+    last: &mut Option<Instant>,
+) -> Result<(), ConnectionError> {
+    let now = Instant::now();
+    if last.is_some_and(|previous| now.duration_since(previous) < RESYNC_INTERVAL) {
+        return Ok(());
+    }
+    if pending.len() >= MAX_INFLIGHT_REQUESTS {
+        return Ok(());
+    }
+    let id = *next_id;
+    *next_id += 1;
+    write_request(writer, id, Method::NetmapResync, &empty_params()).await?;
+    *last = Some(now);
+    let (reply, _discard) = oneshot::channel();
+    pending.insert(
+        id,
+        Pending {
+            reply: Reply::Request(reply),
+            deadline: now + REQUEST_TIMEOUT,
+        },
+    );
+    Ok(())
+}
+
+/// Fails every pending request with the reason the connection ended.
+fn fail_pending(pending: &mut HashMap<u64, Pending>, error: &ConnectionError) {
+    let object = error.to_error_object();
+    for (_, entry) in pending.drain() {
+        match entry.reply {
+            Reply::Request(reply) => {
+                let _ = reply.send(Err(object.clone()));
+            }
+            Reply::Logout(reply) => {
+                let _ = reply.send(Err(object.clone()));
+            }
+        }
+    }
+    crate::shrink_map_if_sparse(pending, 16);
+}
+
+/// Verifies a network map before it is applied.
+///
+/// The map must be internally valid for this node and its relay ticket must
+/// carry a valid signature from the pinned server key. A map that fails is not
+/// applied and the node keeps its previous view.
+fn verify_netmap(
+    map: &Netmap,
+    self_id: NodeId,
+    server_keys: &ServerKeyTrust,
+) -> Result<(), ErrorObject> {
+    let invalid = |message: String| ErrorObject::new(ErrorCode::NetmapInvalid, message);
+    map.validate_for(self_id)
+        .map_err(|error| invalid(format!("The network map is not valid: {error}.")))?;
+    let payload = map
+        .relay_ticket
+        .payload_bytes()
+        .map_err(|error| invalid(format!("The relay ticket payload is not valid: {error}.")))?;
+    let signature = map
+        .relay_ticket
+        .signature()
+        .map_err(|error| invalid(format!("The relay ticket signature is not valid: {error}.")))?;
+    if !server_keys.verifies_ticket(&payload, &signature, server_key::unix_now()) {
+        return Err(invalid(
+            "The relay ticket is not signed by this network's server key.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads length prefixed JSON messages from one connection.
+struct FrameReader<R> {
+    read: R,
+    decoder: FrameDecoder,
+    // Keep the read scratch buffer off the async state machine stack so
+    // `ControlClient::connect_and_serve` does not embed 8 KiB per future.
+    read_buf: Box<[u8]>,
+}
+
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    fn new(read: R) -> Self {
+        Self {
+            read,
+            decoder: FrameDecoder::new(),
+            read_buf: vec![0u8; READ_BUFFER].into_boxed_slice(),
+        }
+    }
+
+    async fn next_message(&mut self) -> Result<ServerFrame, ConnectionError> {
+        loop {
+            match self.decoder.next_frame() {
+                Ok(Some(payload)) => {
+                    return match ServerFrame::decode(&payload) {
+                        Ok(message) => Ok(message),
+                        Err(_) => {
+                            if let Some(error) = classify_invalid_netmap(&payload) {
+                                Ok(ServerFrame::Event(PushEvent::MapError { error }))
+                            } else {
+                                Err(ConnectionError::Protocol)
+                            }
+                        }
+                    };
+                }
+                Ok(None) => {}
+                Err(_) => return Err(ConnectionError::Protocol),
+            }
+            let read = self
+                .read
+                .read(&mut self.read_buf)
+                .await
+                .map_err(ConnectionError::Io)?;
+            if read == 0 {
+                return Err(ConnectionError::Closed);
+            }
+            self.decoder
+                .push(&self.read_buf[..read])
+                .map_err(|_| ConnectionError::Protocol)?;
+        }
+    }
+}
+
+/// Classifies a `"netmap"` push that failed [`Netmap::validate`] so the node
+/// surfaces `netmap_invalid` via [`ControlEvent::NetmapRejected`] instead of
+/// dropping the connection with a generic protocol-decode error.
+fn classify_invalid_netmap(payload: &[u8]) -> Option<ErrorObject> {
+    latchet_proto::json::validate(payload).ok()?;
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        event: Option<&'a str>,
+        #[serde(borrow)]
+        data: Option<&'a RawValue>,
+    }
+    let env: Envelope<'_> = serde_json::from_slice(payload).ok()?;
+    if env.event != Some("netmap") {
+        return None;
+    }
+    let data = env.data?;
+    let map: Netmap = serde_json::from_str(data.get()).ok()?;
+    let error = map.validate().err()?;
+    Some(ErrorObject::new(
+        ErrorCode::NetmapInvalid,
+        format!("The network map is not valid: {error}."),
+    ))
+}
+
+/// Writes one request frame.
+async fn write_request<W: AsyncWrite + Unpin, T: Serialize + ?Sized>(
+    writer: &mut W,
+    id: u64,
+    method: Method,
+    params: &T,
+) -> Result<(), ConnectionError> {
+    let frame = encode_request_frame(id, method, params).map_err(|_| ConnectionError::Protocol)?;
+    writer
+        .write_all(&frame)
+        .await
+        .map_err(ConnectionError::Io)?;
+    writer.flush().await.map_err(ConnectionError::Io)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackoffOutcome {
+    Resume,
+    Paused,
+    Stopped,
+}
+
+async fn wait_until_paused(paused: &mut watch::Receiver<bool>) {
+    loop {
+        if *paused.borrow_and_update() {
+            return;
+        }
+        if paused.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Waits while silent mode is active with zero periodic wakeups once pending
+/// events are flushed. Returns false when the client stopped or dropped.
+async fn wait_paused(
+    paused: &mut watch::Receiver<bool>,
+    outbox: &mut Outbox,
+    events: &mpsc::Sender<ControlEvent>,
+    commands: &mut mpsc::Receiver<Command>,
+) -> bool {
+    outbox.push(ControlEvent::State(ControlState::Paused));
+    if !outbox.flush(events) {
+        return false;
+    }
+    loop {
+        if !*paused.borrow_and_update() {
+            return true;
+        }
+        let flush_pending = outbox.has_pending();
+        tokio::select! {
+            changed = paused.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)), if flush_pending => {
+                if !outbox.flush(events) {
+                    return false;
+                }
+            }
+            command = commands.recv() => match command {
+                None | Some(Command::Shutdown) => return false,
+                Some(Command::Logout { reply }) => {
+                    let _ = reply.send(Err(unavailable()));
+                }
+                Some(Command::Request { reply, .. }) => {
+                    let _ = reply.send(Err(unavailable()));
+                }
+            },
+        }
+    }
+}
+
+/// Waits for the reconnect delay while answering queued commands with a
+/// transient failure, so callers do not hang while the client is offline.
+///
+/// The application may drain its events while the client waits, so delivery is
+/// retried on a short tick and the newest map is handed over as soon as room
+/// appears.
+async fn wait_backoff(
+    delay: Duration,
+    outbox: &mut Outbox,
+    events: &mpsc::Sender<ControlEvent>,
+    commands: &mut mpsc::Receiver<Command>,
+    paused: &mut watch::Receiver<bool>,
+) -> BackoffOutcome {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    let mut delivery = tokio::time::interval(Duration::from_millis(50));
+    delivery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        if *paused.borrow_and_update() {
+            return BackoffOutcome::Paused;
+        }
+        tokio::select! {
+            _ = wait_until_paused(paused) => return BackoffOutcome::Paused,
+            _ = &mut sleep => {
+                let _ = outbox.flush(events);
+                return if outbox.is_closed() {
+                    BackoffOutcome::Stopped
+                } else {
+                    BackoffOutcome::Resume
+                };
+            }
+            _ = delivery.tick() => {
+                if !outbox.flush(events) {
+                    return BackoffOutcome::Stopped;
+                }
+            }
+            command = commands.recv() => match command {
+                None => return BackoffOutcome::Stopped,
+                Some(Command::Shutdown) => return BackoffOutcome::Stopped,
+                Some(Command::Logout { reply }) => {
+                    let _ = reply.send(Err(unavailable()));
+                }
+                Some(Command::Request { reply, .. }) => {
+                    let _ = reply.send(Err(unavailable()));
+                }
+            },
+        }
+    }
+}
+
+/// Outcome of logging a node out from its saved identity when the daemon is
+/// not running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedLogout {
+    /// There was no saved registration to clear.
+    Nothing,
+    /// The server acknowledged the logout and the local registration is gone.
+    LoggedOut,
+    /// The server no longer knows the node, so the local registration is gone.
+    Removed,
+}
+
+fn removed_on_server(code: ErrorCode) -> bool {
+    matches!(code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
+}
+
+/// Logs out using only the saved identity and state directory.
+///
+/// This is the fallback for `down --logout` when the daemon is not running. It
+/// opens a control connection, waits for registration, sends logout, and clears
+/// the local registration only when the server confirms or reports the identity
+/// as already removed. A transport failure leaves the registration untouched.
+pub async fn logout_saved(
+    location: &crate::state::StateLocation,
+) -> Result<SavedLogout, ErrorObject> {
+    let Some(saved) = crate::state::load(location)? else {
+        return Ok(SavedLogout::Nothing);
+    };
+    let identity = crate::state::load_or_create_identity(location)?;
+    let endpoint = saved.endpoint()?;
+    let config = ControlConfig::from_saved(endpoint, saved.server_key, identity);
+    let (sender, mut events) = mpsc::channel(8);
+    let handle = ControlClient::new(config).spawn(sender);
+    let registered = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match events.recv().await {
+                Some(ControlEvent::State(ControlState::Registered { .. })) => return Ok(true),
+                Some(ControlEvent::State(ControlState::Failed(error)))
+                    if removed_on_server(error.code) =>
+                {
+                    return Ok(false)
+                }
+                Some(ControlEvent::State(ControlState::Failed(error))) => return Err(error),
+                Some(_) => {}
+                None => return Err(unavailable()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::ControlUnavailable,
+            "The control plane did not answer the logout in time. Check the network and try again.",
+        )
+    })??;
+    let result = if registered {
+        match handle.logout().await {
+            Ok(()) => Ok(SavedLogout::LoggedOut),
+            Err(error) if removed_on_server(error.code) => Ok(SavedLogout::Removed),
+            Err(error) => Err(error),
+        }
+    } else {
+        Ok(SavedLogout::Removed)
+    };
+    match result {
+        Ok(outcome) => {
+            crate::state::clear_registration(location)?;
+            Ok(outcome)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod logout_saved_tests {
+    use super::*;
+
+    #[test]
+    fn only_removed_and_expired_identities_clear_the_registration() {
+        assert!(removed_on_server(ErrorCode::NodeRemoved));
+        assert!(removed_on_server(ErrorCode::NodeExpired));
+        assert!(!removed_on_server(ErrorCode::Unauthorized));
+        assert!(!removed_on_server(ErrorCode::ControlUnavailable));
+    }
+}
+
+fn unavailable() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "The control plane is currently unreachable.",
+    )
+}
+
+/// True when retrying a registration cannot help.
+pub fn is_permanent(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::JoinSecretInvalid
+            | ErrorCode::JoinSecretExpired
+            | ErrorCode::JoinSecretRevoked
+            | ErrorCode::JoinSecretExhausted
+            | ErrorCode::InvalidJoinToken
+            | ErrorCode::NodeRemoved
+            | ErrorCode::NodeExpired
+            | ErrorCode::VersionUnsupported
+            | ErrorCode::NameTaken
+    )
+}
+
+/// The nominal delay before reconnect attempt number `attempt`, starting at 1.
+///
+/// Attempt 1 is the first reconnect after a connection was lost; it is spread
+/// uniformly over [FIRST_RECONNECT_SPREAD_MS] instead of growing. From attempt 2
+/// the delay doubles from one second and stops at [MAX_BACKOFF_SECS].
+pub fn backoff_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 | 1 => Duration::ZERO,
+        2 => Duration::from_secs(1),
+        _ => Duration::from_secs(1u64 << (attempt - 2).min(6))
+            .min(Duration::from_secs(MAX_BACKOFF_SECS)),
+    }
+}
+
+/// Applies the reconnect policy of the protocol to one sample in 0..=1000.
+///
+/// The first attempt draws its whole delay uniformly from the five second
+/// window; later attempts apply the ±[JITTER_PERCENT] jitter to the nominal
+/// exponential and cap the result at [MAX_BACKOFF_SECS], so no reconnect waits
+/// longer than the documented maximum even with jitter.
+///
+/// The sample makes the result reproducible in tests while production draws it
+/// from the system random number generator.
+pub fn jittered_delay(attempt: u32, sample: u64) -> Duration {
+    let sample = sample.min(1000);
+    if attempt <= 1 {
+        return Duration::from_millis(FIRST_RECONNECT_SPREAD_MS * sample / 1000);
+    }
+    let base = backoff_delay(attempt).as_millis() as u64;
+    let low = base * (100 - JITTER_PERCENT) / 100;
+    let high = base * (100 + JITTER_PERCENT) / 100;
+    let span = high - low;
+    Duration::from_millis(low + span * sample / 1000).min(Duration::from_secs(MAX_BACKOFF_SECS))
+}
+
+/// Draws a jitter sample from the system random number generator.
+fn random_jitter_sample() -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        // A failing system random number generator is fatal elsewhere; here the
+        // midpoint keeps the reconnect loop working without biasing it.
+        return 500;
+    }
+    u64::from_le_bytes(bytes) % 1001
+}
+
+pub fn platform_os() -> String {
+    match std::env::consts::OS {
+        "linux" => "linux",
+        "macos" => "macos",
+        "windows" => "windows",
+        _ => "other",
+    }
+    .to_owned()
+}
+
+pub fn platform_arch() -> String {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        "arm" => "armv7",
+        "x86" => "x86",
+        _ => "other",
+    }
+    .to_owned()
+}
+
+/// The operating system host name, bounded to what the protocol accepts.
+pub fn hostname() -> String {
+    // The OS answer comes first: a service manager starts the daemon without
+    // the shell's HOSTNAME variable, which would name every installed node
+    // "unknown".
+    let Some(text) = latchet_sys::host_name().or_else(|| std::env::var("HOSTNAME").ok()) else {
+        return "unknown".to_owned();
+    };
+    let text = text.as_str();
+    let bytes = text.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 253
+        || !bytes.iter().all(|byte| (0x21..=0x7e).contains(byte))
+    {
+        return "unknown".to_owned();
+    }
+    text.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server_key::NextServerKey;
+    use latchet_proto::control::Response;
+    use latchet_proto::identity::NetworkId;
+    use latchet_proto::netmap::{Network, RelayTicket, RelayTicketPayload, SelfNode};
+    use ring::signature::KeyPair;
+
+    const NETWORK_ID: &str = "u7Ql2mYb9Xe4Tz1pRc3aBw";
+    const SERVER_SEED: [u8; 32] = [7u8; 32];
+
+    fn server_keypair() -> ring::signature::Ed25519KeyPair {
+        ring::signature::Ed25519KeyPair::from_seed_unchecked(&SERVER_SEED).expect("key")
+    }
+
+    fn server_key() -> NodeId {
+        let key = server_keypair();
+        NodeId::from_slice(key.public_key().as_ref()).expect("node id")
+    }
+
+    fn node_id(byte: u8) -> NodeId {
+        NodeId::from_slice(&[byte; 32]).expect("node id")
+    }
+
+    fn signed_ticket(node: NodeId, exp: u64) -> RelayTicket {
+        let payload = serde_json::to_vec(&RelayTicketPayload::new(
+            node,
+            NetworkId::parse(NETWORK_ID).expect("network id"),
+            exp,
+        ))
+        .expect("ticket json");
+        let key = server_keypair();
+        let signature = key.sign(&latchet_proto::sign::relay_ticket_signing_input(&payload));
+        let mut bytes = [0u8; 64];
+        bytes.copy_from_slice(signature.as_ref());
+        RelayTicket::from_raw(&payload, &bytes)
+    }
+
+    fn sample_map(self_id: NodeId) -> Netmap {
+        Netmap {
+            version: 1,
+            network: Network {
+                id: NetworkId::parse(NETWORK_ID).expect("network id"),
+                suffix: "latchet.internal".to_owned(),
+            },
+            self_node: SelfNode {
+                key: self_id,
+                name: NodeName::parse("api").expect("name"),
+                ip: Ipv4Addr::new(100, 64, 0, 5),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+                ip6: None,
+            },
+            peers: Vec::new(),
+            relays: Vec::new(),
+            relay_ticket: signed_ticket(self_id, 1_760_003_600),
+            endpoints: Vec::new(),
+            server_time: 1_760_000_000,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        }
+    }
+
+    #[test]
+    fn backoff_follows_the_documented_sequence() {
+        // Attempts 0 and 1 are the first reconnect and carry no nominal delay:
+        // their delay is the uniform spread, applied by `jittered_delay`.
+        assert_eq!(backoff_delay(0), Duration::ZERO);
+        assert_eq!(backoff_delay(1), Duration::ZERO);
+        let seconds: Vec<u64> = (2..=10)
+            .map(|attempt| backoff_delay(attempt).as_secs())
+            .collect();
+        assert_eq!(seconds, vec![1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+
+    #[test]
+    fn the_first_reconnect_is_spread_over_five_seconds() {
+        // A server restart drops every node at once; the first attempt must not
+        // be a fixed one second that re-creates the burst.
+        assert_eq!(jittered_delay(1, 0), Duration::ZERO);
+        assert_eq!(
+            jittered_delay(1, 500),
+            Duration::from_millis(FIRST_RECONNECT_SPREAD_MS / 2)
+        );
+        assert_eq!(
+            jittered_delay(1, 1000),
+            Duration::from_millis(FIRST_RECONNECT_SPREAD_MS)
+        );
+        assert_eq!(jittered_delay(0, 1000), jittered_delay(1, 1000));
+        // Every sample lands inside the window, and the low samples are far
+        // from the old fixed one second.
+        for sample in 0..=1000 {
+            let delay = jittered_delay(1, sample).as_millis() as u64;
+            assert!(
+                delay <= FIRST_RECONNECT_SPREAD_MS,
+                "sample {sample}: {delay}"
+            );
+        }
+        assert!(jittered_delay(1, 0) < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn jitter_stays_within_twenty_percent_and_caps_at_a_minute() {
+        for attempt in 2..=12 {
+            let base = backoff_delay(attempt).as_millis() as u64;
+            let low = base * 80 / 100;
+            let high = (base * 120 / 100).min(MAX_BACKOFF_SECS * 1000);
+            assert_eq!(jittered_delay(attempt, 0).as_millis() as u64, low);
+            assert_eq!(jittered_delay(attempt, 1000).as_millis() as u64, high);
+            let mut previous = 0;
+            for sample in 0..=1000 {
+                let delay = jittered_delay(attempt, sample).as_millis() as u64;
+                assert!(
+                    delay >= low && delay <= high,
+                    "attempt {attempt} sample {sample} gave {delay}"
+                );
+                assert!(
+                    delay >= previous,
+                    "jitter must not shorten with a larger sample"
+                );
+                previous = delay;
+            }
+            assert!(
+                jittered_delay(attempt, 1000) <= Duration::from_secs(MAX_BACKOFF_SECS),
+                "attempt {attempt} exceeded the documented cap"
+            );
+        }
+        // The exponential reaches the cap and stays there.
+        assert_eq!(backoff_delay(12), Duration::from_secs(MAX_BACKOFF_SECS));
+    }
+
+    #[test]
+    fn permanent_errors_match_the_specification() {
+        for code in [
+            ErrorCode::JoinSecretInvalid,
+            ErrorCode::JoinSecretExpired,
+            ErrorCode::JoinSecretRevoked,
+            ErrorCode::JoinSecretExhausted,
+            ErrorCode::InvalidJoinToken,
+            ErrorCode::NodeRemoved,
+            ErrorCode::NodeExpired,
+            ErrorCode::VersionUnsupported,
+            ErrorCode::NameTaken,
+        ] {
+            assert!(is_permanent(code), "{code} must be permanent");
+        }
+        for code in [
+            ErrorCode::Internal,
+            ErrorCode::RateLimited,
+            ErrorCode::ResourceLimit,
+            ErrorCode::ControlUnavailable,
+            ErrorCode::Timeout,
+            ErrorCode::Unauthorized,
+        ] {
+            assert!(!is_permanent(code), "{code} must be retried");
+        }
+    }
+
+    #[test]
+    fn a_map_with_a_valid_ticket_is_accepted() {
+        let self_id = node_id(0x11);
+        let map = sample_map(self_id);
+        verify_netmap(&map, self_id, &ServerKeyTrust::new(server_key(), None)).expect("valid map");
+    }
+
+    #[test]
+    fn a_map_with_a_tampered_ticket_is_rejected() {
+        let self_id = node_id(0x11);
+        let mut map = sample_map(self_id);
+        let payload = map.relay_ticket.payload_bytes().expect("payload");
+        let mut signature = map.relay_ticket.signature().expect("signature");
+        signature[0] ^= 1;
+        map.relay_ticket = RelayTicket::from_raw(&payload, &signature);
+        let error = verify_netmap(&map, self_id, &ServerKeyTrust::new(server_key(), None))
+            .expect_err("tampered ticket");
+        assert_eq!(error.code, ErrorCode::NetmapInvalid);
+    }
+
+    #[test]
+    fn a_map_addressed_to_another_node_is_rejected() {
+        let self_id = node_id(0x11);
+        let map = sample_map(self_id);
+        let error = verify_netmap(
+            &map,
+            node_id(0x22),
+            &ServerKeyTrust::new(server_key(), None),
+        )
+        .expect_err("foreign map");
+        assert_eq!(error.code, ErrorCode::NetmapInvalid);
+    }
+
+    #[test]
+    fn a_map_signed_by_another_key_is_rejected() {
+        let self_id = node_id(0x11);
+        let map = sample_map(self_id);
+        let error = verify_netmap(&map, self_id, &ServerKeyTrust::new(node_id(0x99), None))
+            .expect_err("wrong server key");
+        assert_eq!(error.code, ErrorCode::NetmapInvalid);
+    }
+
+    #[tokio::test]
+    async fn frame_reader_decodes_responses() {
+        let (mut peer, local) = tokio::io::duplex(4096);
+        let mut reader = FrameReader::new(local);
+        let payload = Response::ok(9).encode().expect("response");
+        let frame = encode_frame(&payload).expect("frame");
+        peer.write_all(&frame).await.expect("write");
+        match reader.next_message().await.expect("message") {
+            ServerFrame::ResponseOk { id, result } => {
+                assert_eq!(id, 9);
+                assert!(result.get().trim_start().starts_with('{'));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_reader_rejects_garbage_and_reports_a_closed_connection() {
+        let (mut peer, local) = tokio::io::duplex(4096);
+        let mut reader = FrameReader::new(local);
+        let payload = br#"{"neither":"response nor event"}"#;
+        let frame = encode_frame(payload).expect("frame");
+        peer.write_all(&frame).await.expect("write");
+        match reader.next_message().await {
+            Err(ConnectionError::Protocol) => {}
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let (peer, local) = tokio::io::duplex(4096);
+        let mut reader = FrameReader::new(local);
+        drop(peer);
+        match reader.next_message().await {
+            Err(ConnectionError::Closed) => {}
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_reader_surfaces_netmap_invalid_for_forged_ip6_map() {
+        let (mut peer, local) = tokio::io::duplex(16384);
+        let mut reader = FrameReader::new(local);
+        let node = NodeId::from_bytes([0x11; 32]);
+        let mut map = sample_map(node);
+        let mut forged = latchet_proto::names::node_ip6(&map.network.id, &node).octets();
+        forged[15] ^= 0xff;
+        map.self_node.ip6 = Some(std::net::Ipv6Addr::from(forged));
+        let payload = PushEvent::Netmap(Box::new(map)).encode().expect("encode");
+        let frame = encode_frame(&payload).expect("frame");
+        peer.write_all(&frame).await.expect("write");
+        match reader
+            .next_message()
+            .await
+            .expect("classified netmap error")
+        {
+            ServerFrame::Event(PushEvent::MapError { error }) => {
+                assert_eq!(error.code, ErrorCode::NetmapInvalid);
+                assert!(
+                    error.message.contains("IPv6 overlay address"),
+                    "unexpected message: {}",
+                    error.message
+                );
+            }
+            other => panic!("expected MapError(NetmapInvalid), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_for_unknown_ids_are_ignored() {
+        let mut pending: HashMap<u64, Pending> = HashMap::new();
+        let (reply, mut wait) = oneshot::channel();
+        pending.insert(
+            5,
+            Pending {
+                reply: Reply::Request(reply),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+            },
+        );
+        let ok = |id| ServerFrame::ResponseOk {
+            id,
+            result: RawValue::from_string("{}".to_owned()).expect("empty object"),
+        };
+        assert!(!resolve(&mut pending, ok(6)));
+        assert!(pending.contains_key(&5));
+        assert!(!resolve(&mut pending, ok(5)));
+        assert_eq!(wait.try_recv().expect("answer").expect("ok").get(), "{}");
+    }
+
+    #[tokio::test]
+    async fn a_logout_response_stops_the_connection() {
+        let mut pending: HashMap<u64, Pending> = HashMap::new();
+        let (reply, wait) = oneshot::channel();
+        pending.insert(
+            3,
+            Pending {
+                reply: Reply::Logout(reply),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+            },
+        );
+        assert!(resolve(
+            &mut pending,
+            ServerFrame::ResponseOk {
+                id: 3,
+                result: RawValue::from_string("{}".to_owned()).expect("empty object"),
+            }
+        ));
+        assert_eq!(wait.await.expect("answer"), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_fails_every_pending_request() {
+        let mut pending: HashMap<u64, Pending> = HashMap::new();
+        let (request, request_wait) = oneshot::channel();
+        let (logout, logout_wait) = oneshot::channel();
+        pending.insert(
+            1,
+            Pending {
+                reply: Reply::Request(request),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+            },
+        );
+        pending.insert(
+            2,
+            Pending {
+                reply: Reply::Logout(logout),
+                deadline: Instant::now() + REQUEST_TIMEOUT,
+            },
+        );
+        fail_pending(&mut pending, &ConnectionError::RequestTimeout);
+        assert!(pending.is_empty());
+        assert_eq!(
+            request_wait.await.expect("answer").expect_err("error").code,
+            ErrorCode::Timeout
+        );
+        assert_eq!(
+            logout_wait.await.expect("answer").expect_err("error").code,
+            ErrorCode::Timeout
+        );
+    }
+
+    // --- tests against an in-process TLS server -------------------------
+
+    use std::io;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
+
+    use latchet_proto::control::{encode_frame, FrameDecoder, Method, PushEvent, Request};
+    use latchet_proto::netmap::Service;
+
+    /// A TLS server that speaks the control channel just well enough to test
+    /// the client, without the real control plane.
+    #[derive(Debug)]
+    struct AcceptAny;
+
+    impl crate::tls::PeerFilter for AcceptAny {
+        fn allows(&self, _key: &crate::tls::NodeKey) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Behaviour {
+        register_error: Option<ErrorCode>,
+        pause_error: Option<ErrorCode>,
+        push_netmap: bool,
+        close_immediately: bool,
+        close_after_register: bool,
+        /// Read requests but never answer them, so a test can stall the client.
+        withhold_responses: bool,
+        /// Negotiate no control ALPN, as a server that does not speak this
+        /// protocol would.
+        no_alpn: bool,
+        received: Mutex<Vec<Method>>,
+        register_ephemeral: Mutex<Option<bool>>,
+    }
+
+    async fn spawn_server(behaviour: Arc<Behaviour>) -> SocketAddr {
+        spawn_server_seeded(behaviour, &SERVER_SEED).await
+    }
+
+    /// A server with its own key, so a test can present the wrong key on one
+    /// address and the pinned one on another.
+    async fn spawn_server_seeded(behaviour: Arc<Behaviour>, seed: &[u8; 32]) -> SocketAddr {
+        let identity = Identity::from_seed(seed).expect("server identity");
+        let mut config = crate::tls::server_config_control(&identity, Arc::new(AcceptAny))
+            .expect("server tls config");
+        if behaviour.no_alpn {
+            config.alpn_protocols.clear();
+        }
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                let behaviour = Arc::clone(&behaviour);
+                tokio::spawn(async move {
+                    let _ = serve_test_connection(acceptor, stream, behaviour).await;
+                });
+            }
+        });
+        address
+    }
+
+    async fn serve_test_connection(
+        acceptor: TlsAcceptor,
+        stream: TcpStream,
+        behaviour: Arc<Behaviour>,
+    ) -> io::Result<()> {
+        let tls = acceptor
+            .accept(stream)
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if behaviour.close_immediately {
+            return Ok(());
+        }
+        let peer_key = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|list| list.first())
+            .and_then(|certificate| {
+                crate::tls::peer_key_from_certificate(certificate.as_ref()).ok()
+            })
+            .map(NodeId::from_bytes)
+            .ok_or_else(|| io::Error::other("no client certificate"))?;
+        let (read_half, mut write_half) = tokio::io::split(tls);
+        let mut reader = TestFrameReader::new(read_half);
+        loop {
+            let Some(payload) = reader.next_payload().await? else {
+                return Ok(());
+            };
+            let request = match Request::decode(&payload) {
+                Ok(request) => request,
+                Err(_) => return Ok(()),
+            };
+            behaviour
+                .received
+                .lock()
+                .expect("record mutex")
+                .push(request.method);
+            match request.method {
+                Method::Register => {
+                    let params: RegisterParams =
+                        serde_json::from_value(request.params).map_err(io::Error::other)?;
+                    *behaviour.register_ephemeral.lock().expect("register mutex") =
+                        params.ephemeral;
+                    if let Some(code) = behaviour.register_error {
+                        respond(
+                            &mut write_half,
+                            Response::err(request.id, ErrorObject::from_code(code)),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    let result = RegisterResult {
+                        name: NodeName::parse("api").expect("name"),
+                        ip: Ipv4Addr::new(100, 64, 0, 5),
+                        tags: Vec::new(),
+                        network: latchet_proto::control::NetworkInfo {
+                            id: NetworkId::parse(NETWORK_ID).expect("network id"),
+                            suffix: "latchet.internal".to_owned(),
+                            range: "100.64.0.0/24".parse().expect("range"),
+                        },
+                        expires_at: None,
+                    };
+                    respond(
+                        &mut write_half,
+                        Response::ok_with(request.id, &result).expect("response"),
+                    )
+                    .await?;
+                }
+                Method::WatchNetmap => {
+                    respond(&mut write_half, Response::ok(request.id)).await?;
+                    if behaviour.push_netmap {
+                        push_event(
+                            &mut write_half,
+                            PushEvent::Netmap(Box::new(sample_map(peer_key))),
+                        )
+                        .await?;
+                    }
+                    if behaviour.close_after_register {
+                        return Ok(());
+                    }
+                }
+                Method::Logout => {
+                    respond(&mut write_half, Response::ok(request.id)).await?;
+                    return Ok(());
+                }
+                Method::Pause => {
+                    if let Some(code) = behaviour.pause_error {
+                        respond(
+                            &mut write_half,
+                            Response::err(request.id, ErrorObject::from_code(code)),
+                        )
+                        .await?;
+                    } else {
+                        respond(&mut write_half, Response::ok(request.id)).await?;
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    if !behaviour.withhold_responses {
+                        respond(&mut write_half, Response::ok(request.id)).await?;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn respond<W: AsyncWrite + Unpin>(writer: &mut W, response: Response) -> io::Result<()> {
+        let payload = response
+            .encode()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let frame = encode_frame(&payload).map_err(|error| io::Error::other(error.to_string()))?;
+        writer.write_all(&frame).await?;
+        writer.flush().await
+    }
+
+    async fn push_event<W: AsyncWrite + Unpin>(writer: &mut W, event: PushEvent) -> io::Result<()> {
+        let payload = event
+            .encode()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let frame = encode_frame(&payload).map_err(|error| io::Error::other(error.to_string()))?;
+        writer.write_all(&frame).await?;
+        writer.flush().await
+    }
+
+    struct TestFrameReader<R> {
+        read: R,
+        decoder: FrameDecoder,
+    }
+
+    impl<R: AsyncRead + Unpin> TestFrameReader<R> {
+        fn new(read: R) -> Self {
+            Self {
+                read,
+                decoder: FrameDecoder::new(),
+            }
+        }
+
+        async fn next_payload(&mut self) -> io::Result<Option<Vec<u8>>> {
+            loop {
+                match self.decoder.next_frame() {
+                    Ok(Some(payload)) => return Ok(Some(payload)),
+                    Ok(None) => {}
+                    Err(_) => return Ok(None),
+                }
+                let mut buffer = [0u8; 8192];
+                let read = self.read.read(&mut buffer).await?;
+                if read == 0 {
+                    return Ok(None);
+                }
+                self.decoder
+                    .push(&buffer[..read])
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad frame"))?;
+            }
+        }
+    }
+
+    fn test_config(address: SocketAddr) -> ControlConfig {
+        ControlConfig {
+            endpoint: ControlEndpoint::parse(&format!("127.0.0.1:{}", address.port()))
+                .expect("endpoint"),
+            additional_endpoints: Vec::new(),
+            server_keys: ServerKeyTrust::new(server_key(), None),
+            identity: Arc::new(Identity::generate().expect("identity")),
+            join_secret: Some(
+                JoinSecret::parse("Yk3pQ7rT1mZ9xW2vB4nC6dE8fG0hJ5kL7mN1oP3qR5s").expect("secret"),
+            ),
+            requested_name: Some(NodeName::parse("api").expect("name")),
+            ephemeral: false,
+            hostname: "test-host".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            version: "0.1.0".to_owned(),
+            proxy: None,
+            lock_proof: None,
+        }
+    }
+
+    async fn next_event(receiver: &mut mpsc::Receiver<ControlEvent>) -> ControlEvent {
+        tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("an event within ten seconds")
+            .expect("the event channel stays open")
+    }
+
+    #[tokio::test]
+    async fn node_declares_memory_only_identity_and_logs_out_when_requested() {
+        use crate::node::{Node, NodeConfig};
+        use crate::state::StateLocation;
+
+        for (memory, explicit_logout) in [(true, false), (false, false), (false, true)] {
+            let behaviour = Arc::new(Behaviour {
+                push_netmap: true,
+                ..Behaviour::default()
+            });
+            let address = spawn_server(Arc::clone(&behaviour)).await;
+            let config = test_config(address);
+            let token = JoinToken::new(config.endpoint, server_key(), config.join_secret.unwrap());
+            let directory = std::env::temp_dir().join(
+                format!("latchet-lifecycle-{}-{address}", std::process::id()).replace(':', "-"),
+            );
+            let location = if memory {
+                StateLocation::memory()
+            } else {
+                StateLocation::directory(directory.clone())
+            };
+            let node = tokio::time::timeout(
+                Duration::from_secs(10),
+                Node::start(NodeConfig::new(location).with_token(token)),
+            )
+            .await
+            .expect("registration deadline")
+            .expect("node joins");
+            assert_eq!(
+                *behaviour.register_ephemeral.lock().unwrap(),
+                memory.then_some(true)
+            );
+            if explicit_logout {
+                node.logout().await.expect("explicit logout");
+            } else {
+                node.shutdown().await.expect("clean shutdown");
+            }
+            assert_eq!(
+                behaviour.received.lock().unwrap().contains(&Method::Logout),
+                memory || explicit_logout
+            );
+            if !memory {
+                assert_eq!(
+                    crate::state::load(&StateLocation::directory(&directory))
+                        .expect("load registration")
+                        .is_some(),
+                    !explicit_logout,
+                );
+                assert_eq!(
+                    directory.join(crate::state::NODE_KEY_FILE).exists(),
+                    !explicit_logout,
+                );
+                std::fs::remove_dir_all(directory).expect("remove test state");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_client_registers_receives_a_map_and_can_set_services() {
+        let behaviour = Arc::new(Behaviour {
+            push_netmap: true,
+            ..Behaviour::default()
+        });
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(8);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+
+        let mut identity = false;
+        let mut applied_map = None;
+        for _ in 0..8 {
+            match next_event(&mut received).await {
+                ControlEvent::Identity(_) => identity = true,
+                ControlEvent::Netmap(map) => {
+                    applied_map = Some(Arc::unwrap_or_clone(map));
+                    break;
+                }
+                ControlEvent::NetmapRejected(error) => panic!("the map was rejected: {error}"),
+                ControlEvent::ServerKeyPinned(key) => {
+                    panic!("no rotation announcement was sent, pinned {key}")
+                }
+                ControlEvent::State(_) | ControlEvent::KeyExchange(_) => {}
+            }
+        }
+        assert!(identity, "the register result must be reported");
+        let map = applied_map.expect("the pushed map must be applied");
+        assert_eq!(map.self_node.name.as_str(), "api");
+
+        handle
+            .set_services(
+                vec![Service {
+                    proto: latchet_proto::policy::Proto::Tcp,
+                    port: 80,
+                    available: None,
+                }],
+                Default::default(),
+            )
+            .await
+            .expect("set_services");
+        let needed = Method::SetServices;
+        assert!(
+            behaviour
+                .received
+                .lock()
+                .expect("record mutex")
+                .contains(&needed),
+            "the server must receive set_services"
+        );
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[test]
+    fn a_token_config_carries_the_token_endpoints_in_order() {
+        let token = JoinToken::new(
+            ControlEndpoint::parse("control.example.net:7300").expect("endpoint"),
+            server_key(),
+            JoinSecret::parse("Yk3pQ7rT1mZ9xW2vB4nC6dE8fG0hJ5kL7mN1oP3qR5s").expect("secret"),
+        )
+        .with_additional_endpoints(vec![
+            ControlEndpoint::parse("198.51.100.7:7300").expect("endpoint"),
+            ControlEndpoint::parse("backup.example.net:7300").expect("endpoint"),
+        ]);
+        let identity = Arc::new(Identity::generate().expect("identity"));
+        let client = ControlClient::new(ControlConfig::from_token(&token, identity.clone()));
+        assert_eq!(
+            client
+                .endpoints()
+                .iter()
+                .map(|endpoint| endpoint.to_string())
+                .collect::<Vec<_>>(),
+            vec![
+                "control.example.net:7300",
+                "198.51.100.7:7300",
+                "backup.example.net:7300"
+            ]
+        );
+        // A node that reconnects from its saved state has no token, so it has
+        // one endpoint: the one recorded in the state file.
+        let saved = ControlConfig::from_saved(
+            ControlEndpoint::parse("control.example.net:7300").expect("endpoint"),
+            server_key(),
+            identity,
+        );
+        assert!(saved.additional_endpoints.is_empty());
+    }
+
+    #[test]
+    fn the_endpoint_order_starts_with_the_address_that_worked() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(5));
+        let config = test_config("127.0.0.1:7300".parse().expect("address"))
+            .with_additional_endpoints(vec![
+                ControlEndpoint::parse("198.51.100.2:7300").expect("endpoint"),
+                ControlEndpoint::parse("198.51.100.3:7300").expect("endpoint"),
+            ]);
+        let mut client = ControlClient::new(config);
+        // Before anything worked the token's order is the order.
+        assert_eq!(client.attempt_order(3), vec![0, 1, 2]);
+        // The address that answered goes first, the rest follow the token.
+        client.last_good = Some(2);
+        assert_eq!(client.attempt_order(3), vec![2, 0, 1]);
+        client.last_good = Some(1);
+        assert_eq!(client.attempt_order(3), vec![1, 0, 2]);
+        // A remembered index outside a shorter list falls back to the order.
+        client.last_good = Some(9);
+        assert_eq!(client.attempt_order(3), vec![0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn the_client_tries_the_next_endpoint_when_the_first_is_unreachable() {
+        let behaviour = Arc::new(Behaviour::default());
+        let live = spawn_server(Arc::clone(&behaviour)).await;
+        // A port that was bound and released: nothing answers there.
+        let dead = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            listener.local_addr().expect("address")
+        };
+        let mut config = test_config(live);
+        config.endpoint =
+            ControlEndpoint::parse(&format!("127.0.0.1:{}", dead.port())).expect("endpoint");
+        config.additional_endpoints =
+            vec![ControlEndpoint::parse(&format!("127.0.0.1:{}", live.port())).expect("endpoint")];
+        let (events, mut received) = mpsc::channel(8);
+        let (handle, task) = ControlClient::new(config).start(events);
+        let task = tokio::spawn(task);
+        // The registration result only arrives when the second address answered.
+        let mut identity = false;
+        for _ in 0..8 {
+            if let ControlEvent::Identity(_) = next_event(&mut received).await {
+                identity = true;
+                break;
+            }
+        }
+        assert!(identity, "the second address must carry the registration");
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn an_address_with_another_server_key_is_skipped() {
+        // The first address answers with a different key. The pinned key is the
+        // second server's, so the client must reject the first one instead of
+        // trusting whichever address answered first.
+        let other_seed = [9u8; 32];
+        let wrong = Arc::new(Behaviour::default());
+        let right = Arc::new(Behaviour::default());
+        let wrong_address = spawn_server_seeded(Arc::clone(&wrong), &other_seed).await;
+        let right_address = spawn_server(Arc::clone(&right)).await;
+        let mut config = test_config(right_address);
+        config.endpoint = ControlEndpoint::parse(&format!("127.0.0.1:{}", wrong_address.port()))
+            .expect("endpoint");
+        config.additional_endpoints =
+            vec![
+                ControlEndpoint::parse(&format!("127.0.0.1:{}", right_address.port()))
+                    .expect("endpoint"),
+            ];
+        let (events, mut received) = mpsc::channel(8);
+        let (handle, task) = ControlClient::new(config).start(events);
+        let task = tokio::spawn(task);
+        let mut identity = false;
+        for _ in 0..8 {
+            if let ControlEvent::Identity(_) = next_event(&mut received).await {
+                identity = true;
+                break;
+            }
+        }
+        assert!(
+            identity,
+            "the pinned key must be found on the second address"
+        );
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        // The wrong server never saw a registration: its key was rejected
+        // during the handshake.
+        assert!(
+            wrong.received.lock().expect("mutex").is_empty(),
+            "a server with another key must not receive the registration"
+        );
+        assert!(
+            right
+                .received
+                .lock()
+                .expect("mutex")
+                .contains(&Method::Register),
+            "the pinned server must receive the registration"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_server_key_is_a_permanent_failure() {
+        // The server presents the key of seed 9; the join key pins the key of
+        // seed 7, so the node cannot trust the connection.
+        let behaviour = Arc::new(Behaviour::default());
+        let address = spawn_server_seeded(Arc::clone(&behaviour), &[9u8; 32]).await;
+        let (events, mut received) = mpsc::channel(8);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+        let mut failed = None;
+        for _ in 0..12 {
+            match next_event(&mut received).await {
+                ControlEvent::State(ControlState::Failed(error)) => {
+                    failed = Some(error);
+                    break;
+                }
+                ControlEvent::State(_) | ControlEvent::KeyExchange(_) => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        let error = failed.expect("the client must report the changed key");
+        assert_eq!(error.code, ErrorCode::ServerKeyChanged);
+        assert!(error.hint.contains("join key"), "{}", error.hint);
+        // The task stopped: retrying cannot recover an old pinned key.
+        match tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task stops")
+        {
+            Ok(ControlEnd::Failed(reported)) => {
+                assert_eq!(reported.code, ErrorCode::ServerKeyChanged)
+            }
+            other => panic!("unexpected end: {other:?}"),
+        }
+        let _ = handle;
+    }
+
+    #[tokio::test]
+    async fn the_client_pins_the_announced_next_key() {
+        // The server presents the key of seed 9; the node still pins the key of
+        // seed 7 but was told that seed 9 takes over ten seconds ago.
+        let behaviour = Arc::new(Behaviour::default());
+        let address = spawn_server_seeded(Arc::clone(&behaviour), &[9u8; 32]).await;
+        let next = NodeId::from_bytes(
+            Identity::from_seed(&[9u8; 32])
+                .expect("identity")
+                .node_key(),
+        );
+        let mut config = test_config(address);
+        config.server_keys = ServerKeyTrust::new(
+            server_key(),
+            Some(NextServerKey {
+                key: next,
+                at: crate::server_key::unix_now() - 10,
+            }),
+        );
+        let trust = Arc::clone(&config.server_keys);
+        let (events, mut received) = mpsc::channel(8);
+        let (handle, task) = ControlClient::new(config).start(events);
+        let task = tokio::spawn(task);
+        let mut pinned = None;
+        let mut identity = false;
+        for _ in 0..8 {
+            match next_event(&mut received).await {
+                ControlEvent::ServerKeyPinned(key) => pinned = Some(key),
+                ControlEvent::Identity(_) => {
+                    identity = true;
+                    break;
+                }
+                ControlEvent::State(_) | ControlEvent::KeyExchange(_) => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(pinned, Some(next), "the pinned key must be reported");
+        assert!(identity, "the connection must still register");
+        // The trust state dropped the old key: the node never accepts it again.
+        assert_eq!(trust.pinned(), next);
+        assert_eq!(trust.next(), None);
+        assert_eq!(trust.accepted(crate::server_key::unix_now()), vec![next]);
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn the_client_reconnects_with_the_documented_backoff() {
+        let behaviour = Arc::new(Behaviour {
+            close_immediately: true,
+            ..Behaviour::default()
+        });
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(8);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+
+        let mut delay_ms = None;
+        for _ in 0..8 {
+            if let ControlEvent::State(ControlState::Reconnecting {
+                attempt,
+                delay_ms: delay,
+                code,
+            }) = next_event(&mut received).await
+            {
+                assert_eq!(
+                    attempt, 1,
+                    "a failed registration starts the backoff at one"
+                );
+                assert_eq!(code, Some(ErrorCode::ControlUnavailable));
+                delay_ms = Some(delay);
+                break;
+            }
+        }
+        let delay = delay_ms.expect("a reconnect must be reported");
+        assert!(
+            delay <= FIRST_RECONNECT_SPREAD_MS,
+            "the first reconnect must be spread over the five second window, got {delay} ms"
+        );
+        handle.shutdown();
+        match tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task stops")
+        {
+            Ok(ControlEnd::Stopped) => {}
+            Ok(other) => panic!("unexpected end: {other:?}"),
+            Err(error) => panic!("the task failed: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_permanent_registration_error_stops_the_client() {
+        let behaviour = Arc::new(Behaviour {
+            register_error: Some(ErrorCode::JoinSecretInvalid),
+            ..Behaviour::default()
+        });
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(8);
+        let (_handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+
+        let mut failure = None;
+        for _ in 0..8 {
+            if let ControlEvent::State(ControlState::Failed(error)) =
+                next_event(&mut received).await
+            {
+                failure = Some(error);
+                break;
+            }
+        }
+        assert_eq!(
+            failure.expect("a permanent failure must be reported").code,
+            ErrorCode::JoinSecretInvalid
+        );
+        match tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task stops")
+            .expect("the task is not cancelled")
+        {
+            ControlEnd::Failed(error) => assert_eq!(error.code, ErrorCode::JoinSecretInvalid),
+            other => panic!("unexpected end: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_logout_stops_the_client_after_the_answer() {
+        let behaviour = Arc::new(Behaviour::default());
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(8);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+
+        loop {
+            if let ControlEvent::State(ControlState::Registered { .. }) =
+                next_event(&mut received).await
+            {
+                break;
+            }
+        }
+        handle.logout().await.expect("logout");
+        match tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task stops")
+        {
+            Ok(ControlEnd::Stopped) => {}
+            Ok(other) => panic!("unexpected end: {other:?}"),
+            Err(error) => panic!("the task failed: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_event_channel_does_not_stall_the_client() {
+        // Regression: the connection loop used to await event delivery, so an
+        // application that stopped reading its channel also stopped answering
+        // pings and could not be shut down.
+        let behaviour = Arc::new(Behaviour {
+            push_netmap: true,
+            ..Behaviour::default()
+        });
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, _unread) = mpsc::channel(1);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+
+        let mut registered = false;
+        for _ in 0..200 {
+            if behaviour
+                .received
+                .lock()
+                .expect("record mutex")
+                .contains(&Method::Register)
+            {
+                registered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            registered,
+            "the client must register before the channel fills"
+        );
+        // Give the client time to run into the full channel.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        handle.shutdown();
+        match tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the client must stop even with a full event channel")
+        {
+            Ok(ControlEnd::Stopped) => {}
+            Ok(other) => panic!("unexpected end: {other:?}"),
+            Err(error) => panic!("the task failed: {error}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_in_flight_request_limit_is_enforced() {
+        // The specification caps in-flight requests per connection. A peer that
+        // withholds answers must not be able to make the client queue requests
+        // or grow its pending map without bound: the excess is refused locally.
+        let behaviour = Arc::new(Behaviour {
+            withhold_responses: true,
+            ..Behaviour::default()
+        });
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(8);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+        loop {
+            if let ControlEvent::State(ControlState::Registered { .. }) =
+                next_event(&mut received).await
+            {
+                break;
+            }
+        }
+
+        const EXTRA: usize = 8;
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..MAX_INFLIGHT_REQUESTS + EXTRA {
+            let handle = handle.clone();
+            requests.spawn(async move {
+                handle
+                    .set_services(
+                        vec![Service {
+                            proto: latchet_proto::policy::Proto::Tcp,
+                            port: 80,
+                            available: None,
+                        }],
+                        Default::default(),
+                    )
+                    .await
+            });
+        }
+
+        // Every request above the limit must come back at once with a local
+        // rate limit error; the ones within the limit stay in flight.
+        let mut refused = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while refused < EXTRA {
+            let joined = tokio::time::timeout_at(deadline, requests.join_next())
+                .await
+                .expect("a request above the limit must be refused without waiting for the server");
+            match joined {
+                Some(Ok(Err(error))) => {
+                    assert_eq!(error.code, ErrorCode::RateLimited);
+                    refused += 1;
+                }
+                Some(Ok(Ok(()))) => panic!("a withheld request must not be answered"),
+                Some(Err(error)) => panic!("the request task failed: {error}"),
+                None => panic!("too few requests were refused"),
+            }
+        }
+        assert_eq!(
+            requests.len(),
+            MAX_INFLIGHT_REQUESTS,
+            "the requests within the limit stay in flight instead of being queued"
+        );
+
+        // Nothing above the limit reached the wire, and the server saw exactly
+        // the number of requests the pending map is allowed to hold.
+        let count_sent = || {
+            behaviour
+                .received
+                .lock()
+                .expect("record mutex")
+                .iter()
+                .filter(|method| **method == Method::SetServices)
+                .count()
+        };
+        let mut seen = count_sent();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while seen < MAX_INFLIGHT_REQUESTS && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            seen = count_sent();
+        }
+        assert_eq!(
+            seen, MAX_INFLIGHT_REQUESTS,
+            "only the in-flight limit may reach the wire"
+        );
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn pause_notifies_server_holds_quiet_and_resumes_immediately() {
+        let behaviour = Arc::new(Behaviour::default());
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(16);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+
+        loop {
+            if let ControlEvent::State(ControlState::Registered { .. }) =
+                next_event(&mut received).await
+            {
+                break;
+            }
+        }
+        handle.set_paused(true);
+        loop {
+            if matches!(
+                next_event(&mut received).await,
+                ControlEvent::State(ControlState::Paused)
+            ) {
+                break;
+            }
+        }
+        assert!(behaviour
+            .received
+            .lock()
+            .expect("record mutex")
+            .contains(&Method::Pause));
+
+        let seen_during_pause = behaviour.received.lock().expect("record mutex").len();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            behaviour.received.lock().expect("record mutex").len(),
+            seen_during_pause,
+            "silent mode must not reconnect or emit pings while paused"
+        );
+
+        let resume_started = tokio::time::Instant::now();
+        handle.set_paused(false);
+        loop {
+            if let ControlEvent::State(ControlState::Registered { .. }) =
+                next_event(&mut received).await
+            {
+                break;
+            }
+        }
+        assert!(
+            resume_started.elapsed() < Duration::from_secs(1),
+            "resume must skip the 5s reconnect spread"
+        );
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn a_control_plane_without_the_control_alpn_is_a_permanent_version_error() {
+        let behaviour = Arc::new(Behaviour {
+            no_alpn: true,
+            ..Behaviour::default()
+        });
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(16);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+        loop {
+            if let ControlEvent::State(ControlState::Failed(error)) =
+                next_event(&mut received).await
+            {
+                assert_eq!(error.code, ErrorCode::VersionUnsupported);
+                assert!(
+                    error.hint.starts_with("The control plane needs Latchet "),
+                    "{}",
+                    error.hint
+                );
+                break;
+            }
+        }
+        assert!(behaviour.received.lock().unwrap().is_empty());
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn pause_enters_silent_mode_even_when_the_server_answers_with_an_error() {
+        let behaviour = Arc::new(Behaviour {
+            pause_error: Some(ErrorCode::Internal),
+            ..Behaviour::default()
+        });
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(16);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+
+        loop {
+            if let ControlEvent::State(ControlState::Registered { .. }) =
+                next_event(&mut received).await
+            {
+                break;
+            }
+        }
+        handle.set_paused(true);
+        loop {
+            match next_event(&mut received).await {
+                ControlEvent::State(ControlState::Paused) => break,
+                ControlEvent::State(ControlState::Failed(error)) => {
+                    panic!("a failed pause request must not fail silent mode: {error}")
+                }
+                _ => {}
+            }
+        }
+        handle.set_paused(false);
+        loop {
+            if let ControlEvent::State(ControlState::Registered { .. }) =
+                next_event(&mut received).await
+            {
+                break;
+            }
+        }
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+}

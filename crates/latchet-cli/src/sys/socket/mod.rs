@@ -1,0 +1,27 @@
+//! The daemon's local control socket.
+//!
+//! One endpoint per state directory: a Unix domain socket on Unix and a named
+//! pipe on Windows. Both are owner-only local transports; the daemon never
+//! listens on a network address. Everything that differs between the platforms
+//! lives in the platform modules next to this file.
+
+/// Result of probing whether a daemon listens for a state directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonProbe {
+    /// A live daemon answered on the local control endpoint.
+    Running,
+    /// An endpoint exists, but this user cannot access it.
+    PermissionDenied,
+    /// No live daemon is listening for this state directory.
+    NotRunning,
+}
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{connect, probe, Listener, Stream};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{connect, probe, Listener, Stream};

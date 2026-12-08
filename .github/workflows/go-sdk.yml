@@ -1,0 +1,102 @@
+# Builds the C ABI and the Go SDK on the three desktop platforms.
+name: Go SDK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux amd64 and arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          components: clippy
+          targets: aarch64-unknown-linux-gnu
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Cross toolchain for the arm64 archive
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Header is current
+        run: scripts/gen-ffi-header.sh --check
+      - name: Rust tests and clippy for the ABI
+        run: |
+          cargo test -p latchet-ffi
+          cargo clippy -p latchet-ffi --all-targets -- -D warnings
+      - name: Build the archives
+        run: bindings/go/build.sh --targets "linux/amd64 linux/arm64"
+      - name: Go vet, staticcheck and the unit tests
+        run: |
+          cd bindings/go
+          go vet ./...
+          go install honnef.co/go/tools/cmd/staticcheck@2025.1.1
+          "$(go env GOPATH)/bin/staticcheck" ./...
+          go test -race -count=1 ./...
+      - name: C ABI smoke program
+        run: |
+          gcc -O2 -I bindings/go/include -o "$RUNNER_TEMP/abi_smoke" \
+            bindings/go/lab/c/abi_smoke.c bindings/go/lib/linux_amd64/liblatchet_ffi.a \
+            -lpthread -ldl -lm
+          "$RUNNER_TEMP/abi_smoke"
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Header is current
+        run: scripts/gen-ffi-header.sh --check
+      - name: Build the archive for this Mac
+        run: bindings/go/build.sh
+      - name: Go vet and the unit tests
+        run: |
+          cd bindings/go
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: C ABI smoke program
+        run: |
+          cc -O2 -I bindings/go/include -o "$RUNNER_TEMP/abi_smoke" \
+            bindings/go/lab/c/abi_smoke.c \
+            bindings/go/lib/darwin_arm64/liblatchet_ffi.a \
+            -framework Security -framework CoreFoundation -lpthread -lm
+          "$RUNNER_TEMP/abi_smoke"
+
+  windows:
+    # The Go SDK needs the descriptor data plane, which is Unix-only.
+    name: Windows amd64 C ABI
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build the static library
+        run: cargo build --release --target x86_64-pc-windows-msvc -p latchet-ffi
+      - name: Find the system libraries the archive needs
+        shell: pwsh
+        run: |
+          $output = cargo rustc --release --target x86_64-pc-windows-msvc -p latchet-ffi -- --print native-static-libs 2>&1
+          $line = $output | Select-String "native-static-libs:" | Select-Object -First 1
+          $line.ToString() | Out-File -Encoding ascii native-libs.txt
+      - name: Compile and run the smoke program with MSVC
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          set /p NATIVE_LIBS=<native-libs.txt
+          set NATIVE_LIBS=%NATIVE_LIBS:*native-static-libs: =%
+          cl /nologo /W4 /I crates\latchet-ffi\include /Fo:abi_smoke.obj /c bindings\go\lab\c\abi_smoke.c
+          cl /nologo /Fe:abi_smoke.exe abi_smoke.obj target\x86_64-pc-windows-msvc\release\latchet_ffi.lib %NATIVE_LIBS%
+          abi_smoke.exe

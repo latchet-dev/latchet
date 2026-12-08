@@ -1,0 +1,3160 @@
+//! The running node: identity, control connection, network map and events.
+//!
+//! A node owns three things that outlive any single connection: its key, the
+//! identity the control plane assigned to that key, and the network map currently
+//! in force. This module starts the control client, keeps those three consistent,
+//! hands every applied map to the layers below and exposes what the embedding
+//! application may observe.
+//!
+//! The SDK facade in the 'latchet' crate is a thin wrapper over this type.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use latchet_proto::control::{ConnectionEvent, EventResult, NetworkInfo, RegisterResult};
+use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
+use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, Peer, RelayId, Service};
+use latchet_proto::policy::Proto;
+use latchet_proto::routes::{RouteOut, ViaTarget};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
+use tracing::{debug, warn};
+
+use crate::control::{
+    ControlClient, ControlConfig, ControlEnd, ControlEvent, ControlHandle, ControlState,
+};
+use crate::gateway::{Gateway, IngressConnection};
+#[cfg(feature = "transport-probe")]
+pub use crate::path::ProbeTransportMode;
+use crate::path::{self, PathLayer};
+use crate::proxy::ProxySettings;
+use crate::server_key::{NextServerKey, ServerKeyTrust};
+use crate::services::{ExposeOptions, ServiceHost, Services};
+#[cfg(feature = "transport-probe")]
+pub use crate::session::PeerTransportStats;
+use crate::session::{
+    ConnectionEvent as SessionConnection, ConnectionEventKind, PeerInfo, SessionError,
+    SessionLayer, ShutdownReport, TcpListener, TcpStream,
+};
+use crate::state::{self, NodeState, StateLocation};
+use crate::tls::Identity;
+use crate::transport::udp::PeerSocket;
+use crate::udp::{UdpListener, UdpSocket};
+
+/// How long [Node::start] waits for the first registration and network map
+/// before it gives up and reports a timeout.
+pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Depth of the channel between the control client and this module.
+const CONTROL_QUEUE: usize = 64;
+/// Depth of the queue of connection events waiting to be reported to the server.
+const REPORT_QUEUE: usize = 1024;
+/// Capacity of the application event channel.
+///
+/// A receiver that falls further behind loses the oldest events instead of
+/// making the node grow without bound; the map version carried by every event
+/// tells a receiver what it missed.
+const EVENT_CAPACITY: usize = 256;
+/// Spacing between connection event batches, from the control protocol.
+const REPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// Largest batch the server accepts.
+const REPORT_BATCH: usize = 500;
+/// How often the secret/no-secret registration mode may be flipped before the
+/// node accepts the error instead of guessing again.
+const MAX_SECRET_FLIPS: u32 = 2;
+/// Longest peer name accepted in a dial target.
+const MAX_TARGET_NAME: usize = 253;
+/// How often the node republishes its candidates and looks for path changes.
+///
+/// The protocol allows one endpoint update every two seconds; polling at the
+/// same rate keeps the published set current without exceeding it.
+const ENDPOINT_REFRESH: Duration = Duration::from_secs(2);
+/// How long [Node::shutdown] waits for the peers to acknowledge data already
+/// written before it closes the connections.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The state of the control connection, as the application sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    /// The client is establishing a connection.
+    Connecting,
+    /// The server accepted the registration.
+    Registered,
+    /// The connection was lost and is retried after the given delay.
+    Reconnecting {
+        /// Consecutive failed attempts so far.
+        attempt: u32,
+        /// Delay before the next attempt, in milliseconds, after jitter.
+        delay_ms: u64,
+        /// Error code that ended the previous attempt, when one was reported.
+        code: Option<ErrorCode>,
+    },
+    /// The node intentionally paused connections in silent power mode.
+    Paused,
+    /// A permanent failure; the node cannot register and will not retry.
+    Failed(ErrorObject),
+    /// The node was shut down.
+    Stopped,
+}
+
+impl ConnectionState {
+    /// True when the node holds a registered control connection.
+    pub fn is_registered(&self) -> bool {
+        matches!(self, ConnectionState::Registered)
+    }
+}
+
+/// Why a UDP datagram was dropped on this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpDropReason {
+    /// The rest of the datagram did not arrive in time.
+    ReassemblyTimeout,
+    /// Reassembling the datagram would exceed a resource limit.
+    ReassemblyLimit,
+    /// A fragment failed validation.
+    InvalidFragment,
+    /// The node could not send the datagram.
+    SendDropped,
+    /// The node could not deliver an incoming datagram.
+    ReceiveDropped,
+}
+
+impl UdpDropReason {
+    /// The name of the counter for this reason.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReassemblyTimeout => "udp_reassembly_timeout",
+            Self::ReassemblyLimit => "udp_reassembly_limit",
+            Self::InvalidFragment => "udp_invalid_fragment",
+            Self::SendDropped => "udp_send_dropped",
+            Self::ReceiveDropped => "udp_receive_dropped",
+        }
+    }
+}
+
+/// UDP drop counters since this node started.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStats {
+    /// Datagrams dropped because reassembly timed out.
+    pub udp_reassembly_timeout: u64,
+    /// Datagrams dropped because of a reassembly resource limit.
+    pub udp_reassembly_limit: u64,
+    /// Drops due to invalid UDP fragments.
+    pub udp_invalid_fragment: u64,
+    /// UDP datagrams the node could not send.
+    pub udp_send_dropped: u64,
+    /// Incoming UDP datagrams the node could not deliver.
+    pub udp_receive_dropped: u64,
+}
+
+#[derive(Default)]
+struct UdpDropCounters {
+    reassembly_timeout: AtomicU64,
+    reassembly_limit: AtomicU64,
+    invalid_fragment: AtomicU64,
+    send_dropped: AtomicU64,
+    receive_dropped: AtomicU64,
+}
+
+impl UdpDropCounters {
+    fn record(&self, reason: UdpDropReason) {
+        let counter = match reason {
+            UdpDropReason::ReassemblyTimeout => &self.reassembly_timeout,
+            UdpDropReason::ReassemblyLimit => &self.reassembly_limit,
+            UdpDropReason::InvalidFragment => &self.invalid_fragment,
+            UdpDropReason::SendDropped => &self.send_dropped,
+            UdpDropReason::ReceiveDropped => &self.receive_dropped,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> NodeStats {
+        NodeStats {
+            udp_reassembly_timeout: self.reassembly_timeout.load(Ordering::Relaxed),
+            udp_reassembly_limit: self.reassembly_limit.load(Ordering::Relaxed),
+            udp_invalid_fragment: self.invalid_fragment.load(Ordering::Relaxed),
+            udp_send_dropped: self.send_dropped.load(Ordering::Relaxed),
+            udp_receive_dropped: self.receive_dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Something the embedding application can observe.
+#[derive(Debug, Clone)]
+pub enum NodeEvent {
+    /// A validated network map is now in force.
+    NetmapApplied {
+        /// Version of the applied map.
+        version: u64,
+    },
+    /// A map arrived but was rejected; the previous map stays in force.
+    NetmapRejected(ErrorObject),
+    /// The control connection state changed.
+    Control(ConnectionState),
+    /// The path to a peer was selected or changed.
+    PathChanged {
+        /// The peer.
+        peer: NodeId,
+        /// The selected path, or none while no path is established.
+        path: Option<PathKind>,
+        /// Smoothed round trip time of the selected path, when measured.
+        rtt_ms: Option<u32>,
+    },
+    /// A connection attempt this node observed.
+    Connection(ConnectionEvent),
+    /// A UDP drop observed by this node.
+    UdpDrop {
+        /// Why the datagram was dropped.
+        reason: UdpDropReason,
+        /// The associated peer, when known.
+        peer: Option<NodeId>,
+        /// The associated service port, when known.
+        port: Option<u16>,
+        /// UNIX seconds when the drop was observed.
+        ts: u64,
+    },
+    /// A public ingress connection this node served or refused as a gateway.
+    ///
+    /// The control plane report has no field for the public source address or
+    /// the ingress name, so this local event is the only place they appear.
+    Ingress(IngressConnection),
+    /// The shutdown deadline expired while the peer had not acknowledged data.
+    ///
+    /// The node closes the connections at that point, so the reported bytes are
+    /// the ones that may not have arrived. A stream that was partly
+    /// acknowledged cannot report the exact boundary; everything written on it
+    /// is counted, so the number is an upper bound.
+    ShutdownIncomplete {
+        /// Bytes queued on streams the peer never acknowledged.
+        undelivered_bytes: u64,
+        /// How many streams were still unacknowledged.
+        streams: usize,
+    },
+}
+
+/// What the node knows about one peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerStatus {
+    /// Identity and attributes of the peer.
+    pub peer: PeerInfo,
+    /// Whether the peer holds a control connection.
+    pub online: bool,
+    /// Whether the peer is intentionally paused in silent power mode.
+    pub paused: bool,
+    /// The selected path and its round trip time, when one is established.
+    pub path: Option<PathInfo>,
+    /// Key exchange group of the live session with the peer, when there is one.
+    pub kx: Option<String>,
+}
+
+/// A snapshot of the node, cheap to build and safe to hold.
+#[derive(Debug, Clone)]
+pub struct Status {
+    /// State of the control connection.
+    pub state: ConnectionState,
+    /// This node's NodeId.
+    pub node_id: NodeId,
+    /// The name the server assigned, once registered.
+    pub name: Option<NodeName>,
+    /// The overlay address the server assigned, once registered.
+    pub ip: Option<Ipv4Addr>,
+    /// The derived IPv6 overlay address, once a network map is applied.
+    pub ip6: Option<std::net::Ipv6Addr>,
+    /// The network this node joined, once registered.
+    pub network: Option<NetworkInfo>,
+    /// Version of the network map in force, zero before the first map.
+    pub map_version: u64,
+    /// Key exchange group of the current control connection.
+    pub control_kx: Option<String>,
+    /// Visible peers, in network map order.
+    pub peers: Vec<PeerStatus>,
+}
+
+/// What a dial accepts as a destination.
+///
+/// The three forms are the ones the protocol allows a node to be addressed by:
+/// its name in the network, its NodeId, or its overlay address. A name may be
+/// written with or without the network suffix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// A node name, with or without the network suffix.
+    Name(String),
+    /// A NodeId in its 64 character hexadecimal form.
+    Key(NodeId),
+    /// An overlay IPv4 address.
+    Ip(Ipv4Addr),
+}
+
+impl Target {
+    /// Resolves the target against a network map.
+    pub fn resolve(&self, netmap: &Netmap) -> Result<NodeId, ErrorObject> {
+        self.resolve_with_names(netmap, |peer| Some(&peer.name))
+    }
+
+    /// Every node the target can mean, best guess first.
+    ///
+    /// A node name, a key and an address mean one node. A custom name means the
+    /// visible nodes behind it, in the fixed order the map carries them; the
+    /// caller picks one when it connects.
+    pub fn candidates(&self, netmap: &Netmap) -> Result<Vec<NodeId>, ErrorObject> {
+        self.candidates_with_names(netmap, |peer| Some(&peer.name))
+    }
+
+    fn resolve_with_names<'a>(
+        &self,
+        netmap: &'a Netmap,
+        name: impl Fn(&'a Peer) -> Option<&'a NodeName>,
+    ) -> Result<NodeId, ErrorObject> {
+        let candidates = self.candidates_with_names(netmap, name)?;
+        candidates
+            .first()
+            .copied()
+            .ok_or_else(|| not_visible(&self.as_text()))
+    }
+
+    fn candidates_with_names<'a>(
+        &self,
+        netmap: &'a Netmap,
+        name: impl Fn(&'a Peer) -> Option<&'a NodeName>,
+    ) -> Result<Vec<NodeId>, ErrorObject> {
+        match self {
+            Target::Key(key) => {
+                if netmap.peers.iter().any(|peer| peer.key == *key) {
+                    Ok(vec![*key])
+                } else {
+                    Err(not_visible(&key.short()))
+                }
+            }
+            Target::Ip(ip) => netmap
+                .peers
+                .iter()
+                .find(|peer| peer.ip == *ip)
+                .map(|peer| vec![peer.key])
+                .ok_or_else(|| not_visible(&ip.to_string())),
+            Target::Name(text) => {
+                if text.len() > MAX_TARGET_NAME {
+                    return Err(invalid_name(text));
+                }
+                let plain = NodeName::parse(text).ok();
+                let suffix = netmap.network.suffix.as_str();
+                // A node name wins over a custom name: the node's own name is
+                // the same on every machine and never moves.
+                if let Some(peer) = netmap.peers.iter().find(|peer| {
+                    name(peer).is_some_and(|name| {
+                        plain.as_ref() == Some(name) || *text == name.with_suffix(suffix)
+                    })
+                }) {
+                    return Ok(vec![peer.key]);
+                }
+                if let Some(entry) = netmap
+                    .names
+                    .as_deref()
+                    .and_then(|names| latchet_proto::names::lookup_name(names, text))
+                {
+                    return Ok(entry.targets.iter().map(|target| target.node()).collect());
+                }
+                if plain.is_none() && !text.ends_with(suffix) {
+                    Err(invalid_name(text))
+                } else {
+                    Err(not_visible(text))
+                }
+            }
+        }
+    }
+
+    /// The text form, for error messages and logs.
+    pub fn as_text(&self) -> String {
+        match self {
+            Target::Name(name) => name.clone(),
+            Target::Key(key) => key.to_hex(),
+            Target::Ip(ip) => ip.to_string(),
+        }
+    }
+}
+
+impl From<&str> for Target {
+    fn from(text: &str) -> Self {
+        Target::from(text.to_owned())
+    }
+}
+
+impl From<String> for Target {
+    fn from(text: String) -> Self {
+        if let Ok(key) = NodeId::from_hex(&text) {
+            return Target::Key(key);
+        }
+        if let Ok(ip) = text.parse::<Ipv4Addr>() {
+            return Target::Ip(ip);
+        }
+        Target::Name(text)
+    }
+}
+
+impl From<NodeId> for Target {
+    fn from(key: NodeId) -> Self {
+        Target::Key(key)
+    }
+}
+
+impl From<Ipv4Addr> for Target {
+    fn from(ip: Ipv4Addr) -> Self {
+        Target::Ip(ip)
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.as_text())
+    }
+}
+
+fn not_visible(what: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::NotFound,
+        format!("No peer matching {what} is visible in the current network map."),
+    )
+}
+
+fn invalid_name(text: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidName,
+        format!("{text} is not a node name, a NodeId or an overlay address."),
+    )
+}
+
+/// Everything [Node::start] needs.
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    /// Where the key and the assigned identity live.
+    pub location: StateLocation,
+    /// Join key supplied by the caller, if any.
+    ///
+    /// The token is only needed for the first registration of a key; a node with
+    /// a saved identity reconnects without it.
+    pub token: Option<JoinToken>,
+    /// Short join key supplied by the caller, if any.
+    ///
+    /// [Node::start] downloads its discovery document and uses the resulting
+    /// full token; [NodeConfig::token] wins when both are set.
+    pub short_key: Option<ShortJoinKey>,
+    /// Name to request at the first registration.
+    pub name: Option<NodeName>,
+    /// Serve the public ingress entries the network map assigns to this node.
+    ///
+    /// Only a node that joined with the `gateway` tag receives any entry, so a
+    /// node without the tag runs exactly as before.
+    pub gateway: bool,
+    /// Serve routed requests to external targets, and remember that choice.
+    ///
+    /// This is the node's own consent: the policy must also compile a route
+    /// through this node, and neither alone opens anything. Setting it is the
+    /// same as [Node::set_router] with `true` at start-up, so it is written to
+    /// the state directory and stays on at the next start without the flag.
+    /// Without consent every routed request is answered with status 2.
+    pub router: bool,
+    /// Run the cross-organization mode with the objects in this directory.
+    ///
+    /// Only meaningful together with [NodeConfig::router]: the connector then
+    /// judges every routed request against the signed authorizations and
+    /// revocations in the directory before its policy route is consulted.
+    pub cross_org_dir: Option<PathBuf>,
+    /// Outbound proxy URL for the control channel and the relay TCP fallback.
+    ///
+    /// When this is unset the environment is consulted in the documented order,
+    /// so an application on a proxy-only host needs no code change.
+    pub outbound_proxy: Option<String>,
+    /// Hosts that bypass [NodeConfig::outbound_proxy].
+    pub no_proxy: Option<String>,
+    /// How long [Node::shutdown] waits for the peers to acknowledge data that
+    /// was already written before it closes the connections.
+    ///
+    /// A node that never carried data does not pay this deadline; it only
+    /// bounds the wait for streams that are still in flight.
+    pub shutdown_timeout: Duration,
+    /// Runs the packet path on a per-node thread instead of the caller's
+    /// runtime. Off by default; the daemon enables it with
+    /// LATCHET_DATA_PLANE_THREAD=1 when the operator asks for it.
+    pub data_plane_thread: bool,
+}
+
+impl NodeConfig {
+    /// Builds a configuration for a state location.
+    pub fn new(location: StateLocation) -> Self {
+        Self {
+            location,
+            token: None,
+            short_key: None,
+            name: None,
+            gateway: false,
+            router: false,
+            cross_org_dir: None,
+            outbound_proxy: None,
+            no_proxy: None,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            data_plane_thread: false,
+        }
+    }
+
+    /// Runs the cross-organization mode with the objects in this directory.
+    pub fn with_cross_org_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cross_org_dir = Some(dir.into());
+        self
+    }
+
+    /// Bounds how long [Node::shutdown] waits for in-flight data.
+    ///
+    /// Zero is refused: a shutdown that never waited would drop data again.
+    pub fn with_shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.shutdown_timeout = timeout;
+        self
+    }
+
+    /// Dial the control channel and the relay fallback through this proxy.
+    ///
+    /// The value is an http:// or socks5:// URL with an optional user name and
+    /// password. Pass an empty string to fall back to the environment sources.
+    pub fn with_outbound_proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.outbound_proxy = Some(proxy.into());
+        self
+    }
+
+    /// Exempt these hosts from the outbound proxy.
+    ///
+    /// The list is the usual comma separated NO_PROXY form.
+    pub fn with_no_proxy(mut self, no_proxy: impl Into<String>) -> Self {
+        self.no_proxy = Some(no_proxy.into());
+        self
+    }
+
+    /// Requests a node name at the first registration.
+    pub fn with_name(mut self, name: NodeName) -> Self {
+        self.name = Some(name);
+        self
+    }
+
+    /// Adds the join key used for the first registration.
+    pub fn with_token(mut self, token: JoinToken) -> Self {
+        self.token = Some(token);
+        self
+    }
+
+    /// Adds either form of join credential: a full token or a short key.
+    pub fn with_join(mut self, credential: JoinCredential) -> Self {
+        match credential {
+            JoinCredential::Token(token) => self.token = Some(*token),
+            JoinCredential::Short(key) => self.short_key = Some(key),
+        }
+        self
+    }
+
+    /// Serves the public ingress entries the network map assigns to this node.
+    ///
+    /// It is only effective when the node joined with the `gateway` tag: the
+    /// server compiles ingress entries for tagged nodes only, so any other node
+    /// receives an empty list and opens no listener.
+    pub fn with_gateway(mut self, gateway: bool) -> Self {
+        self.gateway = gateway;
+        self
+    }
+
+    /// Serves the routed requests the policy compiles through this node.
+    ///
+    /// The policy must also name this node in an approved route; the flag alone
+    /// enables nothing, and a node that has not consented answers every routed
+    /// request with status 2. The choice is persisted, see [NodeConfig::router].
+    pub fn with_router(mut self, router: bool) -> Self {
+        self.router = router;
+        self
+    }
+}
+
+/// A running node.
+///
+/// Cloning the handle is cheap; every clone refers to the same node. Dropping the
+/// last clone does not stop the node, which keeps reconnecting until
+/// [Node::shutdown] is called.
+#[derive(Clone)]
+pub struct Node {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Node")
+            .field("node_id", &self.inner.node_id().short())
+            .field("state", &self.inner.connection.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A weak handle to a running node, for layers the node owns.
+///
+/// A layer such as the public ingress gateway is kept alive by the node, so it
+/// must not keep the node alive itself: holding a strong handle there would make
+/// the two reference each other and never release either.
+#[derive(Clone)]
+pub(crate) struct WeakNode(Weak<Inner>);
+
+impl WeakNode {
+    /// The node, when it is still running.
+    pub(crate) fn upgrade(&self) -> Option<Node> {
+        self.0.upgrade().map(|inner| Node { inner })
+    }
+}
+
+impl fmt::Debug for WeakNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeakNode")
+            .field("alive", &self.0.strong_count())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The endpoint and server key a control connection needs, plus the token that
+/// may be needed for the first registration.
+struct Join {
+    endpoint: ControlEndpoint,
+    token: Option<JoinToken>,
+}
+
+struct Inner {
+    identity: Arc<Identity>,
+    location: StateLocation,
+    join: Join,
+    /// The server keys this node trusts, shared with the control client and the
+    /// path layer so a rotation reaches all three.
+    server_keys: Arc<ServerKeyTrust>,
+    requested_name: Option<NodeName>,
+    /// True when this node serves routed requests.
+    router: AtomicBool,
+    /// The power mode the host set, applied again when the peer network
+    /// starts after it.
+    power_mode: Mutex<Option<path::PowerMode>>,
+    /// True while silent mode is active, shared with background loops so
+    /// probe timers park cleanly instead of polling.
+    silent: watch::Sender<bool>,
+    /// The cross-organization directory of a connector, when configured.
+    cross_org_dir: Option<PathBuf>,
+    /// True when the first registration of this key still needs the join key.
+    initial_secret: bool,
+    connection: watch::Sender<ConnectionState>,
+    /// Key exchange group of the current control connection, for status.
+    control_kx: Mutex<Option<String>>,
+    registered: RwLock<Option<RegisterResult>>,
+    netmap: RwLock<Option<Arc<Netmap>>>,
+    applied: AtomicU64,
+    map_version: watch::Sender<u64>,
+    control: Mutex<Option<ControlHandle>>,
+    events: broadcast::Sender<NodeEvent>,
+    udp_drops: UdpDropCounters,
+    reports: mpsc::Sender<ConnectionEvent>,
+    /// Published ports and whether the local service behind each is reachable.
+    ///
+    /// A port starts out assumed reachable; the helper's probe corrects it. UDP
+    /// ports have no probe and keep the assumption.
+    services: Mutex<BTreeMap<(Proto, u16), bool>>,
+    dirty_services: mpsc::Sender<()>,
+    sinks: RwLock<Vec<Arc<dyn NetmapSink>>>,
+    network: RwLock<Option<Arc<SessionLayer>>>,
+    path: RwLock<Option<Arc<PathLayer>>>,
+    path_shutdown: RwLock<Option<watch::Sender<bool>>>,
+    data_plane: RwLock<Option<Arc<crate::dataplane::DataPlane>>>,
+    /// The local service helpers, created when the peer network starts.
+    service_helpers: OnceLock<Arc<Services>>,
+    /// Whether the packet path runs on a dedicated thread.
+    data_plane_thread: bool,
+    /// The public ingress gateway, when this node was started in gateway mode.
+    gateway: RwLock<Option<Arc<Gateway>>>,
+    /// Outbound proxy for the control channel and the relay fallback.
+    proxy: Option<Arc<ProxySettings>>,
+    /// The network lock, present only when the join key pinned a network key.
+    lock: RwLock<Option<crate::lock::NetworkLock>>,
+    session_admission: Option<Arc<crate::session::SessionAdmission>>,
+    stopped: AtomicBool,
+    /// The stop task. The node owns it, so a caller that stops waiting does
+    /// not leave the node half stopped.
+    stop_gate: crate::stop::StopGate<Result<(), ErrorObject>>,
+    /// Bound of the graceful part of [Node::shutdown], in milliseconds, so a
+    /// binding can adjust it after the node started.
+    shutdown_timeout_ms: AtomicU64,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    #[cfg(feature = "transport-probe")]
+    probe_transport: path::ProbeTransportMode,
+}
+
+impl Inner {
+    fn node_id(&self) -> NodeId {
+        NodeId::from_bytes(self.identity.node_key())
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn is_silent(&self) -> bool {
+        *self.silent.borrow()
+    }
+
+    fn set_handle(&self, handle: Option<ControlHandle>) {
+        *lock(&self.control) = handle;
+    }
+
+    fn control_handle(&self) -> Option<ControlHandle> {
+        lock(&self.control).clone()
+    }
+
+    fn emit(&self, event: NodeEvent) {
+        // An application that is not listening is not an error; the node keeps
+        // running without observers.
+        let _ = self.events.send(event);
+    }
+
+    /// The roles this node announces to the control plane.
+    fn offers_snapshot(&self) -> Offers {
+        Offers::with_router(self.router.load(Ordering::Acquire))
+    }
+
+    /// The published ports, with reachability on TCP entries.
+    fn services_snapshot(&self) -> Vec<Service> {
+        lock(&self.services)
+            .iter()
+            .map(|((proto, port), available)| {
+                if *proto == Proto::Tcp {
+                    Service::with_health(*proto, *port, *available)
+                } else {
+                    Service::new(*proto, *port)
+                }
+            })
+            .collect()
+    }
+
+    fn mark_services_dirty(&self) {
+        let _ = self.dirty_services.try_send(());
+    }
+
+    fn peer_info(peer: &Peer) -> PeerInfo {
+        PeerInfo {
+            key: peer.key,
+            name: peer.name.clone(),
+            tags: peer.tags.clone(),
+            ip: peer.ip,
+            ip6: peer.ip6,
+        }
+    }
+
+    /// Queues one connection event for the server and the application.
+    fn record_event(&self, event: ConnectionEvent) {
+        if self.reports.try_send(event.clone()).is_err() {
+            debug!(
+                peer = %event.peer.short(),
+                port = event.port,
+                "dropping a connection event: the report queue is full"
+            );
+        }
+        self.emit(NodeEvent::Connection(event));
+    }
+
+    /// Reports a permanent control failure to the application.
+    fn publish_failure(&self, error: ErrorObject) {
+        let state = ConnectionState::Failed(error);
+        self.connection.send_replace(state.clone());
+        self.emit(NodeEvent::Control(state));
+    }
+}
+
+/// The service helpers' view of a running node.
+///
+/// The reference is weak on purpose: a service handle that outlives the node must
+/// not keep the node's memory alive, and a handle that is used after the node
+/// stopped must fail cleanly instead of acting on a dead runtime.
+#[derive(Debug)]
+struct ServiceNode {
+    inner: Weak<Inner>,
+}
+
+impl ServiceNode {
+    fn node(&self) -> Result<Node, ErrorObject> {
+        let inner = self.inner.upgrade().ok_or_else(|| {
+            ErrorObject::new(ErrorCode::Cancelled, "The node has already stopped.")
+        })?;
+        Ok(Node { inner })
+    }
+}
+
+impl ServiceHost for ServiceNode {
+    fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
+        self.node()?.session()
+    }
+
+    fn resolve(&self, target: &Target) -> Result<NodeId, ErrorObject> {
+        self.node()?.resolve(target)
+    }
+
+    fn publish(&self, proto: Proto, port: u16) {
+        if let Ok(node) = self.node() {
+            node.publish_service(proto, port);
+        }
+    }
+
+    fn withdraw(&self, proto: Proto, port: u16) {
+        if let Ok(node) = self.node() {
+            node.withdraw_service(proto, port);
+        }
+    }
+
+    fn overlay_ip(&self) -> Option<Ipv4Addr> {
+        self.node().ok()?.status().ip
+    }
+
+    fn record_udp_drop(&self, reason: UdpDropReason, peer: Option<NodeId>, port: Option<u16>) {
+        if let Ok(node) = self.node() {
+            node.record_udp_drop(reason, peer, port);
+        }
+    }
+
+    fn report_service_health(&self, proto: Proto, port: u16, available: bool) {
+        if let Ok(node) = self.node() {
+            node.set_service_health(proto, port, available);
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.inner.upgrade().is_some_and(|inner| inner.is_silent())
+    }
+
+    fn pause_watch(&self) -> Option<watch::Receiver<bool>> {
+        self.inner.upgrade().map(|inner| inner.silent.subscribe())
+    }
+}
+
+/// Something that must see every applied network map.
+///
+/// The path layer is the implementation in a running node; keeping the
+/// dependency as a trait lets the node start it once the first map exists.
+pub trait NetmapSink: fmt::Debug + Send + Sync {
+    /// A validated, newer map is now in force. Sinks keep the shared map
+    /// instead of a copy of it.
+    fn apply_netmap(&self, netmap: &Arc<Netmap>);
+}
+
+/// Feeds every applied map to the session layer's own watcher.
+#[derive(Debug)]
+struct SessionSink {
+    sender: watch::Sender<Arc<Netmap>>,
+}
+
+impl NetmapSink for SessionSink {
+    fn apply_netmap(&self, netmap: &Arc<Netmap>) {
+        // Only the newest map matters to the session layer, which enforces each
+        // one as it arrives.
+        self.sender.send_replace(Arc::clone(netmap));
+    }
+}
+
+/// Feeds every applied map to the path layer.
+#[derive(Debug)]
+struct PathSink {
+    path: Arc<PathLayer>,
+}
+
+impl NetmapSink for PathSink {
+    fn apply_netmap(&self, netmap: &Arc<Netmap>) {
+        self.path.update_netmap(Arc::clone(netmap));
+    }
+}
+
+/// Emits an event whenever the selected path to a visible peer changes.
+fn report_path_changes(
+    inner: &Arc<Inner>,
+    path: &Arc<PathLayer>,
+    known: &mut HashMap<[u8; 32], PathInfo>,
+) {
+    let Some(map) = read(&inner.netmap).clone() else {
+        return;
+    };
+    for peer in &map.peers {
+        let info = path.path_info(*peer.key.as_bytes());
+        let changed = match (&info, known.get(peer.key.as_bytes())) {
+            (None, None) => false,
+            (Some(new), Some(old)) => new != old,
+            _ => true,
+        };
+        if !changed {
+            continue;
+        }
+        match &info {
+            Some(info) => {
+                known.insert(*peer.key.as_bytes(), info.clone());
+            }
+            None => {
+                known.remove(peer.key.as_bytes());
+            }
+        }
+        let (kind, rtt_ms) = match info {
+            Some(info) => (Some(info.kind), info.rtt_ms),
+            None => (None, None),
+        };
+        inner.emit(NodeEvent::PathChanged {
+            peer: peer.key,
+            path: kind,
+            rtt_ms,
+        });
+    }
+}
+
+/// Turns the session layer's access decisions into report batches and events.
+async fn forward_connection_events(
+    inner: Arc<Inner>,
+    mut events: mpsc::Receiver<SessionConnection>,
+) {
+    while let Some(event) = events.recv().await {
+        let result = match event.kind {
+            ConnectionEventKind::Allowed => EventResult::Allowed,
+            ConnectionEventKind::Denied => EventResult::Denied,
+            ConnectionEventKind::NotPublished => EventResult::NotPublished,
+            // The report has no result for a delivery failure, so it stays a
+            // local event only.
+            ConnectionEventKind::DestinationUnreachable => continue,
+        };
+        inner.record_event(ConnectionEvent {
+            peer: NodeId::from_bytes(event.peer),
+            proto: event.proto,
+            port: event.port,
+            result,
+            ts: event.ts,
+        });
+    }
+}
+
+/// Parses the target of a routed dial.
+fn routed_target(target: &str) -> Result<ViaTarget, ErrorObject> {
+    ViaTarget::parse_text(target).map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("{target} is not an IPv4 address or a host name."),
+        )
+        .with_hint(
+            "Pass an IPv4 address such as 10.20.0.5, or a host name such as db.corp.internal.",
+        )
+    })
+}
+
+fn session_error(error: SessionError) -> ErrorObject {
+    ErrorObject::new(error.code(), error.to_string())
+}
+
+impl From<SessionError> for ErrorObject {
+    fn from(error: SessionError) -> Self {
+        session_error(error)
+    }
+}
+
+/// The name a locked node derives from this host when the caller gave none.
+///
+/// The control plane never assigns a locked node's name, so the derivation is a
+/// local decision: the first DNS label, lowercased, with anything outside the
+/// node-name grammar collapsed to a hyphen.
+fn locked_name_from_hostname(hostname: &str) -> NodeName {
+    let first = hostname.split('.').next().unwrap_or(hostname);
+    let mut name = String::new();
+    for byte in first.bytes() {
+        let byte = byte.to_ascii_lowercase();
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+            name.push(byte as char);
+        } else if byte == b'-' || byte == b'_' {
+            name.push('-');
+        }
+        if name.len() >= latchet_proto::limits::MAX_NODE_NAME_LEN {
+            break;
+        }
+    }
+    let trimmed = name.trim_matches('-');
+    let text = if trimmed.is_empty() { "node" } else { trimmed };
+    NodeName::parse(text)
+        .unwrap_or_else(|_| NodeName::parse("node").expect("node is a valid node name"))
+}
+
+/// The outbound proxy the configuration and the environment name, if any.
+fn proxy_settings(config: &NodeConfig) -> Result<Option<ProxySettings>, ErrorObject> {
+    ProxySettings::from_environment(config.outbound_proxy.as_deref(), config.no_proxy.as_deref())
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("The outbound proxy setting is not usable: {error}."),
+            )
+            .with_hint(
+                "Write the proxy as http://host:port or socks5://host:port, or unset LATCHET_PROXY, HTTPS_PROXY and ALL_PROXY.",
+            )
+        })
+}
+
+/// Turns a short join key into the full token it stands for.
+///
+/// A node that already joined the server the key pins reconnects from its
+/// saved state, exactly as without a token, so a restart does not depend on
+/// the discovery domain being reachable.
+async fn resolve_short_key(
+    config: &NodeConfig,
+    key: &ShortJoinKey,
+) -> Result<Option<JoinToken>, ErrorObject> {
+    if let Some(saved) = state::load(&config.location)? {
+        if key.pins(&saved.server_key) {
+            return Ok(None);
+        }
+    }
+    let proxy = proxy_settings(config)?;
+    crate::discovery::resolve(key, proxy.as_ref())
+        .await
+        .map(Some)
+}
+
+impl Node {
+    /// Starts a node and waits until it is registered and has a network map.
+    ///
+    /// A node that already registered under its saved key reconnects without the
+    /// join key; a node started for the first time needs one. A short join key
+    /// is resolved to its full token first.
+    pub async fn start(config: NodeConfig) -> Result<Self, ErrorObject> {
+        Self::start_inner(
+            config,
+            #[cfg(feature = "transport-probe")]
+            path::ProbeTransportMode::Auto,
+        )
+        .await
+    }
+
+    /// Starts a node with an explicit transport mode override for probes.
+    #[doc(hidden)]
+    #[cfg(feature = "transport-probe")]
+    pub async fn start_with_probe(
+        config: NodeConfig,
+        probe_transport: path::ProbeTransportMode,
+    ) -> Result<Self, ErrorObject> {
+        Self::start_inner(config, probe_transport).await
+    }
+
+    async fn start_inner(
+        mut config: NodeConfig,
+        #[cfg(feature = "transport-probe")] probe_transport: path::ProbeTransportMode,
+    ) -> Result<Self, ErrorObject> {
+        if let Some(key) = config.short_key.take() {
+            if config.token.is_none() {
+                config.token = resolve_short_key(&config, &key).await?;
+            }
+        }
+        let wants_gateway = config.gateway;
+        // Nothing is written to the state directory before the node can join:
+        // a start with neither an identity nor a join key would otherwise
+        // leave a new key behind every time a service manager retries it, and
+        // the directory would then look like a node that exists.
+        let saved = state::load(&config.location)?;
+        if config.token.is_none() && saved.is_none() {
+            return Err(ErrorObject::new(
+                ErrorCode::JoinSecretRequired,
+                "This node has no saved identity and no join key.",
+            ));
+        }
+        let mut preferences = state::load_preferences(&config.location)?;
+        if config.router && !preferences.router {
+            preferences.router = true;
+            state::save_preferences(&config.location, &preferences)?;
+        }
+        let wants_router = preferences.router;
+        let verified_grant = config
+            .token
+            .as_ref()
+            .map(crate::lock::NetworkLock::verify_join_grant)
+            .transpose()?
+            .flatten();
+        let identity = state::load_or_create_identity(&config.location)?;
+        if let Some(saved) = &saved {
+            if !saved.belongs_to(&identity) {
+                return Err(ErrorObject::new(
+                    ErrorCode::StateCorrupt,
+                    "The saved node identity belongs to a different node key.",
+                ));
+            }
+        }
+
+        // A locked token pins the network key here; nothing later in the
+        // node's life can replace it. This is also where the node signs its
+        // member declaration with the token's admission key: only the proof
+        // survives, so the admission key does not stay in memory.
+        let node_id = NodeId::from_bytes(identity.node_key());
+        // A locked node signs its own name. The name is the requested one, or a
+        // name derived from this host when the operator gave none; the control
+        // plane can never assign a different one.
+        let locked_name = config.token.as_ref().and_then(|token| {
+            token.lock().map(|_| {
+                config
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| locked_name_from_hostname(&crate::control::hostname()))
+            })
+        });
+        if let StateLocation::Directory(dir) = &config.location {
+            if saved.as_ref().is_some_and(|state| state.lock_required)
+                && !crate::lock::NetworkLock::state_pins_lock(dir)?
+            {
+                return Err(ErrorObject::new(
+                    ErrorCode::StateCorrupt,
+                    "The saved node identity requires a network lock, but its lock file is missing.",
+                ).with_hint("Restore the lock file or join with a new state directory."));
+            }
+        }
+        // A token without lock material must not silently unlock a node whose
+        // state directory is already pinned to a locked network.
+        if let (Some(token), StateLocation::Directory(dir)) =
+            (config.token.as_ref(), &config.location)
+        {
+            if token.lock().is_none() && crate::lock::NetworkLock::state_pins_lock(dir)? {
+                return Err(ErrorObject::new(
+                    ErrorCode::StateCorrupt,
+                    "The state directory belongs to a locked network, but the join key carries no lock material.",
+                )
+                .with_hint(
+                    "Use the join key for this locked network, or remove the state directory and join again.",
+                ));
+            }
+        }
+        let network_lock = match (verified_grant, locked_name.as_ref()) {
+            (Some(grant), Some(name)) => {
+                let lock = crate::lock::NetworkLock::from_verified_grant(
+                    grant,
+                    node_id,
+                    name.clone(),
+                    unix_now(),
+                )?;
+                Some(match &config.location {
+                    StateLocation::Directory(dir) => lock.with_state_dir(dir)?,
+                    StateLocation::Memory => lock,
+                })
+            }
+            _ if config.token.is_some() => None,
+            // A restart without a token reads the pinned material back from the
+            // state directory; losing it would silently turn a locked node into
+            // an unlocked one.
+            _ => match &config.location {
+                StateLocation::Directory(dir) => {
+                    crate::lock::NetworkLock::from_state_dir(dir, node_id)?
+                }
+                StateLocation::Memory => None,
+            },
+        };
+
+        let (join, pinned_server_key) = match (&config.token, &saved) {
+            (Some(token), _) => (
+                Join {
+                    endpoint: token.endpoint().clone(),
+                    token: Some(token.without_lock_material()),
+                },
+                token.server_key(),
+            ),
+            (None, Some(saved)) => (
+                Join {
+                    endpoint: saved.endpoint()?,
+                    token: None,
+                },
+                saved.server_key,
+            ),
+            (None, None) => {
+                return Err(ErrorObject::new(
+                    ErrorCode::JoinSecretRequired,
+                    "This node has no saved identity and no join key.",
+                ))
+            }
+        };
+        // The announced next server key, if a map carried one before this
+        // process started. A memory-only node keeps it in memory only.
+        let announced = state::load_server_key_next(&config.location)?;
+        let next_server_key = announced.map(|record| NextServerKey {
+            key: record.key,
+            at: record.at,
+        });
+        let server_keys = ServerKeyTrust::new(pinned_server_key, next_server_key);
+
+        // Resolved once, here, so every connection the node makes uses the
+        // same proxy and a malformed setting fails the start instead of one
+        // reconnect attempt.
+        let proxy = proxy_settings(&config)?.map(Arc::new);
+
+        let (control_events, control_rx) = mpsc::channel(CONTROL_QUEUE);
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (reports, report_rx) = mpsc::channel(REPORT_QUEUE);
+        let (dirty_services, dirty_rx) = mpsc::channel(4);
+        let (connection, _) = watch::channel(ConnectionState::Connecting);
+        let (map_version, _) = watch::channel(0u64);
+        let (silent, _) = watch::channel(false);
+
+        let node = Node {
+            inner: Arc::new(Inner {
+                identity,
+                location: config.location,
+                join,
+                server_keys,
+                requested_name: locked_name.or(config.name),
+                router: AtomicBool::new(wants_router),
+                power_mode: Mutex::new(None),
+                silent,
+                cross_org_dir: config.cross_org_dir.clone(),
+                initial_secret: saved.is_none(),
+                connection,
+                registered: RwLock::new(None),
+                netmap: RwLock::new(None),
+                applied: AtomicU64::new(0),
+                map_version,
+                control: Mutex::new(None),
+                events,
+                control_kx: Mutex::new(None),
+                udp_drops: UdpDropCounters::default(),
+                reports,
+                services: Mutex::new(BTreeMap::new()),
+                dirty_services,
+                sinks: RwLock::new(Vec::new()),
+                network: RwLock::new(None),
+                path: RwLock::new(None),
+                path_shutdown: RwLock::new(None),
+                data_plane: RwLock::new(None),
+                data_plane_thread: config.data_plane_thread,
+                service_helpers: OnceLock::new(),
+                gateway: RwLock::new(None),
+                proxy,
+                session_admission: network_lock.as_ref().map(|_| Arc::default()),
+                lock: RwLock::new(network_lock),
+                stopped: AtomicBool::new(false),
+                stop_gate: crate::stop::StopGate::default(),
+                shutdown_timeout_ms: AtomicU64::new(
+                    config.shutdown_timeout.as_millis().min(u64::MAX as u128) as u64,
+                ),
+                tasks: Mutex::new(Vec::new()),
+                #[cfg(feature = "transport-probe")]
+                probe_transport,
+            }),
+        };
+
+        let tasks = vec![
+            tokio::spawn(dispatch_loop(node.inner.clone(), control_rx)),
+            tokio::spawn(report_loop(node.inner.clone(), report_rx)),
+            tokio::spawn(publish_loop(node.inner.clone(), dirty_rx)),
+            tokio::spawn(control_supervisor(node.inner.clone(), control_events)),
+        ];
+        lock(&node.inner.tasks).extend(tasks);
+
+        match tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready()).await {
+            Ok(Ok(())) => match node.start_network() {
+                Ok(()) => match node.start_gateway_if(wants_gateway) {
+                    Ok(()) => Ok(node),
+                    Err(error) => {
+                        let _ = node.shutdown().await;
+                        Err(error)
+                    }
+                },
+                Err(error) => {
+                    let _ = node.shutdown().await;
+                    Err(error)
+                }
+            },
+            Ok(Err(error)) => {
+                let _ = node.shutdown().await;
+                Err(error)
+            }
+            Err(_) => {
+                let _ = node.shutdown().await;
+                Err(ErrorObject::new(
+                    ErrorCode::Timeout,
+                    format!(
+                        "The node did not register within {} seconds.",
+                        STARTUP_TIMEOUT.as_secs()
+                    ),
+                )
+                .with_hint(
+                    "Check that the join key's control endpoint is reachable and that the key has not expired, then start the node again.",
+                ))
+            }
+        }
+    }
+
+    /// The node's own key.
+    pub fn node_id(&self) -> NodeId {
+        self.inner.node_id()
+    }
+
+    /// The assigned name, once registered.
+    pub fn name(&self) -> Option<NodeName> {
+        read(&self.inner.registered)
+            .as_ref()
+            .map(|result| result.name.clone())
+    }
+
+    /// The network this node joined, once registered.
+    pub fn network(&self) -> Option<NetworkInfo> {
+        read(&self.inner.registered)
+            .as_ref()
+            .map(|result| result.network.clone())
+    }
+
+    /// The network map in force, if one has been applied.
+    pub fn netmap(&self) -> Option<Arc<Netmap>> {
+        read(&self.inner.netmap).clone()
+    }
+
+    /// Version of the network map in force.
+    pub fn map_version(&self) -> u64 {
+        self.inner.applied.load(Ordering::Acquire)
+    }
+
+    /// The visible peers, in network map order.
+    pub fn peers(&self) -> Vec<PeerInfo> {
+        self.netmap()
+            .map(|map| map.peers.iter().map(Inner::peer_info).collect())
+            .unwrap_or_default()
+    }
+
+    /// Resolves a dial target against the network map in force.
+    pub fn resolve(&self, target: &Target) -> Result<NodeId, ErrorObject> {
+        let lock = read(&self.inner.lock);
+        let map = self.netmap().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::PeerUnreachable,
+                "This node has no network map yet.",
+            )
+        })?;
+        let candidates = match lock.as_ref() {
+            Some(lock) => target.candidates_with_names(&map, |peer| lock.dial_name(peer.key)),
+            None => target.candidates(&map),
+        }?;
+        drop(lock);
+        Ok(self.pick_candidate(&map, &candidates))
+    }
+
+    /// Chooses the node to connect to among the nodes a name points at: one
+    /// that is online and not paused first, then unpaused over paused, then
+    /// the better path, then the lower round trip.
+    ///
+    /// The choice is made on every call, so a target that went away or a name
+    /// that was moved takes effect on the next connection.
+    fn pick_candidate(&self, map: &Netmap, candidates: &[NodeId]) -> NodeId {
+        if candidates.len() == 1 {
+            return candidates[0];
+        }
+        let rank = |key: &NodeId| {
+            let peer = map.peers.iter().find(|peer| peer.key == *key);
+            let online = peer.is_some_and(|peer| peer.online && !peer.paused);
+            let unpaused = peer.is_some_and(|peer| !peer.paused);
+            let path = self.path_info(*key);
+            (
+                !online,
+                !unpaused,
+                match path.as_ref().map(|info| &info.kind) {
+                    Some(PathKind::Direct) => 0u8,
+                    Some(_) => 1,
+                    None => 2,
+                },
+                path.and_then(|info| info.rtt_ms).unwrap_or(u32::MAX),
+            )
+        };
+        candidates
+            .iter()
+            .copied()
+            .min_by_key(rank)
+            .unwrap_or(candidates[0])
+    }
+
+    /// A snapshot of the node for status output.
+    pub fn status(&self) -> Status {
+        let state = self.inner.connection.borrow().clone();
+        let registered = read(&self.inner.registered).clone();
+        let map = self.netmap();
+        let ip6 = map.as_ref().and_then(|map| map.self_node.ip6);
+        let session = read(&self.inner.network).clone();
+        let peers = map
+            .map(|map| {
+                map.peers
+                    .iter()
+                    .map(|peer| PeerStatus {
+                        peer: Inner::peer_info(peer),
+                        online: peer.online,
+                        paused: peer.paused,
+                        path: self.path_info(peer.key),
+                        kx: session
+                            .as_ref()
+                            .and_then(|session| session.path_info(peer.key))
+                            .and_then(|path| path.kx),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Status {
+            state,
+            node_id: self.inner.node_id(),
+            name: registered.as_ref().map(|result| result.name.clone()),
+            ip: registered.as_ref().map(|result| result.ip),
+            ip6,
+            network: registered.as_ref().map(|result| result.network.clone()),
+            map_version: self.map_version(),
+            control_kx: lock(&self.inner.control_kx).clone(),
+            peers,
+        }
+    }
+
+    /// The path the node currently uses for one peer, when it knows one.
+    fn path_info(&self, peer: NodeId) -> Option<PathInfo> {
+        let path = read(&self.inner.path);
+        path.as_ref()?.path_info(*peer.as_bytes())
+    }
+
+    /// Reports that the host's network changed.
+    ///
+    /// Desktop and server hosts do not need this: the node watches the
+    /// kernel's own notifications. It is for hosts that hear about a change
+    /// first, such as a mobile operating system's connectivity callback. The
+    /// node re-registers with its relays and probes its peers again at once.
+    /// Does nothing before the node is up.
+    pub fn network_changed(&self) {
+        if let Some(path) = read(&self.inner.path).as_ref() {
+            path.network_changed();
+        }
+    }
+
+    /// Controls how the node manages background activity and radio wakeups.
+    ///
+    /// For mobile hosts. A node that is never told keeps the desktop and
+    /// server behaviour. `Foreground` and `Background` enable flow-aware probing
+    /// and NAT-measured relay keepalives; `Background` also closes idle
+    /// connections. `Silent` notifies the control plane to mark this node
+    /// paused, disconnects control, relays and peers cleanly, and stops all
+    /// timers so zero packets are emitted until leaving `Silent`. Leaving
+    /// `Silent` reconnects immediately without reconnect backoff.
+    pub fn set_power_mode(&self, mode: path::PowerMode) {
+        let silent = mode == path::PowerMode::Silent;
+        *lock(&self.inner.power_mode) = Some(mode);
+        self.inner.silent.send_if_modified(|current| {
+            if *current == silent {
+                false
+            } else {
+                *current = silent;
+                true
+            }
+        });
+        self.apply_power_mode(mode);
+    }
+
+    fn apply_power_mode(&self, mode: path::PowerMode) {
+        let silent = mode == path::PowerMode::Silent;
+        let active_connections = read(&self.inner.network)
+            .as_ref()
+            .map(|session| {
+                let count = session.stats().connections;
+                session.set_paused(silent);
+                session.set_close_idle(mode == path::PowerMode::Background);
+                count
+            })
+            .unwrap_or(0);
+        let has_control = if let Some(handle) = self.inner.control_handle() {
+            handle.set_paused(silent);
+            true
+        } else {
+            false
+        };
+        if let Some(path) = read(&self.inner.path).as_ref() {
+            if silent && active_connections > 0 && has_control {
+                // Keep direct and relay sends briefly available until ControlState::Paused
+                // so QUIC close frames flush to peers before pausing the path layer.
+                path.quiesce_for_pause();
+            } else {
+                path.set_power_mode(mode);
+            }
+        }
+    }
+
+    /// The power state of the path layer, for measuring it in tests. None
+    /// until the node has started its path layer.
+    #[doc(hidden)]
+    pub fn power_status(&self) -> Option<path::PowerStatus> {
+        read(&self.inner.path)
+            .as_ref()
+            .map(|path| path.power_status())
+    }
+
+    /// A snapshot of UDP drops since the node started.
+    pub fn stats(&self) -> NodeStats {
+        self.inner.udp_drops.snapshot()
+    }
+
+    /// The direct path probe counters, for measuring probe traffic in tests.
+    /// None until the node has started its path layer.
+    #[doc(hidden)]
+    pub fn path_stats(&self) -> Option<path::direct::Stats> {
+        read(&self.inner.path)
+            .as_ref()
+            .map(|path| path.direct_stats())
+    }
+
+    /// Multihop path selection and failover counters, for diagnostics and tests.
+    #[doc(hidden)]
+    pub fn multihop_stats(&self) -> Option<path::multihop::MultihopStats> {
+        read(&self.inner.path)
+            .as_ref()
+            .map(|path| path.multihop_stats())
+    }
+
+    /// On-demand QUIC path statistics for a peer connection, enabled only in probe builds.
+    #[doc(hidden)]
+    #[cfg(feature = "transport-probe")]
+    pub fn probe_peer_stats(&self, peer: NodeId) -> Option<crate::session::PeerTransportStats> {
+        read(&self.inner.network)
+            .as_ref()?
+            .peer_transport_stats(peer.as_bytes())
+    }
+
+    /// Records a UDP drop and publishes it to local observers.
+    #[doc(hidden)]
+    pub fn record_udp_drop(&self, reason: UdpDropReason, peer: Option<NodeId>, port: Option<u16>) {
+        self.inner.udp_drops.record(reason);
+        self.inner.emit(NodeEvent::UdpDrop {
+            reason,
+            peer,
+            port,
+            ts: unix_now(),
+        });
+    }
+
+    /// Subscribes to the node's event stream.
+    pub fn events(&self) -> EventStream {
+        EventStream {
+            receiver: self.inner.events.subscribe(),
+        }
+    }
+
+    /// Records one connection event for the server and for local observers.
+    ///
+    /// The session layer calls this for every access decision it makes. Events
+    /// are advisory: a full queue drops them instead of stalling the data path.
+    pub fn record_connection_event(&self, event: ConnectionEvent) {
+        self.inner.record_event(event);
+    }
+
+    /// Emits one local event on the node's event stream.
+    pub(crate) fn emit_event(&self, event: NodeEvent) {
+        self.inner.emit(event);
+    }
+
+    /// A weak handle for a layer the node owns.
+    pub(crate) fn downgrade(&self) -> WeakNode {
+        WeakNode(Arc::downgrade(&self.inner))
+    }
+
+    /// Serves the public ingress entries of the network map.
+    ///
+    /// The network map decides what is published; a node without the `gateway`
+    /// tag receives no entry and this call opens nothing. Calling it twice is a
+    /// no-op, so an embedding application can enable the mode from either the
+    /// configuration or an explicit call.
+    pub fn start_gateway(&self) -> Result<(), ErrorObject> {
+        let mut slot = write(&self.inner.gateway);
+        if slot.is_some() {
+            return Ok(());
+        }
+        *slot = Some(Gateway::start(self.downgrade())?);
+        Ok(())
+    }
+
+    fn start_gateway_if(&self, want: bool) -> Result<(), ErrorObject> {
+        if want {
+            self.start_gateway()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Starts the path layer and the session layer on top of it.
+    ///
+    /// Called once, after the first network map is in force: the path layer needs
+    /// the map's relays and ticket, and the session layer needs the peer list.
+    fn start_network(&self) -> Result<(), ErrorObject> {
+        let server_keys = Arc::clone(&self.inner.server_keys);
+        let path_config = path::Config {
+            dual_stack: host_has_ipv6_address(),
+            proxy: self.inner.proxy.clone(),
+            ..path::Config::default()
+        };
+        #[cfg(feature = "transport-probe")]
+        let path = PathLayer::bind_with_probe(
+            self.inner.identity.clone(),
+            server_keys,
+            path_config,
+            self.inner.probe_transport,
+        );
+        #[cfg(not(feature = "transport-probe"))]
+        let path = PathLayer::bind(self.inner.identity.clone(), server_keys, path_config);
+        let path = path.map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("The peer network could not start: {error}."),
+            )
+        })?;
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        // The whole per-packet path can live on one dedicated thread: path
+        // receive, the QUIC engine's drivers and the session tasks. The
+        // application keeps its own runtime. This is opt-in; the default path
+        // runs on the caller's runtime exactly as before.
+        let plane = if self.inner.data_plane_thread {
+            match path.clone().start_on(shutdown_rx) {
+                Ok(plane) => Some(plane),
+                Err(error) => {
+                    return Err(ErrorObject::new(
+                        ErrorCode::IoError,
+                        format!("The data plane could not start: {error}."),
+                    ))
+                }
+            }
+        } else {
+            path.clone().start(shutdown_rx);
+            None
+        };
+        *write(&self.inner.path) = Some(path.clone());
+        *write(&self.inner.path_shutdown) = Some(shutdown);
+        *write(&self.inner.data_plane) = plane.clone();
+        // Applying the map registers every visible peer with the QUIC facing
+        // socket and loads the relay ticket, so it happens before the session
+        // layer can accept anything.
+        self.add_netmap_sink(Arc::new(PathSink { path: path.clone() }));
+        self.attach_socket(path.socket())?;
+        // The cross-organization gate of a connector: load the directory once,
+        // install it on the session layer, and keep re-reading it so new
+        // authorizations, revocations and expiries take effect well inside the
+        // specification's five second budget.
+        #[cfg(feature = "cross-org")]
+        if let Some(dir) = self.inner.cross_org_dir.clone() {
+            let session = read(&self.inner.network).clone();
+            let Some(session) = session else {
+                return Err(ErrorObject::new(
+                    ErrorCode::Internal,
+                    "Cross-organization mode could not start because the peer network is not running.",
+                ));
+            };
+            let (customer_network, vendor_network) = crate::cross_org::read_network_pair(&dir)?;
+            let gate = crate::cross_org::CrossOrgGate::load(
+                &dir,
+                self.inner.node_id(),
+                customer_network,
+                vendor_network,
+            )?;
+            session.enable_cross_org(gate.clone());
+            let task = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(crate::cross_org::WATCH_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    // A transient directory error keeps the last accepted set
+                    // in force; the next tick retries.
+                    let _ = gate.reload();
+                }
+            });
+            self.inner
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(task);
+        }
+        #[cfg(not(feature = "cross-org"))]
+        if self.inner.cross_org_dir.is_some() {
+            return Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                "The cross-organization mode is not enabled in this build.",
+            ));
+        }
+        // The path layer asks the session layer which connected peers carry a
+        // flow; the weak reference keeps the two layers from owning each other.
+        if let Some(session) = read(&self.inner.network).clone() {
+            let session_flows = Arc::downgrade(&session);
+            path.set_flow_query(Arc::new(move |peer| {
+                session_flows
+                    .upgrade()
+                    .is_some_and(|session| session.has_active_flow(peer))
+            }));
+            let session_stats = Arc::downgrade(&session);
+            path.set_quic_stats_query(Arc::new(move |peer| {
+                let session = session_stats.upgrade()?;
+                let (rtt, lost_packets, acks_rx) = session.peer_quic_stats(peer)?;
+                Some(path::multihop::PeerQuicStats {
+                    rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
+                    lost_packets,
+                    acks_rx,
+                })
+            }));
+        }
+        let power_mode = *lock(&self.inner.power_mode);
+        if let Some(mode) = power_mode {
+            self.apply_power_mode(mode);
+        }
+        // A connector must start refusing requests before it serves routes.
+        if self.inner.router.load(Ordering::Acquire) {
+            if let Some(session) = read(&self.inner.network).clone() {
+                session.set_router(true);
+            }
+        }
+        // The service helpers need the session layer for forwarding and a weak
+        // view of this node for the published port list and target resolution.
+        let services = Arc::new(Services::new(Arc::new(ServiceNode {
+            inner: Arc::downgrade(&self.inner),
+        })));
+        let _ = self.inner.service_helpers.set(services);
+        self.spawn_endpoint_publisher(path);
+        Ok(())
+    }
+
+    /// Publishes this node's candidates and home relay, and reports path changes.
+    fn spawn_endpoint_publisher(&self, path: Arc<PathLayer>) {
+        let inner = self.inner.clone();
+        let task = tokio::spawn(async move {
+            let mut relays = path.home_relay_watch();
+            let mut silent = inner.silent.subscribe();
+            let mut states = inner.connection.subscribe();
+            let mut ticker = tokio::time::interval(ENDPOINT_REFRESH);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut published: Option<(Vec<Endpoint>, Option<RelayId>)> = None;
+            let mut paths: HashMap<[u8; 32], PathInfo> = HashMap::new();
+            loop {
+                if *silent.borrow_and_update() {
+                    published = None;
+                    paths.clear();
+                    if silent.changed().await.is_err() || inner.is_stopped() {
+                        return;
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    changed = relays.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    changed = states.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        if !states.borrow_and_update().is_registered() {
+                            published = None;
+                            continue;
+                        }
+                    }
+                    changed = silent.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                if inner.is_stopped() {
+                    return;
+                }
+                if *silent.borrow_and_update() {
+                    continue;
+                }
+                if let Some(lock) = write(&inner.lock).as_mut() {
+                    lock.warn_if_policy_expiring(unix_now());
+                }
+                let snapshot = (path.candidates(), path.home_relay());
+                if published.as_ref() != Some(&snapshot) {
+                    if let Some(handle) = inner.control_handle() {
+                        match handle
+                            .set_endpoints(snapshot.0.clone(), snapshot.1.clone())
+                            .await
+                        {
+                            Ok(()) => {
+                                debug!(
+                                    candidates = snapshot.0.len(),
+                                    home_relay = ?snapshot.1,
+                                    "published the candidates and home relay"
+                                );
+                                published = Some(snapshot);
+                            }
+                            // The next tick retries; the server rate limits this
+                            // method to one call every two seconds.
+                            Err(error) if error.code == ErrorCode::RateLimited => {
+                                debug!("publishing the candidates was rate limited; retrying");
+                            }
+                            Err(error) => debug!(%error, "publishing the candidates failed"),
+                        }
+                    }
+                }
+                report_path_changes(&inner, &path, &mut paths);
+            }
+        });
+        lock(&self.inner.tasks).push(task);
+    }
+
+    /// Publishes a port to the network map.
+    pub fn publish_service(&self, proto: Proto, port: u16) {
+        if lock(&self.inner.services)
+            .insert((proto, port), true)
+            .is_none()
+        {
+            self.inner.mark_services_dirty();
+        }
+    }
+
+    /// Stops publishing a port.
+    pub fn withdraw_service(&self, proto: Proto, port: u16) {
+        if lock(&self.inner.services).remove(&(proto, port)).is_some() {
+            self.inner.mark_services_dirty();
+        }
+    }
+
+    /// Records whether the local service behind a published port is reachable.
+    ///
+    /// Called by the helper's periodic probe. Only a change is published, so a
+    /// steady service costs one probe connection per interval and no control
+    /// traffic.
+    fn set_service_health(&self, proto: Proto, port: u16, available: bool) {
+        let mut services = lock(&self.inner.services);
+        let Some(current) = services.get_mut(&(proto, port)) else {
+            // The port was withdrawn while the probe was in flight.
+            return;
+        };
+        if *current == available {
+            return;
+        }
+        *current = available;
+        drop(services);
+        self.inner.mark_services_dirty();
+    }
+
+    /// Registers a layer that must see every applied network map.
+    pub(crate) fn add_netmap_sink(&self, sink: Arc<dyn NetmapSink>) {
+        let _lock = read(&self.inner.lock);
+        if let Some(map) = self.netmap() {
+            sink.apply_netmap(&map);
+        }
+        write(&self.inner.sinks).push(sink);
+    }
+
+    /// Starts the session layer on top of the path layer's socket.
+    ///
+    /// The caller owns the socket: the path layer decides which real path every
+    /// datagram leaves on, and the session layer only sees one stable address per
+    /// peer. Called once, after the first network map is in force.
+    pub fn attach_socket(&self, socket: Arc<PeerSocket>) -> Result<(), ErrorObject> {
+        let map = self.netmap().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::PeerUnreachable,
+                "This node has no network map yet.",
+            )
+        })?;
+        let (sender, receiver) = watch::channel(map);
+        let session = SessionLayer::new_on_with_admission(
+            self.inner.identity.clone(),
+            socket,
+            receiver,
+            read(&self.inner.data_plane).clone(),
+            self.inner.session_admission.clone(),
+        )
+        .map_err(session_error)?;
+        let node = self.downgrade();
+        session.set_udp_drop_reporter(Arc::new(move |reason, peer, port| {
+            if let Some(node) = node.upgrade() {
+                node.record_udp_drop(reason, peer, port);
+            }
+        }));
+        self.add_netmap_sink(Arc::new(SessionSink { sender }));
+        let events = session.connection_events();
+        let inner = self.inner.clone();
+        lock(&self.inner.tasks).push(tokio::spawn(async move {
+            forward_connection_events(inner, events).await;
+        }));
+        *write(&self.inner.network) = Some(session);
+        Ok(())
+    }
+
+    /// Publishes a TCP port on this node and accepts network connections on it.
+    ///
+    /// The call returns once the control plane acknowledged the publication, so a
+    /// peer that dials immediately afterwards does not race the network map.
+    pub async fn listen_tcp(&self, port: u16) -> Result<TcpListener, ErrorObject> {
+        let session = self.session()?;
+        let listener = session.listen_tcp(port).map_err(session_error)?;
+        // The publication follows the listener; a listener that could not be
+        // registered never shows up in the map.
+        self.publish_service(Proto::Tcp, port);
+        if let Err(error) = self.flush_services().await {
+            // The port is not published, so it must not stay advertised in the
+            // local set either: a peer would be told about a port this node
+            // cannot serve.
+            self.withdraw_service(Proto::Tcp, port);
+            return Err(error);
+        }
+        Ok(listener)
+    }
+
+    /// Sends the current published port list and waits for the acknowledgement.
+    async fn flush_services(&self) -> Result<(), ErrorObject> {
+        let mut attempts = 0u32;
+        loop {
+            let Some(handle) = self.inner.control_handle() else {
+                return Err(ErrorObject::new(
+                    ErrorCode::ControlUnavailable,
+                    "The node is not connected to its control plane.",
+                ));
+            };
+            match handle
+                .set_services(self.inner.services_snapshot(), self.inner.offers_snapshot())
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Opens a TCP connection to `port` on `peer`.
+    pub async fn dial_tcp(&self, peer: NodeId, port: u16) -> Result<TcpStream, ErrorObject> {
+        let session = self.session()?;
+        session.dial_tcp(peer, port).await.map_err(session_error)
+    }
+
+    /// Opens a TCP connection to an external target through a router node.
+    ///
+    /// The caller names the router; the target may be an address or a host name.
+    /// A host name is resolved by the router exactly once, and every address the
+    /// route covers is tried in order. The call fails locally, before any stream
+    /// is opened, when the router does not advertise the capability or when this
+    /// node's own route list does not cover the target.
+    pub async fn dial_tcp_via(
+        &self,
+        router: impl Into<Target>,
+        target: &str,
+        port: u16,
+    ) -> Result<TcpStream, ErrorObject> {
+        self.dial_tcp_via_target(router.into(), target, port).await
+    }
+
+    #[inline(never)]
+    async fn dial_tcp_via_target(
+        &self,
+        router: Target,
+        target: &str,
+        port: u16,
+    ) -> Result<TcpStream, ErrorObject> {
+        let router = self.resolve(&router)?;
+        let target = routed_target(target)?;
+        let session = self.session()?;
+        session
+            .dial_tcp_via(router, target, port)
+            .await
+            .map_err(session_error)
+    }
+
+    /// Opens a UDP association to an external target through a router node.
+    ///
+    /// The association is one flow: every datagram goes to the first address the
+    /// route allows, and the router filters the addresses exactly as it does for
+    /// TCP.
+    pub async fn dial_udp_via(
+        &self,
+        router: impl Into<Target>,
+        target: &str,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        self.dial_udp_via_target(router.into(), target, port).await
+    }
+
+    #[inline(never)]
+    async fn dial_udp_via_target(
+        &self,
+        router: Target,
+        target: &str,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        let router = self.resolve(&router)?;
+        let target = routed_target(target)?;
+        let session = self.session()?;
+        session
+            .associate_udp_via(router, target, port)
+            .await
+            .map(UdpSocket::new)
+            .map_err(session_error)
+    }
+
+    /// Sends one unprivileged ICMPv4 echo to an external target through a router node.
+    pub async fn icmp_echo_via(
+        &self,
+        router: impl Into<Target>,
+        target: &str,
+        id: u16,
+        seq: u16,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpEchoOutcome, ErrorObject> {
+        self.icmp_echo_via_target(router.into(), target, id, seq, payload)
+            .await
+    }
+
+    #[inline(never)]
+    async fn icmp_echo_via_target(
+        &self,
+        router: Target,
+        target: &str,
+        id: u16,
+        seq: u16,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpEchoOutcome, ErrorObject> {
+        match self
+            .icmp_probe_via_target(router, target, id, seq, None, payload)
+            .await?
+        {
+            crate::sys::IcmpProbeOutcome::Reply { rtt, payload } => {
+                Ok(crate::sys::IcmpEchoOutcome { rtt, payload })
+            }
+            crate::sys::IcmpProbeOutcome::TimeExceeded { .. } => Err(ErrorObject::new(
+                ErrorCode::PeerUnreachable,
+                "ICMP echo expired in transit.",
+            )),
+        }
+    }
+
+    /// Sends one routed ICMP echo or TTL-limited traceroute probe through `router`.
+    pub async fn icmp_probe_via(
+        &self,
+        router: impl Into<Target>,
+        target: &str,
+        id: u16,
+        seq: u16,
+        ttl: Option<u8>,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpProbeOutcome, ErrorObject> {
+        self.icmp_probe_via_target(router.into(), target, id, seq, ttl, payload)
+            .await
+    }
+
+    #[inline(never)]
+    async fn icmp_probe_via_target(
+        &self,
+        router: Target,
+        target: &str,
+        id: u16,
+        seq: u16,
+        ttl: Option<u8>,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpProbeOutcome, ErrorObject> {
+        let router = self.resolve(&router)?;
+        let target = routed_target(target)?;
+        let session = self.session()?;
+        session
+            .icmp_probe_via(router, target, id, seq, ttl, payload)
+            .await
+            .map_err(session_error)
+    }
+
+    /// Opens a TCP connection to an overlay peer or a routed target by address.
+    ///
+    /// If more than one destination matches, use [Self::dial_tcp_via] to choose
+    /// a router or [Self::dial_tcp] to choose a peer by key.
+    pub async fn dial_tcp_to(&self, target: Ipv4Addr, port: u16) -> Result<TcpStream, ErrorObject> {
+        self.session()?
+            .dial_tcp_to(target, port)
+            .await
+            .map_err(session_error)
+    }
+
+    /// Opens a UDP association to an overlay peer or a routed target by address.
+    ///
+    /// If more than one destination matches, use [Self::dial_udp_via] to choose
+    /// a router or [Self::dial_udp] to choose a peer by key.
+    pub async fn dial_udp_to(&self, target: Ipv4Addr, port: u16) -> Result<UdpSocket, ErrorObject> {
+        self.session()?
+            .associate_udp_to(target, port)
+            .await
+            .map(UdpSocket::new)
+            .map_err(session_error)
+    }
+
+    /// Opens a TCP connection to an overlay peer by its derived IPv6 overlay address.
+    pub async fn dial_tcp_to_v6(
+        &self,
+        target: std::net::Ipv6Addr,
+        port: u16,
+    ) -> Result<TcpStream, ErrorObject> {
+        self.session()?
+            .dial_tcp_to_v6(target, port)
+            .await
+            .map_err(session_error)
+    }
+
+    /// Opens a UDP association to an overlay peer by its derived IPv6 overlay address.
+    pub async fn dial_udp_to_v6(
+        &self,
+        target: std::net::Ipv6Addr,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        self.session()?
+            .associate_udp_to_v6(target, port)
+            .await
+            .map(UdpSocket::new)
+            .map_err(session_error)
+    }
+
+    /// Opens a TCP connection to an overlay peer or routed target by IPv4 or IPv6 address.
+    pub async fn dial_tcp_to_ip(
+        &self,
+        target: std::net::IpAddr,
+        port: u16,
+    ) -> Result<TcpStream, ErrorObject> {
+        match target {
+            std::net::IpAddr::V4(v4) => self.dial_tcp_to(v4, port).await,
+            std::net::IpAddr::V6(v6) => self.dial_tcp_to_v6(v6, port).await,
+        }
+    }
+
+    /// Opens a UDP association to an overlay peer or routed target by IPv4 or IPv6 address.
+    pub async fn dial_udp_to_ip(
+        &self,
+        target: std::net::IpAddr,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        match target {
+            std::net::IpAddr::V4(v4) => self.dial_udp_to(v4, port).await,
+            std::net::IpAddr::V6(v6) => self.dial_udp_to_v6(v6, port).await,
+        }
+    }
+
+    /// The routes this node may use, as the network map compiled them.
+    ///
+    /// A node that no route names sees an empty list: routes are not visible to
+    /// nodes they do not apply to.
+    pub fn routes(&self) -> Vec<RouteOut> {
+        self.netmap()
+            .and_then(|map| map.self_node.routes_out.clone())
+            .unwrap_or_default()
+    }
+
+    /// True when this node serves routed requests.
+    pub fn is_router(&self) -> bool {
+        self.inner.router.load(Ordering::Acquire)
+    }
+
+    /// Switches the router role on or off while the node runs.
+    ///
+    /// The node stops or starts answering routed requests at once, the choice
+    /// is saved in the state directory so a restart keeps it, and the control
+    /// plane is told so the routes through this node can show whether it has
+    /// consented. Switching on grants nothing by itself: only a route the
+    /// administrator approved for this node carries traffic.
+    ///
+    /// The local switch and the saved choice do not depend on the control
+    /// plane: when it cannot be reached the call still succeeds, and the node
+    /// tells it at its next registration.
+    pub fn set_router(&self, enabled: bool) -> Result<(), ErrorObject> {
+        self.inner.router.store(enabled, Ordering::Release);
+        if let Some(session) = read(&self.inner.network).clone() {
+            session.set_router(enabled);
+        }
+        // The file also holds the daemon's other settings; only this one changes.
+        let mut preferences = state::load_preferences(&self.inner.location)?;
+        preferences.router = enabled;
+        state::save_preferences(&self.inner.location, &preferences)?;
+        self.inner.mark_services_dirty();
+        Ok(())
+    }
+
+    /// The local service helpers of this node, once its peer network is running.
+    fn services(&self) -> Result<Arc<Services>, ErrorObject> {
+        self.inner.service_helpers.get().cloned().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "The node's peer network is not running.",
+            )
+        })
+    }
+
+    /// Publishes an overlay port and forwards every connection to a local service.
+    ///
+    /// The port is published with the control plane before the call returns, so a
+    /// peer that dials right after it does not race the network map. Dropping the
+    /// returned handle closes the listener and unpublishes the port.
+    pub async fn expose_tcp(
+        &self,
+        port: u16,
+        local: impl Into<String>,
+    ) -> Result<crate::services::ExposeHandle, ErrorObject> {
+        self.expose_tcp_with_options_inner(port, local.into(), ExposeOptions::default())
+            .await
+    }
+
+    /// Same as [Node::expose_tcp], with explicit options.
+    ///
+    /// The options change what the helper writes to the local service before the
+    /// forwarded bytes; see [ExposeOptions]. Everything else, including
+    /// publication and whois, is identical to [Node::expose_tcp].
+    pub async fn expose_tcp_with_options(
+        &self,
+        port: u16,
+        local: impl Into<String>,
+        options: ExposeOptions,
+    ) -> Result<crate::services::ExposeHandle, ErrorObject> {
+        self.expose_tcp_with_options_inner(port, local.into(), options)
+            .await
+    }
+
+    #[inline(never)]
+    async fn expose_tcp_with_options_inner(
+        &self,
+        port: u16,
+        local: String,
+        options: ExposeOptions,
+    ) -> Result<crate::services::ExposeHandle, ErrorObject> {
+        let local = crate::services::parse_target(&local, "The local service address")?;
+        let services = self.services()?;
+        let listener = self.listen_tcp(port).await?;
+        Ok(services.expose_tcp_options(listener, port, local, options))
+    }
+
+    /// Listens on a local address and forwards every connection into the network.
+    ///
+    /// The target is resolved once, so a typo fails here instead of on the first
+    /// connection. Dropping the handle stops new connections; established ones
+    /// continue.
+    pub async fn forward_tcp(
+        &self,
+        listen: impl Into<String>,
+        target: impl Into<Target>,
+        port: u16,
+    ) -> Result<crate::services::ForwardHandle, ErrorObject> {
+        self.forward_tcp_inner(listen.into(), target.into(), port)
+            .await
+    }
+
+    #[inline(never)]
+    async fn forward_tcp_inner(
+        &self,
+        listen: String,
+        target: Target,
+        port: u16,
+    ) -> Result<crate::services::ForwardHandle, ErrorObject> {
+        let listen = crate::services::parse_endpoint(&listen, "The local listen address")?;
+        let peer = self.resolve(&target)?;
+        self.services()?.forward_tcp(listen, peer, port).await
+    }
+
+    /// Listens on a local address and forwards every connection through a router
+    /// node to an external target.
+    ///
+    /// The router and the target are resolved once here, so a typo fails at
+    /// start-up; the router still runs its own route checks on every connection.
+    pub async fn forward_tcp_via(
+        &self,
+        listen: impl Into<String>,
+        router: impl Into<Target>,
+        target: &str,
+        port: u16,
+    ) -> Result<crate::services::ForwardHandle, ErrorObject> {
+        self.forward_tcp_via_inner(listen.into(), router.into(), target, port)
+            .await
+    }
+
+    #[inline(never)]
+    async fn forward_tcp_via_inner(
+        &self,
+        listen: String,
+        router: Target,
+        target: &str,
+        port: u16,
+    ) -> Result<crate::services::ForwardHandle, ErrorObject> {
+        let listen = crate::services::parse_endpoint(&listen, "The local listen address")?;
+        let router = self.resolve(&router)?;
+        let target = routed_target(target)?;
+        self.services()?
+            .forward_tcp_via(listen, router, target, port)
+            .await
+    }
+
+    /// Listens on a local Unix stream socket and forwards into the network.
+    ///
+    /// The socket file is created with mode 0600, so only the user that runs the
+    /// node can connect to it. The target is resolved once, so a typo fails here
+    /// instead of on the first connection. Dropping the handle stops the
+    /// listener and removes the socket file; on a platform without Unix sockets
+    /// the call fails with the unsupported error and nothing is created.
+    pub async fn forward_unix(
+        &self,
+        path: impl Into<std::path::PathBuf>,
+        target: impl Into<Target>,
+        port: u16,
+    ) -> Result<crate::services::UnixForwardHandle, ErrorObject> {
+        self.forward_unix_inner(path.into(), target.into(), port)
+            .await
+    }
+
+    #[inline(never)]
+    async fn forward_unix_inner(
+        &self,
+        path: std::path::PathBuf,
+        target: Target,
+        port: u16,
+    ) -> Result<crate::services::UnixForwardHandle, ErrorObject> {
+        let peer = self.resolve(&target)?;
+        self.services()?.forward_unix(path, peer, port).await
+    }
+
+    /// Starts the loopback HTTP CONNECT and SOCKS5 proxy for network services.
+    ///
+    /// The proxy listens on the loopback interface only and needs the random
+    /// token in the returned URL, so no other local process can use it by
+    /// accident. Dropping the value stops the proxy.
+    pub async fn proxy(&self) -> Result<crate::services::ProxyUrl, ErrorObject> {
+        self.services()?.proxy().await
+    }
+
+    /// Starts the token protected proxy on a chosen port and token; see
+    /// [`crate::services::Services::proxy_with`].
+    pub async fn proxy_with(
+        &self,
+        port: u16,
+        token: Option<String>,
+    ) -> Result<crate::services::ProxyUrl, ErrorObject> {
+        self.services()?.proxy_with(port, token).await
+    }
+
+    /// Starts the no-credential proxy for a browser or proxy application on
+    /// this machine.
+    ///
+    /// `addr` must be a loopback address. The host decides which destinations
+    /// the proxy may reach and which documents its port serves; see
+    /// [crate::local_proxy]. Dropping the value stops the proxy.
+    pub async fn local_proxy(
+        &self,
+        addr: SocketAddr,
+        host: std::sync::Arc<dyn crate::local_proxy::LocalProxyHost>,
+    ) -> Result<crate::local_proxy::LocalProxy, ErrorObject> {
+        self.services()?.local_proxy(addr, host).await
+    }
+
+    /// Maps the local source address of an exposed connection to its peer.
+    ///
+    /// The address is the one the local service saw as its peer when a
+    /// connection arrived through an expose_tcp handle. An address this node never
+    /// used for an exposed connection is reported as not found.
+    pub fn whois(&self, peer_addr: SocketAddr) -> Result<PeerInfo, ErrorObject> {
+        self.services()?.whois(peer_addr)
+    }
+
+    /// Publishes a UDP port on this node and accepts datagrams on it.
+    ///
+    /// The call returns once the control plane acknowledged the publication.
+    /// Dropping the listener unpublishes the port.
+    pub async fn bind_udp(&self, port: u16) -> Result<UdpListener, ErrorObject> {
+        let session = self.session()?;
+        let services = self.services()?;
+        let listener = session.listen_udp(port).map_err(session_error)?;
+        let host = services.host();
+        self.publish_service(Proto::Udp, port);
+        if let Err(error) = self.flush_services().await {
+            self.withdraw_service(Proto::Udp, port);
+            return Err(error);
+        }
+        Ok(UdpListener::spawn(listener, port, host))
+    }
+
+    /// Opens a UDP association to `port` on `peer`.
+    pub async fn dial_udp(&self, peer: NodeId, port: u16) -> Result<UdpSocket, ErrorObject> {
+        let session = self.session()?;
+        let association = session
+            .associate_udp(peer, port)
+            .await
+            .map_err(session_error)?;
+        Ok(UdpSocket::new(association))
+    }
+
+    /// Round trips a cheap session message to `peer`.
+    ///
+    /// This opens the peer connection when there is none, so one call checks the
+    /// path, the peer identity and its liveness. It does not test the path layer
+    /// itself, which has its own probes.
+    pub async fn ping(&self, peer: NodeId) -> Result<(), ErrorObject> {
+        let session = self.session()?;
+        session.ping(peer).await.map_err(session_error)
+    }
+
+    /// Mints a narrower, shorter lived join key for a child node.
+    ///
+    /// A node can mint only when it joined with a delegable key, and only inside
+    /// the scope a human set on that key. The server enforces the scope and
+    /// refuses the call in a locked network.
+    pub async fn mint_join_token(
+        &self,
+        tags: &[&str],
+        ttl: Duration,
+        max_uses: u32,
+    ) -> Result<String, ErrorObject> {
+        if self.netmap().is_none() {
+            return Err(ErrorObject::new(
+                ErrorCode::PeerUnreachable,
+                "This node has no network map yet.",
+            ));
+        }
+        if tags.is_empty() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "At least one tag is required for a child node.",
+            )
+            .with_hint("Pass a non-empty subset of the tags this node's delegation allows."));
+        }
+        let mut parsed = Vec::with_capacity(tags.len());
+        for text in tags {
+            parsed.push(Tag::parse(text).map_err(|_| {
+                ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{text:?} is not a valid tag."),
+                )
+                .with_hint("Use lowercase letters, digits and hyphens.")
+            })?);
+        }
+        let ttl_secs = ttl.as_secs();
+        if ttl_secs == 0 {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "The lifetime must be at least one second.",
+            )
+            .with_hint(
+                "Pass the lifetime of the child node, for example Duration::from_secs(600).",
+            ));
+        }
+        if max_uses == 0 {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "max_uses must be at least one.",
+            )
+            .with_hint("Pass 1 unless the join key should admit several nodes."));
+        }
+        let handle = self.inner.control_handle().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "The control client is not running.",
+            )
+        })?;
+        let result = handle.mint_child_key(parsed, ttl_secs, max_uses).await?;
+        Ok(result.token)
+    }
+
+    fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
+        read(&self.inner.network).clone().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "The node's peer network is not running.",
+            )
+        })
+    }
+
+    /// Changes how long a later [Node::shutdown] waits for in-flight data.
+    ///
+    /// The default is [DEFAULT_SHUTDOWN_TIMEOUT]; a zero duration restores the
+    /// default so a shutdown can never be made to skip the wait entirely.
+    pub fn set_shutdown_timeout(&self, timeout: Duration) {
+        let millis = if timeout.is_zero() {
+            DEFAULT_SHUTDOWN_TIMEOUT.as_millis() as u64
+        } else {
+            timeout.as_millis().min(u64::MAX as u128) as u64
+        };
+        self.inner
+            .shutdown_timeout_ms
+            .store(millis, Ordering::Release);
+    }
+
+    /// Stops the node. A memory-only node also attempts to log out.
+    ///
+    /// The node runs the stop itself. A caller that stops waiting (it drops
+    /// this future, or wraps it in a timeout) gives up its wait only; the stop
+    /// carries on, and a later call waits for that same stop instead of
+    /// reporting success early.
+    pub async fn shutdown(&self) -> Result<(), ErrorObject> {
+        self.stop(false).await
+    }
+
+    /// True once a stop has started and until it has finished.
+    pub fn is_closing(&self) -> bool {
+        self.inner.stop_gate.started() && !self.inner.stop_gate.finished()
+    }
+
+    /// True once the node has finished stopping.
+    pub fn is_closed(&self) -> bool {
+        self.inner.stop_gate.finished()
+    }
+
+    /// Logs out of the control plane and stops the node.
+    ///
+    /// A node the server already removed has no session left to log out of.
+    /// Its identity is void, so the local registration is cleared and the
+    /// caller gets [ErrorCode::NotFound] to report that outcome.
+    pub async fn logout(&self) -> Result<(), ErrorObject> {
+        match self.stop(true).await {
+            Ok(()) => state::clear_registration(&self.inner.location),
+            Err(error)
+                if error.code == ErrorCode::NodeRemoved
+                    || error.code == ErrorCode::NodeExpired =>
+            {
+                state::clear_registration(&self.inner.location)?;
+                Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    "This node was already removed on the server. The local registration has been cleared.",
+                ))
+            }
+            // A node removed while it was connected loses its session before
+            // the logout can be answered. Try once more with the saved identity:
+            // the server then reports the identity as removed and the local
+            // registration can be cleared instead of staying stuck.
+            Err(error) if error.code == ErrorCode::ControlUnavailable => {
+                match crate::control::logout_saved(&self.inner.location).await {
+                    Ok(crate::control::SavedLogout::Removed) => Err(ErrorObject::new(
+                        ErrorCode::NotFound,
+                        "This node was already removed on the server. The local registration has been cleared.",
+                    )),
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn stop(&self, logout: bool) -> Result<(), ErrorObject> {
+        let task = self.inner.stop_gate.begin(logout, || {
+            // Set before the task is spawned, so every path that checks the
+            // flag sees the node as stopping as soon as this call was made.
+            self.inner.stopped.store(true, Ordering::Release);
+            let node = self.clone();
+            async move { node.run_stop(logout).await }
+        });
+        let ran_logout = task.logout;
+        let Some(outcome) = task.wait().await else {
+            return Err(ErrorObject::new(
+                ErrorCode::Internal,
+                "The node did not finish shutting down cleanly.",
+            ));
+        };
+        match (logout, ran_logout) {
+            // The stop that ran is the one this caller asked for.
+            (true, true) => outcome,
+            // A plain stop was already under way; it did not log out.
+            (true, false) => Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)),
+            // The node is stopped, which is all a plain stop promises.
+            (false, _) => Ok(()),
+        }
+    }
+
+    /// The stop itself. It runs once per node, on the node's own task.
+    async fn run_stop(&self, logout: bool) -> Result<(), ErrorObject> {
+        // A reply that was written just before the shutdown is still in the
+        // transport: closing the connections first, or aborting the pumps,
+        // discards whatever the peer has not acknowledged. So the data plane
+        // drains first, bounded by the configured deadline, and only then is
+        // anything torn down.
+        let deadline =
+            Duration::from_millis(self.inner.shutdown_timeout_ms.load(Ordering::Acquire));
+        // Bind the clone before the branch: a lock guard held across the awaits
+        // below would make the shutdown future non-Send, and the bindings run it
+        // on a worker thread.
+        let session = read(&self.inner.network).clone();
+        if let Some(session) = session {
+            let report: ShutdownReport = session.shutdown(deadline).await;
+            if report.undelivered_bytes > 0 {
+                warn!(
+                    undelivered_bytes = report.undelivered_bytes,
+                    streams = report.unacknowledged_streams,
+                    "the shutdown deadline expired before the peer acknowledged everything"
+                );
+                self.inner.emit(NodeEvent::ShutdownIncomplete {
+                    undelivered_bytes: report.undelivered_bytes,
+                    streams: report.unacknowledged_streams,
+                });
+            }
+            // The endpoint may still hold closing connections; bound that wait
+            // with the same deadline so a stuck transport cannot hang a stop.
+            session.wait_idle(deadline).await;
+        }
+        let handle = self.inner.control_handle();
+        let logout_result = match &handle {
+            Some(handle) if logout || matches!(self.inner.location, StateLocation::Memory) => {
+                handle.logout().await
+            }
+            _ if logout => Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)),
+            _ => Ok(()),
+        };
+        if let Some(handle) = handle {
+            handle.shutdown();
+        }
+        let path_shutdown = read(&self.inner.path_shutdown).clone();
+        if let Some(shutdown) = path_shutdown.as_ref() {
+            shutdown.send_replace(true);
+        }
+        if let Some(path) = read(&self.inner.path).clone() {
+            path.close();
+        }
+        // Every loop and driver on the plane has been told to stop above: the
+        // session closed, the path closed. Dropping the node handle is the
+        // signal that ends the plane runtime; the session layer keeps its own
+        // clone until the last application handle is gone, and that drop is
+        // bounded the same way.
+        *write(&self.inner.data_plane) = None;
+        // The public listeners must not outlive the node that owns them: a
+        // stopped gateway would keep forwarding into a closed session.
+        if let Some(gateway) = write(&self.inner.gateway).take() {
+            gateway.shutdown();
+        }
+        self.inner.connection.send_replace(ConnectionState::Stopped);
+        let tasks: Vec<JoinHandle<()>> = lock(&self.inner.tasks).drain(..).collect();
+        for task in tasks {
+            task.abort();
+        }
+        if logout {
+            logout_result
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Waits until the node is registered and a network map is in force.
+    async fn wait_ready(&self) -> Result<(), ErrorObject> {
+        let mut states = self.inner.connection.subscribe();
+        loop {
+            let state = states.borrow_and_update().clone();
+            match state {
+                ConnectionState::Registered => break,
+                ConnectionState::Failed(error) => return Err(error),
+                ConnectionState::Stopped => return Err(stopped_before_ready()),
+                ConnectionState::Connecting
+                | ConnectionState::Reconnecting { .. }
+                | ConnectionState::Paused => {}
+            }
+            if states.changed().await.is_err() {
+                return Err(stopped_before_ready());
+            }
+        }
+        let mut versions = self.inner.map_version.subscribe();
+        loop {
+            if let ConnectionState::Failed(error) = states.borrow_and_update().clone() {
+                return Err(error);
+            }
+            if *versions.borrow_and_update() > 0 {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = states.changed() => {}
+                _ = versions.changed() => {}
+            }
+        }
+    }
+}
+
+fn stopped_before_ready() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Cancelled,
+        "The node stopped before it registered.",
+    )
+}
+
+/// A bounded stream of [NodeEvent]s.
+///
+/// The stream drops the oldest events when the receiver falls behind; the map
+/// version in every event lets a receiver notice and resynchronise from
+/// [Node::status].
+pub struct EventStream {
+    receiver: broadcast::Receiver<NodeEvent>,
+}
+
+impl EventStream {
+    /// Waits for the next event. Returns `None` once the node is gone.
+    ///
+    /// Events dropped because the receiver fell behind are skipped silently;
+    /// [EventStream::recv_or_lag] reports them.
+    pub async fn recv(&mut self) -> Option<NodeEvent> {
+        loop {
+            match self.recv_or_lag().await? {
+                Ok(event) => return Some(event),
+                Err(skipped) => debug!(skipped, "the event stream fell behind"),
+            }
+        }
+    }
+
+    /// Waits for the next event, or for the news that events were dropped.
+    ///
+    /// `Err(n)` says the receiver fell behind and the oldest `n` events are
+    /// gone. Returns `None` once the node is gone.
+    pub async fn recv_or_lag(&mut self) -> Option<Result<NodeEvent, u64>> {
+        match self.receiver.recv().await {
+            Ok(event) => Some(Ok(event)),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => Some(Err(skipped)),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    }
+}
+
+impl fmt::Debug for EventStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventStream").finish_non_exhaustive()
+    }
+}
+
+/// Applies what the control client produces to the node's shared state.
+async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEvent>) {
+    while let Some(event) = events.recv().await {
+        if inner.is_stopped() {
+            return;
+        }
+        match event {
+            ControlEvent::State(state) => on_control_state(&inner, state),
+            ControlEvent::Identity(result) => {
+                if let Err(error) = on_registered(&inner, &result) {
+                    if let Some(admission) = &inner.session_admission {
+                        admission.pause();
+                    }
+                    inner.publish_failure(error);
+                    return;
+                }
+            }
+            ControlEvent::Netmap(map) => on_netmap(&inner, map),
+            ControlEvent::NetmapRejected(error) => {
+                on_netmap_rejected(&inner, error);
+            }
+            ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(&inner, key),
+            ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
+        }
+    }
+}
+
+/// Records that the connection authenticated the announced next server key.
+///
+/// The control client already pinned it in the shared trust state; this persists
+/// the pin so a restart trusts the new key without a new join key, and drops
+/// the now superfluous announcement file.
+fn on_server_key_pinned(inner: &Arc<Inner>, key: NodeId) {
+    debug!(server_key = %key.short(), "pinned the announced server key");
+    match state::load(&inner.location) {
+        Ok(Some(mut node_state)) => {
+            if node_state.server_key != key {
+                node_state.server_key = key;
+                if let Err(error) = state::save(&inner.location, &node_state) {
+                    warn!(%error, "the new server key could not be saved");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            warn!(%error, "the node state could not be read while pinning the server key")
+        }
+    }
+    if let Err(error) = state::clear_server_key_next(&inner.location) {
+        warn!(%error, "the announced server key file could not be removed");
+    }
+}
+
+fn on_control_state(inner: &Arc<Inner>, state: ControlState) {
+    let mapped = match state {
+        ControlState::Connecting => ConnectionState::Connecting,
+        ControlState::Registered { .. } => ConnectionState::Registered,
+        ControlState::Paused => {
+            if !inner.is_silent() {
+                return;
+            }
+            if let Some(path) = read(&inner.path).as_ref() {
+                path.set_power_mode(path::PowerMode::Silent);
+            }
+            ConnectionState::Paused
+        }
+        ControlState::Reconnecting {
+            attempt,
+            delay_ms,
+            code,
+        } => ConnectionState::Reconnecting {
+            attempt,
+            delay_ms,
+            code,
+        },
+        // The client reports these two on the way to a restart that the
+        // supervisor may still decide on; only the supervisor or a shutdown
+        // publishes a terminal state, so a transient one is not shown.
+        ControlState::Stopped | ControlState::Failed(_) => return,
+    };
+    inner.connection.send_replace(mapped.clone());
+    inner.emit(NodeEvent::Control(mapped));
+}
+
+fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
+    let mut state = NodeState::from_registration(
+        inner.node_id(),
+        inner.server_keys.pinned(),
+        result,
+        &inner.join.endpoint,
+    );
+    state.lock_required = inner.session_admission.is_some();
+    if let Err(error) = state::save(&inner.location, &state) {
+        if state.lock_required {
+            return Err(error);
+        }
+        warn!(%error, "the assigned identity could not be saved");
+    }
+    *write(&inner.registered) = Some(result.clone());
+    // Republish the ports this node listens on: the list may have changed while
+    // the control connection was down.
+    inner.mark_services_dirty();
+    Ok(())
+}
+
+fn on_netmap_rejected(inner: &Inner, error: ErrorObject) {
+    if let Some(admission) = &inner.session_admission {
+        admission.pause();
+    }
+    warn!(code = %error.code, %error, "the node rejected a network map");
+    inner.emit(NodeEvent::NetmapRejected(error));
+}
+
+pub(crate) fn verify_locked_netmap(
+    lock: &mut crate::lock::NetworkLock,
+    admission: &crate::session::SessionAdmission,
+    map: &mut Netmap,
+) -> Result<(), ErrorObject> {
+    lock.apply_to_map(map, unix_now()).map_err(|reject| {
+        admission.pause();
+        reject.to_error()
+    })
+}
+
+fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
+    let version = map.version;
+    if version <= inner.applied.load(Ordering::Acquire) {
+        debug!(version, "ignoring a network map that is not newer");
+        return;
+    }
+    // A locked node verifies the signed policy and every peer proof chain and
+    // replaces the control plane's compiled view with its own before anything
+    // else sees the map. A map that fails verification is not applied at all.
+    let mut network_lock = write(&inner.lock);
+    if let Some((lock, admission)) = network_lock
+        .as_mut()
+        .zip(inner.session_admission.as_deref())
+    {
+        // The control view keeps the wire map as the base of the next delta, so
+        // the verified view is a separate copy only in a locked network.
+        if let Err(error) = verify_locked_netmap(lock, admission, Arc::make_mut(&mut map)) {
+            warn!(code = %error.code, %error, "the node rejected a network map under the network lock");
+            inner.emit(NodeEvent::NetmapRejected(error));
+            return;
+        }
+    }
+    // A rotation announcement is verified with the pinned key and kept for the
+    // switch. A signature the pinned key did not make is ignored: the map is
+    // still applied, because the announcement is optional and a bad one must not
+    // be able to stop the node's view from moving forward.
+    if let Some(announcement) = &map.server_key_next {
+        if inner.server_keys.verifies_announcement(announcement) {
+            let next = NextServerKey {
+                key: announcement.key,
+                at: announcement.at,
+            };
+            if inner.server_keys.announce(next) {
+                let record = state::ServerKeyNextRecord {
+                    key: next.key,
+                    at: next.at,
+                };
+                if let Err(error) = state::save_server_key_next(&inner.location, &record) {
+                    warn!(%error, "the announced server key could not be saved");
+                }
+                debug!(
+                    server_key = %next.key.short(),
+                    at = next.at,
+                    "the server announced its next key"
+                );
+            }
+        } else {
+            warn!(
+                server_key = %announcement.key.short(),
+                "ignoring an announced next server key that the pinned server key did not sign"
+            );
+        }
+    }
+    // The sink list is cloned so that a sink cannot deadlock the node by
+    // registering another sink while it is being called.
+    let sinks: Vec<Arc<dyn NetmapSink>> = read(&inner.sinks).clone();
+    for sink in sinks {
+        sink.apply_netmap(&map);
+    }
+    *write(&inner.netmap) = Some(map);
+    inner.applied.store(version, Ordering::Release);
+    if let Some((lock, admission)) = network_lock
+        .as_ref()
+        .zip(inner.session_admission.as_deref())
+    {
+        admission.resume_after(version, lock);
+    }
+    drop(network_lock);
+    inner.map_version.send_replace(version);
+    inner.emit(NodeEvent::NetmapApplied { version });
+}
+
+/// Decides whether the registration attempt should be retried with the other
+/// join-secret mode, and with which mode.
+///
+/// A registered node must not send a join key and an unknown node must, but
+/// the client cannot tell the two apart before the server answers. The two
+/// answers that reveal the wrong guess are handled here, a bounded number of
+/// times so that a server that keeps disagreeing cannot make the client loop.
+fn secret_flip(code: ErrorCode, send_secret: bool, flips: u32) -> Option<bool> {
+    if flips >= MAX_SECRET_FLIPS {
+        return None;
+    }
+    let wanted = match code {
+        ErrorCode::JoinSecretRequired | ErrorCode::NodeRemoved | ErrorCode::NodeExpired => true,
+        ErrorCode::InvalidParams => false,
+        _ => return None,
+    };
+    (wanted != send_secret).then_some(wanted)
+}
+
+/// Runs the control client and restarts it when the registration mode has to
+/// change.
+async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent>) {
+    let mut send_secret = inner.initial_secret && inner.join.token.is_some();
+    let mut flips = 0u32;
+    let mut states = inner.connection.subscribe();
+    loop {
+        if inner.is_stopped() {
+            return;
+        }
+        let mut config = match (&inner.join.token, send_secret) {
+            (Some(token), true) => ControlConfig::from_token(token, inner.identity.clone()),
+            (Some(token), false) => {
+                let mut config = ControlConfig::from_token(token, inner.identity.clone());
+                // A node that already registered must not send its secret again.
+                config.join_secret = None;
+                config
+            }
+            (None, _) => ControlConfig::from_saved(
+                inner.join.endpoint.clone(),
+                inner.server_keys.pinned(),
+                inner.identity.clone(),
+            ),
+        };
+        // The node's trust state is shared with the client: pinning the announced
+        // next key must be visible to the path layer at once.
+        config = config.with_server_keys(Arc::clone(&inner.server_keys));
+        config = config.with_proxy(inner.proxy.clone());
+        config.ephemeral = matches!(inner.location, StateLocation::Memory);
+        if send_secret {
+            // The proof is signed from the token's admission key at start, so a
+            // node that reconnects without a token (and therefore has no
+            // admission key left) sends none and the server relies on the copy
+            // it stored at admission.
+            let proof = read(&inner.lock).as_ref().map(|lock| lock.proof().clone());
+            config = config.with_lock_proof(proof);
+        }
+        if let Some(name) = &inner.requested_name {
+            config = config.with_name(name.clone());
+        }
+
+        let (handle, task) = ControlClient::new(config).start(events.clone());
+        if inner.is_silent() {
+            handle.set_paused(true);
+        }
+        inner.set_handle(Some(handle.clone()));
+        tokio::pin!(task);
+        let mut restarting = false;
+        let end = loop {
+            tokio::select! {
+                end = &mut task => break end,
+                changed = states.changed() => {
+                    if changed.is_err() {
+                        handle.shutdown();
+                        break (&mut task).await;
+                    }
+                    let state = states.borrow_and_update().clone();
+                    if let ConnectionState::Reconnecting { code: Some(code), .. } = state {
+                        if let Some(wanted) = secret_flip(code, send_secret, flips) {
+                            send_secret = wanted;
+                            flips += 1;
+                            restarting = true;
+                            handle.shutdown();
+                            break (&mut task).await;
+                        }
+                    }
+                }
+            }
+        };
+        inner.set_handle(None);
+        match end {
+            ControlEnd::Stopped => {
+                if restarting {
+                    continue;
+                }
+                return;
+            }
+            ControlEnd::MembershipEnded(error) => {
+                inner.publish_failure(error);
+                return;
+            }
+            ControlEnd::Failed(error) => {
+                if let Some(wanted) = secret_flip(error.code, send_secret, flips) {
+                    send_secret = wanted;
+                    flips += 1;
+                    continue;
+                }
+                inner.publish_failure(error);
+                return;
+            }
+        }
+    }
+}
+
+/// Publishes the ports this node listens on, coalescing bursts of changes.
+async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
+    let mut silent = inner.silent.subscribe();
+    while dirty.recv().await.is_some() {
+        if inner.is_stopped() {
+            return;
+        }
+        if *silent.borrow_and_update() {
+            while *silent.borrow_and_update() {
+                if silent.changed().await.is_err() || inner.is_stopped() {
+                    return;
+                }
+            }
+        }
+        // A listener set often changes in bursts; one request per burst is
+        // enough and stays inside the protocol's rate limit.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while dirty.try_recv().is_ok() {}
+        if *silent.borrow_and_update() {
+            continue;
+        }
+        let mut attempts = 0u32;
+        loop {
+            let Some(handle) = inner.control_handle() else {
+                break;
+            };
+            match handle
+                .set_services(inner.services_snapshot(), inner.offers_snapshot())
+                .await
+            {
+                Ok(()) => break,
+                Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(error) => {
+                    debug!(%error, "publishing the services failed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Reports observed connection events to the server in batches.
+///
+/// The server keeps these for policy suggestions only; a batch that cannot be
+/// delivered is dropped rather than queued without bound.
+async fn report_loop(inner: Arc<Inner>, mut queue: mpsc::Receiver<ConnectionEvent>) {
+    let mut silent = inner.silent.subscribe();
+    let mut ticker = tokio::time::interval(REPORT_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    let mut batch: Vec<ConnectionEvent> = Vec::new();
+    loop {
+        if *silent.borrow_and_update() {
+            tokio::select! {
+                event = queue.recv() => match event {
+                    Some(event) => {
+                        if batch.len() < REPORT_BATCH {
+                            batch.push(event);
+                        }
+                    }
+                    None => return,
+                },
+                changed = silent.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
+        tokio::select! {
+            event = queue.recv() => match event {
+                Some(event) => {
+                    if batch.len() < REPORT_BATCH {
+                        batch.push(event);
+                    }
+                }
+                None => return,
+            },
+            changed = silent.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = ticker.tick() => {
+                if batch.is_empty() {
+                    continue;
+                }
+                let Some(handle) = inner.control_handle() else {
+                    continue;
+                };
+                let events = std::mem::take(&mut batch);
+                if let Err(error) = handle.report_events(events).await {
+                    debug!(%error, "reporting the connection events failed");
+                }
+            }
+        }
+    }
+}
+
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|error| error.into_inner())
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|error| error.into_inner())
+}
+
+fn lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// True when a local interface has an IPv6 address that is not link-local.
+///
+/// Only then is a dual-stack path socket useful: on a host without IPv6 the
+/// path socket stays a plain IPv4 socket.
+fn host_has_ipv6_address() -> bool {
+    let unusable = crate::sys::ipv6_address_flags().unusable;
+    if_addrs::get_if_addrs()
+        .map(|interfaces| {
+            interfaces.iter().any(|interface| match &interface.addr {
+                if_addrs::IfAddr::V6(v6) => {
+                    !v6.ip.is_loopback()
+                        && !v6.ip.is_unicast_link_local()
+                        && !unusable.contains(&v6.ip)
+                }
+                if_addrs::IfAddr::V4(_) => false,
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Seconds since the UNIX epoch, for event timestamps.
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}

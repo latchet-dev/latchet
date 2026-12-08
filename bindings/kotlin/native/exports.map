@@ -1,0 +1,6 @@
+{
+    global:
+        Java_dev_latchet_Native_*;
+    local:
+        *;
+};

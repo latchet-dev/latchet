@@ -1,0 +1,1064 @@
+# Latchet: Protocol specification (part 2 of 2)
+
+
+<!-- source: https://docs.latchet.dev/spec/relay.md -->
+
+# Relay
+
+Relays forward opaque packets between nodes without reading or storing
+application payloads. Pre-authentication exchanges keep zero per-client
+protocol state and never amplify packet sizes.
+
+## 1. Transport and identity
+
+* UDP listener and TCP/TLS fallback listener.
+* TLS 1.3 only, without 0-RTT, session resumption, or client certificates
+  (`CertificateRequest` MUST NOT be sent). Both sides negotiate ALPN
+  `latchet-relay/1`; either side closes a fallback connection that negotiated
+  no ALPN without sending a frame ([Protocol version](spec/compat.md)).
+* Nodes verify the relay's self-signed X.509 Ed25519 certificate against
+  `relays[].key` in the netmap ([Identity and credentials](spec/identity.md) section 7).
+* One UDP datagram carries one relay message (`<= 1400` bytes for node-to-relay
+  messages; transit messages follow section 2.2).
+* Inside TLS fallback, each message is framed with a 2-byte big-endian length
+  (`1..1400`) followed by exact message bytes.
+
+## 2. Message types
+
+| Type | Name | Direction | Layout |
+|---|---|---|---|
+| `0x20` | `HELLO` | node to relay | `0x20 \| nonce[16] \| node[32] \| zero[3]` — 52 bytes |
+| `0x21` | `CHALLENGE` | relay to node | `0x21 \| nonce[16] \| cookie[16] \| observed_addr` — 40 or 52 bytes |
+| `0x23` | `AUTH` | node to relay | see section 2.1 — `196..707` bytes |
+| `0x24` | `AUTH_OK` | relay to node | `0x24 \| nonce[16] \| keepalive_secs u16 \| observed_addr \| signature[64]` — 90 or 102 bytes |
+| `0x25` | `AUTH_ERR` | relay to node | `0x25 \| nonce[16] \| code u8` — 18 bytes |
+| `0x26` | `SEND` | node to relay | `0x26 \| nonce[16] \| dst[32] \| payload` — `50..1399` bytes (49-byte header) |
+| `0x27` | `RECV` | relay to node | `0x27 \| src[32] \| payload` — `34..1383` bytes (33-byte header) |
+| `0x28` | `PEER_GONE` | relay to node | `0x28 \| nonce[16] \| dst[32]` — 49 bytes |
+| `0x29` | `KEEPALIVE` | node to relay | `0x29 \| nonce[16] \| zero[19]` — 36 bytes |
+| `0x2A` | `KEEPALIVE_ACK` | relay to node | `0x2A \| nonce[16] \| observed_addr` — 24 or 36 bytes |
+| `0x2B` | `MULTIHOP_SEND` | node to entry relay | `0x2B \| exit[8] \| dst[32] \| payload` — `42..1391` bytes (41-byte header) |
+| `0x2C` | `TRANSIT` | relay to relay | see section 2.2 — `87..1436` bytes (86-byte header) |
+| `0x2D` | `NAT_PROBE` | node to relay | `0x2D \| nonce[16] \| delay_secs u16 \| target_addr` — 26 or 38 bytes |
+| `0x2E` | `NAT_PROBE_ECHO` | relay to spare socket | `0x2E \| nonce[16] \| session_idle_secs u16` — 19 bytes |
+
+`0x22`, `0x2F`, and unknown types are dropped silently. Inter-relay messages use
+`0x30..0x35` on relay UDP sockets only (section 2.3) and are rejected on node
+TLS fallback connections. Padding bytes in `HELLO` (`3` bytes) and `KEEPALIVE`
+(`19` bytes) MUST be zero. `observed_addr` and `target_addr` use
+[Path layer](spec/path.md) section 2 family-tagged encoding (`7` bytes IPv4, `19` bytes
+IPv6). Forwarding payloads are `1..1350` bytes. Nodes validate response nonces
+against outstanding requests (and `PEER_GONE.dst` against the sent `dst`).
+
+### 2.1 `AUTH` layout
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | type `0x23` |
+| 1 | 16 | `nonce` |
+| 17 | 32 | `node`: sender NodeId |
+| 49 | 16 | `cookie`: copied from `CHALLENGE` |
+| 65 | 2 | `payload_len`: u16 big-endian, `1..512` |
+| 67 | `payload_len` | JSON relay ticket bytes (section 6) |
+| `67 + payload_len` | 64 | `ticket_sig`: server signature over section 6 input |
+| `131 + payload_len` | 64 | `node_sig`: Ed25519 signature by `node` over `"latchet-relay-auth" \|\| cookie[16] \|\| relay_key[32] \|\| nonce[16]` |
+
+### 2.2 Multihop envelopes
+
+Wire identifiers: relay wire ID = first 8 bytes of its Ed25519 public key;
+transit network ID = `SHA-256(raw_network_id[16])[0..8]`.
+
+| Offset | Size | `TRANSIT` (`0x2C`) field |
+|---|---|---|
+| 0 | 1 | type `0x2C` |
+| 1 | 4 | path tag, u32 big-endian (`0` = direct entry-to-exit, `1..u32::MAX` = one intermediate hop) |
+| 5 | 1 | remaining hops (`1` or `2`; frames with `0` or `> 2` MUST be dropped) |
+| 6 | 8 | sender network identifier |
+| 14 | 8 | exit relay wire identifier |
+| 22 | 32 | source NodeId |
+| 54 | 32 | destination NodeId |
+| 86 | `1..1350` | opaque payload |
+
+Node-to-entry (`0x2B` `MULTIHOP_SEND`) carries a 41-byte header (**8 bytes
+smaller** than `SEND`'s 49-byte header). Inter-relay `0x2C TRANSIT` carries an
+86-byte fixed header (`86 + 1350 = 1436` bytes maximum). `0x2B` is accepted over
+UDP or TLS fallback from an authenticated session whose ticket grants `mh: true`
+when `(u64_be(SHA-256(sender_network[8] || entry[8] || exit[8])[0..8]) % 1000) < share`.
+Intermediate relays decrement `remaining_hops` (`2 -> 1`) and forward along
+pinned neighbor links; exit relays (`exit == local_relay`) verify an active
+destination session for `dst` matching `sender_network`, dropping silently if
+absent (never sending `PEER_GONE` across inter-relay links) and delivering `0x27
+RECV` on match.
+
+### 2.3 Inter-relay links
+
+| Type | Name | Direction | Layout |
+|---|---|---|---|
+| `0x30` | `LINK_HELLO` | initiator to responder | `0x30 \| nonce[16] \| src_relay[32] \| dst_relay[32]` — 81 bytes |
+| `0x31` | `LINK_CHALLENGE` | responder to initiator | `0x31 \| nonce[16] \| cookie[16] \| observed_addr` — 40 or 52 bytes |
+| `0x32` | `LINK_AUTH` | initiator to responder | `0x32 \| nonce[16] \| src_relay[32] \| dst_relay[32] \| cookie[16] \| sig[64]` — 161 bytes |
+| `0x33` | `LINK_AUTH_OK` | responder to initiator | `0x33 \| nonce[16] \| observed_addr \| sig[64]` — 88 or 100 bytes |
+| `0x34` | `LINK_PROBE` | peer to peer | `0x34 \| seq u64 \| sent_at_us u64 \| zero[47..1435]` — `64..1452` bytes |
+| `0x35` | `LINK_PROBE_ACK` | peer to peer | `0x35 \| seq u64 \| echoed_sent_at_us u64 \| peer_rx_at_us u64 \| zero[39..1427]` — `64..1452` bytes |
+
+* **Stateless cookie:** 16-byte HMAC-SHA256 over 30-second time slice:
+  `family_byte (4 or 6) || src_ip || src_port u16_be || src_relay[32] || dst_relay[32] || time_slice u32_be`
+  (accepted in current or previous slice).
+* **`LINK_AUTH.sig`:** Ed25519 by `src_relay` over
+  `"relay-link-auth/1" || 0x00 || cookie[16] || src_relay[32] || dst_relay[32] || nonce[16]`.
+* **`LINK_AUTH_OK.sig`:** Ed25519 by `dst_relay` over
+  `"relay-link-ok/1" || 0x00 || nonce[16] || src_relay[32] || dst_relay[32] || observed_addr`.
+* **`LINK_PROBE` / `LINK_PROBE_ACK`:** accepted on authenticated neighbor links
+  only; padding bytes MUST be zero, and `LINK_PROBE_ACK` MUST equal the exact
+  byte length of its triggering `LINK_PROBE` (up to `1452` bytes for MTU
+  checks).
+
+## 3. Pre-authentication rules
+
+Before `AUTH` succeeds, relays MUST maintain zero per-client protocol state,
+answer only `HELLO` and `AUTH`, emit at most one reply per request, and ensure
+every reply is no larger than its triggering request:
+
+| Request | Size (bytes) | Reply | Reply size (bytes) |
+|---|---:|---|---:|
+| `HELLO` | 52 | `CHALLENGE` | 40 or 52 |
+| `AUTH` | `196..707` | `AUTH_OK` / `AUTH_ERR` | 90 or 102 / 18 |
+| `KEEPALIVE` | 36 | `KEEPALIVE_ACK` | 24 or 36 |
+| `NAT_PROBE` | 26 or 38 | `NAT_PROBE_ECHO` | 19 |
+| `SEND` | `50..1399` | `PEER_GONE` | 49 |
+
+## 4. Cookie
+
+~~~
+cookie = HMAC-SHA256(relay_secret,
+         src_ip_bytes || src_port u16_be || node[32] || time_slice u32_be)[0..16]
+time_slice = floor(unix_seconds / 30)
+~~~
+
+Accepted for current or previous 30-second slice (at most 60 seconds), binding
+source address, port, and NodeId statelessly.
+
+## 5. Authentication
+
+1. Node sends `HELLO`; relay responds with `CHALLENGE` (`cookie`,
+   `observed_addr`).
+2. Node sends `AUTH`; relay verifies in order, emitting `AUTH_ERR` on failure:
+   1. `cookie` (`0x01`);
+   2. `ticket_sig` under a trusted server key (`0x02`);
+   3. ticket JSON validity and pool authorization (`0x02`);
+   4. `ticket.node == AUTH.node` (`0x04`);
+   5. `ticket.exp > now` within skew (`0x03`);
+   6. `node_sig` under `AUTH.node` (`0x05`).
+3. On success, relay creates/updates session and sends `AUTH_OK` signed by
+   `relay_key` over:
+
+   ~~~
+   "latchet-relay-ok/1" || nonce[16] || node_key[32] || relay_key[32]
+                        || observed_addr || keepalive_secs u16_be
+   ~~~
+
+Nodes verify `AUTH_OK` nonce and signature under `relays[].key` (ignoring
+unsigned `CHALLENGE` and `KEEPALIVE_ACK` addresses for reflexive discovery). On
+`AUTH_ERR`, nodes close the relay association, back off **2 seconds**, and retry
+from `HELLO`. Re-authenticating from a new source replaces the previous session
+for `(net, node)`.
+
+## 6. Ticket
+
+~~~
+payload = {"node": "<64 hex>", "net": "<network id>", "exp": <unix seconds>}
+sig     = ed25519(server_key, "relay-ticket/1" || 0x00 || payload_bytes)
+~~~
+
+Strict JSON `<= 512` bytes requiring `node`, `net`, `exp`, plus optional:
+
+| Member | Meaning |
+|---|---|
+| `aud` | `1..4` pool names (`1..32` chars `[a-z0-9-]`); unpooled relays reject `aud`, pooled relays require matching pool name |
+| `mh` | boolean; `true` enables multihop forwarding |
+| `cp` | integer `0..255` constraint profile (valid only with `mh: true`) |
+
+`ticket_sig` covers `relay-ticket/1 || 0x00 || payload_bytes`
+([signing purposes](spec/README.md#ed25519-signing-purposes)).
+
+## 7. Sessions and forwarding
+
+Authenticated sessions expire 60 seconds after the last valid client frame or
+at `ticket.exp`, whichever arrives first. `keepalive_secs` in `AUTH_OK` (`1..60`,
+default `5`) sets the relay's announced keepalive cadence.
+
+* `SEND` requires an authenticated session. Matching active sessions in the
+  same `net` receive opaque `RECV` (`0x27`); absent peers trigger `PEER_GONE`
+  with the `SEND` nonce and `dst` (at most 1/s per `(src, dst)` and 10/s per
+  `src`).
+* Cross-network forwarding (`src.net != dst.net`) is strictly forbidden.
+* Relays MUST NOT inspect, alter, cache, or queue `SEND` payloads.
+
+### 7.1 `NAT_PROBE`
+
+Accepted only on authenticated UDP sessions (`delay_secs` in `1..300`, `target_addr`
+matching session source IP with non-zero port). After `delay_secs`, if the
+session still exists, the relay emits `NAT_PROBE_ECHO` (`nonce`,
+`session_idle_secs`) once to `target_addr` from its UDP socket.
+
+## 8. `AUTH_ERR` codes
+
+| Code | Name | Meaning |
+|---|---|---|
+| `0x01` | `bad_cookie` | missing, malformed, or expired cookie |
+| `0x02` | `ticket_invalid` | invalid ticket signature, payload, or pool |
+| `0x03` | `ticket_expired` | `exp` is not in the future |
+| `0x04` | `node_mismatch` | ticket `node` differs from `AUTH.node` |
+| `0x05` | `node_sig_invalid` | `node_sig` failed verification |
+| `0x06` | `rate_limited` | relay session or rate limit reached |
+| `0x07` | `internal` | relay internal error (`0x08..0xFF` treated identically) |
+
+## 9. TCP/TLS fallback
+
+TCP/TLS fallback carries the same message layouts as UDP, framed by `u16`
+big-endian length (`1..1400`, zero or `> 1400` closes immediately). A node
+sends `HELLO`, `AUTH`, `SEND`, `KEEPALIVE` and `MULTIHOP_SEND` over it and
+receives `CHALLENGE`, `AUTH_OK`, `AUTH_ERR`, `RECV`, `PEER_GONE` and
+`KEEPALIVE_ACK`. `NAT_PROBE` is refused (section 7.1), and `NAT_PROBE_ECHO` and
+`TRANSIT` never appear on it. Authenticated UDP and TCP sessions for the same
+`(net, node)` replace one another on new `AUTH`.
+
+
+<!-- source: https://docs.latchet.dev/spec/compat.md -->
+
+# Protocol version
+
+Every node, control plane and relay speaks exactly one wire protocol version.
+This document is version **1**. Two sides of different versions do not talk to
+each other: the control plane rejects the node at `register` with an error that
+says which side to upgrade to which release.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Transport negotiation
+
+| Transport | ALPN | Without it |
+|---|---|---|
+| Control channel ([Control channel](spec/control.md)) | `latchet-ctl/1` | The server closes the connection after the TLS handshake; the node fails with `version_unsupported` |
+| Relay TCP fallback ([Relay](spec/relay.md)) | `latchet-relay/1` | The relay closes the connection after the TLS handshake |
+| Peer session ([Peer sessions (QUIC)](spec/session.md)) | `latchet/1` | The handshake fails |
+
+Rules:
+
+* Each side offers exactly the ALPN of its transport. A client that offers only
+  other names is rejected by TLS.
+* TLS completes when a client offers no ALPN at all; the server then closes the
+  connection without sending a frame, and a client whose server selected no
+  ALPN closes it without sending a frame.
+* The ALPN names identify the framing, not the protocol version, so they stay
+  the same in every protocol version.
+
+## 2. Version check
+
+The control plane checks the version in `register`, the first request on every
+control connection ([Control channel](spec/control.md) section 5):
+
+* `register.params.protocol` carries the client's version.
+* The server reads `protocol` and `version` before it applies the strict
+  parameter schema, because a client of another version may send members this
+  version does not know.
+* Unless `protocol` equals the server's version, the server answers
+  `version_unsupported` and closes the connection.
+* `message` names both releases and their protocol versions. The control
+  plane's release carries its build (`Latchet 0.1.0 (build 1a2b3c4d,
+  protocol 1)`) so that two builds of one version can be told apart. `hint`
+  names the side to upgrade, the release to upgrade it to, and where the steps
+  are; for a node it also gives the install command:
+
+| Situation | `hint` |
+|---|---|
+| The node's version is higher | `The control plane needs Latchet <node release> to work with this node. If you run the control plane yourself, see <docs>/operator/server for the steps.` |
+| The node's version is lower, or `protocol` is missing or not an integer | `Upgrade this node to Latchet <server release>, the release the control plane runs. See <docs>/operator/install for the steps, or run: curl -fsSL <download> \| sh -s -- --version <server release>` |
+
+`<docs>` and `<download>` are the documentation and download sites the control
+plane is configured with (public ones by default), so a self-hosted control plane
+sends its nodes to its own sites.
+
+The node's `version` string is repeated only when it is 1 to 64 printable ASCII
+characters (`0x21..0x7E`); otherwise the message says `an unknown Latchet
+release`.
+
+The following stay the same in every protocol version, so that two sides of
+different versions always reach this answer: TLS 1.3 with the ALPN of section 1,
+the frame format, the request and error response envelopes ([Control
+channel](spec/control.md) sections 2 and 3), the `register` method name, its
+`protocol` and `version` members, and the `version_unsupported` code.
+
+## 3. Relays and peers
+
+Relays and peers do not exchange a protocol version. A relay serves the nodes
+of the network whose control plane issued their tickets, and every node in a
+network passed the same control plane's version check, so the nodes of one
+network speak one version. Operators upgrade the relays of a network together
+with its control plane.
+
+## 4. Optional content
+
+The wire protocol has no capability negotiation. Every member and method in
+this specification is part of version 1, and every implementation of version 1
+implements all of them. Members marked optional are omitted when they have no
+value (for example `names` when no custom name is visible to the receiver), not
+because the receiver might not understand them.
+
+
+<!-- source: https://docs.latchet.dev/spec/lock.md -->
+
+# Network lock (experimental)
+
+Network lock removes the control plane from the trust base for membership and
+policy. A locked network's nodes verify signed grants, member declarations, and
+signed policy versions locally against a pinned network public key (`NK`).
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Objects and keys
+
+* **Network key (NK):** Ed25519 pair; only the public half is stored on the
+  control server. Signs grants and policies offline.
+* **Admission key:** Ed25519 pair per join key; public half `grant_pub` is
+  inside the signed grant, private half `a` travels in the join key to sign
+  the member declaration.
+* **Node key:** each member's TLS/QUIC identity key (`node_key`).
+
+Proof chain: `NK -> Grant G -> Member declaration M`.
+
+### 1.1 Grant G
+
+| Field | Type | Meaning |
+|---|---|---|
+| `id` | 16 bytes | Random grant identifier, unique in the network |
+| `tags` | `0..16` tags, sorted, unique | Immutable tags of every node admitted under this grant |
+| `ephemeral` | bool | Whether admitted nodes are ephemeral |
+| `admit_until` | u64 or absent | UNIX second deadline for admitting new registrations |
+| `max_members` | u16, `1..65535` | Maximum distinct keys accepted under this grant (`1` = single-use) |
+| `grant_pub` | 32 bytes | Admission public key |
+| `policy_version` | u64, `>= 1` | Minimum signed-policy version accepted by nodes joining with this grant |
+| `name` | `0..63` bytes or absent | Fixed DNS label that every admitted member declaration MUST sign |
+
+### 1.2 Member declaration M
+
+| Field | Type | Meaning |
+|---|---|---|
+| `node_key` | 32 bytes | Node public key |
+| `grant_id` | 16 bytes | Admitting grant identifier |
+| `name` | `0..63` bytes | Declared DNS label (`name` MUST match `grant.name` if fixed; server returns `name_taken` on conflicts rather than numbering) |
+| `issued_at` | u64 | UNIX seconds when signed |
+| `member_until` | u64 or absent | UNIX second membership deadline |
+
+Ephemeral nodes discard the admission private key immediately after signing `M`.
+
+### 1.3 Signed policy P
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | u64, `>= 1` | Monotonic version; strictly increases on policy updates |
+| `policy_bytes` | `1..1048576` | Exact signed policy JSON document bytes ([Policy](spec/policy.md)) |
+| `revoked_grants` | `0..4096` ids, sorted, unique | Revoked grant IDs |
+| `revoked_nodes` | `0..4096` keys, sorted, unique | Revoked node public keys |
+| `not_after` | u64 or absent | UNIX second expiry for the signed policy |
+| `revoked_before` | u64 | Revokes member declarations with `issued_at < revoked_before`; MUST NOT decrease |
+
+## 2. Deterministic encodings
+
+Lock objects use big-endian fixed-width binary encoding with exact ASCII type
+prefixes. Signatures are 64-byte Ed25519 signatures appended
+immediately after the signing input.
+
+### 2.1 Common forms
+
+| Form | Bytes |
+|---|---|
+| `u8`, `u16`, `u32`, `u64` | big-endian, fixed width |
+| byte string | raw bytes, fixed length |
+| counted string | `u8 length` followed by `length` bytes |
+| `option<u64>` | `0x00`, or `0x01` followed by big-endian `u64` |
+| `bool` | `0x00` or `0x01` |
+| signature | 64 raw bytes |
+
+Decoders MUST reject trailing bytes, truncated inputs, option tags outside
+`{0, 1}`, and unsorted or duplicate lists.
+
+### 2.2 Grant
+
+~~~
+"latchet-lock-grant-3"          20 bytes, ASCII
+id                             16 bytes
+tag_count                      u8
+for each tag: length u8, bytes
+ephemeral                      bool
+admit_until                    option<u64>
+max_members                    u16
+grant_pub                      32 bytes
+policy_version                 u64
+name_length                    u8
+name                           name_length bytes, ASCII DNS label
+~~~
+
+### 2.3 Member declaration
+
+~~~
+"latchet-lock-member-2"         21 bytes, ASCII
+node_key                       32 bytes
+grant_id                       16 bytes
+name_length                    u8
+name                           name_length bytes, ASCII DNS label
+issued_at                      u64
+member_until                   option<u64>
+~~~
+
+### 2.4 Signed policy
+
+~~~
+"latchet-lock-policy-1"         21 bytes, ASCII
+version                        u64
+policy_length                  u32
+policy_bytes                   policy_length bytes
+revoked_grant_count            u32
+grant ids                      16 bytes each
+revoked_node_count             u32
+node keys                      32 bytes each
+not_after                      option<u64>
+revoked_before                 u64
+~~~
+
+### 2.5 Network key proof
+
+~~~
+"latchet-lock-network-key-1"    26 bytes, ASCII
+network_id                     16 bytes
+~~~
+
+Signed by the network private key to bind an offline key to a network ID.
+
+## 3. Join key members
+
+Locked join keys carry `n`, `g`, and `a` together ([Identity and credentials](spec/identity.md)
+section 6.1): partially present lock fields MUST be rejected (`invalid_join_token`).
+
+Nodes joining with lock tokens MUST:
+
+1. pin `n` permanently and reject any token or map claiming another network key;
+2. verify `g` under `n` and verify `a` matches `g.grant_pub` before saving state;
+3. sign `M` (including the exact resolved name) with `a`, discarding `a` on
+   ephemeral nodes;
+4. enforce `policy_version >= g.policy_version` and persist the lock record
+   atomically before admitting peer sessions.
+
+## 4. Control channel and map members
+
+`register` sends the signed grant and member declaration; invalid chains fail
+with `join_secret_invalid`.
+
+In a locked network, maps include:
+
+* `peers[].lock`: `{"grant": "<b64url>", "member": "<b64url>"}`;
+* `lock_policy`: unpadded base64url signed policy object `P`.
+
+A locked node MUST treat maps lacking `lock_policy` or `peers[].lock` as invalid.
+
+## 5. Node obligations
+
+A node in a locked network MUST:
+
+1. Verify every peer chain (`G` under pinned `NK`, `M` under `G.grant_pub`,
+   `issued_at < admit_until` if set, `now < member_until` if set,
+   `issued_at >= revoked_before`, neither grant nor node revoked, matching map
+   name, matching `grant.name` if fixed, and total distinct keys per grant <=
+   `max_members` counting the local node). Ignore any peer failing checks.
+2. Derive peer tags solely from verified `G.tags` (ignoring `peers[].tags`).
+3. Verify `lock_policy` signature under pinned `NK`. Reject expired policies,
+   version regressions below the persisted floor, conflicting signed bytes at an
+   already-bound version, or omitted prior revocations not covered by an
+   advanced `revoked_before`. Persist new floors before opening peer admission.
+4. Reject the entire map if `self.name` differs from the node's own declared
+   name.
+5. Evaluate `allow_in`, `allow_out`, routes, and public ingress locally from
+   `P.policy_bytes` and verified member identities, ignoring server-compiled
+   permission fields.
+6. Treat any name signed by multiple distinct verified peers, or matching this
+   node's own name when signed by a peer, as unresolvable across dials,
+   selectors, routes, and ingress.
+
+For new inbound and outbound peer sessions, the node MUST enforce `now <
+not_after` (policy) and `now < member_until` (both peers). When a new map update
+fails verification, the node keeps the last verified map and policy (allowing
+established sessions to continue), refuses all new inbound and outbound peer
+sessions until a valid higher-version map arrives, and surfaces a rejection
+event.
+
+## 6. Server obligations
+
+The control plane in a locked network:
+
+* stores only the public half of `NK`;
+* verifies chains identically to nodes before admitting registrations;
+* rejects name collisions with `name_taken` (no suffix numbering) and rejects
+  `register` refreshes whose stored declaration name differs;
+* refuses `mint_child_key` with `unsupported` and rejects unsigned policy updates;
+* includes `peers[].lock` and `lock_policy` in every node's map.
+
+See [threat model section 10](threat-model.md#10-when-the-network-lock-is-enabled)
+for the security model of network lock and
+[server operations](operator/server.md) for the offline policy signing
+workflow.
+
+## 7. Limits
+
+| Limit | Value |
+|---|---|
+| tags per grant | 16 |
+| signed grant object | 512 bytes |
+| signed member declaration | 256 bytes |
+| embedded policy document | 1 MiB (1048576 bytes) |
+| revoked grants / revoked nodes per policy | 4096 / 4096 |
+| whole signed policy object | `1048576 + 1024 + 4096*16 + 4096*32` (1,246,208 bytes) |
+| join key (locked) | 3584 characters, payload 2560 bytes |
+
+
+<!-- source: https://docs.latchet.dev/spec/approvals.md -->
+
+# Approval log
+
+The approval log is an append-only record of policy applications,
+cross-organization approvals and revocations, and node tag changes. Verified log
+snapshots allow offline confirmation that recorded entries match signed
+checkpoints in order without gaps.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Signing key
+
+Checkpoints are signed with a dedicated Ed25519 log key separate from the
+server identity key. Replacing the log key starts a new log that cannot verify
+consistency against checkpoints signed by an earlier key.
+
+## 2. Leaves
+
+Four entry kinds share one log, each starting with a distinct ASCII type prefix:
+
+| Kind | Prefix | Recorded event |
+|---|---|---|
+| policy apply | `latchet-approval-log-leaf-1` | policy update |
+| cross-org approval | `latchet-cross-org-approval-leaf-1` | cross-org authorization record |
+| cross-org revocation | `latchet-cross-org-revocation-leaf-1` | cross-org revocation record |
+| node tags | `latchet-node-tags-leaf-1` | node tag change |
+
+A policy leaf records one applied policy update as a binary record:
+
+~~~
+"latchet-approval-log-leaf-1"   27 bytes, ASCII
+policy_version                 u64, big endian
+policy_sha256                  32 bytes
+proposal_id                    u64, big endian
+applied_at                     u64, big endian, UNIX seconds
+operator_uid                   u32, big endian
+~~~
+
+| Field | Meaning |
+|---|---|
+| `policy_version` | Version of the effective policy after this apply (starts at 1; in a locked network, equals the signed policy version) |
+| `policy_sha256` | SHA-256 of the applied policy document bytes, or of the [canonical signing input](spec/lock.md#24-signed-policy) for a locked policy |
+| `proposal_id` | Approved proposal identifier |
+| `applied_at` | UNIX seconds when the policy took effect |
+| `operator_uid` | UID of the local administration socket peer from socket credentials |
+
+A node tags leaf records one administrative tag change:
+
+~~~
+"latchet-node-tags-leaf-1"      24 bytes, ASCII
+node                           32 bytes, NodeId
+before_sha256                  32 bytes, SHA-256 of sorted tag list before change
+after_sha256                   32 bytes, SHA-256 of sorted tag list after change
+operator_uid                   u32, big endian
+recorded_at                    u64, big endian, UNIX seconds
+~~~
+
+A cross-organization approval leaf records one doubly signed authorization
+([Cross-organization authorization](spec/cross-org.md)):
+
+~~~
+"latchet-cross-org-approval-leaf-1"  33 bytes, ASCII
+authorization_id               16 bytes
+body_sha256                    32 bytes, SHA-256 of the canonical body both signatures cover
+authorization_version          u64, big endian
+role                           u8, 1 = customer, 2 = vendor
+signer_key                     32 bytes, the pinned key the signatures were verified under
+operator_uid                   u32, big endian
+recorded_at                    u64, big endian, UNIX seconds
+~~~
+
+A cross-organization revocation leaf records one publisher-signed revocation:
+
+~~~
+"latchet-cross-org-revocation-leaf-1"  35 bytes, ASCII
+body_sha256                    32 bytes, SHA-256 of the canonical body the publisher signed
+list_version                   u64, big endian
+network_id                     16 bytes, the publisher's network id
+role                           u8, 1 = customer, 2 = vendor
+signer_key                     32 bytes
+operator_uid                   u32, big endian
+recorded_at                    u64, big endian, UNIX seconds
+~~~
+
+Every leaf payload MUST match the exact fixed length of its kind (87 bytes for
+policy apply, 132 for node tags, 134 for cross-org approval, 136 for cross-org
+revocation). A decoder MUST reject a truncated record, trailing bytes, a wrong
+prefix, a role byte other than 1 or 2, or any other length. An unrecognized
+prefix makes the whole export invalid. No private key material, join key,
+relay ticket, authorization body, or application payload appears in a leaf.
+
+## 3. Leaves file
+
+The leaves stream is a type prefix followed by length-prefixed entries in log
+order:
+
+~~~
+"latchet-approval-log-leaves-1" 29 bytes, ASCII
+for each entry:
+  length                       u32, big endian, 1..=256
+  payload                      `length` bytes
+~~~
+
+A decoder MUST reject a missing or wrong prefix, a length of 0 or above 256, a
+truncated entry, trailing bytes after the last entry, more than 1,000,000
+entries, and a file larger than 64 MiB. Entries are read in file order; their
+order IS the log order.
+
+## 4. Checkpoint
+
+The checkpoint is a C2SP `tlog-checkpoint` note signed with C2SP `signed-note`
+and Ed25519. The note text is three non-empty lines, each ending in a newline,
+with no extension lines:
+
+~~~
+<origin>
+<size>
+<base64 root hash>
+~~~
+
+| Part | Content |
+|---|---|
+| `origin` | `<network id>/latchet-approvals`, where `<network id>` is the 22-character network identifier |
+| `size` | Number of leaves, ASCII decimal, no leading zero unless the value is `0` |
+| `root hash` | RFC 6962 Merkle Tree Hash at that size, canonical standard base64 (RFC 4648 section 4) with padding |
+
+The complete signed note is the note text, one empty line, and one signature
+line:
+
+~~~
+<em dash> <key name> <base64(4-byte key id || 64-byte signature)>
+~~~
+
+* The em dash is U+2014 encoded in UTF-8.
+* The key name MUST be the origin.
+* The key id is the first four bytes, big endian, of
+  `SHA-256(origin || 0x0A || 0x01 || 32-byte ed25519 public key)`, where `0x01`
+  is the C2SP signed-note Ed25519 signature type.
+* The signature is Ed25519 over the note text bytes (origin line, size line, and
+  root line, including their newlines).
+* Base64 MUST be canonical: non-canonical spellings, missing padding, whitespace,
+  or signatures of any other length MUST be rejected.
+
+A verifier MUST reject the note unless the key name and key id match the trusted
+log public key and the signature verifies, and MUST reject a size differing from
+the leaf count or a root differing from the Merkle tree hash of the leaves.
+
+## 5. Merkle tree
+
+The tree is the RFC 6962 Certificate Transparency tree:
+
+* leaf hash: `SHA-256(0x00 || payload)`;
+* internal node: `SHA-256(0x01 || left || right)`;
+* empty tree root: `SHA-256("")`;
+* the root of `n` leaves is the recursive hash with the split at the largest
+  power of two smaller than `n`.
+
+A consistency proof between an earlier tree head and the current one uses the
+algorithm of RFC 9162 section 2.1.4.2 (equivalent to RFC 6962):
+
+1. An empty proof fails when extending a non-empty log to a larger size.
+2. If the earlier size is a power of two, its root is prepended to the path.
+3. Starting from the first path value, fold the path into two hashes, folding
+   double on levels where the first tree is a right child; the first MUST equal
+   the earlier root, the second the current root, and the walk MUST consume the
+   entire path.
+
+## 6. Verification
+
+To verify a log export against a trusted Ed25519 log public key (and an
+optional earlier checkpoint):
+
+1. Parse the leaves stream (section 3) and reject malformed inputs.
+2. Decode every entry as a leaf (section 2).
+3. Parse the checkpoint note (section 4), verify its key id and signature under
+   the trusted log public key, and confirm `origin` ends with `/latchet-approvals`.
+4. Confirm checkpoint size equals the leaf count and checkpoint root equals the
+   tree hash of the leaves.
+5. When checking against an earlier checkpoint under the same key, confirm its
+   size does not exceed the current size, recompute its root from that prefix of
+   leaves, and verify the RFC 6962 consistency proof between both heads.
+
+Failures map to `audit_log_invalid` (invalid export, entry, or checkpoint) or
+`audit_inconsistent` (earlier checkpoint is not a prefix of this log).
+
+## 7. Limits
+
+| Limit | Value |
+|---|---|
+| leaf payload max | 256 bytes (87 policy apply, 132 node tags, 134 cross-org approval, 136 cross-org revocation) |
+| leaves per log | 1,000,000 |
+| leaves stream size | 64 MiB |
+| checkpoint note | 4096 bytes |
+| signatures per note accepted by parser | 16 |
+| origin line | 255 bytes |
+
+
+<!-- source: https://docs.latchet.dev/spec/cross-org.md -->
+
+# Cross-organization authorization
+
+A cross-organization authorization allows named vendor node keys to reach exact
+customer services for a bounded time through a customer-side connector node. Two
+Ed25519 keys, the customer authorization key (CAK) and the vendor authorization
+key (VAK), both sign the same canonical authorization body bytes, and either
+key can publish signed revocations independently. The connector enforces expiry
+and revocations locally; control planes only record verified artifacts.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Objects and keys
+
+| Key | Algorithm | Held by | Used for |
+|---|---|---|---|
+| customer authorization key (CAK) | Ed25519 | customer | signing authorizations and customer revocations |
+| vendor authorization key (VAK) | Ed25519 | vendor | signing authorizations and vendor revocations |
+| connector node key | Ed25519 | connector | connector identity named in `connector_vendor_key` |
+
+One authorization is bound to a single connector key (`connector_vendor_key`).
+
+## 2. The authorization object
+
+An authorization is one canonical body followed by two 64-byte Ed25519
+signatures over the exact type-prefixed body bytes: customer signature first,
+vendor signature second.
+
+### 2.1 Body fields
+
+| Field | Type | Meaning and constraint |
+|---|---|---|
+| `authorization_id` | 16 bytes | Random identifier unique between the two networks |
+| `version` | u64, at least 1 | Monotonic per `authorization_id` |
+| `customer_network_id` | 16 bytes | Customer network ID |
+| `vendor_network_id` | 16 bytes | Vendor network ID |
+| `connector_vendor_key` | 32 bytes | Connector node public key in the vendor network |
+| `not_before` | u64 | UNIX seconds when the grant starts |
+| `not_after` | u64 | UNIX seconds when the grant expires; `not_before < not_after <= not_before + 2592000` (30 days) |
+| `subject_count` | u16, 1..=256 | Number of authorized vendor node keys |
+| subjects | 32 bytes x subject_count | Vendor node public keys, sorted ascending, unique |
+| `service_count` | u16, 1..=64 | Number of service entries |
+| services | see 2.2 | Service entries in canonical order |
+| `max_streams` | u32, 1..=4096 | Maximum concurrent bridged streams |
+| `max_new_streams_per_sec` | u16, 1..=1000 | Maximum new bridged streams per second |
+
+### 2.2 Service entries
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | u8 | 1 = exact IPv4 address, 2 = exact host name |
+| `target` | varies | kind 1: 4 address bytes; kind 2: u8 length plus lowercase ASCII host name |
+| `proto` | u8 | 1 = TCP |
+| `port` | u16, 1..=65535 | Single TCP port |
+
+Service entries accept exact IPv4 addresses, exact host names (DNS names up to
+253 lowercase ASCII characters matching label grammar, no trailing dot or
+digit/dot-only label), and single TCP ports. CIDRs, wildcards, port ranges, and
+UDP are invalid. A host name is resolved once on first use and cached for that
+target while adhering to route address-class restrictions.
+
+### 2.3 Canonical encoding
+
+Integers are big-endian fixed width and byte strings are raw without padding.
+Wire objects begin with an ASCII type prefix:
+
+| Object | ASCII type prefix | Max encoded size |
+|---|---|---|
+| Authorization | `latchet-cross-org-authorization-1` (33 bytes) | 16384 bytes |
+| Revocation | `latchet-cross-org-revocation-1` (30 bytes) | 524288 bytes |
+
+The authorization signing input is `latchet-cross-org-authorization-1` followed
+by the body fields in section 2.1 order. The encoded object is the signing input
+followed by the 64-byte customer signature and the 64-byte vendor signature.
+
+Canonical ordering: subjects sort lexicographically by their 32 bytes; service
+entries sort by `(kind, target bytes, port)`. Duplicates or unsorted entries are
+invalid.
+
+A decoder MUST reject: a wrong or missing type prefix, truncated input, trailing
+bytes, total length over 16384 bytes, `version == 0`, an empty/inverted validity
+window or one exceeding 30 days, counts outside `[1..=256]` or `[1..=64]`,
+unsorted or duplicate subjects/services, unknown `kind`, `proto != 1`,
+`port == 0`, `max_streams` outside `1..=4096`, `max_new_streams_per_sec` outside
+`1..=1000`, and invalid host names.
+
+A reader MUST verify the customer signature against the pinned CAK public key
+and the vendor signature against the pinned VAK public key, rejecting the whole
+object if either fails.
+
+## 3. The revocation object
+
+A revocation is one canonical body followed by one 64-byte Ed25519 signature by
+its publisher.
+
+### 3.1 Body fields
+
+| Field | Type | Meaning |
+|---|---|---|
+| `list_version` | u64, at least 1 | Monotonic per publisher |
+| `network_id` | 16 bytes | Publisher's network ID |
+| `issued_at` | u64 | UNIX seconds when issued (informational) |
+| `entry_count` | u32, 0..=4096 | Number of entries |
+| entries | see 3.2 | Entries in canonical order |
+
+### 3.2 Entries
+
+| Kind | Content | Allowed publisher | Effect |
+|---|---|---|---|
+| 1 | `authorization_id`, 16 bytes | customer or vendor | revokes the named authorization |
+| 2 | vendor node key, 32 bytes | vendor only | revokes all authorizations for this vendor key |
+
+A revocation list carrying an entry kind disallowed for its publisher MUST be
+rejected whole.
+
+The revocation signing input is `latchet-cross-org-revocation-1` followed by the
+body fields in section 3.1 order; the encoded object appends the 64-byte
+signature and MUST be at most 524288 bytes. Entries sort by `(kind, content bytes)`
+without duplicates. Decoders enforce the same structural validation rules as
+section 2.3, and verifiers verify the signature under the pinned public key of
+the network matching `network_id`.
+
+## 4. Validation order on the connector
+
+The connector validates each object in order and discards invalid objects
+individually:
+
+1. **Structure:** rules and bounds of sections 2.3 and 3.2 before allocation.
+2. **Signatures:** both signatures under pinned CAK and VAK for authorizations,
+   or the publisher signature under the pinned publisher key for revocations.
+3. **Binding:** `customer_network_id`, `vendor_network_id`, and
+   `connector_vendor_key` MUST match the connector's configured deployment.
+4. **Version:** authorizations with `version` below the accepted watermark for
+   that `authorization_id` are discarded; at the watermark, only an identical
+   signed body is accepted. Revocation lists require `list_version` strictly
+   greater than the publisher's watermark and matching `network_id`.
+5. **Time:** `not_before <= now < not_after` on the connector's local clock.
+6. **Revocation state:** any authorization matching a kind-1 entry or subject
+   matching a kind-2 entry grants no access.
+
+## 5. Revocation and expiry semantics
+
+* Expiry is enforced on the connector's local clock with no grace window.
+* Without a newer revocation list, a connector keeps enforcing its last accepted
+  list until `not_after`.
+* Revocations only narrow access; renewing or widening access requires two fresh
+  signatures over a new authorization body or higher version.
+
+## 6. Approval log records and errors
+
+Control planes recording authorizations or revocations verify the object
+signatures under their pinned customer/vendor public keys before appending
+`CrossOrgApprovalLeaf` or `CrossOrgRevocationLeaf` entries to the approval log
+([Approval log](spec/approvals.md) section 2). Failure codes (`cross_org_missing`,
+`cross_org_invalid`, `cross_org_expired`, `cross_org_revoked`) are defined in
+[Error codes](spec/errors.md).
+
+## 7. Names of the other organization
+
+Other-organization nodes and DNS names never enter `names` or the local network
+suffix; a connector exposes only exact authorized services.
+
+
+<!-- source: https://docs.latchet.dev/spec/errors.md -->
+
+# Error codes
+
+Every recoverable error carries a stable code string, a summary message, and an
+actionable hint, so callers can branch on `code` without parsing prose.
+
+## 1. Format
+
+A code string is 3 to 40 ASCII characters from `a-z` and `_`, never starting or
+ending with `_`. Codes are part of the wire protocol:
+
+* a code is never renamed, reused, or removed; new codes are only added;
+* a reader receiving an unknown code maps it to `unknown` while preserving the
+  peer's `message` and `hint` verbatim;
+* every code defines a default non-empty `message` and `hint` used when a peer
+  omits `hint`.
+
+Wire JSON error object:
+
+~~~
+{"code": "<code>", "message": "<what happened>", "hint": "<what to do>"}
+~~~
+
+* `message` is one English sentence in the past or present tense describing what
+  happened.
+* `hint` is one English sentence stating an actionable next step.
+* Both are at most 512 bytes and MUST NOT contain private keys, join keys, or relay tickets.
+
+Numeric wire codes in relay `AUTH_ERR` frames ([Relay](spec/relay.md) section 9),
+QUIC stream status bytes ([Peer sessions (QUIC)](spec/session.md) section 3), and QUIC
+application close codes ([Peer sessions (QUIC)](spec/session.md) section 7) map to these string
+codes in section 3.
+
+## 2. The table
+
+"Surface" indicates where a code originates: **S** control server, **C** node
+or client, **R** relay error mapping, **A** administration service.
+
+### 2.1 Protocol and request errors
+
+| Code | What happened | Hint | Surface |
+|---|---|---|---|
+| `invalid_request` | The request was not valid. | Check that the client and server speak the same protocol version and retry. | S C |
+| `invalid_params` | A request parameter is missing or invalid. | Check the request fields against the protocol reference and retry. | S |
+| `unknown_method` | The requested method does not exist. | Update the client or the server so both support the same methods. | S |
+| `unauthorized` | This key is not allowed to perform that operation. | Register this node with a valid join key, or issue administration calls on the control host. | S |
+| `forbidden` | The network does not allow that operation for this node. | Ask an administrator to extend the network policy for this node. | S C |
+| `not_found` | The requested object was not found. | Check the name or id and retry. | S A |
+| `name_taken` | That name is already used by another node. | Pick another name that is not in use. | S |
+| `version_unsupported` | The two sides speak different protocol versions. | Upgrade the side that runs the older release so both run the same release. | S C |
+| `frame_too_large` | A frame exceeded the maximum frame size. | Reduce the size of the payload to stay within the protocol limit. | S C |
+| `rate_limited` | Too many requests were sent. | Wait a moment and retry; the client backs off automatically. | S |
+| `resource_limit` | A configured resource limit was reached. | Free unused resources, send smaller batches, or raise the configured limit. | S C |
+| `internal` | The server hit an internal error. | Retry once; if it persists, inspect server diagnostics for the same code. | S |
+
+### 2.2 Identity and registration errors
+
+| Code | What happened | Hint | Surface |
+|---|---|---|---|
+| `join_secret_required` | This node needs a join key to register. | Obtain a valid join key from the network administrator and pass it on registration. | S C |
+| `join_secret_invalid` | The join key is not valid. | Verify the join key is complete and unmodified, then retry. | S |
+| `join_secret_expired` | The join key has expired. | Ask an administrator for a new join key. | S |
+| `join_secret_revoked` | The join key was revoked. | Ask an administrator for a new join key. | S |
+| `join_secret_exhausted` | The join key has no uses left. | Ask an administrator for a new join key. | S |
+| `node_expired` | This node has expired. | Join again with a fresh join key. | S |
+| `node_removed` | This node was removed from the network. | Ask an administrator to re-admit the node, then join with a fresh join key. | S |
+| `invalid_join_token` | The join key is not valid. | Supply the full join key with its `latchet1.` or `latchet1_` prefix intact. | C |
+| `server_key_changed` | The server presented a key this node does not trust after key rotation. | Obtain a new join key carrying the current server key and rejoin. | C |
+| `discovery_unreachable` | The discovery document for the short join key could not be downloaded. | Check that the domain serves `/.well-known/latchet-join` over HTTPS, or use a full join key. | C |
+| `discovery_too_large` | The discovery document or its headers exceed the size limit. | Serve only the signed discovery document at `/.well-known/latchet-join`. | C |
+| `discovery_invalid` | The discovery document is not valid HTTP or JSON. | Serve the signed discovery document unmodified without chunked transfer encoding. | C |
+| `discovery_key_mismatch` | The discovery document names a server key that does not match the join key. | Check the domain and obtain a fresh short join key if the server key rotated. | C |
+| `discovery_signature_invalid` | The discovery document signature failed verification. | Serve the unmodified discovery document signed by the matching server key. | C |
+| `invalid_name` | The name does not follow the naming rules. | Use 1 to 63 lowercase letters, digits, or hyphens with no leading or trailing hyphen. | C S |
+| `permission_denied` | The operation is not permitted on the local system. | Check filesystem ownership and permissions on the state directory. | C A |
+| `state_corrupt` | Saved local state is unreadable or inconsistent. | Restore local state from backup or rejoin with a fresh join key. | C |
+| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node with `latchet-server admin node remove`, move the state directory away, then join again with a new join key. | C |
+| `delegation_denied` | This node may not mint join keys. | Obtain a delegable join key or create join keys on the administration side. | S C |
+| `delegation_tag_denied` | The requested tags are outside the delegation scope. | Mint a non-empty subset of the tags permitted by the parent delegation scope. | S |
+| `delegation_ttl_denied` | The requested lifetime exceeds the delegation limit. | Request a lifetime within the maximum allowed by the parent delegation scope. | S |
+| `delegation_limit` | This node already holds the maximum number of child nodes. | Wait for a child node to expire or raise the delegation child limit. | S |
+
+### 2.3 Access, path and relay errors
+
+| Code | What happened | Hint | Surface |
+|---|---|---|---|
+| `policy_denied` | The policy does not allow this access. | Ask an administrator to permit this source, destination, and port in policy. | C R |
+| `ambiguous_route` | More than one route reaches this destination. | Select a specific router explicitly or narrow overlapping route targets. | C |
+| `port_not_published` | The destination does not publish that port. | Publish that port on the destination node and retry. | C |
+| `service_unavailable` | The destination publishes that port, but its local service is unreachable. | Start the local service behind the published port and retry. | C |
+| `peer_unreachable` | The peer could not be reached. | Check that the peer is online and a relay is reachable, then retry. | C R |
+| `peer_paused` | The peer is paused. | Wait for the peer to resume before dialling again. | C |
+| `unsupported` | That operation is not implemented or allowed on this endpoint. | Use a supported operation or upgrade the endpoints. | C R S |
+| `relay_unavailable` | No relay is reachable. | Check relay connectivity and UDP reachability, then retry. | C R |
+| `relay_auth_failed` | The relay rejected authentication. | Refresh the network map to obtain a current ticket and retry. | C R |
+| `ticket_invalid` | The relay ticket is invalid. | Refresh the network map or verify the relay trusts the server public key. | R |
+| `ticket_expired` | The relay ticket has expired. | Refresh the network map and re-authenticate with the relay. | R |
+| `control_unavailable` | The control plane is unreachable. | Check the server endpoint address and outbound TCP connectivity. | C |
+| `tls_invalid` | The peer certificate does not match the expected public key. | Verify the pinned server, peer, or relay key against the network identity. | C |
+| `address_invalid` | A reported node address is not usable. | Provide a valid unicast IPv4 endpoint with a non-zero port. | C S |
+| `service_invalid` | A published service is malformed or duplicated. | Publish distinct TCP or UDP ports in `1..65535` without duplicates. | C S |
+| `timeout` | The operation timed out. | Check connectivity and retry with a suitable deadline. | C |
+| `cancelled` | The operation was cancelled. | Retry the operation if still needed. | C |
+
+### 2.4 Policy, ingress and administration errors
+
+| Code | What happened | Hint | Surface |
+|---|---|---|---|
+| `invalid_policy` | The policy document is invalid. | Correct the reported rule, route, selector, or port and resubmit. | A |
+| `policy_test_failed` | A policy self test failed. | Adjust the rules or self test expectations so every test passes. | A |
+| `invalid_endpoint` | A public endpoint declaration is invalid. | Check the gateway, target, port, and CIDR list. | S A |
+| `endpoint_conflict` | A public ingress conflicts with another ingress or gateway port. | Choose a distinct ingress name, gateway, or listen port. | A |
+| `policy_modified` | The active policy document failed its stored integrity check. | Restore a verified policy proposal; the stored policy must only change via apply. | A |
+| `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. | A |
+| `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. | C A |
+| `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. | C |
+| `cross_org_missing` | No valid cross-organization authorization covers this access. | Sign and provision an authorization covering this node, target, and port. | C |
+| `cross_org_invalid` | A cross-organization authorization or revocation failed verification. | Verify the pinned public keys and canonical signature bytes. | C A |
+| `cross_org_expired` | The cross-organization authorization has expired. | Issue a newly signed authorization with a valid time window. | C |
+| `cross_org_revoked` | A cross-organization authorization or subject was revoked. | Issue a newly signed authorization after resolving the revocation. | C |
+| `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. | C |
+| `netmap_too_large` | The network map exceeds the reassembly limit. | Tighten policy to reduce map size. | S C |
+| `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. | C A |
+| `not_running` | The local node service is not running. | Start the node service before issuing requests to it. | C A |
+| `already_running` | A node service is already running for this state. | Use the running service or stop it before starting a new instance. | C A |
+| `io_error` | A local file or socket operation failed. | Verify path existence, free space, and permissions. | C A |
+| `unknown` | The peer reported an unrecognized error code. | Upgrade the receiver to recognize the new error code. | C |
+
+## 3. Mapping from numeric codes
+
+### 3.1 Relay `AUTH_ERR` codes
+
+| Numeric code | Error code |
+|---|---|
+| `0x01` bad cookie | `relay_auth_failed` |
+| `0x02` ticket invalid | `ticket_invalid` |
+| `0x03` ticket expired | `ticket_expired` |
+| `0x04` node mismatch | `ticket_invalid` |
+| `0x05` node signature invalid | `relay_auth_failed` |
+| `0x06` rate limited | `rate_limited` |
+| `0x07` relay internal | `internal` |
+| any other value | `internal` |
+
+### 3.2 Session stream status bytes
+
+| Status byte | Error code |
+|---|---|
+| `0` success | none |
+| `1` policy denied | `policy_denied` |
+| `2` port not published | `port_not_published` |
+| `3` target unreachable | `peer_unreachable` |
+| `4` unsupported | `unsupported` |
+| `5` to `255` | `unsupported` |
+
+### 3.3 QUIC application close codes
+
+| Close code | Meaning | Error code reported to the caller |
+|---|---|---|
+| `0x01` | peer unknown: not in the receiver's network map | `peer_unreachable` |
+| `0x02` | duplicate connection, the other one was kept | `cancelled` |
+| `0x03` | protocol violation by the peer | `invalid_request` |
+| `0x04` | too many streams | `resource_limit` |
+| `0x05` | certificate identity mismatch | `tls_invalid` |
+
+## 4. Rules for implementations
+
+* Retry logic MUST derive decisions from `code`, never from message text:
+  `rate_limited`, `internal`, `timeout`, `control_unavailable`, and
+  `relay_unavailable` are retryable; `join_secret_*`, `node_*`,
+  `version_unsupported`, `invalid_*`, `policy_*`, `unauthorized`, `forbidden`,
+  `not_found`, and `confirmation_required` are permanent until the caller
+  changes input or state.
+* Clients MUST NOT substitute a different `code` when relaying a server error,
+  and servers MUST NOT include private keys, join keys, or relay tickets in
+  `message` or `hint`.

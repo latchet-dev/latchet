@@ -1,0 +1,83 @@
+# Names
+
+Use the Rust constants in `crates/latchet-proto/src/naming.rs` for runtime
+values. Package manifests and command examples use the names below.
+
+Download prebuilt installers and SDK packages from `DOWNLOAD_URL` or build
+from source. Published Rust crates (`latchet-proto`, `latchet-sys`,
+`latchet-audit`, `latchet-policy`, `latchet-tun`, `latchet-core`, `latchet`,
+`latchet-control`, and `latchet-ffi` on crates.io) and `latchet` packages on
+PyPI and npm ship alongside `v0.1.0`.
+
+| Constant | Value | Used for |
+|---|---|---|
+| `PRODUCT_NAME` | Latchet | Product name |
+| `BINARY_NAME` | latchet | Command line binary and daemon |
+| `RUST_SDK_CRATE` | latchet | Rust SDK crate name |
+| `PYTHON_PACKAGE` | latchet | Python distribution and import name |
+| `NODE_PACKAGE` | latchet | npm package name |
+| `GITHUB_ORG` | latchet-dev | GitHub organization hosting the public repositories |
+| `REPO_LATCHET` | https://github.com/latchet-dev/latchet | Public Apache-2.0 repository (SDKs, CLI, protocol, agent kit) |
+| `REPO_SERVER` | https://github.com/latchet-dev/latchet-server | Public AGPL-3.0 control server, relay, and lab repository |
+| `REPO_GO` | https://github.com/latchet-dev/latchet-go | Public Go SDK repository |
+| `REPO_DOCS` | https://github.com/latchet-dev/latchet-docs | Public documentation repository |
+| `REPO_SKILLS` | https://github.com/latchet-dev/latchet-skills | Public agent-kit skills repository |
+| `CONTAINER_IMAGE` | ghcr.io/latchet-dev/latchet | Official container image |
+| `SERVER_IMAGE` | ghcr.io/latchet-dev/latchet-server | Control server container image |
+| `RELAY_IMAGE` | ghcr.io/latchet-dev/latchet-relay | Standalone relay container image |
+| `HELM_CHART_OCI` | oci://ghcr.io/latchet-dev/charts/latchet | Official Helm chart OCI reference |
+| `DOMAIN_SUFFIX` | latchet.internal | Suffix of node names inside a network |
+| `DOWNLOAD_URL` | https://get.latchet.dev | Release download and installer site base URL |
+| `LOGIN_URL` | https://app.latchet.dev | Sign-in site of the hosted service; `latchet login` uses it unless `--server` or `LOGIN_SERVER_ENV` says otherwise |
+| `LOGIN_SERVER_ENV` | LATCHET_LOGIN_SERVER | Environment variable that points `latchet login` at another sign-in site |
+| `SKILL_ARCHIVE` | latchet-skill.tar.gz | Agent skill archive served beside the installers; it unpacks to a `latchet/` directory |
+| `DOCS_URL` | https://docs.latchet.dev | Documentation site base URL |
+| `JOIN_TOKEN_PREFIX` | latchet1. | Prefix of a join key |
+| `SHORT_JOIN_KEY_PREFIX` | latchet1_ | Prefix of a short join key |
+| `JOIN_DISCOVERY_PATH` | /.well-known/latchet-join | Path of the discovery document a short join key points at |
+| `JOIN_TOKEN_ENV` | LATCHET_JOIN | Environment variable that carries a join key |
+| `ALPN` | latchet/1 | QUIC application protocol name |
+| `CONTROL_ALPN` | latchet-ctl/1 | ALPN of the version 2 control channel |
+| `RELAY_ALPN` | latchet-relay/1 | ALPN of the version 2 TCP relay fallback |
+| `PROTOCOL_VERSION` | 1 | Wire protocol version |
+| `DEFAULT_CONTROL_PORT` | 7300 | Control plane TCP port |
+| `DEFAULT_RELAY_PORT` | 7301 | Relay UDP and TCP port |
+| `OVERLAY_IPV4_CIDR` | 100.64.0.0/10 | Address range for TUN mode and hosts entries |
+| `RELAY_ROUTE_IPV4_CIDR` | 100.127.0.0/24 | Reserved: the hop address of each relay in TUN traceroute replies; never assigned to a node |
+| `MAPPED_IPV4_CIDR` | 100.127.128.0/17 | Reserved: local-only addresses of TUN mode (names the resolver maps onto routes, connection identities, the resolver); never assigned to a node. Nothing Latchet installs uses 198.18.0.0/15, which proxy tools use for fake addresses |
+| `DNS_OVERLAY_ADDR` | 100.127.255.53 | Reserved: the local resolver of TUN mode; never assigned to a node |
+| `LOCAL_PROXY_PLACEHOLDER_ADDR` | 100.127.255.254 | Reserved: the DNS answer of `--local-proxy` for a private name when TUN mode is off; nothing routes to it, never assigned to a node |
+| `RELAY_AUTH_CONTEXT` | latchet-relay-auth | Signature context for relay authentication |
+| `NODE_KEY_FILE` | node.key | Node private key file name |
+| `STATE_FILE` | state.json | Node state file name |
+| `POLICY_FILE` | policy.json | Server policy file name |
+| `ADMIN_SOCKET_FILE` | admin.sock | Server admin socket file name |
+| `DAEMON_SOCKET_FILE` | daemon.sock | CLI to daemon socket file name |
+
+The documentation site URL is written as `<DOCS_URL>` in the repository and
+replaced by the build script when the site is generated.
+
+## Terms
+
+User-facing text in every language uses the terms below. Keep a term in English
+where Chinese and Japanese developers normally write it in English. A new
+user-facing concept gets a row here before it appears in docs, the CLI or the
+panel. `scripts/lint-public.py` and the hosted panel's copy check fail on any
+word in the last column.
+
+| Concept | English | 中文 | 日本語 | Do not write |
+|---|---|---|---|---|
+| Names that resolve only inside a network | private DNS names | 私有域名、私有 DNS | プライベート DNS 名 | `private names`, `a private name`, `私网名字`, `按名字访问`, `プライベートな名前` |
+| A node name with the network suffix | full domain name | 完整域名 | 完全なドメイン名 | `全名` |
+| A node's address in the network | Latchet IP | Latchet IP | Latchet IP | `overlay address`, `覆盖网地址` |
+| What the control plane sends each node about its network | network map | network map | network map | `网络图`, `网络映射` |
+| The code shown by `latchet login` and checked on the web page | code | 验证码 | 確認コード | `短码` |
+| PAC scripts, rule sets and DNS lists served by the local proxy | files, rule files | 规则文件 | ルールファイル | |
+| A paid tier | plan | 套餐 | プラン | `计划与用量` |
+| A policy change that lets more traffic through | widens access | 放宽访问 | アクセスを広げる | `暴露面` |
+| A worked example in the docs | example | 示例 | 例 | `配方` |
+| The servers that terminate public ingress | edge servers | 边缘节点 | エッジサーバー | |
+| Ending a key or token's validity | revoke | 撤销 | 取り消す | `吊销` |
+| A value stored in a CI platform's settings | secret | secret | secret | |
+| AI tools that write code | coding agent | coding agent | coding agent | `编码 agent`, `编程 agent` |
+| Kept in English in every language | TUN, DNS, SDK, CLI, skill, prompt, PAC | | | |

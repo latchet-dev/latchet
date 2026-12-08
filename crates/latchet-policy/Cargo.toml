@@ -1,0 +1,22 @@
+[package]
+name = "latchet-policy"
+description = "Policy validation, compilation and explanation for Latchet networks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license = "Apache-2.0"
+readme = "../../README.md"
+keywords = ["latchet", "networking", "policy", "acl", "security"]
+categories = ["network-programming"]
+include = ["Cargo.toml", "src/**"]
+
+[dependencies]
+latchet-proto = { version = "0.1.0", path = "../latchet-proto" }
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

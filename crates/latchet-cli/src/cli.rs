@@ -1,0 +1,3391 @@
+//! The `latchet` command line interface.
+//!
+//! Every command with --json prints one stable JSON structure from
+//! [crate::daemon::view]; the human output is rendered from the same values.
+//! Commands that need the running node talk to the daemon socket; `doctor` is
+//! the only command that also works when no daemon runs, in which case it
+//! checks the network itself with a temporary node.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use latchet_core::node::{Node, NodeConfig, NodeStats};
+use latchet_core::state::{self, StateLocation};
+use latchet_proto::discovery::JoinCredential;
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::naming;
+use serde_json::{json, Value};
+
+use crate::daemon;
+use crate::daemon::protocol::{self, Method};
+use crate::daemon::view::{
+    ControlView, DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView,
+    PeerView, PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
+};
+use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
+use crate::login::login_command;
+use crate::sys;
+
+/// Default daemon runtime thread count, overridable with `LATCHET_WORKER_THREADS`.
+const DEFAULT_WORKER_THREADS: usize = 2;
+/// Default number of events the events command shows.
+const EVENTS_DEFAULT: u32 = 20;
+/// Largest number of events one command asks for.
+const EVENTS_MAX: u32 = 256;
+/// How often --follow asks the daemon for new events.
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
+/// How long the doctor waits to start its temporary node.
+const DOCTOR_NODE_TIMEOUT: Duration = Duration::from_secs(35);
+/// How long the doctor waits for a control plane TCP connection.
+const DOCTOR_TCP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The Latchet command line tool.
+#[derive(Debug, Parser)]
+#[command(
+    name = naming::BINARY_NAME,
+    version = naming::VERSION_WITH_COMMIT,
+    about = "Private network for applications and agents",
+    long_about = None
+)]
+pub struct Cli {
+    /// Print one JSON object instead of human readable text.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// State directory for the daemon socket and node identity.
+    ///
+    /// Client commands auto-discover a running user or system daemon when omitted.
+    #[arg(long, global = true, env = "LATCHET_STATE_DIR", value_name = "DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// Join key. Keep it in the environment or a secret store, not in scripts.
+    #[arg(
+        long,
+        global = true,
+        env = naming::JOIN_TOKEN_ENV,
+        value_name = "KEY",
+        hide_env_values = true
+    )]
+    pub join: Option<String>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// How `--dns` connects the answerer to the system resolver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum DnsMode {
+    /// Per-domain connection when the machine has one, the hosts file otherwise.
+    Auto,
+    /// Rewrite the resolver file.
+    #[value(name = "resolv-conf")]
+    ResolvConf,
+}
+
+/// A setting that is either on or off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Switch {
+    /// Switched on.
+    On,
+    /// Switched off.
+    Off,
+}
+
+/// What starts a node: shared by `up` and `login`.
+#[derive(Debug, Clone, clap::Args)]
+pub struct UpArgs {
+    /// Ask the network for this node name.
+    #[arg(long, env = "LATCHET_NAME")]
+    pub name: Option<String>,
+    /// Create a TUN device so local applications reach the network by name.
+    #[arg(long)]
+    pub tun: bool,
+    /// Answer DNS for the network's names instead of relying on the hosts file.
+    ///
+    /// Needs --tun: the answerer listens on a reserved overlay address that
+    /// is routed into the TUN device. Plain --dns connects it to the system
+    /// resolver per domain (systemd-resolved, NetworkManager in its dnsmasq
+    /// mode, or the dnsmasq of an OpenWrt router) and writes only the hosts
+    /// file when the machine has none of them. --dns=resolv-conf puts the
+    /// answerer among the machine's servers instead (through openresolv, or
+    /// by editing the resolver file), where it sees every query.
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "auto",
+        value_name = "MODE"
+    )]
+    pub dns: Option<DnsMode>,
+    /// Also answer DNS on this local address, for containers on this host.
+    ///
+    /// Needs --dns and the default system-stack mode. Point a container's
+    /// DNS (for Docker, "dns" in daemon.json) at the address; it answers the
+    /// same names with the same rules. Use the bridge address of the
+    /// containers, for example 172.17.0.1:53.
+    #[arg(long, value_name = "ADDRESS:PORT")]
+    pub dns_listen: Option<std::net::SocketAddrV4>,
+    /// Serve a local proxy for browsers and proxy applications on this machine.
+    ///
+    /// Listens on a loopback address (default 127.0.0.1:7378) for HTTP and
+    /// SOCKS5, and on the same address over UDP for DNS. Private DNS names
+    /// and network addresses (node names, custom names, routes and the
+    /// overlay range) go through Latchet; every other destination is
+    /// connected directly, so the proxy can stay set for all traffic. The same port serves a proxy auto-configuration script and name
+    /// lists for Clash, Mihomo, sing-box and Surge; run `latchet local-proxy`
+    /// for the addresses. It takes no password, so every program on this
+    /// machine can reach whatever this node can reach, as with --tun. Latchet
+    /// never changes the system's proxy setting.
+    #[arg(
+        long,
+        env = "LATCHET_LOCAL_PROXY",
+        value_name = "ADDRESS:PORT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = crate::config::DEFAULT_LOCAL_PROXY,
+        value_parser = crate::config::parse_local_proxy
+    )]
+    pub local_proxy: Option<std::net::SocketAddr>,
+    /// Use the userspace packet stack instead of the default system-stack mode.
+    ///
+    /// Needs --tun. The default rewrites packets so the kernel's own TCP stack
+    /// terminates every flow; this option keeps the userspace stack instead.
+    #[arg(long)]
+    pub tun_userspace: bool,
+    /// Keep the node key in memory and leave nothing on disk.
+    #[arg(long)]
+    pub ephemeral: bool,
+    /// Serve the public ingress entries the network map assigns to this node.
+    #[arg(long)]
+    pub gateway: bool,
+    /// Forward routed requests to external targets, and keep doing so at
+    /// the next start.
+    ///
+    /// Same as latchet set router on. Your consent only: nothing is
+    /// forwarded until an administrator approves a route through this node.
+    #[arg(long)]
+    pub router: bool,
+    /// Run the cross-organization mode with the objects in this directory.
+    ///
+    /// Needs --router: the connector judges every routed request against
+    /// the signed authorizations in the directory before its policy route.
+    #[arg(long, value_name = "DIR")]
+    pub cross_org_dir: Option<PathBuf>,
+    /// Mark every socket the daemon opens, so a policy routing rule can keep
+    /// its traffic out of the TUN device (Linux only).
+    ///
+    /// Needs the network administration capability, which TUN mode already
+    /// has. Accepts a decimal or 0x-prefixed number other than zero. Without
+    /// it no socket is marked.
+    #[arg(long, value_name = "MARK", value_parser = parse_mark)]
+    pub bypass_mark: Option<u32>,
+    /// Send this machine's traffic through an exit node (Linux and macOS, needs
+    /// --tun).
+    ///
+    /// Takes effect while an approved route through a router offers
+    /// 0.0.0.0/0 to this node. Only traffic that no more specific route of
+    /// this machine claims goes there: the local network, other VPNs and the
+    /// daemon's own connections keep their path. On Linux the daemon adds two
+    /// policy routing rules and its sockets get the mark of --bypass-mark, or
+    /// 0x4c54; on macOS it routes 0.0.0.0/1 and 128.0.0.0/1 into the device and
+    /// keeps the control plane, relays and peers on the original gateway. It
+    /// removes all of it when the route goes away or it stops. IPv4 only.
+    #[arg(long)]
+    pub exit_node: bool,
+    /// File path holding the join key; waited on at first start until non-empty.
+    #[arg(long, env = "LATCHET_JOIN_FILE", value_name = "FILE")]
+    pub join_file: Option<PathBuf>,
+    /// Config file with the exposed services, forwards, router role and local proxy.
+    ///
+    /// Watched for live reloads without restarting the daemon (including
+    /// Kubernetes ConfigMap symlink updates).
+    #[arg(long, env = "LATCHET_CONFIG", value_name = "FILE")]
+    pub config: Option<PathBuf>,
+    /// Declare an exposed service with the arguments of latchet expose add (repeatable; env splits on `;` or newline).
+    #[arg(long = "expose", env = "LATCHET_EXPOSE", value_name = "SPEC")]
+    pub expose: Vec<String>,
+    /// Declare a local forward with the arguments of latchet forward add (repeatable; env splits on `;` or newline).
+    #[arg(long = "forward", env = "LATCHET_FORWARD", value_name = "SPEC")]
+    pub forward: Vec<String>,
+    /// Persist node identity and state in a Kubernetes Secret instead of a volume.
+    #[arg(long, env = "LATCHET_STATE_SECRET", value_name = "SECRET")]
+    pub state_secret: Option<String>,
+    /// Namespace of the Kubernetes Secret (defaults to the pod's ServiceAccount namespace).
+    #[arg(long, env = "LATCHET_STATE_SECRET_NAMESPACE", value_name = "NAMESPACE")]
+    pub state_secret_namespace: Option<String>,
+}
+
+/// What the tool can do.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the daemon in the foreground.
+    Up {
+        #[command(flatten)]
+        args: UpArgs,
+    },
+    /// Sign in with your account in a browser, then run the daemon in the foreground.
+    ///
+    /// Prints a link and a short code, waits until you confirm the machine in
+    /// the browser, and joins the network you chose. Takes the same options as
+    /// up. Use --join with up instead when you have a join key.
+    Login {
+        /// Sign-in site to use.
+        #[arg(long, env = naming::LOGIN_SERVER_ENV, value_name = "URL", default_value = naming::login_base())]
+        server: String,
+        /// Print the link and code without opening a browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Save the join key to FILE as environment lines and exit, for installers.
+        #[arg(long, hide = true, value_name = "FILE")]
+        env_file: Option<PathBuf>,
+        #[command(flatten)]
+        args: UpArgs,
+    },
+    /// Show this node: identity, network, control connection and map version.
+    Status {
+        /// Exit 0 if the daemon is alive and not failed or stopped (for liveness probes).
+        #[arg(long, conflicts_with = "ready")]
+        live: bool,
+        /// Exit 0 if the daemon is registered and holds a network map (for readiness probes).
+        #[arg(long, conflicts_with = "live")]
+        ready: bool,
+    },
+    /// List the peers this node can see.
+    Peers,
+    /// Show published ports of this node and of its peers.
+    Services,
+    /// Publish ports of this node to the network: add, del, or list them.
+    ///
+    /// What add publishes is saved in the state directory and comes back at the
+    /// next start; del stops it and removes it from the saved set. Without add
+    /// or del, lists the ports this node publishes.
+    Expose {
+        #[command(subcommand)]
+        action: Option<ExposeAction>,
+    },
+    /// Forward local sockets into the network: add, del, or list them.
+    ///
+    /// What add starts is saved in the state directory and comes back at the
+    /// next start; del stops it and removes it from the saved set. Without add
+    /// or del, lists the forwards of this node.
+    Forward {
+        #[command(subcommand)]
+        action: Option<ForwardAction>,
+    },
+    /// Show the routes this node may use, and the router of each.
+    Routes,
+    /// Change a setting of this node: router, tun, gateway or local-proxy.
+    ///
+    /// The setting is saved in the state directory and kept at the next start.
+    /// router switches at once; the others start the node again inside the
+    /// daemon, which takes a few seconds and keeps its identity. tun and
+    /// gateway need the permission the installer grants with --tun and
+    /// --gateway. A setting that the start command or config file declares is
+    /// changed there instead.
+    Set {
+        /// router, tun, gateway or local-proxy.
+        #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
+        name: String,
+        /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
+        #[arg(value_name = "on|off")]
+        value: String,
+    },
+    /// Print the URL of the loopback proxy that reaches the network.
+    ///
+    /// The address (port and token) is saved in the state directory and comes
+    /// back at the next start, so it can be stored in other programs. The URL
+    /// carries a token: keep it private. A node installed with --ephemeral
+    /// saves nothing. This proxy needs the token and can go through an exit
+    /// node; --local-proxy is the one without a password that only takes
+    /// private names.
+    Proxy {
+        /// Give the proxy a new token on the same port; the old URL stops
+        /// working at once.
+        #[arg(long)]
+        new: bool,
+    },
+    /// Show the local proxy's addresses and what this machine already does about proxies.
+    ///
+    /// Needs local-proxy on (latchet set local-proxy on). Prints the proxy, the script
+    /// and the name lists it serves, whether the system proxy is set and to what,
+    /// whether another program's tunnel carries the default route, and the proxy
+    /// applications whose configuration is here. Nothing is changed.
+    ///
+    /// With --env it prints the environment variables that make curl, git and
+    /// most command line programs use the proxy (PowerShell syntax on Windows):
+    /// `eval "$(latchet local-proxy --env)"`. Private DNS names go through
+    /// Latchet; every other address is connected directly.
+    LocalProxy {
+        /// Print the proxy environment variables instead of the report.
+        #[arg(long)]
+        env: bool,
+    },
+    /// Measure the round trip to a peer over an encrypted session.
+    Ping {
+        /// Peer node name.
+        node: String,
+    },
+    /// Stop the daemon of this state directory.
+    Down {
+        /// Log out of the network before stopping.
+        #[arg(long)]
+        logout: bool,
+    },
+    /// Read statistics from the local daemon.
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommand,
+    },
+    /// Show recent local events.
+    Events {
+        /// Keep printing new events until interrupted.
+        #[arg(long)]
+        follow: bool,
+        /// How many events to show.
+        #[arg(long, value_name = "N")]
+        count: Option<u32>,
+    },
+    /// Check this node and the network it joins.
+    Doctor {
+        /// Also try this access, as NODE:PORT; repeat for several targets.
+        #[arg(long = "connect", value_name = "NODE:PORT")]
+        connect: Vec<String>,
+        /// Print and save a redacted diagnostic report (default: latchet-doctor-report.json).
+        #[arg(
+            long = "report",
+            value_name = "PATH",
+            num_args = 0..=1,
+            default_missing_value = doctor::DEFAULT_DIAGNOSTIC_REPORT_PATH
+        )]
+        report: Option<PathBuf>,
+    },
+    /// Verify an exported approval log without any network access.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
+    /// Cross-organization key and signature tooling, all offline.
+    CrossOrg {
+        #[command(subcommand)]
+        command: CrossOrgCommand,
+    },
+}
+
+/// What `latchet expose` does.
+#[derive(Debug, Subcommand)]
+pub enum ExposeAction {
+    /// Publish a port to the network and forward it to a local service.
+    ///
+    /// PORTS is one port, or a list and ranges such as 47984,47989,48010 or
+    /// 47998-48000 (at most 64). Each port of a list is published under its own
+    /// number and forwarded to the same port of the local host; either every
+    /// port is published or none is. A list takes no --as, and --target is then
+    /// only HOST.
+    Add {
+        /// Local port of the service, or a list or range of ports.
+        #[arg(value_name = "PORTS")]
+        ports: String,
+        /// Overlay port to publish, when it differs from the local port.
+        #[arg(long = "as", value_name = "PORT")]
+        as_port: Option<u16>,
+        /// Local service as HOST:PORT; with a list of ports, only HOST.
+        ///
+        /// HOST is an IP address or a DNS name. A name is looked up again for
+        /// every connection, so a service whose address changes keeps working.
+        /// A UDP port needs an IP address.
+        #[arg(long, value_name = "HOST:PORT")]
+        target: Option<String>,
+        /// Publish a UDP port instead of a TCP port.
+        #[arg(long)]
+        udp: bool,
+        /// Send a PROXY protocol version 2 header to the local TCP service.
+        ///
+        /// The header carries the peer's overlay address, its node name and its
+        /// tags. A local service that does not read the header will fail on it.
+        #[arg(long)]
+        proxy_protocol: bool,
+    },
+    /// Stop publishing ports that expose add published.
+    ///
+    /// PORTS is the overlay port, or a list or range such as 47984,47989 or
+    /// 47998-48000. The port is also removed from the saved set, so it does not
+    /// come back at the next start. A port declared with --expose or a config
+    /// file is changed there instead.
+    Del {
+        /// Overlay port, or a list or range of ports.
+        #[arg(value_name = "PORTS")]
+        ports: String,
+        /// The ports are UDP ports.
+        #[arg(long)]
+        udp: bool,
+    },
+}
+
+/// What `latchet forward` does.
+#[derive(Debug, Subcommand)]
+pub enum ForwardAction {
+    /// Listen on a local socket and forward it into the network.
+    ///
+    /// With a local port the listener is 127.0.0.1:PORT, reachable by every
+    /// local user. With --unix it is a socket file only its owner can use.
+    ///
+    /// The local port may also be a list or range such as 47984,47989,48010 or
+    /// 47998-48000 (at most 64). Then NODE alone reaches the same ports on the
+    /// node, and NODE:PORTS maps them in order to other ports; the counts must
+    /// match. Either every port is forwarded or none is. A list cannot be
+    /// combined with --unix or --via.
+    Add {
+        /// Local loopback port to listen on, or a list or range of ports; with
+        /// --unix, the target NODE:PORT.
+        #[arg(value_name = "LOCAL_PORT")]
+        local_port: String,
+        /// Target inside the network as NODE:PORT, or HOST:PORT with --via; with
+        /// a list of ports, NODE or NODE:PORTS.
+        #[arg(value_name = "NODE:PORT")]
+        target: Option<String>,
+        /// Forward a local Unix stream socket at PATH instead of a loopback port.
+        ///
+        /// The socket file has mode 0600. Not available on Windows.
+        #[arg(long, value_name = "PATH")]
+        unix: Option<PathBuf>,
+        /// Router node that reaches an external target, as NODE.
+        #[arg(long, value_name = "NODE")]
+        via: Option<String>,
+        /// Forward UDP datagrams instead of TCP connections.
+        #[arg(long)]
+        udp: bool,
+    },
+    /// Stop forwards that forward add started.
+    ///
+    /// LOCAL_PORT is the local port the forward listens on, or a list or range
+    /// of ports; with --unix, the socket path is given instead. The forward is
+    /// also removed from the saved set, so it does not come back at the next
+    /// start. A forward declared with --forward or a config file is changed
+    /// there instead.
+    Del {
+        /// Local loopback port, or a list or range of ports.
+        #[arg(value_name = "LOCAL_PORT", required_unless_present = "unix")]
+        local_port: Option<String>,
+        /// Stop the forward on the Unix socket at PATH.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["local_port", "udp"])]
+        unix: Option<PathBuf>,
+        /// The ports are UDP ports.
+        #[arg(long)]
+        udp: bool,
+    },
+}
+
+/// The local daemon administration subcommands.
+#[derive(Debug, Subcommand)]
+pub enum AdminCommand {
+    /// Show UDP drop counters since the node started.
+    Stats,
+}
+
+/// The offline cross-organization subcommands.
+#[derive(Debug, Subcommand)]
+pub enum CrossOrgCommand {
+    /// Generate an authorization key pair; the file holds the private half.
+    Keygen {
+        /// File to write the private key to; the public half is printed.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Sign or co-sign a cross-organization authorization.
+    ///
+    /// The input is the bare body for the first signature, or the object the
+    /// other side signed for the second one. The tool never edits a body.
+    Sign {
+        /// The authorization key's private file, written by keygen.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// The body or partially signed object to sign.
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        /// File to write the signed or co-signed object to.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// Which side is signing; the role's signature slot must be empty.
+        #[arg(long, value_name = "ROLE")]
+        role: String,
+        /// The other side's public key, 64 hex characters in a file.
+        ///
+        /// Needed only when co-signing an object that already carries one
+        /// signature: the existing signature is verified before this side
+        /// signs, so an edited body cannot be co-signed by mistake.
+        #[arg(long, value_name = "FILE")]
+        peer_key: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditCommand {
+    /// Check an exported approval log against the log key.
+    Verify {
+        /// The directory `latchet-server admin audit export --out DIR` wrote.
+        dir: PathBuf,
+        /// Public half of the log key, 64 lowercase hex characters.
+        #[arg(long = "log-key", value_name = "HEX")]
+        log_key: String,
+        /// An earlier checkpoint file to check the append-only property against.
+        #[arg(long, value_name = "FILE")]
+        previous: Option<PathBuf>,
+    },
+}
+
+fn wants_json_before_separator<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for arg in args.into_iter().skip(1) {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
+        }
+    }
+    false
+}
+
+fn version_json() -> Value {
+    json!({
+        "version": naming::PRODUCT_VERSION,
+        "commit": naming::BUILD_COMMIT,
+    })
+}
+
+/// Runs the command line tool and returns its exit code.
+pub fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args_os()
+        .map(|value| value.to_string_lossy().into_owned())
+        .collect();
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
+            if wants_json_before_separator(&args) {
+                print_json(&version_json());
+                return ExitCode::SUCCESS;
+            }
+            let _ = error.print();
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => error.exit(),
+    };
+    init_logging();
+    if matches!(cli.command, Command::Up { .. } | Command::Login { .. }) {
+        // Keep the daemon in a single glibc arena so `malloc_trim` can return
+        // freed transfer slabs instead of leaving them stranded across arenas.
+        sys::malloc::limit_arenas(1);
+    }
+    let json = cli.json;
+    let starting = matches!(cli.command, Command::Up { .. });
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(latchet_core::runtime::worker_threads_from_env(
+            DEFAULT_WORKER_THREADS,
+        ))
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let error = ErrorObject::new(
+                ErrorCode::IoError,
+                format!("The async runtime could not start: {error}."),
+            );
+            print_error(json, &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(cli)) {
+        Ok(code) => code,
+        Err(error) => {
+            print_error(json, &error);
+            if starting && start_cannot_succeed_by_retrying(error.code) {
+                return ExitCode::from(EXIT_WILL_NOT_RETRY);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Exit status of `latchet up` when starting again cannot help (`EX_CONFIG`).
+/// A service manager is told not to restart on it; see the unit files.
+pub const EXIT_WILL_NOT_RETRY: u8 = 78;
+
+/// Start failures that only the person at the machine can fix: no identity and
+/// no join key, or saved state this release cannot use.
+fn start_cannot_succeed_by_retrying(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::JoinSecretRequired | ErrorCode::StateOld | ErrorCode::StateCorrupt
+    )
+}
+
+fn init_logging() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    // Use lightweight target=level parsing rather than EnvFilter so the CLI
+    // does not bundle a regex engine.
+    let targets = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| value.parse::<tracing_subscriber::filter::Targets>().ok())
+        .unwrap_or_else(|| "warn".parse().expect("valid default log filter"));
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .with_target(false),
+        )
+        .with(targets)
+        .try_init();
+}
+
+fn print_error(json: bool, error: &ErrorObject) {
+    if json {
+        println!("{}", error_json(error));
+        return;
+    }
+    eprintln!("error: {}", error.message);
+    if !error.hint.is_empty() {
+        eprintln!("hint: {}", error.hint);
+    }
+    eprintln!("code: {}", error.code);
+    eprintln!("docs: {}", crate::docs_link::url_for_code(error.code));
+}
+
+/// The error object as printed with `--json`. The link is added here and not
+/// on `ErrorObject`, which is also the wire form.
+fn error_json(error: &ErrorObject) -> String {
+    let mut value = serde_json::to_value(error).unwrap_or_else(|_| json!({}));
+    if let Value::Object(map) = &mut value {
+        map.insert(
+            "docs_url".to_owned(),
+            Value::String(crate::docs_link::url_for_code(error.code)),
+        );
+    }
+    value.to_string()
+}
+
+/// Reads a firewall mark written in decimal or with a `0x` prefix.
+fn parse_mark(text: &str) -> Result<u32, String> {
+    let parsed = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    match parsed {
+        Ok(0) | Err(_) => {
+            Err("a mark is a number from 1 to 4294967295, decimal or 0x-prefixed".to_owned())
+        }
+        Ok(mark) => Ok(mark),
+    }
+}
+
+/// Refuses option combinations that cannot work, before anything starts.
+fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
+    let UpArgs {
+        tun,
+        dns,
+        dns_listen,
+        tun_userspace,
+        exit_node,
+        ..
+    } = args;
+    let (tun, tun_userspace) = (*tun, *tun_userspace);
+    if *exit_node && !sys::tun_bridge::exit_available() {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            "--exit-node is only available on Linux and macOS.",
+        )
+        .with_hint(
+            "Start the daemon without --exit-node, or reach the exit node through latchet proxy.",
+        ));
+    }
+    if *exit_node && !tun {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "--exit-node needs --tun: the traffic goes to the exit node through the TUN device.",
+        )
+        .with_hint("Start the daemon with --tun --exit-node."));
+    }
+    let dns_listen = *dns_listen;
+    if tun && !sys::tun_bridge::available() {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            "TUN mode is not available on this platform.",
+        )
+        .with_hint("Start the daemon without --tun, or run TUN mode on Linux or macOS."));
+    }
+    if (dns.is_some() || dns_listen.is_some()) && !tun {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "--dns and --dns-listen need --tun: the answerer works on the packets of the TUN device.",
+        )
+        .with_hint("Start the daemon with --tun --dns, or drop --dns and use the managed hosts block."));
+    }
+    if dns_listen.is_some() && dns.is_none() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "--dns-listen needs --dns: it serves the same answerer on one more address.",
+        )
+        .with_hint("Start the daemon with --tun --dns --dns-listen ADDRESS:PORT."));
+    }
+    if dns_listen.is_some() && tun_userspace {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "--dns-listen is not available together with --tun-userspace.",
+        )
+        .with_hint("Drop --tun-userspace to use the default system-stack mode."));
+    }
+    if let Some(address) = dns_listen {
+        if address.ip().is_unspecified() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "--dns-listen needs one local address, not 0.0.0.0.",
+            )
+            .with_hint("Use the address of the container bridge, for example 172.17.0.1:53."));
+        }
+    }
+    if tun_userspace && !tun {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "--tun-userspace needs --tun: it selects how the TUN device terminates local connections.",
+        )
+        .with_hint("Start the daemon with --tun --tun-userspace, or drop --tun-userspace to use the default system-stack mode."));
+    }
+
+    Ok(())
+}
+
+/// Starts the daemon and keeps it in the foreground.
+pub(crate) async fn start_up(
+    args: UpArgs,
+    state_dir: PathBuf,
+    join: Option<String>,
+    json: bool,
+) -> Result<ExitCode, ErrorObject> {
+    let UpArgs {
+        name,
+        tun,
+        dns,
+        dns_listen,
+        local_proxy,
+        tun_userspace,
+        ephemeral,
+        gateway,
+        router,
+        cross_org_dir,
+        bypass_mark,
+        exit_node,
+        join_file,
+        config,
+        expose,
+        forward,
+        state_secret,
+        state_secret_namespace,
+    } = args;
+    let router_env = std::env::var("LATCHET_ROUTER").ok();
+    let static_config =
+        crate::config::parse_static_config(&expose, &forward, router, router_env.as_deref())?;
+    daemon::up(&daemon::UpOptions {
+        join,
+        join_file,
+        name,
+        tun,
+        dns: dns.is_some(),
+        dns_resolv_conf: dns == Some(DnsMode::ResolvConf),
+        dns_listen,
+        local_proxy,
+        tun_userspace,
+        ephemeral,
+        state_dir,
+        json,
+        gateway,
+        router,
+        cross_org_dir,
+        bypass_mark,
+        exit_node,
+        config_file: config,
+        static_config,
+        state_secret,
+        state_secret_namespace,
+    })
+    .await?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
+    let state_dir = match &cli.command {
+        Command::Up { .. } | Command::Login { .. } => resolve_state_dir(cli.state_dir.as_deref())?,
+        Command::Doctor { .. } => {
+            resolve_client_state_dir(cli.state_dir.as_deref(), cli.join.is_none())?
+        }
+        _ => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
+    };
+    let join = cli.join.clone();
+    let json = cli.json;
+    match cli.command {
+        Command::Up { args } => {
+            check_up_args(&args)?;
+            start_up(args, state_dir, join, json).await
+        }
+        Command::Login {
+            server,
+            no_browser,
+            env_file,
+            args,
+        } => {
+            check_up_args(&args)?;
+            login_command(&server, no_browser, env_file, args, state_dir, join, json).await
+        }
+        Command::Status { live, ready } => {
+            let status: StatusView =
+                protocol::call_typed_once(&state_dir, Method::Status, json!({})).await?;
+            if live {
+                let ok = status.control.state != "failed" && status.control.state != "stopped";
+                if json {
+                    print_json(&status);
+                } else if ok {
+                    println!("live ({})", status.control.state);
+                } else {
+                    eprintln!("not live ({})", status.control.state);
+                }
+                return Ok(if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            if ready {
+                let ok = status.control.is_registered() && status.map_version > 0;
+                if json {
+                    print_json(&status);
+                } else if ok {
+                    println!("ready (map version {})", status.map_version);
+                } else {
+                    eprintln!(
+                        "not ready ({}, map version {})",
+                        status.control.state, status.map_version
+                    );
+                }
+                return Ok(if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            print_status(json, &status);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Peers => {
+            let peers: Vec<PeerView> =
+                protocol::call_typed_once(&state_dir, Method::Peers, json!({})).await?;
+            print_peers(json, &peers);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Services => {
+            let services: ServicesView =
+                protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
+            print_services(json, &services);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Expose { action: None } => {
+            let services: ServicesView =
+                protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
+            print_expose_list(json, &services);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Forward { action: None } => {
+            let services: ServicesView =
+                protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
+            print_forward_list(json, &services);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Expose {
+            action:
+                Some(ExposeAction::Add {
+                    ports,
+                    as_port,
+                    target,
+                    udp,
+                    proxy_protocol,
+                }),
+        } => {
+            if udp && proxy_protocol {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "--proxy-protocol needs a TCP port: a UDP datagram has no connection to carry a header on.",
+                )
+                .with_hint("Drop --udp to publish the TCP service with the header, or drop --proxy-protocol."));
+            }
+            if is_port_list(&ports) {
+                let ports = parse_port_list(&ports)?;
+                let params =
+                    expose_many_params(&ports, as_port, target.as_deref(), udp, proxy_protocol)?;
+                let views: Vec<ExposeView> =
+                    protocol::call_typed_once(&state_dir, Method::ExposePorts, params).await?;
+                print_expose_many(json, &views);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let port = parse_port_list(&ports)?[0];
+            let mut params = json!({
+                "port": port,
+                "as_port": as_port,
+                "target": target,
+                "proto": if udp { "udp" } else { "tcp" },
+            });
+            // Only sent when asked for, so a daemon without the option never has
+            // to understand the member.
+            if proxy_protocol {
+                params["proxy_protocol"] = json!(true);
+            }
+            let view: ExposeView =
+                protocol::call_typed_once(&state_dir, Method::Expose, params).await?;
+            print_expose(json, &view);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Forward {
+            action:
+                Some(ForwardAction::Add {
+                    local_port,
+                    target,
+                    unix,
+                    via,
+                    udp,
+                }),
+        } => {
+            let plan = forward_plan(
+                &local_port,
+                target.as_deref(),
+                unix.as_deref(),
+                via.as_deref(),
+                udp,
+            )?;
+            if let ForwardPlan::Many { node, pairs, udp } = plan {
+                let ports: Vec<Value> = pairs
+                    .iter()
+                    .map(|(local, remote)| json!({ "local": local, "remote": remote }))
+                    .collect();
+                let views: Vec<ForwardView> = protocol::call_typed_once(
+                    &state_dir,
+                    Method::ForwardPorts,
+                    json!({ "node": node, "ports": ports, "udp": udp }),
+                )
+                .await?;
+                print_forward_many(json, &views);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let view: ForwardView = match plan {
+                ForwardPlan::Many { .. } => unreachable!("a port list is handled above"),
+                ForwardPlan::Tcp {
+                    local_port,
+                    node,
+                    port,
+                } => {
+                    protocol::call_typed_once(
+                        &state_dir,
+                        Method::Forward,
+                        json!({ "local_port": local_port, "node": node, "port": port }),
+                    )
+                    .await?
+                }
+                ForwardPlan::Udp {
+                    local_port,
+                    node,
+                    port,
+                } => protocol::call_typed_once(
+                    &state_dir,
+                    Method::Forward,
+                    json!({ "local_port": local_port, "node": node, "port": port, "udp": true }),
+                )
+                .await?,
+                ForwardPlan::Via {
+                    local_port,
+                    node,
+                    host,
+                    port,
+                } => {
+                    protocol::call_typed_once(
+                        &state_dir,
+                        Method::ForwardVia,
+                        json!({
+                            "local_port": local_port,
+                            "node": node,
+                            "host": host,
+                            "port": port,
+                        }),
+                    )
+                    .await?
+                }
+                ForwardPlan::Unix { path, node, port } => {
+                    let path = absolute_forward_path(&path)?;
+                    protocol::call_typed_once(
+                        &state_dir,
+                        Method::Forward,
+                        json!({ "unix": path, "node": node, "port": port }),
+                    )
+                    .await?
+                }
+            };
+            print_forward(json, &view);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Expose {
+            action: Some(ExposeAction::Del { ports, udp }),
+        } => {
+            let ports = parse_port_list(&ports)?;
+            let views: Vec<ExposeView> = protocol::call_typed_once(
+                &state_dir,
+                Method::Unexpose,
+                json!({ "ports": ports, "udp": udp }),
+            )
+            .await?;
+            if json {
+                print_json(&views);
+            } else if views.is_empty() {
+                println!("removed    the saved entry; nothing was running for it");
+            } else {
+                for view in &views {
+                    println!(
+                        "stopped    {}:{} -> {}",
+                        view.proto, view.overlay_port, view.local
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Forward {
+            action:
+                Some(ForwardAction::Del {
+                    local_port,
+                    unix,
+                    udp,
+                }),
+        } => {
+            let params = match (&local_port, &unix) {
+                (_, Some(path)) => json!({ "unix": absolute_forward_path(path)? }),
+                (Some(ports), None) => {
+                    json!({ "ports": parse_port_list(ports)?, "udp": udp })
+                }
+                (None, None) => unreachable!("clap requires a port or --unix"),
+            };
+            let views: Vec<ForwardView> =
+                protocol::call_typed_once(&state_dir, Method::Unforward, params).await?;
+            if json {
+                print_json(&views);
+            } else if views.is_empty() {
+                println!("removed    the saved entry; nothing was running for it");
+            } else {
+                for view in &views {
+                    println!("stopped    {} -> {}:{}", view.local, view.node, view.port);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Routes => {
+            let routes: Vec<RouteView> =
+                protocol::call_typed_once(&state_dir, Method::Routes, json!({})).await?;
+            print_routes(json, &routes);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
+        Command::LocalProxy { env: true } => {
+            let view: LocalProxyView =
+                protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
+            let vars = crate::local_proxy::env_vars(&view).ok_or_else(|| {
+                ErrorObject::new(ErrorCode::NotFound, "The local proxy is off.")
+                    .with_hint("Turn it on with latchet set local-proxy on.")
+            })?;
+            if json {
+                print_json(&json!({ "env": vars }));
+            } else {
+                print!(
+                    "{}",
+                    crate::local_proxy::render_env(
+                        &vars,
+                        crate::sys::proxy_detect::powershell_default()
+                    )
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::LocalProxy { env: false } => {
+            let view: LocalProxyView =
+                protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
+            let own_tun =
+                protocol::call_typed_once::<StatusView>(&state_dir, Method::Status, json!({}))
+                    .await
+                    .ok()
+                    .and_then(|status| status.tun.map(|tun| tun.device));
+            let detect_view = view.clone();
+            let detected = tokio::task::spawn_blocking(move || {
+                crate::local_proxy::detect(&detect_view, own_tun.as_deref())
+            })
+            .await
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::Internal,
+                    format!("The detection did not finish: {error}."),
+                )
+            })?;
+            let report = crate::local_proxy::report(view, detected);
+            if json {
+                print_json(&report);
+            } else {
+                crate::local_proxy::print(&report);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Proxy { new } => {
+            let view: ProxyView =
+                protocol::call_typed_once(&state_dir, Method::Proxy, json!({ "new": new })).await?;
+            print_proxy(json, &view);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Ping { node } => {
+            let view: PingView =
+                protocol::call_typed_once(&state_dir, Method::Ping, json!({ "node": node }))
+                    .await?;
+            print_ping(json, &view);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Down { logout } => {
+            let params = if logout {
+                json!({ "logout": true })
+            } else {
+                json!({})
+            };
+            let result = protocol::call_once(&state_dir, Method::Down, params).await;
+            let removed = match result {
+                Ok(_) => false,
+                Err(error) if logout && error.code == ErrorCode::NotFound => true,
+                Err(error) if logout && error.code == ErrorCode::NotRunning => {
+                    // The daemon is gone; the saved identity can still log out.
+                    let outcome = latchet_core::control::logout_saved(&StateLocation::directory(
+                        state_dir.clone(),
+                    ))
+                    .await?;
+                    match outcome {
+                        latchet_core::control::SavedLogout::Nothing => {
+                            if json {
+                                println!("{}", json!({ "stopped": true, "logged_out": false }));
+                            } else {
+                                println!("no saved registration");
+                            }
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                        latchet_core::control::SavedLogout::LoggedOut => false,
+                        latchet_core::control::SavedLogout::Removed => true,
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            if json {
+                let mut value = json!({ "stopped": true });
+                if removed {
+                    value["removed"] = json!(true);
+                }
+                println!("{value}");
+            } else if removed {
+                println!("node already removed on server; local registration cleared");
+            } else {
+                println!("daemon stopped");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Admin {
+            command: AdminCommand::Stats,
+        } => {
+            let stats: NodeStats =
+                protocol::call_typed_once(&state_dir, Method::Stats, json!({})).await?;
+            if json {
+                print_json(&stats);
+            } else {
+                println!("UDP datagrams dropped");
+                println!("  Reassembly timed out: {}", stats.udp_reassembly_timeout);
+                println!("  Reassembly limit reached: {}", stats.udp_reassembly_limit);
+                println!("  Invalid fragments: {}", stats.udp_invalid_fragment);
+                println!("  Send failed: {}", stats.udp_send_dropped);
+                println!("  Delivery failed: {}", stats.udp_receive_dropped);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Events { follow, count } => {
+            events(&state_dir, follow, count, json).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Doctor { connect, report } => {
+            let targets = parse_connects(&connect)?;
+            let ok = doctor(
+                &state_dir,
+                join.as_deref(),
+                json,
+                targets,
+                report.as_deref(),
+            )
+            .await?;
+            Ok(if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
+        Command::Audit { command } => match command {
+            AuditCommand::Verify {
+                dir,
+                log_key,
+                previous,
+            } => {
+                let report = crate::audit::verify(&dir, &log_key, previous.as_deref())?;
+                let hex_of = |bytes: &[u8]| -> String {
+                    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+                };
+                if json {
+                    let mut value = serde_json::json!({
+                        "ok": true,
+                        "origin": report.origin,
+                        "size": report.size,
+                        "root": hex_of(&report.root),
+                    });
+                    if let Some(older) = &report.previous {
+                        value["previous"] = serde_json::json!({
+                            "size": older.size,
+                            "root": hex_of(&older.root),
+                            "consistent": true,
+                        });
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
+                    );
+                } else {
+                    println!("verified {} approval log entries", report.size);
+                    println!("origin: {}", report.origin);
+                    println!("root: {}", hex_of(&report.root));
+                    if let Some(older) = &report.previous {
+                        println!(
+                            "previous checkpoint: {} entries, consistent with this log",
+                            older.size
+                        );
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::CrossOrg { command } => match command {
+            CrossOrgCommand::Keygen { out } => {
+                let public = crate::cross_org::keygen(&out)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "out": out.to_string_lossy(),
+                            "public_key": public,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                    );
+                } else {
+                    println!("wrote {} (mode 0600)", out.display());
+                    println!("public key: {}", public);
+                    println!(
+                        "exchange this public key with the other side and pin it on the connector."
+                    );
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            CrossOrgCommand::Sign {
+                key,
+                input,
+                out,
+                role,
+                peer_key,
+            } => {
+                let role = parse_role(&role)?;
+                let report = crate::cross_org::sign(&key, &input, &out, role, peer_key.as_deref())?;
+                let id = report
+                    .authorization_id
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "out": out.to_string_lossy(),
+                            "authorization_id": id,
+                            "version": report.version,
+                            "signed_by": report.signed_by.as_str(),
+                            "complete": report.complete,
+                        }))
+                        .unwrap_or_else(|_| "{}".to_owned())
+                    );
+                } else {
+                    println!(
+                        "signed by {} -> {}",
+                        report.signed_by.as_str(),
+                        out.display()
+                    );
+                    println!("authorization id: {}", id);
+                    println!("version: {}", report.version);
+                    if report.complete {
+                        println!("both signatures are in place; the object can be recorded and deployed.");
+                    } else {
+                        println!("one signature is missing; send this file to the other side.");
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+    }
+}
+
+/// Parses the --role value.
+fn parse_role(text: &str) -> Result<latchet_proto::cross_org::Role, ErrorObject> {
+    latchet_proto::cross_org::Role::parse(text).ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("--role must be customer or vendor, not {text}."),
+        )
+        .with_hint("The customer signs first; the vendor co-signs the same bytes.")
+    })
+}
+
+fn resolve_state_dir(given: Option<&Path>) -> Result<PathBuf, ErrorObject> {
+    if let Some(path) = given {
+        return Ok(path.to_path_buf());
+    }
+    sys::state_dir::default_state_dir().ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "No state directory was given and this platform defines no default one.",
+        )
+        .with_hint("Pass --state-dir DIRECTORY.")
+    })
+}
+
+fn resolve_client_state_dir(
+    given: Option<&Path>,
+    allow_permission_denied_fallback: bool,
+) -> Result<PathBuf, ErrorObject> {
+    sys::state_dir::resolve_client_state_dir(given, allow_permission_denied_fallback).ok_or_else(
+        || {
+            ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "No state directory was given and this platform defines no default one.",
+            )
+            .with_hint("Pass --state-dir DIRECTORY.")
+        },
+    )
+}
+
+// --- events -----------------------------------------------------------------
+
+async fn events(
+    state_dir: &Path,
+    follow: bool,
+    count: Option<u32>,
+    json: bool,
+) -> Result<(), ErrorObject> {
+    let count = count.unwrap_or(EVENTS_DEFAULT).clamp(1, EVENTS_MAX);
+    if !follow {
+        let view: EventsView =
+            protocol::call_typed_once(state_dir, Method::Events, json!({ "limit": count })).await?;
+        print_events(json, &view.events);
+        return Ok(());
+    }
+    let mut last = 0u64;
+    let mut first = true;
+    loop {
+        let view: EventsView = protocol::call_typed_once(
+            state_dir,
+            Method::Events,
+            if first {
+                json!({ "limit": count })
+            } else {
+                json!({ "after": last, "limit": EVENTS_MAX })
+            },
+        )
+        .await?;
+        last = view.last_seq;
+        // A follow that finds nothing new must not repeat an empty notice; in
+        // JSON mode it prints nothing at all until an event arrives.
+        if !view.events.is_empty() || (first && !json) {
+            print_events(json, &view.events);
+        }
+        first = false;
+        tokio::select! {
+            _ = sys::signal::shutdown() => return Ok(()),
+            _ = tokio::time::sleep(FOLLOW_INTERVAL) => {}
+        }
+    }
+}
+
+// --- doctor -----------------------------------------------------------------
+
+struct DoctorOutcome {
+    report: doctor::Report,
+    snapshot: DoctorSnapshot,
+    events: Vec<EventView>,
+}
+
+async fn doctor(
+    state_dir: &Path,
+    join: Option<&str>,
+    json: bool,
+    targets: Vec<(String, u16)>,
+    report_path: Option<&Path>,
+) -> Result<bool, ErrorObject> {
+    let mut outcome = collect_doctor(state_dir, join, targets).await?;
+    append_proxy_checks(state_dir, &mut outcome).await;
+    emit_doctor_output(json, report_path, &outcome)?;
+    Ok(outcome.report.ok)
+}
+
+/// Adds the checks about the local proxy and other programs' proxies.
+///
+/// They read this machine's own settings, so they run in the doctor process and
+/// not in the daemon, which may run as another user.
+async fn append_proxy_checks(state_dir: &Path, outcome: &mut DoctorOutcome) {
+    let view = if outcome.report.mode == "daemon" {
+        protocol::call_typed_once::<LocalProxyView>(state_dir, Method::LocalProxy, json!({}))
+            .await
+            .unwrap_or_default()
+    } else {
+        LocalProxyView::default()
+    };
+    let own_tun = outcome
+        .snapshot
+        .status
+        .tun
+        .as_ref()
+        .map(|tun| tun.device.clone());
+    let listening = match (view.enabled, view.address.as_deref()) {
+        (true, Some(address)) => Some(crate::local_proxy::probe(address).await),
+        _ => None,
+    };
+    let detect_view = view.clone();
+    let Ok(detected) = tokio::task::spawn_blocking(move || {
+        crate::local_proxy::detect(&detect_view, own_tun.as_deref())
+    })
+    .await
+    else {
+        return;
+    };
+    outcome
+        .report
+        .checks
+        .extend(crate::local_proxy::checks(&view, &detected, listening));
+    outcome.report.ok = outcome
+        .report
+        .checks
+        .iter()
+        .all(|check| check.verdict != Verdict::Fail);
+}
+
+async fn collect_doctor(
+    state_dir: &Path,
+    join: Option<&str>,
+    targets: Vec<(String, u16)>,
+) -> Result<DoctorOutcome, ErrorObject> {
+    match protocol::Client::connect(state_dir).await {
+        Ok(_) => {
+            let snapshot: DoctorSnapshot =
+                protocol::call_typed_once(state_dir, Method::Doctor, json!({})).await?;
+            let events = protocol::call_typed_once::<EventsView>(
+                state_dir,
+                Method::Events,
+                json!({"count": doctor::MAX_DIAGNOSTIC_EVENTS}),
+            )
+            .await
+            .map(|view| view.events)
+            .unwrap_or_default();
+            let token = if snapshot.status.control.is_registered() {
+                TokenState::NotNeeded
+            } else if join.is_some() {
+                TokenState::Unverified
+            } else {
+                TokenState::Missing
+            };
+            let prober = doctor::DaemonProber::new(state_dir);
+            let report = doctor::report(
+                Inputs {
+                    mode: String::from("daemon"),
+                    snapshot: snapshot.clone(),
+                    token,
+                    targets,
+                },
+                &prober,
+            )
+            .await;
+            return Ok(DoctorOutcome {
+                report,
+                snapshot,
+                events,
+            });
+        }
+        Err(error) if error.code == ErrorCode::PermissionDenied => return Err(error),
+        Err(_) => {
+            // An installed system service whose daemon is stopped must report
+            // that real state instead of quietly spinning up a throwaway node.
+            if join.is_none()
+                && sys::state_dir::system_state_dir().as_deref() == Some(state_dir)
+                && sys::state_dir::has_saved_state(state_dir)
+            {
+                return Err(ErrorObject::new(
+                    ErrorCode::NotRunning,
+                    format!(
+                        "The system daemon at {} is installed but not running.",
+                        state_dir.display()
+                    ),
+                )
+                .with_hint(sys::state_dir::system_stopped_hint()));
+            }
+        }
+    }
+    standalone_doctor(state_dir, join, targets).await
+}
+
+async fn standalone_doctor(
+    state_dir: &Path,
+    join: Option<&str>,
+    targets: Vec<(String, u16)>,
+) -> Result<DoctorOutcome, ErrorObject> {
+    let directory = StateLocation::directory(state_dir.to_path_buf());
+    let saved = match state::load(&directory) {
+        Ok(saved) => saved,
+        Err(error) => {
+            let snapshot = failure_snapshot(state_dir, &error);
+            let report = doctor::report(
+                Inputs {
+                    mode: String::from("standalone"),
+                    snapshot: snapshot.clone(),
+                    token: if join.is_some() {
+                        TokenState::Unverified
+                    } else {
+                        TokenState::Missing
+                    },
+                    targets,
+                },
+                &NoProber,
+            )
+            .await
+            .with_standalone_context(false);
+            return Ok(DoctorOutcome {
+                report,
+                snapshot,
+                events: Vec::new(),
+            });
+        }
+    };
+    let temporary_node = saved.is_none();
+    let token = match join {
+        Some(text) => match JoinCredential::parse(text) {
+            Ok(JoinCredential::Token(token)) => Some(*token),
+            // A short key is only resolved when it is needed; a registered node
+            // reconnects from its state and never fetches the document.
+            Ok(JoinCredential::Short(_)) if saved.is_some() => None,
+            Ok(JoinCredential::Short(key)) => {
+                let proxy = latchet_core::proxy::ProxySettings::from_environment(None, None)
+                    .ok()
+                    .flatten();
+                match latchet_core::discovery::resolve(&key, proxy.as_ref()).await {
+                    Ok(token) => Some(token),
+                    Err(error) => {
+                        let snapshot = failure_snapshot(state_dir, &error);
+                        let report = doctor::report(
+                            Inputs {
+                                mode: String::from("standalone"),
+                                snapshot: snapshot.clone(),
+                                token: TokenState::Rejected {
+                                    code: error.code.as_str().to_owned(),
+                                    message: error.message.clone(),
+                                },
+                                targets,
+                            },
+                            &NoProber,
+                        )
+                        .await
+                        .with_standalone_context(temporary_node);
+                        return Ok(DoctorOutcome {
+                            report,
+                            snapshot,
+                            events: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Err(_) => {
+                let error = ErrorObject::from_code(ErrorCode::InvalidJoinToken);
+                let snapshot = failure_snapshot(state_dir, &error);
+                let report = doctor::report(
+                    Inputs {
+                        mode: String::from("standalone"),
+                        snapshot: snapshot.clone(),
+                        token: TokenState::Invalid,
+                        targets,
+                    },
+                    &NoProber,
+                )
+                .await
+                .with_standalone_context(temporary_node);
+                return Ok(DoctorOutcome {
+                    report,
+                    snapshot,
+                    events: Vec::new(),
+                });
+            }
+        },
+        None => None,
+    };
+    let mut token_state = if saved.is_some() {
+        TokenState::NotNeeded
+    } else if token.is_some() {
+        TokenState::Valid
+    } else {
+        TokenState::Missing
+    };
+    let endpoint = match (&saved, &token) {
+        (Some(saved), _) => Some(saved.control.clone()),
+        (None, Some(token)) => Some(format!(
+            "{}:{}",
+            token.endpoint().host(),
+            token.endpoint().port()
+        )),
+        (None, None) => None,
+    };
+    let Some(endpoint) = endpoint else {
+        let snapshot = failure_snapshot(
+            state_dir,
+            &ErrorObject::from_code(ErrorCode::JoinSecretRequired),
+        );
+        let report = doctor::report(
+            Inputs {
+                mode: String::from("standalone"),
+                snapshot: snapshot.clone(),
+                token: token_state,
+                targets,
+            },
+            &NoProber,
+        )
+        .await
+        .with_standalone_context(temporary_node);
+        return Ok(DoctorOutcome {
+            report,
+            snapshot,
+            events: Vec::new(),
+        });
+    };
+    if !control_reachable(&endpoint).await {
+        let error = ErrorObject::new(
+            ErrorCode::ControlUnavailable,
+            format!("The control plane at {endpoint} did not accept a TCP connection."),
+        );
+        if token_state == TokenState::Valid {
+            token_state = TokenState::Unverified;
+        }
+        let snapshot = failure_snapshot(state_dir, &error);
+        let report = doctor::report(
+            Inputs {
+                mode: String::from("standalone"),
+                snapshot: snapshot.clone(),
+                token: token_state,
+                targets,
+            },
+            &NoProber,
+        )
+        .await
+        .with_standalone_context(temporary_node);
+        return Ok(DoctorOutcome {
+            report,
+            snapshot,
+            events: Vec::new(),
+        });
+    }
+    let location = if saved.is_some() {
+        directory
+    } else {
+        let Some(token) = token.clone() else {
+            let snapshot = failure_snapshot(
+                state_dir,
+                &ErrorObject::from_code(ErrorCode::JoinSecretRequired),
+            );
+            let report = doctor::report(
+                Inputs {
+                    mode: String::from("standalone"),
+                    snapshot: snapshot.clone(),
+                    token: TokenState::Missing,
+                    targets,
+                },
+                &NoProber,
+            )
+            .await
+            .with_standalone_context(temporary_node);
+            return Ok(DoctorOutcome {
+                report,
+                snapshot,
+                events: Vec::new(),
+            });
+        };
+        let _ = token;
+        StateLocation::memory()
+    };
+    let mut config = NodeConfig::new(location);
+    if saved.is_none() {
+        if let Some(token) = &token {
+            config = config.with_token(token.clone());
+        }
+    }
+    let started = tokio::time::timeout(DOCTOR_NODE_TIMEOUT, Node::start(config)).await;
+    let node = match started {
+        Ok(Ok(node)) => node,
+        Ok(Err(error)) => {
+            token_state = classify_start_failure(token_state, token.is_some(), &error);
+            let snapshot = failure_snapshot(state_dir, &error);
+            let report = doctor::report(
+                Inputs {
+                    mode: String::from("standalone"),
+                    snapshot: snapshot.clone(),
+                    token: token_state,
+                    targets,
+                },
+                &NoProber,
+            )
+            .await
+            .with_standalone_context(temporary_node);
+            return Ok(DoctorOutcome {
+                report,
+                snapshot,
+                events: Vec::new(),
+            });
+        }
+        Err(_) => {
+            let error = ErrorObject::new(
+                ErrorCode::Timeout,
+                format!(
+                    "The node did not register within {} seconds.",
+                    DOCTOR_NODE_TIMEOUT.as_secs()
+                ),
+            );
+            let snapshot = failure_snapshot(state_dir, &error);
+            let report = doctor::report(
+                Inputs {
+                    mode: String::from("standalone"),
+                    snapshot: snapshot.clone(),
+                    token: if token.is_some() {
+                        TokenState::Unverified
+                    } else {
+                        token_state.clone()
+                    },
+                    targets,
+                },
+                &NoProber,
+            )
+            .await
+            .with_standalone_context(temporary_node);
+            return Ok(DoctorOutcome {
+                report,
+                snapshot,
+                events: Vec::new(),
+            });
+        }
+    };
+    let (report, snapshot) =
+        doctor::node_report_with_snapshot(&node, "standalone", state_dir, token_state, targets)
+            .await;
+    let report = report.with_standalone_context(temporary_node);
+    let _ = node.shutdown().await;
+    Ok(DoctorOutcome {
+        report,
+        snapshot,
+        events: Vec::new(),
+    })
+}
+
+fn emit_doctor_output(
+    json: bool,
+    report_path: Option<&Path>,
+    outcome: &DoctorOutcome,
+) -> Result<(), ErrorObject> {
+    let Some(path) = report_path else {
+        print_report(json, &outcome.report);
+        return Ok(());
+    };
+    let diagnostic =
+        DiagnosticReport::from_doctor(&outcome.report, &outcome.snapshot, &outcome.events);
+    let rendered = diagnostic.render_json().map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::Internal,
+            format!("The diagnostic report could not be formatted: {error}."),
+        )
+    })?;
+    if !json {
+        if let Some(notice) = &outcome.report.notice {
+            println!("Note: {notice}");
+        }
+        // Show the exact redacted content before saving so the user can inspect
+        // everything that would be shared.
+        println!("--- Diagnostic report (nothing is sent automatically) ---");
+        print!("{rendered}");
+        println!("--- End of diagnostic report ---");
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "Could not create directory {} for the diagnostic report: {error}.",
+                        parent.display()
+                    ),
+                )
+            })?;
+        }
+    }
+    std::fs::write(path, rendered.as_bytes()).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!(
+                "Could not write diagnostic report to {}: {error}.",
+                path.display()
+            ),
+        )
+    })?;
+    if json {
+        let written: DiagnosticReport = serde_json::from_str(&rendered).unwrap_or(diagnostic);
+        print_json(&json!({
+            "ok": outcome.report.ok,
+            "report_path": path.display().to_string(),
+            "bytes": rendered.len(),
+            "report": written,
+        }));
+    } else {
+        println!(
+            "Saved diagnostic report to {} ({} bytes).",
+            path.display(),
+            rendered.len()
+        );
+    }
+    Ok(())
+}
+
+fn classify_start_failure(state: TokenState, used_token: bool, error: &ErrorObject) -> TokenState {
+    if !used_token {
+        return state;
+    }
+    match error.code {
+        ErrorCode::JoinSecretRequired
+        | ErrorCode::JoinSecretInvalid
+        | ErrorCode::JoinSecretExpired
+        | ErrorCode::JoinSecretRevoked
+        | ErrorCode::JoinSecretExhausted
+        | ErrorCode::NodeExpired
+        | ErrorCode::NodeRemoved => TokenState::Rejected {
+            code: error.code.as_str().to_owned(),
+            message: error.message.clone(),
+        },
+        _ => TokenState::Unverified,
+    }
+}
+
+/// Whether the control endpoint can be reached, through the configured proxy
+/// when one applies.
+///
+/// A host that may only leave through an HTTP CONNECT or SOCKS5 proxy cannot be
+/// checked with a direct dial: it would always fail and hide the proxy diagnosis
+/// that the doctor performs afterwards.
+async fn control_reachable(endpoint: &str) -> bool {
+    let Some((host, port)) = split_endpoint(endpoint) else {
+        return false;
+    };
+    let Ok(target) = latchet_core::proxy::TargetAddr::new(host, port) else {
+        return false;
+    };
+    let proxy = latchet_core::proxy::ProxySettings::from_environment(None, None)
+        .ok()
+        .flatten();
+    match proxy {
+        Some(proxy) if proxy.uses_proxy_for(&target) => matches!(
+            tokio::time::timeout(
+                DOCTOR_TCP_TIMEOUT,
+                proxy.connect(&target, DOCTOR_TCP_TIMEOUT)
+            )
+            .await,
+            Ok(Ok(_))
+        ),
+        _ => matches!(
+            tokio::time::timeout(DOCTOR_TCP_TIMEOUT, tokio::net::TcpStream::connect(endpoint))
+                .await,
+            Ok(Ok(_))
+        ),
+    }
+}
+
+/// Splits a control endpoint into a host and a port, accepting IPv4, IPv6 in
+/// brackets and names.
+fn split_endpoint(endpoint: &str) -> Option<(String, u16)> {
+    if let Some(rest) = endpoint.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        Some((host.to_owned(), tail.strip_prefix(':')?.parse().ok()?))
+    } else {
+        let (host, port) = endpoint.rsplit_once(':')?;
+        Some((host.to_owned(), port.parse().ok()?))
+    }
+}
+
+fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
+    DoctorSnapshot {
+        status: StatusView {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            commit: Some(naming::BUILD_COMMIT.to_owned()),
+            node: String::new(),
+            name: None,
+            ip: None,
+            ip6: None,
+            network: None,
+            control: ControlView {
+                state: String::from("failed"),
+                attempt: None,
+                delay_ms: None,
+                code: Some(error.code.as_str().to_owned()),
+                error: Some(error.clone()),
+            },
+            control_kx: None,
+            ready: false,
+            map_version: 0,
+            router: false,
+            routes_waiting: Vec::new(),
+            peers: 0,
+            published: 0,
+            state_dir: state_dir.display().to_string(),
+            socket: String::new(),
+            started_unix: 0,
+            tun: None,
+            saved: Default::default(),
+            settings: None,
+        },
+        self_node: None,
+        relays: Vec::new(),
+        peers: Vec::new(),
+        expose: Vec::new(),
+        forward: Vec::new(),
+        proxy: None,
+        routes: Vec::new(),
+        router: false,
+        routes_in: Vec::new(),
+        icmp_support: None,
+        tun_check: None,
+        names: Vec::new(),
+    }
+}
+
+/// A prober for checks that never get to dial anything.
+struct NoProber;
+
+impl doctor::Prober for NoProber {
+    fn dial(&self, _node: &str, _port: u16, _proto: &str) -> doctor::ProberFuture {
+        Box::pin(async move { Err(ErrorObject::from_code(ErrorCode::NotRunning)) })
+    }
+}
+
+fn parse_connects(values: &[String]) -> Result<Vec<(String, u16)>, ErrorObject> {
+    values
+        .iter()
+        .map(|value| parse_target(value))
+        .collect::<Result<Vec<_>, _>>()
+}
+
+/// What one `latchet forward` invocation asks the daemon to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForwardPlan {
+    /// Several loopback ports that reach ports of one member of the network.
+    Many {
+        /// Member to reach.
+        node: String,
+        /// Local port and the port it reaches on the member, in order.
+        pairs: Vec<(u16, u16)>,
+        /// Forward UDP datagrams instead of TCP connections.
+        udp: bool,
+    },
+    /// A loopback TCP port that reaches a member of the network.
+    Tcp {
+        /// Local loopback port to listen on.
+        local_port: u16,
+        /// Member to reach.
+        node: String,
+        /// Port on the member.
+        port: u16,
+    },
+    /// A loopback UDP port that reaches a member of the network.
+    Udp {
+        /// Local loopback port to listen on.
+        local_port: u16,
+        /// Member to reach.
+        node: String,
+        /// Port on the member.
+        port: u16,
+    },
+    /// A loopback TCP port that reaches an off-network target through a router.
+    Via {
+        /// Local loopback port to listen on.
+        local_port: u16,
+        /// Router node.
+        node: String,
+        /// Off-network target.
+        host: String,
+        /// Port on the target.
+        port: u16,
+    },
+    /// A local Unix stream socket that reaches a member of the network.
+    Unix {
+        /// Path of the socket to create.
+        path: PathBuf,
+        /// Member to reach.
+        node: String,
+        /// Port on the member.
+        port: u16,
+    },
+}
+
+/// Reads the two positional forms of `latchet forward`.
+///
+/// The loopback form is `LOCAL_PORT NODE:PORT`. The Unix form is
+/// `--unix PATH NODE:PORT`, which has only one positional; the combinations
+/// that cannot mean one forward are refused with a hint instead of being
+/// guessed at.
+fn forward_plan(
+    first: &str,
+    second: Option<&str>,
+    unix: Option<&Path>,
+    via: Option<&str>,
+    udp: bool,
+) -> Result<ForwardPlan, ErrorObject> {
+    if udp && (unix.is_some() || via.is_some()) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "--udp cannot be combined with --unix or --via.",
+        )
+        .with_hint("Use latchet forward add LOCAL_PORT NODE:PORT --udp, or drop --udp."));
+    }
+    if unix.is_none() && is_port_list(first) {
+        if via.is_some() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "A list of ports cannot be combined with --via.",
+            )
+            .with_hint("Forward the ports one command at a time to use --via."));
+        }
+        return forward_many_plan(first, second, udp);
+    }
+    match unix {
+        Some(path) => {
+            if let Some(extra) = second {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "A Unix forward takes one target, but \"{first}\" and \"{extra}\" were both given."
+                    ),
+                )
+                .with_hint("Write it as: latchet forward add --unix PATH NODE:PORT."));
+            }
+            if via.is_some() {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "--unix forwards into the network and cannot be combined with --via, which reaches a target outside the network through a router.",
+                )
+                .with_hint("Drop --via, or forward a loopback TCP port instead."));
+            }
+            let (node, port) = parse_target(first)?;
+            Ok(ForwardPlan::Unix {
+                path: path.to_path_buf(),
+                node,
+                port,
+            })
+        }
+        None => {
+            let Some(target) = second else {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "The forward target is missing.",
+                )
+                .with_hint(
+                    "Write it as latchet forward add LOCAL_PORT NODE:PORT, or latchet forward add --unix PATH NODE:PORT.",
+                ));
+            };
+            let local_port: u16 = first.parse().map_err(|_| {
+                ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("\"{first}\" is not a local port number."),
+                )
+                .with_hint(
+                    "Write the local port first, as in: latchet forward add 15432 NODE:PORT.",
+                )
+            })?;
+            if local_port == 0 {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "Port 0 is not a valid local port.",
+                )
+                .with_hint("Pick a free port above 1024."));
+            }
+            let (host, port) = parse_target(target)?;
+            match via {
+                Some(router) => Ok(ForwardPlan::Via {
+                    local_port,
+                    node: router.to_owned(),
+                    host,
+                    port,
+                }),
+                None if udp => Ok(ForwardPlan::Udp {
+                    local_port,
+                    node: host,
+                    port,
+                }),
+                None => Ok(ForwardPlan::Tcp {
+                    local_port,
+                    node: host,
+                    port,
+                }),
+            }
+        }
+    }
+}
+
+/// Whether a port argument is a list or a range rather than one port.
+///
+/// A plain number keeps the single-port path, so its behavior does not change.
+fn is_port_list(text: &str) -> bool {
+    text.contains(',') || text.contains('-')
+}
+
+/// Reads `47984`, `47984,47989`, `47998-48000` and mixes of them.
+///
+/// The result keeps the order written. A range must ascend, no port may repeat
+/// and at most 64 ports are accepted, so the daemon never has to allocate
+/// what a hostile argument claims.
+pub(crate) fn parse_port_list(text: &str) -> Result<Vec<u16>, ErrorObject> {
+    use crate::daemon::protocol::{check_port_list, MAX_PORTS_PER_COMMAND};
+    let not_a_port = |piece: &str| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("\"{piece}\" is not a port number."),
+        )
+        .with_hint("Write ports as 47984, 47984,47989 or 47998-48000.")
+    };
+    let parse_one = |piece: &str| piece.parse::<u16>().map_err(|_| not_a_port(piece));
+    let mut ports = Vec::new();
+    for piece in text.split(',') {
+        match piece.split_once('-') {
+            None => ports.push(parse_one(piece)?),
+            Some((low, high)) => {
+                let (low, high) = (parse_one(low)?, parse_one(high)?);
+                if low > high {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidArgument,
+                        format!("The range {low}-{high} runs downwards."),
+                    )
+                    .with_hint(format!("Write the smaller port first: {high}-{low}.")));
+                }
+                if ports.len() + usize::from(high - low) + 1 > MAX_PORTS_PER_COMMAND {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "More than {MAX_PORTS_PER_COMMAND} ports were given, and one command takes at most that many."
+                        ),
+                    )
+                    .with_hint("Split the ports over several commands."));
+                }
+                ports.extend(low..=high);
+            }
+        }
+    }
+    check_port_list(&ports)?;
+    Ok(ports)
+}
+
+/// The daemon request for `latchet expose` with a list or range of ports.
+fn expose_many_params(
+    ports: &[u16],
+    as_port: Option<u16>,
+    target: Option<&str>,
+    udp: bool,
+    proxy_protocol: bool,
+) -> Result<Value, ErrorObject> {
+    if as_port.is_some() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "--as renames one port, but several ports were given.",
+        )
+        .with_hint(
+            "Publish the ports under their own numbers, or run one command per port to rename it.",
+        ));
+    }
+    if let Some(target) = target {
+        if target.is_empty() || target.contains(':') {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("With several ports --target is a host only, but \"{target}\" is not."),
+            )
+            .with_hint("Write --target HOST: every port goes to the same port of that host."));
+        }
+    }
+    let mut params = json!({
+        "ports": ports,
+        "host": target,
+        "proto": if udp { "udp" } else { "tcp" },
+    });
+    if proxy_protocol {
+        params["proxy_protocol"] = json!(true);
+    }
+    Ok(params)
+}
+
+/// Reads the forward of a list or range: `PORTS NODE` or `PORTS NODE:PORTS`.
+fn forward_many_plan(
+    first: &str,
+    second: Option<&str>,
+    udp: bool,
+) -> Result<ForwardPlan, ErrorObject> {
+    let locals = parse_port_list(first)?;
+    let Some(target) = second else {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The forward target is missing.",
+        )
+        .with_hint("Write it as latchet forward add 47984,47989 NODE or latchet forward add 57984,57989 NODE:47984,47989."));
+    };
+    let (node, remotes) = match target.rsplit_once(':') {
+        Some((node, ports)) => (node, parse_port_list(ports)?),
+        None => (target, locals.clone()),
+    };
+    if node.is_empty() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("\"{target}\" does not name a node."),
+        )
+        .with_hint("Write the target as NODE or NODE:PORTS, for example gamepc:47984,47989."));
+    }
+    if remotes.len() != locals.len() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "{} local ports were given but {} ports on {node}; they are matched in order, so the counts must be equal.",
+                locals.len(),
+                remotes.len()
+            ),
+        )
+        .with_hint("Give the same number of ports on both sides, or write only NODE to use the same ports."));
+    }
+    Ok(ForwardPlan::Many {
+        node: node.to_owned(),
+        pairs: locals.into_iter().zip(remotes).collect(),
+        udp,
+    })
+}
+
+/// The absolute form of a Unix socket path, as the daemon must receive it.
+///
+/// The daemon may run in another working directory, so a relative path is
+/// resolved here, where the user typed it. The path travels in JSON, which is
+/// UTF-8 text, so a path that is not valid UTF-8 is refused instead of being
+/// mangled.
+fn absolute_forward_path(path: &Path) -> Result<String, ErrorObject> {
+    if !sys::local_forward::unix_forward_available() {
+        return Err(unsupported_unix_forward());
+    }
+    let absolute = std::path::absolute(path).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The Unix socket path could not be resolved: {error}."),
+        )
+        .with_hint("Pass an absolute path, for example --unix /run/user/1000/latchet-db.sock.")
+    })?;
+    absolute.to_str().map(str::to_owned).ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The Unix socket path is not valid UTF-8.",
+        )
+        .with_hint("Use a path that is plain UTF-8 text.")
+    })
+}
+
+fn unsupported_unix_forward() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Unsupported,
+        "Forwarding a local Unix stream socket is not available on this platform.",
+    )
+    .with_hint("Forward a loopback TCP port instead: latchet forward add LOCAL_PORT NODE:PORT.")
+}
+
+fn parse_target(text: &str) -> Result<(String, u16), ErrorObject> {
+    let (node, port) = text.rsplit_once(':').ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("{text} is not NODE:PORT."),
+        )
+        .with_hint("Write the target as db:5432.")
+    })?;
+    let port: u16 = port.parse().map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("{text} does not end in a port number."),
+        )
+        .with_hint("Write the target as db:5432.")
+    })?;
+    if node.is_empty() || port == 0 {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("{text} is not NODE:PORT."),
+        )
+        .with_hint("Write the target as db:5432."));
+    }
+    Ok((node.to_owned(), port))
+}
+
+// --- human output -----------------------------------------------------------
+
+/// The settings as one line, by the names `latchet set` takes.
+fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
+    let on_off = |on: bool| if on { "on" } else { "off" };
+    let local_proxy = settings.local_proxy.as_deref().unwrap_or("off");
+    [
+        ("router", on_off(settings.router)),
+        ("tun", on_off(settings.tun)),
+        ("gateway", on_off(settings.gateway)),
+        ("local-proxy", local_proxy),
+    ]
+    .iter()
+    .map(|(name, value)| {
+        if settings.declared.iter().any(|declared| declared == name) {
+            format!("{name} {value} (start option)")
+        } else {
+            format!("{name} {value}")
+        }
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// `latchet set NAME VALUE`: saves the setting and, when the node has to start
+/// again for it, waits until it runs and says whether the change took.
+async fn set_command(
+    state_dir: &Path,
+    name: &str,
+    value: &str,
+    json: bool,
+) -> Result<ExitCode, ErrorObject> {
+    let reply: Value = match protocol::call_typed_once(
+        state_dir,
+        Method::Set,
+        json!({ "name": name, "value": value }),
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        // Like a service that is enabled without being started: the setting is
+        // saved and the node uses it when it starts.
+        Err(error) if error.code == ErrorCode::NotRunning => {
+            return set_saved(state_dir, name, value, json)
+        }
+        Err(error) => return Err(error),
+    };
+    if reply["restart"] == json!(true) {
+        // The daemon answers, then stops this run of the node and starts the
+        // next one; the settings call succeeds once the next one runs.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let started = Instant::now();
+        loop {
+            match protocol::call_typed_once::<crate::daemon::settings::SettingsView>(
+                state_dir,
+                Method::Settings,
+                json!({}),
+            )
+            .await
+            {
+                Ok(settings) => {
+                    if let Some(error) = settings.error {
+                        return Err(error);
+                    }
+                    break;
+                }
+                Err(_) if started.elapsed() < Duration::from_secs(60) => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(error) => {
+                    return Err(ErrorObject::new(
+                        error.code,
+                        "The node did not come back within 60 seconds after the change.",
+                    )
+                    .with_hint("Read the daemon log, then run latchet status."))
+                }
+            }
+        }
+    }
+    let settings: crate::daemon::settings::SettingsView =
+        protocol::call_typed_once(state_dir, Method::Settings, json!({})).await?;
+    if json {
+        print_json(&settings);
+    } else {
+        println!("settings {}", settings_text(&settings));
+        if name == "router" && settings.router {
+            println!("router forwards once a policy route uses this node");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Saves a setting while no daemon runs.
+fn set_saved(
+    state_dir: &Path,
+    name: &str,
+    value: &str,
+    json: bool,
+) -> Result<ExitCode, ErrorObject> {
+    let change = crate::daemon::settings::Change::parse(&crate::daemon::settings::SetParams {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    })?;
+    let location = StateLocation::directory(state_dir.to_path_buf());
+    let saved = change.applied_to(state::load_preferences(&location)?);
+    state::save_preferences(&location, &saved)?;
+    let settings = crate::daemon::settings::SettingsView {
+        router: saved.router,
+        tun: saved.tun,
+        gateway: saved.gateway,
+        local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
+        ..Default::default()
+    };
+    if json {
+        print_json(&settings);
+    } else {
+        println!("settings {}", settings_text(&settings));
+        println!("The node is not running; it uses these settings when it starts.");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_expose_list(json: bool, services: &ServicesView) {
+    if json {
+        print_json(&services.expose);
+        return;
+    }
+    if services.published.is_empty() {
+        println!("no ports are published");
+    }
+    for published in &services.published {
+        let target = services
+            .expose
+            .iter()
+            .find(|expose| expose.overlay_port == published.port && expose.proto == published.proto)
+            .map(|expose| expose.local.clone())
+            .unwrap_or_else(|| String::from("-"));
+        println!("{} -> {}", published.text(), target);
+    }
+}
+
+fn print_forward_list(json: bool, services: &ServicesView) {
+    if json {
+        print_json(&services.forward);
+        return;
+    }
+    if services.forward.is_empty() {
+        println!("no forwards");
+    }
+    for forward in &services.forward {
+        print_forward_line(forward);
+    }
+}
+
+fn print_forward_line(forward: &ForwardView) {
+    let listener = if forward.unix {
+        format!("{} (Unix socket)", forward.local)
+    } else if forward.udp {
+        format!("{} (UDP)", forward.local)
+    } else {
+        forward.local.clone()
+    };
+    match (&forward.via, &forward.target) {
+        (Some(via), Some(target)) => {
+            println!("{listener} -> {via} -> {target}:{}", forward.port)
+        }
+        _ => println!("{listener} -> {}:{}", forward.node, forward.port),
+    }
+}
+
+fn print_status(json: bool, status: &StatusView) {
+    if json {
+        print_json(status);
+        return;
+    }
+    println!("node     {}", status.node);
+    if let Some(name) = &status.name {
+        println!("name     {name}");
+    }
+    if let Some(network) = &status.network {
+        println!("network  {} ({})", network.suffix, network.id);
+    }
+    if let Some(ip) = &status.ip {
+        println!("ip       {ip}");
+    }
+    if let Some(ip6) = &status.ip6 {
+        println!("ip6      {ip6}");
+    }
+    println!("control  {}", control_text(&status.control));
+    println!("map      version {}", status.map_version);
+    println!("peers    {}", status.peers);
+    println!("ports    {} published", status.published);
+    match &status.settings {
+        Some(settings) => println!("settings {}", settings_text(settings)),
+        None => println!("router   {}", if status.router { "on" } else { "off" }),
+    }
+    for view in &status.saved.expose {
+        println!(
+            "saved    publishes {}:{} -> {}",
+            view.proto, view.overlay_port, view.local
+        );
+    }
+    for view in &status.saved.forward {
+        match &view.target {
+            Some(target) => println!(
+                "saved    forwards {} -> {} -> {}:{}",
+                view.local, view.node, target, view.port
+            ),
+            None => println!(
+                "saved    forwards {} -> {}:{}",
+                view.local, view.node, view.port
+            ),
+        }
+    }
+    for name in &status.routes_waiting {
+        println!("route    {name}: router not enabled on the node");
+    }
+    println!("state    {}", status.state_dir);
+    if !status.socket.is_empty() {
+        println!("socket   {}", status.socket);
+    }
+    if let Some(tun) = &status.tun {
+        if let Some(overlay6) = &tun.overlay6 {
+            println!("tun      {} for {}, {overlay6}", tun.device, tun.overlay);
+        } else {
+            println!("tun      {} for {}", tun.device, tun.overlay);
+        }
+        for conflict in &tun.checks.conflicts {
+            println!("tun      conflict: {}", conflict.text());
+        }
+        for skipped in &tun.checks.skipped_routes {
+            println!("tun      route skipped: {}", skipped.text());
+        }
+        if tun.checks.egress.state == crate::tun_check::EgressState::Error {
+            for leak in &tun.checks.egress.leaks {
+                println!(
+                    "tun      ERROR: traffic to {} leaves through {} instead of {}",
+                    leak.address, leak.device, tun.device
+                );
+            }
+        }
+    }
+}
+
+fn control_text(control: &ControlView) -> String {
+    match control.state.as_str() {
+        "registered" => String::from("registered"),
+        "connecting" => String::from("connecting"),
+        "reconnecting" => match control.attempt {
+            Some(attempt) => format!("reconnecting (attempt {attempt})"),
+            None => String::from("reconnecting"),
+        },
+        "failed" => match &control.error {
+            Some(error) => format!("failed: {}", error.message),
+            None => String::from("failed"),
+        },
+        "stopped" => String::from("stopped"),
+        other => other.to_owned(),
+    }
+}
+
+fn print_peers(json: bool, peers: &[PeerView]) {
+    if json {
+        print_json(&json!({ "peers": peers }));
+        return;
+    }
+    if peers.is_empty() {
+        println!("no visible peers (no policy rule allows another node)");
+        return;
+    }
+    let name_width = peers
+        .iter()
+        .map(|peer| peer.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let ip_width = 15;
+    println!(
+        "{:<name_width$}  {:<ip_width$}  {:<8}  {:<12}  {:>4}  PORTS",
+        "NAME", "IP", "ONLINE", "PATH", "RTT"
+    );
+    for peer in peers {
+        let ports = if peer.services.is_empty() {
+            String::from("-")
+        } else {
+            peer.services
+                .iter()
+                .map(ServiceView::text)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        println!(
+            "{:<name_width$}  {:<ip_width$}  {:<8}  {:<12}  {:>4}  {}",
+            peer.name,
+            peer.ip,
+            if peer.paused {
+                "paused"
+            } else if peer.online {
+                "yes"
+            } else {
+                "no"
+            },
+            peer.path.as_deref().unwrap_or("-"),
+            peer.rtt_ms
+                .map(|rtt| format!("{rtt}ms"))
+                .unwrap_or_else(|| String::from("-")),
+            ports
+        );
+    }
+}
+
+fn print_services(json: bool, services: &ServicesView) {
+    if json {
+        print_json(services);
+        return;
+    }
+    if services.published.is_empty() {
+        println!("published  no ports");
+    } else {
+        for published in &services.published {
+            let target = services
+                .expose
+                .iter()
+                .find(|expose| {
+                    expose.overlay_port == published.port && expose.proto == published.proto
+                })
+                .map(|expose| expose.local.clone())
+                .unwrap_or_else(|| String::from("-"));
+            println!("published  {} -> {}", published.text(), target);
+        }
+    }
+    for forward in &services.forward {
+        let listener = if forward.unix {
+            format!("{} (Unix socket)", forward.local)
+        } else if forward.udp {
+            format!("{} (UDP)", forward.local)
+        } else {
+            forward.local.clone()
+        };
+        match (&forward.via, &forward.target) {
+            (Some(via), Some(target)) => println!(
+                "forward    {listener} -> {} -> {}:{}",
+                via, target, forward.port
+            ),
+            _ => println!("forward    {listener} -> {}:{}", forward.node, forward.port),
+        }
+    }
+    if let Some(proxy) = &services.proxy {
+        println!("proxy      {}", proxy.http_url);
+    }
+    if services.peers.is_empty() {
+        println!("peer ports none are published by a visible peer");
+    } else {
+        for peer in &services.peers {
+            let ports = peer
+                .services
+                .iter()
+                .map(ServiceView::text)
+                .collect::<Vec<_>>()
+                .join(",");
+            println!("peer       {}: {}", peer.name, ports);
+        }
+    }
+}
+
+fn print_expose(json: bool, view: &ExposeView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    let header = if view.proxy_protocol {
+        " (PROXY protocol header)"
+    } else {
+        ""
+    };
+    println!(
+        "published  {}:{} -> {}{header}",
+        view.proto, view.overlay_port, view.local
+    );
+}
+
+fn print_expose_many(json: bool, views: &[ExposeView]) {
+    if json {
+        print_json(&views);
+        return;
+    }
+    for view in views {
+        print_expose(false, view);
+    }
+}
+
+fn print_forward_many(json: bool, views: &[ForwardView]) {
+    if json {
+        print_json(&views);
+        return;
+    }
+    for view in views {
+        print_forward(false, view);
+    }
+}
+
+fn print_forward(json: bool, view: &ForwardView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    let listener = if view.unix {
+        format!("{} (Unix socket)", view.local)
+    } else if view.udp {
+        format!("{} (UDP)", view.local)
+    } else {
+        view.local.clone()
+    };
+    match (&view.via, &view.target) {
+        (Some(via), Some(target)) => {
+            println!(
+                "forwarding {listener} -> {} -> {}:{}",
+                via, target, view.port
+            )
+        }
+        _ => println!("forwarding {listener} -> {}:{}", view.node, view.port),
+    }
+}
+
+fn print_routes(json: bool, routes: &[RouteView]) {
+    if json {
+        print_json(&json!({ "routes": routes }));
+        return;
+    }
+    if routes.is_empty() {
+        println!("no routes available to this node");
+        return;
+    }
+    let name_width = routes
+        .iter()
+        .map(|route| route.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    for route in routes {
+        println!(
+            "{:<name_width$}  via {:<12}  {}  ports {}{}",
+            route.name,
+            route.via,
+            route.targets.join(","),
+            route.ports.join(","),
+            if route.router_enabled {
+                ""
+            } else {
+                "  (router not enabled on the node)"
+            }
+        );
+    }
+}
+
+fn print_proxy(json: bool, view: &ProxyView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    println!("http proxy    {}", view.http_url);
+    println!("socks5 proxy  {}", view.socks5_url);
+}
+
+fn print_ping(json: bool, view: &PingView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    let path = view.path.as_deref().unwrap_or("unknown path");
+    let rtt = view
+        .rtt_ms
+        .map(|rtt| format!(", rtt {rtt} ms"))
+        .unwrap_or_default();
+    println!(
+        "pong from {} ({}) via {path}{rtt} in {} ms",
+        view.name, view.node, view.elapsed_ms
+    );
+}
+
+fn print_events(json: bool, events: &[crate::daemon::view::EventView]) {
+    if json {
+        print_json(&json!({ "events": events }));
+        return;
+    }
+    if events.is_empty() {
+        println!("no events yet");
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    for event in events {
+        let age = now.saturating_sub(event.ts);
+        let port = event
+            .port
+            .map_or_else(|| "?".to_owned(), |port| port.to_string());
+        let node = event
+            .node
+            .as_deref()
+            .map_or_else(|| "unknown".to_owned(), short_key);
+        match event.kind.as_str() {
+            "ingress" => println!(
+                "{:<6} {:<13} {}:{}  from {} via ingress {}",
+                age_text(age),
+                event.result,
+                event.proto,
+                port,
+                event.source.as_deref().unwrap_or("unknown source"),
+                event.ingress.as_deref().unwrap_or("unknown")
+            ),
+            "udp_drop" => println!(
+                "{:<6} {}:{}  dropped ({}, peer {})",
+                age_text(age),
+                event.proto,
+                port,
+                event.result,
+                event.name.as_deref().unwrap_or(&node)
+            ),
+            _ => println!(
+                "{:<6} {:<13} {}:{}  from {} ({})",
+                age_text(age),
+                event.result,
+                event.proto,
+                port,
+                event
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| String::from("unknown")),
+                node
+            ),
+        }
+    }
+}
+
+fn age_text(seconds: u64) -> String {
+    if seconds < 2 {
+        return String::from("now");
+    }
+    if seconds < 60 {
+        return format!("{seconds}s ago");
+    }
+    if seconds < 3600 {
+        return format!("{}m ago", seconds / 60);
+    }
+    format!("{}h ago", seconds / 3600)
+}
+
+fn short_key(key: &str) -> String {
+    key.chars().take(10).collect()
+}
+
+fn print_report(json: bool, report: &doctor::Report) {
+    if json {
+        print_json(report);
+        return;
+    }
+    if let Some(notice) = &report.notice {
+        println!("Note: {notice}");
+    }
+    for check in &report.checks {
+        let verdict = match check.verdict {
+            Verdict::Ok => "ok",
+            Verdict::Warn => "warn",
+            Verdict::Fail => "fail",
+        };
+        println!("{:<10} {verdict:<4} {}", check.name, check.message);
+        if check.verdict != Verdict::Ok && !check.hint.is_empty() {
+            println!("{:<10}      fix: {}", "", check.hint);
+        }
+        if check.verdict == Verdict::Fail {
+            if let Some(url) = crate::docs_link::url_for_check(&check.name, check.code.as_deref()) {
+                println!("{:<10}      docs: {url}", "");
+            }
+        }
+    }
+}
+
+fn print_json<T: serde::Serialize>(value: &T) {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => println!("{text}"),
+        Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The human line and the JSON state use the same word for every state
+    /// the daemon reports, and `ready` is set only for a registered node.
+    #[test]
+    fn the_human_control_line_uses_the_json_state_word() {
+        for state in [
+            "connecting",
+            "registered",
+            "reconnecting",
+            "failed",
+            "stopped",
+        ] {
+            let control = ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            };
+            assert!(control_text(&control).starts_with(state), "{state}");
+        }
+    }
+
+    #[test]
+    fn the_json_status_carries_a_ready_flag() {
+        let view: StatusView = serde_json::from_value(json!({
+            "version": "t", "node": "n", "control": {"state": "registered"},
+            "ready": true, "map_version": 1, "peers": 0, "published": 0,
+            "state_dir": "/s", "socket": "", "started_unix": 0, "router": false
+        }))
+        .expect("status");
+        assert!(view.ready);
+        assert!(serde_json::to_value(&view).expect("json")["ready"] == true);
+    }
+
+    #[test]
+    fn the_json_error_carries_a_link_to_its_troubleshooting_section() {
+        let error = ErrorObject::new(ErrorCode::PolicyDenied, "No rule allows this.");
+        let value: Value = serde_json::from_str(&error_json(&error)).expect("json");
+        assert_eq!(value["code"], "policy_denied");
+        assert_eq!(
+            value["docs_url"],
+            format!("{}/troubleshooting#policy_denied", naming::docs_base())
+        );
+    }
+
+    #[test]
+    fn port_lists_ranges_and_mixes_expand_in_order() {
+        assert_eq!(
+            parse_port_list("47984,47989,48010").expect("list"),
+            vec![47984, 47989, 48010]
+        );
+        assert_eq!(
+            parse_port_list("47998-48000").expect("range"),
+            vec![47998, 47999, 48000]
+        );
+        assert_eq!(
+            parse_port_list("47984,47998-48000").expect("mix"),
+            vec![47984, 47998, 47999, 48000]
+        );
+        assert!(!is_port_list("47984"));
+        assert!(is_port_list("47984,47989") && is_port_list("1-2"));
+    }
+
+    #[test]
+    fn bad_port_lists_name_the_problem_and_carry_a_hint() {
+        let too_many = (1..=65)
+            .map(|port| port.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        for (text, needle) in [
+            ("48000-47998", "runs downwards"),
+            ("100,101,100", "Port 100 appears more than once"),
+            ("100-102,101", "Port 101 appears more than once"),
+            (too_many.as_str(), "at most 64"),
+            ("1-100", "at most that many"),
+            ("100,,101", "is not a port number"),
+            ("100-", "is not a port number"),
+            ("0,1", "Port 0"),
+            ("70000,1", "is not a port number"),
+        ] {
+            let error = parse_port_list(text).expect_err(text);
+            assert_eq!(error.code, ErrorCode::InvalidArgument, "{text}");
+            assert!(error.message.contains(needle), "{text}: {}", error.message);
+            assert!(!error.hint.is_empty(), "{text}");
+        }
+        let sixty_four = (1..=64)
+            .map(|port| port.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(parse_port_list(&sixty_four).expect("64 ports").len(), 64);
+    }
+
+    #[test]
+    fn a_forward_of_a_list_without_a_node_port_reuses_the_ports() {
+        assert_eq!(
+            forward_plan("47984,47989", Some("gamepc"), None, None, false).expect("plan"),
+            ForwardPlan::Many {
+                node: String::from("gamepc"),
+                pairs: vec![(47984, 47984), (47989, 47989)],
+                udp: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_forward_of_a_list_maps_ports_in_order() {
+        assert_eq!(
+            forward_plan(
+                "57984,57989,58010",
+                Some("gamepc:47984,47989,48010"),
+                None,
+                None,
+                false
+            )
+            .expect("plan"),
+            ForwardPlan::Many {
+                node: String::from("gamepc"),
+                pairs: vec![(57984, 47984), (57989, 47989), (58010, 48010)],
+                udp: false,
+            }
+        );
+        assert_eq!(
+            forward_plan("58000-58002", Some("gamepc:48000-48002"), None, None, true)
+                .expect("UDP range"),
+            ForwardPlan::Many {
+                node: String::from("gamepc"),
+                pairs: vec![(58000, 48000), (58001, 48001), (58002, 48002)],
+                udp: true,
+            }
+        );
+    }
+
+    #[test]
+    fn a_forward_of_a_list_refuses_a_count_mismatch_and_other_listeners() {
+        let mismatch = forward_plan("1001,1002", Some("gamepc:2001"), None, None, false)
+            .expect_err("count mismatch");
+        assert!(mismatch.message.contains("counts must be equal"));
+        assert!(!mismatch.hint.is_empty());
+        let missing = forward_plan("1001,1002", None, None, None, false).expect_err("no node");
+        assert!(!missing.hint.is_empty());
+        let via = forward_plan(
+            "1001,1002",
+            Some("10.0.0.5:80,81"),
+            None,
+            Some("router"),
+            false,
+        )
+        .expect_err("--via");
+        assert!(via.message.contains("--via") && !via.hint.is_empty());
+        let unix = forward_plan(
+            "1001,1002",
+            Some("gamepc"),
+            Some(Path::new("/tmp/a.sock")),
+            None,
+            false,
+        )
+        .expect_err("--unix");
+        assert_eq!(unix.code, ErrorCode::InvalidArgument);
+        let duplicate = forward_plan("1001,1002", Some("gamepc:2001,2001"), None, None, false)
+            .expect_err("duplicate remote port");
+        assert!(duplicate.message.contains("Port 2001"));
+    }
+
+    #[test]
+    fn an_expose_of_a_list_takes_no_rename_and_only_a_host_target() {
+        let params =
+            expose_many_params(&[1, 2], None, Some("10.0.0.4"), true, false).expect("params");
+        assert_eq!(
+            params,
+            json!({ "ports": [1, 2], "host": "10.0.0.4", "proto": "udp" })
+        );
+        let params = expose_many_params(&[1, 2], None, None, false, true).expect("params");
+        assert_eq!(params["proxy_protocol"], json!(true));
+        assert_eq!(params["host"], Value::Null);
+        for error in [
+            expose_many_params(&[1, 2], Some(9), None, false, false).expect_err("--as"),
+            expose_many_params(&[1, 2], None, Some("10.0.0.4:80"), false, false)
+                .expect_err("--target with a port"),
+        ] {
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert!(!error.hint.is_empty());
+        }
+    }
+
+    #[test]
+    fn set_takes_a_setting_and_a_value() {
+        for name in crate::daemon::settings::NAMES {
+            let command = Cli::try_parse_from(["latchet", "set", name, "on"])
+                .expect("set command")
+                .command;
+            let Command::Set {
+                name: parsed,
+                value,
+            } = command
+            else {
+                panic!("expected set command");
+            };
+            assert_eq!(parsed, *name);
+            assert_eq!(value, "on");
+        }
+        assert!(Cli::try_parse_from(["latchet", "set", "exit-node", "on"]).is_err());
+        assert!(Cli::try_parse_from(["latchet", "set", "router"]).is_err());
+        assert!(Cli::try_parse_from(["latchet", "set"]).is_err());
+    }
+
+    #[test]
+    fn expose_and_forward_take_add_del_or_nothing() {
+        for args in [
+            vec!["latchet", "expose"],
+            vec!["latchet", "expose", "del", "22"],
+            vec!["latchet", "forward"],
+            vec!["latchet", "forward", "del", "8080"],
+            vec!["latchet", "forward", "add", "8080", "db:5432"],
+        ] {
+            Cli::try_parse_from(&args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+        }
+        for args in [
+            vec!["latchet", "expose", "22"],
+            vec!["latchet", "unexpose", "22"],
+            vec!["latchet", "forward", "8080", "db:5432"],
+            vec!["latchet", "unforward", "8080"],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_single_port_commands_parse_as_before() {
+        let command = Cli::try_parse_from(["latchet", "expose", "add", "8000", "--as", "80"])
+            .expect("expose command");
+        let Command::Expose {
+            action: Some(ExposeAction::Add { ports, as_port, .. }),
+        } = command.command
+        else {
+            panic!("expected expose command");
+        };
+        assert!(!is_port_list(&ports));
+        assert_eq!(parse_port_list(&ports).expect("one port"), vec![8000]);
+        assert_eq!(as_port, Some(80));
+    }
+
+    #[test]
+    fn a_loopback_forward_takes_a_port_and_a_target() {
+        let plan = forward_plan("15432", Some("db:5432"), None, None, false).expect("plan");
+        assert_eq!(
+            plan,
+            ForwardPlan::Tcp {
+                local_port: 15432,
+                node: String::from("db"),
+                port: 5432,
+            }
+        );
+    }
+
+    #[test]
+    fn an_explicit_udp_forward_takes_a_loopback_port_and_node() {
+        let command =
+            Cli::try_parse_from(["latchet", "forward", "add", "15353", "dns:53", "--udp"])
+                .expect("UDP forward command")
+                .command;
+        let Command::Forward {
+            action:
+                Some(ForwardAction::Add {
+                    local_port,
+                    target,
+                    unix,
+                    via,
+                    udp,
+                }),
+        } = command
+        else {
+            panic!("expected forward command");
+        };
+        assert_eq!(
+            forward_plan(
+                &local_port,
+                target.as_deref(),
+                unix.as_deref(),
+                via.as_deref(),
+                udp
+            )
+            .expect("UDP forward plan"),
+            ForwardPlan::Udp {
+                local_port: 15353,
+                node: String::from("dns"),
+                port: 53
+            },
+        );
+    }
+
+    #[test]
+    fn a_udp_forward_refuses_a_unix_socket_or_router() {
+        for (unix, via) in [
+            (Some(Path::new("/tmp/dns.sock")), None),
+            (None, Some("router")),
+        ] {
+            let error = forward_plan("15353", Some("dns:53"), unix, via, true)
+                .expect_err("conflicting UDP forward options");
+            assert_eq!(error.code, ErrorCode::InvalidArgument);
+            assert!(!error.hint.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_bypass_mark_is_a_nonzero_decimal_or_hex_number() {
+        assert_eq!(parse_mark("19540"), Ok(19540));
+        assert_eq!(parse_mark("0x4c54"), Ok(0x4c54));
+        assert_eq!(parse_mark("0X1"), Ok(1));
+        for bad in ["0", "0x0", "", "-1", "0x", "4294967296", "mark"] {
+            assert!(parse_mark(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_bypass_mark_of_zero_is_refused_before_any_socket_is_touched() {
+        let error = latchet_core::egress::set_bypass_mark(0).expect_err("zero is no mark");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(latchet_core::egress::bypass_mark(), None);
+    }
+
+    #[test]
+    fn a_routed_forward_takes_the_router_from_the_flag() {
+        let plan = forward_plan(
+            "15432",
+            Some("10.20.0.5:5432"),
+            None,
+            Some("connector1"),
+            false,
+        )
+        .expect("plan");
+        assert_eq!(
+            plan,
+            ForwardPlan::Via {
+                local_port: 15432,
+                node: String::from("connector1"),
+                host: String::from("10.20.0.5"),
+                port: 5432,
+            }
+        );
+    }
+
+    #[test]
+    fn a_unix_forward_takes_its_target_as_the_only_positional() {
+        let path = Path::new("/run/user/1000/latchet-db.sock");
+        let plan = forward_plan("db:5432", None, Some(path), None, false).expect("plan");
+        assert_eq!(
+            plan,
+            ForwardPlan::Unix {
+                path: path.to_path_buf(),
+                node: String::from("db"),
+                port: 5432,
+            }
+        );
+    }
+
+    #[test]
+    fn a_unix_forward_refuses_a_second_positional() {
+        let path = Path::new("/tmp/db.sock");
+        let error =
+            forward_plan("18000", Some("db:5432"), Some(path), None, false).expect_err("refused");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(!error.hint.is_empty());
+    }
+
+    #[test]
+    fn a_unix_forward_refuses_a_router() {
+        let path = Path::new("/tmp/db.sock");
+        let error = forward_plan("db:5432", None, Some(path), Some("connector1"), false)
+            .expect_err("refused");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(!error.hint.is_empty());
+    }
+
+    #[test]
+    fn a_forward_without_a_target_is_refused() {
+        let error = forward_plan("18000", None, None, None, false).expect_err("refused");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(!error.hint.is_empty());
+    }
+
+    #[test]
+    fn a_forward_with_an_unusable_local_port_is_refused() {
+        for bad in ["http", "0", "70000"] {
+            let error = forward_plan(bad, Some("db:5432"), None, None, false).expect_err(bad);
+            assert_eq!(error.code, ErrorCode::InvalidArgument, "{bad}");
+            assert!(!error.hint.is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_unix_path_becomes_absolute_and_keeps_its_text() {
+        let relative = Path::new("db.sock");
+        let result = absolute_forward_path(relative);
+        if sys::local_forward::unix_forward_available() {
+            let text = result.expect("path");
+            let path = Path::new(&text);
+            assert!(path.is_absolute(), "{text}");
+            assert_eq!(path.file_name(), relative.file_name());
+        } else {
+            let error = result.expect_err("Unix forward is unavailable");
+            assert_eq!(error.code, ErrorCode::Unsupported);
+            assert!(!error.hint.is_empty());
+        }
+    }
+
+    #[test]
+    fn doctor_report_flag_accepts_default_or_explicit_path() {
+        let default_cli = Cli::try_parse_from(["latchet", "doctor", "--report"]).expect("default");
+        match default_cli.command {
+            Command::Doctor { connect, report } => {
+                assert!(connect.is_empty());
+                assert_eq!(
+                    report.as_deref(),
+                    Some(Path::new(doctor::DEFAULT_DIAGNOSTIC_REPORT_PATH))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let explicit_cli = Cli::try_parse_from([
+            "latchet",
+            "doctor",
+            "--report",
+            "/tmp/diag.json",
+            "--connect",
+            "api:8000",
+        ])
+        .expect("explicit");
+        match explicit_cli.command {
+            Command::Doctor { connect, report } => {
+                assert_eq!(connect, vec![String::from("api:8000")]);
+                assert_eq!(report.as_deref(), Some(Path::new("/tmp/diag.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let flag_before_connect =
+            Cli::try_parse_from(["latchet", "doctor", "--report", "--connect", "db:5432"])
+                .expect("default before connect");
+        match flag_before_connect.command {
+            Command::Doctor { connect, report } => {
+                assert_eq!(connect, vec![String::from("db:5432")]);
+                assert_eq!(
+                    report.as_deref(),
+                    Some(Path::new(doctor::DEFAULT_DIAGNOSTIC_REPORT_PATH))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}

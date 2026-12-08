@@ -1,0 +1,63 @@
+# Standalone cargo workspace. Bindings build separately from the root workspace
+# so a binding toolchain problem cannot break the Rust workspace build.
+[workspace]
+resolver = "2"
+
+[package]
+name = "latchet-node"
+description = "Node.js bindings for Latchet"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+authors = ["Latchet contributors"]
+repository = "https://github.com/latchet-dev/latchet"
+homepage = "https://latchet.dev"
+documentation = "https://docs.latchet.dev"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+# Enables the opt-in global allocation counter for memory lab runs; off in shipped packages.
+track-alloc = ["latchet/track-alloc"]
+
+[dependencies]
+# The addon is deliberately thin: every operation is one call into the Rust SDK
+# in crates/latchet, so both bindings behave the same way by construction.
+latchet = { path = "../../crates/latchet" }
+# dyn-symbols resolves Node-API entry points at load time, so building the
+# addon does not need a platform-specific node import library.
+napi = { version = "3.16.2", default-features = false, features = ["napi9", "async", "dyn-symbols"] }
+napi-derive = "3.7.1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "io-util", "sync"] }
+
+[build-dependencies]
+napi-build = "2.6.0"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+[profile.release.package.quinn]
+opt-level = 3
+
+[profile.release.package.quinn-udp]
+opt-level = 3
+
+[profile.release.build-override]
+strip = false
+
+# The patched quinn-proto of the root workspace (see scripts/vendor-quinn-proto.sh).
+[patch.crates-io]
+quinn-proto = { path = "../../third_party/quinn-proto" }

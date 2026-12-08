@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Latchet contributors
+
+//! One control connection: framing, authorisation and dispatch.
+
+use std::future::pending as wait_forever;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use latchet_core::tls::NodeKey;
+use latchet_proto::control::{
+    check_register_protocol_with, encode_frame, EmptyParams, FrameDecoder, Method, PushEvent,
+    RegisterParams, Request, RequestError, Response, SetEndpointsParams, SetServicesParams,
+};
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::NetworkId;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::server::TlsStream;
+use tracing::debug;
+
+use super::{ControlServer, Handler, NetmapPush, NetmapRequest, PendingRegistration};
+
+/// A per-connection protocol state.
+pub(super) struct Session {
+    pub(super) key: NodeKey,
+    pub(super) peer: SocketAddr,
+    pub(super) tls: TlsStream<TcpStream>,
+    pub(super) decoder: FrameDecoder,
+    pub(super) registered: bool,
+    /// True once this connection's registration was accepted, so the handler
+    /// counts it as a live control connection and the disconnect callback takes
+    /// its turn in the per-node count.
+    pub(super) counted: bool,
+    pub(super) watching: bool,
+    map_requested: bool,
+    first_map: bool,
+    pub(super) last_frame: Instant,
+    pub(super) last_sent_netmap: u64,
+    pub(super) last_report: Option<Instant>,
+    pub(super) pings: RateLimiter,
+    /// Spaces out `netmap_resync` requests from this connection.
+    pub(super) resync: RateLimiter,
+    /// True while the node needs a whole map whatever the versions say.
+    ///
+    /// Set by `netmap_resync` and cleared once a map has been sent: the resync is
+    /// a repair, not a permanent property of the connection.
+    pub(super) force_full: bool,
+    /// When each step of joining happened, for the stage timing debug line.
+    pub(super) stages: Stages,
+}
+
+/// The steps of one connection from accept to its first map.
+///
+/// A join storm shows up to the client as one timeout that covers the TLS
+/// handshake, the registration and the first map; this splits it so a lab run
+/// can tell which of them the time went to.
+pub(super) struct Stages {
+    pub(super) accepted: Instant,
+    pub(super) handshake: Option<Duration>,
+    pub(super) register_read: Option<Duration>,
+    pub(super) registered: Option<Duration>,
+    pub(super) watch: Option<Duration>,
+    pub(super) first_map: Option<Duration>,
+}
+
+impl Stages {
+    fn new() -> Self {
+        Self {
+            accepted: Instant::now(),
+            handshake: None,
+            register_read: None,
+            registered: None,
+            watch: None,
+            first_map: None,
+        }
+    }
+
+    fn mark(&self) -> Option<Duration> {
+        Some(self.accepted.elapsed())
+    }
+
+    pub(super) fn log(&self, key: &NodeKey, message: &'static str) {
+        let ms = |stage: Option<Duration>| stage.map(|value| value.as_millis() as u64);
+        debug!(
+            node = %short_key(key),
+            handshake_ms = ?ms(self.handshake),
+            register_read_ms = ?ms(self.register_read),
+            registered_ms = ?ms(self.registered),
+            watch_ms = ?ms(self.watch),
+            first_map_ms = ?ms(self.first_map),
+            total_ms = self.accepted.elapsed().as_millis() as u64,
+            "{message}"
+        );
+    }
+}
+
+impl Session {
+    pub(super) fn new(key: NodeKey, peer: SocketAddr, tls: TlsStream<TcpStream>) -> Self {
+        Self {
+            key,
+            peer,
+            tls,
+            decoder: FrameDecoder::new(),
+            registered: false,
+            counted: false,
+            watching: false,
+            map_requested: false,
+            first_map: true,
+            last_frame: Instant::now(),
+            last_sent_netmap: 0,
+            last_report: None,
+            pings: RateLimiter::new(super::limits::PING_BURST, super::limits::PING_REFILL),
+            resync: RateLimiter::new(1, super::limits::NETMAP_RESYNC_INTERVAL),
+            force_full: false,
+            stages: Stages::new(),
+        }
+    }
+
+    async fn read_payload(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        loop {
+            if let Some(payload) = self
+                .decoder
+                .next_frame()
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame"))?
+            {
+                self.last_frame = Instant::now();
+                return Ok(Some(payload));
+            }
+            let mut buffer = [0u8; 8192];
+            let read = self.tls.read(&mut buffer).await?;
+            if read == 0 {
+                return Ok(None);
+            }
+            self.decoder
+                .push(&buffer[..read])
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame"))?;
+        }
+    }
+
+    pub(super) async fn respond(&mut self, response: Response) -> Result<(), ConnectionError> {
+        let payload = response.encode().map_err(|_| ConnectionError::Encoding)?;
+        let frame = encode_frame(&payload).map_err(|_| ConnectionError::Encoding)?;
+        self.tls
+            .write_all(&frame)
+            .await
+            .map_err(ConnectionError::Io)?;
+        self.tls.flush().await.map_err(ConnectionError::Io)
+    }
+
+    pub(super) async fn respond_error(
+        &mut self,
+        id: u64,
+        error: ErrorObject,
+    ) -> Result<(), ConnectionError> {
+        self.respond(Response::err(id, error)).await
+    }
+
+    /// Sends one unsolicited push event.
+    pub(super) async fn push_event(&mut self, event: PushEvent) -> Result<(), ConnectionError> {
+        let payload = event.encode().map_err(|_| ConnectionError::Encoding)?;
+        let frame = encode_frame(&payload).map_err(|_| ConnectionError::Encoding)?;
+        self.tls
+            .write_all(&frame)
+            .await
+            .map_err(ConnectionError::Io)?;
+        self.tls.flush().await.map_err(ConnectionError::Io)
+    }
+}
+
+impl<H: Handler> ControlServer<H> {
+    pub(super) async fn run_session(
+        &self,
+        session: &mut Session,
+        pending: &mut PendingRegistration<H>,
+    ) -> Result<(), ConnectionError> {
+        // The first request must be register and must arrive in time.
+        let first = tokio::time::timeout(self.config.register_deadline, session.read_payload())
+            .await
+            .map_err(|_| ConnectionError::RegisterDeadline)?
+            .map_err(ConnectionError::Io)?;
+        let Some(payload) = first else {
+            return Err(ConnectionError::Closed);
+        };
+        session.stages.register_read = session.stages.mark();
+        let network = match Request::decode(&payload) {
+            Ok(request) if request.method == Method::Register => {
+                self.handle_register(session, request, pending).await?
+            }
+            Ok(request) => {
+                let _ = session
+                    .respond_error(request.id, ErrorObject::from_code(ErrorCode::Unauthorized))
+                    .await;
+                return Err(ConnectionError::NotRegistered);
+            }
+            Err(RequestError::UnknownMethod) => {
+                let error = ErrorObject::from_code(ErrorCode::Unauthorized);
+                if let Some(id) = extract_id(&payload) {
+                    let _ = session.respond_error(id, error).await;
+                }
+                return Err(ConnectionError::NotRegistered);
+            }
+            Err(RequestError::InvalidRequest) => {
+                if let Some(id) = extract_id(&payload) {
+                    let _ = session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidRequest))
+                        .await;
+                }
+                return Err(ConnectionError::ProtocolViolation);
+            }
+        };
+
+        let mut netmap_version = self.handler.subscribe(&network);
+        let mut network_closed = false;
+        let mut building = None;
+        let mut push_at: Option<Instant> = None;
+        loop {
+            if session.map_requested && building.is_none() {
+                let wanted = *netmap_version.borrow_and_update();
+                let wants_map = session.watching || session.force_full;
+                let request = NetmapRequest {
+                    first_map: wants_map && session.first_map,
+                    force_full: session.force_full,
+                    // Until the node watches, check membership without sending a map.
+                    last_version: if wants_map {
+                        session.last_sent_netmap
+                    } else {
+                        u64::MAX
+                    },
+                };
+                let key = session.key;
+                building = Some(Box::pin(async move {
+                    let first_map = request.first_map;
+                    let force_full = request.force_full;
+                    let result = if network_closed {
+                        self.handler.netmap_for(&network, key, request).await
+                    } else {
+                        self.build_netmap(&network, key, request, wanted).await
+                    };
+                    (result, wanted, first_map, force_full)
+                }));
+                session.map_requested = false;
+                session.force_full = false;
+                push_at = None;
+            }
+            // Complete frames are handled before waiting for more input.
+            match session.decoder.next_frame() {
+                Ok(Some(payload)) => {
+                    let started = Instant::now();
+                    self.handle_frame(session, &payload).await?;
+                    // A request that takes seconds here delays every answer on
+                    // the same connection, and the client gives up after fifteen
+                    // seconds; a debug line makes such a stall visible in a lab
+                    // run without measuring on the hot path.
+                    if started.elapsed() > Duration::from_secs(2) {
+                        debug!(
+                            node = %short_key(&session.key),
+                            millis = started.elapsed().as_millis() as u64,
+                            "slow control request"
+                        );
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => return Err(ConnectionError::ProtocolViolation),
+            }
+
+            let idle_remaining = self
+                .config
+                .idle_timeout
+                .saturating_sub(session.last_frame.elapsed());
+            let mut buffer = [0u8; 8192];
+            tokio::select! {
+                biased;
+                read = session.tls.read(&mut buffer) => {
+                    let read = read.map_err(ConnectionError::Io)?;
+                    if read == 0 {
+                        return Err(ConnectionError::Closed);
+                    }
+                    if session.decoder.push(&buffer[..read]).is_err() {
+                        return Err(ConnectionError::ProtocolViolation);
+                    }
+                    session.last_frame = Instant::now();
+                }
+                _ = tokio::time::sleep(idle_remaining) => {
+                    return Err(ConnectionError::Idle);
+                }
+                result = async {
+                    match &mut building {
+                        Some(build) => build.await,
+                        None => wait_forever().await,
+                    }
+                } => {
+                    building = None;
+                    let (push, wanted, first_map, force_full) = result;
+                    let version = push.as_ref().ok().and_then(|push| push.as_ref()).map(|push| push.version);
+                    self.write_netmap(session, push).await?;
+                    if network_closed {
+                        return Err(ConnectionError::Closed);
+                    }
+                    if let Some(version) = version {
+                        if first_map && session.stages.first_map.is_none() {
+                            session.stages.first_map = session.stages.mark();
+                            session.stages.log(&session.key, "control stages");
+                        }
+                        session.first_map = false;
+                        if first_map && version < wanted && push_at.is_none() {
+                            // Deliver the first available map so the node can join, then catch up.
+                            push_at = Some(Instant::now() + PUSH_RETRY_DELAY);
+                        }
+                    } else {
+                        session.force_full |= force_full;
+                    }
+                }
+                _ = async {
+                    match push_at {
+                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                        None => wait_forever().await,
+                    }
+                } => {
+                    debug!(node = %short_key(&session.key), "map push timer fired");
+                    push_at = None;
+                    session.map_requested = true;
+                }
+                changed = netmap_version.changed(), if !network_closed => {
+                    if changed.is_err() {
+                        // Resolve removal once against the handler, even if the version did not advance.
+                        network_closed = true;
+                        building = None;
+                        session.map_requested = true;
+                    } else if {
+                        let seen = *netmap_version.borrow_and_update();
+                        debug!(
+                            node = %short_key(&session.key),
+                            version = seen,
+                            last_sent = session.last_sent_netmap,
+                            timer = push_at.is_some(),
+                            requested = session.map_requested,
+                            building = building.is_some(),
+                            "map version changed"
+                        );
+                        seen > session.last_sent_netmap
+                    } && push_at.is_none() && !session.map_requested
+                    {
+                        // Wait for a burst of changes without holding up control replies.
+                        let connections = self.connections.lock().map(|map| map.len()).unwrap_or(0);
+                        push_at = Some(Instant::now()
+                            + self.config.netmap_push_delay_for(
+                                connections,
+                                self.handler.netmap_build_estimate(),
+                                self.handler.netmap_build_workers(),
+                            ));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_register(
+        &self,
+        session: &mut Session,
+        request: Request,
+        pending: &mut PendingRegistration<H>,
+    ) -> Result<NetworkId, ConnectionError> {
+        self.check_registration_rate(session.peer.ip())?;
+        // The version comes first: a client of another protocol version may send
+        // members this schema rejects, and it has to learn which side to
+        // upgrade instead of reading that its parameters are invalid.
+        if let Err(error) = check_register_protocol_with(&request.params, &self.config.sites) {
+            let _ = session.respond_error(request.id, error).await;
+            return Err(ConnectionError::VersionUnsupported);
+        }
+        let params = match request.decode_params::<RegisterParams>() {
+            Ok(params) => params,
+            Err(error) => {
+                let _ = session.respond_error(request.id, error).await;
+                return Err(ConnectionError::ProtocolViolation);
+            }
+        };
+        match self
+            .handler
+            .register(session.key, params, session.peer)
+            .await
+        {
+            Ok(result) => {
+                // The connection registered, so it stops being one of the ones
+                // waiting for a register.
+                pending.registered();
+                // The handler has counted this connection from now on, even if
+                // the per-node limit refuses it below: the disconnect callback
+                // has to take the same connection out of the count.
+                session.counted = true;
+                let too_many = {
+                    let mut map = self.connections.lock().unwrap();
+                    let count = map.entry(session.key).or_insert(0);
+                    *count = count.saturating_add(1);
+                    if *count > self.config.max_connections_per_node {
+                        *count = count.saturating_sub(1);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if too_many {
+                    let _ = session
+                        .respond_error(request.id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await;
+                    return Err(ConnectionError::TooManyConnections);
+                }
+                session.registered = true;
+                let response = Response::ok_with(request.id, &result)
+                    .map_err(|_| ConnectionError::Encoding)?;
+                session.respond(response).await?;
+                session.stages.registered = session.stages.mark();
+                Ok(result.network.id)
+            }
+            Err(error) => {
+                let _ = session.respond_error(request.id, error).await;
+                Err(ConnectionError::RegistrationFailed)
+            }
+        }
+    }
+
+    fn check_registration_rate(&self, ip: std::net::IpAddr) -> Result<(), ConnectionError> {
+        let now = Instant::now();
+        let mut map = self.registration_attempts.lock().unwrap();
+        // One entry per live source address; the map is cleared of stale
+        // entries before it can grow past a fixed bound.
+        if map.len() > 4096 {
+            map.retain(|_, (_, started)| now.duration_since(*started) < Duration::from_secs(60));
+        }
+        let entry = map.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1) >= Duration::from_secs(60) {
+            *entry = (0, now);
+        }
+        entry.0 += 1;
+        if entry.0 > self.config.registration_attempts_per_minute {
+            return Err(ConnectionError::RateLimited);
+        }
+        Ok(())
+    }
+
+    async fn handle_frame(
+        &self,
+        session: &mut Session,
+        payload: &[u8],
+    ) -> Result<(), ConnectionError> {
+        let request = match Request::decode(payload) {
+            Ok(request) => request,
+            Err(RequestError::UnknownMethod) => {
+                match extract_id(payload) {
+                    Some(id) => {
+                        session
+                            .respond_error(id, ErrorObject::from_code(ErrorCode::UnknownMethod))
+                            .await?;
+                    }
+                    None => return Err(ConnectionError::ProtocolViolation),
+                }
+                return Ok(());
+            }
+            Err(RequestError::InvalidRequest) => {
+                if let Some(id) = extract_id(payload) {
+                    let _ = session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidRequest))
+                        .await;
+                }
+                return Err(ConnectionError::ProtocolViolation);
+            }
+        };
+        let id = request.id;
+        match request.method {
+            Method::Register => {
+                // A second register on one connection is a protocol error.
+                let _ = session
+                    .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidRequest))
+                    .await;
+                Err(ConnectionError::ProtocolViolation)
+            }
+            Method::Ping => {
+                if !session.pings.try_acquire(Instant::now()) {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                session.respond(Response::ok(id)).await?;
+                self.handler.on_ping(session.key);
+                Ok(())
+            }
+            Method::WatchNetmap => {
+                if request.decode_params::<EmptyParams>().is_err() {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
+                        .await?;
+                    return Ok(());
+                }
+                session.watching = true;
+                if session.stages.watch.is_none() {
+                    session.stages.watch = session.stages.mark();
+                }
+                session.respond(Response::ok(id)).await?;
+                session.map_requested = true;
+                Ok(())
+            }
+            Method::SetEndpoints => {
+                match request.decode_params::<SetEndpointsParams>() {
+                    Ok(params) => {
+                        if let Err(error) = params.validate() {
+                            session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        match self.handler.set_endpoints(session.key, params).await {
+                            Ok(()) => session.respond(Response::ok(id)).await?,
+                            Err(error) => session.respond_error(id, error).await?,
+                        }
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::SetServices => {
+                match request.decode_params::<SetServicesParams>() {
+                    Ok(params) => {
+                        if let Err(error) = params.validate() {
+                            session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        match self.handler.set_services(session.key, params).await {
+                            Ok(()) => session.respond(Response::ok(id)).await?,
+                            Err(error) => session.respond_error(id, error).await?,
+                        }
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::ReportEvents => {
+                let params =
+                    match request.decode_params::<latchet_proto::control::ReportEventsParams>() {
+                        Ok(params) => params,
+                        Err(error) => {
+                            session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                    };
+                if let Err(error) = params.validate() {
+                    session.respond_error(id, error).await?;
+                    return Ok(());
+                }
+                let too_soon = session
+                    .last_report
+                    .is_some_and(|last: Instant| last.elapsed() < self.config.report_interval);
+                if too_soon {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                session.last_report = Some(Instant::now());
+                match self.handler.report_events(session.key, params).await {
+                    Ok(()) => session.respond(Response::ok(id)).await?,
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::MintChildKey => {
+                match request.decode_params::<latchet_proto::control::MintChildKeyParams>() {
+                    Ok(params) => {
+                        if let Err(error) = params.validate() {
+                            session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        match self.handler.mint_child_key(session.key, params).await {
+                            Ok(result) => {
+                                let response = Response::ok_with(id, &result)
+                                    .map_err(|_| ConnectionError::Encoding)?;
+                                session.respond(response).await?;
+                            }
+                            Err(error) => session.respond_error(id, error).await?,
+                        }
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::NetmapResync => {
+                if request.decode_params::<EmptyParams>().is_err() {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
+                        .await?;
+                    return Ok(());
+                }
+                if !session.resync.try_acquire(Instant::now()) {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                session.respond(Response::ok(id)).await?;
+                // The node could not apply the last change it received, so it
+                // gets a whole map whether or not that version is newer than the
+                // one it holds. The flag is cleared when the map is written; a
+                // push that cannot answer yet leaves it set for the retry.
+                session.force_full = true;
+                session.map_requested = true;
+                Ok(())
+            }
+            Method::Pause => {
+                if request.decode_params::<EmptyParams>().is_err() {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
+                        .await?;
+                    return Ok(());
+                }
+                match self.handler.pause(session.key).await {
+                    Ok(()) => {
+                        let _ = session.respond(Response::ok(id)).await;
+                        Err(ConnectionError::Closed)
+                    }
+                    Err(error) => {
+                        session.respond_error(id, error).await?;
+                        Ok(())
+                    }
+                }
+            }
+            Method::Logout => match self.handler.logout(session.key).await {
+                Ok(()) => {
+                    let _ = session.respond(Response::ok(id)).await;
+                    Err(ConnectionError::Closed)
+                }
+                Err(error) => {
+                    session.respond_error(id, error).await?;
+                    Ok(())
+                }
+            },
+        }
+    }
+
+    /// Builds one map while the session keeps reading control requests.
+    async fn build_netmap(
+        &self,
+        network: &NetworkId,
+        key: NodeKey,
+        request: NetmapRequest,
+        wanted: u64,
+    ) -> Result<Option<NetmapPush>, ErrorObject> {
+        let mut attempts = 0u32;
+        loop {
+            match self.handler.netmap_for(network, key, request.clone()).await {
+                // A cached map may advance this connection without carrying
+                // the change whose notification was just consumed.
+                Ok(Some(push))
+                    if !request.first_map && attempts < PUSH_RETRIES && push.version < wanted =>
+                {
+                    attempts += 1;
+                    tokio::time::sleep(PUSH_RETRY_DELAY).await;
+                }
+                Ok(Some(push)) => break Ok(Some(push)),
+                Ok(None) if attempts < PUSH_RETRIES && wanted > request.last_version => {
+                    attempts += 1;
+                    tokio::time::sleep(PUSH_RETRY_DELAY).await;
+                }
+                Ok(None) => break Ok(None),
+                Err(error) if error.code == ErrorCode::Unauthorized && attempts < PUSH_RETRIES => {
+                    attempts += 1;
+                    tokio::time::sleep(PUSH_RETRY_DELAY).await;
+                }
+                Err(error) => break Err(error),
+            }
+        }
+    }
+
+    async fn write_netmap(
+        &self,
+        session: &mut Session,
+        push: Result<Option<NetmapPush>, ErrorObject>,
+    ) -> Result<(), ConnectionError> {
+        let push = match push {
+            Ok(Some(push)) => push,
+            Ok(None) => return Ok(()),
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::NetmapTooLarge | ErrorCode::NodeRemoved | ErrorCode::NodeExpired
+                ) =>
+            {
+                let code = error.code;
+                session.push_event(PushEvent::MapError { error }).await?;
+                return Err(ConnectionError::MapUnavailable(code));
+            }
+            Err(error) => {
+                debug!(node = %short_key(&session.key), code = %error.code, "no netmap to push");
+                return Ok(());
+            }
+        };
+        // The handler owns the version decision: a resync may legitimately repeat
+        // the version the connection already has, and a whole map may carry a
+        // newer version than a delta would. Whatever it returns is written.
+        session.last_sent_netmap = push.version;
+        for frame in &push.frames {
+            session
+                .tls
+                .write_all(frame)
+                .await
+                .map_err(ConnectionError::Io)?;
+        }
+        session.tls.flush().await.map_err(ConnectionError::Io)?;
+        #[cfg(feature = "lab-counters")]
+        self.handler
+            .netmap_push_written(push.frames.iter().map(|frame| frame.len() as u64).sum());
+        crate::netmap::recycle(push.frames);
+        Ok(())
+    }
+}
+
+/// How many times one push waits for a snapshot the node is not in yet.
+///
+/// The map build serves a snapshot that may be a little older than the newest
+/// version; a node that registered after that snapshot existed is invisible to it
+/// until the rebuild spacing has passed. Three tries of [PUSH_RETRY_DELAY] cover
+/// that spacing with margin and stay far inside the request timeout.
+const PUSH_RETRIES: u32 = 3;
+
+/// Wait between two attempts of one push.
+const PUSH_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// A burst/refill rate limiter.
+pub(super) struct RateLimiter {
+    tokens: u32,
+    burst: u32,
+    refill: Duration,
+    last: Instant,
+}
+
+impl RateLimiter {
+    pub(super) fn new(burst: u32, refill: Duration) -> Self {
+        Self {
+            tokens: burst,
+            burst,
+            refill,
+            last: Instant::now(),
+        }
+    }
+
+    pub(super) fn try_acquire(&mut self, now: Instant) -> bool {
+        let elapsed = now.duration_since(self.last);
+        let refilled = (elapsed.as_nanos() / self.refill.as_nanos().max(1)) as u32;
+        if refilled > 0 {
+            self.tokens = (self.tokens + refilled).min(self.burst);
+            self.last += self.refill * refilled;
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
+}
+
+/// Reads the request id from a payload whose method is unknown.
+fn extract_id(payload: &[u8]) -> Option<u64> {
+    let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let id = value.get("id")?.as_u64()?;
+    if id == 0 || id > latchet_proto::json::MAX_JSON_SAFE_INT as u64 {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// Truncated key for logs.
+pub(super) fn short_key(key: &NodeKey) -> String {
+    hex::encode(&key[..5])
+}
+
+/// Why a connection ended.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ConnectionError {
+    /// The TLS handshake failed.
+    #[error("TLS handshake failed: {0}")]
+    Tls(std::io::Error),
+    /// The TLS handshake did not finish in time.
+    #[error("TLS handshake timed out")]
+    HandshakeTimeout,
+    /// The peer presented no ed25519 certificate.
+    #[error("the peer did not present an ed25519 certificate")]
+    NoPeerIdentity,
+    /// The first request was not register.
+    #[error("the peer did not register in time")]
+    RegisterDeadline,
+    /// The peer sent a request before registering.
+    #[error("the peer sent a request before registering")]
+    NotRegistered,
+    /// The peer violated the protocol.
+    #[error("the peer violated the protocol")]
+    ProtocolViolation,
+    /// The peer did not negotiate the control channel ALPN.
+    #[error("the peer did not negotiate the control channel protocol")]
+    NoAlpn,
+    /// The peer speaks another protocol version.
+    #[error("the peer speaks another protocol version")]
+    VersionUnsupported,
+    /// The peer closed the connection.
+    #[error("the peer closed the connection")]
+    Closed,
+    /// The connection was idle.
+    #[error("the connection was idle")]
+    Idle,
+    /// The server could not encode a frame.
+    #[error("the server could not encode a frame")]
+    Encoding,
+    /// An I/O error.
+    #[error("I/O error: {0}")]
+    Io(std::io::Error),
+    /// Registration failed in the server state.
+    #[error("registration failed")]
+    RegistrationFailed,
+    /// The node holds too many connections.
+    #[error("too many connections for this node")]
+    TooManyConnections,
+    /// The registration rate limit was exceeded.
+    #[error("registration rate limit exceeded")]
+    RateLimited,
+    /// The node cannot receive a network map on this connection.
+    #[error("the network map is unavailable: {0}")]
+    MapUnavailable(ErrorCode),
+}

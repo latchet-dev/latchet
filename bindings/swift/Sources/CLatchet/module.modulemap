@@ -1,0 +1,5 @@
+module CLatchet [system] {
+    header "latchet.h"
+    link "latchet_ffi"
+    export *
+}

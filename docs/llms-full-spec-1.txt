@@ -1,0 +1,1904 @@
+# Latchet: Protocol specification (part 1 of 2)
+
+
+<!-- source: https://docs.latchet.dev/spec/README.md -->
+
+# Latchet protocol specification
+
+This directory is the normative definition of the Latchet wire protocol, version 1,
+for interoperable control servers, clients, and relays.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## Documents
+
+| Document | Contents |
+|---|---|
+| [Identity and credentials](spec/identity.md) | Keys, NodeId, names, tags, Latchet IPs, join keys, certificates |
+| [Control channel](spec/control.md) | Control channel: mTLS framing, method set, events, liveness, version check |
+| [Network map](spec/netmap.md) | Network map: structure, minimisation, endpoints, services, relay tickets, refresh, incremental delivery |
+| [Policy](spec/policy.md) | Policy document, selectors, default-deny engine, compiled views, public ingress |
+| [Peer sessions (QUIC)](spec/session.md) | Peer sessions: QUIC settings, stream headers, status codes, UDP associations, limits |
+| [PROXY protocol version 2 header](spec/local-services.md) | Forwarded local TCP connections: the PROXY protocol v2 header and TLVs |
+| [Path layer](spec/path.md) | Path layer: UDP demultiplexing, PING/PONG/CALLME, relay encapsulation |
+| [Relay](spec/relay.md) | Relay messages, cookie, authentication, forwarding, TCP fallback |
+| [Protocol version](spec/compat.md) | The one protocol version, ALPN rules, and how a version mismatch is rejected |
+| [Network lock (experimental)](spec/lock.md) | Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations |
+| [Approval log](spec/approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
+| [Cross-organization authorization](spec/cross-org.md) | Cross-organization authorization: doubly signed grants, revocations, connector validation |
+| [Error codes](spec/errors.md) | Complete wire error code table and numeric code mappings |
+
+When two documents disagree, the interpretation that is more restrictive for an
+attacker wins, and the disagreement is a specification defect.
+
+The symbol `<suffix>` stands for the network DNS suffix. Wire constants such as
+the join key prefix, ALPN identifiers and relay authentication context appear
+literally in the fields that use them.
+
+## Terminology
+
+| Term | Meaning |
+|---|---|
+| network | One set of nodes, relays and a policy, administered by one server |
+| server | The control plane. Issues join keys, allocates addresses, compiles policy and hands out the network map and relay tickets |
+| relay | Forwards opaque packets between nodes that cannot reach each other directly |
+| node | A process that joined the network through the SDK or the daemon |
+| peer | Another node in the same network, as seen by a node |
+| NodeId | A node's identity: its ed25519 public key |
+| control channel | The mTLS/TCP connection from a node to the server |
+| session | The QUIC connection between two nodes |
+| path | The route a packet takes between two nodes: direct, relayed over UDP, or relayed over TCP/TLS |
+| stream | A QUIC bidirectional stream carrying one application connection |
+| endpoint | A candidate UDP address where a node can be reached |
+| service | A TCP or UDP port a node has published to the network |
+| public ingress | A transport-layer forwarding entry that publishes an in-network service on a gateway's public address |
+
+## Protocol version
+
+The protocol version is the integer 1. It is represented on the wire in two
+places, which MUST agree:
+
+* the QUIC application protocol name is the ASCII string `latchet/1`; a node that
+  offers a different name MUST be refused;
+* the `protocol` member of the `register` request on the control channel carries
+  the integer 1.
+
+Overlay addresses and public ingress sources are IPv4. Peer candidates and relay
+addresses may be IPv4 or IPv6, join key control endpoints accept host names,
+IPv4 addresses and bracketed IPv6 literals, and every node
+also carries a derived IPv6 overlay address ([Identity and
+credentials](spec/identity.md) section 5.2); the relay handshake supports both
+address families as specified in [Relay](spec/relay.md).
+
+The control channel negotiates the ALPN `latchet-ctl/1` and the relay TCP
+fallback `latchet-relay/1`; a connection that negotiates neither is closed. A
+`register` request whose `protocol` differs from the control plane's version is
+answered with `version_unsupported`, naming the side to upgrade, and the
+connection is closed; see [Protocol version](spec/compat.md), [Control
+channel](spec/control.md) and [Error codes](spec/errors.md). Relay messages carry no
+version field, and a relay drops a message type it does not know.
+
+## Encoding conventions
+
+These rules apply everywhere in this specification unless a document states
+otherwise.
+
+### Byte order
+
+All fixed-width integers on the wire are unsigned, big-endian (network byte
+order). Text representations in JSON are decimal.
+
+### Varints
+
+Varints use the encoding of RFC 9000 section 16, restated here so no other
+document is needed:
+
+| First two bits | Length | Value range | Encoding |
+|---|---|---|---|
+| `00` | 1 byte | 0 .. 2^6-1 | value in the low 6 bits |
+| `01` | 2 bytes | 2^6 .. 2^14-1 | value in the low 14 bits |
+| `10` | 4 bytes | 2^14 .. 2^30-1 | value in the low 30 bits |
+| `11` | 8 bytes | 2^30 .. 2^62-1 | value in the low 62 bits |
+
+A decoder MUST reject a varint that is not in its shortest form (a value encoded
+with more bytes than its magnitude requires) and any value larger than 2^62-1.
+Senders MUST emit the shortest form. Varints never exceed 8 bytes; a decoder that
+needs more bytes than remain in the input MUST reject the message.
+
+### base64url
+
+Unless a document says otherwise, a byte string carried in JSON is encoded with
+the URL- and filename-safe base64 alphabet of RFC 4648 section 5 (A-Z a-z 0-9 -
+_) *without* padding. Decoders MUST reject a padded string, a string containing
+characters outside the alphabet, and a final group whose unused trailing bits are
+not zero (non-canonical encoding). Length limits always apply to the encoded
+text.
+
+### Hexadecimal
+
+Hexadecimal text is lowercase only; uppercase is rejected. A fixed-size byte
+string is written with exactly twice its length in digits, without a `0x`
+prefix.
+
+### JSON profile
+
+Wire JSON (control channel payloads, relay ticket payloads, join key payloads,
+policy documents unless stated) follows RFC 8259 with these restrictions:
+
+* the text MUST be valid UTF-8; it MUST be a single JSON object at the top level;
+* duplicate member names in one object MUST be rejected (a decoder MUST NOT
+  silently keep the first or the last one);
+* nesting depth MUST NOT exceed 32; a decoder MUST reject deeper input;
+* numbers MUST be integers written without a fraction or exponent, in the range
+  -(2^53-1) .. (2^53-1); a decoder MUST reject floats and out-of-range integers;
+* a string MUST NOT exceed the control frame size limit unless its field defines
+  a smaller limit; a field that carries a base64-encoded slice of a bounded
+  payload may use the whole frame, and every other field defines something much
+  smaller;
+* members that a document does not define MUST be ignored, unless the document
+  requires a strict schema. Strict means an unknown member is rejected in the
+  object that carries it and in every nested object: request `params` (including
+  the objects inside arrays such as `candidates` and `services`), the `data` of
+  `netmap`, `netmap_delta`, `netmap_part` and `map_error` events (including every
+  nested peer, relay, service and endpoint object), the policy document, the
+  join key payload and the discovery document. Only response `result` objects
+  and the response and event envelopes are lenient;
+* a document MUST NOT exceed the size limit of the transport that carries it.
+
+Implementations MUST NOT depend on member order, whitespace or the exact byte
+form of equivalent JSON when comparing messages. Where hashing of JSON is
+specified, the hash is over the exact bytes that were read or written, as stated
+in the paragraph that defines it.
+
+### Text identifiers
+
+| Identifier | Text form | Validation |
+|---|---|---|
+| NodeId | 64 lowercase hex characters | length exactly 64, lowercase hex only |
+| node name | DNS label: `[a-z0-9-]{1,63}` | no leading or trailing `-`, lowercase only |
+| tag | `[a-z0-9-]{1,63}` | no leading or trailing `-`, lowercase only; at most 16 tags per node |
+| network id | 22 characters of base64url | exactly 22 characters; decodes to 16 bytes |
+| relay id | `[a-z0-9][a-z0-9-]{0,62}` | unique inside one network |
+| IPv4 address | dotted decimal, four decimal octets, no leading zeros | each octet 0..255 |
+| port | decimal | 1..65535 |
+| UDP/TCP endpoint in JSON | `<ipv4>:<port>` | address and port as above, exactly one `:` |
+| overlay address | IPv4 address inside the network's overlay range | assigned by the server |
+
+### Time
+
+Wire timestamps are UNIX seconds in UTC (an integer count since 1970-01-01).
+Fields named `ts` in binary messages are 64-bit unsigned integers. Human-readable
+timestamps in policy documents use RFC 3339 with a trailing `Z` and second
+precision (for example `2026-12-01T00:00:00Z`) and are compared as UNIX seconds.
+
+Clocks are not assumed to agree. Every clock comparison that authenticates a
+message allows at most 60 seconds of skew. A node with a wrong clock is expected
+to fail; the netmap carries `server_time` so that implementations can measure and
+report the difference.
+
+### Randomness and secrets
+
+Every random value is drawn from the operating system CSPRNG. Random values have
+the exact length stated by their definition. Implementations MUST NOT derive
+randomness from timestamps, counters or message content, and MUST NOT implement
+cryptographic constructions of their own.
+
+### Errors and rejection
+
+Every parser in this specification is fed by an untrusted peer. The behaviour for
+malformed input is fixed by message type, but the general rules are:
+
+* a message that fails a length, encoding or validation rule is dropped or the
+  connection carrying it is closed; no error reply is generated for input that
+  cannot be attributed to an authenticated peer;
+* no parser panics, allocates memory proportional to an unchecked length field,
+  or blocks on input;
+* every length field and every peer-controlled count has a stated upper bound.
+
+## Permitted cryptography
+
+The complete list of cryptographic primitives protocol version 1 uses:
+
+| Purpose | Primitive | Where |
+|---|---|---|
+| peer sessions | QUIC version 1 with TLS 1.3 | [Peer sessions (QUIC)](spec/session.md) |
+| control channel and relay TCP fallback | TLS 1.3 over TCP | [Control channel](spec/control.md), [Relay](spec/relay.md) |
+| key exchange in every TLS 1.3 handshake | `X25519MLKEM768` (ML-KEM-768 plus X25519) offered first, `X25519` as the fallback | [Peer sessions (QUIC)](spec/session.md) section 1 |
+| node, server and relay identity; relay tickets; path probes; relay authentication | ed25519 signatures | [Identity and credentials](spec/identity.md), [Path layer](spec/path.md), [Relay](spec/relay.md) |
+| relay cookie | HMAC-SHA256, truncated to 16 bytes | [Relay](spec/relay.md) |
+| server key fingerprint in a short join key | SHA-256, truncated to 16 bytes | [Identity and credentials](spec/identity.md) |
+| every random value | the operating system CSPRNG | any |
+
+Implementations MUST NOT define additional symmetric ciphers, key exchanges, KDFs,
+or WebPKI validation; certificates are containers for bare Ed25519 keys
+([Identity and credentials](spec/identity.md) section 7).
+
+### Ed25519 signing purposes
+
+For a tagged purpose, the signing input is `tag || 0x00 || body`. The tag is
+fixed ASCII. The separator is one zero byte. The tag and separator are part
+of the signing input only. Existing prefixes and path type bytes use the
+layouts below without an added separator.
+
+| Purpose | Tag or existing prefix | Signed bytes after the tag and separator or existing prefix |
+|---|---|---|
+| Relay ticket | Tag `relay-ticket/1` | Exact JSON payload bytes as transmitted, before base64url encoding where used. See [netmap §1.4](spec/netmap.md#14-relay_ticket) and [relay §6](spec/relay.md#6-ticket). |
+| Routing table | `routing-table/1` \|\| `0x00` \|\| exact payload bytes | The multihop routing table a relay loads with `--routing-table`. |
+| Relay link authentication | Tag `relay-link-auth/1` | Cookie (16 bytes), initiator relay public key (32 bytes), responder relay public key (32 bytes), and request nonce (16 bytes). See [relay §2.3](spec/relay.md#23-inter-relay-links). |
+| Relay link confirmation | Tag `relay-link-ok/1` | Request nonce (16 bytes), initiator relay public key (32 bytes), responder relay public key (32 bytes), and family-tagged observed address. See [relay §2.3](spec/relay.md#23-inter-relay-links). |
+| Join discovery document | Tag `join-discovery/1` | Exact decoded payload bytes of the document. See [identity §6.4](spec/identity.md#64-short-join-keys). |
+| Relay AUTH proof | ASCII `latchet-relay-auth` | Cookie, relay public key, and request nonce. See [relay §5](spec/relay.md#5-authentication). |
+| Relay AUTH_OK proof | ASCII `latchet-relay-ok/1` | AUTH nonce, node public key, relay public key, observed address, and keepalive interval. See [relay §5](spec/relay.md#5-authentication). |
+| Next server key announcement | ASCII `latchet-server-key-next/1` | Next key (32 bytes), then switch time (8 bytes, big endian). See [identity §7.4](spec/identity.md#74-server-key-rotation). |
+| Network lock admission grant | ASCII `latchet-lock-grant-3` | Grant fields. See [network lock §2](spec/lock.md#2-deterministic-encodings). |
+| Network lock member declaration | ASCII `latchet-lock-member-2` | Member fields. See [network lock §2](spec/lock.md#2-deterministic-encodings). |
+| Network lock signed policy | ASCII `latchet-lock-policy-1` | Policy fields. See [network lock §2](spec/lock.md#2-deterministic-encodings). |
+| Network lock key proof | ASCII `latchet-lock-network-key-1` | Network ID bytes. See [network lock §2](spec/lock.md#2-deterministic-encodings). |
+| Cross-organisation authorization | ASCII `latchet-cross-org-authorization-1` | Authorization fields, signed separately by both parties. See [cross-organisation §2](spec/cross-org.md#2-the-authorization-object). |
+| Cross-organisation revocation | ASCII `latchet-cross-org-revocation-1` | Revocation fields. See [cross-organisation §3](spec/cross-org.md#3-the-revocation-object). |
+| Path PING | Type byte `0x01` | Remaining wire bytes before the signature. See [path §3](spec/path.md#3-path-control-messages). |
+| Path PONG | Type byte `0x02` | Remaining wire bytes before the signature. See [path §3](spec/path.md#3-path-control-messages). |
+| Path CALLME | Type byte `0x03` | Remaining wire bytes before the signature. See [path §3](spec/path.md#3-path-control-messages). |
+
+Each tag and prefix in the table is distinct, and none is a prefix of another.
+
+Certificate signatures follow X.509, handshake signatures follow TLS 1.3, and
+approval checkpoints follow the C2SP signed-note format signed with a separate
+log key. See [identity §7](spec/identity.md#7-certificates-and-public-key-verification)
+and [approvals §4](spec/approvals.md#4-checkpoint).
+
+## Protocol-wide limits
+
+These limits apply to every implementation. Documents add field-specific limits;
+the smaller limit wins.
+
+| Limit | Value | Meaning |
+|---|---|---|
+| control frame size | 1 MiB (1048576 bytes) | larger frames close the control connection |
+| wire JSON nesting depth | 32 | deeper input is rejected |
+| wire JSON integer range | -(2^53-1) .. (2^53-1) | floats are rejected |
+| wire JSON string size | 1 MiB (1048576 bytes) | smaller per-field limits win |
+| NodeId | 32 bytes | |
+| join key | full join key up to 3584 characters; short join key at most 128 characters | |
+| UDP datagram accepted by a relay | 1400 bytes | larger datagrams are dropped |
+| UDP payload carried by a UDP association | 65,507 bytes | fragmented to fit the current path |
+
+## Security invariants
+
+The following properties are normative throughout the specification. An
+implementation that violates any of them is not compliant, regardless of which
+fields it understands.
+
+1. **Default deny.** A connection is established only when the network policy
+   allows the source node to reach the destination node on that port *and* the
+   destination node has published that port. Neither check can be omitted and
+   neither check may be moved to the source.
+2. **Minimised network map.** A node only learns about peers with which it has at
+   least one allow rule in either direction, or shares an approved route. Nodes
+   without such a relationship are not visible to each other.
+3. **Timely enforcement.** After a network map change, a node closes traffic that
+   is no longer allowed within 5 seconds.
+4. **Relay blindness.** A relay never parses, modifies or stores application
+   payloads, and never sees plaintext. Before authentication completes it stores
+   no per-client state and every reply is no larger than the message that caused
+   it.
+5. **No WebPKI.** TLS endpoints present self-signed credentials. Verification
+   only compares the certificate public key with the expected ed25519 key.
+   TLS 1.2, TLS 1.0/1.1 and QUIC 0-RTT are disabled.
+
+
+<!-- source: https://docs.latchet.dev/spec/identity.md -->
+
+# Identity and credentials
+
+This document defines how nodes, servers, and relays are identified and how
+they authenticate over TLS 1.3 and join keys. Version 1 uses Ed25519
+signatures; certificates are containers for bare Ed25519 public keys.
+
+## 1. Key material
+
+| Key | Algorithm | Purpose | Lifetime |
+|---|---|---|---|
+| node key | Ed25519 | Identity of a node on control channel, peer QUIC, and relay AUTH | Until the node leaves the network |
+| server key | Ed25519 | Signs relay tickets, key rotations, and discovery docs; presents control cert | Until rotated or replaced |
+| relay key | Ed25519 | Presents relay TCP/TLS fallback certificate; signs AUTH_OK | Until the relay key changes |
+
+These three are the core transport identity keys. Optional protocol features
+use dedicated Ed25519 keys specified in [network lock](spec/lock.md),
+[approval log](spec/approvals.md), and [cross-organization authorization](spec/cross-org.md).
+Transient TLS 1.3/QUIC session keys and the stateless relay cookie secret
+([Relay](spec/relay.md)) are the only symmetric secrets.
+
+A private identity key is a 32-byte Ed25519 seed drawn from the OS CSPRNG.
+Ephemeral nodes hold their key in memory.
+
+## 2. NodeId
+
+A node's NodeId is its 32-byte Ed25519 public key.
+
+* Text form: 64 lowercase hexadecimal characters without separators or prefix
+  (used in JSON fields `key`, `peer`, `src`, `dst`, `node`).
+* Ordering: lexicographical comparison over the 32 raw bytes, used for duplicate
+  connection tie-breaking ([Peer sessions (QUIC)](spec/session.md)).
+
+A NodeId is self-certifying: protocol messages naming a NodeId are trusted only
+after verifying a signature or authenticated TLS channel for that public key.
+Names, tags, and overlay addresses are server-assigned labels.
+
+## 3. Node names
+
+A node name is a lowercase DNS label:
+
+* 1 to 63 bytes of `a-z`, `0-9`, and `-`, not starting or ending with `-`;
+* unique within one network;
+* assigned by the server during `register` (in locked networks, signed in the
+  member declaration, see [Network lock (experimental)](spec/lock.md)).
+
+In an unlocked network, the server resolves a colliding name deterministically by
+appending `-2`, `-3`, up to `-99` (truncating the base if needed to stay within
+63 characters), failing with `name_taken` if all 99 candidates are occupied. A
+custom service label under the network suffix counts as occupied. In a locked
+network, any collision fails with `name_taken` and no suffix is appended.
+
+A registered node's name is fixed for the lifetime of its key; subsequent
+`register` requests carrying a different `name` ignore it and return the
+assigned name.
+
+### 3.1 The network suffix
+
+The network suffix is the DNS zone carried in `network.suffix` (at least two
+lowercase DNS labels, at most 253 bytes).
+
+## 4. Tags
+
+Tags are labels bound to a join key (`0..16` tags, each matching node-name
+grammar `1..63` bytes of `[a-z0-9-]`, no leading or trailing `-`, sorted
+ascending without duplicates in JSON). Nodes cannot set or modify their own
+tags. Tags are assigned on initial registration of a NodeId and remain fixed
+across reconnects (an already-registered node MUST NOT send `join_secret` on
+subsequent `register` calls, see [Control channel](spec/control.md) section 6.1).
+
+## 5. Overlay addresses
+
+### 5.1 IPv4 overlay address
+
+Each node is assigned one unique dotted-decimal IPv4 overlay address within the
+network's overlay CIDR. The address stays bound to the registered NodeId until
+the node is removed or expires; exhaustion returns `resource_limit`.
+
+### 5.2 IPv6 overlay address
+
+Every node also has a deterministic ULA IPv6 overlay address derived from the
+16-byte raw network ID and the node's 32-byte public key:
+
+* **Network prefix:** byte `0xfd` followed by the first 40 bits of
+  `SHA-256("latchet overlay-ip6 network prefix v1" || network_id[16])` (`/48`).
+* **Node address:** the 48-bit prefix followed by the first 80 bits of
+  `SHA-256("latchet overlay-ip6 node suffix v1" || node_key[32])`.
+* **In the map:** carried in `self.ip6` and `peers[].ip6`. Receivers MUST
+  recompute and reject mismatches
+  ([Network map](spec/netmap.md) section 6, check 10).
+* **Collisions:** registration rejects keys whose derived suffix collides with
+  an existing node (`invalid_argument`).
+
+Test vectors (`07..07` and `08..08` are 16-byte network IDs; `01..01` and
+`02..02` are 32-byte NodeIds):
+
+| Input | Result |
+|---|---|
+| prefix of network `07…07` | `fd88:833a:6602::/48` |
+| node `01…01` in network `07…07` | `fd88:833a:6602:7b4e:61b8:69b4:5cb:a128` |
+| node `02…02` in network `07…07` | `fd88:833a:6602:ed53:8f7b:d3f9:387f:220e` |
+| node `01…01` in network `08…08` | `fdc6:6759:36ab:7b4e:61b8:69b4:5cb:a128` |
+
+## 6. Join keys
+
+### 6.1 Format
+
+~~~
+latchet1.eyJ1IjoiY29udHJvbC5leGFtcGxlLm5ldDo3MzAwIiwiayI6IjlmOWY5ZjlmOWY5ZjlmOWY5ZjlmOWY5ZjlmOWY5ZjlmOWY5ZjlmOWY5ZjlmOWY5ZjlmOWY5ZjlmOWY5ZjlmOWYiLCJzIjoiWWszcFE3clQxbVo5eFcydkI0bkM2ZEU4ZkcwaEo1a0w3bU4xb1AzcVI1cyJ9
+~~~
+
+* Prefix: `latchet1.` (9 ASCII characters).
+* Remainder: canonical unpadded base64url ([Latchet protocol specification](spec/README.md)).
+* Maximum total token length: 3584 characters; maximum decoded payload: 2560
+  bytes.
+* Payload JSON object: strict schema requiring `u`, `k`, `s` and optional `m`,
+  `n`, `g`, `a`. Malformed, padded, or oversized tokens fail with
+  `invalid_join_token`.
+
+| Member | Type | Meaning | Validation |
+|---|---|---|---|
+| `u` | string | Primary control endpoint (`host:port`) | host: DNS name (`1..253` chars), IPv4, or bracketed IPv6 (`[2001:db8::1]:7300`); port `1..65535`; no scheme/path |
+| `k` | string | Server public key | 64 lowercase hex characters |
+| `s` | string | Secret part of the join key | `16..128` canonical unpadded base64url chars |
+| `m` | array of strings, optional | Backup control endpoints tried after `u` | `1..4` entries, each validated like `u` |
+| `n` | string, optional | Network lock: network public key | 64 lowercase hex characters (locked networks only) |
+| `g` | string, optional | Network lock: signed admission grant | canonical unpadded base64url of grant object (at most 512 decoded bytes) |
+| `a` | string, optional | Network lock: admission private key | canonical unpadded base64url PKCS#8 Ed25519 key (at most 96 decoded bytes) |
+
+Example: decoded 153-byte payload:
+
+~~~
+{"u":"control.example.net:7300","k":"9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f","s":"Yk3pQ7rT1mZ9xW2vB4nC6dE8fG0hJ5kL7mN1oP3qR5s"}
+~~~
+
+encodes to the 213-character token shown at the top of section 6.1. Nodes dial
+`u` and `m` entries in order, enforcing the pinned key `k` on every endpoint.
+
+### 6.2 Full and short join keys
+
+* Servers store only `SHA-256(decoded secret)` and verify in constant time.
+* A join key fixes `tags`, `ephemeral`, `ttl` (the key's lifetime from creation; a node it admits expires at
+  `first_registration + ttl`), `max_uses`
+  (`1` when non-reusable), and optional `delegable` scope (`tags`, `max_ttl`,
+  `max_children`).
+* Only new NodeId registrations consume a use (`ephemeral: true` in `register` is
+  advisory; server policy determines ephemerality).
+* Delegated tokens minted via `mint_child_key` ([Control channel](spec/control.md) section
+  6.8) are one level deep, always `ephemeral`, never delegable, and revoked when
+  the parent expires or is removed.
+
+Errors: `join_secret_invalid`, `join_secret_expired`, `join_secret_revoked`,
+`join_secret_exhausted`, `delegation_denied`, `delegation_tag_denied`,
+`delegation_ttl_denied`, `delegation_limit` ([Error codes](spec/errors.md)).
+
+### 6.3 Disconnect, logout, and removal
+
+* Disconnecting keeps persistent membership and assigned overlay address.
+* `logout` marks persistent nodes offline and deletes ephemeral memberships
+  immediately; un-graceful ephemeral disconnects expire after 60 seconds unless
+  paused via `pause`.
+* Removal deletes membership and requires a fresh join key to register again.
+
+### 6.4 Short join keys
+
+Short join keys omit control endpoints and the full server key, resolving them
+over HTTPS from a signed discovery document:
+
+~~~
+latchet1_aebagbafaydqqcikbmga2dqpca.lropxugvofkmpwcqqufmu5pmde.join.example.com
+~~~
+
+* Format: `latchet1_` (9 chars) + base32 `secret` (26 lowercase unpadded
+  RFC 4648 chars, canonical 16 bytes) + `.` + base32 `fingerprint` (26 chars,
+  first 16 bytes of `SHA-256(server public key)`) + `.` + discovery DNS domain
+  (`1..64` chars, lowercase DNS name with `>= 2` labels, non-numeric TLD, no IP
+  literal/port/path/uppercase/trailing dot).
+* Total length MUST be at most 128 characters (rejected with
+  `invalid_join_token`). Locked networks MUST NOT use short join keys.
+* The node sends the 16 secret bytes as 22-character unpadded base64url in
+  `register.join_secret`.
+
+#### Discovery document
+
+Fetched via `GET https://<domain>/.well-known/latchet-join HTTP/1.1` (`Host:
+<domain>`, `Connection: close`, TLS 1.3 only, no ALPN, no early data, 10-second
+deadline, no redirects, no `Transfer-Encoding`, status line + headers <= 16 KiB /
+64 lines, status `200` only, body <= 64 KiB matching `Content-Length` if set).
+WebPKI CA verification is not performed for this fetch; authenticity rests on the
+key fingerprint and Ed25519 signature:
+
+| Member | Type | Meaning |
+|---|---|---|
+| `payload` | string | unpadded base64url payload JSON (<= 2048 decoded bytes) |
+| `signature` | string | unpadded base64url 64-byte Ed25519 signature over `join-discovery/1 \|\| 0x00 \|\| payload bytes` |
+
+Payload strict object:
+
+| Member | Type | Meaning |
+|---|---|---|
+| `v` | integer | `1` |
+| `k` | string | Server public key, 64 lowercase hex characters |
+| `u` | array of strings | `1..5` control endpoints validated like `u` in section 6.1 |
+
+Verification checks: `SHA-256(k)[0..16]` equals fingerprint
+(`discovery_key_mismatch`), `signature` verifies over exact decoded payload
+bytes under `k` (`discovery_signature_invalid`), then endpoints dial as with a
+full join key (`discovery_unreachable`, `discovery_too_large`,
+`discovery_invalid` on fetch/parse failure). Already-registered nodes whose
+pinned server key matches the fingerprint reconnect directly from saved state
+without fetching the discovery document.
+
+## 7. Certificates and public key verification
+
+### 7.1 Credential format
+
+Every TLS 1.3 endpoint presents one self-signed X.509 v3 DER certificate
+(<= 2048 bytes, without a certificate chain, certificate compression, or PEM encoding):
+
+* SubjectPublicKeyInfo OID: Ed25519 (`1.3.101.112`) carrying the 32-byte public
+  key.
+* Signature algorithm & TLS `CertificateVerify` signature scheme: Ed25519
+  (`0x0807`).
+* Subject, issuer, serial number, validity timestamps, and extensions MUST NOT
+  be used for identity or authorization.
+
+### 7.2 Verification rule
+
+1. Require TLS 1.3 (reject TLS 1.2 and below, QUIC 0-RTT, and session
+   resumption).
+2. Extract the single certificate (reject > 2048 bytes or chains > 1).
+3. Parse SubjectPublicKeyInfo, require Ed25519 OID and 32-byte key.
+4. Require byte-for-byte equality with the expected 32-byte public key.
+5. Verify TLS 1.3 `CertificateVerify` with Ed25519 (`0x0807`).
+
+### 7.3 Expected keys per channel
+
+| Channel | Presenter | Expected key | Client certificate |
+|---|---|---|---|
+| Control channel | server cert + node cert | node verifies pinned server key (and active rotation window); server extracts NodeId | required (mutual TLS) |
+| Peer QUIC session | both node certs | dialler checks target NodeId; accepter checks applied `netmap.peers` | required (mutual TLS) |
+| Relay TCP fallback | relay cert | node checks `relays[].key` from netmap | none (uses relay `AUTH`) |
+
+### 7.4 Server key rotation
+
+Before switching server identity keys, the server publishes `server_key_next` in
+network maps: `{"key": "<64 hex>", "at": <unix seconds>, "sig": "<128 hex>"}`.
+
+* `sig` is the current server key's Ed25519 signature over the 65-byte input
+  `"latchet-server-key-next/1" || key[32] || at_be_u64[8]`.
+* Nodes verify `sig` under the currently pinned server key; unverified
+  announcements MUST be ignored without failing the map.
+* From 1 hour before `at`, nodes MUST accept either the pinned key or `key` on
+  control connections and relay ticket signatures, pinning `key` permanently upon
+  authenticating a connection presenting it.
+* Seven days after `at`, nodes MUST reject the old key on control connections
+  and (for ticket verification once `key` is pinned) drop it cleanly.
+* Nodes offline across the entire window fail control auth with
+  `server_key_changed`.
+
+### 7.5 TLS parameters
+
+TLS 1.3 only, 0-RTT and session resumption disabled, certificate compression
+disabled. Control clients send the hostname from `u` or the network suffix when
+dialing an IP literal as SNI; QUIC peers send `<peer>.<suffix>`; receivers MUST
+NOT fail authentication based on SNI.
+
+
+<!-- source: https://docs.latchet.dev/spec/control.md -->
+
+# Control channel
+
+Every node maintains one TLS 1.3 connection to the server for registration,
+network maps, endpoint and service announcements, liveness, and connection
+event batches.
+
+## 1. Transport
+
+* TCP to the server's control endpoint.
+* Mutual TLS 1.3 ([Identity and credentials](spec/identity.md) section 7). The node verifies the
+  server certificate's Ed25519 key against the pinned server key; the server
+  extracts the NodeId from the client certificate. TLS 1.2 and earlier and
+  0-RTT MUST be rejected.
+* Both sides negotiate ALPN `latchet-ctl/1`. A server closes a connection that
+  negotiated no ALPN without sending a frame, and a client closes one whose
+  server selected none and reports `version_unsupported`
+  ([Protocol version](spec/compat.md)).
+* The server enforces a 10-second TLS handshake timeout. After a successful
+  `register`, the server closes any older control connection for the same NodeId.
+
+## 2. Framing
+
+| Field | Type | Size | Encoding |
+|---|---|---|---|
+| length | u32 | 4 bytes | big-endian length of the JSON payload in bytes |
+| payload | bytes | `length` bytes | UTF-8 JSON object |
+
+Rules:
+
+* `length` MUST be between 2 and 1048576 (1 MiB) inclusive. Receivers MUST
+  close the connection immediately without an error frame when `length` is out
+  of bounds, the payload is invalid JSON, or the payload is not a single JSON
+  object conforming to [Latchet protocol specification](spec/README.md).
+* Frames are independent and requests, responses, and events may interleave.
+  Responses correlate by `id`, not position.
+* At most 64 requests may be in flight per connection; excess requests receive
+  `resource_limit`.
+
+## 3. Message envelopes
+
+### 3.1 Request
+
+~~~
+{"id": <integer>, "method": "<string>", "params": {<object>}}
+~~~
+
+* `id`: integer in `1..(2^53-1)`, unique among in-flight requests on the
+  connection (reusable after response). Out-of-range, non-integer, or duplicate
+  in-flight `id` values elicit `invalid_request` (when recoverable) and close
+  the connection.
+* `method`: one of the methods in section 6.
+* `params`: strict object matching the method's parameters (`{}` when empty);
+  unknown parameters produce `invalid_params`.
+* Only clients send requests; a server frame shaped as a request triggers a
+  connection close. Unknown fields on the request envelope produce
+  `invalid_request`.
+
+### 3.2 Response
+
+Success:
+
+~~~
+{"id": <integer>, "result": {<object>}}
+~~~
+
+Failure:
+
+~~~
+{"id": <integer>, "error": {"code": "<string>", "message": "<string>", "hint": "<string>"}}
+~~~
+
+* `id` echoes the request `id`. Exactly one of `result` and `error` is present.
+* `result` uses a lenient schema: clients MUST ignore unknown fields.
+* `error.code` comes from [Error codes](spec/errors.md); unknown codes map to
+  `unknown` while retaining `message` and `hint` (each at most 512 bytes and
+  free of credentials).
+* Clients ignore responses whose `id` is not in flight and treat a request
+  without a response after 15 seconds as a failed connection (section 4.4).
+
+### 3.3 Event
+
+~~~
+{"event": "<string>", "data": {<object>}}
+~~~
+
+* Defined events are `netmap` (section 7), `map_error` (section 7.1),
+  `netmap_delta` (section 7.2), and `netmap_part` (section 7.3). Receivers MUST
+  ignore unknown event names and unknown envelope members. The `data` of
+  `netmap`, `netmap_delta`, `netmap_part` and `map_error` is strict: an unknown
+  member at any depth makes the event undecodable, so a receiver cannot
+  apply it (an unknown member in `netmap_delta` or `netmap_part` is a protocol
+  violation that drops the control connection).
+
+## 4. Connection lifecycle
+
+### 4.1 Connect
+
+1. Dial control endpoints from the join key in order (`u`, then each `m` entry)
+   using a 5-second TCP connect timeout and 10-second TLS 1.3 handshake
+   timeout, verifying the pinned server key on each endpoint.
+2. Re-resolve DNS hostnames on every connection attempt.
+3. Send `register` as the first request; any other first request fails with
+   `unauthorized` and closes the connection.
+4. Servers close unauthenticated connections that send no frame within 10
+   seconds after TLS handshake completion.
+
+### 4.2 Register outcome
+
+* On success, the node calls `watch_netmap` and starts the 30-second ping
+  timer.
+* Permanent failures (stop retrying): `join_secret_invalid`,
+  `join_secret_expired`, `join_secret_revoked`, `join_secret_exhausted`,
+  `invalid_join_token`, `node_removed`, `node_expired`, `version_unsupported`,
+  `name_taken`.
+* Transient failures (retry per section 4.4): `internal`, `rate_limited`,
+  `resource_limit`, `control_unavailable`, and TCP/TLS errors.
+
+### 4.3 Liveness
+
+* Nodes send `ping` every 30 seconds.
+* Either side declares the connection lost after 90 seconds with no received
+  frame, on write failure, or on a 15-second request timeout.
+* On `logout`, the server answers `{}` and closes the connection; the node does
+  not reconnect automatically.
+* On `pause` (silent power mode), the server answers `{}`, marks the node
+  offline with `paused: true`, clears its endpoints and `home_relay`, preserves
+  registration, and closes the connection.
+
+### 4.4 Reconnect
+
+The first reconnect after connection loss waits a uniform random delay in 0–5 s.
+Subsequent attempts wait `1, 2, 4, 8, 16, 32, 60, 60, ...` seconds with ±20%
+uniform jitter, capped at 60 s. Backoff resets after a successful `register`.
+
+### 4.5 Disconnect timers
+
+* When the control connection closes, the server immediately marks `online` as
+  `false` and clears published endpoints in subsequent maps.
+* Ephemeral nodes are deleted 60 seconds after disconnect unless they
+  disconnected via `pause` (which preserves membership) or `logout` (which
+  deletes immediately).
+* Removed or expired nodes disappear from every peer's map, and their relay
+  tickets stop renewing.
+
+## 5. Version check
+
+The version is checked during `register`:
+
+* `protocol` is a required integer: the one protocol version the client speaks
+  (`1` for this specification).
+* The server reads `protocol` and `version` before it validates the other
+  parameters. Unless `protocol` equals its own version, it responds with
+  `version_unsupported`, whose `message` names both releases and whose `hint`
+  names the side to upgrade and the release to upgrade it to, and closes the
+  connection ([Protocol version](spec/compat.md) section 2).
+
+## 6. Methods
+
+All methods are client-to-server requests with strict parameter schemas.
+
+### 6.1 `register`
+
+Parameters:
+
+| Member | Type | Presence | Limits and meaning |
+|---|---|---|---|
+| `join_secret` | string | optional | `s` member of a join key; required for unknown or removed NodeIds, forbidden for already-registered NodeIds |
+| `name` | string | optional | Requested node name (1..63 DNS label chars); ignored when already registered |
+| `hostname` | string | required | OS host name, 1..253 printable ASCII (`0x21..0x7E`), informational |
+| `os` | string | required | Recommended `linux`, `macos`, `windows`, `other`, 1..32 printable ASCII, informational |
+| `arch` | string | required | Recommended `x86_64`, `aarch64`, `armv7`, `x86`, `other`, 1..32 printable ASCII, informational |
+| `version` | string | required | Client software version, 1..64 printable ASCII, informational |
+| `ephemeral` | bool | optional | Advisory; the server determines ephemerality from the join key |
+| `protocol` | integer | required | The protocol version the client speaks; `1` |
+
+Result:
+
+| Member | Type | Meaning |
+|---|---|---|
+| `name` | string | Assigned node name |
+| `ip` | string | Assigned overlay IPv4 address |
+| `tags` | array of string | Granted tags, sorted and unique |
+| `network` | object | `{"id": <22 base64url chars>, "suffix": <string>, "range": <string>}`, all required; `range` is the IPv4 range the server allocates overlay addresses from, in CIDR form with no host bits (`"10.235.0.0/24"`). It is informational: a node shows it and routes nothing by it |
+| `expires_at` | integer or null | UNIX seconds of node expiry, or null |
+
+Behaviour:
+
+* MUST be the first request on the connection. Only a new NodeId registration
+  consumes one use of a join key.
+* If the server has no record (or tombstone) for a `register` without `join_secret`, it
+  returns `node_removed` (`unauthorized` is reserved for requests sent before
+  `register`).
+* Rate limit: 1 per 5 seconds per connection and 10 attempts per minute per
+  source IP.
+
+Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,
+`join_secret_revoked`, `join_secret_exhausted`, `node_removed`,
+`node_expired`, `name_taken`, `invalid_params`, `rate_limited`,
+`resource_limit`, `unauthorized`, `internal`.
+
+### 6.2 `watch_netmap`
+
+Subscribes to network map pushes. Parameters: `{}`. Result: `{}`.
+
+Immediately after the response, the server sends the current `netmap` event and
+subsequently pushes updates as described in section 7. Rate limit: 1 per second.
+
+Errors: `rate_limited`, `internal`.
+
+### 6.3 `set_endpoints`
+
+Publishes reachability candidates and chosen home relay.
+
+Every node MUST call it after registering, including a node that only dials out
+and accepts nothing: peers send relayed packets to a node only through its
+published `home_relay`, and a node with neither a `home_relay` nor candidates in
+the map has no path at all, so peers cannot answer on a connection it opened. An
+empty `candidates` list with a `home_relay` is valid. A node publishes again
+whenever its candidates or home relay change.
+
+Parameters:
+
+| Member | Type | Presence | Limits and meaning |
+|---|---|---|---|
+| `candidates` | array of object | required | 0..16 entries: `{"addr": "<ip>:<port>", "kind": "host"\|"reflexive"\|"manual"}` |
+| `home_relay` | string or null | required | Chosen relay id or null |
+
+Validation: rejects unspecified (`0.0.0.0`, `::`), multicast, broadcast
+(`255.255.255.255`), and port 0 with `address_invalid`; rejects duplicate
+addresses with `invalid_endpoint`; requires `home_relay` to match a relay in the
+network or null (`invalid_params`). Result: `{}`. Rate limit: 1 per second.
+
+Errors: `address_invalid`, `invalid_endpoint`, `invalid_params`,
+`rate_limited`, `internal`.
+
+### 6.4 `set_services`
+
+Publishes TCP and UDP ports accepted from the network and consented node roles.
+
+Parameters:
+
+| Member | Type | Presence | Limits and meaning |
+|---|---|---|---|
+| `services` | array of object | required | 0..256 entries: `{"proto": "tcp"\|"udp", "port": <1..65535>, "available": <bool, optional>}` |
+| `offers` | array of string | optional | Sorted unique role names; the only role is `router`; omitted means empty |
+
+* Duplicate `(proto, port)` pairs are rejected with `service_invalid`.
+* `available` MAY be included only on `tcp` entries (`udp` entries with
+  `available` fail with `service_invalid`). Absent `available` means no health
+  state, never unavailable.
+* `offers` replaces any previous offers as a whole.
+* Result: `{}`. Rate limit: 1 per second.
+
+Errors: `service_invalid`, `invalid_params`, `rate_limited`, `internal`.
+
+### 6.5 `ping`
+
+Parameters: `{}`. Result: `{}`. Sent every 30 seconds. Rate limit: 2 per second.
+
+Errors: `rate_limited`, `internal`.
+
+### 6.6 `report_events`
+
+Reports observed connection outcomes (`1..500` entries).
+
+| Member | Type | Meaning |
+|---|---|---|
+| `peer` | string | Peer NodeId, 64 lowercase hex |
+| `proto` | string | `tcp` or `udp` |
+| `port` | integer | `1..65535` |
+| `result` | string | `allowed`, `denied`, or `not_published` |
+| `ts` | integer | UNIX seconds of attempt |
+
+Events older than 7 days or more than 60 seconds in the future are dropped
+silently without failing the batch. Result: `{}`. Rate limit: 1 per 5 seconds.
+
+Errors: `invalid_params`, `rate_limited`, `internal`.
+
+### 6.7 `logout`
+
+Parameters: `{}`. Result: `{}`. Server replies and closes; ephemeral nodes are
+deleted immediately and persistent nodes marked offline. Errors: `internal`.
+
+### 6.8 `mint_child_key`
+
+Mints a single-level child join key within the caller's delegation scope. A
+locked network returns `unsupported`.
+
+Parameters:
+
+| Member | Type | Presence | Limits and meaning |
+|---|---|---|---|
+| `tags` | array of string | required | 1..16 unique tags inside caller's delegation scope |
+| `ttl` | integer | required | `1..2592000` seconds, within caller scope's `max_ttl` |
+| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children` |
+
+Result:
+
+| Member | Type | Meaning |
+|---|---|---|
+| `token` | string | Complete join key ([Identity and credentials](spec/identity.md) section 6.1) |
+| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at` |
+
+Minted tokens admit `ephemeral`, non-delegable nodes whose membership ends when
+the parent is removed or expires.
+
+Errors: `delegation_denied`, `delegation_tag_denied`, `delegation_ttl_denied`,
+`delegation_limit`, `unauthorized`, `node_expired`, `invalid_params`,
+`unsupported`, `internal`.
+
+### 6.9 `netmap_resync`
+
+Requests a full `netmap` event after discarding an unapplicable `netmap_delta` or
+incomplete `netmap_part` sequence.
+
+Parameters: `{}`. Result: `{}`. The server sends a full `netmap` event with the
+current map even if its version matches the node's last received version, and
+nodes apply it unconditionally. Rate limit: 1 per second.
+
+Errors: `rate_limited`, `internal`.
+
+### 6.10 `pause`
+
+Signals transition into silent power mode before clean disconnect.
+
+Parameters: `{}`. Result: `{}`. Server answers `{}`, marks the node offline
+(`online: false`, `paused: true`), clears `endpoints` and `home_relay`, preserves
+registration, and updates the peers' maps. The client enters silent mode
+whatever the answer.
+
+Errors: `internal`.
+
+There are no other control methods. Unknown methods return `unknown_method` and
+keep the connection open; control channels never mutate policy, remove nodes, or
+create public ingress.
+
+## 7. The `netmap` event
+
+~~~
+{"event": "netmap", "data": {<network map object>}}
+~~~
+
+Sent immediately after `watch_netmap`, on relevant membership, service,
+endpoint, policy, ingress, or relay changes, and on relay ticket refresh
+([Network map](spec/netmap.md)).
+
+* `version` increases monotonically; nodes ignore non-resync updates whose
+  `version` is not greater than the last applied version.
+* Maps apply atomically and MUST be enforced within 5 seconds.
+* Map events exceeding 1 MiB are delivered as `netmap_part` events, up to
+  32 MiB; a larger map is answered with `map_error` (`netmap_too_large`).
+
+### 7.1 The `map_error` event
+
+~~~
+{"event": "map_error", "data": {<error object>}}
+~~~
+
+Sent at most once before closing the connection:
+
+* `netmap_too_large`: map exceeds 32 MiB.
+* `node_removed`: node or network removed (permanent; stop reconnecting).
+* `node_expired`: node membership expired (permanent; stop reconnecting).
+
+### 7.2 The `netmap_delta` event
+
+~~~
+{"event": "netmap_delta", "data": {
+   "base": 41, "version": 42,
+   "upsert": [{<peer object>}, ...],
+   "remove": ["<64 lowercase hex>", ...]}}
+~~~
+
+May be sent instead of `netmap` when only `peers[]` changed since `base`.
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `base` | integer | `1..(2^53-2)` | Expected previously applied version |
+| `version` | integer | `base+1..(2^53-1)` | Resulting map version |
+| `upsert` | array | 0..10000 entries | Peer entries to insert or replace, sorted by `name`, unique by `key` |
+| `remove` | array | 0..10000 keys | Peer NodeIds to remove, sorted ascending, disjoint from `upsert` |
+
+If `base` does not match the node's applied version or validation fails, the
+node discards the delta, keeps its previous view, and requests `netmap_resync`.
+Removing an absent key is a no-op. Delta application preserves unchanged fields
+(including `server_time` and `relay_ticket`); whole maps are sent whenever a
+ticket refreshes or non-peer fields change.
+
+### 7.3 The `netmap_part` event
+
+~~~
+{"event": "netmap_part", "data": {"version": 42, "index": 0, "count": 3,
+ "data": "<base64url without padding>"}}
+~~~
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `version` | integer | `1..(2^53-1)` | Reassembled event version |
+| `index` | integer | `0..count-1` | Zero-based slice index |
+| `count` | integer | `1..64` | Total parts in sequence |
+| `data` | string | unpadded base64url, at most 700000 decoded bytes (933334 chars) | Raw event JSON payload slice |
+
+Parts `0..count-1` MUST arrive consecutively with no intervening event.
+Concatenating decoded `data` yields one serialized `netmap` or `netmap_delta`
+event payload (at most 32 MiB). Out-of-order, interrupted, >32 MiB, or timed-out
+(30 s) sequences are discarded and trigger `netmap_resync`.
+
+## 8. Rejection and error behaviour
+
+| Situation | Behaviour |
+|---|---|
+| frame length out of range, invalid JSON, non-object payload, duplicate JSON key | close connection without response |
+| request envelope malformed, unknown member, bad `id` | `invalid_request` (if `id` recoverable), then close |
+| unknown method | `unknown_method`, connection stays open |
+| invalid params for known method | `invalid_params`, connection stays open |
+| pre-`register` method other than `register` | `unauthorized`, then close |
+| `register.protocol` differs from the server's version | `version_unsupported` naming the side to upgrade, then close |
+| connection negotiated no `latchet-ctl/1` | close after the TLS handshake without a frame |
+| rate limit exceeded | `rate_limited`, connection stays open |
+| internal server error | `internal` |
+| client sends response or event frame | close connection |
+
+## 9. Timers and limits
+
+| Constant | Value |
+|---|---|
+| TCP connect timeout | 5 s |
+| TLS handshake timeout | 10 s |
+| maximum frame size | 1 MiB (1048576 bytes) |
+| minimum frame size | 2 bytes |
+| maximum in-flight requests per connection | 64 |
+| client request timeout | 15 s |
+| pre-`register` first-frame deadline | 10 s |
+| ping interval / rate limit | 30 s / 2 per second |
+| liveness idle timeout (no received frame) | 90 s |
+| reconnect delay | 0–5 s initial random, then 1, 2, 4, 8, 16, 32, 60 s (±20% jitter, max 60 s) |
+| ephemeral disconnect grace (non-paused) | 60 s |
+| registration rate limits | 1 per 5 s per connection; 10 per minute per source IP |
+| maximum candidates / services per node | 16 / 256 |
+| maximum events per `report_events` batch | 500 |
+| `netmap_resync` rate limit | 1 per second |
+| `netmap_part` count / slice / total / timeout | 64 parts / 700000 bytes (933334 b64url chars) / 32 MiB / 30 s |
+
+
+<!-- source: https://docs.latchet.dev/spec/netmap.md -->
+
+# Network map
+
+The network map (netmap) carries a node's view of reachable peers, relays,
+compiled permissions, routes, custom names, and public ingress over the control
+channel ([Control channel](spec/control.md)). Full `netmap` events replace the node's
+entire view atomically.
+
+## 1. Structure
+
+~~~
+{
+  "version": 42,
+  "network": {"id": "u7Ql2mYb9Xe4Tz1pRc3aBw", "suffix": "<suffix>"},
+  "self": {"key": "<64 hex>", "name": "api", "ip": "100.64.0.5",
+           "tags": ["svc"], "expires_at": null},
+  "peers": [
+    {
+      "key": "<64 hex>",
+      "name": "db",
+      "ip": "100.64.0.7",
+      "tags": ["db"],
+      "online": true,
+      "endpoints": [{"addr": "203.0.113.9:41000", "kind": "reflexive"}],
+      "home_relay": "r1",
+      "services": [{"proto": "tcp", "port": 5432}],
+      "allow_in": ["tcp:5432"],
+      "allow_out": []
+    }
+  ],
+  "relays": [
+    {"id": "r1", "key": "<64 hex>", "udp": ["198.51.100.1:7301"],
+     "tcp": ["198.51.100.1:7301"], "region": "default"}
+  ],
+  "relay_ticket": {"payload": "<base64url>", "sig": "<base64url>"},
+  "endpoints": [],
+  "server_time": 1760000000
+}
+~~~
+
+Top-level objects use a strict schema with those eight required members plus the
+optional members below, which are omitted when they have no value. Invalid maps
+MUST NOT be applied (section 6).
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `version` | integer | `1..(2^53-1)` | Monotonic map version |
+| `network` | object | | `{"id": 22 base64url chars, "suffix": 1..253 chars}` |
+| `self` | object | | Receiving node's identity and attributes |
+| `peers` | array | `0..10000` | Visible peers, sorted by `name` ascending (byte order) |
+| `relays` | array | `0..64` | Relays sorted by `id` ascending |
+| `relay_ticket` | object | | Node's current relay ticket |
+| `endpoints` | array | `0..256` | Assigned public ingress (empty unless gateway) |
+| `server_time` | integer | | UNIX seconds when produced |
+| `server_key_next` | object | optional | Next server key announcement ([Identity and credentials](spec/identity.md) section 7.4) |
+| `names` | array | optional, `0..1024` | Visible custom names |
+| `multihop_offers` | array | optional, `0..1024` | Eligible directed relay offers (`mh: true` ticket only) |
+
+### 1.1 `self`
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `key` | string | 64 lowercase hex | Node's NodeId |
+| `name` | string | `1..63` chars | Assigned node name |
+| `ip` | string | dotted decimal IPv4 | Overlay IPv4 address |
+| `ip6` | string | optional, IPv6 text | Derived IPv6 overlay address |
+| `tags` | array of string | `0..16`, sorted, unique | Granted tags |
+| `expires_at` | integer or null | | UNIX seconds expiry or null |
+| `routes_out` | array | optional, `0..256` | Approved routes usable by this node; absent when none applies |
+| `routes_in` | array | optional, `0..256` | Approved routes served as router; absent when none applies |
+
+#### Route objects
+
+```json
+{"name": "crm-db", "via": "<64 hex>",
+ "targets": ["10.20.0.5", "10.20.0.0/24", "*.corp.internal"],
+ "ports": ["tcp:5432"]}
+```
+
+```json
+{"name": "crm-db", "src": ["<64 hex>", "<64 hex>"],
+ "targets": ["10.20.0.5", "10.20.0.0/24", "*.corp.internal"],
+ "ports": ["tcp:5432"]}
+```
+
+| Member | Meaning |
+|---|---|
+| `name` | Unique route name (`1..63` chars) |
+| `via` | Router NodeId (MUST appear in `peers[]`) |
+| `src` | Authorized source NodeIds (sorted ascending, unique) |
+| `targets` | Canonical sorted unique targets: IPv4 addresses (byte order), then IPv4 CIDRs `(network, prefix)`, then host names or `*.` patterns (lowercase byte order) |
+| `ports` | Canonical port specifications (section 3, plus optional `icmp` with `icmp-via`) |
+
+Approved routes keep source and router nodes visible in each other's `peers[]`
+even when both `allow_in` and `allow_out` are empty.
+
+### 1.2 `peers[]`
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `key` | string | 64 lowercase hex | Peer NodeId |
+| `name` | string | `1..63` chars | Peer name |
+| `ip` | string | dotted decimal IPv4 | Peer overlay IPv4 address |
+| `ip6` | string | optional, IPv6 text | Peer derived IPv6 overlay address |
+| `tags` | array of string | `0..16`, sorted, unique | Display tags |
+| `online` | bool | | Whether peer holds an active control connection |
+| `paused` | bool | optional | `true` when peer paused in silent mode (absent = `false`) |
+| `endpoints` | array | `0..16` | Reachability candidates sorted by `(kind_rank, ip_octets, port)` |
+| `home_relay` | string or null | | Peer's chosen relay id or null |
+| `services` | array | `0..256` | Published ports sorted by `(proto, port)` |
+| `allow_in` | array of string | `0..256` | Ports this peer may reach on this node |
+| `allow_out` | array of string | `0..256` | Ports this node may reach on this peer |
+| `offers` | array of string | optional, sorted, unique | Peer-advertised consented roles; the only role is `router` |
+
+Endpoint kinds rank as `host` (0), `reflexive` (1), `manual` (2); duplicate or
+unsorted endpoints are invalid.
+
+`services[].proto` is `tcp` or `udp` (`port` `1..65535`). A `tcp` service entry
+may carry `"available": <bool>`; `udp`
+entries carrying `available` MUST be rejected. Absent `available` means no health
+status. Nodes receiving `available: false` or `paused: true` fail dials locally
+with `service_unavailable` or `peer_paused` before opening a stream
+([Peer sessions (QUIC)](spec/session.md)).
+
+### 1.3 `relays[]`
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `id` | string | `1..63` chars `[a-z0-9][a-z0-9-]*` | Unique relay identifier |
+| `key` | string | 64 lowercase hex | Relay Ed25519 public key |
+| `udp` | array of string | `0..2` | UDP endpoints (`<ip>:<port>` or `[<ipv6>]:<port>` with `ipv6`) |
+| `tcp` | array of string | `0..2` | TCP/TLS fallback endpoints |
+| `region` | string | `1..32` chars `[a-z0-9-]` | Operator region label |
+
+At least one of `udp` or `tcp` is non-empty.
+
+### 1.4 `relay_ticket`
+
+| Member | Type | Meaning |
+|---|---|---|
+| `payload` | string | canonical unpadded base64url of ticket JSON bytes |
+| `sig` | string | canonical unpadded base64url 64-byte Ed25519 signature |
+
+Payload JSON: `{"node": "<64 hex>", "net": "<network id>", "exp": <integer>}`
+(plus optional claims in [Relay](spec/relay.md) section 6). `node` MUST equal
+`self.key`, `net` MUST equal `network.id`, and `sig` MUST verify under the
+pinned server key over `relay-ticket/1 || 0x00 || payload bytes`
+([signing purposes](spec/README.md#ed25519-signing-purposes)).
+
+Default lifetime is 3600 seconds; servers push refreshed full maps after
+`max(lifetime - 2100, lifetime / 3, 5)` seconds (1500 seconds by default).
+
+### 1.5 `endpoints[]`
+
+Present only for nodes carrying the `gateway` tag; each entry specifies a
+compiled public ingress:
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `name` | string | `1..63` chars | Unique ingress name |
+| `listen` | string | `tcp:<port>` | Gateway public listen port |
+| `target` | string | 64 lowercase hex | Target peer NodeId |
+| `port` | string | `tcp:<port>` | Port on target node |
+| `allow_cidrs` | array of string | `1..64` | Allowed IPv4 source CIDRs |
+| `expires_at` | integer or null | | UNIX seconds expiry or null |
+
+Gateways open listeners within 5 seconds of map delivery and close them within
+5 seconds of removal or expiry.
+
+### 1.6 `names[]`
+
+~~~
+"names": [
+  {"name": "api.example.com",
+   "targets": [{"kind": "node", "key": "<64 hex>"}, {"kind": "node", "key": "<64 hex>"}]}
+]
+~~~
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `name` | string | lowercase DNS name (`>= 2` labels, <= 253 bytes; optional leading `*.`) | Resolved name |
+| `targets` | array | `1..8` entries, sorted by `key`, unique | Visible target nodes (`self.key` or in `peers[]`) |
+| `targets[].kind` | string | `node` | Unknown kinds MUST be rejected |
+| `targets[].key` | string | 64 lowercase hex | Target NodeId |
+
+Resolution checks node names (short or `<name>.<suffix>`) before custom names;
+among custom names, exact matches precede the longest matching wildcard. Custom
+names under `<suffix>` share the node-name namespace: collisions trigger `-2..-99`
+numbering in unlocked networks, or `name_taken` in locked networks
+([Identity and credentials](spec/identity.md) section 3, [Network lock (experimental)](spec/lock.md) section 1.2).
+
+## 2. Minimisation
+
+For every ordered pair of distinct nodes `(A, B)`, let `allowed(A, B)` be the
+ports policy permits `A` to reach on `B` (plus any public ingress permission
+`gateway -> target:port`):
+
+* `B` appears in `A.peers` if and only if `allowed(A, B)` is non-empty,
+  `allowed(B, A)` is non-empty, or `(A, B)` share an approved policy route as
+  source and router.
+* In `A.peers`, `B` carries `allow_out = allowed(A, B)` and
+  `allow_in = allowed(B, A)`. Servers MUST compile both sides consistently from
+  the same effective policy (`allow_out` on A equals `allow_in` on B).
+* A peer with empty `allow_in` and `allow_out` MUST NOT appear unless `(A, B)`
+  share an approved route.
+
+## 3. Port specifications in `allow_in` and `allow_out`
+
+| Form | Meaning |
+|---|---|
+| `tcp:<n>` | single TCP port |
+| `udp:<n>` | single UDP port |
+| `tcp:<lo>-<hi>` | TCP port range (`lo < hi`) |
+| `udp:<lo>-<hi>` | UDP port range (`lo < hi`) |
+| `*` | all TCP and UDP ports |
+
+Canonical normalisation: expand into `(proto, port)` pairs, merge touching or
+overlapping ranges (`lo == hi` written as single port), sort `tcp` before `udp`
+and by `lo` ascending, collapse full `1..65535` TCP+UDP coverage into `*`.
+Non-canonical lists, uppercase protocols, port 0, or duplicates MUST be rejected.
+
+## 4. Relay inputs and multihop offers
+
+`relays[]` and `relay_ticket` feed relay selection ([Path layer](spec/path.md) and
+[Relay](spec/relay.md)).
+
+### 4.1 Multihop offers
+
+Present only when the ticket carries `mh: true`.
+Sorted strictly ascending by `(entry, exit)`, unique, at most 1024 entries:
+
+```json
+{"entry": "<16 lowercase hex>", "exit": "<16 lowercase hex>", "predicted_ms": 20, "share": 1000}
+```
+
+| Field | Limits | Meaning |
+|---|---|---|
+| `entry` | 16 lowercase hex | 8-byte entry relay wire ID ([Relay](spec/relay.md) section 2.2); MUST exist in `relays[]` and differ from `exit` |
+| `exit` | 16 lowercase hex | 8-byte exit relay wire ID; MUST exist in `relays[]` |
+| `predicted_ms` | integer, `0..65535` | Backbone latency estimate in milliseconds |
+| `share` | integer, `0..1000` | Eligible fraction in thousandths |
+
+## 5. Refresh and delivery rules
+
+Servers push new maps within 1 second of state changes (registration, disconnect,
+endpoint/service/policy/relay/ingress changes, or ticket refresh). Nodes MUST
+ignore updates with `version <= applied_version` (unless sent in response to
+`netmap_resync`) and enforce newly applied maps within 5 seconds.
+
+## 6. Validation by the node
+
+Before applying a map, a node MUST verify all checks below. If any check fails,
+the node MUST NOT apply the rejected map, MUST retain its previous valid map
+for established connections while keeping the control channel open to receive a
+replacement map, MUST report the failure (`netmap_invalid`), and in a locked
+network MUST refuse new inbound and outbound peer sessions until a verified
+higher-version map is applied ([Network lock (experimental)](spec/lock.md) section 5):
+
+1. Object schema matches sections 1–3 with all bounds, sorting, uniqueness, and
+   string grammars enforced.
+2. `self.key` equals this node's NodeId.
+3. `relay_ticket` parses, `node == self.key`, `net == network.id`, and `sig`
+   verifies under the pinned server key.
+4. Every peer's `allow_in` and `allow_out` are canonical port lists.
+5. No duplicate peer keys or relay IDs; every `home_relay` names a relay in
+   `relays[]`.
+6. Present `routes_out` and `routes_in` lists are sorted by `name`, unique,
+   <= 256 entries, reference peers in `peers[]`, and use canonical sorted
+   `targets` and `ports` (with sorted unique `src`).
+7. Present `peers[].offers` lists are sorted, unique, and name only defined
+   roles.
+8. Present `names` lists are sorted by `name`, unique, <= 1024 entries, valid
+   DNS/wildcard grammar, and point solely to `self.key` or peers in `peers[]`
+   (`1..8` sorted unique targets).
+9. Every present `self.ip6` and `peers[].ip6` equals the address derived from
+   `network.id` and that key ([Identity and credentials](spec/identity.md) section
+   5.2).
+10. Present `multihop_offers` lists have <= 1024 entries sorted by
+    `(entry, exit)` naming distinct relays from `relays[]` with `share` in
+    `0..=1000`.
+
+## 7. Incremental delivery
+
+Servers MAY emit `netmap_delta` ([Control channel](spec/control.md) section 7.2)
+whenever only `peers[]` changed since `base`.
+
+* Every `upsert` entry MUST match the byte-identical whole-map entry for that
+  version (including lock and `ip6` fields).
+* Nodes apply a delta only when `base == applied_version`; any mismatch triggers
+  `netmap_resync`.
+
+
+<!-- source: https://docs.latchet.dev/spec/policy.md -->
+
+# Policy
+
+Policy defines which nodes may reach which destination ports, which off-network
+targets may be reached through router nodes, and which public ingress listeners
+gateways expose. The control plane compiles policy documents into per-node
+network maps ([Network map](spec/netmap.md)), and destination nodes enforce access on
+every session stream alongside port publication ([Peer sessions (QUIC)](spec/session.md)).
+
+## 1. Document
+
+~~~
+{
+  "rules": [
+    {"src": ["tag:agent"], "dst": ["tag:db"], "ports": ["tcp:5432"]},
+    {"src": ["node:laptop"], "dst": ["*"], "ports": ["*"]}
+  ],
+  "tests": [
+    {"src": "tag:agent", "dst": "tag:db", "port": "tcp:5432", "expect": "allow"},
+    {"src": "tag:agent", "dst": "tag:db", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}
+~~~
+
+Maximum size: 1 MiB (1048576 bytes), strict UTF-8 JSON object without duplicate
+or unknown members (nesting depth <= 32). `rules`, `tests`, and `endpoints` are
+required; `routes` is optional (section 7). Violations fail with
+`invalid_policy`.
+
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `rules` | array | yes | Allow rules (`[]` denies all node-to-node traffic) |
+| `tests` | array | yes | Self-tests checked against the policy document |
+| `endpoints` | array | yes | Public ingress declarations (`[]` for none) |
+| `routes` | array | no | Off-network routes (`[]` or omitted for none) |
+
+## 2. Rules
+
+| Member | Type | Limits | Meaning |
+|---|---|---|---|
+| `src` | array of selector | `1..64`, unique | Source nodes |
+| `dst` | array of selector | `1..64`, unique | Destination nodes |
+| `ports` | array of port spec | `1..64`, unique | Allowed ports |
+
+At most 4096 rules per document. Policy is the unordered union of all rules
+(default deny; there are no deny rules).
+
+### 2.1 Selectors
+
+| Form | Matches |
+|---|---|
+| `*` | every node |
+| `tag:<t>` | every node carrying tag `<t>` |
+| `node:<name>` | node with assigned name `<name>` |
+
+`<t>` and `<name>` follow node-name grammar (`1..63` chars `[a-z0-9-]`, no
+leading or trailing `-`, [Identity and credentials](spec/identity.md)). Invalid syntax produces
+`invalid_policy`.
+
+### 2.2 Port specifications
+
+| Form | Meaning |
+|---|---|
+| `*` | all TCP and UDP ports (`1..65535`; does not cover `icmp`) |
+| `tcp:<n>` | single TCP port (`1..65535`) |
+| `udp:<n>` | single UDP port (`1..65535`) |
+| `tcp:<lo>-<hi>` | TCP range (`1 <= lo <= hi <= 65535`) |
+| `udp:<lo>-<hi>` | UDP range (`1 <= lo <= hi <= 65535`) |
+| `icmp` | routed ICMP echo (allowed in `routes[].ports` only, invalid in `rules[].ports`) |
+
+Lowercase protocol names only; port `0`, leading zeros, and inverted ranges are
+invalid.
+
+### 2.3 Matching semantics
+
+A rule permits `(S, D, proto, port)` when `S` matches at least one `src`
+selector, `D` matches at least one `dst` selector, and `(proto, port)` falls in
+`ports`.
+
+## 3. Tests
+
+| Member | Type | Limits |
+|---|---|---|
+| `src` | selector | single selector string |
+| `dst` | selector | single selector string |
+| `port` | port specification | single `tcp:<n>` or `udp:<n>` (no ranges or `*`) |
+| `expect` | string | `"allow"` or `"deny"` |
+
+At most 4096 tests. Mismatches against the rule engine produce
+`policy_test_failed`.
+
+## 4. Engine evaluation
+
+For any ordered pair of distinct nodes `(S, D)`, `allow(S, D, proto, port)`
+returns `true` if any rule matches and `false` otherwise. At connection setup,
+both `allow(S, D, proto, port)` AND destination `D` publishing `(proto, port)`
+are required ([Peer sessions (QUIC)](spec/session.md)).
+
+## 5. Compilation into network maps
+
+The server compiles for every ordered pair of distinct registered nodes `(S, D)`:
+
+~~~
+allowed(S, D) = { (proto, port) | allow(S, D, proto, port) }
+~~~
+
+and emits in `S`'s netmap:
+
+* peer entry `D` only when `allowed(S, D)` is non-empty, `allowed(D, S)` is
+  non-empty, or `(S, D)` share an approved route (minimisation,
+  [Network map](spec/netmap.md) section 2);
+* `allow_out = allowed(S, D)` and `allow_in = allowed(D, S)` in canonical merged
+  range form ([Network map](spec/netmap.md) section 3, at most 256 entries per direction);
+* public ingress adds an implicit permission `allowed(G, T) |= { P }` for each
+  active ingress from gateway `G` to target `T` on port `P`.
+
+A document whose compiled output produces more than 256 canonical entries for
+any direction fails with `invalid_policy`; one producing a map above 32 MiB
+fails with `netmap_too_large`.
+
+## 6. Public ingress
+
+| Member | Type | Required | Limits and meaning |
+|---|---|---|---|
+| `name` | string | yes | `1..63` chars `[a-z0-9-]`, unique |
+| `gateway` | selector | yes | `node:<name>` of a registered node carrying tag `gateway` |
+| `listen` | port | yes | `tcp:<n>` only |
+| `target` | selector | yes | `node:<name>` of an existing node (`!= gateway`) |
+| `port` | port | yes | `tcp:<n>` only |
+| `allow_cidrs` | array of string | yes | `1..64` unique canonical IPv4 CIDRs (`0.0.0.0/0` explicit) |
+| `expires_at` | string or null | no | RFC 3339 UTC timestamp with `Z`, second precision, in the future |
+
+Limits: at most 256 ingress entries total, at most 64 per gateway, unique
+`(gateway, listen)` pair (`endpoint_conflict`). Public ingress supports TCP
+only, configured via `tcp:<n>` in `listen` and `port` (there is no `proto`
+field).
+
+A gateway receiving an active `endpoints[]` entry ([Network map](spec/netmap.md) section
+1.5) MUST:
+
+* open a TCP listener on `0.0.0.0:<listen>` within 5 seconds of appearance and
+  close it within 5 seconds of removal or expiry;
+* accept connections only from source IPv4 addresses matching `allow_cidrs`
+  (closing unauthorized sources immediately before reading application data);
+* forward accepted connections as `TCP_CONNECT` streams to `target` on `port`
+  without terminating TLS or modifying application bytes (capped at 256
+  concurrent connections and 50 accepts/s per entry).
+
+When `expires_at` passes, the entry is omitted from compiled maps and closed by
+the gateway without rewriting the stored policy document.
+
+## 7. Routes
+
+| Member | Type | Meaning |
+|---|---|---|
+| `name` | string (`1..63` chars) | Unique route name (node-name grammar) |
+| `via` | selector | `node:<name>` of the registered router node |
+| `targets` | array (`1..64`) | Unique canonical IPv4 addresses, IPv4 CIDRs (`host bits == 0`), or lowercase host names (optional leading `*.`) |
+| `ports` | array (`1..64`) | Unique port specs as in section 2.2, plus `icmp` |
+| `src` | array (`1..64`) | Unique selectors identifying source nodes |
+
+At most 256 routes per document (`invalid_policy` if `src` resolves to `via`).
+Traffic through a route requires both an approved route entry in the map and the
+router node's own `router` offer ([Control channel](spec/control.md) section 6.4); see
+[Peer sessions (QUIC)](spec/session.md) section 5.1 for router enforcement order.
+
+
+<!-- source: https://docs.latchet.dev/spec/session.md -->
+
+# Peer sessions (QUIC)
+
+Two nodes communicate over a single mutually authenticated QUIC version 1 (TLS
+1.3) connection per peer pair. Application TCP connections use QUIC
+bidirectional streams; application UDP associations use QUIC `DATAGRAM` frames
+multiplexed by flow ID.
+
+## 1. Transport and handshake
+
+* QUIC version 1 (RFC 9000) with TLS 1.3 (RFC 8446); TLS 1.2 and earlier,
+  0-RTT, early data, and session resumption MUST be disabled.
+* Key exchange: implementations SHOULD offer the hybrid group
+  `X25519MLKEM768` (TLS named group `0x11EC`, ML-KEM-768 plus X25519) ahead of
+  `X25519` and MUST support `X25519`. The two ends use the first group both
+  offer; no group is required beyond `X25519`, so a peer without the hybrid
+  group still connects. The same offer applies to the control channel and the
+  TCP relay fallback.
+* ALPN MUST be `latchet/1` (`8` bytes); other ALPNs or missing ALPN MUST be
+  refused.
+* Mutual TLS using each node's self-signed DER Ed25519 certificate (`<= 2048`
+  bytes, [Identity and credentials](spec/identity.md) section 7).
+* Diallers MUST verify the peer certificate's Ed25519 key equals target NodeId
+  before sending application data. Accepters MUST verify client NodeId is in
+  their currently applied `netmap.peers[]` (and `!= self.key`), closing
+  unlisted peers with `0x01` `peer_unknown`.
+* QUIC bit greasing MUST be disabled so every QUIC packet starts with byte
+  `>= 0x40` ([Path layer](spec/path.md)).
+* `DATAGRAM` extension: peers MUST support `max_datagram_frame_size >= 1200`
+  for UDP associations; peers without `DATAGRAM` MAY still open TCP streams,
+  while `UDP_ASSOC` / `UDP_ASSOC_VIA` attempts return status `0x04`
+  `unsupported`.
+
+## 2. Stream headers
+
+Each bidirectional stream opens with a header up to `259` bytes (`1 + 2 + 1 +
+255` maximum):
+
+| Type byte | Name | Header after type byte | Response |
+|---|---|---|---|
+| `0x01` | `TCP_CONNECT` | `port` u16 big-endian (`3` bytes total) | status byte (`0x00` -> raw bytes) |
+| `0x02` | `PING` | `nonce` 8 bytes (`9` bytes total) | exact 8 bytes echoed, no status byte |
+| `0x03` | `UDP_ASSOC` | `port` u16 big-endian (`3` bytes total) | status byte (`0x00` -> varint `flow_id`) |
+| `0x04` | `TCP_CONNECT_VIA` | `port` u16 big-endian, `len` u8, target `len` bytes | status byte (`0x00` -> raw bytes) |
+| `0x05` | `UDP_ASSOC_VIA` | `port` u16 big-endian, `len` u8, target `len` bytes | status byte (`0x00` -> varint `flow_id`) |
+| `0x06` | `ICMP_ECHO_VIA` | `len` u8, target `len` bytes, `id` u16, `seq` u16, `ttl` u8, `payload_len` u16 (`<= 1024`), `payload` | status/tag byte (`0x00`: `rtt_us` u32, `payload_len` u16, `payload`; `0x05`: `hop` IPv4[4], `rtt_us` u32) |
+| `0x10` | reserved | none (`1` byte total) | status `0x04` `unsupported`, close |
+| any other | unknown | — | reset stream with `0x01` `unknown_stream_type` |
+
+Malformed headers MUST reset the stream with application error `0x02`
+`malformed_header`.
+
+## 3. Status byte
+
+Stream setup replies begin with one status byte (`ICMP_ECHO_VIA` uses the
+additional `0x05` TimeExceeded tag defined in section 4.6):
+
+| Value | Name | Meaning |
+|---|---|---|
+| `0x00` | success | stream or association accepted |
+| `0x01` | policy denied | policy refuses source -> destination/target port |
+| `0x02` | port not published | destination does not publish port (or router role off) |
+| `0x03` | target unreachable | local delivery failed or router limit/timeout hit |
+| `0x04` | unsupported | stream type not supported |
+
+Non-`0x00` replies close the stream immediately (except `0x00`/`0x05` payloads
+in `ICMP_ECHO_VIA`); on standard stream types (`0x01`, `0x03`, `0x04`, `0x05`,
+`0x10`), values `5..255` are treated as `unsupported`.
+
+## 4. Type behaviour
+
+### 4.1 `TCP_CONNECT` (`0x01`)
+
+Status `0x00` is followed by unframed raw application bytes in both directions,
+propagating FIN/half-close and stream resets faithfully. QUIC stream reset/close
+codes map to string error codes as listed in section 7 and [Error codes](spec/errors.md).
+
+### 4.2 `PING` (`0x02`)
+
+Echoes the 8 nonce bytes verbatim and closes both sides.
+
+### 4.3 `UDP_ASSOC` (`0x03`)
+
+Status `0x00` is followed by a QUIC varint `flow_id` (unique and never reused on
+the connection). After status `0x00`, the stream carries no application bytes and
+acts as the association lifetime handle: closing either side releases the flow.
+
+Each QUIC `DATAGRAM` carries one frame:
+
+~~~
+type u8 || flow_id varint || [packet u64 || offset u16 || total u16] || payload
+~~~
+
+* Types `0xD0`/`0xD1` carry unfragmented UDP payloads (`low bit = 1` when
+  opened by connection acceptor). Types `0xD2`/`0xD3` carry fragments with
+  big-endian `packet u64`, `offset u16`, `total u16`.
+* Maximum original UDP payload: `65,507` bytes.
+* Accepters allocate sequential `flow_id`s starting at 0; exhausting `2^62 - 1`
+  closes the connection with `0x04` `too_many_streams` (and at most 256
+  concurrent UDP associations are allowed per connection, failing excess opens
+  with status `0x03`).
+* Fragments exceeding `total`, overlapping/conflicting lengths, or >64
+  fragments / >1 s partial lifetime are discarded silently without retransmission.
+
+### 4.4 `TCP_CONNECT_VIA` (`0x04`)
+
+Routed TCP via a router peer. Target is a 1..255-byte dotted
+IPv4 address or DNS hostname (`[A-Za-z0-9.-]`), never a CIDR, wildcard, or URL.
+The router resolves hostnames once after routing validation (section 5.1) and
+opens a single TCP stream (`0x02` if router role is off, `0x01` if refused by
+route rules, `0x03` on dial/limit failure).
+
+### 4.5 `UDP_ASSOC_VIA` (`0x05`)
+
+Routed UDP via a router peer, following `TCP_CONNECT_VIA`
+header/route checks and `UDP_ASSOC` flow/datagram framing. Hostnames resolve to
+the first valid permitted address for the association's lifetime.
+
+### 4.6 `ICMP_ECHO_VIA` (`0x06`)
+
+Requests include target,
+`id`, `seq`, `ttl` (`0` for default, `1..=255` hop limit), and bounded payload
+(`<= 1024` bytes). Router enforces section 5.1 requiring explicit `icmp` in the
+route's `ports` (`*` does not grant `icmp`) and at most 20 requests/s per
+source, sending an unprivileged ICMP echo (1 s timeout):
+
+* **Reply `0x00`:** `rtt_us` (`u32`), `payload_len` (`u16 <= 1024`), echoed
+  `payload`.
+* **TimeExceeded tag `0x05`:** router `hop` IPv4 (`4` bytes), `rtt_us` (`u32`)
+  (stream-specific outcome tag, distinct from section 3 status codes).
+* **`0x03` / `0x01` / `0x02` / `0x04`:** timeout/unreachable, denied, router
+  off, or OS refuses unprivileged ICMP / TTL error delivery.
+
+### 4.7 Reserved (`0x10`)
+
+One-byte header answered with status `0x04` `unsupported` and immediate close.
+
+## 5. Access check
+
+Accepters check in exact order against the latest applied netmap before writing
+a status byte:
+
+1. `peer` MUST remain in `netmap.peers[]`. New streams arriving while a departed
+   peer's connection drains are reset immediately with `0x05` `not_allowed`.
+2. Port MUST be covered by `peer.allow_in`. Otherwise reply status `0x01`
+   `policy denied`.
+3. Node MUST publish `(proto, port)` in its local service table. Otherwise reply
+   status `0x02` `port not published`.
+4. Local delivery MUST succeed. Otherwise reply status `0x03`
+   `target unreachable`.
+
+### 5.1 Routed streams
+
+Accepters validate `TCP_CONNECT_VIA`, `UDP_ASSOC_VIA`, and `ICMP_ECHO_VIA`
+against `self.routes_in` (after confirming router role is active, else `0x02`):
+
+1. Source peer is in `route.src` and port matches `route.ports` (`icmp` explicit
+   for `0x06`).
+2. IPv4 literal matches `route.targets`, or hostname matches pattern and resolves
+   once into a valid target range.
+3. Special-use IPv4 addresses (loopback, link-local including `169.254.169.254`,
+   multicast, unspecified, overlay range, reserved space) are refused unless
+   explicitly covered by a matching non-catch-all route entry.
+4. Exit routes (`>= 50%` of IPv4 space, such as `0.0.0.0/0` or `0.0.0.0/1`)
+   additionally refuse private ranges (RFC 1918, CGNAT, ULA) unless another
+   route explicitly names them.
+5. Per-source router limits (`<= 64` concurrent routed streams, `<= 16` new
+   routed connections/s) are satisfied (else status `0x03`).
+
+## 6. Connection reuse and tie-break
+
+One QUIC connection exists per peer pair for both directions. When both nodes
+initiate simultaneously, the connection initiated by the lexicographically
+smaller NodeId (32-byte comparison) is kept, and the other MUST be closed with
+`0x02` `duplicate_connection`. Dial attempts share one setup per peer with
+`1, 2, 4, 8, 10 s` backoff; normal shutdown sends `0x00` `no_error`.
+
+### 6.1 Keepalive and idle close
+
+QUIC-level keepalive is disabled; liveness is checked by the session layer with
+`PING` streams ([`PING`](spec/session.md#42-ping-0x02)).
+
+* A connection is *active* while any stream is open, a dial is in progress, or a
+  `DATAGRAM` was sent or received in the last 60 seconds.
+* Every 15 seconds (the first check one interval after the connection starts) an
+  active connection sends a `PING` and waits at most 10 seconds for the echo.
+  Inactive connections send nothing.
+* A missed echo counts as a failed attempt only if the peer also sent no QUIC
+  packet while the `PING` was outstanding; a slow echo on a path that still
+  delivers packets resets the failure count.
+* Two consecutive failed attempts close the connection with `0x00` `no_error`
+  (about 40 seconds after the peer stopped answering).
+* A connection with no traffic at all is closed by the QUIC idle timeout of 300
+  seconds. A node that wants to stay quiet (for example while running in the background) MAY close
+  connections without an active flow at the next check instead.
+
+## 7. Application close and reset codes
+
+String mappings are defined in [Error codes](spec/errors.md).
+
+| Connection close code | Name | Meaning |
+|---|---|---|
+| `0x00` | `no_error` | normal shutdown |
+| `0x01` | `peer_unknown` | peer NodeId absent from netmap |
+| `0x02` | `duplicate_connection` | closed in favour of smaller NodeId initiator |
+| `0x03` | `protocol_violation` | peer violated this specification |
+| `0x04` | `too_many_streams` | peer exhausted stream/flow capacity (`> 2^62 - 1` flows) |
+| `0x05` | `identity_mismatch` | certificate public key mismatches expected NodeId |
+
+| Stream error code | Name | Meaning |
+|---|---|---|
+| `0x01` | `unknown_stream_type` | unknown stream type byte |
+| `0x02` | `malformed_header` | invalid header length or target syntax |
+| `0x03` | `flow_id_exhausted` | reserved stream code (connection closes with `0x04` `too_many_streams`) |
+| `0x04` | `udp_payload_too_large` | datagram payload exceeded 65,507 bytes |
+| `0x05` | `not_allowed` | access check no longer permits stream |
+
+## 8. Network map enforcement deadlines
+
+Applied map updates MUST be enforced within 5 seconds:
+
+* streams or UDP associations whose port is no longer permitted by `allow_in`,
+  or whose route no longer permits them, are reset immediately with `0x05`
+  `not_allowed`;
+* unpublished ports stop accepting new streams (`0x02`), leaving established
+  streams open;
+* removed peers stop accepting new streams/datagrams immediately (`0x05`) and
+  established streams drain for up to `1500 ms` before closing with `0x01`
+  `peer_unknown`.
+
+
+<!-- source: https://docs.latchet.dev/spec/local-services.md -->
+
+# PROXY protocol version 2 header
+
+Forwarded connections from a node to a local TCP service may optionally prepend
+one PROXY protocol version 2 header (`--proxy-protocol`, TCP only) carrying the
+authenticated peer's identity metadata. UDP associations and normal TCP streams
+write raw payload only.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Layout
+
+When enabled on a published TCP port, the header is written once per stream
+after the local TCP connection to the target service is established and before
+any forwarded application byte. All fixed-width integers are unsigned and
+big-endian:
+
+| Offset | Size | Field | Value |
+|---|---|---|---|
+| 0 | 12 | signature | `0d 0a 0d 0a 00 0d 0a 51 55 49 54 0a` (`\r\n\r\n\0\r\nQUIT\n`) |
+| 12 | 1 | version and command | `0x21`: version 2, command `PROXY` |
+| 13 | 1 | address family and transport | `0x11`: `AF_INET`, stream |
+| 14 | 2 | length | number of bytes after this field: the 12-byte address block plus TLVs |
+| 16 | 4 | source address | peer's overlay IPv4 address |
+| 20 | 4 | destination address | receiving node's overlay IPv4 address (`0.0.0.0` if unassigned) |
+| 24 | 2 | source port | `0` |
+| 26 | 2 | destination port | overlay port the peer dialled |
+| 28 | `length - 12` | TLVs | see section 2 |
+
+`source port` is `0` because a QUIC stream carries no TCP source port. Readers
+MUST reject headers whose declared `length` mismatches the received bytes.
+
+## 2. TLV block
+
+Each TLV consists of `type u8`, `length u16` (big-endian), and `value` bytes:
+
+| Type | Name | Value | Count |
+|---|---|---|---|
+| `0xE0` | peer node name | peer's assigned node name as UTF-8 (`1..=63` bytes) | 1 |
+| `0xE1` | peer tag | one peer tag as UTF-8 (`1..=63` bytes) | `0..=16` (one per tag, in netmap order) |
+
+A reader MUST accept `0xE1` TLVs in any position among TLVs and ignore unknown
+TLV types as required by PROXY protocol version 2. Maximum `length` is
+`12 + (3 + 63) + 16 * (3 + 63) = 1,134` bytes, bounding total header size to
+1,150 bytes.
+
+## 3. Trust
+
+The source address, node name, and tags in the header reflect the peer identity
+authenticated at the QUIC session layer and validated in the network map; peers
+cannot spoof TLV fields on the wire. Local services MUST still enforce whatever
+application authentication or loopback isolation they require, because the header
+is unauthenticated once written onto a local loopback socket.
+
+
+<!-- source: https://docs.latchet.dev/spec/path.md -->
+
+# Path layer
+
+The path layer runs directly over UDP beneath QUIC sessions, carrying opaque
+QUIC ciphertext and signed path control messages (`PING`, `PONG`, `CALLME`), or
+relay-encapsulated datagrams ([Relay](spec/relay.md)).
+
+## 1. First-byte demultiplexing
+
+| First byte | Meaning | Action |
+|---|---|---|
+| `0x40`..`0xFF` | QUIC packet | pass to QUIC engine for the bound peer |
+| `0x01` | path `PING` | section 3 |
+| `0x02` | path `PONG` | section 3 |
+| `0x03` | path `CALLME` | section 3 |
+| `0x04`..`0x0F` | reserved path control | drop silently |
+| `0x20`..`0x2F` | relay message | section 6; accept only from a relay address in the current netmap, otherwise drop |
+| anything else | unknown | drop silently |
+
+A QUIC packet that arrives directly is handed to the QUIC engine only when its
+source address is bound to a peer. An address becomes bound when a `PONG` verifies
+it ([Message handling](spec/path.md#5-message-handling)) and stays bound until probing that
+candidate fails or the peer's candidate set drops it; if two peers claim one
+address, the first binding wins. A QUIC packet from any other source address is
+dropped silently: a QUIC packet alone never creates a binding, so a peer behind
+a NAT must first complete a `PING`/`PONG` exchange before its direct packets are
+accepted. Relayed QUIC packets are attributed by the `src` of the relay `RECV`
+instead.
+
+QUIC bit greasing MUST be disabled ([Peer sessions (QUIC)](spec/session.md)) so every QUIC
+packet begins with `>= 0x40`. Zero-length datagrams and datagrams whose length
+mismatches their type layout MUST be dropped silently.
+
+## 2. Address encoding
+
+`target_addr` (`PING`) and `observed_addr` (`PONG` and relay messages):
+
+| Field | Size | Meaning |
+|---|---|---|
+| family | 1 byte | `0x04` (IPv4) or `0x06` (IPv6); any other value is invalid |
+| address | 4 or 16 bytes | IPv4 or IPv6 address, network byte order |
+| port | 2 bytes | UDP port, big-endian |
+
+An observed address of `0x04 || 0.0.0.0 || 0` denotes "no address observed".
+`PING.target_addr` MUST carry a non-zero port.
+
+`CALLME` call candidates:
+
+| Kind byte | Meaning | Address | Entry size |
+|---|---|---|---|
+| `0x01` | `host`, IPv4 | 4 bytes | 7 bytes |
+| `0x02` | `reflexive`, IPv4 | 4 bytes | 7 bytes |
+| `0x03` | `manual`, IPv4 | 4 bytes | 7 bytes |
+| `0x04` | `host`, IPv6 | 16 bytes | 19 bytes |
+| `0x05` | `reflexive`, IPv6 | 16 bytes | 19 bytes |
+| `0x06` | `manual`, IPv6 | 16 bytes | 19 bytes |
+
+Each entry is `kind u8 || address || port u16` (big-endian). Unknown kind bytes
+make the whole `CALLME` invalid. Control-plane JSON encodes candidates as
+`<ipv4>:<port>` or `[<ipv6>]:<port>`.
+
+## 3. Path control messages
+
+### 3.1 `PING` (`0x01`), 156 or 168 bytes
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | type `0x01` |
+| 1 | 12 | `tx_id`: random transaction id |
+| 13 | 32 | `from`: sender NodeId |
+| 45 | 32 | `to`: recipient NodeId |
+| 77 | 8 | `ts`: UNIX seconds, u64 big-endian |
+| 85 | 7 or 19 | `target_addr`: probed address (section 2) |
+| 92 or 104 | 64 | `sig`: Ed25519 signature |
+
+### 3.2 `PONG` (`0x02`), 148 or 160 bytes
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | type `0x02` |
+| 1 | 12 | `tx_id`: copied from the `PING` |
+| 13 | 32 | `from`: `PONG` sender NodeId |
+| 45 | 32 | `to`: `PING` sender NodeId |
+| 77 | 7 or 19 | `observed_addr`: source address observed for the `PING` |
+| 84 or 96 | 64 | `sig`: Ed25519 signature |
+
+### 3.3 `CALLME` (`0x03`), `138 + sum(entry sizes)` bytes, `count` `1..16`
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | type `0x03` |
+| 1 | 32 | `from`: sender NodeId |
+| 33 | 32 | `to`: recipient NodeId |
+| 65 | 8 | `ts`: UNIX seconds, u64 big-endian |
+| 73 | 1 | `count`: number of distinct candidates, `1..16` |
+| 74 | variable | `candidates`: candidate list (section 2), no duplicates |
+| after candidates | 64 | `sig`: Ed25519 signature |
+
+### 3.4 Signature rule
+
+`sig` is the Ed25519 signature by `from` over all message bytes preceding
+`sig`, including the leading type byte (no extra domain prefix or length).
+
+## 4. Validation order
+
+Inbound `PING`, `PONG`, and `CALLME` datagrams MUST be validated in order; any
+failure drops the datagram silently with no response:
+
+1. **Framing:** exact length for the message type (`156`/`168` for `PING`,
+   `148`/`160` for `PONG`, `138 + 7*n4 + 19*n6` for `CALLME` with `1..16` unique
+   valid candidates).
+2. **Sender identity (`from`):** NodeId present in the applied netmap's `peers[]`
+   and not equal to `self.key`.
+3. **Recipient (`to` and `target_addr`):** `to == self.key`. For `PING`,
+   `target_addr` MUST match one of this node's published addresses (`host` or
+   verified `reflexive`) or an `observed_addr` reported by that same peer in a
+   verified direct `PONG`.
+4. **Timestamp (`ts`) / transaction (`tx_id`):** for `PING` and `CALLME`,
+   `|ts - now| <= 60` seconds; for `PONG`, `tx_id` MUST match an outstanding
+   unconsumed `PING` sent to `(from, source_addr)` within the last 60 seconds.
+5. **Signature:** Ed25519 signature verifies under `from`.
+
+## 5. Message handling
+
+* **`PING`:** reply with a `PONG` echoing `tx_id` and setting `observed_addr` to
+  the source address on the same path type (direct UDP for direct `PING`;
+  relayed via the sender's home relay for relayed `PING`).
+* **`PONG`:** consume `tx_id`, verify source address equals the probed candidate,
+  and mark `(peer, candidate)` verified for QUIC delivery.
+* **`CALLME`:** MUST ONLY be accepted when delivered inside a verified relay
+  `RECV` message from a relay in the current netmap (direct `CALLME` datagrams
+  MUST be dropped). Upon acceptance, probe the supplied candidates with `PING`.
+
+## 6. Relay encapsulation
+
+* Relayed packets to a peer are framed in `SEND` (`0x26 || nonce[16] || dst[32] || payload`)
+  or, when multihop applies, `MULTIHOP_SEND` (`0x2B || exit[8] || dst[32] || payload`).
+* The `SEND` `nonce` is 16 fresh random bytes for every `SEND`; it is never
+  reused as a counter. The sender keeps the nonce and `dst` of its last 64
+  `SEND` messages for 60 seconds and accepts a `PEER_GONE` only if it echoes one
+  of them (each entry matches once), so a forged or late `PEER_GONE` is ignored.
+* Relayed packets from a peer arrive in `RECV` (`0x27 || src[32] || payload`).
+* Relayed QUIC payloads are capped at `1350` bytes so the 49-byte `SEND` header
+  (or 41-byte `MULTIHOP_SEND` header) fits within the relay's `1400`-byte
+  datagram ceiling.
+* Relay TCP/TLS fallback frames each relay message with a 2-byte big-endian
+  length (`1..1400`) inside TLS ([Relay](spec/relay.md)).

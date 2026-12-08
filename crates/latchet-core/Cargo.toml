@@ -1,0 +1,66 @@
+[package]
+name = "latchet-core"
+description = "Node runtime for Latchet: control client, path layer, sessions, services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license = "Apache-2.0"
+readme = "../../README.md"
+keywords = ["latchet", "networking", "quic", "private-network", "p2p"]
+categories = ["network-programming", "asynchronous"]
+include = ["Cargo.toml", "build.rs", "src/**"]
+
+[features]
+default = []
+# Cross-organization connector enforcement; omitted from language SDKs.
+cross-org = ["latchet-proto/cross-org"]
+# On-demand QUIC path statistics and transport mode selection for measurement probes.
+transport-probe = []
+
+[dependencies]
+latchet-proto = { version = "0.1.0", path = "../latchet-proto" }
+latchet-sys = { version = "0.1.0", path = "../latchet-sys" }
+base64 = { workspace = true }
+bytes = { workspace = true }
+getrandom = { workspace = true }
+hex = { workspace = true }
+if-addrs = { workspace = true }
+quinn = { workspace = true }
+quinn-proto = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+# Post-quantum hybrid key exchange (X25519MLKEM768). Only the key exchange group
+# comes from here; signatures, AEAD and hashing stay on ring. graviola builds on
+# 64-bit x86 and arm only; every other target is ring-only at compile time.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+graviola = "0.4"
+rustls-graviola = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+# `latchet_memory_first` builds the phone memory profile on any platform, for
+# measuring it on a Linux host (see sys::MEMORY_FIRST).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(latchet_memory_first)"] }

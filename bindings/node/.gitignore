@@ -1,0 +1,7 @@
+# Build output and local tooling.
+/target/
+/node_modules/
+/dist/
+/*.node
+/package-lock.json
+/tsconfig.tsbuildinfo

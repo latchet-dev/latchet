@@ -1,0 +1,1649 @@
+# Latchet: Operations, policy and security (part 2 of 2)
+
+
+<!-- source: https://docs.latchet.dev/operator/local-proxy.md -->
+
+# Use private DNS names from a browser, curl and git
+
+The node runs a small proxy on this machine. Point your browser, `curl`, `git` or
+any other program that honors a proxy setting at it, and they open private
+services by their own names, with the service's own certificate. There is no
+virtual network card and no change to the system's DNS. Private DNS names go
+through Latchet; everything else is connected directly, so the setting can stay on
+for all your traffic.
+
+```sh
+latchet set local-proxy on
+eval "$(latchet local-proxy --env)"
+curl https://wiki.example.com/
+```
+
+Latchet never changes the system's proxy setting. You change it, or your coding
+agent does it after asking you (see the [agent guide](reference/browser-access.md)).
+
+## Start the proxy
+
+On a running node, turn it on with `latchet set local-proxy on`. The setting is saved
+and kept at the next start. Setting it restarts the node inside the daemon, which takes a
+few seconds and keeps its identity. To start with it instead, use the flag, the
+environment variable or the config file; a start option wins over `latchet set`. The
+default address is `127.0.0.1:7378`.
+
+```sh
+latchet set local-proxy on                   # 127.0.0.1:7378
+latchet set local-proxy 127.0.0.1:9000       # another port
+latchet set local-proxy off                  # stop it
+latchet up --local-proxy                     # 127.0.0.1:7378
+latchet up --local-proxy=127.0.0.1:9000      # another port
+LATCHET_LOCAL_PROXY=on latchet up            # the same, from the environment
+```
+
+In a config file (see [declarative config](operator/node-networking.md)) write
+`local-proxy` or `local-proxy 127.0.0.1:9000`, or `"local_proxy": true` in JSON.
+The file's address is read when the daemon starts; a later change to it applies at
+the next start.
+
+Only a loopback address is accepted, because the proxy asks for no password.
+
+**Every program on this machine can use it.** Any local program can reach whatever
+this node can reach, the same as with TUN mode. Use it on a machine you trust, and
+give the node a policy that allows only what this machine needs.
+
+## Command line programs
+
+`latchet local-proxy --env` prints the environment variables that `curl`, `git`,
+`npm`, `pip` and most other command line programs read. It uses the address the
+proxy really listens on.
+
+```sh
+eval "$(latchet local-proxy --env)"
+```
+
+To keep it, add that line to your shell's startup file (`~/.zshrc`, `~/.bashrc`).
+It sets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (SOCKS5, with the name looked up
+by the proxy), `NO_PROXY=localhost,127.0.0.1` and the same names in lower case,
+because some programs read only one spelling. `latchet local-proxy --env --json`
+gives the values for a script.
+
+On Windows, `--env` prints PowerShell lines:
+
+```powershell
+latchet local-proxy --env | Invoke-Expression
+```
+
+Check it with a private DNS name and a public address:
+
+```sh
+curl https://wiki.example.com/
+curl https://example.org/
+git clone https://git.example.org/team/project.git
+```
+
+## Browsers and the system
+
+Set the proxy in the system settings, or in the browser's own proxy settings.
+The simplest setting is a manual proxy: HTTP and HTTPS proxy `127.0.0.1`, port
+`7378`. Public sites then pass through the proxy and are connected from this
+machine, with this machine's DNS.
+
+To keep public traffic out of the proxy altogether, point the automatic proxy
+setting at the script instead. It sends only private DNS names to the proxy and
+everything else direct.
+
+macOS (use the name `networksetup -listallnetworkservices` prints):
+
+```sh
+networksetup -setautoproxyurl "Wi-Fi" http://127.0.0.1:7378/latchet/proxy.pac
+```
+
+To turn it off: `networksetup -setautoproxystate "Wi-Fi" off`.
+
+Linux with GNOME:
+
+```sh
+gsettings set org.gnome.system.proxy mode 'auto'
+gsettings set org.gnome.system.proxy autoconfig-url 'http://127.0.0.1:7378/latchet/proxy.pac'
+```
+
+To turn it off: `gsettings set org.gnome.system.proxy mode 'none'`.
+
+Windows (PowerShell):
+
+```powershell
+Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name AutoConfigURL -Value 'http://127.0.0.1:7378/latchet/proxy.pac'
+```
+
+To turn it off: `Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name AutoConfigURL`.
+
+Firefox keeps its own setting: Settings, Network Settings, "Automatic proxy
+configuration URL", then the same address. In SwitchyOmega (or a similar
+extension) add a profile of type "PAC Profile" with that address and select it, or
+use it in the auto switch rules for the private DNS names.
+
+## What goes where
+
+Private destinations go through Latchet:
+
+- the nodes you can see, by short name (`db`) or full domain name (`db.<network suffix>`);
+- every other name under the network's suffix (the network refuses names that are no node);
+- custom names the network gives you (`wiki.example.com`);
+- host names and networks of the routes you may use;
+- the Latchet IP of each node.
+
+Everything else is connected directly from this machine, by its own DNS and its own
+network, as if there were no proxy. A private DNS name is never looked up in the
+public DNS. If your company requires a proxy for public traffic, send only the
+private DNS names to Latchet (the script above, or the rules of a proxy app below),
+because the Latchet proxy connects public destinations directly and skips the
+company proxy.
+
+The proxy speaks HTTP (`CONNECT` and plain requests) and SOCKS5 on the same port.
+For HTTPS it only copies bytes, so the program talks TLS to the service directly
+and sees the service's certificate under the name it typed. Each connection has
+the same limits whether it is private or public, and the port accepts connections
+from this machine only.
+
+## What the port serves
+
+Run `latchet local-proxy` for the addresses, or `latchet local-proxy --json` for
+a script. Every rule file is built from the current network map, so a new node or a
+new name shows up at the next fetch.
+
+| Path | For |
+|---|---|
+| `/latchet/proxy.pac` | Browsers and the system: private DNS names to the proxy, the rest direct |
+| `/latchet/rules/clash.yaml` | Clash and Mihomo `rule-providers` (`behavior: classical`) |
+| `/latchet/rules/sing-box.json` | sing-box `rule_set` (source format) |
+| `/latchet/rules/surge.list` | Surge and Shadowrocket rule lists |
+| `/latchet/rules/domains.txt` | One name per line, for any other tool |
+| `/latchet/providers/clash.yaml` | Clash and Mihomo `proxy-providers`: one proxy named Latchet |
+| `/latchet/providers/surge.list` | Surge `policy-path`: one proxy named Latchet |
+| `/latchet/dns/clash.yaml` | The names only, for Clash and Mihomo DNS rules |
+| `/latchet/dns/sing-box.json` | The names only, for sing-box DNS rules |
+| `/latchet/dns/surge.conf` | `[Host]` lines for Surge |
+
+The rule files answer only when the `Host` header names the listener
+(`127.0.0.1:7378` or `localhost:7378`), so a web page cannot read them through a
+name that points at your machine.
+
+The same address answers DNS over UDP for those names. With TUN mode and `--dns`
+the answer is the mapped address TUN mode uses. Without TUN it is
+`100.127.255.254`, an address nothing routes to: a program that connects to it by
+address reaches nothing, and the private network is reached through the proxy, by
+name. On Windows the proxy and the files work, and this DNS is not served.
+
+## Reference: a proxy app with rules
+
+If you already run Clash, Mihomo, sing-box or Surge, do not point the system proxy
+at Latchet: the app owns it. Give the app three things instead: the Latchet proxy,
+the list of private DNS names, and a DNS rule so those names are not sent to the public
+DNS. The app fetches the lists itself and refreshes them.
+
+### Clash and Mihomo
+
+Add to the profile (in Clash Verge, put it in the profile's Merge file):
+
+```yaml
+proxy-providers:
+  latchet:
+    type: http
+    url: http://127.0.0.1:7378/latchet/providers/clash.yaml
+    path: ./latchet-proxy.yaml
+    interval: 3600
+rule-providers:
+  latchet:
+    type: http
+    behavior: classical
+    format: yaml
+    url: http://127.0.0.1:7378/latchet/rules/clash.yaml
+    path: ./latchet-rules.yaml
+    interval: 300
+  latchet-names:
+    type: http
+    behavior: classical
+    format: yaml
+    url: http://127.0.0.1:7378/latchet/dns/clash.yaml
+    path: ./latchet-names.yaml
+    interval: 300
+proxy-groups:
+  - name: Latchet
+    type: select
+    use:
+      - latchet
+rules:
+  - PROCESS-NAME,latchet,DIRECT
+  - RULE-SET,latchet,Latchet
+  # ... your other rules below
+dns:
+  fake-ip-filter:
+    - "rule-set:latchet-names"
+  nameserver-policy:
+    "rule-set:latchet-names": "udp://127.0.0.1:7378"
+```
+
+The two `rules` lines must come before the rules that catch everything. Keep the
+other keys of your `dns` section as they are. `fake-ip-filter` stops fake
+addresses for private DNS names, and `nameserver-policy` asks Latchet, not the public
+DNS, for them.
+
+### sing-box
+
+Add these members to the config. Merge `dns`, `outbounds` and `route` with the ones
+you have.
+
+```json
+{
+  "dns": {
+    "servers": [
+      {"type": "udp", "tag": "latchet-dns", "server": "127.0.0.1", "server_port": 7378}
+    ],
+    "rules": [
+      {"rule_set": "latchet-names", "action": "route", "server": "latchet-dns"}
+    ]
+  },
+  "outbounds": [
+    {"type": "http", "tag": "latchet", "server": "127.0.0.1", "server_port": 7378}
+  ],
+  "route": {
+    "rule_set": [
+      {"type": "remote", "tag": "latchet", "format": "source", "url": "http://127.0.0.1:7378/latchet/rules/sing-box.json", "download_detour": "direct"},
+      {"type": "remote", "tag": "latchet-names", "format": "source", "url": "http://127.0.0.1:7378/latchet/dns/sing-box.json", "download_detour": "direct"}
+    ],
+    "rules": [
+      {"process_name": ["latchet"], "outbound": "direct"},
+      {"rule_set": "latchet", "outbound": "latchet"}
+    ]
+  }
+}
+```
+
+sing-box has no way to import an outbound from a URL, so the `http` outbound is
+written out. The two route rules go before any rule that catches everything.
+
+### Surge and Shadowrocket
+
+```ini
+[Proxy Group]
+Latchet = select, policy-path=http://127.0.0.1:7378/latchet/providers/surge.list, update-interval=3600
+
+[Rule]
+PROCESS-NAME,latchet,DIRECT
+RULE-SET,http://127.0.0.1:7378/latchet/rules/surge.list,Latchet
+```
+
+For DNS, copy the lines of `http://127.0.0.1:7378/latchet/dns/surge.conf` into the
+`[Host]` section.
+
+### When the app runs its own TUN mode
+
+A proxy app in TUN mode captures all traffic, including the UDP that Latchet uses to
+reach other nodes. Direct paths then fail and only the relay is left. The first
+rule in each snippet above (`PROCESS-NAME,latchet,DIRECT`, or `process_name` in
+sing-box) sends the Latchet process around the app. On Windows the process is
+`latchet.exe`. `latchet doctor` tells you when another program's tunnel carries the
+default route.
+
+If you also run Latchet's own TUN mode, keep the addresses Latchet routes out of
+the app's TUN routes: the Latchet IP of each node and Latchet's reserved
+block `100.127.0.0/16`. The rule sets above list the node addresses, so a rule
+that sends them to Latchet's proxy covers them.
+
+## See what this machine does
+
+```sh
+latchet local-proxy --json
+```
+
+It prints the proxy and file addresses and what the machine already has:
+whether the system proxy is set and to what, whether another program's tunnel
+carries the default route, and which proxy apps have a configuration here.
+`latchet doctor` adds two checks, `local-proxy` and `proxy-app`, with the same
+information and what to do about it.
+
+## Limits
+
+- IPv4 only.
+- Only TCP is proxied. UDP applications need TUN mode or the SDK.
+- The rule files list names and networks, never keys.
+- The lists reach a proxy app only when it fetches them, so a new name can take
+  the app's refresh interval to appear there.
+
+
+<!-- source: https://docs.latchet.dev/operator/node-networking.md -->
+
+# Node networking and declarative configuration
+
+## TUN routes
+
+With `--tun`, the device (`latchet0` on Linux, the next free `utun` on macOS)
+gets this node's Latchet IP as a host address (`/32`), and each peer's Latchet
+IP gets its own host route through the device. Peers that join or leave add or
+remove their route. No range is routed for the overlay, so the rest of
+`100.64.0.0/10` (or of the range your network uses) keeps the path it had. The only ranges Latchet routes into
+the device by itself are its reserved ones in `100.127.0.0/16` (below). IPv6
+uses the network's own derived `/48`.
+
+Routes for approved route targets are added the same way. On Linux every route
+Latchet adds has metric 1024, so a route the host already has for exactly the
+same destination keeps priority; macOS routes have no metric, so there the
+check below is what keeps it. Latchet does not add a route that would change
+the path of something the host already uses: a peer address the host already
+has a host route or address for, a route target that overlaps a local network
+or route, or any route that holds the default gateway, a name server, the
+control server or a relay. `latchet status` and `latchet doctor` list these as
+skipped.
+
+To send all other traffic through an exit node, see
+[Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
+
+## TUN ping and traceroute
+
+With `--tun` or `--tun-userspace`, ICMP and ICMPv6 echo requests to overlay
+IPv4/IPv6 addresses work normally; off-network IPv4 destinations work when
+covered by a route whose `ports` list includes `icmp`.
+
+`traceroute -n` (or `traceroute -6 -n`) shows 1 hop when direct and 2 hops
+(relay, then peer) when relayed. Representative relay addresses come from
+`100.127.0.0/24` (IPv4) and `fd81:a0f3:8d5a:3::/64` (IPv6); `100.127.0.0/24`
+and the top half of `100.127.0.0/16` (`100.127.128.0/17`, which holds the
+mapped addresses, the connection addresses TUN mode uses internally and
+`100.127.255.53`) are reserved and never assigned to nodes. Nothing Latchet
+installs uses `198.18.0.0/15`, the range Clash, Surge and sing-box use for their
+own fake addresses, so those tools and `--tun` can run together.
+
+## TUN DNS integration
+
+With `--tun --dns`, the node answers DNS queries for the network on
+`100.127.255.53`, routed into the TUN device.
+
+### Query answers
+
+| Question | Answer |
+|---|---|
+| `A` for a node name under the network suffix | Node's IPv4 Latchet IP |
+| `AAAA` for a node name under the network suffix | Node's derived IPv6 Latchet IP (`fd00::/8`) when the map carries `ip6` |
+| `A` for a custom name, service name under the suffix, or routed host name | Local mapped address in `100.127.128.0/18` |
+| `AAAA` for a custom name, service name under the suffix, or routed host name | Local mapped address in `fd81:a0f3:8d5a:1::/64` when IPv6 overlay is active |
+| Any other record type for an existing name | `NOERROR` with empty answer |
+| Unknown name under the network suffix | `NXDOMAIN` |
+| `PTR` for a visible node's Latchet IP | Node's full domain name |
+| `PTR` for a mapped address | Mapped name |
+| `PTR` for another address in the overlay or mapping range | `NXDOMAIN` |
+| Any other name or class | `REFUSED` |
+
+Mapped addresses (`100.127.128.0/18`, `fd81:a0f3:8d5a:1::/64`) are local to the
+host that queried them; do not pass them to another host or embed them in
+application payloads.
+
+### Linux resolver integration
+
+The daemon configures the first available host resolver:
+
+1. **systemd-resolved:** configures `resolvectl dns`, `resolvectl domain`, and
+   `resolvectl dnssec <device> no` on the TUN device, and runs
+   `resolvectl revert` on exit.
+2. **NetworkManager (dnsmasq mode):** when `NetworkManager --print-config` shows
+   `dns=dnsmasq`, sets `ipv4.dns` and `ipv4.dns-search` via `nmcli device modify`
+   and clears them on exit.
+3. **dnsmasq on OpenWrt:** adds `uci add_list dhcp.@dnsmasq[0].server=/<domain>/<address>`
+   entries, commits and reloads dnsmasq, and removes them on exit.
+4. **Fallback:** if none of the above is present, the managed hosts block
+   provides node names and exact custom names, but not wildcards or routed host
+   names.
+
+Pass `--dns=resolv-conf` to register the answerer directly in `/etc/resolv.conf`
+when split DNS is unavailable.
+
+### macOS resolver integration
+
+macOS reads one file per domain from `/etc/resolver`. The daemon writes
+`/etc/resolver/<domain>` for the network suffix and every other private domain,
+each naming the answerer as its only name server, and deletes the files on exit.
+Every other name keeps using your normal resolver. The files start with a
+`# latchet:` line; a file without it belongs to another program and is left
+alone, and files a killed daemon left behind are removed at the next start.
+Check with `scutil --dns` or `dscacheutil -q host -a name <node>.<suffix>`.
+
+Browsers configured to use their own DNS-over-HTTPS server bypass the system
+resolver and will not see private DNS names unless disabled for those domains.
+
+### Containers on the same host
+
+Pass `--dns-listen ADDRESS:PORT` (requires system-stack TUN mode) to expose the
+same DNS answerer over UDP on a local interface such as a container bridge.
+Containers pointing at that address resolve private DNS names and reach mapped
+addresses through the host's TUN device.
+
+## Declarative node configuration
+
+`latchet up` accepts exposed ports, local forwards, and router consent
+declaratively through a config file (`--config PATH` / `LATCHET_CONFIG`), flags
+(`--expose`, `--forward`, `--router`), or environment variables
+(`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`). The same file can also
+turn on the [local proxy](operator/local-proxy.md) (`local-proxy`, `LATCHET_LOCAL_PROXY`).
+
+### File and environment formats
+
+A config file is at most 64 KiB (`65,536` bytes) of UTF-8 text in either format:
+
+* **Line format** (default): blank lines and `#` comments are ignored. Each line
+  takes the same arguments as the matching CLI command:
+  * `expose PORTS [--as PORT] [--target HOST[:PORT]] [--udp] [--proxy-protocol]`
+  * `forward LOCAL_PORT TARGET [--udp] [--via NODE]`
+  * `forward --unix PATH NODE:PORT`
+  * `router on|off`
+  * `local-proxy [ADDRESS:PORT]`
+* **JSON format** (when the first non-whitespace byte is `{`): an object with
+  optional keys `expose`, `forward`, `router`, and `local_proxy` (`true` or an
+  address). Unknown fields are rejected.
+
+In `LATCHET_EXPOSE` and `LATCHET_FORWARD`, separate multiple entries with `;` or
+newlines so commas remain available for port lists (`8080,8081`).
+`LATCHET_ROUTER` accepts `on`/`off`, `true`/`false`, or `1`/`0`.
+
+### Validation and live reload
+
+The daemon validates initial configuration before registering and exits non-zero
+on syntax or conflict errors. While running, `--config` updates (including
+Kubernetes ConfigMap mounts) reload automatically without restarting:
+
+* Valid edits add newly declared exposures and forwards, withdraw removed ones,
+  and update the router role. The `local-proxy` address is read at start only.
+* Exposures and forwards added with `latchet expose add` or `latchet forward add`
+  are left untouched.
+* Malformed live edits are logged and ignored while active publications keep
+  running.
+
+## Health probes and Kubernetes Secret state
+
+* `latchet status --live` exits `0` when the local daemon socket responds and
+  the control state is neither `failed` nor `stopped`.
+* `latchet status --ready` exits `0` only when the node is registered and holds
+  a network map (`map_version > 0`).
+
+Both commands run directly without a shell for Kubernetes `exec` probes and
+Docker `HEALTHCHECK`.
+
+Pass `--state-secret NAME` (`LATCHET_STATE_SECRET`) in a Kubernetes pod to
+persist `node.key`, `state.json`, `node-config.json`, and `server-key-next.json`
+in a Kubernetes Secret instead of a PVC.
+
+
+<!-- source: https://docs.latchet.dev/resource-usage.md -->
+
+<!-- Generated from measurements. Do not edit. -->
+# SDK size and memory
+
+Measured on v0.1.0 by adding each SDK to a minimal app. Each row lists the build settings; the first figure is what you get by default.
+
+- **Size increment:** executable or APK increase (`with SDK - without SDK`) for Rust, Go, Android, and Swift; unpacked native extension size for Python and Node.js.
+- **Memory increments:** idle and 100-connection deltas in a 10-node network (`VmRSS` minus same-runtime control on Linux, PSS delta on Android, `phys_footprint` delta on iOS, in MiB). Dashes mark targets without separate runtime sampling.
+
+| SDK / language | Platform / ABI or slice | Size increment (`with - without`) | Build settings | Packaged artifact | Idle memory increment (MiB) | 100-connection memory increment (MiB) |
+| --- | --- | --- | --- | --- | ---: | ---: |
+| Rust | `x86_64-unknown-linux-gnu` | 6.4 MiB (3.6 MiB with `Cargo.toml` settings) | Stripped `cargo build --release`; second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.6 MiB src tarball | 6.7 | 7.1 |
+| Rust | `aarch64-unknown-linux-gnu` | 5.8 MiB (3.1 MiB with `Cargo.toml` settings) | Stripped `cargo build --release`; second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.6 MiB src tarball | — | — |
+| Rust | `aarch64-apple-darwin` | 5.5 MiB (3.0 MiB with `Cargo.toml` settings) | Stripped `cargo build --release`; second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.6 MiB src tarball | — | — |
+| Rust | `x86_64-pc-windows-msvc` | 7.0 MiB (4.2 MiB with `Cargo.toml` settings) | `cargo build --release` (`+crt-static`); second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.6 MiB src tarball | — | — |
+| Rust | `aarch64-pc-windows-msvc` | 5.7 MiB (3.6 MiB with `Cargo.toml` settings) | `cargo build --release` (`+crt-static`); second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.6 MiB src tarball | — | — |
+| Python | `manylinux_2_34_x86_64` | 5.0 MiB (`_latchet.abi3.so`) | Prebuilt wheel (`opt-level = "s"`, fat LTO, stripped) | 2.4 MiB `.whl` | 11.6 | 11.6 |
+| Node.js | `linux-x64-gnu` | 5.0 MiB (`.node` addon) | Prebuilt tarball (`opt-level = "s"`, fat LTO, stripped) | 2.3 MiB `.tgz` | 16.9 | 22.8 |
+| Node.js | `darwin-arm64` | 4.2 MiB (`.node` addon) | Prebuilt tarball (`opt-level = "s"`, fat LTO, stripped) | 2.0 MiB `.tgz` | — | — |
+| Go | `linux-amd64` | 6.6 MiB (6.0 MiB stripped) | `go build` linking `liblatchet_ffi.a`; stripped uses `-ldflags="-s -w"` | 10.4 MiB `liblatchet_ffi.a` (0.7 MiB src tarball) | 7.7 | 10.1 |
+| Go | `darwin-arm64` | 7.4 MiB (4.9 MiB stripped) | `go build` linking `liblatchet_ffi.a`; stripped uses `-ldflags="-s -w"` | 12.0 MiB `liblatchet_ffi.a` (0.7 MiB src tarball) | — | — |
+| Kotlin (JVM) | `linux-x86_64` | — (`liblatchet_jni.so` in JAR) | Release JAR (`opt-level = "s"`, fat LTO, stripped `.so`) | — | 13.6 | 14.9 |
+| Kotlin (Android) | `arm64-v8a` ABI | 3.9 MiB APK (3.9 MiB `.so`, 34 KiB DEX) | Release APK (`isMinifyEnabled`, `isShrinkResources`, per-ABI split) | 4.1 MiB multi-ABI `.aar` | 5.3 PSS | 9.7 PSS |
+| Kotlin (Android) | `x86_64` ABI | 4.4 MiB APK (4.3 MiB `.so`, 34 KiB DEX) | Release APK (`isMinifyEnabled`, `isShrinkResources`, per-ABI split) | 4.1 MiB multi-ABI `.aar` | 6.3 PSS | 10.5 PSS |
+| Swift (iOS) | `ios-arm64` slice | 3.4 MiB static-linked binary | Release build (`-dead_strip`, stripped) linking `liblatchet_ffi.a` | 6.3 MiB `liblatchet_ffi.a` | — | — |
+| Swift (iOS) | `ios-arm64-simulator` slice | — | Simulator slice in `Latchet.xcframework` | 6.3 MiB `liblatchet_ffi.a` | 1.2 footprint | 5.2 footprint |
+| Swift (iOS) | `x86_64-ios-simulator` slice | — | Simulator slice in `Latchet.xcframework` | 6.5 MiB `liblatchet_ffi.a` | — | — |
+| Swift (macOS) | `macos-arm64` slice | 3.9 MiB stripped binary | `swift build -c release` (`-dead_strip`, stripped) linking `liblatchet_ffi.a` | 6.3 MiB `liblatchet_ffi.a` | — | — |
+| Swift (Linux) | `linux-x86_64` | 4.6 MiB stripped binary | `swift build -c release` (`--gc-sections`, stripped) linking `liblatchet_ffi.a` | 11.8 MiB `liblatchet_ffi.a` (30 KiB src tarball) | 6.9 | 11.0 |
+
+## Per peer and per stream
+
+Rust SDK (`x86_64-unknown-linux-gnu` release):
+
+| Peers in the map | 10 | 100 | 1000 |
+| --- | ---: | ---: | ---: |
+| Idle node, MiB | 10.1 | 10.5 | 16.5 |
+
+Each peer in the map adds about **6.6 KiB**.
+
+| One open stream, KiB | Opening side | Accepting side |
+| --- | ---: | ---: |
+| One byte each way | 2 | 3 |
+| After 128 KiB each way, still open | 3 | 8 |
+
+An open stream retains up to 64 KiB of buffer per direction until closed.
+
+
+<!-- source: https://docs.latchet.dev/troubleshooting.md -->
+
+# Troubleshooting
+
+Every failure returns a stable `code`, a one-line message, and a hint. The same
+codes apply across the CLI, SDKs, and control channel.
+
+## Read an error
+
+Pass `--json` for a structured error:
+
+~~~json
+{"code": "<code>", "message": "<what happened>", "hint": "<what to do>", "docs_url": "<this page>#<code>"}
+~~~
+
+The CLI adds `docs_url`, the section of this page for the code, and prints it as
+a `docs:` line without `--json`. Branch on `code`; messages and hints may
+change.
+
+Two commands answer most questions:
+
+* `latchet doctor --json`: runs the self-checks at the end of this page and names
+  the failing check.
+* `latchet status --json`: shows node state (`control.state` is `connecting`,
+  `registered`, `reconnecting`, `paused`, `failed`, or `stopped`).
+
+See [Error codes](spec/errors.md) for the normative code table.
+
+## Common problems
+
+### Cannot connect to the network or a peer
+
+Run `latchet doctor` (with `sudo` for a system install) or
+`latchet doctor --connect PEER:PORT` to test a service:
+
+* **`control`**: reached the control server and registered. Failures
+  (`control_unavailable`, `timeout`, `proxy`) mean outbound TCP/TLS is blocked or
+  intercepted.
+* **`relay`**: reached a relay over UDP or TCP/TLS fallback (`relay_unavailable`).
+* **`path`**: direct or relayed peer path.
+* **`connect:PEER:PORT`**: dials the target service and reports the error code
+  (`peer_unreachable`, `policy_denied`, `port_not_published`, or
+  `service_unavailable`). If no policy rule covers both nodes, the peer is absent
+  from the map so `connect:PEER:PORT` reports `not_found` while **`policy`**
+  reports `policy_denied`.
+
+### Stuck on relay instead of a direct connection
+
+Run `latchet doctor` and check **`path`** and **`relay`**, or run `latchet peers`
+and check the `path` column (`relay:...` instead of `direct`).
+
+Relayed traffic is still end-to-end encrypted. Staying on a relay usually means
+a firewall or symmetric NAT blocks UDP hole punching. Allowing outbound UDP and
+avoiding double NAT lets Latchet upgrade to `direct`.
+
+### Permission denied
+
+Connections require both an allow rule and a published port on the target node.
+Run `latchet doctor --connect PEER:PORT` and check:
+
+* **`policy`**: rules active on this node.
+* **`services`** and **`connect:PEER:PORT`**: separates `policy_denied` (no
+  allow rule) from `port_not_published` (target has not published the port).
+* On the control host, run
+  `latchet-server --data DIR admin policy explain SRC DST tcp:PORT` (or check
+  the dashboard policy rules).
+
+### Join key expired, invalid, or already used
+
+Run `latchet doctor` and check **`token`**:
+
+* `join_secret_expired`, `join_secret_revoked`, or `join_secret_exhausted`:
+  create a new join key in the dashboard or control server.
+* `join_secret_invalid` or `invalid_join_token`: re-copy the full key including
+  its `latchet1.` or `latchet1_` prefix, without extra whitespace.
+* To rejoin an already registered host with a new key, run `latchet down --logout`
+  first (with `sudo` for a system install).
+
+### How to uninstall Latchet
+
+See [Uninstall](operator/install.md#uninstall) for Linux, macOS, and Windows
+commands and what is removed or kept.
+
+## Send a diagnostic report
+
+Generate a redacted diagnostic report:
+
+```sh
+latchet doctor --report
+```
+
+Pass a path to override the default `latchet-doctor-report.json` (for example
+`latchet doctor --report /tmp/latchet-diag.json`).
+
+* **Includes:** CLI and daemon versions, OS and architecture, control and peer
+  path state (Latchet IPs and RTT), doctor check verdicts/codes/hints, and
+  recent non-allowed error codes.
+* **Excludes:** private keys, join keys (`latchet1.` / `latchet1_`), API tokens
+  (`lct_`), PEM blocks, URL passwords, and home directory usernames.
+* **Local only:** printed to stdout before writing, never sent over the network,
+  and capped at 256 KiB.
+
+## Protocol and request errors
+
+### `invalid_request`
+
+**When it appears.** The client and the server do not agree on the request
+format, usually because they are different versions.
+
+**How to confirm.** Run `latchet --version` and `latchet doctor --json`. The
+control check reports the version the server accepted.
+
+**What to do.** Upgrade the older side so both support the same protocol
+version, then retry once.
+
+### `invalid_params`
+
+**When it appears.** A request field is missing or outside its documented range.
+An SDK call with a bad argument or a hand-written control request produces it.
+
+**How to confirm.** Run the same command with `--json` and read the message it
+prints; it names the field. Check the field against
+[the control channel specification](spec/control.md).
+
+**What to do.** Correct the field and retry. If a generator or an SDK produced
+the request, upgrade it rather than patching the bytes by hand.
+
+### `unknown_method`
+
+**When it appears.** The client calls a control method the server does not
+implement, so one side is older.
+
+**How to confirm.** Compare `latchet --version` with the server version and run
+`latchet doctor --json`; the control check shows what registered.
+
+**What to do.** Update the older side so both sides support the method.
+
+### `unauthorized`
+
+**When it appears.** A key tries an operation it may not perform, or a node-side
+command tries something only the local administration socket allows.
+
+**How to confirm.** Run `latchet status --json`; if `control.state` is
+`registered` the key is admitted. Administration commands must run on the control
+host with `--data` pointing at the server directory.
+
+**What to do.** Join again with the join key for this network, or run the
+administration command on the control host. Administration is never available
+from a node or an SDK.
+
+### `forbidden`
+
+**When it appears.** The network refuses the operation for this node as a whole,
+not one access path. This is a network-side decision that no local setting
+changes.
+
+**How to confirm.** Run `latchet doctor --json` and `latchet events --json`, and
+ask the operator to run
+`latchet-server --data DIR admin policy explain SRC DST tcp:PORT` for the access you
+meant.
+
+**What to do.** Ask an administrator whether the network allows that operation
+for this node. Do not work around a denial by opening a local port or a tunnel.
+
+### `not_found`
+
+**When it appears.** A name or id does not exist. A proxy or routed dial also
+uses it when the target is not a member and no route covers it.
+
+**How to confirm.** Run `latchet peers --json`, `latchet routes --json` and
+ask the operator to list policy proposals or join keys for the object you meant.
+
+**What to do.** Correct the name or the id. For a routed target, ask for a route
+that names it; never fall back to the host's own network.
+
+### `name_taken`
+
+**When it appears.** A node joins with a name that another node in the network
+already holds.
+
+**How to confirm.** Run `latchet-server --data DIR admin node list` and look for
+the name; the join log shows the rejected registration.
+
+**What to do.** Start the node with another `--name`, or in a locked network ask
+the operator for a join key whose grant carries another name.
+
+### `version_unsupported`
+
+**When it appears.** The node and the control plane run different protocol
+versions. The control plane rejects the node at registration; the message names
+both releases and the hint says which side to upgrade to which release. A `latchet` command also
+reports it when the daemon it talks to comes from another release: the daemon
+keeps running while the binary is upgraded, and the two then speak different
+versions of their local protocol.
+
+**How to confirm.** Run `latchet --version`, then `latchet doctor --json` and read
+the control check message. When the message names the local protocol, it is the
+command and the daemon that differ.
+
+**What to do.** Follow the hint: upgrade the control plane to the release the
+node runs, or upgrade the node to the release the control plane runs. For
+a command and a daemon from different releases, restart the daemon with the
+installed binary (`latchet down`, then `latchet up`, or restart the service).
+
+### `frame_too_large`
+
+**When it appears.** A control frame exceeded 1 MiB or a UDP datagram exceeded
+65,507 bytes.
+
+**How to confirm.** The message names the limit. Run `latchet doctor --json` to
+rule out a network map that cannot fit, and check the size of what you send.
+
+**What to do.** Send less: split a batch, shorten a policy document or keep a
+datagram inside the limit.
+
+### `rate_limited`
+
+**When it appears.** One source address sent too many registrations or requests
+in a short time.
+
+**How to confirm.** Run `latchet doctor --json` and check the control check, then
+read the server log around the same time.
+
+**What to do.** Wait a moment and retry; the client backs off automatically. Do
+not restart in a loop, which only extends the wait.
+
+### `resource_limit`
+
+**When it appears.** A configured limit is reached: join key uses, child nodes of
+a delegable key, registered nodes or connections.
+
+**How to confirm.** Run `latchet-server --data DIR admin key list` and
+`latchet-server --data DIR admin node list`, and read the server log.
+
+**What to do.** Free the resource, send smaller batches, or ask the operator to
+raise the limit for this network.
+
+### `internal`
+
+**When it appears.** The control plane hit an unexpected error while handling an
+otherwise valid request.
+
+**How to confirm.** Read the server log; it carries the same code. Run
+`latchet doctor --json` to confirm the node side is otherwise healthy.
+
+**What to do.** Retry once. If it repeats, report the code and the server log
+lines; nothing on the node side fixes it.
+
+## Identity and registration errors
+
+### `join_secret_required`
+
+**When it appears.** A node has no saved identity and no join key was given,
+or the server expects the join key that this attempt did not send.
+
+**How to confirm.** Run `latchet doctor --json`; the token check fails with this
+code when no join key is available.
+
+**What to do.** Put the join key in `LATCHET_JOIN` (or pass `--join`) and start
+the node again.
+
+### `join_secret_invalid`, `invalid_join_token`
+
+**When it appears.** The join key is malformed, mistyped, or truncated and
+cannot be parsed or accepted.
+
+**How to confirm.** Run `latchet doctor --json` and read the token check. Do not
+print the token itself: it is a credential.
+
+**What to do.** Copy the whole join key again, including its `latchet1.` or
+`latchet1_` prefix, and keep it in `LATCHET_JOIN` without editing.
+
+### `join_secret_expired`, `join_secret_revoked`, `join_secret_exhausted`
+
+**When it appears.** The join key reached its lifetime, was revoked on the
+control plane, or reached its maximum number of admitted nodes.
+
+**How to confirm.** Run `latchet-server --data DIR admin key list` and check the
+key's status, lifetime, and remaining uses; `latchet doctor --json` reports the
+same code on the token check.
+
+**What to do.** Ask an administrator for a new join key.
+
+### `node_expired`
+
+**When it appears.** This node reached the lifetime its admission granted, for
+example an ephemeral node in CI.
+
+**How to confirm.** Run `latchet-server --data DIR admin node list` and
+`latchet status --json`; `control.state` is `failed` with this code.
+
+**What to do.** Join again with a fresh join key.
+
+### `node_removed`
+
+**When it appears.** An administrator removed this node from the network.
+
+**How to confirm.** Run `latchet-server --data DIR admin node list`; the node is
+gone. `latchet status --json` shows this code in `control`.
+
+**What to do.** Ask an administrator to add the node back, then join again with a
+fresh join key.
+
+### `server_key_changed`
+
+**When it appears.** The control plane rotated its server key and this node pins
+only the old key, so it cannot authenticate. Retrying does not help.
+
+**How to confirm.** Run `latchet-server --data DIR admin key list`; keys issued
+before the rotation are marked with this code and the switch time.
+
+**What to do.** Ask an administrator for a join key issued after the rotation,
+put it in `LATCHET_JOIN` and start the same node again. The join key carries the
+current server key.
+
+### `discovery_unreachable`
+
+**When it appears.** The node was given a short join key (`latchet1_...`) and
+could not download the discovery document from the domain at the end of the
+key: the name does not resolve, nothing answers HTTPS on port 443, the answer is
+not status 200 (a redirect counts), or the download took longer than 10 seconds.
+
+**How to confirm.** Run `curl -k https://DOMAIN/.well-known/latchet-join` from
+the same host, with DOMAIN taken from the end of the key.
+
+**What to do.** Publish the document the server printed with the key at that
+URL, or start the node with the full join key instead.
+
+### `discovery_too_large`
+
+**When it appears.** The answer at the discovery URL has more than 16 KiB of
+headers or more than 64 KiB of body.
+
+**How to confirm.** Fetch the URL with `curl -k -i` and look at its size.
+
+**What to do.** Serve the document file the server printed, unchanged, as the
+only content at that path.
+
+### `discovery_invalid`
+
+**When it appears.** The answer at the discovery URL is not a plain HTTP/1.1
+response with the document as its body, or the document is not the format the
+server prints. Chunked transfer encoding is refused.
+
+**How to confirm.** Fetch the URL with `curl -k -i`; the body must be one JSON
+object with `payload` and `signature`.
+
+**What to do.** Publish the document exactly as the server printed it, as a
+static file. Configure the web server to send a `Content-Length` for it.
+
+### `discovery_key_mismatch`
+
+**When it appears.** The document at the discovery URL names a server key whose
+fingerprint is not the one in the short key: the domain serves another network's
+document, or the server key was rotated after the key was printed.
+
+**How to confirm.** Compare the URL the key points at with the network the key
+was created for; `latchet-server --data DIR admin key list` marks keys created
+before a rotation.
+
+**What to do.** Fix the domain's document, or ask the administrator for a new
+join key.
+
+### `discovery_signature_invalid`
+
+**When it appears.** The document's signature does not verify under the server
+key it names, so something in the document was changed after the server signed
+it.
+
+**How to confirm.** Compare the published file with the one the server printed;
+any difference, including in the endpoints, makes the signature fail.
+
+**What to do.** Publish the printed document unchanged. If the published copy is
+identical, something between the host and the node altered it; use the full join
+key until that is found.
+
+### `invalid_name`
+
+**When it appears.** The requested node name is not a DNS label: it has uppercase
+letters, a space, a leading or trailing hyphen, or more than 63 characters.
+
+**How to confirm.** Run `latchet up --name NAME` again with a corrected value;
+the message names the value it rejected.
+
+**What to do.** Use lowercase letters, digits and hyphens, at most 63 characters,
+without a leading or trailing hyphen.
+
+### `permission_denied`
+
+**When it appears.** The process cannot read or write the state directory,
+daemon socket, or key file, usually because root or another user owns them (for
+example `/var/lib/latchet` on a system install).
+
+**How to confirm.** Check ownership of the state directory named in the error
+message. The node key and daemon socket are owner-only.
+
+**What to do.** For a system install, run with `sudo` (or an Administrator
+PowerShell on Windows). Otherwise run as the directory owner, or start a user
+daemon with `latchet up`.
+
+### `state_corrupt`
+
+**When it appears.** A saved state file is unreadable or inconsistent, for
+example after a crash or a hand edit.
+
+**How to confirm.** Run `latchet status --json`; the daemon fails with this code.
+`latchet doctor --json` reports the same on the token check.
+
+**What to do.** Restore the state directory from a backup, or join again with a
+fresh join key. Do not edit the files by hand.
+
+### `state_old`
+
+**When it appears.** The state directory was written by an older release of
+Latchet, for example after an upgrade from an earlier build, and this release
+does not read that format. The file is not damaged. The daemon stops at start
+with this code, and the installer repeats the message when an upgrade ends this
+way.
+
+**How to confirm.** Run `latchet up --state-dir DIR`; the message names the
+state file that this release cannot read.
+
+**What to do.** The old node cannot be carried over. Remove it on the control host
+with `latchet-server admin node remove NAME`, so its name is free. Move the
+state directory away (the default is `/var/lib/latchet` for a system install and
+`~/.latchet` with `--user`), then join again with a new join key. A state file
+that is broken rather than old reports `state_corrupt`.
+
+### `delegation_denied`
+
+**When it appears.** This node tried to mint a join key, but its own join key
+has no delegation scope.
+
+**How to confirm.** Run `latchet-server --data DIR admin key list`; the `delegable`
+member is `null` for a key that may not mint tokens.
+
+**What to do.** Ask an administrator for a delegable key, or create the child
+token on the control host.
+
+### `delegation_tag_denied`
+
+**When it appears.** A minted token asks for tags outside the delegation scope,
+or for no tags.
+
+**How to confirm.** Run `latchet-server --data DIR admin key list` and compare the
+requested tags with `delegable.tags`.
+
+**What to do.** Mint a non-empty subset of the tags the parent key allows.
+
+### `delegation_ttl_denied`
+
+**When it appears.** A minted token asks for a lifetime longer than the
+delegation scope allows.
+
+**How to confirm.** Run `latchet-server --data DIR admin key list` and compare the
+requested lifetime with `delegable.max_ttl`.
+
+**What to do.** Ask for a shorter lifetime, no longer than the scope maximum.
+
+### `delegation_limit`
+
+**When it appears.** This node already holds the maximum number of live child
+nodes its delegable key allows.
+
+**How to confirm.** Run `latchet-server --data DIR admin node list` and count the
+nodes admitted through this parent. The key's scope shows the maximum.
+
+**What to do.** Wait for a child to expire, or ask an administrator to raise the
+limit of the delegable key.
+
+## Access, path and relay errors
+
+### `policy_denied`
+
+**When it appears.** The policy does not allow this source, destination and port.
+A routed dial also reports it when no route of this node covers the target and
+port.
+
+**How to confirm.** Run `latchet events --json`; denied accesses appear with
+result `denied`. Run `latchet-server --data DIR admin policy explain SRC DST tcp:PORT`
+for the exact rule. `latchet doctor --json` reports a policy that relates this
+node to no peer.
+
+**What to do.** Ask an administrator to allow that source, destination and port,
+or to add the route for the target. Never widen the bind, open a port or add a
+tunnel to get around it.
+
+### `ambiguous_route`
+
+**When it appears.** An IP-only dial matched routes through two different
+connectors (or an overlay peer and a connector at once), so sending it to either
+one could reach the wrong private service.
+
+**How to confirm.** The error is returned before a connection is opened. Run
+`latchet routes --json` and look for the destination address under more than one
+`via`; a router that overlaps only with itself is not ambiguous.
+
+**What to do.** Dial through a named route with the SDK's routed dial, or ask an
+administrator to narrow the overlapping route targets so only one connector
+covers the address.
+
+### `port_not_published`
+
+**When it appears.** The destination does not publish that port. A router whose
+router role is off also answers every routed request with it.
+
+**How to confirm.** Run `latchet peers --json` and check the peer's `services`.
+`latchet events --json` shows result `not_published`. `latchet doctor --json`
+warns in the router check when the policy routes through this node but its router
+role is off; `latchet routes` and `latchet status` on a source say "router not
+enabled on the node" for the route.
+
+**What to do.** Publish the port on the destination node with `latchet expose add`,
+use a port it does publish, or run `latchet set router on` on the connector.
+
+### `peer_unreachable`
+
+**When it appears.** No path to the peer worked: no direct path and no relay.
+
+**How to confirm.** Run `latchet peers --json` and look at `online` and `path`,
+then `latchet ping NODE --json` and `latchet doctor --json`; the path and relay
+checks name the failing part.
+
+**What to do.** Check that the peer is running and that the network has a relay
+this host can reach, then retry. Do not retry forever: report the path and relay
+results.
+
+### `peer_paused`
+
+**When it appears.** The destination node intentionally entered silent power
+mode, sent `pause` to the control plane, and closed its connections so it emits
+no network traffic until the host app wakes it.
+
+**How to confirm.** Run `latchet peers --json`; the destination's entry carries
+`"online": false` and `"paused": true`.
+
+**What to do.** Wait until the peer app returns to the foreground, or wake that
+device through your application's push notification (APNs or FCM) so it calls
+`set_power_mode` back to foreground before dialling again.
+
+### `unsupported`
+
+**When it appears.** The requested operation is not supported. Read the message.
+
+**How to confirm.** Read the message; it names the operation. `latchet doctor
+--json` confirms the versions in use.
+
+**What to do.** Use a supported operation, or upgrade both sides.
+
+### `relay_unavailable`
+
+**When it appears.** No relay is reachable, so a peer behind NAT cannot be
+reached through one.
+
+**How to confirm.** Run `latchet doctor --json`; the relay check probes the relays
+in the network map over UDP and the TCP fallback. `latchet peers --json` shows
+which paths are missing.
+
+**What to do.** Check that the relay runs and that this host may send UDP to it,
+then retry. A network without a relay still works over direct paths only.
+
+### `relay_auth_failed`
+
+**When it appears.** A relay refused this node's authentication: a stale cookie,
+a ticket it cannot verify or a failed node signature.
+
+**How to confirm.** Run `latchet doctor --json` and check the relay check, then
+restart the node so it fetches a fresh network map and relay tickets.
+
+**What to do.** Refresh the network map and reconnect to the relay. If the code
+keeps appearing, report the relay id and the time.
+
+### `ticket_invalid`
+
+**When it appears.** The relay cannot verify the ticket this node presented,
+usually because the ticket was issued by a different server key or was altered.
+
+**How to confirm.** Run `latchet doctor --json` and check the relay check, then
+restart the node to fetch a current ticket from the network map.
+
+**What to do.** Refresh the network map. If it persists, check that the server
+keys of the node and the relay belong to the same network.
+
+### `ticket_expired`
+
+**When it appears.** The relay ticket passed its lifetime before the connection
+was established.
+
+**How to confirm.** Run `latchet doctor --json` and check the relay check and
+`latchet status --json` for the map version; a node that has not refreshed its
+map holds old tickets.
+
+**What to do.** Let the node refresh the network map and reconnect to the relay,
+or restart it once.
+
+### `control_unavailable`
+
+**When it appears.** The control plane address in the join key or the saved
+state does not accept a TCP connection.
+
+**How to confirm.** Run `latchet doctor --json`; the control check reports
+`control_unavailable` and the attempt count. `latchet status --json` shows
+`control.state` as `reconnecting`.
+
+**What to do.** Check the control address in the join key and that outbound TCP
+to it is allowed, then retry. The node keeps retrying with backoff.
+
+### `tls_invalid`
+
+**When it appears.** The certificate a peer presents does not match the ed25519
+key the node expects.
+
+**How to confirm.** Run `latchet doctor --json`; the control check shows the
+failure and, with a proxy configured, the proxy check reports an intercepting
+proxy.
+
+**What to do.** Use the join key of this network; a join key from another network
+carries another server key. If a proxy is configured, add the control endpoint to
+`NO_PROXY` or use a proxy that only tunnels TCP.
+
+### `address_invalid`
+
+**When it appears.** A node reported an address that cannot be used, for example
+a multicast address, an IPv6 literal or an invalid port. Reports come from an SDK
+call, the registration request or a manual address setting.
+
+**How to confirm.** Run `latchet status --json` and `latchet doctor --json`; the
+message names the rejected address. Check the value passed to the SDK or the CLI.
+
+**What to do.** Use a unicast dotted-decimal IPv4 address of a local interface
+and a port between 1 and 65535.
+
+### `service_invalid`
+
+**When it appears.** A published service is malformed or listed twice: a port
+outside 1-65535, or the same protocol and port twice.
+
+**How to confirm.** Run `latchet services --json` and check the published list.
+
+**What to do.** Publish distinct TCP or UDP ports between 1 and 65535.
+
+### `timeout`
+
+**When it appears.** An operation passed its deadline before it finished. The
+network is slow, a peer is unreachable or a dial waited on a path that did not
+come up.
+
+**How to confirm.** Run `latchet doctor --json`, `latchet ping NODE --json` and
+`latchet events --json` for the same target around the same time.
+
+**What to do.** Check connectivity and retry once. Increase a deadline only when
+the network is slow, not to hide an unreachable peer.
+
+### `cancelled`
+
+**When it appears.** The operation was cancelled: an interrupt, a dropped future
+or a stopping node.
+
+**How to confirm.** Run it again; a repeat means something else is stopping it.
+
+**What to do.** Run the operation again.
+
+## Policy, ingress and administration errors
+
+### `invalid_policy`
+
+**When it appears.** An administration command rejects the policy document: a
+rule, a selector, a port or a route is invalid.
+
+**How to confirm.** Run
+`latchet-server --data DIR admin policy check latchet-policy.json`; it names the
+invalid part without creating a proposal.
+
+**What to do.** Fix the named rule, selector or port and generate the proposal
+again.
+
+### `policy_test_failed`
+
+**When it appears.** A policy self test does not match what the rules do. The
+message names the test index.
+
+**How to confirm.** Run
+`latchet-server --data DIR admin policy check latchet-policy.json` and read the
+failing test index.
+
+**What to do.** Fix the rules or the test so the expectation holds, then generate
+the proposal again.
+
+### `invalid_endpoint`
+
+**When it appears.** A public ingress declaration is invalid: a gateway, target,
+protocol, port or CIDR is wrong.
+
+**How to confirm.** Run
+`latchet-server --data DIR admin policy check latchet-policy.json` and
+`latchet-server --data DIR admin endpoint list`.
+
+**What to do.** Fix the name, gateway, target, protocol, port or CIDR list and
+generate the proposal again. Only a human decides on public ingress.
+
+### `endpoint_conflict`
+
+**When it appears.** Two public ingress entries clash on a gateway or on a
+listen port.
+
+**How to confirm.** Run `latchet-server --data DIR admin endpoint list` and
+compare it with the proposed endpoints.
+
+**What to do.** Pick a different name, listen port or gateway, or remove the
+conflicting entry.
+
+### `policy_modified`
+
+**When it appears.** The policy file changed outside the proposal and approval
+flow. The server refuses to load it.
+
+**How to confirm.** Run `latchet-server --data DIR admin policy show` and compare
+its version with the last proposal you approved. The server log names the file.
+
+**What to do.** Restore the policy file from a proposal and apply it again. Only
+the server writes the policy file.
+
+### `confirmation_required`
+
+**When it appears.** Applying a proposal needs a human confirmation and the
+command ran without one.
+
+**How to confirm.** Review the proposal’s reachability difference before
+applying it.
+
+**What to do.** Run the apply interactively, or pass
+`--yes-i-reviewed ID` with the same proposal id after reviewing the difference.
+
+### `audit_log_invalid`
+
+**When it appears.** An approval log export, an entry or the checkpoint is not
+valid, or the checkpoint was signed by a different key.
+
+**How to confirm.** Run
+`latchet audit verify DIR --log-key HEX` with the key that
+`latchet-server --data DIR admin audit key` prints.
+
+**What to do.** Check that the directory is the export the control plane wrote
+and that the key belongs to the same log. If both are right, the export cannot be
+trusted.
+
+### `audit_inconsistent`
+
+**When it appears.** The earlier checkpoint is not a prefix of this log: entries
+were rewritten, or the checkpoint belongs to another log or network.
+
+**How to confirm.** Run
+`latchet audit verify NEW-EXPORT --log-key HEX --previous OLD/checkpoint.txt`.
+
+**What to do.** Use the previous checkpoint of the same log and network, and keep
+verified checkpoints between reviews.
+
+### `netmap_invalid`
+
+**When it appears.** The network map failed validation on the node. The node
+refuses to apply a map it cannot trust.
+
+**How to confirm.** Run `latchet doctor --json`; the control check reports the
+code, and the node log names the rejected map version.
+
+**What to do.** Report it to the network operator. A node cannot repair a map the
+control plane produced.
+
+### `netmap_too_large`
+
+**When it appears.** The network map is larger than 32 MiB. Maps above 1 MiB
+are delivered in parts, up to that limit.
+
+**How to confirm.** Run `latchet doctor --json` and read the control check; the
+server log names the map size and the limits.
+
+**What to do.** Ask the operator to reduce the number of nodes, services or public
+ingress entries in this network.
+
+### `invalid_argument`
+
+**When it appears.** A command line or SDK argument was rejected: an unknown
+value, an out-of-range number or a flag that does not apply.
+
+**How to confirm.** Run the command with `--help` and compare the accepted
+values with what you passed. The message names the argument.
+
+**What to do.** Pass a documented value and retry.
+
+### `not_running`
+
+**When it appears.** No daemon is running in the selected state directory (or in
+the default user and system directories when `--state-dir` is omitted).
+
+**How to confirm.** Run `latchet status --json`; the message names the directory
+checked.
+
+**What to do.** Start a daemon with `latchet up` (or start the installed system
+service), then retry. SDK processes join in-process and do not need the daemon.
+
+### `already_running`
+
+**When it appears.** A daemon already owns this state directory, so a second one
+is refused.
+
+**How to confirm.** Run `latchet status --json`; it answers from the running
+daemon.
+
+**What to do.** Use the running daemon, or stop it with `latchet down` and start
+again.
+
+### `io_error`
+
+**When it appears.** A local file or socket operation failed: a missing path, a
+permission problem, a full disk or a socket that went away.
+
+**How to confirm.** The message names the path or socket. Check that it exists
+and that the filesystem has free space.
+
+**What to do.** Create the path, fix its permissions or free space, then retry.
+
+### `cross_org_missing`
+
+**When it appears.** A routed request through a cross-organization connector is
+not covered by any valid authorization: no doubly signed grant lists this
+target, port and the source node's key, or the connector has not been given
+the file yet.
+
+**How to confirm.** Read the connector's local log line for the same time; it
+names the reason and, when one matched, the authorization id.
+
+**What to do.** Have both sides sign an authorization that lists the target,
+the port and the node's public key, then place it in the connector's
+authorization directory.
+
+### `cross_org_invalid`
+
+**When it appears.** An authorization or revocation file failed verification:
+bad structure, a signature that does not check, a version at or below one
+already accepted, or network ids that do not match the connector.
+
+**How to confirm.** Compare the two public keys pinned on the connector with
+the origin of the file, and check that the file was not edited after signing.
+
+**What to do.** Have the sender re-sign the object and deliver it again; never
+edit a signed object by hand.
+
+### `cross_org_expired`
+
+**When it appears.** The authorization's `not_after` has passed. The
+connector enforces expiry on its own clock, with no grace window.
+
+**How to confirm.** Compare the authorization's `not_after` with the
+connector's current time.
+
+**What to do.** Ask both sides to sign a new authorization before it is
+needed; an expired authorization cannot be renewed in place.
+
+### `cross_org_revoked`
+
+**When it appears.** One side published a revocation covering this
+authorization or this vendor node key, and the connector has accepted it.
+
+**How to confirm.** Check the revocation lists in the connector's
+revocation directory and their `list_version` against the connector's local
+log.
+
+**What to do.** Find out which side revoked and why; restoring access needs
+both sides to sign a new authorization.
+
+### `unknown`
+
+**When it appears.** The peer reported an unknown error code.
+The peer's message and hint are kept as they are.
+
+**How to confirm.** Read the message and hint; they come from the peer.
+`latchet doctor --json` confirms the versions in use.
+
+**What to do.** Update the client to a version that knows the code, and report
+the code and message if it keeps appearing.
+
+## The checks `latchet doctor --json` runs
+
+`latchet doctor --json` prints one object with a `checks` array. Each entry has a
+`name`, a `verdict` of `ok`, `warn` or `fail`, a `message` and, on a failure, a
+`code` and a `hint`. The command exits with status 1 when any check fails.
+
+The checks run against the running daemon when there is one and standalone
+otherwise. `mode` in the output says which.
+
+### token
+
+**When it appears.** The first check. It reports whether a join key is present
+and whether the control plane accepted it.
+
+**How to confirm.** Run `latchet doctor --json`; the message says whether the node
+is registered, whether the join key is valid, or which code the server answered.
+
+**What to do.** On a `fail`, read the code in the check and follow that section of
+this page. A missing join key means the node never joined.
+
+### control
+
+**When it appears.** Every run. It reports the control connection state and the
+network map version.
+
+**How to confirm.** Run `latchet doctor --json`; the message names the state
+(`registered`, `connecting`, `reconnecting`, `failed`) and, on a failure, the
+error code the control plane returned.
+
+**What to do.** Fix the control connection first: the later checks are skipped or
+misleading without a network map.
+
+### proxy
+
+**When it appears.** Only when an outbound proxy is configured through
+`LATCHET_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`. It reports whether the proxy
+tunnels TLS or terminates it.
+
+**How to confirm.** Run `latchet doctor --json` and read the proxy check; it names
+the proxy and the certificate it saw. The check also runs when the value itself
+cannot be parsed.
+
+**What to do.** Latchet pins the control plane key, so a proxy that decrypts TLS
+cannot be used. Add the control endpoint to `NO_PROXY` or use a proxy that only
+tunnels TCP.
+
+### relay
+
+**When it appears.** Every run once the node has a network map. It probes each
+relay in the map over UDP and over the TCP fallback.
+
+**How to confirm.** Run `latchet doctor --json`; the message names the relay that
+answered and the time it took, or lists the probes that failed.
+
+**What to do.** Start the relay, or allow outbound UDP to it. A network without a
+reachable relay still works for peers that have a direct path.
+
+### path
+
+**When it appears.** Every run once the node has a network map. It reports how
+many visible peers have an established path.
+
+**How to confirm.** Run `latchet doctor --json`; the message lists each peer with
+its path and round-trip time. `warn` means no connection has started yet.
+
+**What to do.** Open a connection to the peer and run the doctor again. Fix the
+relay or control check when paths stay missing.
+
+### policy
+
+**When it appears.** Every run. It reports how many peers the policy relates this
+node to.
+
+**How to confirm.** Run `latchet doctor --json`; a `fail` means the policy gives
+this node no peer at all, so it can reach nothing.
+
+**What to do.** Ask an administrator to add an allow rule for this node. Access
+that no rule allows is denied by default.
+
+### services
+
+**When it appears.** Every run. It dials up to eight published peer ports and
+checks that each peer really publishes the ports its map entry advertises.
+
+**How to confirm.** Run `latchet doctor --json`; the message names the failing
+peer and port and carries the code from the dial.
+
+**What to do.** Follow the code: `policy_denied` means the policy, and
+`port_not_published` means the peer stopped publishing the port.
+
+### `service_unavailable`
+
+**When it appears.** A dial reaches the destination node, but that node has
+probed its local published service and found nothing accepting connections, so
+its network map entry carries the service as unavailable.
+
+**How to confirm.** Run `latchet doctor --json --connect NODE:PORT`; the check reports
+`service_unavailable` when the destination's published port has no working
+local listener. `latchet peers --json` shows the peer's `services` entry with
+`available: false`.
+
+**What to do.** Start the local service on the destination node (or point the
+published port at the right process), wait one probe interval (10 seconds) and
+retry. A service that recovers is published as available again automatically.
+
+### connect
+
+**When it appears.** Once per `--connect NODE:PORT` you pass. The check name is
+`connect:NODE:PORT`, so a script can tell several probes apart.
+
+**How to confirm.** Run `latchet doctor --json --connect db:5432`; the check
+performs a real dial through the network and reports the outcome and the elapsed
+time.
+
+**What to do.** Follow the code the check carries. A successful check proves the
+whole path, the policy and the published port.
+
+### routes
+
+**When it appears.** Every run. It reports the policy routes this node may use,
+grouped by the router that serves them.
+
+**How to confirm.** Run `latchet doctor --json`; the message names the routes and
+their routers, or says that no route names this node.
+
+**What to do.** Nothing when the list is empty and the node uses direct peers.
+When a route has the wrong router, ask the administrator to correct the policy.
+
+### router
+
+**When it appears.** Every run. It reports whether this node serves the routes
+the policy sends through it.
+
+**How to confirm.** Run `latchet doctor --json`; a `warn` means the policy routes
+traffic through this node but its router role is off.
+
+**What to do.** Run `latchet set router on` on the node, with no restart, if it is
+meant to be a connector, or ask the administrator to change the policy if it is not.
+
+### tun-addr
+
+**When it appears.** On Linux and macOS hosts, every run. It compares the
+reserved ranges TUN mode routes for mapped names with the interfaces and routes
+of this host, and checks that none of them holds the control plane, a relay,
+the default gateway or a system name server. Peer addresses get one host route
+each, which wins over any wider local network, so they are judged under
+`tun-routes` instead.
+
+**How to confirm.** Run `latchet doctor --json`. Without `--tun` a `warn` means
+the daemon would refuse to start TUN mode. With `--tun` running, a `fail` means
+an address on this host now overlaps one that TUN mode uses. A note about
+`100.100.0.0/16` is only a reminder: some cloud providers keep their metadata
+service and internal DNS there, and a peer address in that range takes that one
+address.
+
+**What to do.** First choice: use the library API or the local proxy instead of
+`--tun`; neither is affected by address conflicts. Second choice: ask the
+administrator to give the network another address range.
+
+### tun-routes
+
+**When it appears.** When a route target of this node overlaps one of the host's
+own interfaces or routes, when the host already has a route or address for
+exactly a peer's Latchet IP (another VPN, for example), or when either
+holds the address of the control plane, a relay, the default gateway or a name
+server.
+
+**How to confirm.** Run `latchet doctor --json` or `latchet status --json`; the
+`tun.checks.skipped_routes` list names each skipped target or peer address and
+what it clashes with. Only those are skipped; the rest keep working.
+
+**What to do.** Ask the administrator to choose targets that do not overlap this
+host's own networks, or reach those targets through the local proxy.
+
+### tun-egress
+
+**When it appears.** While TUN mode runs. After the routes are installed, and
+again whenever the network map changes, the daemon asks the kernel which
+interface carries traffic to this node's Latchet IP and to its peers.
+
+**How to confirm.** A `fail` lists the Latchet IPs that leave through
+another interface. This happens when another VPN or a policy routing rule
+(`ip rule`) with a higher priority takes the overlay range: that traffic would
+leave this host without Latchet's encryption. The daemon also logs it.
+
+**What to do.** Remove the rule or stop the other VPN, then wait for the next map
+update or restart the daemon.
+
+### tun-dns
+
+**When it appears.** While TUN mode runs. It says how the DNS answerer is
+connected to the machine: to systemd-resolved, NetworkManager in its dnsmasq mode
+or the dnsmasq of an OpenWrt router (a `pass`), to openresolv or the resolver file
+with `--dns=resolv-conf`, or not at all because the machine has none
+of them (a `warn`, "hosts"), or not started because `--dns` was not given.
+
+**How to confirm.** Run `latchet doctor --json`. The message names the connection.
+With a `warn` it also lists the names that cannot resolve on this machine: wildcard
+names and the host names a route covers, because only the answerer can choose their
+address when a connection is made. Names without a wildcard are in the hosts file.
+
+**What to do.** Start the daemon with `--dns=resolv-conf` (restored on `down`).
+
+### tun-dns-containers
+
+**When it appears.** While TUN mode runs on a machine where Docker runs and the
+daemon was not started with `--dns-listen`.
+
+**How to confirm.** A container copies the DNS servers of the host's network, not the
+resolver connection the daemon made, so it cannot resolve the network's names:
+`getent hosts <name>` inside the container fails or returns the public answer.
+
+**What to do.** Start the daemon with `--dns --dns-listen <bridge address>:53` and set
+`"dns": ["<bridge address>"]` in Docker's `daemon.json`, then restart Docker. For
+CoreDNS write `forward <domain> <bridge address>`. A program in the container that
+uses the library or the local proxy needs none of this.
+
+### local-proxy
+
+**When it appears.** Only when the local proxy is on (`latchet set local-proxy on`, or `--local-proxy` at start). It asks
+the proxy's own address for its script, the way a browser would.
+
+**How to confirm.** Run `latchet local-proxy --json` for the address, then
+`curl http://127.0.0.1:7378/latchet/proxy.pac` with that address. A `warn` means
+nothing answered; a `403` there means the request's `Host` header did not name the
+listener.
+
+**What to do.** Check that no firewall rule or other program blocks the loopback
+port, then restart the daemon. If the port is taken, move it with
+`latchet set local-proxy 127.0.0.1:PORT`.
+
+### proxy-app
+
+**When it appears.** Every run. It reads this machine's own settings: the system proxy
+setting, the route to a public address, and whether another program's tunnel carries
+it.
+
+**How to confirm.** Run `latchet local-proxy --json` and read `detected`. A `warn`
+names the case: either the system proxy is set to another proxy, so a browser sends
+private DNS names there, or another program's tunnel (a proxy app's TUN mode, a VPN)
+carries public addresses and so also Latchet's own UDP, which leaves only the relay
+path.
+
+**What to do.** For the first case, add Latchet's rules to that proxy app, or point
+the system proxy at Latchet's script; see
+[Use private DNS in a browser or a proxy app](operator/local-proxy.md). For the
+second, send the Latchet process directly in the app: `PROCESS-NAME,latchet,DIRECT`
+in Clash, Mihomo and Surge, `process_name` with the direct outbound in sing-box.

@@ -1,0 +1,1041 @@
+//! What this node can say about the policy from the network map.
+//!
+//! A node never receives the policy rules. The control plane compiles them into
+//! one allow list per peer, and the network map carries only those lists. These
+//! helpers therefore answer from what this node can observe: which peer may
+//! reach which port, and what a draft would change for this node. They are
+//! advisory by design; the authoritative validation and the reachability
+//! difference over the whole network are computed by the control plane when a
+//! proposal is created.
+
+use latchet_core::node::Node;
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::{NodeId, NodeName, Tag};
+use latchet_proto::netmap::{Netmap, Peer};
+use latchet_proto::policy::{
+    AllowList, Expect, NodeIdent, PolicyDocument, PortSpec, Proto, Selector,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::daemon::view::ServiceView;
+
+/// Most entries the draft difference lists before it stops.
+const MAX_DIFF_ENTRIES: usize = 256;
+
+/// The answer of policy_explain.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExplainView {
+    /// Source as given.
+    pub src: String,
+    /// Destination as given.
+    pub dst: String,
+    /// Port as given.
+    pub port: String,
+    /// Whether the policy allows it, or null when this node cannot tell.
+    pub allowed: Option<bool>,
+    /// "out" from this node, "in" to this node, or absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    /// Whether the destination publishes the port, when that is known here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published: Option<bool>,
+    /// Why the answer is what it is.
+    pub reason: String,
+    /// Route name that covers the destination, when it is an off-network target.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// Router of that route, when one covers the destination.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Version of the network map the answer used.
+    pub map_version: u64,
+}
+
+/// One self test of a draft.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftTestView {
+    /// Position in the draft.
+    pub index: usize,
+    /// Source selector.
+    pub src: String,
+    /// Destination selector.
+    pub dst: String,
+    /// Tested port.
+    pub port: String,
+    /// allow or deny.
+    pub expect: String,
+    /// Whether the draft satisfies the expectation.
+    pub passed: bool,
+    /// How many visible node pairs the query matched.
+    pub pairs: usize,
+    /// Extra detail, such as a selector no visible node matches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One source to destination change in the draft difference.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiffEntryView {
+    /// Source node name.
+    pub src: String,
+    /// Destination node name.
+    pub dst: String,
+    /// Ports added or removed, as canonical ranges.
+    pub ports: Vec<String>,
+}
+
+/// The difference the draft would make for this node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftDiffView {
+    /// What the difference covers.
+    pub scope: String,
+    /// Relations the draft adds.
+    pub added: Vec<DiffEntryView>,
+    /// Relations the draft removes.
+    pub removed: Vec<DiffEntryView>,
+    /// True when the difference is larger than the entry cap.
+    pub truncated: bool,
+}
+
+/// The answer of policy_draft_check.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DraftCheckView {
+    /// Whether the document parses, validates and passes its own tests.
+    pub valid: bool,
+    /// What is wrong with the document.
+    pub errors: Vec<String>,
+    /// The self tests and their outcome.
+    pub tests: Vec<DraftTestView>,
+    /// The reachability difference from this node's point of view.
+    pub diff: DraftDiffView,
+    /// True when the draft adds reachable access or declares public ingress.
+    pub widening: bool,
+    /// Public ingress the draft declares.
+    pub endpoints: Vec<String>,
+    /// What the answer does and does not cover.
+    pub notes: Vec<String>,
+}
+
+/// Explains one access from this node's point of view.
+pub fn explain(
+    node: &Node,
+    src: &str,
+    dst: &str,
+    port: &str,
+    local_ports: &[ServiceView],
+) -> Result<serde_json::Value, ErrorObject> {
+    let query_port = parse_explain_port(port)?;
+    let map = node.netmap().ok_or_else(no_netmap)?;
+    let source = resolve(&map, src);
+    let destination = resolve(&map, dst);
+    let (allowed, direction, published, reason) = match (&source, &destination) {
+        (Some(Endpoint::SelfNode), Some(Endpoint::SelfNode)) => (
+            None,
+            None,
+            None,
+            String::from("Policy does not govern access from a node to itself."),
+        ),
+        (Some(Endpoint::Peer(peer)), Some(Endpoint::SelfNode)) => match query_port {
+            ExplainPort::Icmp => (
+                Some(false),
+                Some(String::from("in")),
+                None,
+                String::from(
+                    "icmp is only allowed in route ports for off-network targets; peer ping uses session ping.",
+                ),
+            ),
+            ExplainPort::Port(proto, number) => {
+                let allows = peer.allow_in.allows(proto, number);
+                let published = local_ports
+                    .iter()
+                    .any(|service| service.proto == proto.as_str() && service.port == number);
+                let mut reason = if allows {
+                    format!(
+                        "The network policy lets {} reach this node on {port}.",
+                        peer.name
+                    )
+                } else {
+                    format!(
+                        "The network policy does not allow {} to reach this node on {port}; the default is to deny.",
+                        peer.name
+                    )
+                };
+                if allows && !published {
+                    reason.push_str(
+                        " This node does not publish that port, so the connection would still be refused.",
+                    );
+                }
+                (Some(allows), Some(String::from("in")), Some(published), reason)
+            }
+        },
+        (Some(Endpoint::SelfNode), Some(Endpoint::Peer(peer))) => match query_port {
+            ExplainPort::Icmp => (
+                Some(false),
+                Some(String::from("out")),
+                None,
+                String::from(
+                    "icmp is only allowed in route ports for off-network targets; peer ping uses session ping.",
+                ),
+            ),
+            ExplainPort::Port(proto, number) => {
+                let allows = peer.allow_out.allows(proto, number);
+                let published = peer
+                    .services
+                    .iter()
+                    .any(|service| service.proto == proto && service.port == number);
+                let mut reason = if allows {
+                    format!(
+                        "The network policy lets this node reach {} on {port}.",
+                        peer.name
+                    )
+                } else {
+                    format!(
+                        "The network policy does not allow this node to reach {} on {port}; the default is to deny.",
+                        peer.name
+                    )
+                };
+                if allows && !published {
+                    reason.push_str(
+                        " The destination does not publish that port, so the connection would still be refused.",
+                    );
+                }
+                (Some(allows), Some(String::from("out")), Some(published), reason)
+            }
+        },
+        (Some(Endpoint::Peer(_)), Some(Endpoint::Peer(_))) => (
+            None,
+            None,
+            None,
+            String::from(
+                "This node only knows the access rules that involve itself; ask an administrator for accesses between two other nodes.",
+            ),
+        ),
+        (None, _) | (_, None) => {
+            // A destination that is not a node may be an off-network target a
+            // route covers; that is the question an operator asks when a routed
+            // service is unreachable.
+            if destination.is_none() {
+                if let Some((route, via, outcome)) = route_for(&map, src, dst, query_port) {
+                    let (allowed, reason) = match outcome {
+                        RouteExplainOutcome::Allowed => (
+                            true,
+                            format!(
+                                "Route {} through {via} covers {dst} on {port}, so the connection is allowed when the router serves it.",
+                                route.name
+                            ),
+                        ),
+                        RouteExplainOutcome::MissingIcmp => (
+                            false,
+                            format!(
+                                "Route {} through {via} covers {dst}, but its ports list does not include icmp.",
+                                route.name
+                            ),
+                        ),
+                        RouteExplainOutcome::PortDenied => (
+                            false,
+                            format!(
+                                "Route {} through {via} covers {dst}, but its ports list does not include {port}.",
+                                route.name
+                            ),
+                        ),
+                        RouteExplainOutcome::TargetDenied => (
+                            false,
+                            format!(
+                                "Route {} through {via} is the only route this node may use, but it does not allow {dst} on {port}.",
+                                route.name
+                            ),
+                        ),
+                    };
+                    let view = ExplainView {
+                        src: src.to_owned(),
+                        dst: dst.to_owned(),
+                        port: port.to_owned(),
+                        allowed: Some(allowed),
+                        direction: Some(String::from("route")),
+                        published: None,
+                        reason,
+                        route: Some(route.name.clone()),
+                        via: Some(via),
+                        map_version: map.version,
+                    };
+                    return Ok(serde_json::to_value(view).expect("explain view encodes"));
+                }
+            }
+            let missing = match (&source, &destination) {
+                (None, _) => src,
+                (_, None) => dst,
+                _ => unreachable!(),
+            };
+            (
+                Some(false),
+                None,
+                None,
+                format!(
+                    "{missing} is not in this node's network map and no route covers it, so the policy relates no access to it; the default is to deny."
+                ),
+            )
+        }
+    };
+    Ok(serde_json::to_value(ExplainView {
+        src: src.to_owned(),
+        dst: dst.to_owned(),
+        port: port.to_owned(),
+        allowed,
+        direction,
+        published,
+        reason,
+        route: None,
+        via: None,
+        map_version: map.version,
+    })
+    .expect("explain view encodes"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExplainPort {
+    Port(Proto, u16),
+    Icmp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteExplainOutcome {
+    Allowed,
+    MissingIcmp,
+    PortDenied,
+    TargetDenied,
+}
+
+/// Finds the route that covers an off-network destination and whether it allows
+/// the port.
+///
+/// The source must be this node: a node only knows the routes it may use. The
+/// target is matched with the same checks the data path uses, so the answer
+/// agrees with what a connection attempt would do.
+fn route_for(
+    map: &Netmap,
+    src: &str,
+    dst: &str,
+    port: ExplainPort,
+) -> Option<(latchet_proto::routes::RouteOut, String, RouteExplainOutcome)> {
+    let target = latchet_proto::routes::ViaTarget::parse_text(dst).ok()?;
+    if !matches!(source_name(map, src), SourceSide::SelfNode) {
+        return None;
+    }
+    let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
+    let router_name = |via: NodeId| {
+        map.peers
+            .iter()
+            .find(|peer| peer.key == via)
+            .map(|peer| peer.name.as_str().to_owned())
+            .unwrap_or_else(|| via.to_hex())
+    };
+    let mut target_only: Option<(latchet_proto::routes::RouteOut, String)> = None;
+    for route in routes {
+        let via = router_name(route.via);
+        let covered = match (port, &target) {
+            (ExplainPort::Port(proto, number), latchet_proto::routes::ViaTarget::Ip(ip)) => {
+                latchet_proto::routes::check_ip_dial(
+                    std::slice::from_ref(route),
+                    route.via,
+                    *ip,
+                    proto,
+                    number,
+                )
+                .is_ok()
+            }
+            (ExplainPort::Port(proto, number), latchet_proto::routes::ViaTarget::Host(host)) => {
+                latchet_proto::routes::check_host_dial(
+                    std::slice::from_ref(route),
+                    route.via,
+                    host,
+                    proto,
+                    number,
+                )
+                .is_ok()
+            }
+            (ExplainPort::Icmp, latchet_proto::routes::ViaTarget::Ip(ip)) => {
+                latchet_proto::routes::check_ip_icmp_dial(
+                    std::slice::from_ref(route),
+                    route.via,
+                    *ip,
+                )
+                .is_ok()
+            }
+            (ExplainPort::Icmp, latchet_proto::routes::ViaTarget::Host(host)) => {
+                latchet_proto::routes::check_host_icmp_dial(
+                    std::slice::from_ref(route),
+                    route.via,
+                    host,
+                )
+                .is_ok()
+            }
+        };
+        if covered {
+            return Some((route.clone(), via, RouteExplainOutcome::Allowed));
+        }
+        if target_only.is_none() {
+            let target_matches = match &target {
+                latchet_proto::routes::ViaTarget::Ip(ip) => {
+                    route.targets.iter().any(|entry| entry.contains_ip(*ip))
+                }
+                latchet_proto::routes::ViaTarget::Host(host) => route.targets.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        latchet_proto::routes::RouteTarget::Host(pattern)
+                            if pattern.matches(host.as_str())
+                    )
+                }),
+            };
+            if target_matches {
+                target_only = Some((route.clone(), via));
+            }
+        }
+    }
+    if let Some((route, via)) = target_only {
+        let outcome = match port {
+            ExplainPort::Icmp => RouteExplainOutcome::MissingIcmp,
+            ExplainPort::Port(_, _) => RouteExplainOutcome::PortDenied,
+        };
+        return Some((route, via, outcome));
+    }
+    // No route covers the target; name the first one as the reason when there is one.
+    routes.first().map(|route| {
+        (
+            route.clone(),
+            router_name(route.via),
+            RouteExplainOutcome::TargetDenied,
+        )
+    })
+}
+
+/// Which side of the query names this node.
+enum SourceSide {
+    SelfNode,
+    Other,
+}
+
+fn source_name(map: &Netmap, src: &str) -> SourceSide {
+    let name = map.self_node.name.as_str();
+    let suffix = map.network.suffix.as_str();
+    if src == name || src == "self" || src == format!("{name}.{suffix}") {
+        SourceSide::SelfNode
+    } else {
+        SourceSide::Other
+    }
+}
+
+/// Validates a policy draft and diffs it against this node's view.
+pub fn draft_check(
+    node: &Node,
+    draft: &serde_json::Value,
+) -> Result<serde_json::Value, ErrorObject> {
+    let bytes = serde_json::to_vec(draft).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The policy draft could not be read: {error}."),
+        )
+    })?;
+    let mut errors = Vec::new();
+    let document = match PolicyDocument::parse_json(&bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            errors.push(format!("{error}"));
+            return Ok(serde_json::to_value(DraftCheckView {
+                valid: false,
+                errors,
+                tests: Vec::new(),
+                diff: DraftDiffView {
+                    scope: String::from("this node's network map"),
+                    added: Vec::new(),
+                    removed: Vec::new(),
+                    truncated: false,
+                },
+                widening: false,
+                endpoints: Vec::new(),
+                notes: vec![String::from(
+                    "The document did not parse or validate, so no reachability difference was computed.",
+                )],
+            })
+            .expect("draft view encodes"));
+        }
+    };
+
+    let map = node.netmap().ok_or_else(no_netmap)?;
+    let nodes = visible_nodes(&map);
+    let mut tests = Vec::new();
+    for (index, test) in document.tests.iter().enumerate() {
+        match run_test(&document, &nodes, index, test) {
+            Ok(view) => {
+                if !view.passed {
+                    errors.push(format!(
+                        "test {index} expected {} for {} -> {} {} but the draft does not satisfy it",
+                        view.expect, view.src, view.dst, view.port
+                    ));
+                }
+                tests.push(view);
+            }
+            Err(message) => errors.push(message),
+        }
+    }
+
+    let diff = diff_against_netmap(&document, &map, &nodes);
+    let endpoints = document
+        .endpoints
+        .iter()
+        .map(|endpoint| {
+            format!(
+                "{}: gateway {} listens on {} and forwards to {} {}",
+                endpoint.name, endpoint.gateway, endpoint.listen, endpoint.target, endpoint.port
+            )
+        })
+        .collect::<Vec<_>>();
+    let widening = !diff.added.is_empty() || !endpoints.is_empty();
+    let mut notes = vec![
+        String::from(
+            "The difference covers the node pairs this node can see and the rules that involve this node; the control plane computes the authoritative difference over the whole network when a proposal is created.",
+        ),
+        String::from(
+            "A public ingress declaration always widens exposure and needs an administrator's approval.",
+        ),
+    ];
+    if !endpoints.is_empty() {
+        notes.push(String::from(
+            "This draft changes the public exposure of the network; show it to a person before it is proposed.",
+        ));
+    }
+    Ok(serde_json::to_value(DraftCheckView {
+        valid: errors.is_empty(),
+        errors,
+        tests,
+        diff,
+        widening,
+        endpoints,
+        notes,
+    })
+    .expect("draft view encodes"))
+}
+
+// --- draft evaluation -------------------------------------------------------
+
+/// One node of the network map, as a selector can match it.
+struct VisibleNode {
+    name: NodeName,
+    tags: Vec<Tag>,
+}
+
+impl VisibleNode {
+    fn ident(&self) -> NodeIdent<'_> {
+        NodeIdent {
+            name: &self.name,
+            tags: &self.tags,
+        }
+    }
+}
+
+fn visible_nodes(map: &Netmap) -> Vec<VisibleNode> {
+    let mut nodes = Vec::with_capacity(map.peers.len() + 1);
+    nodes.push(VisibleNode {
+        name: map.self_node.name.clone(),
+        tags: map.self_node.tags.clone(),
+    });
+    for peer in &map.peers {
+        nodes.push(VisibleNode {
+            name: peer.name.clone(),
+            tags: peer.tags.clone(),
+        });
+    }
+    nodes
+}
+
+fn run_test(
+    document: &PolicyDocument,
+    nodes: &[VisibleNode],
+    index: usize,
+    test: &latchet_proto::policy::PolicyTest,
+) -> Result<DraftTestView, String> {
+    let (proto, port) = single_port(&test.port.to_string()).map_err(|_| {
+        format!(
+            "test {index} port {} must be one tcp:<port> or udp:<port>",
+            test.port
+        )
+    })?;
+    let sources = resolve_selector(&test.src, nodes);
+    let destinations = resolve_selector(&test.dst, nodes);
+    let mut any_allowed = false;
+    let mut all_allowed = true;
+    let mut pairs = 0usize;
+    for source in &sources {
+        for destination in &destinations {
+            if source == destination {
+                continue;
+            }
+            pairs += 1;
+            let allowed = document.allows(
+                &nodes[*source].ident(),
+                &nodes[*destination].ident(),
+                proto,
+                port,
+            );
+            any_allowed |= allowed;
+            all_allowed &= allowed;
+        }
+    }
+    let actual = match test.expect {
+        Expect::Allow => all_allowed,
+        Expect::Deny => any_allowed,
+    };
+    let passed = match test.expect {
+        Expect::Allow => actual,
+        Expect::Deny => !actual,
+    };
+    let note = if pairs == 0 {
+        Some(String::from(
+            "No visible node matches one of the selectors, so the test cannot fail here.",
+        ))
+    } else {
+        None
+    };
+    Ok(DraftTestView {
+        index,
+        src: test.src.to_string(),
+        dst: test.dst.to_string(),
+        port: test.port.to_string(),
+        expect: match test.expect {
+            Expect::Allow => String::from("allow"),
+            Expect::Deny => String::from("deny"),
+        },
+        passed,
+        pairs,
+        note,
+    })
+}
+
+fn resolve_selector(selector: &Selector, nodes: &[VisibleNode]) -> Vec<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| selector.matches(&node.ident()))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn diff_against_netmap(
+    document: &PolicyDocument,
+    map: &Netmap,
+    nodes: &[VisibleNode],
+) -> DraftDiffView {
+    let self_index = 0usize;
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut truncated = false;
+    for (index, peer) in map.peers.iter().enumerate() {
+        let peer_index = index + 1;
+        let peer_name = peer.name.as_str().to_owned();
+        let self_name = map.self_node.name.as_str().to_owned();
+        // Outbound: self -> peer.
+        let drafted = draft_ports(
+            document,
+            &nodes[self_index].ident(),
+            &nodes[peer_index].ident(),
+        );
+        let current = ranges_of_allow_list(&peer.allow_out);
+        compare(
+            &self_name,
+            &peer_name,
+            &drafted,
+            &current,
+            &mut added,
+            &mut removed,
+            &mut truncated,
+        );
+        // Inbound: peer -> self.
+        let drafted = draft_ports(
+            document,
+            &nodes[peer_index].ident(),
+            &nodes[self_index].ident(),
+        );
+        let current = ranges_of_allow_list(&peer.allow_in);
+        compare(
+            &peer_name,
+            &self_name,
+            &drafted,
+            &current,
+            &mut added,
+            &mut removed,
+            &mut truncated,
+        );
+        if added.len() + removed.len() > MAX_DIFF_ENTRIES {
+            truncated = true;
+            break;
+        }
+    }
+    DraftDiffView {
+        scope: String::from("this node's network map (this node against every visible peer)"),
+        added,
+        removed,
+        truncated,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare(
+    src: &str,
+    dst: &str,
+    drafted: &[PortRange],
+    current: &[PortRange],
+    added: &mut Vec<DiffEntryView>,
+    removed: &mut Vec<DiffEntryView>,
+    truncated: &mut bool,
+) {
+    let new = subtract(drafted, current);
+    let gone = subtract(current, drafted);
+    if !new.is_empty() {
+        added.push(DiffEntryView {
+            src: src.to_owned(),
+            dst: dst.to_owned(),
+            ports: render(&new),
+        });
+    }
+    if !gone.is_empty() {
+        removed.push(DiffEntryView {
+            src: src.to_owned(),
+            dst: dst.to_owned(),
+            ports: render(&gone),
+        });
+    }
+    if added.len() + removed.len() > MAX_DIFF_ENTRIES {
+        *truncated = true;
+    }
+}
+
+fn draft_ports(
+    document: &PolicyDocument,
+    src: &NodeIdent<'_>,
+    dst: &NodeIdent<'_>,
+) -> Vec<PortRange> {
+    let mut ranges = Vec::new();
+    for rule in &document.rules {
+        if rule.src.iter().any(|selector| selector.matches(src))
+            && rule.dst.iter().any(|selector| selector.matches(dst))
+        {
+            ranges.extend(ranges_of_specs(&rule.ports));
+        }
+    }
+    normalise(ranges)
+}
+
+/// A port range of one protocol.
+type PortRange = (Proto, u16, u16);
+
+fn ranges_of_allow_list(list: &AllowList) -> Vec<PortRange> {
+    normalise(ranges_of_specs(list.as_slice()))
+}
+
+fn ranges_of_specs(specs: &[PortSpec]) -> Vec<PortRange> {
+    let mut ranges = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match spec {
+            PortSpec::Any => {
+                ranges.push((Proto::Tcp, 1, u16::MAX));
+                ranges.push((Proto::Udp, 1, u16::MAX));
+            }
+            PortSpec::Tcp { lo, hi } => ranges.push((Proto::Tcp, *lo, *hi)),
+            PortSpec::Udp { lo, hi } => ranges.push((Proto::Udp, *lo, *hi)),
+            PortSpec::Icmp => {}
+        }
+    }
+    ranges
+}
+
+fn normalise(mut ranges: Vec<PortRange>) -> Vec<PortRange> {
+    ranges.sort_unstable();
+    let mut merged: Vec<PortRange> = Vec::with_capacity(ranges.len());
+    for (proto, lo, hi) in ranges {
+        match merged.last_mut() {
+            Some((last_proto, _, last_hi))
+                if *last_proto == proto && lo <= last_hi.saturating_add(1) =>
+            {
+                *last_hi = (*last_hi).max(hi);
+            }
+            _ => merged.push((proto, lo, hi)),
+        }
+    }
+    merged
+}
+
+fn subtract(from: &[PortRange], remove: &[PortRange]) -> Vec<PortRange> {
+    let mut pieces = from.to_vec();
+    for (proto, lo, hi) in remove {
+        let mut next = Vec::with_capacity(pieces.len());
+        for (piece_proto, piece_lo, piece_hi) in pieces {
+            if piece_proto != *proto || *hi < piece_lo || *lo > piece_hi {
+                next.push((piece_proto, piece_lo, piece_hi));
+                continue;
+            }
+            if piece_lo < *lo {
+                next.push((piece_proto, piece_lo, lo.saturating_sub(1)));
+            }
+            if piece_hi > *hi {
+                next.push((piece_proto, hi.saturating_add(1), piece_hi));
+            }
+        }
+        pieces = next;
+    }
+    normalise(pieces)
+}
+
+fn render(ranges: &[PortRange]) -> Vec<String> {
+    let full = |proto: Proto| {
+        ranges
+            .iter()
+            .any(|(range_proto, lo, hi)| *range_proto == proto && *lo == 1 && *hi == u16::MAX)
+    };
+    let covers_everything = full(Proto::Tcp) && full(Proto::Udp);
+    let mut rendered = Vec::new();
+    if covers_everything {
+        rendered.push(String::from("*"));
+        return rendered;
+    }
+    for (proto, lo, hi) in ranges {
+        let protocol = proto.as_str();
+        if lo == hi {
+            rendered.push(format!("{protocol}:{lo}"));
+        } else {
+            rendered.push(format!("{protocol}:{lo}-{hi}"));
+        }
+    }
+    rendered
+}
+
+fn single_port(text: &str) -> Result<(Proto, u16), ErrorObject> {
+    match PortSpec::parse(text) {
+        Ok(PortSpec::Tcp { lo, hi }) if lo == hi => Ok((Proto::Tcp, lo)),
+        Ok(PortSpec::Udp { lo, hi }) if lo == hi => Ok((Proto::Udp, lo)),
+        _ => Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("{text} is not a single tcp:<port> or udp:<port>."),
+        )
+        .with_hint("Write the port as tcp:8000 or udp:53.")),
+    }
+}
+
+fn parse_explain_port(text: &str) -> Result<ExplainPort, ErrorObject> {
+    match PortSpec::parse(text) {
+        Ok(PortSpec::Tcp { lo, hi }) if lo == hi => Ok(ExplainPort::Port(Proto::Tcp, lo)),
+        Ok(PortSpec::Udp { lo, hi }) if lo == hi => Ok(ExplainPort::Port(Proto::Udp, lo)),
+        Ok(PortSpec::Icmp) => Ok(ExplainPort::Icmp),
+        _ => Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("{text} is not a single tcp:<port>, udp:<port> or icmp."),
+        )
+        .with_hint("Write the port as tcp:8000, udp:53 or icmp.")),
+    }
+}
+
+fn no_netmap() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "This node has no network map yet, so the policy cannot be explained.",
+    )
+    .with_hint("Check with latchet doctor that the node is registered, then retry.")
+}
+
+/// What one name in an explain query refers to.
+enum Endpoint<'a> {
+    SelfNode,
+    Peer(&'a Peer),
+}
+
+fn resolve<'a>(map: &'a Netmap, text: &str) -> Option<Endpoint<'a>> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("self") || trimmed.eq_ignore_ascii_case("this") {
+        return Some(Endpoint::SelfNode);
+    }
+    if let Ok(key) = NodeId::from_hex(trimmed) {
+        if key == map.self_node.key {
+            return Some(Endpoint::SelfNode);
+        }
+        return map
+            .peers
+            .iter()
+            .find(|peer| peer.key == key)
+            .map(Endpoint::Peer);
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+        if ip == map.self_node.ip {
+            return Some(Endpoint::SelfNode);
+        }
+        return map
+            .peers
+            .iter()
+            .find(|peer| peer.ip == ip)
+            .map(Endpoint::Peer);
+    }
+    let suffix = map.network.suffix.as_str();
+    let plain = trimmed
+        .strip_suffix(&format!(".{suffix}"))
+        .unwrap_or(trimmed);
+    if plain == map.self_node.name.as_str() {
+        return Some(Endpoint::SelfNode);
+    }
+    map.peers
+        .iter()
+        .find(|peer| peer.name.as_str() == plain)
+        .map(Endpoint::Peer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_ranges_merge_into_one() {
+        let merged = normalise(vec![
+            (Proto::Tcp, 200, 300),
+            (Proto::Tcp, 100, 199),
+            (Proto::Udp, 53, 53),
+        ]);
+        assert_eq!(merged, vec![(Proto::Tcp, 100, 300), (Proto::Udp, 53, 53)]);
+    }
+
+    #[test]
+    fn a_removed_range_splits_the_remaining_one() {
+        let ranges = subtract(&[(Proto::Tcp, 8000, 8100)], &[(Proto::Tcp, 8050, 8060)]);
+        assert_eq!(
+            ranges,
+            vec![(Proto::Tcp, 8000, 8049), (Proto::Tcp, 8061, 8100)]
+        );
+    }
+
+    #[test]
+    fn subtraction_keeps_the_other_protocol() {
+        let ranges = subtract(
+            &[(Proto::Tcp, 1, u16::MAX), (Proto::Udp, 1, u16::MAX)],
+            &[(Proto::Tcp, 1, u16::MAX)],
+        );
+        assert_eq!(render(&ranges), vec!["udp:1-65535"]);
+    }
+
+    #[test]
+    fn a_whole_range_renders_as_the_wildcard() {
+        let ranges = normalise(vec![
+            (Proto::Tcp, 1, 40000),
+            (Proto::Tcp, 40001, u16::MAX),
+            (Proto::Udp, 1, u16::MAX),
+        ]);
+        assert_eq!(render(&ranges), vec!["*"]);
+    }
+
+    #[test]
+    fn one_port_and_one_range_render_readably() {
+        assert_eq!(render(&[(Proto::Tcp, 8000, 8000)]), vec!["tcp:8000"]);
+        assert_eq!(render(&[(Proto::Tcp, 8000, 8100)]), vec!["tcp:8000-8100"]);
+        assert_eq!(render(&[(Proto::Udp, 53, 53)]), vec!["udp:53"]);
+    }
+
+    #[test]
+    fn only_one_concrete_port_is_accepted_for_an_access_question() {
+        assert_eq!(
+            single_port("tcp:8000").expect("one port"),
+            (Proto::Tcp, 8000)
+        );
+        assert_eq!(single_port("udp:53").expect("one port"), (Proto::Udp, 53));
+        assert!(single_port("tcp:8000-8001").is_err());
+        assert!(single_port("*").is_err());
+        assert!(single_port("nonsense").is_err());
+    }
+
+    #[test]
+    fn a_protocol_wildcard_expands_to_both_protocols() {
+        let ranges = ranges_of_specs(&[PortSpec::Any]);
+        assert_eq!(
+            normalise(ranges),
+            vec![(Proto::Tcp, 1, u16::MAX), (Proto::Udp, 1, u16::MAX)]
+        );
+    }
+
+    #[test]
+    fn explain_port_accepts_icmp_and_route_for_distinguishes_missing_icmp() {
+        assert_eq!(
+            parse_explain_port("icmp").expect("icmp port"),
+            ExplainPort::Icmp
+        );
+        assert!(single_port("icmp").is_err());
+
+        let self_key = NodeId::from_bytes([1u8; 32]);
+        let router_key = NodeId::from_bytes([2u8; 32]);
+        let make_map = |ports: Vec<PortSpec>| Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: latchet_proto::identity::NetworkId::from_bytes([9u8; 16]),
+                suffix: String::from("latchet.internal"),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: self_key,
+                name: NodeName::parse("client").unwrap(),
+                ip: std::net::Ipv4Addr::new(100, 64, 0, 2),
+                ip6: None,
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: Some(vec![latchet_proto::routes::RouteOut {
+                    name: String::from("exit"),
+                    via: router_key,
+                    targets: vec![latchet_proto::routes::RouteTarget::parse("0.0.0.0/0").unwrap()],
+                    ports: AllowList::canonicalise(ports),
+                }]),
+                routes_in: None,
+            },
+            peers: vec![Peer {
+                key: router_key,
+                name: NodeName::parse("router").unwrap(),
+                ip: std::net::Ipv4Addr::new(100, 64, 0, 3),
+                ip6: None,
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                home_relay: None,
+                endpoints: Vec::new(),
+                services: Vec::new(),
+                allow_in: AllowList::default(),
+                allow_out: AllowList::default(),
+                lock: None,
+                offers: Default::default(),
+            }],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: String::new(),
+                sig: String::new(),
+            },
+            server_time: 1_700_000_000,
+            endpoints: Vec::new(),
+            lock_policy: None,
+            server_key_next: None,
+            names: None,
+            multihop_offers: None,
+        };
+
+        let without_icmp = make_map(vec![PortSpec::tcp(443)]);
+        let (_, _, outcome) =
+            route_for(&without_icmp, "client", "203.0.113.9", ExplainPort::Icmp).expect("route");
+        assert_eq!(outcome, RouteExplainOutcome::MissingIcmp);
+
+        let with_wildcard_only = make_map(vec![PortSpec::Any]);
+        let (_, _, outcome) = route_for(
+            &with_wildcard_only,
+            "client",
+            "203.0.113.9",
+            ExplainPort::Icmp,
+        )
+        .expect("route");
+        assert_eq!(
+            outcome,
+            RouteExplainOutcome::MissingIcmp,
+            "* must not allow icmp"
+        );
+
+        let with_icmp = make_map(vec![PortSpec::tcp(443), PortSpec::Icmp]);
+        let (_, _, outcome) =
+            route_for(&with_icmp, "client", "203.0.113.9", ExplainPort::Icmp).expect("route");
+        assert_eq!(outcome, RouteExplainOutcome::Allowed);
+    }
+}

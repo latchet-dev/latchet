@@ -1,0 +1,71 @@
+# Customer network example: an unmodified PostgreSQL and an internal HTTP
+# service behind a connector node.
+#
+# Project name: latchet-lab-customer-connector
+# Image tags: postgres:16-alpine, python:3.12-slim (both pulled, nothing built)
+# Host ports: none; the network is internal and has no route to the host
+# Data: tmpfs only; stopping the project removes everything
+#
+# Start it with:
+#   docker compose -p latchet-lab-customer-connector -f compose.yml up -d
+# Stop it with:
+#   docker compose -p latchet-lab-customer-connector -f compose.yml down
+name: latchet-lab-customer-connector
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: latchet-lab-customer-db
+    environment:
+      POSTGRES_PASSWORD: customer-example
+      POSTGRES_DB: crm
+    # The data directory lives in memory: the example keeps no state, and
+    # stopping the project therefore leaves nothing behind.
+    tmpfs:
+      - /var/lib/postgresql/data
+    networks:
+      customer:
+        ipv4_address: 10.20.0.5
+        aliases:
+          - db.corp.internal
+
+  http:
+    image: python:3.12-slim
+    container_name: latchet-lab-customer-http
+    command: ["python3", "-u", "/srv/serve.py"]
+    volumes:
+      - ./services:/srv:ro
+    networks:
+      customer:
+        ipv4_address: 10.20.0.6
+        aliases:
+          - http.corp.internal
+
+  dns:
+    image: python:3.12-slim
+    container_name: latchet-lab-customer-dns
+    command: ["python3", "-u", "/srv/dns.py"]
+    volumes:
+      - ./services:/srv:ro
+    networks:
+      customer:
+        ipv4_address: 10.20.0.3
+
+  udp:
+    image: python:3.12-slim
+    container_name: latchet-lab-customer-udp
+    command: ["python3", "-u", "/srv/udp_echo.py"]
+    volumes:
+      - ./services:/srv:ro
+    networks:
+      customer:
+        ipv4_address: 10.20.0.7
+
+networks:
+  customer:
+    name: latchet-lab-customer-connector_customer
+    # No route out of the customer network: the only way in is the connector.
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.20.0.0/24

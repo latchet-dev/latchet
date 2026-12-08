@@ -1,0 +1,1780 @@
+//! End to end tests of the session layer.
+//!
+//! Two nodes run in one process on real loopback UDP sockets. The sockets are
+//! wired through a plain sender that hands each datagram to the peer's socket
+//! under the peer's node key, which is exactly what the path layer does once it
+//! has authenticated a peer; nothing else about QUIC or TLS is faked.
+//!
+//! The negative cases use a raw QUIC peer instead of a second session layer, so
+//! the tests can write arbitrary stream headers and read the status byte the
+//! protocol defines.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use latchet_core::dataplane::DataPlane;
+use latchet_core::session::{ConnectionEventKind, SessionError, SessionLayer};
+use latchet_core::tls::{Identity, OnlyKey, PeerFilter};
+use latchet_core::transport::udp::{Config, PeerKey, PeerSocket, Sender};
+use latchet_core::transport::{PeerConn, Transport};
+use latchet_proto::errors::ErrorCode;
+use latchet_proto::identity::{NetworkId, NodeId, NodeName};
+use latchet_proto::netmap::{Netmap, Network, Peer, RelayTicket, SelfNode, Service};
+use latchet_proto::policy::{AllowList, PortSpec, Proto};
+use latchet_proto::routes::{RouteIn, RouteTarget, ViaTarget};
+use latchet_proto::session::{
+    StreamHeader, StreamStatus, CLOSE_DUPLICATE_CONNECTION, STREAM_RESERVED_L3, STREAM_TCP_CONNECT,
+};
+use quinn::{RecvStream, SendStream};
+use ring::digest;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+
+/// Longest any single network step may take before a test calls it stuck.
+const STEP: Duration = Duration::from_secs(30);
+/// The protocol's budget for enforcing a network map change.
+const ENFORCEMENT: Duration = Duration::from_secs(5);
+/// Network id used by every test map.
+const NETWORK_ID: &str = "u7Ql2mYb9Xe4Tz1pRc3aBw";
+
+fn tcp(port: u16) -> PortSpec {
+    PortSpec::tcp(port)
+}
+
+fn udp(port: u16) -> PortSpec {
+    PortSpec::udp(port)
+}
+
+fn service(proto: Proto, port: u16) -> Service {
+    Service::new(proto, port)
+}
+
+/// What one node looks like in the other node's network map.
+#[derive(Clone)]
+struct NodePlan {
+    name: &'static str,
+    ip: Ipv4Addr,
+    /// Ports the peer may reach on this node.
+    allow_in: Vec<PortSpec>,
+    /// Ports this node may reach on the peer.
+    allow_out: Vec<PortSpec>,
+    /// Services the peer publishes, as seen from this node.
+    peer_services: Vec<Service>,
+}
+
+impl NodePlan {
+    fn new(name: &'static str, ip: Ipv4Addr) -> Self {
+        Self {
+            name,
+            ip,
+            allow_in: Vec::new(),
+            allow_out: Vec::new(),
+            peer_services: Vec::new(),
+        }
+    }
+
+    fn allow_in(mut self, ports: Vec<PortSpec>) -> Self {
+        self.allow_in = ports;
+        self
+    }
+
+    fn allow_out(mut self, ports: Vec<PortSpec>) -> Self {
+        self.allow_out = ports;
+        self
+    }
+
+    fn peer_services(mut self, services: Vec<Service>) -> Self {
+        self.peer_services = services;
+        self
+    }
+}
+
+fn build_map(
+    version: u64,
+    self_key: PeerKey,
+    plan: &NodePlan,
+    peer_key: PeerKey,
+    peer_plan: &NodePlan,
+) -> Netmap {
+    let ticket = format!(
+        r#"{{"node":"{}","net":"{NETWORK_ID}","exp":1760003600}}"#,
+        NodeId::from_bytes(peer_key).to_hex()
+    );
+    Netmap {
+        version,
+        network: Network {
+            id: NetworkId::parse(NETWORK_ID).expect("network id"),
+            suffix: "latchet.internal".to_owned(),
+        },
+        self_node: SelfNode {
+            key: NodeId::from_bytes(self_key),
+            name: NodeName::parse(plan.name).expect("name"),
+            ip: plan.ip,
+            tags: Vec::new(),
+            expires_at: None,
+            routes_out: None,
+            routes_in: None,
+            ip6: None,
+        },
+        peers: vec![Peer {
+            ip6: None,
+            key: NodeId::from_bytes(peer_key),
+            name: NodeName::parse(peer_plan.name).expect("peer name"),
+            ip: peer_plan.ip,
+            tags: Vec::new(),
+            online: true,
+            paused: false,
+            endpoints: Vec::new(),
+            home_relay: None,
+            services: plan.peer_services.clone(),
+            allow_in: AllowList::canonicalise(plan.allow_in.clone()),
+            allow_out: AllowList::canonicalise(plan.allow_out.clone()),
+            lock: None,
+            offers: Default::default(),
+        }],
+        relays: Vec::new(),
+        relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
+        endpoints: Vec::new(),
+        server_time: 1_760_000_000,
+        server_key_next: None,
+        lock_policy: None,
+        names: None,
+        multihop_offers: None,
+    }
+}
+
+/// A map that lists no peers at all, so the peer must disappear entirely.
+fn build_empty_map(version: u64, self_key: PeerKey, plan: &NodePlan) -> Netmap {
+    let ticket = format!(
+        r#"{{"node":"{}","net":"{NETWORK_ID}","exp":1760003600}}"#,
+        NodeId::from_bytes(self_key).to_hex()
+    );
+    Netmap {
+        version,
+        network: Network {
+            id: NetworkId::parse(NETWORK_ID).expect("network id"),
+            suffix: "latchet.internal".to_owned(),
+        },
+        self_node: SelfNode {
+            key: NodeId::from_bytes(self_key),
+            name: NodeName::parse(plan.name).expect("name"),
+            ip: plan.ip,
+            tags: Vec::new(),
+            expires_at: None,
+            routes_out: None,
+            routes_in: None,
+            ip6: None,
+        },
+        peers: Vec::new(),
+        relays: Vec::new(),
+        relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
+        endpoints: Vec::new(),
+        server_time: 1_760_000_000,
+        server_key_next: None,
+        lock_policy: None,
+        names: None,
+        multihop_offers: None,
+    }
+}
+
+/// The path layer's sender: one datagram to one peer's real address.
+#[derive(Debug)]
+struct UdpSender {
+    local: Arc<tokio::net::UdpSocket>,
+    destination: SocketAddr,
+}
+
+impl Sender for UdpSender {
+    fn send(&self, _peer: PeerKey, datagram: &[u8]) {
+        // A full kernel buffer or a closed socket drops the datagram here; QUIC
+        // treats that as loss and recovers.
+        let _ = self.local.try_send_to(datagram, self.destination);
+    }
+}
+
+async fn bind_udp() -> (Arc<tokio::net::UdpSocket>, SocketAddr) {
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind udp"),
+    );
+    let address = socket.local_addr().expect("local address");
+    (socket, address)
+}
+
+/// Give a QUIC engine its socket view of one peer over a real UDP socket.
+fn wire(
+    local: Arc<tokio::net::UdpSocket>,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    remote_key: PeerKey,
+) -> (Arc<PeerSocket>, JoinHandle<()>) {
+    let socket = PeerSocket::new(
+        local_addr,
+        Arc::new(UdpSender {
+            local: local.clone(),
+            destination: remote_addr,
+        }),
+        Config::default(),
+    );
+    socket.register_peer(remote_key).expect("register peer");
+    let peer_socket = socket.clone();
+    let reader = tokio::spawn(async move {
+        let mut buffer = vec![0u8; 65_535];
+        loop {
+            let Ok((len, from)) = local.recv_from(&mut buffer).await else {
+                return;
+            };
+            if from == remote_addr {
+                peer_socket.deliver(remote_key, &buffer[..len]);
+            }
+        }
+    });
+    (socket, reader)
+}
+
+struct Node {
+    identity: Arc<Identity>,
+    layer: Arc<SessionLayer>,
+    netmap: watch::Sender<Arc<Netmap>>,
+    _readers: Vec<JoinHandle<()>>,
+}
+
+impl Node {
+    fn key(&self) -> PeerKey {
+        self.identity.node_key()
+    }
+
+    fn id(&self) -> NodeId {
+        NodeId::from_bytes(self.key())
+    }
+}
+
+struct Pair {
+    a: Node,
+    b: Node,
+}
+
+/// Two session layers talking to each other over loopback UDP.
+async fn start_pair(plan_a: NodePlan, plan_b: NodePlan) -> Pair {
+    let a_identity = Arc::new(Identity::generate().expect("identity a"));
+    let b_identity = Arc::new(Identity::generate().expect("identity b"));
+    let (a_key, b_key) = (a_identity.node_key(), b_identity.node_key());
+    let map_a = build_map(1, a_key, &plan_a, b_key, &plan_b);
+    let map_b = build_map(1, b_key, &plan_b, a_key, &plan_a);
+    map_a.validate().expect("map a validates");
+    map_b.validate().expect("map b validates");
+
+    let (a_udp, a_addr) = bind_udp().await;
+    let (b_udp, b_addr) = bind_udp().await;
+    let (a_socket, a_reader) = wire(a_udp, a_addr, b_addr, b_key);
+    let (b_socket, b_reader) = wire(b_udp, b_addr, a_addr, a_key);
+
+    let (a_tx, a_rx) = watch::channel(Arc::new(map_a));
+    let (b_tx, b_rx) = watch::channel(Arc::new(map_b));
+    let a_layer = SessionLayer::new(a_identity.clone(), a_socket, a_rx).expect("layer a");
+    let b_layer = SessionLayer::new(b_identity.clone(), b_socket, b_rx).expect("layer b");
+    Pair {
+        a: Node {
+            identity: a_identity,
+            layer: a_layer,
+            netmap: a_tx,
+            _readers: vec![a_reader],
+        },
+        b: Node {
+            identity: b_identity,
+            layer: b_layer,
+            netmap: b_tx,
+            _readers: vec![b_reader],
+        },
+    }
+}
+
+/// Two session layers on data-plane threads, driven by the caller's runtime.
+///
+/// This is the wiring a Rust SDK user gets by default: their own multi-threaded
+/// runtime keeps the application, and each node moves its per-packet path onto
+/// one dedicated thread.
+async fn start_pair_on_planes(plan_a: NodePlan, plan_b: NodePlan) -> Pair {
+    let a_identity = Arc::new(Identity::generate().expect("identity a"));
+    let b_identity = Arc::new(Identity::generate().expect("identity b"));
+    let (a_key, b_key) = (a_identity.node_key(), b_identity.node_key());
+    let map_a = build_map(1, a_key, &plan_a, b_key, &plan_b);
+    let map_b = build_map(1, b_key, &plan_b, a_key, &plan_a);
+    map_a.validate().expect("map a validates");
+    map_b.validate().expect("map b validates");
+
+    let (a_udp, a_addr) = bind_udp().await;
+    let (b_udp, b_addr) = bind_udp().await;
+    let (a_socket, a_reader) = wire(a_udp, a_addr, b_addr, b_key);
+    let (b_socket, b_reader) = wire(b_udp, b_addr, a_addr, a_key);
+
+    let (a_tx, a_rx) = watch::channel(Arc::new(map_a));
+    let (b_tx, b_rx) = watch::channel(Arc::new(map_b));
+    let a_plane = DataPlane::spawn().expect("data plane a");
+    let a_layer = SessionLayer::new_on(a_identity.clone(), a_socket, a_rx, Some(a_plane.clone()))
+        .expect("layer a");
+    let b_plane = DataPlane::spawn().expect("data plane b");
+    let b_layer = SessionLayer::new_on(b_identity.clone(), b_socket, b_rx, Some(b_plane.clone()))
+        .expect("layer b");
+    Pair {
+        a: Node {
+            identity: a_identity,
+            layer: a_layer,
+            netmap: a_tx,
+            _readers: vec![a_reader],
+        },
+        b: Node {
+            identity: b_identity,
+            layer: b_layer,
+            netmap: b_tx,
+            _readers: vec![b_reader],
+        },
+    }
+}
+
+/// A peer that speaks raw QUIC, so tests can write headers the session layer
+/// would never write.
+struct RawPeer {
+    identity: Arc<Identity>,
+    transport: Arc<Transport>,
+    _readers: Vec<JoinHandle<()>>,
+}
+
+impl RawPeer {
+    fn key(&self) -> PeerKey {
+        self.identity.node_key()
+    }
+
+    async fn connect(&self, peer: NodeId) -> PeerConn {
+        timeout(STEP, self.transport.connect(*peer.as_bytes()))
+            .await
+            .expect("connect timed out")
+            .expect("connect")
+    }
+}
+
+struct AcceptorAndRaw {
+    acceptor: Node,
+    raw: RawPeer,
+}
+
+/// One session layer and one raw QUIC peer that it accepts.
+async fn acceptor_and_raw(plan: NodePlan) -> AcceptorAndRaw {
+    acceptor_and_raw_listed(plan, true).await
+}
+
+/// The same wiring, optionally with a map that does not list the raw peer.
+async fn acceptor_and_raw_listed(plan: NodePlan, listed: bool) -> AcceptorAndRaw {
+    let acceptor_identity = Arc::new(Identity::generate().expect("identity acceptor"));
+    let raw_identity = Arc::new(Identity::generate().expect("identity raw"));
+    let (acceptor_key, raw_key) = (acceptor_identity.node_key(), raw_identity.node_key());
+    let raw_plan = NodePlan::new("raw", Ipv4Addr::new(100, 64, 0, 9));
+    let map = if listed {
+        build_map(1, acceptor_key, &plan, raw_key, &raw_plan)
+    } else {
+        build_empty_map(1, acceptor_key, &plan)
+    };
+    map.validate().expect("map validates");
+
+    let (acceptor_udp, acceptor_addr) = bind_udp().await;
+    let (raw_udp, raw_addr) = bind_udp().await;
+    let (acceptor_socket, acceptor_reader) = wire(acceptor_udp, acceptor_addr, raw_addr, raw_key);
+    let (raw_socket, raw_reader) = wire(raw_udp, raw_addr, acceptor_addr, acceptor_key);
+
+    let (tx, rx) = watch::channel(Arc::new(map));
+    let layer =
+        SessionLayer::new(acceptor_identity.clone(), acceptor_socket, rx).expect("session layer");
+    let allowed: Arc<dyn PeerFilter> = Arc::new(OnlyKey::new(acceptor_key));
+    let transport =
+        Arc::new(Transport::new(raw_identity.clone(), raw_socket, allowed).expect("raw transport"));
+    AcceptorAndRaw {
+        acceptor: Node {
+            identity: acceptor_identity,
+            layer,
+            netmap: tx,
+            _readers: vec![acceptor_reader],
+        },
+        raw: RawPeer {
+            identity: raw_identity,
+            transport,
+            _readers: vec![raw_reader],
+        },
+    }
+}
+
+/// Publish a port and echo every accepted connection until both directions end.
+fn spawn_echo(layer: Arc<SessionLayer>, port: u16) -> JoinHandle<()> {
+    let mut listener = layer.listen_tcp(port).expect("listen");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let (mut read, mut write) = tokio::io::split(stream);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    })
+}
+
+/// A dial must not use the local map to decide whether the peer publishes a
+/// port: the map reaches this node a step behind the target, so a port exposed
+/// moments ago is still missing from it. The target is the authority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_does_not_use_a_stale_map_to_refuse_an_exposed_port() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8100)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)).allow_out(vec![tcp(8100)]),
+    )
+    .await;
+    // The listener starts after the client's map was built; the client's peer
+    // entry still has no published service.
+    let echo = spawn_echo(pair.a.layer.clone(), 8100);
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8100))
+        .await
+        .expect("dial timed out")
+        .expect("the target accepted the stream even though the local map is stale");
+    stream.write_all(b"hello").await.expect("write");
+    let mut echoed = [0u8; 5];
+    timeout(STEP, stream.read_exact(&mut echoed))
+        .await
+        .expect("read timed out")
+        .expect("read");
+    assert_eq!(&echoed, b"hello");
+    echo.abort();
+}
+
+/// The relaxed local check must not turn into a local allow: a target that is
+/// not listening answers from its own listener table and the caller still sees
+/// port_not_published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_to_a_port_the_target_does_not_listen_on_is_still_refused() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8100)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)).allow_out(vec![tcp(8100)]),
+    )
+    .await;
+    let error = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8100))
+        .await
+        .expect("dial timed out")
+        .expect_err("a port nobody listens on is still refused");
+    assert!(
+        matches!(error, SessionError::NotPublished),
+        "unexpected error: {error:?}"
+    );
+}
+
+async fn write_header(send: &mut SendStream, bytes: &[u8]) {
+    timeout(STEP, send.write_all(bytes))
+        .await
+        .expect("header write timed out")
+        .expect("header write");
+}
+
+async fn read_status(recv: &mut RecvStream) -> u8 {
+    let mut status = [0u8; 1];
+    timeout(STEP, recv.read_exact(&mut status))
+        .await
+        .expect("status timed out")
+        .expect("status");
+    status[0]
+}
+
+async fn routed_udp_status(cross_org: bool, switched_off: bool) -> (u8, AcceptorAndRaw) {
+    let pair = acceptor_and_raw(NodePlan::new("router", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let source = NodeId::from_bytes(pair.raw.key());
+    let backend = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("UDP backend");
+    let port = backend.local_addr().expect("UDP address").port();
+    let mut map = Netmap::clone(&pair.acceptor.netmap.borrow());
+    map.version += 1;
+    map.self_node.routes_in = Some(vec![RouteIn {
+        name: "customer-service".into(),
+        src: vec![source],
+        targets: vec![RouteTarget::parse("127.0.0.1").expect("target")],
+        ports: AllowList::canonicalise(vec![tcp(port), udp(port)]),
+    }]);
+    pair.acceptor
+        .layer
+        .update_netmap(&map)
+        .expect("apply route");
+
+    if cross_org {
+        #[cfg(feature = "cross-org")]
+        {
+            use latchet_core::cross_org::CrossOrgGate;
+            use latchet_proto::naming::{CROSS_ORG_CUSTOMER_KEY_FILE, CROSS_ORG_VENDOR_KEY_FILE};
+
+            let dir = std::env::temp_dir()
+                .join(format!("latchet-udp-gate-{}", pair.acceptor.id().to_hex()));
+            std::fs::create_dir(&dir).expect("gate directory");
+            let key = NodeId::from_bytes(pair.raw.key()).to_hex();
+            for name in [CROSS_ORG_CUSTOMER_KEY_FILE, CROSS_ORG_VENDOR_KEY_FILE] {
+                std::fs::write(dir.join(name), &key).expect("approval key");
+            }
+            let gate = CrossOrgGate::load(
+                &dir,
+                pair.acceptor.id(),
+                NetworkId::from_bytes([1; 16]),
+                NetworkId::parse(NETWORK_ID).expect("vendor network"),
+            )
+            .expect("load gate");
+            std::fs::remove_dir_all(dir).expect("clean up gate directory");
+            pair.acceptor.layer.enable_cross_org(gate);
+        }
+        #[cfg(not(feature = "cross-org"))]
+        unreachable!("cross_org test requires the cross-org feature");
+    }
+    pair.acceptor.layer.set_router(true);
+    if switched_off {
+        pair.acceptor.layer.set_router(false);
+    }
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open routed stream");
+    let header = StreamHeader::UdpAssocVia {
+        port,
+        target: ViaTarget::Ip(Ipv4Addr::LOCALHOST),
+    }
+    .encode();
+    write_header(&mut send, &header).await;
+    (read_status(&mut recv).await, pair)
+}
+
+#[tokio::test]
+async fn routed_udp_passes_on_an_ordinary_router() {
+    let (status, _) = routed_udp_status(false, false).await;
+    assert_eq!(status, StreamStatus::Success.as_byte());
+}
+
+#[tokio::test]
+async fn a_router_switched_off_refuses_the_next_routed_request() {
+    let (status, _) = routed_udp_status(false, true).await;
+    assert_eq!(status, StreamStatus::PortNotPublished.as_byte());
+}
+
+#[cfg(feature = "cross-org")]
+#[tokio::test]
+async fn routed_udp_is_denied_and_counted_by_a_cross_org_connector() {
+    let (status, pair) = routed_udp_status(true, false).await;
+    assert_eq!(status, StreamStatus::PolicyDenied.as_byte());
+    let mut events = pair.acceptor.layer.connection_events();
+    let event = timeout(STEP, events.recv())
+        .await
+        .expect("denial event timed out")
+        .expect("denial event");
+    assert_eq!(event.kind, ConnectionEventKind::Denied);
+    assert_eq!(event.proto, Proto::Udp);
+    assert_eq!(event.peer, pair.raw.key());
+}
+
+async fn read_reset(recv: &mut RecvStream, expected_code: u64) {
+    let mut buffer = [0u8; 8];
+    let error = timeout(STEP, recv.read_exact(&mut buffer))
+        .await
+        .expect("read timed out")
+        .expect_err("the stream should have been reset");
+    let text = error.to_string();
+    assert!(text.contains("reset"), "unexpected error: {text}");
+    assert!(
+        text.contains(&format!("error {expected_code}")),
+        "expected reset code {expected_code}, got: {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_echo_carries_bytes_both_ways() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8000)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8000)])
+            .peer_services(vec![service(Proto::Tcp, 8000)]),
+    )
+    .await;
+    let echo = spawn_echo(pair.a.layer.clone(), 8000);
+
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8000))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    assert_eq!(stream.peer(), pair.a.id());
+    assert_eq!(stream.port(), 8000);
+    stream.write_all(b"hello world").await.expect("write");
+    let mut echoed = [0u8; 11];
+    timeout(STEP, stream.read_exact(&mut echoed))
+        .await
+        .expect("read timed out")
+        .expect("read");
+    assert_eq!(&echoed, b"hello world");
+    echo.abort();
+}
+
+/// The whole per-packet path on the node's own threads, while the test's own
+/// multi-threaded runtime only runs the application: a transfer must still
+/// work end to end, in both directions, at the same volumes the other echo
+/// tests use. This pins the contract that the data plane never touches the
+/// caller's runtime configuration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pair_on_data_planes_transfers_while_the_caller_runtime_stays_outside() {
+    let pair = start_pair_on_planes(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8000)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8000)])
+            .peer_services(vec![service(Proto::Tcp, 8000)]),
+    )
+    .await;
+    let echo = spawn_echo(pair.a.layer.clone(), 8000);
+
+    let stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8000))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    // One window of payload each way, checked byte for byte.
+    let payload = Arc::new(vec![0xA5u8; 512 * 1024]);
+    let echoed = {
+        let (mut read, mut write) = tokio::io::split(stream);
+        let writer = {
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                write.write_all(payload.as_slice()).await.expect("write");
+                write.shutdown().await.expect("shutdown");
+            })
+        };
+        let mut read_back = Vec::new();
+        timeout(STEP, read.read_to_end(&mut read_back))
+            .await
+            .expect("echo read timed out")
+            .expect("echo read");
+        writer.await.expect("writer");
+        read_back
+    };
+    assert_eq!(echoed.len(), payload.len());
+    assert!(echoed == payload.as_slice(), "echoed bytes must match");
+    echo.abort();
+}
+
+/// The default wiring runs the whole packet path on the caller's runtime: no
+/// data plane thread is spawned and the layer reports the plain mode, while a
+/// transfer still works end to end exactly as it did before the option
+/// existed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_pair_runs_without_a_data_plane() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8000)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8000)])
+            .peer_services(vec![service(Proto::Tcp, 8000)]),
+    )
+    .await;
+    assert!(!pair.a.layer.on_data_plane());
+    assert!(!pair.b.layer.on_data_plane());
+
+    let echo = spawn_echo(pair.a.layer.clone(), 8000);
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8000))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    stream.write_all(b"hello world").await.expect("write");
+    let mut echoed = [0u8; 11];
+    timeout(STEP, stream.read_exact(&mut echoed))
+        .await
+        .expect("read timed out")
+        .expect("read");
+    assert_eq!(&echoed, b"hello world");
+    echo.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_stream_reports_the_peer_identity() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))
+            .allow_in(vec![tcp(8001)])
+            .peer_services(vec![service(Proto::Tcp, 8001)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8001)])
+            .peer_services(vec![service(Proto::Tcp, 8001)]),
+    )
+    .await;
+    let mut listener = pair.a.layer.listen_tcp(8001).expect("listen");
+    let dial = tokio::spawn({
+        let layer = pair.b.layer.clone();
+        let peer = pair.a.id();
+        async move { layer.dial_tcp(peer, 8001).await }
+    });
+    let (mut accepted, peer) = timeout(STEP, listener.accept())
+        .await
+        .expect("accept timed out")
+        .expect("accept");
+    assert_eq!(peer.key, pair.b.id());
+    assert_eq!(peer.name.as_str(), "client");
+    assert_eq!(peer.ip, Ipv4Addr::new(100, 64, 0, 2));
+    let mut stream = timeout(STEP, dial)
+        .await
+        .expect("dial timed out")
+        .expect("dial task")
+        .expect("dial");
+    accepted.write_all(b"hi").await.expect("write");
+    let mut received = [0u8; 2];
+    stream.read_exact(&mut received).await.expect("read");
+    assert_eq!(&received, b"hi");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_close_is_propagated_and_the_other_direction_keeps_flowing() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8002)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8002)])
+            .peer_services(vec![service(Proto::Tcp, 8002)]),
+    )
+    .await;
+    let mut listener = pair.a.layer.listen_tcp(8002).expect("listen");
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept");
+        let mut received = Vec::new();
+        stream
+            .read_to_end(&mut received)
+            .await
+            .expect("read to end");
+        assert_eq!(&received[..], b"ping");
+        // The peer half-closed; this direction still carries bytes.
+        stream.write_all(b"done").await.expect("write");
+        stream.shutdown().await.expect("shutdown");
+    });
+
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8002))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    stream.write_all(b"ping").await.expect("write");
+    stream.shutdown().await.expect("half close");
+    let mut reply = Vec::new();
+    timeout(STEP, stream.read_to_end(&mut reply))
+        .await
+        .expect("read timed out")
+        .expect("read");
+    assert_eq!(&reply[..], b"done");
+    server.await.expect("server task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_denied_is_reported_with_status_one() {
+    // The peer's allow_in list does not cover the port, so the accepting side
+    // refuses before it looks at publication.
+    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let mut events = pair.acceptor.layer.connection_events();
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
+    write_header(&mut send, &[STREAM_TCP_CONNECT, 0x1f, 0x40]).await;
+    assert_eq!(read_status(&mut recv).await, 1);
+
+    let event = timeout(STEP, events.recv())
+        .await
+        .expect("event timed out")
+        .expect("event");
+    assert_eq!(event.kind, ConnectionEventKind::Denied);
+    assert_eq!(event.proto, Proto::Tcp);
+    assert_eq!(event.port, 8000);
+    assert_eq!(event.peer, pair.raw.key());
+    assert_eq!(pair.acceptor.layer.dropped_events(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unpublished_port_is_reported_with_status_two() {
+    let pair = acceptor_and_raw(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9000)]),
+    )
+    .await;
+    let mut events = pair.acceptor.layer.connection_events();
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
+    write_header(&mut send, &[STREAM_TCP_CONNECT, 0x23, 0x28]).await; // port 9000
+    assert_eq!(read_status(&mut recv).await, 2);
+    let event = timeout(STEP, events.recv())
+        .await
+        .expect("event timed out")
+        .expect("event");
+    assert_eq!(event.kind, ConnectionEventKind::NotPublished);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserved_l3_is_answered_with_unsupported() {
+    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
+    write_header(&mut send, &[STREAM_RESERVED_L3]).await;
+    assert_eq!(read_status(&mut recv).await, 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_stream_type_is_reset_without_panicking() {
+    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
+    write_header(&mut send, &[0x7f, 0x00, 0x00]).await;
+    read_reset(&mut recv, 1).await;
+
+    // The connection itself is still usable.
+    let (mut send, mut recv) = conn.open_bi().await.expect("second stream");
+    write_header(&mut send, &[STREAM_TCP_CONNECT, 0x1f, 0x40]).await;
+    assert_eq!(read_status(&mut recv).await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_ping_header_is_reset() {
+    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
+    // A PING carries exactly eight nonce bytes; this one carries nine.
+    let mut header = vec![0x02u8];
+    header.extend_from_slice(&[0x11u8; 9]);
+    write_header(&mut send, &header).await;
+    read_reset(&mut recv, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ping_stream_echoes_the_nonce() {
+    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
+    let nonce = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let mut header = vec![0x02u8];
+    header.extend_from_slice(&nonce);
+    write_header(&mut send, &header).await;
+    let mut echoed = [0u8; 8];
+    timeout(STEP, recv.read_exact(&mut echoed))
+        .await
+        .expect("echo timed out")
+        .expect("echo");
+    assert_eq!(echoed, nonce);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_ping_round_trips_between_layers() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8003)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)).allow_out(vec![tcp(8003)]),
+    )
+    .await;
+    timeout(STEP, pair.b.layer.ping(pair.a.id()))
+        .await
+        .expect("ping timed out")
+        .expect("ping");
+    let path = pair
+        .b
+        .layer
+        .path_info(pair.a.id())
+        .expect("the layer knows the connection");
+    assert!(path.rtt_ms.is_some());
+    // Both layers are this build, so the session uses the hybrid group when the
+    // CPU supports it and X25519 otherwise.
+    let expected = if latchet_core::tls::hybrid_offered() {
+        "X25519MLKEM768"
+    } else {
+        "X25519"
+    };
+    assert_eq!(path.kx.as_deref(), Some(expected));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hundred_megabyte_transfer_hashes_identically() {
+    const TRANSFER: usize = 100 * 1024 * 1024;
+    const CHUNK: usize = 64 * 1024;
+
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8004)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8004)])
+            .peer_services(vec![service(Proto::Tcp, 8004)]),
+    )
+    .await;
+    let mut listener = pair.a.layer.listen_tcp(8004).expect("listen");
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept");
+        let mut block = vec![0u8; CHUNK];
+        let mut hasher = digest::Context::new(&digest::SHA256);
+        let mut sent = 0usize;
+        while sent < TRANSFER {
+            let len = CHUNK.min(TRANSFER - sent);
+            for (index, byte) in block[..len].iter_mut().enumerate() {
+                *byte = ((sent + index) % 251) as u8;
+            }
+            hasher.update(&block[..len]);
+            stream.write_all(&block[..len]).await.expect("write");
+            sent += len;
+        }
+        let hash = hasher.finish();
+        stream.write_all(hash.as_ref()).await.expect("write hash");
+        stream.shutdown().await.expect("shutdown");
+        hash
+    });
+
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8004))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    let mut hasher = digest::Context::new(&digest::SHA256);
+    let mut buffer = vec![0u8; CHUNK];
+    let mut received = 0usize;
+    while received < TRANSFER {
+        // Never read past the payload; the hash follows it on the same stream.
+        let want = CHUNK.min(TRANSFER - received);
+        let read = timeout(STEP, stream.read(&mut buffer[..want]))
+            .await
+            .expect("read timed out")
+            .expect("read");
+        assert_ne!(read, 0, "stream ended after {received} of {TRANSFER} bytes");
+        hasher.update(&buffer[..read]);
+        received += read;
+    }
+    let mut sent_hash = [0u8; 32];
+    timeout(STEP, stream.read_exact(&mut sent_hash))
+        .await
+        .expect("hash read timed out")
+        .expect("hash read");
+    assert_eq!(received, TRANSFER);
+    let server_hash = server.await.expect("server task");
+    assert_eq!(
+        hasher.finish().as_ref(),
+        &sent_hash[..],
+        "the received stream hashes differently from the sent stream"
+    );
+    assert_eq!(&sent_hash[..], server_hash.as_ref(), "sender hash mismatch");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_is_reused_across_dials() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8005)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8005)])
+            .peer_services(vec![service(Proto::Tcp, 8005)]),
+    )
+    .await;
+    let echo = spawn_echo(pair.a.layer.clone(), 8005);
+
+    for round in 0..2 {
+        let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8005))
+            .await
+            .expect("dial timed out")
+            .expect("dial");
+        stream.write_all(b"round").await.expect("write");
+        let mut echoed = [0u8; 5];
+        timeout(STEP, stream.read_exact(&mut echoed))
+            .await
+            .expect("read timed out")
+            .expect("read");
+        assert_eq!(&echoed, b"round", "round {round}");
+    }
+    // One QUIC connection was opened by the dialling side and one accepted by
+    // the listening side, no matter how many streams ran over it.
+    assert_eq!(pair.b.layer.stats().opened_connections, 1);
+    assert_eq!(pair.a.layer.stats().opened_connections, 1);
+    assert_eq!(pair.a.layer.stats().connections, 1);
+    assert_eq!(pair.b.layer.stats().connections, 1);
+    echo.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn netmap_change_ends_streams_that_are_no_longer_allowed() {
+    let plan_a = NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8006)]);
+    let plan_b = NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        .allow_out(vec![tcp(8006)])
+        .peer_services(vec![service(Proto::Tcp, 8006)]);
+    let pair = start_pair(plan_a.clone(), plan_b.clone()).await;
+
+    let mut listener = pair.a.layer.listen_tcp(8006).expect("listen");
+    let (report_tx, report_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept");
+        let mut buffer = [0u8; 64];
+        let outcome = loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) => break None,
+                Ok(_) => continue,
+                Err(error) => break Some(error.to_string()),
+            }
+        };
+        let _ = report_tx.send(outcome);
+    });
+
+    let mut client = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8006))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    client.write_all(b"hello").await.expect("write");
+
+    // The policy stops allowing the port while the stream is open.
+    let revoked = build_map(
+        2,
+        pair.a.key(),
+        &plan_a.clone().allow_in(Vec::new()),
+        pair.b.key(),
+        &plan_b,
+    );
+    pair.a.layer.update_netmap(&revoked).expect("apply map");
+    assert_eq!(pair.a.layer.applied_version(), 2);
+
+    let read = timeout(ENFORCEMENT, async {
+        let mut buffer = [0u8; 64];
+        client.read(&mut buffer).await
+    })
+    .await
+    .expect("the dialling stream was not ended within the budget");
+    assert!(read.is_err(), "the revoked stream still carried bytes");
+    assert_eq!(client.error_code(), Some(ErrorCode::PolicyDenied));
+
+    let side = timeout(ENFORCEMENT, report_rx)
+        .await
+        .expect("the accepting side was not ended within the budget")
+        .expect("report");
+    let message = side.expect("the accepting side must see an error");
+    assert!(
+        message.contains("policy"),
+        "unexpected error on the accepting side: {message}"
+    );
+    server.await.expect("server task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn netmap_removing_a_peer_closes_the_connection() {
+    let plan_a = NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8007)]);
+    let plan_b = NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        .allow_out(vec![tcp(8007)])
+        .peer_services(vec![service(Proto::Tcp, 8007)]);
+    let pair = start_pair(plan_a.clone(), plan_b.clone()).await;
+    let echo = spawn_echo(pair.a.layer.clone(), 8007);
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8007))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    stream.write_all(b"x").await.expect("write");
+    assert_eq!(pair.a.layer.stats().connections, 1);
+
+    let empty = build_empty_map(2, pair.a.key(), &plan_a);
+    pair.a.layer.update_netmap(&empty).expect("apply map");
+    timeout(ENFORCEMENT, async {
+        loop {
+            if pair.a.layer.stats().connections == 0 && pair.b.layer.stats().connections == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the connection to the removed peer was not closed in time");
+    echo.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_channel_updates_are_applied() {
+    let plan_a = NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8008)]);
+    let plan_b = NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        .allow_out(vec![tcp(8008)])
+        .peer_services(vec![service(Proto::Tcp, 8008)]);
+    let pair = start_pair(plan_a.clone(), plan_b.clone()).await;
+    assert_eq!(pair.a.layer.applied_version(), 1);
+
+    // The node runtime feeds maps through the watch channel it handed over.
+    pair.a
+        .netmap
+        .send(Arc::new(build_map(
+            2,
+            pair.a.key(),
+            &plan_a,
+            pair.b.key(),
+            &plan_b,
+        )))
+        .expect("send map");
+    timeout(ENFORCEMENT, async {
+        while pair.a.layer.applied_version() != 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the map from the watch channel was not applied");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_association_carries_datagrams_both_ways() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(5000)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![udp(5000)])
+            .peer_services(vec![service(Proto::Udp, 5000)]),
+    )
+    .await;
+    let mut listener = pair.a.layer.listen_udp(5000).expect("listen udp");
+    let server = tokio::spawn(async move {
+        let (association, peer) = listener.accept().await.expect("accept");
+        assert_eq!(association.flow_id(), 0);
+        assert_eq!(peer.name.as_str(), "client");
+        let payload = timeout(STEP, association.recv())
+            .await
+            .expect("datagram timed out")
+            .expect("datagram");
+        assert_eq!(&payload[..], b"ping");
+        association.send(b"pong").expect("send");
+        // Keep the association alive until the client is done.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+
+    let association = timeout(STEP, pair.b.layer.associate_udp(pair.a.id(), 5000))
+        .await
+        .expect("associate timed out")
+        .expect("associate");
+    assert_eq!(association.flow_id(), 0);
+    association.send(b"ping").expect("send");
+    let reply = timeout(STEP, association.recv())
+        .await
+        .expect("reply timed out")
+        .expect("reply");
+    assert_eq!(&reply[..], b"pong");
+    server.await.expect("server task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_association_sends_while_a_receive_is_pending() {
+    // Receiving must not hold a mutable borrow that blocks sending on the same
+    // association: a datagram client waits for the reply and sends the next
+    // request from another task.
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(5001)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![udp(5001)])
+            .peer_services(vec![service(Proto::Udp, 5001)]),
+    )
+    .await;
+    let mut listener = pair.a.layer.listen_udp(5001).expect("listen udp");
+    let server = tokio::spawn(async move {
+        let (association, _peer) = listener.accept().await.expect("accept");
+        let payload = timeout(STEP, association.recv())
+            .await
+            .expect("server receive timed out")
+            .expect("datagram");
+        association.send(&payload).expect("echo");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let association = Arc::new(
+        timeout(STEP, pair.b.layer.associate_udp(pair.a.id(), 5001))
+            .await
+            .expect("associate timed out")
+            .expect("associate"),
+    );
+    let waiting = association.clone();
+    let pending = tokio::spawn(async move { waiting.recv().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    association
+        .send(b"ping")
+        .expect("send while a receive is pending");
+    let reply = timeout(STEP, pending)
+        .await
+        .expect("the pending receive did not complete")
+        .expect("the receive task panicked");
+    assert_eq!(reply.as_deref(), Some(&b"ping"[..]));
+    server.await.expect("server task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_reports_the_status_byte_of_the_destination() {
+    // The dialling side believes the peer publishes the port and its own policy
+    // allows the access, but the destination publishes nothing.
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8009)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8009)])
+            .peer_services(vec![service(Proto::Tcp, 8009)]),
+    )
+    .await;
+    let error = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8009))
+        .await
+        .expect("dial timed out")
+        .expect_err("the destination does not publish the port");
+    assert!(matches!(error, SessionError::NotPublished), "{error:?}");
+    assert_eq!(error.code(), ErrorCode::PortNotPublished);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_fails_fast_when_the_local_policy_denies() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8010)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .peer_services(vec![service(Proto::Tcp, 8010)]),
+    )
+    .await;
+    let error = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8010))
+        .await
+        .expect("dial timed out")
+        .expect_err("the local policy denies the access");
+    assert!(matches!(error, SessionError::Denied), "{error:?}");
+    // No connection was needed, so the peer never saw anything.
+    assert_eq!(pair.a.layer.stats().opened_connections, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_and_stale_maps_are_rejected_or_ignored() {
+    let plan_a = NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8011)]);
+    let plan_b = NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2));
+    let pair = start_pair(plan_a.clone(), plan_b.clone()).await;
+
+    let mut invalid = build_map(3, pair.a.key(), &plan_a, pair.b.key(), &plan_b);
+    invalid.version = 0;
+    let error = pair
+        .a
+        .layer
+        .update_netmap(&invalid)
+        .expect_err("an invalid map must be rejected");
+    assert!(matches!(error, SessionError::Netmap(_)), "{error:?}");
+    assert_eq!(error.code(), ErrorCode::NetmapInvalid);
+
+    let stale = build_map(
+        1,
+        pair.a.key(),
+        &plan_a.clone().allow_in(Vec::new()),
+        pair.b.key(),
+        &plan_b,
+    );
+    pair.a
+        .layer
+        .update_netmap(&stale)
+        .expect("a stale map is ignored, not an error");
+    assert_eq!(pair.a.layer.applied_version(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listening_twice_on_one_port_is_refused() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)),
+    )
+    .await;
+    let _first = pair.a.layer.listen_tcp(8012).expect("first listen");
+    let error = pair
+        .a
+        .layer
+        .listen_tcp(8012)
+        .expect_err("a second listener on the same port must be refused");
+    assert!(matches!(error, SessionError::PortInUse(8012)), "{error:?}");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_outside_the_network_map_is_refused_at_the_handshake() {
+    let pair =
+        acceptor_and_raw_listed(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)), false).await;
+    let connected = timeout(
+        STEP,
+        pair.raw.transport.connect(*pair.acceptor.id().as_bytes()),
+    )
+    .await
+    .expect("handshake timed out");
+    match connected {
+        Err(error) => println!("handshake refused: {error}"),
+        Ok(conn) => {
+            // TLS 1.3 lets the dialler finish its side before the acceptor has
+            // verified the client certificate, so the refusal arrives as a
+            // connection close instead of a failed handshake.
+            let closed = timeout(STEP, conn.connection().closed())
+                .await
+                .expect("a peer outside the network map kept the connection open");
+            println!("connection refused: {closed}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_dials_share_one_connection() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8013)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8013)])
+            .peer_services(vec![service(Proto::Tcp, 8013)]),
+    )
+    .await;
+    let echo = spawn_echo(pair.a.layer.clone(), 8013);
+
+    let dial = || {
+        let layer = pair.b.layer.clone();
+        let peer = pair.a.id();
+        tokio::spawn(async move { layer.dial_tcp(peer, 8013).await })
+    };
+    let (first, second) = tokio::join!(dial(), dial());
+    let mut first = first.expect("first dial task").expect("first dial");
+    let mut second = second.expect("second dial task").expect("second dial");
+    first.write_all(b"one").await.expect("write");
+    second.write_all(b"two").await.expect("write");
+    let mut echoed = [0u8; 3];
+    first.read_exact(&mut echoed).await.expect("read");
+    second.read_exact(&mut echoed).await.expect("read");
+    // Both streams ran over the single shared connection.
+    assert_eq!(pair.b.layer.stats().opened_connections, 1);
+    assert_eq!(pair.a.layer.stats().opened_connections, 1);
+    echo.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_stream_survives_the_keepalive() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8014)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(8014)])
+            .peer_services(vec![service(Proto::Tcp, 8014)]),
+    )
+    .await;
+    let echo = spawn_echo(pair.a.layer.clone(), 8014);
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8014))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    stream.write_all(b"before").await.expect("write");
+    let mut received = [0u8; 6];
+    stream.read_exact(&mut received).await.expect("read");
+    assert_eq!(&received, b"before");
+
+    // Both sides keep an open stream alive with a session PING every 15 seconds.
+    // Sitting through two intervals catches a keepalive that blocks the task
+    // accepting the peer's streams: the peers would then deadlock on each
+    // other's PING and tear the connection down.
+    tokio::time::sleep(Duration::from_secs(32)).await;
+
+    stream
+        .write_all(b"after")
+        .await
+        .expect("write after the keepalive");
+    let mut received = [0u8; 5];
+    timeout(STEP, stream.read_exact(&mut received))
+        .await
+        .expect("read timed out")
+        .expect("read after the keepalive");
+    assert_eq!(&received, b"after");
+    assert_eq!(pair.a.layer.stats().connections, 1);
+    assert_eq!(pair.b.layer.stats().connections, 1);
+    echo.abort();
+}
+
+/// Writing a reply, closing the write side and shutting the node down at once
+/// must still deliver every byte: the shutdown waits for the peer to
+/// acknowledge what is in flight instead of closing the connection under it.
+///
+/// The size is far larger than the round trip that can complete between the
+/// last write returning and the shutdown starting, so the tail is still
+/// unacknowledged when the shutdown begins.
+#[tokio::test]
+async fn shutdown_waits_for_the_peer_to_acknowledge_written_data() {
+    let payload: Vec<u8> = (0..(1024 * 1024))
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9000)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(9000)])
+            .peer_services(vec![service(Proto::Tcp, 9000)]),
+    )
+    .await;
+
+    let mut listener = pair.a.layer.listen_tcp(9000).expect("listen");
+    let server = pair.a.layer.clone();
+    let reply = payload.clone();
+    let served = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept");
+        timeout(STEP, stream.write_all(&reply))
+            .await
+            .expect("write timed out")
+            .expect("write");
+        // "write the reply, close the write end, exit": no pause between the
+        // half close and the shutdown.
+        timeout(STEP, stream.shutdown())
+            .await
+            .expect("half close timed out")
+            .expect("half close");
+        drop(stream);
+        server.shutdown(Duration::from_secs(2)).await;
+    });
+
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 9000))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    let mut received = Vec::new();
+    let read = timeout(STEP, stream.read_to_end(&mut received)).await;
+    served.await.expect("the server task");
+    let read = read.expect("read timed out");
+    assert!(
+        read.is_ok(),
+        "the reply ended before the peer closed it: {read:?}"
+    );
+    assert_eq!(
+        received.len(),
+        payload.len(),
+        "the shutdown dropped {} of {} bytes",
+        payload.len() - received.len(),
+        payload.len()
+    );
+    assert_eq!(received, payload);
+}
+
+/// A peer that stops acknowledging packets cannot confirm everything in flight,
+/// so the shutdown must give up at its deadline and report the data it could
+/// not deliver.
+#[tokio::test]
+async fn shutdown_reports_undelivered_bytes_when_the_deadline_expires() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9001)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            .allow_out(vec![tcp(9001)])
+            .peer_services(vec![service(Proto::Tcp, 9001)]),
+    )
+    .await;
+
+    let mut listener = pair.a.layer.listen_tcp(9001).expect("listen");
+    let server = pair.a.layer.clone();
+    let (blackholed_tx, blackholed_rx) = tokio::sync::oneshot::channel();
+    let served = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.expect("accept");
+        blackholed_rx.await.expect("blackhole signal");
+        // Write into the transport's send buffer while the peer cannot
+        // acknowledge any packets, then half-close and shut down.
+        let payload = vec![7u8; 256 * 1024];
+        timeout(STEP, stream.write_all(&payload))
+            .await
+            .expect("write timed out")
+            .expect("write");
+        timeout(STEP, stream.shutdown())
+            .await
+            .expect("half close timed out")
+            .expect("half close");
+        let started = std::time::Instant::now();
+        let report = server.shutdown(Duration::from_millis(300)).await;
+        (report, started.elapsed())
+    });
+
+    let stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 9001))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    // Cut the peer's receive path so the transport never sees acknowledgements
+    // for the data written next.
+    for reader in &pair.b._readers {
+        reader.abort();
+    }
+    let _ = blackholed_tx.send(());
+    let (report, elapsed) = served.await.expect("the server task");
+    drop(stream);
+    assert!(
+        report.unacknowledged_streams >= 1,
+        "the shutdown did not report the unacknowledged stream: {report:?}"
+    );
+    assert!(
+        report.undelivered_bytes > 0,
+        "the shutdown reported no undelivered bytes: {report:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the shutdown ignored its deadline: {elapsed:?}"
+    );
+}
+
+/// A peer that leaves the network map may already have sent its reply and its
+/// FIN. The application must be able to read the buffered bytes and the end of
+/// file before the stream is revoked, which is the ordinary "write the reply,
+/// close, exit" shutdown.
+#[tokio::test]
+async fn a_departed_peer_still_delivers_buffered_data_and_eof() {
+    let server_ip = Ipv4Addr::new(100, 64, 0, 1);
+    let client_ip = Ipv4Addr::new(100, 64, 0, 2);
+    let pair = start_pair(
+        NodePlan::new("server", server_ip).allow_in(vec![tcp(9003)]),
+        NodePlan::new("client", client_ip)
+            .allow_out(vec![tcp(9003)])
+            .peer_services(vec![service(Proto::Tcp, 9003)]),
+    )
+    .await;
+    let pair = Arc::new(pair);
+
+    let mut listener = pair.a.layer.listen_tcp(9003).expect("listen");
+    let echo = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let (mut read, mut write) = tokio::io::split(stream);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    });
+
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 9003))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|index| (index % 251) as u8).collect();
+    timeout(STEP, stream.write_all(&payload))
+        .await
+        .expect("write timed out")
+        .expect("write");
+    timeout(STEP, stream.shutdown())
+        .await
+        .expect("half close timed out")
+        .expect("half close");
+
+    // Let the echo arrive and be acknowledged without reading it: the bytes are
+    // then buffered locally when the map update below removes the peer.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let removed = build_empty_map(2, pair.b.key(), &NodePlan::new("client", client_ip));
+    pair.b.layer.update_netmap(&removed).expect("map update");
+
+    let mut received = Vec::new();
+    let read = timeout(STEP, stream.read_to_end(&mut received))
+        .await
+        .expect("read timed out");
+    assert!(
+        read.is_ok(),
+        "the reader lost the buffered tail instead of ending at EOF: {read:?}"
+    );
+    assert_eq!(
+        received.len(),
+        payload.len(),
+        "the stream ended after {} of {} bytes",
+        received.len(),
+        payload.len()
+    );
+    assert_eq!(received, payload);
+    echo.abort();
+}
+
+/// A policy revocation while the peer is still in the map keeps its immediate
+/// meaning: the stream fails at once instead of draining.
+#[tokio::test]
+async fn a_policy_revocation_while_the_peer_is_online_fails_at_once() {
+    let server_ip = Ipv4Addr::new(100, 64, 0, 3);
+    let client_ip = Ipv4Addr::new(100, 64, 0, 4);
+    let plan_a = NodePlan::new("server", server_ip).allow_in(vec![tcp(9004)]);
+    let plan_b = NodePlan::new("client", client_ip)
+        .allow_out(vec![tcp(9004)])
+        .peer_services(vec![service(Proto::Tcp, 9004)]);
+    let pair = start_pair(plan_a.clone(), plan_b).await;
+    let mut listener = pair.a.layer.listen_tcp(9004).expect("listen");
+    let echo = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let (mut read, mut write) = tokio::io::split(stream);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    });
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 9004))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+
+    // The peer stays in the map but the client may no longer reach the port, so
+    // the policy change is enforced immediately.
+    let restricted = NodePlan::new("client", client_ip)
+        .allow_out(Vec::new())
+        .peer_services(vec![service(Proto::Tcp, 9004)]);
+    let map = build_map(2, pair.b.key(), &restricted, pair.a.key(), &plan_a);
+    pair.b.layer.update_netmap(&map).expect("map update");
+
+    let mut buffer = [0u8; 16];
+    let read = timeout(STEP, stream.read(&mut buffer)).await.expect("read");
+    let error = read.expect_err("the stream must report the policy revocation");
+    assert!(
+        error.to_string().contains("policy"),
+        "unexpected error: {error}"
+    );
+    echo.abort();
+}
+
+/// A destination that withdraws a published port must not cut a stream that is
+/// already open: only new dials to that port are refused. This is the second
+/// way data was cut in flight (a service closes its listener right after writing
+/// the reply, before the peer has read it).
+#[tokio::test]
+async fn withdrawing_a_port_does_not_cut_an_established_stream() {
+    let server_ip = Ipv4Addr::new(100, 64, 0, 5);
+    let client_ip = Ipv4Addr::new(100, 64, 0, 6);
+    let plan_a = NodePlan::new("server", server_ip).allow_in(vec![tcp(9005)]);
+    let plan_b = NodePlan::new("client", client_ip)
+        .allow_out(vec![tcp(9005)])
+        .peer_services(vec![service(Proto::Tcp, 9005)]);
+    let pair = start_pair(plan_a.clone(), plan_b).await;
+
+    let mut listener = pair.a.layer.listen_tcp(9005).expect("listen");
+    let echo = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let (mut read, mut write) = tokio::io::split(stream);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    });
+
+    let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 9005))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|index| (index % 251) as u8).collect();
+    timeout(STEP, stream.write_all(&payload))
+        .await
+        .expect("write timed out")
+        .expect("write");
+    timeout(STEP, stream.shutdown())
+        .await
+        .expect("half close timed out")
+        .expect("half close");
+
+    // The echo arrives and is acknowledged without being read, then the
+    // destination withdraws the port from its network map entry.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let withdrawn = NodePlan::new("client", client_ip)
+        .allow_out(vec![tcp(9005)])
+        .peer_services(Vec::new());
+    let map = build_map(2, pair.b.key(), &withdrawn, pair.a.key(), &plan_a);
+    pair.b.layer.update_netmap(&map).expect("map update");
+
+    let mut received = Vec::new();
+    let read = timeout(STEP, stream.read_to_end(&mut received))
+        .await
+        .expect("read timed out");
+    assert!(
+        read.is_ok(),
+        "the reader was cut off when the port was withdrawn: {read:?}"
+    );
+    assert_eq!(
+        received.len(),
+        payload.len(),
+        "the stream ended after {} of {} bytes",
+        received.len(),
+        payload.len()
+    );
+    assert_eq!(received, payload);
+    echo.abort();
+}
+
+#[tokio::test]
+async fn closing_an_idle_connection_drops_it_and_the_next_dial_reopens_cleanly() {
+    let pair = start_pair(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 7)).allow_in(vec![tcp(9006)]),
+        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 8))
+            .allow_out(vec![tcp(9006)])
+            .peer_services(vec![service(Proto::Tcp, 9006)]),
+    )
+    .await;
+
+    let mut listener = pair.a.layer.listen_tcp(9006).expect("listen");
+    let echo = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let (mut read, mut write) = tokio::io::split(stream);
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+                let _ = write.shutdown().await;
+            });
+        }
+    });
+
+    {
+        let mut first = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 9006))
+            .await
+            .expect("dial timed out")
+            .expect("dial");
+        first.write_all(b"ping").await.expect("write");
+        first.shutdown().await.expect("half close");
+        let mut buf = Vec::new();
+        first.read_to_end(&mut buf).await.expect("read");
+        assert_eq!(&buf, b"ping");
+        assert_eq!(pair.b.layer.stats().connections, 1);
+    }
+
+    // Wait for wait_for_send_ack to finish so active_streams returns to 0.
+    timeout(STEP, async {
+        let key = pair.a.key();
+        while pair.b.layer.has_active_flow(&key) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("active flow did not clear");
+
+    pair.b.layer.set_close_idle(true);
+    assert_eq!(pair.b.layer.stats().connections, 0);
+
+    pair.b.layer.set_close_idle(false);
+    let mut second = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 9006))
+        .await
+        .expect("redial timed out")
+        .expect("redial");
+    second.write_all(b"pong").await.expect("write second");
+    second.shutdown().await.expect("half close second");
+    let mut buf = Vec::new();
+    second.read_to_end(&mut buf).await.expect("read second");
+    assert_eq!(&buf, b"pong");
+    assert_eq!(pair.b.layer.stats().connections, 1);
+    echo.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_inbound_connection_replaces_stale_accepted_connection() {
+    let setup = acceptor_and_raw(
+        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9010)]),
+    )
+    .await;
+    let echo = spawn_echo(setup.acceptor.layer.clone(), 9010);
+
+    let first = setup.raw.connect(setup.acceptor.id()).await;
+    timeout(STEP, async {
+        while setup.acceptor.layer.stats().connections != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first accepted connection registered");
+
+    let second = setup.raw.connect(setup.acceptor.id()).await;
+    let closed = timeout(STEP, first.connection().closed())
+        .await
+        .expect("stale accepted connection was not closed on replacement");
+    assert!(
+        matches!(
+            closed,
+            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose { error_code, .. })
+                if error_code.into_inner() == u64::from(CLOSE_DUPLICATE_CONNECTION)
+        ),
+        "expected duplicate connection close on stale session, got {closed}"
+    );
+
+    let (mut send, mut recv) = second.open_bi().await.expect("open stream on replacement");
+    write_header(&mut send, &[STREAM_TCP_CONNECT, 0x23, 0x32]).await;
+    assert_eq!(read_status(&mut recv).await, 0);
+    send.write_all(b"reconnected").await.expect("write");
+    send.finish().expect("finish");
+    let mut echoed = Vec::new();
+    recv.read_to_end(64)
+        .await
+        .map(|bytes| echoed = bytes)
+        .expect("read");
+    assert_eq!(&echoed, b"reconnected");
+    assert_eq!(setup.acceptor.layer.stats().connections, 1);
+    echo.abort();
+}
+
+#[path = "support/udp_small_bench.rs"]
+mod udp_small_bench;

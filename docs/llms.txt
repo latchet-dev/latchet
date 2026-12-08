@@ -1,0 +1,99 @@
+# Latchet
+
+> Latchet gives an application or an AI agent a private network of its own. Import a library and the process joins an end-to-end encrypted network where nothing is reachable unless the service owner published the port and the network policy allows the connection, without root, a virtual network adapter, or a public port.
+
+Start with the agent kit when the task is to add Latchet to a project; start with the protocol specification when the task is to implement or review an implementation.
+
+Measured SDK footprint on `v0.1.0` (minimal host integration delta): Rust adds 6.4 MiB binary by default (3.6 MiB with the `Cargo.toml` settings in `reference/api-rust.md`) / 6.7 MiB idle `VmRSS` on Linux x86_64; Go adds 6.6 MiB by default (6.0 MiB with `-ldflags="-s -w"`) / 7.7 MiB idle on Linux; Python ships a 5.0 MiB native extension (2.4 MiB wheel) / 11.6 MiB idle; Node.js ships a 5.0 MiB addon (2.3 MiB tarball) / 16.9 MiB idle; Android arm64-v8a adds 3.9 MiB APK / 5.3 MiB idle PSS; Swift adds 3.4 MiB on `ios-arm64` (1.2 MiB iOS simulator `phys_footprint`, 6.9 MiB Linux `VmRSS`) — see [SDK size and memory](resource-usage.md).
+
+## Start here
+
+- [Add Latchet to a project](AGENT.md): The short page for a coding agent without skill support: the rules, the five commands that matter and an index of the reference pages.
+- [Latchet agent skill](skill/SKILL.md): The integration workflow as an Agent Skill, with references and tools.
+- [Run a private network on one machine](quickstart.md): Start a local control server, join two nodes and reach a published service.
+
+## Reference
+
+- [Installing an SDK](reference/install-sdk.md): Installing the SDKs from the download site or a source build.
+- [Rust SDK quick reference](reference/api-rust.md): Rust SDK: join, serve, expose, forward, proxy, routes, delegation, UDP, events and errors.
+- [Python SDK quick reference](reference/api-python.md): Python SDK: asyncio and blocking calls, ASGI middleware, httpx adapter, UDP, routes, delegation.
+- [Node.js SDK quick reference](reference/api-node.md): Node.js SDK: join, publish, dial, forward, proxy, routes, delegation, UDP and events.
+- [Go SDK quick reference](reference/api-go.md): Go SDK: join, listen and serve net/http, dial, forward, proxy, routes and delegation.
+- [Kotlin SDK quick reference](reference/api-kotlin.md): Kotlin SDK for Android and the JVM: coroutine calls, socket streams, UDP, forward, proxy, OkHttp and mobile limits.
+- [Swift SDK quick reference](reference/api-swift.md): Swift SDK for iOS and macOS: async calls, DispatchIO streams, UDP, forward, proxy, URLSession and mobile limits.
+- [Command line reference](reference/cli.md): The latchet command line: daemon, status, expose, forward, routes, proxy, doctor, events, JSON output.
+- [Add Latchet to a project](reference/workflow.md): Add Latchet to a project: probe, choose the integration, edit, draft a policy, verify, report.
+- [Guardrails](reference/guardrails.md): The hard safety limits for an agent working on a Latchet project.
+- [Recipe: a FastAPI or ASGI service on the network](reference/recipe-fastapi.md): FastAPI and ASGI services on the network.
+- [Recipe: an Express or Node.js HTTP service on the network](reference/recipe-express.md): Express and Node.js HTTP services on the network.
+- [Recipe: a Go service on the network](reference/recipe-go.md): A Go service on the network with the Go SDK.
+- [Recipe: publish an MCP server inside the network](reference/recipe-mcp-server.md): Publish an MCP server inside the network.
+- [Recipe: reach an in-network MCP server from an MCP client](reference/recipe-mcp-client.md): Reach an in-network MCP server from an MCP client.
+- [Recipe: call an OpenAI-compatible endpoint through the network](reference/recipe-openai-proxy.md): Call an OpenAI-compatible endpoint through the network.
+- [Recipe: agent frameworks behind the loopback proxy](reference/recipe-agent-framework.md): Agent frameworks behind the loopback proxy, including off-network targets.
+- [Recipe: reach a database through the network](reference/recipe-database.md): Reach a database through a forwarded local port.
+- [Recipe: a service in Docker Compose](reference/recipe-docker-compose.md): A service in Docker Compose.
+- [Recipe: an ephemeral node in CI](reference/recipe-ci-ephemeral.md): Ephemeral nodes in CI.
+- [Recipe: deploy a router node](reference/recipe-router.md): Deploy a router node and use the routes a policy names.
+- [Use private DNS in the user's browser, command line tools or proxy app](reference/browser-access.md): Open private DNS names in the user's browser, command line tools or proxy app: detect, set the proxy environment variables, connect Clash, Mihomo, sing-box or Surge, or the system proxy script, and check.
+- [Recipe: the same domain on the public internet and in the private network](reference/recipe-split-domain.md): The same domain on the public internet and in the private network, with your own certificate.
+- [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md): Send the traffic of a Linux or macOS machine that no more specific route claims through an exit node with --exit-node.
+- [Recipe: cross-organization access through a connector](reference/recipe-cross-org.md): Authorize cross-organization access to named services.
+- [Recipe: pass Latchet identity to an HTTP proxy](reference/recipe-proxy-protocol.md): Pass authenticated node identity to an HTTP proxy.
+- [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md): Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control.
+- [Recipe: a customer-side connector](reference/recipe-customer-connector.md): A customer-side connector and the vendor application behind it.
+- [Recipe: mint an identity for a sub-agent](reference/recipe-delegation.md): Mint a narrower, shorter lived identity for a sub-agent.
+- [Recipe: scope and expire sub-agent identities](reference/recipe-sub-agents.md): Three sub-agents, three outcomes: a refused mint, an expired identity and the worker that keeps working.
+- [Policy guide](reference/policy-guide.md): How to write a policy, routes, widening, exit routes and counter-examples.
+- [Running a standby control plane](reference/cold-standby.md): Running a standby control plane: periodic backup, manual switch, and the one-server-at-a-time rule.
+- [Service profiles](reference/profiles.md): The port each well-known service publishes, the ports that must not be published, and the policy fragment to render.
+- [Handling errors](reference/error-codes.md): Handle stable error codes without exposing credentials.
+- [SDK size and memory](resource-usage.md): Measured binary size increment and memory use of each SDK across desktop and mobile platforms, plus per-peer and per-stream cost.
+- [C ABI](c-abi.md): The C library other languages build on: its two builds and the symbols each one exports.
+- [Troubleshooting](troubleshooting.md): What each error code means, the command that confirms it and the fix, plus every check latchet doctor runs.
+
+## Operate
+
+- [Install a Latchet node](operator/install.md): Join a Linux, macOS or Windows host to a network with a join key and the installer.
+- [Run a Latchet node in Kubernetes](operator/kubernetes.md): One manifest runs one node in a cluster.
+- [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
+- [Operate a Latchet relay](operator/relay.md): Deploying relays, rotating relay keys, Docker host networking, limits and statistics.
+- [Open private DNS names from a browser, curl and git](operator/local-proxy.md): Reach private services by their own names from a browser, curl, git, Clash, Mihomo, sing-box or Surge, without TUN and without changing the system DNS.
+- [TUN, DNS and declarative node config](operator/node-networking.md): Host DNS integration, TUN diagnostics, declarative configuration and container health checks.
+
+## Protocol specification
+
+- [Latchet protocol specification](spec/README.md): Protocol terminology, encoding conventions and limits.
+- [Identity and credentials](spec/identity.md): Keys, NodeId, names, tags, Latchet IPs, join keys, certificates
+- [Control channel](spec/control.md): Control channel: mTLS framing, method set, events, liveness, version check
+- [Network map](spec/netmap.md): Network map: structure, minimisation, endpoints, services, relay tickets, refresh, incremental delivery
+- [Policy](spec/policy.md): Policy document, selectors, default-deny engine, compiled views, public ingress
+- [Peer sessions (QUIC)](spec/session.md): Peer sessions: QUIC settings, stream headers, status codes, UDP associations, limits
+- [PROXY protocol version 2 header](spec/local-services.md): Forwarded local TCP connections: the PROXY protocol v2 header and TLVs
+- [Path layer](spec/path.md): Path layer: UDP demultiplexing, PING/PONG/CALLME, relay encapsulation
+- [Relay](spec/relay.md): Relay messages, cookie, authentication, forwarding, TCP fallback
+- [Protocol version](spec/compat.md): The one protocol version, ALPN rules, and how a version mismatch is rejected
+- [Network lock (experimental)](spec/lock.md): Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations
+- [Approval log](spec/approvals.md): Approval log: append-only leaves, checkpoints, Merkle tree and verification
+- [Cross-organization authorization](spec/cross-org.md): Cross-organization authorization: doubly signed grants, revocations, connector validation
+- [Error codes](spec/errors.md): Complete wire error code table and numeric code mappings
+
+## Background
+
+- [Verify an approval log](audit.md): How an auditor verifies a policy approval log offline: the export, the log key, the checkpoint and the append-only consistency check.
+- [Verify a release package](verify.md): Verifying a release download: the SHA256SUMS check and the ssh signature over it, with the release keys.
+- [Threat model](threat-model.md): Assets, trust boundaries and what a compromised control plane or relay can do.
+- [SDK and CLI features](api-parity.md): Choose an SDK or the CLI by the features it supports.
+- [What is stable](stability.md): Which SDK, C ABI and CLI interfaces are stable, which are experimental and what the promise means.
+
+## Full text
+
+Each file below holds several pages with their sources marked, for a reader that cannot follow links. Every file fits in one model context.
+
+- [llms-full-onboarding.txt](llms-full-onboarding.txt): Add Latchet to a project: AGENT.md to quickstart.md
+- [llms-full-sdk-cli.txt](llms-full-sdk-cli.txt): SDK, CLI and C library reference: reference/api-rust.md to c-abi.md
+- [llms-full-recipes.txt](llms-full-recipes.txt): Recipes: reference/recipe-fastapi.md to reference/recipe-sub-agents.md
+- [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to operator/relay.md
+- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/local-proxy.md to troubleshooting.md
+- [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/path.md
+- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/relay.md to spec/errors.md

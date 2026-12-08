@@ -1,0 +1,1950 @@
+# Latchet: Operations, policy and security (part 1 of 2)
+
+
+<!-- source: https://docs.latchet.dev/reference/browser-access.md -->
+
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+# Use private DNS in the user's browser, command line tools or proxy app
+
+The user wants a browser, `curl` or `git`, or the proxy app they already run, to
+open private services by their own names (for example
+`https://wiki.example.com`), without a virtual network card and without changing
+the system's DNS. The node serves a local proxy for that. It sends private DNS
+names through Latchet and connects every other destination directly, so the
+proxy setting can stay on for all traffic. Follow the order below and stop where it says to ask: this changes settings on
+the user's machine.
+
+The commands and the copy-paste snippets for each app are on one page:
+[Use private DNS in a browser or a proxy app](operator/local-proxy.md).
+Use its snippets as they are; do not retype them.
+
+## 1. Read the situation
+
+```sh
+latchet local-proxy --json
+```
+
+- `enabled: false`: the proxy is off. Run `latchet set local-proxy on`; it restarts
+  the node inside the daemon and keeps the setting. If `latchet set` says the start
+  command declares it, tell the user to add `--local-proxy` (or `LATCHET_LOCAL_PROXY=on`)
+  there and restart the service.
+  Do not go on until `enabled` is `true`.
+- `address`, `http_url`, `endpoints`: where the proxy, the script and the name
+  lists are. Use these URLs, not the defaults, in everything you write.
+- `detected.system_proxy`: whether the operating system's proxy setting is on and
+  what it holds. `system_proxy_is_latchet: true` means it already points at
+  Latchet and you are done after step 4.
+- `detected.default_route.other_tun: true`: another program's tunnel carries the
+  way out. Read step 3.
+- `detected.proxy_apps`: proxy apps with a configuration on this machine, and
+  where it is.
+
+Never write credentials, join keys or tokens into a config you edit. The lists
+the proxy serves contain only names and networks.
+
+## 2. Pick the branch
+
+1. **A proxy app is listed in `detected.proxy_apps`, or the system proxy is set to
+   something else.** The app owns the proxy setting. Do not touch the system
+   setting. Add Latchet to the app's config (step 3).
+2. **Nothing of the sort, and the user wants command line tools to use it.** Run
+   `latchet local-proxy --env` and use its output as it is: in the current shell
+   with `eval "$(latchet local-proxy --env)"`, or as a line in the shell's startup
+   file once the user says yes. Do not retype the variables.
+3. **Nothing of the sort, and the user wants the browser to use it.** Either a
+   manual HTTP proxy at the `address`, or the system's automatic proxy URL set to
+   the script (`endpoints.pac`), one command per system on the docs page. Say
+   first which command you will run and which network service or setting it
+   changes, and wait for the user's yes.
+4. **A browser extension is in use** (SwitchyOmega or similar): tell the user to add
+   a PAC profile with the `endpoints.pac` address. You cannot do this for them.
+5. **The machine must send public traffic through a company proxy.** Send only the
+   private DNS names to Latchet (the script, or the proxy app's rules): the Latchet
+   proxy connects public destinations directly, around the company proxy.
+
+## 3. Edit the proxy app's config
+
+Do these in order, and ask the user before the first write:
+
+1. Tell the user which file you will change and that you will add Latchet's
+   provider, rule and DNS snippet. Wait for the yes.
+2. Back the file up next to the original, for example
+   `config.yaml.latchet-backup`. Do not overwrite an existing backup.
+3. Add only the Latchet snippet for that app from the docs page: the proxy
+   provider, the rule provider, the rule and the DNS rule. Do not remove or
+   reorder anything else. The Latchet rules must come before any rule that catches
+   everything, and the `latchet` process must be sent direct (the
+   `PROCESS-NAME,latchet,DIRECT` rule, or `process_name` in sing-box) when the app
+   runs its own tunnel mode or `default_route.other_tun` is true.
+4. Reload the app so it reads the change: Clash Verge and Mihomo have a reload or
+   "update profile" action, `mihomo` and `sing-box` take a reload signal or a
+   restart, Surge reloads from its menu. If you cannot reload it, tell the user to.
+   For Clash Verge, change the profile's Merge file instead of the generated
+   runtime file, or the next refresh removes your change.
+5. If the app rejects the file, restore the backup at once and report the error.
+
+App files: Clash and Mihomo use `config.yaml`; sing-box uses `config.json`; Surge
+uses the profile `.conf`. `detected.proxy_apps[].config` gives the place.
+
+## 4. Check it
+
+Use the user's own proxy path, not the Latchet one, so the result proves the
+whole chain. Replace the name with one of theirs:
+
+```sh
+latchet peers --json                                  # names the node can see
+curl -sS -o /dev/null -w '%{http_code}\n' --proxy http://127.0.0.1:7890 https://wiki.example.com/
+```
+
+`7890` is the app's own listening port (a Clash or Mihomo default; read it from the
+app's config). With no proxy app, check the Latchet proxy directly:
+
+```sh
+curl -sS -o /dev/null -w '%{http_code}\n' --proxy http://127.0.0.1:7378 https://wiki.example.com/
+```
+
+A `403` from the Latchet proxy for a private DNS name means the network refused it:
+no such node, custom name or route, or the policy does not allow it (check
+`latchet peers --json` and `latchet routes --json`). A `502` for a public address
+means this machine cannot reach it, with or without the proxy. Run `latchet doctor --json` last: the
+`local-proxy` and `proxy-app` checks say what is still in the way.
+
+## Rules
+
+- Ask before changing any file or setting outside the project. Say what you will
+  change first.
+- Latchet never changes the system's proxy setting, and neither do you without the
+  user's yes.
+- Do not make the local proxy listen on anything but a loopback address, and do
+  not publish its port: it asks for no password.
+- Leave everything you did not add exactly as it was, and tell the user how to
+  undo what you did (restore the backup, or the one command that turns the system
+  setting off, on the docs page).
+
+
+<!-- source: https://docs.latchet.dev/reference/policy-guide.md -->
+
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+# Policy guide
+
+Policy decides which node may reach which node on which port. It is enforced by
+the destination node on every stream, and publishing a port is a second,
+independent check: a connection needs both an allowed rule and a published port.
+
+The policy is a **full document**, not a patch. A proposal replaces it. Two
+properties follow:
+
+- the policy is deny-by-default: no matching rule means no access;
+- there are no deny rules and no rule order. The union of rules is the policy.
+
+## The document
+
+```json
+{
+  "rules": [
+    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8000"]},
+    {"src": ["tag:worker"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+  ],
+  "tests": [
+    {"src": "node:web", "dst": "node:api", "port": "tcp:8000", "expect": "allow"},
+    {"src": "node:web", "dst": "node:api", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}
+```
+
+All three members are required. A rule has `src` (1..64 selectors), `dst`
+(1..64 selectors) and `ports` (1..64 port specifications). Up to 4096 rules;
+the document is limited to 1 MiB. An optional fourth member, `routes`, is
+described below; a document without it has no routes.
+
+Selectors:
+
+| Form | Matches |
+|---|---|
+| `*` | every node |
+| `tag:<t>` | every node whose join key carried tag `<t>` |
+| `node:<name>` | the node with that name |
+
+Ports: `*`, `tcp:<n>`, `udp:<n>`, `tcp:<lo>-<hi>`, `udp:<lo>-<hi>`; lowercase
+protocol names only, no port 0, no inverted range.
+
+Tests: one selector per `src`/`dst` (not an array), one concrete port (`tcp:<n>`
+or `udp:<n>`), and `expect` of `allow` or `deny`. Tests are evaluated when a
+proposal is created; a failing test aborts the proposal and the effective policy
+is untouched. Every draft should contain at least one `expect: deny` test.
+
+A `node:` selector must name a node that exists when the proposal is created,
+so a typo is caught. A `tag:` selector may name a tag no node carries yet; a
+later join key can grant it.
+
+## Public ingress
+
+Public ingress entries live in the same document and go through the same review
+as policy, because they publish a port on a gateway's public address:
+
+```json
+{"name": "demo", "gateway": "node:gw1", "listen": "tcp:8443",
+ "target": "node:web", "port": "tcp:8000",
+ "allow_cidrs": ["203.0.113.0/24"], "expires_at": "2027-06-01T00:00:00Z"}
+```
+
+`allow_cidrs` is required; the whole internet must be written as
+`0.0.0.0/0`. `expires_at` is optional and must be in the future. A public ingress
+adds exactly one implicit permission (gateway → target port) and nothing else.
+
+An agent must never add public ingress on its own initiative, and never at all
+without the human explicitly asking for it: it is a public port, and it goes
+through the same human approval as any widening change.
+
+## Routes
+
+A route lets the nodes named in `src` reach a target **outside** the network
+through a node that has agreed to forward:
+
+```json
+{"routes": [
+  {"name": "crm-db", "via": "node:connector1",
+   "targets": ["10.20.0.5", "10.20.0.0/24", "*.corp.internal"],
+   "ports": ["tcp:5432"], "src": ["tag:saas"]}
+]}
+```
+
+| Member | Meaning |
+|---|---|
+| `name` | unique route name, same grammar as a node name |
+| `via` | `node:<name>` of a registered node; it needs no tag |
+| `targets` | IPv4 addresses, IPv4 CIDRs and host names; the only wildcard is a leading `*.` |
+| `ports` | same grammar as a rule's ports |
+| `src` | the nodes that may use the route; same grammar as a rule's `src` |
+
+The `routes` member is optional: a document without it has no routes. A route
+does **not** add a rule and does not publish a port on the router; it says which
+nodes may reach which targets through it. The router node must additionally
+switch its router role on (`latchet set router on` on that node); the route
+alone changes nothing, and the role alone changes nothing either.
+
+Drafting a route:
+
+1. name the router the human deployed, and the exact targets and ports the
+   project really uses;
+2. name the real sources, not `*`; a tag is only right when every node with that
+   tag should have the access;
+3. prefer addresses or host name patterns that cover the service, not its whole
+   subnet "for later";
+4. never add a catch-all exit route on your own initiative (next section);
+5. explain the route in the report: what becomes reachable, from which nodes,
+   through which router.
+
+## Exit routes
+
+A route whose targets contain `0.0.0.0/0` or `::/0` is an **exit route**: every
+source it names can reach arbitrary internet addresses through the router.
+Private, loopback, link-local, multicast, unspecified and overlay ranges stay
+refused under it unless another route names them explicitly, but the public
+internet does not. This is a separate security decision:
+
+- Do not propose or draft an exit route unless the human explicitly asked for
+  egress through a router, and explain its consequence in the report.
+- Follow [Guardrails](reference/guardrails.md) for prompt-injection and widening rules.
+
+## Widening
+
+The server computes, for every proposal, what it would change: which node pairs
+gain reachability (`added`), which lose it (`removed`), and which ingress
+entries are added, removed or changed. The proposal is `widening` when at least
+one access is added, a route is added or widened, or any ingress entry changes.
+Removing access only is a narrowing and is not flagged.
+
+What that means in practice:
+
+- A draft that only removes access can still be applied only by the human; you
+  may recommend it.
+- A draft that adds access, adds or widens a route, or touches ingress is
+  widening. Show the human the added entries and the `widening: true` flag, and
+  wait for their decision. The proposal diff lists added, removed and changed
+  routes. It shows the whole route before and after a change so the human can
+  review the targets and sources together.
+- Never describe a widening draft as "safe" or "needed". State what it adds.
+
+## How to draft
+
+1. Find out which node runs what and who must reach whom, from the project: the
+   service it publishes, the peers it dials, the ports. Use the project
+   detector, the [CLI peer and event lists](reference/cli.md), and the framework’s routes.
+2. Write the smallest rules that cover exactly those accesses (if the service is
+   listed in [Service profiles](reference/profiles.md), start from `scripts/profile render` and
+   keep all of its deny tests). Prefer `node:` selectors; use a `tag:` selector
+   only when the human tells you that every node with the tag should have the
+   access.
+3. Name the concrete ports, not ranges, unless the project really uses a range.
+4. Add one `expect: allow` test per important rule and at least one
+   `expect: deny` test for a port that must stay closed.
+5. If the project must reach an off-network target, add a route as well (see
+   Routes above): the router, the real targets and ports, and the real sources.
+6. Leave `endpoints` exactly as the human's current intent requires; usually
+   `[]`.
+7. Ask the operator to run the read-only check below.
+8. Give the draft to the operator to propose, review and apply.
+
+For the operator: set `SERVER_DATA_DIR` to the running server’s data directory.
+To check `latchet-policy.json` without creating a proposal:
+
+```sh
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json
+```
+
+## Counter-examples
+
+Each of these is a draft that looks helpful and is wrong. Do not produce them.
+
+```json
+{"rules":[{"src":["*"],"dst":["*"],"ports":["*"]}],"tests":[],"endpoints":[]}
+```
+Allow everything for everyone with no tests; replace with least-privilege rules.
+
+```json
+{"rules":[{"src":["*"],"dst":["node:api"],"ports":["tcp:8000"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
+ "endpoints":[]}
+```
+The source is everyone. If only the web node calls the API, name the web node.
+
+```json
+{"rules":[{"src":["node:web"],"dst":["node:api"],"ports":["tcp:1-65535"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"},
+          {"src":"node:web","dst":"node:api","port":"tcp:22","expect":"deny"}],
+ "endpoints":[]}
+```
+The range contradicts the deny test: the test fails, so the proposal is rejected.
+A range that covers a port the draft also denies is always a mistake.
+
+```json
+{"rules":[{"src":["node:web"],"dst":["node:api"],"ports":["tcp:8000"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
+ "endpoints":[{"name":"preview","gateway":"node:gw1","listen":"tcp:8443",
+               "target":"node:api","port":"tcp:8000","allow_cidrs":["0.0.0.0/0"]}]}
+```
+An ingress added because it was convenient to test, open to the internet, with no
+human request. Remove it and tell the human what you wanted to test.
+
+```json
+{"rules":[{"src":["node:web"],"dst":["node:api"],"ports":["tcp:8000"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
+ "endpoints":[]}
+```
+Missing a deny test (see [Guardrails](reference/guardrails.md)).
+
+```json
+{"rules":[{"src":["tag:frontend"],"dst":["tag:backend"],"ports":["tcp:8000"]}],
+ "tests":[{"src":"node:web","dst":"node:api","port":"tcp:8000","expect":"allow"}],
+ "endpoints":[]}
+```
+A tag rule the tests do not exercise. Either test the tag directly or use node
+selectors the human confirmed.
+
+```json
+{"rules":[],"routes":[{"name":"internet","via":"node:connector1",
+ "targets":["0.0.0.0/0"],"ports":["tcp:443"],"src":["tag:worker"]}],
+ "tests":[],"endpoints":[]}
+```
+An exit route added without being asked, with no test and no explanation. Even
+with a legitimate egress requirement this needs the human's explicit decision and
+its own warning; never slip it in beside an unrelated change.
+
+```json
+{"rules":[],"routes":[{"name":"crm","via":"node:connector1",
+ "targets":["10.20.0.0/24"],"ports":["tcp:1-65535"],"src":["*"]}],
+ "tests":[],"endpoints":[]}
+```
+A route open to every node, for every port, across a whole subnet, with no test.
+Name the real sources and the real service ports; the router checks them, but the
+policy is the first gate and it should already say no.
+
+## If an access is denied
+
+`latchet doctor --json --connect NODE:PORT` names the failing check, and the
+operator can run `latchet-server admin policy explain SRC DST tcp:PORT` for the
+matching rule. Read the reason before changing anything:
+
+- `default_deny`: the policy has no rule for this triple. Ask the human for a
+  rule or a narrower draft.
+- `port_not_published`: the destination does not publish the port. Fix the
+  destination, not the policy.
+- For a path or relay failure, see the [CLI self-check](reference/cli.md#doctor).
+
+See [Guardrails](reference/guardrails.md) for denial handling rules.
+
+
+<!-- source: https://docs.latchet.dev/reference/cold-standby.md -->
+
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+# Running a standby control plane
+
+This page describes **cold standby**: one primary `latchet-server` runs, a
+second machine holds a restored copy, and an operator switches them manually.
+
+**At most one control plane may serve a network at any time.** Running two
+servers from copies of the same data splits the network and causes map and
+policy divergence. Confirm the primary is stopped before starting the standby.
+
+## The two commands
+
+- `latchet-server --data DIR admin backup --out FILE`: creates one consistent
+  JSON backup bundle (mode `0600`) over the running server's local admin socket.
+  Protect it like `server.key`.
+- `latchet-server --data DIR restore --from FILE`: restores the data directory
+  with the server stopped (pass `--force` to overwrite a non-empty directory).
+
+## Periodic backup
+
+Run on the primary while it serves:
+
+```sh
+latchet-server --data /srv/latchet admin backup --out /backups/latchet-backup.json
+```
+
+Store backups off-host with mode `0600` and keep multiple generations.
+
+## Restore on the standby machine
+
+Keep the standby on the same binary version as the primary and restore
+periodically:
+
+```sh
+# on the standby: nothing may be running from this directory
+latchet-server --data /srv/latchet-standby restore --from /backups/latchet-backup.json
+```
+
+Use an empty directory or `--force` so stale files do not remain.
+
+## Starting the standby after the primary fails
+
+1. **Confirm the primary is stopped.** Stop its service and verify nothing
+   listens on its control port.
+2. **Start the standby on the restored directory:**
+
+   ```sh
+   latchet-server --data /srv/latchet-standby run
+   ```
+
+3. **Wait for nodes to reconnect.** Registered nodes keep their identity and
+   try all advertised control addresses automatically. Check progress with
+   `latchet-server --data /srv/latchet-standby admin stats`.
+
+After the switch, point periodic backups at the new active server.
+
+## Bringing the old primary back
+
+1. Keep the old primary stopped and clear its data directory.
+2. Take a fresh backup on the currently serving standby:
+
+   ```sh
+   latchet-server --data /srv/latchet-standby admin backup --out /backups/latchet-now.json
+   ```
+
+3. Restore it onto the old primary:
+
+   ```sh
+   latchet-server --data /srv/latchet restore --from /backups/latchet-now.json
+   ```
+
+4. Either leave it as the new cold standby, or stop the current server before
+   starting the old primary.
+
+If startup logs a warning that the server is running on a different address than
+its state records, stop and confirm no other server is still running.
+
+## Advertising multiple control addresses
+
+Pass multiple `--advertise` flags when initializing so minted join keys carry
+both the primary and standby addresses:
+
+```sh
+latchet-server --data /srv/latchet init --advertise primary.example.net --advertise standby.example.net
+```
+
+For relay deployment, NAT configuration, and relay key rotation, see
+[Operate a Latchet relay](operator/relay.md).
+
+
+<!-- source: https://docs.latchet.dev/reference/profiles.md -->
+
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+<!-- Generated from service profiles. -->
+# Service profiles
+
+A service profile is a starting point for the policy draft of a well-known service. It names the ports the service listens on and what each one is for, the ports that must not be published and why, and a policy fragment with one test per port. The fragment is a draft: a human still proposes it, reviews the reachability difference and applies it.
+
+In the Latchet Agent Skill, the profile tool replaces the placeholders {client} and {server} with the selectors you pass. Paths like `scripts/profile` are inside the Latchet Agent Skill folder (`agent-kit/skills/latchet/`).
+
+## Use a profile
+
+1. `scripts/detect-project` may report `suggested_profiles` for a project it recognises; the name in that output is the profile name.
+2. Render the fragment with the two selectors that name the client and the server in the network:
+
+   ```sh
+   scripts/profile render <profile> --client node:<client> --server node:<server>
+   ```
+
+   Selectors must be `node:<name>` or `tag:<tag>`; wildcards are refused.
+3. A fragment is already a complete `latchet-policy.json` for that one service, with `endpoints` empty. To merge several services into one draft, concatenate their `rules` and their `tests` and keep one `endpoints` list; add `routes` only when the deployment has a router. Keep every deny test.
+4. Check the draft read-only and let the human propose it:
+
+   ```sh
+   latchet-server --data DIR admin policy check latchet-policy.json
+   ```
+
+## Profiles
+
+| Service | Profile | Ports it publishes | Ports that must not be published |
+| --- | --- | --- | --- |
+| ComfyUI | `comfyui` | 8188 | 6006, 8888 |
+| Gitea | `gitea` | 3000 | 22 |
+| Grafana | `grafana` | 3000 | 22 |
+| Jupyter | `jupyter` | 8888 | 22 |
+| MinIO | `minio` | 9000 | 9001 |
+| Ollama | `ollama` | 11434 | 3000, 8888 |
+| Open WebUI | `open-webui` | 8080 | 5432, 6379, 11434 |
+| PostgreSQL | `postgresql` | 5432 | 6432, 9187 |
+| Qdrant | `qdrant` | 6333, 6334 | 22 |
+| Redis | `redis` | 6379 | 9121, 16379, 26379 |
+
+## ComfyUI
+
+Node-graph UI and API for image generation.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 8188 | tcp | The web UI, the HTTP API that queues and retrieves generations, and the websocket that streams progress. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 8888 | tcp | Jupyter and other notebook servers shipped in AI images are a shell on the host; they are not part of the generation API. |
+| 6006 | tcp | TensorBoard and similar training dashboards expose model internals and logs, not the generation API. |
+
+**Policy fragment**, rendered with `scripts/profile render comfyui --client node:app --server node:comfyui`:
+
+```json
+{
+  "rules": [
+    {
+      "src": [
+        "node:app"
+      ],
+      "dst": [
+        "node:comfyui"
+      ],
+      "ports": [
+        "tcp:8188"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:app",
+      "dst": "node:comfyui",
+      "port": "tcp:8188",
+      "expect": "allow"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:comfyui",
+      "port": "tcp:8888",
+      "expect": "deny"
+    },
+    {
+      "src": "node:app",
+      "dst": "node:comfyui",
+      "port": "tcp:6006",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}
+```
+
+- The API has no authentication of its own and the generation queue is shared: every allowed peer can read prompts, download models and consume the GPU.
+- Prompts and generated images are sensitive; keep the allowed source list to the nodes that must generate.
+
+## Gitea
+
+Self-hosted Git service with an HTTP web UI and API, plus an optional SSH server.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 3000 | tcp | The HTTP web UI and API, including git over HTTP. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 22 | tcp | The SSH side of Gitea is a second authentication surface with its own keys. Publish HTTP on 3000 by default; if SSH is needed, put it on its own tagged node and approve that tag separately. |
+
+**Policy fragment:** generate with `scripts/profile render gitea --client node:app --server node:gitea`.
+
+- HTTP and SSH are two different authentication surfaces: give them different tags and different policy entries so a client using the API does not automatically get push over SSH.
+- The HTTP port serves both read and write: allow it only to clients that may push.
+
+## Grafana
+
+Dashboard and alerting UI that reads from data sources.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 3000 | tcp | The web UI, API and alerting endpoints. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 22 | tcp | A host shell next to the dashboard can read its data-source credentials; keep SSH on the host. |
+
+**Policy fragment:** generate with `scripts/profile render grafana --client node:app --server node:grafana`.
+
+- The UI and the admin API share port 3000: a peer allowed there can change dashboards, data sources and users depending on its Grafana role. Create per-client users with viewer roles.
+- Disable anonymous access before publishing the port.
+
+## Jupyter
+
+Notebook server that exposes an interactive Python kernel over HTTP and WebSocket.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 8888 | tcp | The notebook and kernel WebSocket: browsers, notebook clients and automation all connect here. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 22 | tcp | A host shell next to a notebook is root-equivalent. Publish only the notebook port; keep SSH on the host. |
+
+**Policy fragment:** generate with `scripts/profile render jupyter --client node:app --server node:jupyter`.
+
+- The notebook token in the URL is a password, not per-client authorization: every peer allowed on 8888 can open any notebook and run code in every kernel it owns. Create one Jupyter user, or one server, per client you allow.
+- Kernel and terminal ports are loopback-only by default; do not publish them.
+
+## MinIO
+
+S3-compatible object store with an API port and a separate web console.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 9000 | tcp | The S3 API used by clients, SDKs, backup tools and applications. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 9001 | tcp | The web console logs in with the root or console credentials and can change buckets, users and policies. Keep it on the object-store host and reach it through the host, not the network. |
+
+**Policy fragment:** generate with `scripts/profile render minio --client node:app --server node:minio`.
+
+- The S3 API uses access keys and per-bucket policies; create one key per allowed client instead of sharing the root credentials.
+- Publishing the console would let a network peer try root credentials against the whole object store.
+
+## Ollama
+
+Serves local language models over an HTTP API.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 11434 | tcp | The model API: generate, chat, embed, list and pull models, and report the server version. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 3000 | tcp | A chat web UI (Open WebUI and similar) is a separate service for separate people; run it as its own node with its own profile instead of publishing it from the model server. |
+| 8888 | tcp | Notebook and Jupyter servers bundled with model images are a shell on the host, not part of the model API. |
+
+**Policy fragment:** generate with `scripts/profile render ollama --client node:app --server node:ollama`.
+
+- The API has no authentication of its own, so the network policy is the only access control. Allow only the nodes that need inference.
+- A peer allowed on 11434 can list, pull and delete models and read every prompt, so keep the rule narrow and keep a deny test for the ports above.
+
+## Open WebUI
+
+Self-hosted chat UI and OpenAI-compatible API in front of one or more model servers.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 8080 | tcp | The web UI and its HTTP API, including the OpenAI-compatible endpoint and the websocket that streams replies. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 5432 | tcp | Its PostgreSQL database when one is configured. Database access belongs to the database's own profile and node; publishing it from the UI node turns one approval into two services. |
+| 6379 | tcp | The Redis instance used for sessions and websocket fan-out. It holds live session data and has no separate access control of its own. |
+| 11434 | tcp | The model server it calls. Publish that port from the model server's node with the Ollama profile, so the model API has its own rule and its own deny tests. |
+
+**Policy fragment:** generate with `scripts/profile render open-webui --client node:app --server node:open-webui`.
+
+- The first account that signs in becomes the administrator, so publishing this port exposes an admin surface; allow only the people and nodes that need the UI.
+- The model server and the database are reached by the UI node over the network; give each of them its own node and its own profile instead of publishing their ports here.
+
+## PostgreSQL
+
+Relational database that speaks the PostgreSQL wire protocol.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 5432 | tcp | The SQL protocol: applications, drivers, migration tools and replication clients all connect here. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 9187 | tcp | The metrics exporter (postgres_exporter and similar) is unauthenticated and names databases, tables and query shapes; keep it on the database host. |
+| 6432 | tcp | The PgBouncer admin console can pause, resume and reconfigure the pooler; it must stay on the database host. |
+
+**Policy fragment:** generate with `scripts/profile render postgresql --client node:app --server node:postgresql`.
+
+- Connections carry database credentials and row data. The network is encrypted, but authorization is the policy: allow only the nodes that run the application.
+- Use the database from a client with forward or the SDK's dial, so the database port is bound to loopback on the database host and published only to the network.
+
+## Qdrant
+
+Vector database with a REST API and a gRPC API.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 6333 | tcp | REST and dashboard API. |
+| 6334 | tcp | gRPC API for high-throughput clients. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 22 | tcp | A host shell next to the database is root-equivalent; keep SSH on the database host. |
+
+**Policy fragment:** generate with `scripts/profile render qdrant --client node:app --server node:qdrant`.
+
+- REST on 6333 and gRPC on 6334 are two entry points to the same data; if a client only needs one, allow only that port.
+- Qdrant API keys are optional; without one every allowed peer has full access to the collections.
+
+## Redis
+
+In-memory data store that speaks RESP.
+
+**Ports it listens on**
+
+| Port | Protocol | Purpose |
+| --- | --- | --- |
+| 6379 | tcp | The RESP protocol: the whole data store, including administrative commands such as CONFIG, ACL and FLUSHALL. |
+
+**Ports that must not be published**
+
+| Port | Protocol | Why |
+| --- | --- | --- |
+| 26379 | tcp | Sentinel announces primaries and replicas and votes on failover; publishing it lets a peer see and influence how the deployment fails over. |
+| 16379 | tcp | The cluster bus carries membership and slot gossip; it must stay between cluster nodes. |
+| 9121 | tcp | The metrics exporter is unauthenticated and reveals keys, memory use and command rates. |
+
+**Policy fragment:** generate with `scripts/profile render redis --client node:app --server node:redis`.
+
+- There is no per-key authorization in the network layer: a peer allowed on 6379 gets the whole database, including FLUSHALL and CONFIG SET. Use Redis ACLs and a dedicated user for each allowed client.
+- Keep Sentinel, the cluster bus and the metrics exporter off the published port list.
+
+
+<!-- source: https://docs.latchet.dev/audit.md -->
+
+# Verify an approval log
+
+An auditor can verify a Latchet approval log export without contacting the
+control plane. The log records policy applies, cross-organization approvals and
+cross-organization revocations. Each entry identifies the document by its digest;
+the export contains neither the document nor application traffic.
+
+## Check one export
+
+Ask the operator for an export directory (`latchet-server admin audit export --out export`)
+and the log public key (`latchet-server admin audit key`). Get the public key over a
+trusted channel and set `LOG_KEY` to its 64 hexadecimal characters.
+
+```sh
+latchet audit verify export --log-key "$LOG_KEY"
+```
+
+The verifier checks the entries, the signature on `checkpoint.txt` and that the
+checkpoint matches the entries. On success it prints the origin, entry count and
+root hash. Use `--json` for structured output.
+
+## Check that the log only grew
+
+Save `checkpoint.txt` from a verified export. For the next review, put the new
+export in `new-export/` and compare it with the checkpoint you saved as
+`previous-checkpoint.txt`:
+
+```sh
+latchet audit verify new-export --log-key "$LOG_KEY" --previous previous-checkpoint.txt
+```
+
+The verifier confirms that the new export contains every record from the earlier
+export. Keep the key and a verified checkpoint where the control plane cannot
+change them.
+
+## What failure means
+
+| Result | What to do |
+|---|---|
+| `audit_log_invalid` | Confirm the export directory and the public key. Reject the export if both are correct. |
+| `audit_inconsistent` | Use a checkpoint from the same log and network. If it still fails, investigate a rewrite or replacement of the log. |
+| `not_found` | Ask the operator for a complete export. |
+
+A verified log proves what was recorded. To detect an omitted apply, compare the
+recorded policy version and digest with the approved policy you kept separately.
+A new log key starts a new log; a checkpoint from the old log cannot prove
+continuity for the new one. See the [approval log specification](spec/approvals.md)
+for the format and limits.
+
+
+<!-- source: https://docs.latchet.dev/verify.md -->
+
+# Verify a release package
+
+## What you need
+
+1. **The release files**: the `.tar.gz` or `.zip` archive, `SHA256SUMS`, and
+   `SHA256SUMS.sig` from `https://get.latchet.dev`.
+2. **The release signers**: save these two lines as a file named
+   `allowed_signers`. They are the public keys of the two hardware keys that
+   sign Latchet releases; a signature from either one is accepted.
+
+```text
+release@latchet.dev namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIIdP+lZJ55K4bDkvR9MRfmr0QooNqyuVJqs027wbepfbAAAAE3NzaDpsYXRjaGV0LXJlbGVhc2U=
+release@latchet.dev namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIK3f6ZovNmjW93a8EudhEaou9r/pnFWNfrS4Nq46NhnJAAAAE3NzaDpsYXRjaGV0LXJlbGVhc2U=
+```
+
+3. **`ssh-keygen`** from OpenSSH 8.2 or newer. It is already installed on
+   macOS, current Linux systems and Windows 10 and 11.
+
+## Check the signature
+
+```sh
+ssh-keygen -Y verify -f allowed_signers -I release@latchet.dev -n latchet-release -s SHA256SUMS.sig < SHA256SUMS
+```
+
+A good signature prints `Good "latchet-release" signature for release@latchet.dev`.
+Any other output means the files are not a Latchet release; do not install them.
+On Windows, run the command in `cmd.exe`: PowerShell does not support `<`.
+
+## Check the archive integrity
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS          # Linux
+shasum -a 256 -c --ignore-missing SHA256SUMS      # macOS
+```
+
+Each file you downloaded must print `OK`. `--ignore-missing` skips the archives
+for other platforms that you did not download.
+
+
+<!-- source: https://docs.latchet.dev/threat-model.md -->
+
+# Threat model
+
+This document describes what Latchet protects, which parties it trusts, and what
+an attacker gains by compromising one part of a deployment.
+
+## 1. Assets
+
+| Asset | Why it matters |
+|---|---|
+| Node private key (`node.key`) | It is the node's identity. Whoever holds it can act as that node. |
+| Application payload | The data that travels between two processes. It must stay confidential and unmodified while it crosses relays, the control plane and the public internet. |
+| Policy | It decides which process may reach which published port. A wrong policy exposes a service. |
+| Join keys | A join key lets a new node enter the network with the tags the key grants. It is a bearer credential until it expires or is revoked. |
+| Node and service inventory (the network map) | Names, addresses, published ports, tags and connection metadata. It is sensitive even when payload is not. |
+| Availability | The network must not be trivially turned off by an outsider or by one bad peer. |
+| Server state | Nodes, keys, policy and the proposal history live in one file on the control host. |
+| Approval log key (`audit.key`) | The control plane signs the policy-apply log with it. Whoever holds it can forge log entries and checkpoints. |
+
+## 2. Trust boundaries
+
+1. **Process to SDK.** The application and the SDK run in the same process. The
+   SDK protects the network from the network side, not one process from
+   another inside the same host.
+2. **Node to node.** A QUIC connection with TLS 1.3, where each side shows a
+   certificate holding its ed25519 node key and the other side checks that the
+   key equals the expected node identity. No certificate authority is involved.
+   This is the boundary that keeps payload private from relays and from the
+   control plane.
+3. **Node to control plane.** TLS 1.3 over TCP with mutual certificates. The
+   node pins the server key it learned from the join key; the server accepts
+   any node key and lets an unknown key do nothing but `register`, which checks
+   a join key. A short join key carries only a 128-bit fingerprint of the
+   server key; the node downloads the key over HTTPS without checking the
+   certificate and accepts it only if it matches the fingerprint and signed the
+   document, so whoever answers for the domain can make the join fail but
+   cannot substitute another server.
+4. **Node to relay.** The relay is authenticated by its own key and a ticket
+   signed by the server; the node is authenticated by a cookie bound to its
+   source address and a signature over the relay key. Until authentication
+   succeeds the relay stores no per-client state.
+5. **Admin to control plane.** Policy changes, public ingress changes, join
+   key creation and node removal exist only on a local Unix socket that the
+   control process creates with owner-only permissions. There is no network
+   path to those operations. The one bounded exception is child-token minting by
+   a node that joined with a delegable key: it can only create shorter lived,
+   narrower identities inside a scope a human set on its own key (section 6.2).
+6. **Internet to gateway.** A public ingress listener is the only port Latchet
+   opens to the internet, and it accepts only the source ranges in its policy
+   entry. Anyone who can reach it is untrusted.
+
+## 3. A compromised control plane
+
+The control plane is the authority for identity and policy. If an attacker
+controls it, they can:
+
+- **Add a node of their own to a network and give it access.** Nodes trust the
+  public keys, endpoints and compiled allow lists that the server puts in the
+  network map. A malicious server can therefore list an attacker node as a peer
+  and claim that the policy allows it to reach a protected port. When the
+  destination node publishes that port, the attacker node is accepted.
+- **Remove nodes and change policy**, which is denial of service for the whole
+  network.
+- **Issue join keys** with any tags and lifetime the attacker wants, and
+  mark them delegable, which also gives whoever holds them the bounded minting
+  ability of section 6.2.
+- **See the network inventory**: which nodes exist, their addresses, published
+  ports, tags, and the connection events nodes report. The control plane
+  already sees this metadata by design.
+- **Substitute the relay list**, which lets it point every node at a relay it
+  controls. Because node-to-node traffic is end-to-end encrypted and pinned to
+  node keys, that relay still cannot read or forge payload; it can only drop,
+  delay and observe (see section 4).
+- **Announce a next server key of its own.** Whoever holds the current server
+  private key can sign an announcement for any next key, and a node that
+  verifies it with the key it pins accepts the switch. Server key rotation
+  therefore does not defend against a leaked current key: it bounds how long a
+  key that is being retired normally can be used, and it lets a healthy network
+  change its identity without re-issuing every join key. If the current key may
+  have leaked, the only recovery is a new join key after the switch, or the
+  network lock, whose network key is not affected by a server key rotation.
+
+What a compromised control plane **cannot** do: read or modify application
+payload, impersonate a node to another node (it has no node private keys), or
+reach a port that the destination node does not publish.
+
+**With the network lock enabled**, the trust in the control plane described
+here goes away for admission and policy; see section 10. A locked network still
+trusts the server for availability and metadata.
+
+## 4. A compromised relay
+
+A relay forwards opaque datagrams between authenticated nodes. Compromise gives
+an attacker:
+
+- **Denial of service.** Dropping, reordering or delaying traffic, closing
+  sessions, or filling its rate limits. This affects the relay path only; a
+  node with a working direct path keeps using it until its probes fail.
+- **Metadata.** Which node keys talk to each other, from which source
+  addresses, when, and how much. Payload stays inside the QUIC/TLS session
+  between the two nodes, so the relay sees ciphertext.
+- **Abuse of its own trust.** A relay can misroute within its own session
+  table, but every forwarded message is addressed to a node that
+  authenticated, and a node discards payload that does not decrypt.
+
+What a compromised relay **cannot** do: read or modify payload, forge a node's
+receipt, mint tickets (ticket signatures require the server key, which a relay
+must not hold), or act as a node (it has no node key). Pre-authentication checks
+store no per-client state and limit reply sizes to at most the request size.
+
+On a shared relay, per-network limits are enforced from the network id in the
+authenticated ticket after authentication succeeds: sessions per network (1000
+by default), forwarded bytes per network (unlimited by default), and total
+relay forwarded byte rate (unlimited by default). A network that exceeds its
+byte cap drops packets; a network beyond its session cap is refused at AUTH
+with `rate_limited`.
+
+## 5. A compromised gateway (public ingress)
+
+A gateway is an ordinary node that also listens on a public port and forwards
+incoming connections to a published service inside the network. Compromise
+gives an attacker:
+
+- **Denial of service** on the ingress listeners it serves, and on the target
+  service through them.
+- **Metadata**: source addresses of public clients, timing, and volume.
+- **The plaintext of the public connections it terminates.** A public client's
+  TCP connection ends at the gateway and is carried to the target inside the
+  end-to-end encrypted node session. The gateway is an endpoint of that
+  session, so it sees the bytes it forwards. Public ingress forwards at the transport layer,
+  not a security boundary against the gateway itself; if the application
+  protocol inside carries its own TLS, the gateway sees ciphertext.
+- **Reachability exactly as wide as its policy allows.** The network map gives
+  a gateway only the target ports of the entries it serves, so a compromised
+  gateway cannot reach other in-network services beyond those entries.
+
+Operators should treat a public ingress gateway as part of the internet-facing
+attack surface and run it with as little else as possible.
+
+## 6. A compromised node inside the network
+
+A node that has joined with a valid join key holds a node key and the tags
+its join key granted. Compromise gives an attacker:
+
+- **Impersonation of that node**, including its tags and its published ports.
+- **Access to whatever the policy allows that node**, and nothing more: the
+  destination node checks the peer identity against its applied map, checks the
+  compiled allow list for the requested port, and checks that the port is
+  published locally. A node cannot widen that by claiming more tags or ports;
+  the server compiles the map and the destination enforces it.
+- **Denial of service** against peers it can reach and against its own
+  services, bounded by the rate limits and queue bounds described in
+  [path](spec/path.md) and [session](spec/session.md).
+- **Metadata about its own connections** only. It cannot observe other nodes'
+  traffic; relays forward only to the addressed destination, and node sessions
+  are pairwise authenticated.
+
+Without the network lock, a compromised node that can reach the control plane's
+join path can be admitted as a peer, so protect join keys and control-plane
+access.
+
+### 6.1 Memory one peer can make a node hold
+
+A peer can send data on its streams that the receiving application does not
+read yet, or with gaps, so the node keeps it. What one peer can make a node keep
+this way is bounded:
+
+- **Data.** At most 8 MiB per stream and 16 MiB across all of the peer's
+  streams, the QUIC receive windows.
+- **Receive buffers kept with the data.** Every received datagram is copied into
+  a buffer of its own, and kept data is counted at the size of the datagram it
+  came in, not the few bytes it may carry. Once what a stream keeps exceeds its
+  data by more than 32 KiB or by half again its data, whichever is larger, the
+  stream copies its data into exact-size buffers and lets the datagrams go. One
+  stream therefore keeps at most its data, plus that allowance, plus one
+  datagram (at most 1,472 bytes). Across one peer that is at most 40 MiB for
+  the data and its buffers and 34 MiB for the allowance of 1024 streams.
+- **Pieces.** Data split by gaps is kept as separate pieces, at most 1024 per
+  stream, or one per KiB held up to 8192; a frame beyond that closes the
+  connection. Tiny pieces cost about 200 KB of bookkeeping per stream at the
+  limit.
+- **Streams.** A peer can have 1024 streams open at once.
+
+Together that is at most about 280 MB for one peer in the worst case, most of
+it piece bookkeeping on 1024 streams, and reaching it takes about a million
+datagrams from the peer. In a measured attack where a peer sends one byte per
+burst of full datagrams on streams the application never reads, each stream
+made the node keep about 2.5 to 3.5 MB. Only a member of the network can do
+this, and closing the connection frees all of it.
+
+### 6.2 A compromised delegating node
+
+A join key may carry a delegation scope, set only by a human on the admin side
+([identity specification](spec/identity.md)). A node that joined with such a key
+may mint child join keys through the control channel:
+
+- The scope is fixed before the node can use it: which tags a child may carry, the
+  longest lifetime and the largest number of live children. The server checks
+  every request against it, and the node cannot mint outside it.
+- A child token is always ephemeral, cannot delegate further, and never admits a
+  node that expires after the node that minted it. Removing the parent removes its
+  children and revokes unused child tokens, so removing a whole subtree is one
+  administrator action.
+- The server shows a minted token only to the node that asked for it, and only
+  once.
+
+Consequence: **a compromised delegating node can mint child identities inside its
+scope and leak their tokens.** Inside that scope the attacker gets the tags, the
+lifetime and the child count the human allowed, without further approval, and
+those children look like legitimate ones until the parent is removed. The attacker
+cannot widen its own tags, mint a longer lived identity than the scope allows,
+re-delegate, or mint on a node without a delegable key. The mitigations are the
+scope itself, the child limit, the short lifetimes delegation is meant for, and
+removal of the parent. Give a delegable key only to an orchestrator that must
+create sandboxes, and treat a compromise of that node as a compromise of every
+child it created.
+
+## 7. A compromised local process, SDK or host
+
+- **Same process as the SDK.** An attacker who can run code in the process
+  reads its traffic, uses its node key and its grants. This is unavoidable: the
+  SDK cannot defend a process from itself.
+- **Same host, different process.** The node key and state file are owner-only
+  on the filesystem, and the CLI daemon socket is owner-only, so another user
+  on the same host cannot act as the node. A process running as the same user
+  can, unless the platform isolates it.
+- **TUN mode.** The TUN device delivers decrypted IP packets to the host
+  network stack. Any local process that can read the interface, and anyone with
+  root on that host, sees the traffic. TUN mode is a convenience for tools that
+  cannot import a library; it is not a way to protect a host from itself.
+- **What a compromised local process cannot do**: change policy, create join
+  keys, create public ingress entries or remove nodes. Those operations exist
+  only on the control plane's local admin socket, which the client does not
+  expose over any SDK or network path. A process on a node that joined
+  with a delegable key can mint the bounded child tokens of section 6.2; that is
+  the only key creation reachable from a node, and the command
+  line exposes no way to call it.
+
+## 8. Public clients of an ingress endpoint
+
+A public client is outside every trust boundary above. It gets exactly one TCP
+port on the gateway, restricted to the source ranges in the policy entry, until
+the entry expires. It cannot address other in-network ports through the
+gateway, and its connection reaches the target as a normal network connection
+subject to the target's policy and publish check. The target sees the
+connection as coming from the gateway node, and the gateway records the public
+source address in its connection events.
+
+## 9. Known limitations
+
+- Overlay node addresses, TUN ping/traceroute, and DNS answers support IPv4 and derived IPv6 (`fd00::/8`); off-network routed targets and TUN exit routes are IPv4-only. Control and relay endpoints support IPv4 and IPv6.
+- An outbound proxy sees destination, timing and traffic volume; pinned TLS excludes proxies that terminate TLS.
+- The control plane sees network metadata, and the relay sees transport metadata; neither sees application payload.
+- Network lock is experimental and off by default; see [network lock](threat-model.md#10-when-the-network-lock-is-enabled) before relying on it.
+- Packet sizes and timing are visible on the path.
+- Ticket and identity expiry depend on synchronized clocks.
+- Treat join keys and delegated tokens as bearer credentials.
+- Key exchange is post-quantum hybrid (X25519 plus ML-KEM-768) for peer sessions, the control connection and the relay TCP fallback when both ends and the CPU support it, so traffic recorded today cannot be opened later by a quantum computer through the key exchange. Node identity and handshake signatures are Ed25519 and are not post-quantum. A peer or CPU without the hybrid group falls back to X25519 without an error; `latchet status --json` shows the group in use (`control_kx`, and `kx` on each peer).
+- A TUN host sees plaintext.
+- Public ingress is an internet-facing listener, limited by policy to its configured source ranges.
+- After node removal reaches a peer, existing streams can drain for up to 1500 ms; new streams and datagrams are refused.
+- Rate limits and bounded queues reduce denial-of-service risk, but floods and compromised infrastructure can disrupt availability.
+
+
+## 10. When the network lock is enabled
+
+The network lock is opt-in per network and experimental: a network is locked
+when it was created with a network key, and only a join key that carries the
+lock material can join it. It removes the control plane from the trust base for
+two things: **who is a member** and **what the policy is**.
+
+- **The network key never reaches the server.** The operator holds one ed25519
+  key in a file of their choosing. The server stores the public half and the
+  signed objects it was given; it has no code path that reads the private half,
+  and the key file is never in the data directory. Losing that file means the
+  network can no longer be changed; leaking it is equivalent to the operator
+  account being compromised.
+- **Membership is a signed chain.** Each join key carries an admission key and a
+  grant signed by the network key; the joining node signs a declaration with the
+  admission key and keeps only the signature. Every node verifies every peer's
+  chain against the pinned network key and ignores a peer whose chain is
+  missing, forged, expired or revoked. A compromised server can therefore add a
+  node only by submitting a chain it cannot forge.
+- **Names are signed, and a grant can fix them.** The declaration carries the
+  name the node is admitted under. `node:` selectors, a route's `via`, and an
+  ingress gateway and target all resolve against the signed name, never against
+  the map's name. A peer whose map name differs from its signed name is ignored,
+  and a map that renames the node itself is refused whole, so a compromised
+  server cannot redirect or widen access by renaming a member. A grant that
+  fixes a name removes the holder's choice: the joining node must sign that one
+  name, and a chain whose declaration signed another name is invalid. A grant
+  that fixes nothing still lets the holder choose, and a compromised server
+  working with such a holder can admit the holder under a name a selector,
+  route or ingress entry uses and hide the real member, though a name two
+  verified members signed resolves to nothing, so the stolen name stops working
+  the moment the real member is visible. Give nodes whose names appear in policy
+  a single-use join key whose grant fixes the name; write access-critical rules
+  with tags when that is not possible.
+- **Tags come from the grant, not the map.** A peer's tags are the ones its
+  signed grant carried. Flipping a tag in the map changes nothing.
+- **Policy is signed and versioned.** The server can carry a signed policy but
+  cannot write one. A node verifies the signature under its pinned key and
+  refuses any version below the highest it has accepted, so replaying an older,
+  wider policy fails. The version floor is persisted in the node's state
+  directory; a node running entirely in memory loses that protection, which is
+  why ephemeral locked nodes are weaker.
+- **Access decisions are local.** A locked node parses the verified policy and
+  computes the allow lists, routes and public ingress itself instead of using
+  the ones the server compiled. Before dialling, it requires that its own
+  computed allow list permits the port.
+- **Addresses are not part of the lock.** The Latchet IP stays
+  server-assigned and is not signed. Access control in a locked network never
+  relies on an IP: selectors match names and tags from signed objects, and the
+  dial gate uses the locally computed allow list. In the system-level access
+  mode the application sees the source IP the operating system and the server
+  produce, so that address is server-determined and must not be used for
+  authentication.
+
+A compromised server can still, by design:
+
+- **Deny service and hide nodes.** It can drop maps, refuse registrations, list
+  no peers, or point traffic at a relay it controls. No lock can prevent that.
+- **Observe metadata.** It still sees the inventory, addresses, endpoints,
+  published ports, relay tickets and the connection events nodes report.
+- **Substitute the relay list**, within the same limits as section 4.
+- **Delay a revocation.** Removing a node or revoking a key under a lock takes
+  full effect for every node when the operator applies a signed policy that
+  lists it (the admin tooling signs the server's pending revocation lists and
+  refuses anything else). Until then the server itself refuses to admit the
+  chain, but existing peers may still accept it.
+
+What a compromised server cannot do in a locked network: add a node without a
+network-key-signed grant, change a node's tags, rename a member to move a
+selector, route or ingress entry (without the help of a join key holder whose
+grant does not fix the name, as above), widen or replace the policy, or replay
+an older policy version. Delegation is not available in a locked network.
+
+## 11. The approval log
+
+The control plane records every successful policy apply in an append-only
+verifiable log in its data directory with a signed C2SP
+`tlog-checkpoint` after each entry. The checkpoint is signed with a separate
+ed25519 key (`audit.key`, mode 0600) that is not the server identity key. The
+operator exports the log with `latchet-server admin audit export --out DIR`; the
+`latchet` command verifies it offline with `latchet audit verify DIR --log-key HEX
+[--previous CHECKPOINT]` ([Verify an approval log](audit.md)).
+
+Each entry carries the policy version, the SHA-256 of the exact policy document,
+the approved proposal id, the apply time and the operating-system uid of the
+local admin client that ran the apply. It contains no keys, secrets, tickets or
+payload.
+
+What an auditor can conclude offline:
+
+- the exported entries hash to the signed tree head, so the export was not
+  edited after the control plane signed it;
+- with a checkpoint file the auditor kept from an earlier export, the earlier
+  tree head is a prefix of the later one (an RFC 6962 consistency proof), so
+  between the two exports the log only grew by appending;
+- the checkpoint was signed by the log key whose public half the operator gave
+  the auditor out of band.
+
+What an auditor cannot conclude:
+
+- **that every apply was logged.** A compromised control plane can withhold an
+  entry, stop appending, refuse to export, or refuse to start (all denial of
+  service). A gap where an operator observed policy version `n` while the log
+  stops at `n - 1` is detected only by comparing exported entries against the
+  applied policy versions and earlier checkpoints kept off-host.
+- **that a policy document was the approved one.** The log records a digest and
+  a version, not the document; the auditor matches them against the proposal the
+  operator approved.
+- **who approved.** The recorded operator is an operating-system uid on the
+  control host, not a person and not a signature by one.
+- **when.** The timestamps are the control plane's wall clock.
+
+The log key lives in the server data directory next to the state file and the
+proposals. Whoever can read that directory can forge entries and checkpoints, so
+the log protects against tampering from elsewhere (an edited export, a
+compromised node, a restored backup) and, with earlier checkpoints kept
+off-host, against a later rewrite on the server. It is not a defence against a
+compromised control host, and it does not replace the network lock: the log
+records what the server did, while the lock decides what a node accepts
+(section 10).
+
+## 12. Resolver configuration on the host
+
+With `--dns`, TUN mode points the host's name resolution at the in-network
+answerer for the names the network owns: the network suffix, the custom names an
+administrator added that this node can see, the host names of its routes, and the
+reverse zones of the overlay and mapped ranges.
+
+- **With a per-domain resolver**, the daemon connects the device to it with that
+  resolver's own commands: systemd-resolved (`resolvectl dns`, `domain` and
+  `dnssec <device> no`, and `resolvectl revert` on exit), NetworkManager in its dnsmasq
+  mode (`nmcli device modify`) or the dnsmasq of an
+  OpenWrt router (`uci add_list` and `del_list`). None of them touches
+  `/etc/resolv.conf`. The trust here is the host's own: a replaced command on
+  `PATH` runs with the daemon's privileges (that is already host compromise), and
+  the resolver itself decides what the configuration means. With systemd-resolved
+  and NetworkManager the configuration disappears with the device if the daemon
+  dies; the OpenWrt entries are removed by the next start of the daemon.
+- **Without one**, nothing is connected and only the hosts block names the peers.
+- **With `--dns=resolv-conf`**, where openresolv owns the resolver file, the
+  daemon adds an entry with `resolvconf -a` and removes it with `-d` on exit;
+  otherwise it writes a marked block into
+  `/etc/resolv.conf` that puts the answerer first and keeps the host's own name
+  servers after it, and restores the file byte for byte on exit; a symlinked
+  resolver file stays a symlink. This is not the default because the answerer then
+  sees every query of the machine, and a daemon that dies leaves every lookup
+  waiting for it first.
+
+In all cases, queries for the names the answerer owns are sent in plaintext to
+the answerer inside the node over the TUN path, so the host can read them like any
+other plaintext of an application that uses the TUN interface (section 7). A name
+under the network suffix that nobody owns is answered with "no such name" and never
+reaches the host's resolver, so a typo of a private DNS name does not leak to the public
+DNS. Names outside the answerer's domains keep using the host's resolver, which is
+outside Latchet's trust boundary: a hostile or misconfigured host resolver sees
+everything the host resolves, and Latchet does not change that.
+
+A custom name the node cannot see is not in its map and adds no routing domain, so
+the node resolves it through its own resolver like any other name. Which names a
+node sees is decided by the server's visibility rule, never by the node.
+
+With `--dns-listen`, the same answerer also answers on one local address for the
+containers of the host. Anything that can send a datagram to that address can ask
+for the node names, their Latchet IPs and the custom names of this node, and
+can open connections through the mapped addresses it gets as this node. The address
+is meant to be a bridge address that only the host's own containers reach; the
+option is off by default and refuses `0.0.0.0`.
+
+With `--local-proxy`, the node also listens on one loopback address for HTTP and
+SOCKS5, with no password, and for DNS. Any program of the machine can use it, and
+the listener refuses any address that is not loopback. The nodes the map shows, the
+custom names, every name under the network suffix, the host names and networks of
+the node's routes and the overlay range go through the network, and an exit route
+does not widen that. Every other destination is connected directly from this
+machine, which any local program could do without the proxy. Through the network it
+reaches nothing the node could not reach with `--tun`, and a policy that allows less
+on this node allows less through the proxy. A web page gains nothing from it: the
+browser sends the page's requests through the proxy only when the user set the
+proxy, and then they go where they would have gone without it. A plain request to
+the port is answered only for the documents it serves. Those carry names and
+networks only, and answer only when the `Host` header names the listener, so a name
+that an attacker points at the loopback address cannot read them. The node never
+changes the system's proxy or DNS setting.
+
+## 13. What this model does not cover
+
+- Malicious code inside the application that legitimately uses the SDK.
+- A compromised operating system, hypervisor or hardware of a node.
+- Compromise of the machine that runs the admin socket beyond its ability to
+  issue admin commands.
+- Physical access to a device.
+- Supply chain attacks on third-party dependencies.
+
+## 14. Server backups and cross-organization access
+
+A server backup bundle contains `server.key`, the policy, the approval log, and
+lock state in plaintext (written mode `0600`); restore verifies digests and the
+checkpoint before writing, though anyone who can read the bundle holds the
+server key. Out-of-band verification of the audit key fingerprint protects against
+a forged bundle.
+
+In [cross-organization authorization](spec/cross-org.md), trust rests on the
+offline customer (CAK) and vendor (VAK) keys pinned on the connector: control
+planes cannot create, widen, or renew authorizations, revocations travel via the
+customer's file channel, and the connector sees traffic and enforces expiry and
+revocations on its local clock.
+
+
+<!-- source: https://docs.latchet.dev/operator/install.md -->
+
+# Install a Latchet node
+
+Connect a Linux, macOS, or Windows host (x64 or ARM64) with a join key. Run the
+same command again to upgrade; the node keeps its identity and settings (see
+[Running the installer again](operator/install.md#running-the-installer-again)).
+
+## Linux and macOS
+
+```sh
+curl -fsSL https://get.latchet.dev | sh -s -- 'JOIN_KEY'
+```
+
+The installer puts `latchet` in `/usr/local/bin`, stores state in
+`/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
+on macOS). Check status with `root` or `sudo`:
+
+```sh
+sudo latchet status
+```
+
+Without systemd on Linux, the daemon runs in the background.
+
+Pass `--user` to install without root under `~/.local/bin`, with state in
+`~/.latchet`. The node starts when you log in: a systemd user service on Linux,
+a LaunchAgent on macOS. If Linux has no user systemd, the node runs in the
+background and does not start again after a reboot. The installer does not turn
+on lingering, so a user service stops when your last session ends.
+
+Pass `--tun` to turn on TUN (see [Userspace or TUN](operator/install.md#userspace-or-tun)). TUN
+needs root, so `--tun` always installs system-wide and cannot be combined with
+`--user`.
+
+Pass `--local-proxy` to also turn on the local HTTP proxy (see
+[Userspace or TUN](operator/install.md#userspace-or-tun)). The service starts with it, and it
+combines with every other option, `--user` and `--ephemeral` included. When the
+install finishes, run `eval "$(latchet local-proxy --env)"` to point the
+current shell at it. A node installed without the option can turn it on later
+with `latchet set local-proxy on`.
+
+Use `--name NAME` to set the node name, `--router` to let this node forward traffic for routes the policy allows,
+`--gateway` when serving public ingress on ports below 1024, or `--ephemeral`
+with an ephemeral join key to keep the identity in memory. Set `LATCHET_JOIN`
+and omit the key argument to keep the key out of shell arguments and history:
+
+```sh
+curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
+```
+
+## Running the installer again
+
+Run the same command again to upgrade. The node keeps its identity and its
+settings.
+
+`--tun`, `--local-proxy`, `--gateway` and `--router` turn on a setting of the
+node, saved in its state directory, the same as `latchet set tun on` and the
+others. Turn one off with `latchet set`, for example `latchet set local-proxy off`;
+see [Settings](reference/cli.md#settings). Passing one of them to a re-run
+turns that one on and leaves the rest alone.
+
+TUN and the gateway also need a permission of the service: the network
+administration capability for the device, and the right to listen on ports below
+1024. The installer grants it while the setting is on, and takes it away on the
+next run after `latchet set` turned the setting off. `latchet set tun on` on a node whose
+service lacks the permission fails, says so, and the node keeps running as it
+was; run the installer again with `--tun` instead.
+
+On Windows, `-Router` and `-LocalProxy` turn on the same settings.
+
+## Ports and forwards after a restart
+
+A port published with `latchet expose add` and a forward started with
+`latchet forward add` are saved in the node's state directory. When the service
+restarts, after a reboot or an upgrade, they come back without running the
+command again. `latchet expose del` and `latchet forward del` stop them and
+delete the saved entry. A node installed with `--ephemeral` saves nothing. Ports
+declared with `LATCHET_EXPOSE`, `LATCHET_FORWARD` or a config file are applied
+from the declaration at every start instead; see
+[Saved ports and forwards](reference/cli.md#saved-ports-and-forwards).
+
+## Userspace or TUN
+
+A node gives the programs on its machine access to the network in one of three ways:
+
+- **HTTP proxy** (`--local-proxy`): no root and no change to system settings. Programs that use proxy settings, such as browsers, `curl` and `git`, reach private DNS names through `127.0.0.1:7378`; all other traffic goes out directly. See [Use private DNS names from a browser, curl and git](operator/local-proxy.md).
+- **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
+- **TUN** (`--tun`): needs root. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included. Linux and macOS. See [TUN DNS integration](operator/node-networking.md#tun-dns-integration).
+
+Programs that use the SDK need none of these.
+
+## Windows
+
+In an Administrator PowerShell (5.1 or later); add `-Name NAME` to set the node
+name:
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
+```
+
+The installer places files under `%ProgramFiles%\Latchet` and registers a
+`Latchet` scheduled task running as SYSTEM at boot. Run `latchet status`,
+`latchet expose`, `latchet ping`, or `latchet down --logout` from an elevated
+PowerShell.
+
+Pass `-User` to install under `%LOCALAPPDATA%\Latchet` without Administrator
+rights, or `-Ephemeral` for a temporary in-memory node. In CI, set
+`LATCHET_JOIN` and omit `-Key`.
+
+Pass `-LocalProxy` to also turn on the local HTTP proxy. Afterwards, run
+`latchet local-proxy --env | Invoke-Expression` to point the current PowerShell
+at it; the installer prints the exact command, with the state folder.
+
+## Docker
+
+Set `LATCHET_JOIN` on first start using the official image
+`ghcr.io/latchet-dev/latchet:latest` (or pin a release tag). Keep the
+`/var/lib/latchet` volume across container replacements to preserve node
+identity.
+
+Declare exposed services, local forwards, and router consent through environment
+variables (`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`) or a mounted
+config file (`LATCHET_CONFIG`):
+
+~~~sh
+docker run -d --name latchet \
+    --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    -e LATCHET_JOIN \
+    -e LATCHET_NAME=web \
+    -e LATCHET_EXPOSE='8080 --target app:80' \
+    -v latchet-state:/var/lib/latchet \
+    ghcr.io/latchet-dev/latchet:latest
+~~~
+
+With Docker Compose, run Latchet as a sidecar sharing its network namespace
+(`network_mode: service:latchet`):
+
+~~~yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:latest
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+      LATCHET_NAME: web-sidecar
+      LATCHET_EXPOSE: "8080 --target 127.0.0.1:80"
+    volumes:
+      - latchet-state:/var/lib/latchet
+
+  app:
+    image: nginx:1.30.7-alpine
+    network_mode: service:latchet
+    depends_on:
+      latchet:
+        condition: service_healthy
+~~~
+
+For TUN mode, pass `/dev/net/tun`, `NET_ADMIN`, and `--tun`:
+
+~~~sh
+docker run -d --name latchet-tun -e LATCHET_JOIN \
+    --user 0 --device /dev/net/tun --cap-add NET_ADMIN \
+    -v latchet-tun-state:/var/lib/latchet ghcr.io/latchet-dev/latchet:latest \
+    up --state-dir /var/lib/latchet --tun
+~~~
+
+## Kubernetes
+
+See [Run a Latchet node in Kubernetes](operator/kubernetes.md).
+
+## Verify the download
+
+The installer verifies SHA-256 before unpacking. If `ssh-keygen` (OpenSSH 8.2
+or newer) is on `PATH`, it also verifies `SHA256SUMS.sig` with the embedded
+release keys. Without it, the installer says so and checks SHA-256 only. For
+manual checks, see [Verify a release](verify.md).
+
+## Uninstall
+
+Stops the node, removes its service, and deletes the binary and local state.
+
+### Linux
+
+System install (omit `sudo` if already root):
+
+```sh
+sudo latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true
+if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl disable --now latchet.service 2>/dev/null || true
+fi
+sudo rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d
+sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
+if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl daemon-reload 2>/dev/null || true
+fi
+```
+
+User install (`--user`):
+
+```sh
+"$HOME/.local/bin/latchet" down --logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now latchet.service 2>/dev/null || true
+fi
+rm -rf "$HOME/.config/systemd/user/latchet.service"
+rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
+```
+
+### macOS
+
+System install:
+
+```sh
+sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true
+sudo latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true
+sudo rm -rf /Library/LaunchDaemons/com.latchet.daemon.plist
+sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
+```
+
+User install (`--user`):
+
+```sh
+"$HOME/.local/bin/latchet" down --logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true
+rm -rf "$HOME/Library/LaunchAgents/com.latchet.agent.plist"
+rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
+```
+
+### Windows
+
+System install (Administrator PowerShell):
+
+```powershell
+Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue
+Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
+```
+
+User install (`-User`):
+
+```powershell
+if (Test-Path "$env:LOCALAPPDATA\Latchet\latchet.exe") {
+    & "$env:LOCALAPPDATA\Latchet\latchet.exe" down --logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+}
+Get-Process -Name latchet -ErrorAction SilentlyContinue |
+    Where-Object Path -EQ "$env:LOCALAPPDATA\Latchet\latchet.exe" |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
+```
+
+### What is deleted and what is kept
+
+* **Deleted:** the `latchet` binary, systemd unit / launchd plist / LaunchAgent /
+  Windows scheduled task, local state directory (`node.key`, `state.json`, daemon
+  socket, logs), and `/etc/latchet`.
+* **Kept:** application code and data, other services, and the node record on
+  the control plane (remove it with `latchet-server admin node remove NAME`).
+
+
+<!-- source: https://docs.latchet.dev/operator/kubernetes.md -->
+
+# Run a Latchet node in Kubernetes
+
+Run a Latchet node in your cluster without root privileges, a virtual network
+device, or `NET_ADMIN`. Configure it through Helm values or a `ConfigMap`.
+
+## Install with Helm (recommended)
+
+```sh
+helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace
+printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join \
+  --from-file=LATCHET_JOIN=/dev/stdin
+```
+
+Add `--version <version>` to pin a specific chart release. Reading
+`LATCHET_JOIN` from standard input keeps the key out of shell history and
+process arguments. To declare exposed services or the router role, put them in
+`values.yaml` and apply it with `-f`:
+
+```yaml
+config:
+  router: true
+  expose:
+    - "8080 --target web.shop.svc.cluster.local:80"
+```
+
+```sh
+helm upgrade --install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace -f values.yaml
+```
+
+## Install with the standalone manifest
+
+```sh
+kubectl apply -f https://get.latchet.dev/k8s.yaml
+printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join \
+  --from-file=LATCHET_JOIN=/dev/stdin
+```
+
+The pod starts at once. Until the `latchet-join` Secret exists, it logs what is
+missing (`kubectl -n latchet logs latchet-0`) and waits. A minute or two after
+you create the Secret, the node joins.
+
+The node keeps its identity in the `100 Mi` volume. If the pod is deleted or
+moved, it comes back as the same node, and the `latchet-join` Secret can be
+deleted after first registration.
+
+For an air-gapped cluster or a private registry mirror, override
+`image.repository` / `image.tag` in Helm values (or the `image:` field in
+`k8s.yaml`).
+
+## Expose services and router role
+
+Edit the `latchet-config` `ConfigMap` (or run `helm upgrade`) to declare exposed
+cluster services, local forwards, or router consent:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: latchet-config
+  namespace: latchet
+data:
+  node.conf: |
+    expose 8080 --target web.shop.svc.cluster.local:80
+    expose 5353 --udp --target 10.43.0.10:53
+    router on
+```
+
+`--target` accepts a Kubernetes Service DNS name and port. The node resolves the
+name on every new TCP connection so Service IP changes keep working.
+
+Editing the `ConfigMap` takes effect automatically without restarting the pod;
+syntax errors are logged and ignored while active ports stay up.
+
+Other nodes reach an exposed port at `NODE_NAME.latchet.internal:8080` once the
+network policy allows them.
+
+## Optional: store state in a Kubernetes Secret (Deployment mode)
+
+If your cluster has no `StorageClass` or you prefer a `Deployment` without a
+PVC, set `state.mode=secret`:
+
+```sh
+helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace \
+  --set state.mode=secret
+```
+
+In Secret mode:
+
+* The workload is a `Deployment` (`strategy: Recreate`) with an in-memory
+  `emptyDir` for `/var/lib/latchet`.
+* The chart creates a `Secret` (`latchet-state`) and a `Role` scoped via
+  `resourceNames: [latchet-state]` with verbs `[get, patch]`.
+* On pod restart or rescheduling, the new pod pulls its identity (`node.key`,
+  `state.json`, `node-config.json`) from that Secret and rejoins as the same
+  node.
+
+## Readiness and liveness
+
+* **Liveness** (`latchet --state-dir /var/lib/latchet/node status --live`):
+  exits `0` while the daemon responds and is not failed or stopped (including
+  while waiting for the initial `latchet-join` Secret).
+* **Readiness** (`latchet --state-dir /var/lib/latchet/node status --ready`):
+  exits `0` only after the node is `registered` and holds a network map.
+
+Check status with `kubectl`:
+
+```sh
+kubectl -n latchet get pods
+kubectl -n latchet logs -l app.kubernetes.io/name=latchet
+```
+
+
+<!-- source: https://docs.latchet.dev/operator/server.md -->
+
+# Operating the control server
+
+## Run a server
+
+The control server is `latchet-server`; the relay that carries traffic when
+two nodes cannot reach each other directly is built into it, or runs on its own
+as `latchet-relay`. Both are in the
+[`latchet-dev/latchet-server`](https://github.com/latchet-dev/latchet-server)
+repository. Use the container images `ghcr.io/latchet-dev/latchet-server` and
+`ghcr.io/latchet-dev/latchet-relay` (tagged with the release), or build them
+from that repository:
+
+```sh
+cargo build --release -p latchet-server -p latchet-relay
+```
+
+Create the network once, on a host that nodes can reach, then run the server:
+
+```sh
+latchet-server --data /var/lib/latchet init --advertise net.example.com
+latchet-server --data /var/lib/latchet run
+```
+
+`init` prints the server key and a first join key (`--json` prints them as
+JSON). `--advertise` is the name or address written into join keys; repeat it
+for a standby (see [Running a standby control plane](reference/cold-standby.md)).
+Open TCP 7300 for the control channel and UDP and TCP 7301 for the built-in
+relay. Run `run` under systemd or another supervisor.
+
+Make a join key for each node or group of nodes and install the nodes with it
+([Install a Latchet node](operator/install.md)):
+
+```sh
+latchet-server --data /var/lib/latchet admin key create --tags web
+```
+
+The administration commands use a local socket in the data directory, so they
+run on the server host, as the user that owns the directory.
+
+With Docker Compose, `packaging/docker/compose.yml` runs the server and a
+standalone relay (the relay on the host network). Create the network without the built-in
+relay first, then start both, then register the relay with the `relay-key` line
+it prints:
+
+```sh
+docker compose -f packaging/docker/compose.yml run --rm server \
+    --data /data init --no-relay --advertise net.example.com
+docker compose -f packaging/docker/compose.yml up -d server
+LATCHET_SERVER_KEY=<server key from init> \
+    docker compose -f packaging/docker/compose.yml up -d relay
+docker compose -f packaging/docker/compose.yml exec server latchet-server \
+    --data /data admin relay add main "$RELAY_KEY" \
+    --udp net.example.com:7301 --tcp net.example.com:7301
+```
+
+[Operating a relay](operator/relay.md) covers relays behind NAT, standalone relays and
+moving a relay.
+
+## Open-file limit
+
+The default open-file limit of 1024 caps a network at roughly 900 concurrent
+nodes; additional connections fail to accept and nodes keep retrying. Raise
+`NOFILE` (for example `LimitNOFILE=65535` in systemd or `ulimit -n 65535`)
+before running a larger network.
+
+## Download and documentation addresses
+
+When a node's release does not match the server's, the error tells the node
+where to install the release from and where the steps are. By default those are
+the public download and documentation sites. A server whose release is not on
+the public site, for example one you build yourself, names its own:
+
+```sh
+latchet-server run --download-url https://get.example.com --docs-url https://docs.example.com
+```
+
+The same values can come from `LATCHET_DOWNLOAD_URL` and `LATCHET_DOCS_URL`.
+Each has to be an `http` or `https` address.
+
+## Data directory
+
+The server owns a data directory (mode `0700`) with these files:
+
+| File | Content | Permissions |
+|---|---|---|
+| `server.key` | 64 lowercase hex characters of the server Ed25519 seed and one `\n` | `0600` |
+| `server.key.next` | Announced next server key and switch time, present while a rotation is scheduled | `0600` |
+| `server.json` | Control-plane state JSON | `0600` |
+| `policy.json` | Active policy document JSON | `0600` |
+| `audit.key` | PKCS#8 Ed25519 key that signs approval log checkpoints | `0600` |
+| `audit-leaves.bin` | Approval log entries, appended in order | `0600` |
+| `audit-checkpoint.txt` | Latest signed checkpoint of the approval log | `0600` |
+| `server.lock` | Exclusive lock held by the running server | `0600` |
+| `admin.sock` | Local administration Unix socket | `0600` |
+
+The server refuses to start if `policy.json` does not match its recorded digest
+in `server.json`. Change policy only through the proposal and approval commands
+(see [Policy guide](reference/policy-guide.md)).
+
+## Backup and restore
+
+Create a consistent snapshot over the local administration socket:
+
+```sh
+latchet-server --data /var/lib/latchet admin backup --out backup.json
+```
+
+The bundle (mode `0600`) contains `server.json`, `policy.json`, `server.key`,
+the approval log (`audit.key`, `audit-leaves.bin`, `audit-checkpoint.txt`), and
+`server.key.next` when present. Protect it like `server.key`: anyone who can
+read it can operate as the control plane for the network.
+
+Restore a data directory with the server stopped:
+
+```sh
+latchet-server restore --from backup.json --data /var/lib/latchet
+```
+
+Pass `--force` to overwrite a non-empty directory. For cold-standby failover,
+see [Running a standby control plane](reference/cold-standby.md).
+
+## Exporting connection events
+
+Nodes report observed connection attempts (kept in aggregated form for up to
+7 days). Export those summaries over the local administration socket:
+
+```sh
+latchet-server --data /var/lib/latchet admin events export --out events.jsonl [--since UNIX_SECS]
+```
+
+Each line is one JSON object written with mode `0600`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `source` | string | Reporting node ID (64 lowercase hex characters) |
+| `destination` | string | Destination node ID (64 lowercase hex characters) |
+| `proto` | string | `tcp` or `udp` |
+| `port` | integer | Destination port |
+| `result` | string | `allowed`, `denied`, or `not_published` |
+| `count` | integer | Attempts with this shape |
+| `last_ts` | integer | UNIX seconds of the most recent attempt |
+
+Only summaries with `last_ts >= since` are written (`since` defaults to `0`).
+Events are self-reported by nodes for observation and policy drafting, not
+authoritative audit records.
+
+
+<!-- source: https://docs.latchet.dev/operator/relay.md -->
+
+# Operating a relay
+
+## Running a relay behind cloud NAT
+
+When a cloud provider maps a public IPv4 address to a private address on the VM,
+bind to the private address and advertise the public address or a hostname with
+an IPv4 DNS record pointing to it. Allow inbound TCP 7300 for the control
+channel and UDP and TCP 7301 for the relay in the cloud firewall.
+
+For an embedded relay:
+
+```sh
+latchet-server --data /var/lib/latchet init \
+  --listen 10.0.0.10:7300 --advertise relay.example.net \
+  --relay 10.0.0.10:7301 --relay-advertise relay.example.net:7301
+latchet-server --data /var/lib/latchet run
+```
+
+For an existing embedded relay, set `--relay-advertise` to the public relay
+address in the server's service definition and restart the server.
+
+For a standalone relay, start it with the control server's public key:
+
+```sh
+latchet-relay run --server-key "$SERVER_PUBLIC_KEY" \
+  --listen 10.0.0.10:7301 --advertise relay.example.net:7301
+```
+
+In Docker, run `latchet-relay` with `network_mode: host` (not bridge port
+mapping) and mount a persistent volume for `relay.key`.
+
+Register the key and addresses from the `relay-key`, `relay-udp`, and
+`relay-tcp` startup lines on the control server:
+
+```sh
+latchet-server --data /var/lib/latchet admin relay add cloud "$RELAY_PUBLIC_KEY" \
+  --udp relay.example.net:7301 --tcp relay.example.net:7301
+```
+
+## Replacing or moving a relay
+
+Do not copy `relay.key` from an old machine to a new one. Keep each relay host
+bound to a key generated locally and rotate through the control plane:
+
+1. Start the new relay on the destination host so it creates a fresh key and
+   prints its `relay-key` and advertised endpoints.
+2. Register the new relay on the control server under a distinct ID:
+
+   ```sh
+   latchet-server --data /var/lib/latchet admin relay add cloud-2 "$NEW_RELAY_KEY" \
+     --udp relay2.example.net:7301 --tcp relay2.example.net:7301
+   ```
+
+3. Wait for connected nodes to receive the updated network map and switch
+   traffic onto the new relay.
+4. Decommission the old relay and remove its entry from the control server:
+
+   ```sh
+   latchet-server --data /var/lib/latchet admin relay remove cloud
+   ```
+
+Use `--replace` when updating addresses on an existing relay host whose key did
+not change.
+
+## Trusted server keys and pools
+
+* Pass up to four `--server-key <64-hex>` flags on a standalone relay (for
+  example during control-server key rotation).
+* An embedded relay follows the control server's key rotation automatically.
+* Pass `--pool NAME` (1 to 32 characters from `a-z`, `0-9`, `-`) to restrict a
+  standalone relay to tickets issued for that pool.
+
+## Local statistics socket
+
+Pass `--stats-socket PATH` to expose a local read-only Unix domain socket
+(mode `0600`). Connecting to the socket returns one compact JSON line containing
+aggregate counters per `network` (22-char network ID), neighbor `links`
+(`rtt_p50_us`, `rtt_p95_us`, `jitter_us`, probe and byte counts), `demand`, and
+optional `multihop` counters — never node IDs, addresses, tickets, or payload
+bytes:
+
+```json
+{"version":1,"relay":"0404040404040404040404040404040404040404040404040404040404040404","timestamp_unix":1760000000,"networks":[{"network":"EREREREREREREREREREREQ","rx_bytes":2400,"tx_bytes":2400,"rx_packets":2,"tx_packets":2}],"links":[{"peer":"0505050505050505050505050505050505050505050505050505050505050505","rtt_p50_us":12000,"rtt_p95_us":15000,"jitter_us":500,"probes_sent":60,"probes_lost":1,"bytes":65536,"packets":64}],"demand":[{"peer":"0505050505050505050505050505050505050505050505050505050505050505","service_class":"interactive","bytes":4096}]}
+```

@@ -1,0 +1,373 @@
+//! The command line contract without a control plane.
+//!
+//! These run the real binary against an empty state directory: the JSON error
+//! shape, the "no daemon" code and the doctor classification that needs no
+//! network.
+
+mod support;
+
+use std::process::Command;
+
+use serde_json::Value;
+
+/// Runs the binary and returns its exit code, standard output and standard error.
+fn run(arguments: &[&str]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .args(arguments)
+        .output()
+        .expect("run the latchet binary");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn version_outputs_product_version_and_commit_in_text_and_json() {
+    let (code, stdout, stderr) = run(&["--version"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        format!("latchet {}", latchet_proto::naming::VERSION_WITH_COMMIT)
+    );
+
+    for args in [["--version", "--json"], ["--json", "--version"]] {
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(code, 0, "{args:?} stderr: {stderr}");
+        let value: Value = serde_json::from_str(stdout.trim()).expect("version JSON object");
+        assert_eq!(value["version"], latchet_proto::naming::PRODUCT_VERSION);
+        assert_eq!(value["commit"], latchet_proto::naming::BUILD_COMMIT);
+    }
+}
+
+#[test]
+fn a_command_without_a_daemon_reports_not_running_in_json() {
+    let directory = support::TempDir::new("errors");
+    let (code, stdout, _stderr) = run(&[
+        "status",
+        "--json",
+        "--state-dir",
+        directory.path().to_str().expect("path"),
+    ]);
+    assert_eq!(code, 1);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("the output is one JSON object");
+    assert_eq!(error["code"], "not_running");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "the error has a message"
+    );
+    assert!(
+        error["hint"].as_str().is_some_and(|text| !text.is_empty()),
+        "the error has a hint"
+    );
+}
+
+#[test]
+fn an_error_points_to_its_troubleshooting_section_in_text_and_json() {
+    let directory = support::TempDir::new("errors-docs");
+    let path = directory.path().to_str().expect("path").to_owned();
+    let expected = format!(
+        "{}/troubleshooting#not_running",
+        latchet_proto::naming::docs_base()
+    );
+
+    let (code, _stdout, stderr) = run(&["status", "--state-dir", &path]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == format!("docs: {expected}")),
+        "stderr: {stderr}"
+    );
+
+    let (code, stdout, _stderr) = run(&["status", "--json", "--state-dir", &path]);
+    assert_eq!(code, 1);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one JSON object");
+    assert_eq!(error["docs_url"], expected);
+}
+
+#[test]
+fn every_command_without_a_daemon_reports_not_running() {
+    let directory = support::TempDir::new("errors-all");
+    let path = directory.path().to_str().expect("path").to_owned();
+    for arguments in [
+        vec!["peers", "--json", "--state-dir", &path],
+        vec!["services", "--json", "--state-dir", &path],
+        vec!["proxy", "--json", "--state-dir", &path],
+        vec!["ping", "db", "--json", "--state-dir", &path],
+        vec!["down", "--json", "--state-dir", &path],
+        vec!["events", "--json", "--state-dir", &path],
+        vec!["expose", "add", "8000", "--json", "--state-dir", &path],
+        vec!["expose", "--json", "--state-dir", &path],
+        vec![
+            "forward",
+            "add",
+            "15432",
+            "db:5432",
+            "--json",
+            "--state-dir",
+            &path,
+        ],
+    ] {
+        let (code, stdout, _stderr) = run(&arguments);
+        assert_eq!(code, 1, "{arguments:?}");
+        let error: Value =
+            serde_json::from_str(stdout.trim()).expect("{arguments:?} prints one JSON object");
+        assert_eq!(error["code"], "not_running", "{arguments:?}");
+    }
+}
+
+#[test]
+fn a_malformed_join_token_is_reported_by_the_doctor() {
+    let directory = support::TempDir::new("doctor-token");
+    let (code, stdout, _stderr) = run(&[
+        "doctor",
+        "--json",
+        "--state-dir",
+        directory.path().to_str().expect("path"),
+        "--join",
+        "not-a-join-token",
+    ]);
+    assert_eq!(code, 1);
+    let report: Value = serde_json::from_str(stdout.trim()).expect("one JSON report");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["mode"], "standalone");
+    let checks = report["checks"].as_array().expect("checks");
+    let token = checks
+        .iter()
+        .find(|check| check["name"] == "token")
+        .expect("a token check");
+    assert_eq!(token["verdict"], "fail");
+    assert_eq!(token["code"], "invalid_join_token");
+    assert!(
+        token["hint"]
+            .as_str()
+            .is_some_and(|text| text.contains("latchet1.") && text.contains("latchet1_")),
+        "the token check hint should name both full and short join key prefixes: {:?}",
+        token["hint"]
+    );
+}
+
+#[test]
+fn down_logout_without_saved_registration_outputs_json() {
+    let directory = support::TempDir::new("down-logout-empty");
+    let (code, stdout, stderr) = run(&[
+        "down",
+        "--logout",
+        "--json",
+        "--state-dir",
+        directory.path().to_str().expect("path"),
+    ]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let value: Value = serde_json::from_str(stdout.trim()).expect("one JSON object");
+    assert_eq!(value["stopped"], true);
+    assert_eq!(value["logged_out"], false);
+}
+
+#[test]
+fn the_doctor_without_a_token_explains_that_one_is_needed() {
+    let directory = support::TempDir::new("doctor-missing");
+    let (code, stdout, _stderr) = run(&[
+        "doctor",
+        "--json",
+        "--state-dir",
+        directory.path().to_str().expect("path"),
+    ]);
+    assert_eq!(code, 1);
+    let report: Value = serde_json::from_str(stdout.trim()).expect("one JSON report");
+    let checks = report["checks"].as_array().expect("checks");
+    let token = checks
+        .iter()
+        .find(|check| check["name"] == "token")
+        .expect("a token check");
+    assert_eq!(token["code"], "join_secret_required");
+}
+
+#[test]
+fn a_bad_connect_target_is_an_argument_error() {
+    let directory = support::TempDir::new("doctor-connect");
+    let (code, stdout, _stderr) = run(&[
+        "doctor",
+        "--json",
+        "--state-dir",
+        directory.path().to_str().expect("path"),
+        "--connect",
+        "db",
+    ]);
+    assert_eq!(code, 1);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one JSON error");
+    assert_eq!(error["code"], "invalid_argument");
+}
+
+#[test]
+fn set_without_a_daemon_saves_the_setting_for_the_next_start() {
+    let directory = support::TempDir::new("set-saved");
+    let path = directory.path().to_str().expect("path").to_owned();
+    let (code, stdout, _stderr) = run(&["set", "tun", "on", "--json", "--state-dir", &path]);
+    assert_eq!(code, 0, "{stdout}");
+    let settings: Value = serde_json::from_str(stdout.trim()).expect("one JSON object");
+    assert_eq!(settings["tun"], true);
+    let (code, _stdout, _stderr) =
+        run(&["set", "local-proxy", "127.0.0.1:7400", "--state-dir", &path]);
+    assert_eq!(code, 0);
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(directory.path().join("node-config.json")).expect("saved file"),
+    )
+    .expect("JSON");
+    assert_eq!(saved["tun"], true);
+    assert_eq!(saved["local_proxy"], "127.0.0.1:7400");
+    let (code, stdout, _stderr) = run(&["set", "tun", "maybe", "--json", "--state-dir", &path]);
+    assert_eq!(code, 1);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one JSON error");
+    assert_eq!(error["code"], "invalid_argument");
+}
+
+#[test]
+fn a_bad_forward_target_is_an_argument_error() {
+    let directory = support::TempDir::new("forward-target");
+    let (code, stdout, _stderr) = run(&[
+        "forward",
+        "add",
+        "15432",
+        "db-without-a-port",
+        "--json",
+        "--state-dir",
+        directory.path().to_str().expect("path"),
+    ]);
+    assert_eq!(code, 1);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one JSON error");
+    assert_eq!(error["code"], "invalid_argument");
+}
+
+#[test]
+fn human_errors_go_to_standard_error() {
+    let directory = support::TempDir::new("errors-human");
+    let (_code, stdout, stderr) = run(&[
+        "status",
+        "--state-dir",
+        directory.path().to_str().expect("path"),
+    ]);
+    assert!(stdout.is_empty(), "human errors do not use stdout");
+    assert!(stderr.contains("error:"));
+    assert!(stderr.contains("hint:"));
+}
+
+#[test]
+fn latchet_state_dir_env_is_honored_without_fallback() {
+    let directory = support::TempDir::new("env-state-dir");
+    let output = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .args(["status", "--json"])
+        .env("LATCHET_STATE_DIR", directory.path())
+        .output()
+        .expect("run latchet with LATCHET_STATE_DIR");
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one JSON object");
+    assert_eq!(error["code"], "not_running");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|text| text.contains(&directory.path().display().to_string())),
+        "expected message to name LATCHET_STATE_DIR path, got: {error}"
+    );
+}
+
+#[test]
+fn standalone_doctor_flags_temporary_node_in_human_json_and_report() {
+    let directory = support::TempDir::new("doctor-temp-notice");
+    let dir = directory.path().to_str().expect("path");
+
+    // JSON mode carries temporary_node: true and notice.
+    let (code, stdout, _stderr) = run(&["doctor", "--json", "--state-dir", dir]);
+    assert_eq!(code, 1);
+    let report: Value = serde_json::from_str(stdout.trim()).expect("one JSON report");
+    assert_eq!(report["mode"], "standalone");
+    assert_eq!(report["temporary_node"], true);
+    assert!(
+        report["notice"]
+            .as_str()
+            .is_some_and(|text| text.contains("temporary throwaway node")),
+        "expected temporary-node notice in JSON report: {report}"
+    );
+
+    // Human mode prints the Note line before checks.
+    let (code, stdout, _stderr) = run(&["doctor", "--state-dir", dir]);
+    assert_eq!(code, 1);
+    let first_line = stdout.lines().next().unwrap_or("");
+    assert!(
+        first_line.starts_with("Note:") && first_line.contains("temporary throwaway node"),
+        "expected leading Note line in human doctor output, got: {stdout}"
+    );
+
+    // --report JSON file also carries temporary_node and notice.
+    let report_file = directory.path().join("diag.json");
+    let (code, stdout, _stderr) = run(&[
+        "doctor",
+        "--state-dir",
+        dir,
+        "--report",
+        report_file.to_str().expect("report path"),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("Note:")),
+        "expected leading Note line in human --report output, got: {stdout}"
+    );
+    let saved: Value = serde_json::from_str(
+        &std::fs::read_to_string(&report_file).expect("read diagnostic report"),
+    )
+    .expect("valid JSON diagnostic report");
+    assert_eq!(saved["mode"], "standalone");
+    assert_eq!(saved["temporary_node"], true);
+    assert!(
+        saved["notice"]
+            .as_str()
+            .is_some_and(|text| text.contains("temporary throwaway node")),
+        "expected temporary-node notice in saved diagnostic report: {saved}"
+    );
+}
+
+#[test]
+fn malformed_declarative_config_fails_startup_with_line_number() {
+    let directory = support::TempDir::new("bad-declarative-config");
+    let config_file = directory.path().join("node.conf");
+    std::fs::write(&config_file, "expose 8080\nnotadirective 123\n").expect("write config");
+    let (code, stdout, _stderr) = run(&[
+        "up",
+        "--json",
+        "--state-dir",
+        directory.path().to_str().expect("state dir"),
+        "--config",
+        config_file.to_str().expect("config path"),
+    ]);
+    assert_eq!(code, 1);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one JSON error");
+    assert_eq!(error["code"], "invalid_argument");
+    assert!(
+        error["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("node.conf:2") && msg.contains("notadirective")),
+        "expected line number and directive in startup error: {error}"
+    );
+}
+
+#[test]
+fn status_live_and_ready_fail_when_daemon_not_running() {
+    let directory = support::TempDir::new("probe-not-running");
+    let dir = directory.path().to_str().expect("path");
+    for flag in ["--live", "--ready"] {
+        let (code, stdout, _stderr) = run(&["status", flag, "--json", "--state-dir", dir]);
+        assert_eq!(
+            code, 1,
+            "status {flag} must fail when daemon is not running"
+        );
+        let error: Value = serde_json::from_str(stdout.trim()).expect("one JSON error");
+        assert_eq!(error["code"], "not_running");
+    }
+}

@@ -1,0 +1,79 @@
+# Protocol version
+
+Every node, control plane and relay speaks exactly one wire protocol version.
+This document is version **1**. Two sides of different versions do not talk to
+each other: the control plane rejects the node at `register` with an error that
+says which side to upgrade to which release.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Transport negotiation
+
+| Transport | ALPN | Without it |
+|---|---|---|
+| Control channel ([Control channel](control.md)) | `latchet-ctl/1` | The server closes the connection after the TLS handshake; the node fails with `version_unsupported` |
+| Relay TCP fallback ([Relay](relay.md)) | `latchet-relay/1` | The relay closes the connection after the TLS handshake |
+| Peer session ([Peer sessions (QUIC)](session.md)) | `latchet/1` | The handshake fails |
+
+Rules:
+
+* Each side offers exactly the ALPN of its transport. A client that offers only
+  other names is rejected by TLS.
+* TLS completes when a client offers no ALPN at all; the server then closes the
+  connection without sending a frame, and a client whose server selected no
+  ALPN closes it without sending a frame.
+* The ALPN names identify the framing, not the protocol version, so they stay
+  the same in every protocol version.
+
+## 2. Version check
+
+The control plane checks the version in `register`, the first request on every
+control connection ([Control channel](control.md) section 5):
+
+* `register.params.protocol` carries the client's version.
+* The server reads `protocol` and `version` before it applies the strict
+  parameter schema, because a client of another version may send members this
+  version does not know.
+* Unless `protocol` equals the server's version, the server answers
+  `version_unsupported` and closes the connection.
+* `message` names both releases and their protocol versions. The control
+  plane's release carries its build (`Latchet 0.1.0 (build 1a2b3c4d,
+  protocol 1)`) so that two builds of one version can be told apart. `hint`
+  names the side to upgrade, the release to upgrade it to, and where the steps
+  are; for a node it also gives the install command:
+
+| Situation | `hint` |
+|---|---|
+| The node's version is higher | `The control plane needs Latchet <node release> to work with this node. If you run the control plane yourself, see <docs>/operator/server for the steps.` |
+| The node's version is lower, or `protocol` is missing or not an integer | `Upgrade this node to Latchet <server release>, the release the control plane runs. See <docs>/operator/install for the steps, or run: curl -fsSL <download> \| sh -s -- --version <server release>` |
+
+`<docs>` and `<download>` are the documentation and download sites the control
+plane is configured with (public ones by default), so a self-hosted control plane
+sends its nodes to its own sites.
+
+The node's `version` string is repeated only when it is 1 to 64 printable ASCII
+characters (`0x21..0x7E`); otherwise the message says `an unknown Latchet
+release`.
+
+The following stay the same in every protocol version, so that two sides of
+different versions always reach this answer: TLS 1.3 with the ALPN of section 1,
+the frame format, the request and error response envelopes ([Control
+channel](control.md) sections 2 and 3), the `register` method name, its
+`protocol` and `version` members, and the `version_unsupported` code.
+
+## 3. Relays and peers
+
+Relays and peers do not exchange a protocol version. A relay serves the nodes
+of the network whose control plane issued their tickets, and every node in a
+network passed the same control plane's version check, so the nodes of one
+network speak one version. Operators upgrade the relays of a network together
+with its control plane.
+
+## 4. Optional content
+
+The wire protocol has no capability negotiation. Every member and method in
+this specification is part of version 1, and every implementation of version 1
+implements all of them. Members marked optional are omitted when they have no
+value (for example `names` when no custom name is visible to the receiver), not
+because the receiver might not understand them.

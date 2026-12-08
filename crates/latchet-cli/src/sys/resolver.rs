@@ -1,0 +1,1184 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Latchet contributors
+
+//! Per-domain resolver configuration: systemd-resolved, NetworkManager,
+//! openresolv, the dnsmasq of an OpenWrt router and the resolver files of
+//! macOS.
+//!
+//! The first section is systemd-resolved. On a machine that runs it, `/etc/resolv.conf` belongs to it: a
+//! managed block would either be overwritten by resolved or freeze the
+//! machine's own name servers when the block is restored. systemd-resolved has
+//! per-link configuration for exactly this case:
+//!
+//! ```text
+//! resolvectl dns <device> <reserved address>
+//! resolvectl domain <device> ~<domain>... <search domain>...
+//! resolvectl dnssec <device> no
+//! resolvectl revert <device>
+//! ```
+//!
+//! The routing domains (the `~` prefix) send only the names under those
+//! suffixes to the device, so the machine keeps using its own resolver for
+//! everything else. This module drives those commands through the same
+//! [CommandRunner] the route code uses, so no part of the daemon needs to know
+//! how the resolver is configured, and tests can record the commands.
+
+use std::env;
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use latchet_tun::dns::Domains;
+
+use crate::tun::CommandRunner;
+
+/// The directory systemd-resolved publishes while it runs.
+pub const RESOLVED_RUN_DIR: &str = "/run/systemd/resolve";
+
+/// One TUN device's configuration inside systemd-resolved.
+pub struct ResolvedLink {
+    resolvectl: PathBuf,
+    device: String,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl std::fmt::Debug for ResolvedLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedLink")
+            .field("resolvectl", &self.resolvectl)
+            .field("device", &self.device)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResolvedLink {
+    /// The per-link resolver for `device`, when systemd-resolved is running.
+    ///
+    /// The check is the one the plan names: the resolved runtime directory
+    /// exists and `resolvectl` is an executable on `PATH`. Nothing else is
+    /// probed and no D-Bus library is linked; `resolvectl` is the interface.
+    pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<Self> {
+        let program = find_executable("resolvectl")?;
+        Self::detect_with(Path::new(RESOLVED_RUN_DIR), &program, device, runner)
+    }
+
+    /// Detection with explicit paths, so a test can build both outcomes.
+    pub fn detect_with(
+        run_dir: &Path,
+        program: &Path,
+        device: &str,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Option<Self> {
+        if !run_dir.is_dir() || !is_executable(program) {
+            return None;
+        }
+        Some(Self {
+            resolvectl: program.to_path_buf(),
+            device: device.to_owned(),
+            runner,
+        })
+    }
+
+    /// A link configuration that runs `program` for `device`.
+    pub fn new(
+        program: impl Into<PathBuf>,
+        device: impl Into<String>,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Self {
+        Self {
+            resolvectl: program.into(),
+            device: device.into(),
+            runner,
+        }
+    }
+
+    /// The device this configuration belongs to.
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// Points the device at the answerer and routes the domains to it.
+    ///
+    /// Every domain is a routing domain (`~`), and the search domains are listed
+    /// once more without the mark so that a single label such as `db` is
+    /// searched under them. The device is told not to validate DNSSEC: the
+    /// private names carry no signatures, and a resolver that validates would
+    /// treat every answer for them as forged. All commands are idempotent; a
+    /// network map update calls this again with the new list, which replaces the
+    /// previous domains.
+    pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
+        self.run(&[
+            String::from("dns"),
+            self.device.clone(),
+            resolver.to_string(),
+        ])?;
+        let mut list: Vec<String> = Vec::with_capacity(domains.route.len() + domains.search.len());
+        for domain in &domains.route {
+            if crate::tun::valid_host_name(domain) {
+                let routed = format!("~{domain}");
+                if !list.contains(&routed) {
+                    list.push(routed);
+                }
+            }
+        }
+        for domain in &domains.search {
+            if crate::tun::valid_host_name(domain) && !list.contains(domain) {
+                list.push(domain.clone());
+            }
+        }
+        let mut args = vec![String::from("domain"), self.device.clone()];
+        if list.is_empty() {
+            // An empty domain list resets the split DNS configuration; without
+            // it the device would keep routing domains from a previous map.
+            args.push(String::new());
+        } else {
+            args.extend(list);
+        }
+        self.run(&args)?;
+        self.run(&[
+            String::from("dnssec"),
+            self.device.clone(),
+            String::from("no"),
+        ])?;
+        Ok(true)
+    }
+
+    /// Restores the device to the resolver configuration it had before.
+    pub fn revert(&self) -> io::Result<()> {
+        self.run(&[String::from("revert"), self.device.clone()])
+    }
+
+    fn run(&self, args: &[String]) -> io::Result<()> {
+        let program = self.resolvectl.to_string_lossy();
+        let output = self.runner.run(program.as_ref(), args)?;
+        if output.success {
+            return Ok(());
+        }
+        let action = args.first().map(String::as_str).unwrap_or("resolvectl");
+        Err(io::Error::other(format!(
+            "resolvectl {action} failed: {}",
+            output.stderr.trim()
+        )))
+    }
+}
+
+/// Picks the first connection the machine offers, in the fixed order.
+pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<crate::tun::Resolver> {
+    use crate::tun::Resolver;
+    if cfg!(target_os = "macos") {
+        return Some(Resolver::Directory(ResolverDir::new(MACOS_RESOLVER_DIR)));
+    }
+    if let Some(link) = ResolvedLink::detect(device, Arc::clone(&runner)) {
+        return Some(Resolver::Resolved(link));
+    }
+    if let Some(link) = NetworkManagerLink::detect(device, Arc::clone(&runner)) {
+        return Some(Resolver::NetworkManager(link));
+    }
+    DnsmasqLink::detect(runner).map(Resolver::Dnsmasq)
+}
+
+/// Where macOS reads per-domain resolver files.
+pub const MACOS_RESOLVER_DIR: &str = "/etc/resolver";
+/// The first line of every resolver file this process writes; files without it
+/// belong to someone else and are never changed or removed.
+const RESOLVER_FILE_MARK: &str = "# latchet: managed resolver file, removed when latchet stops";
+/// Most resolver files written; a map with more domains is cut at this many.
+const MAX_RESOLVER_FILES: usize = 256;
+
+/// Per-domain resolver files: `<dir>/<domain>` names the answerer.
+///
+/// macOS sends every query under a domain that has a file in `/etc/resolver`
+/// to the name servers in that file, and every other query to the machine's
+/// own resolver, so only the private names reach the answerer. The files carry
+/// a mark; a file without it is somebody else's and is left alone, and marked
+/// files of a run that did not stop cleanly are removed by the next write.
+#[derive(Debug)]
+pub struct ResolverDir {
+    dir: PathBuf,
+}
+
+impl ResolverDir {
+    /// The resolver files under `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Writes one file per routed domain and removes marked files of domains
+    /// that are no longer routed.
+    pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
+        let wanted: Vec<String> = valid_domains(&domains.route)
+            .into_iter()
+            .map(|domain| domain.to_ascii_lowercase())
+            .take(MAX_RESOLVER_FILES)
+            .collect();
+        let mut changed = self.remove_except(&wanted)?;
+        if wanted.is_empty() {
+            return Ok(changed);
+        }
+        if !self.dir.is_dir() {
+            std::fs::create_dir_all(&self.dir)?;
+        }
+        let content = format!("{RESOLVER_FILE_MARK}\nnameserver {resolver}\n");
+        for domain in &wanted {
+            let path = self.dir.join(domain);
+            match std::fs::read_to_string(&path) {
+                Ok(current) if current == content => continue,
+                Ok(current) if !is_marked(&current) => {
+                    tracing::warn!(file = %path.display(), "a resolver file of another program already covers this domain; it is left alone");
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            // mDNSResponder reads the file as its own user, so it stays world
+            // readable (the umask of a root process leaves it 0644).
+            std::fs::write(&path, content.as_bytes())?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Removes every marked file.
+    pub fn revert(&self) -> io::Result<()> {
+        self.remove_except(&[]).map(|_| ())
+    }
+
+    fn remove_except(&self, keep: &[String]) -> io::Result<bool> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut changed = false;
+        for entry in entries.take(4 * MAX_RESOLVER_FILES).flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if keep.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let marked = std::fs::read_to_string(&path)
+                .map(|text| is_marked(&text))
+                .unwrap_or(false);
+            if marked {
+                std::fs::remove_file(&path)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+}
+
+fn is_marked(text: &str) -> bool {
+    text.lines().next() == Some(RESOLVER_FILE_MARK)
+}
+
+/// The valid domains of a list, as text.
+fn valid_domains(domains: &[String]) -> Vec<&String> {
+    domains
+        .iter()
+        .filter(|domain| crate::tun::valid_host_name(domain))
+        .collect()
+}
+
+fn run_checked(
+    runner: &dyn CommandRunner,
+    program: &Path,
+    args: &[String],
+    what: &str,
+) -> io::Result<()> {
+    let output = runner.run(&program.to_string_lossy(), args)?;
+    if output.success {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{what} failed: {}",
+        output.stderr.trim()
+    )))
+}
+
+/// One TUN device's configuration inside NetworkManager.
+///
+/// ```text
+/// nmcli device modify <device> ipv4.dns <address> ipv4.dns-search ~<domain>,...
+/// ```
+///
+/// The `~` domains are routing domains, as in systemd-resolved. Only the dnsmasq
+/// mode of NetworkManager honours them: in its default mode NetworkManager merges
+/// every connection's servers into the resolver file, which would put the
+/// answerer in front of every query on the machine, so that mode is not used.
+/// No priority is set: a negative one would make the answerer the only server
+/// the machine asks.
+pub struct NetworkManagerLink {
+    nmcli: PathBuf,
+    device: String,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl NetworkManagerLink {
+    /// The configuration for `device`, when NetworkManager is running in its
+    /// dnsmasq mode.
+    pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<Self> {
+        let program = find_executable("nmcli")?;
+        let daemon = find_executable("NetworkManager").or_else(|| {
+            let fallback = PathBuf::from("/usr/sbin/NetworkManager");
+            is_executable(&fallback).then_some(fallback)
+        })?;
+        Self::detect_with(&program, &daemon, device, runner)
+    }
+
+    /// Detection with an explicit program, so a test can build both outcomes.
+    pub fn detect_with(
+        program: &Path,
+        daemon: &Path,
+        device: &str,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Option<Self> {
+        let output = runner
+            .run(
+                &program.to_string_lossy(),
+                &[
+                    String::from("-t"),
+                    String::from("-f"),
+                    String::from("RUNNING"),
+                    String::from("general"),
+                    String::from("status"),
+                ],
+            )
+            .ok()?;
+        if !output.success || output.stdout.trim() != "running" {
+            return None;
+        }
+        let config = runner
+            .run(&daemon.to_string_lossy(), &[String::from("--print-config")])
+            .ok()?;
+        if !config.success
+            || !config
+                .stdout
+                .lines()
+                .any(|line| line.trim() == "dns=dnsmasq")
+        {
+            return None;
+        }
+        Some(Self {
+            nmcli: program.to_path_buf(),
+            device: device.to_owned(),
+            runner,
+        })
+    }
+
+    /// Points the device at the answerer and routes the domains to it.
+    pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
+        let mut search: Vec<String> = valid_domains(&domains.route)
+            .into_iter()
+            .map(|domain| format!("~{domain}"))
+            .collect();
+        for domain in valid_domains(&domains.search) {
+            if !search.contains(domain) {
+                search.push(domain.clone());
+            }
+        }
+        run_checked(
+            self.runner.as_ref(),
+            &self.nmcli,
+            &[
+                String::from("device"),
+                String::from("modify"),
+                self.device.clone(),
+                String::from("ipv4.dns"),
+                resolver.to_string(),
+                String::from("ipv4.dns-search"),
+                search.join(","),
+            ],
+            "nmcli device modify",
+        )?;
+        Ok(true)
+    }
+
+    /// Removes what [NetworkManagerLink::write] set.
+    pub fn revert(&self) -> io::Result<()> {
+        run_checked(
+            self.runner.as_ref(),
+            &self.nmcli,
+            &[
+                String::from("device"),
+                String::from("modify"),
+                self.device.clone(),
+                String::from("ipv4.dns"),
+                String::new(),
+                String::from("ipv4.dns-search"),
+                String::new(),
+            ],
+            "nmcli device modify",
+        )
+    }
+}
+
+/// One TUN device's entry in openresolv.
+///
+/// ```text
+/// resolvconf -a <device>.latchet   (reads "nameserver" and "search" lines)
+/// resolvconf -d <device>.latchet
+/// ```
+///
+/// openresolv merges the entries into the resolver file it owns. It routes no
+/// single domain by itself, so the answerer sits among the machine's servers
+/// and sees every query, like a rewritten resolver file. It is therefore used
+/// only when the resolver file was asked for, in place of editing the file.
+pub struct OpenresolvLink {
+    resolvconf: PathBuf,
+    interface: String,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl OpenresolvLink {
+    /// The entry for `device`, when the `resolvconf` on the machine is openresolv.
+    pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<Self> {
+        let program = find_executable("resolvconf")?;
+        Self::detect_with(&program, device, runner)
+    }
+
+    /// Detection with an explicit program, so a test can build both outcomes.
+    pub fn detect_with(
+        program: &Path,
+        device: &str,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Option<Self> {
+        let output = runner
+            .run(&program.to_string_lossy(), &[String::from("--version")])
+            .ok()?;
+        let text = format!("{}{}", output.stdout, output.stderr).to_ascii_lowercase();
+        if !text.contains("openresolv") {
+            return None;
+        }
+        Some(Self {
+            resolvconf: program.to_path_buf(),
+            interface: format!("{device}.latchet"),
+            runner,
+        })
+    }
+
+    /// Adds or replaces the interface entry.
+    pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
+        let mut input = format!("nameserver {resolver}\n");
+        let search = valid_domains(&domains.search);
+        if !search.is_empty() {
+            let joined: Vec<&str> = search.iter().map(|domain| domain.as_str()).collect();
+            input.push_str(&format!("search {}\n", joined.join(" ")));
+        }
+        let output = self.runner.run_with_input(
+            &self.resolvconf.to_string_lossy(),
+            &[String::from("-a"), self.interface.clone()],
+            &input,
+        )?;
+        if !output.success {
+            return Err(io::Error::other(format!(
+                "resolvconf -a failed: {}",
+                output.stderr.trim()
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Deletes the interface entry.
+    pub fn revert(&self) -> io::Result<()> {
+        run_checked(
+            self.runner.as_ref(),
+            &self.resolvconf,
+            &[String::from("-d"), self.interface.clone()],
+            "resolvconf -d",
+        )
+    }
+}
+
+/// The dnsmasq of an OpenWrt router, configured through `uci`.
+///
+/// ```text
+/// uci add_list dhcp.@dnsmasq[0].server=/<domain>/<address>
+/// uci commit dhcp && /etc/init.d/dnsmasq reload
+/// ```
+///
+/// Entries that point at the answerer's reserved address are removed first, so
+/// the leftovers of a daemon that was killed do not pile up.
+pub struct DnsmasqLink {
+    uci: PathBuf,
+    init: PathBuf,
+    runner: Arc<dyn CommandRunner>,
+    added: std::sync::Mutex<Vec<String>>,
+}
+
+/// The release file every OpenWrt system carries.
+pub const OPENWRT_RELEASE: &str = "/etc/openwrt_release";
+
+/// The service script that reloads dnsmasq on OpenWrt.
+pub const OPENWRT_DNSMASQ_INIT: &str = "/etc/init.d/dnsmasq";
+
+const UCI_SERVER: &str = "dhcp.@dnsmasq[0].server";
+
+impl DnsmasqLink {
+    /// The configuration, when the machine is an OpenWrt router with `uci`.
+    pub fn detect(runner: Arc<dyn CommandRunner>) -> Option<Self> {
+        let uci = find_executable("uci")?;
+        Self::detect_with(
+            Path::new(OPENWRT_RELEASE),
+            &uci,
+            Path::new(OPENWRT_DNSMASQ_INIT),
+            runner,
+        )
+    }
+
+    /// Detection with explicit paths, so a test can build both outcomes.
+    pub fn detect_with(
+        release: &Path,
+        uci: &Path,
+        init: &Path,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Option<Self> {
+        if !release.is_file() || !is_executable(uci) || !init.is_file() {
+            return None;
+        }
+        Some(Self {
+            uci: uci.to_path_buf(),
+            init: init.to_path_buf(),
+            runner,
+            added: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Makes dnsmasq forward the domains to the answerer.
+    pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
+        let wanted: Vec<String> = valid_domains(&domains.route)
+            .into_iter()
+            .map(|domain| format!("/{domain}/{resolver}"))
+            .collect();
+        let mut added = self.added.lock().unwrap_or_else(|p| p.into_inner());
+        if *added == wanted {
+            return Ok(false);
+        }
+        let mut changed = self.remove_entries(resolver, &mut added)?;
+        for entry in &wanted {
+            run_checked(
+                self.runner.as_ref(),
+                &self.uci,
+                &[String::from("add_list"), format!("{UCI_SERVER}={entry}")],
+                "uci add_list",
+            )?;
+            added.push(entry.clone());
+            changed = true;
+        }
+        if changed {
+            self.commit_and_reload()?;
+        }
+        Ok(changed)
+    }
+
+    /// Removes every entry that points at the answerer.
+    pub fn revert(&self) -> io::Result<()> {
+        let mut added = self.added.lock().unwrap_or_else(|p| p.into_inner());
+        let removed = self.remove_entries(latchet_proto::naming::DNS_OVERLAY_ADDR, &mut added)?;
+        if removed {
+            self.commit_and_reload()?;
+        }
+        Ok(())
+    }
+
+    fn remove_entries(&self, resolver: Ipv4Addr, added: &mut Vec<String>) -> io::Result<bool> {
+        let listed = self.runner.run(
+            &self.uci.to_string_lossy(),
+            &[
+                String::from("-q"),
+                String::from("get"),
+                UCI_SERVER.to_owned(),
+            ],
+        )?;
+        let tail = format!("/{resolver}");
+        let mut stale: Vec<String> = listed
+            .stdout
+            .split_whitespace()
+            .filter(|entry| entry.starts_with('/') && entry.ends_with(&tail))
+            .map(str::to_owned)
+            .collect();
+        for entry in added.drain(..) {
+            if !stale.contains(&entry) {
+                stale.push(entry);
+            }
+        }
+        for entry in &stale {
+            run_checked(
+                self.runner.as_ref(),
+                &self.uci,
+                &[String::from("del_list"), format!("{UCI_SERVER}={entry}")],
+                "uci del_list",
+            )?;
+        }
+        Ok(!stale.is_empty())
+    }
+
+    fn commit_and_reload(&self) -> io::Result<()> {
+        run_checked(
+            self.runner.as_ref(),
+            &self.uci,
+            &[String::from("commit"), String::from("dhcp")],
+            "uci commit",
+        )?;
+        run_checked(
+            self.runner.as_ref(),
+            &self.init,
+            &[String::from("reload")],
+            "dnsmasq reload",
+        )
+    }
+}
+
+/// Finds an executable on `PATH`.
+pub fn find_executable(program: &str) -> Option<PathBuf> {
+    find_in_path(program, env::var_os("PATH"))
+}
+
+fn find_in_path(program: &str, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if program.contains('/') {
+        let candidate = PathBuf::from(program);
+        return is_executable(&candidate).then_some(candidate);
+    }
+    for directory in env::split_paths(&path?) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = directory.join(program);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// True when the path is a regular file any user may execute.
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn resolver_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "latchet-resolver-dir-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn routed(domains: &[&str]) -> Domains {
+        Domains {
+            search: vec![domains[0].to_owned()],
+            route: domains.iter().map(|domain| (*domain).to_owned()).collect(),
+        }
+    }
+
+    /// One file per routed domain names the answerer; a domain that leaves the
+    /// map loses its file, and stopping removes every file this process wrote.
+    #[test]
+    fn resolver_files_follow_the_domains_and_are_removed_again() {
+        let dir = resolver_dir("follow");
+        let files = ResolverDir::new(&dir);
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        assert!(files
+            .write(answerer, &routed(&["corp.example", "db.example.org"]))
+            .expect("write"));
+        let text = std::fs::read_to_string(dir.join("corp.example")).expect("file");
+        assert_eq!(
+            text,
+            format!("{RESOLVER_FILE_MARK}\nnameserver 100.127.255.53\n")
+        );
+        assert!(dir.join("db.example.org").is_file());
+        assert!(!files
+            .write(answerer, &routed(&["corp.example", "db.example.org"]))
+            .expect("rewrite"));
+        assert!(files
+            .write(answerer, &routed(&["corp.example"]))
+            .expect("shrink"));
+        assert!(!dir.join("db.example.org").exists());
+        files.revert().expect("revert");
+        assert!(!dir.join("corp.example").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file another program wrote for the same domain is neither replaced
+    /// nor removed, and a marked file of an earlier run that did not stop is
+    /// cleaned up by the next write.
+    #[test]
+    fn foreign_resolver_files_are_kept_and_leftovers_cleaned() {
+        let dir = resolver_dir("foreign");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("corp.example"), "nameserver 10.0.0.53\n").expect("foreign");
+        std::fs::write(
+            dir.join("old.example"),
+            format!("{RESOLVER_FILE_MARK}\nnameserver 100.127.255.53\n"),
+        )
+        .expect("leftover");
+        let files = ResolverDir::new(&dir);
+        files
+            .write(Ipv4Addr::new(100, 127, 255, 53), &routed(&["corp.example"]))
+            .expect("write");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("corp.example")).expect("foreign"),
+            "nameserver 10.0.0.53\n"
+        );
+        assert!(!dir.join("old.example").exists());
+        files.revert().expect("revert");
+        assert!(dir.join("corp.example").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use crate::tun::CommandOutput;
+
+    #[derive(Default)]
+    struct RecordingRunner {
+        commands: Mutex<Vec<(String, Vec<String>)>>,
+        failing: Mutex<bool>,
+        stdout: Mutex<String>,
+        /// Output for one program, by file name, instead of `stdout`.
+        stdout_for: Mutex<std::collections::HashMap<String, String>>,
+        inputs: Mutex<Vec<String>>,
+    }
+
+    impl RecordingRunner {
+        fn calls(&self) -> Vec<(String, Vec<String>)> {
+            self.commands.lock().expect("runner lock").clone()
+        }
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run_with_input(
+            &self,
+            program: &str,
+            args: &[String],
+            input: &str,
+        ) -> io::Result<CommandOutput> {
+            self.inputs
+                .lock()
+                .expect("runner lock")
+                .push(input.to_owned());
+            self.run(program, args)
+        }
+
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            self.commands
+                .lock()
+                .expect("runner lock")
+                .push((program.to_owned(), args.to_vec()));
+            let name = Path::new(program)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let stdout = self
+                .stdout_for
+                .lock()
+                .expect("runner lock")
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| self.stdout.lock().expect("runner lock").clone());
+            Ok(CommandOutput {
+                success: !*self.failing.lock().expect("runner lock"),
+                stdout,
+                stderr: String::from("resolvectl said no"),
+            })
+        }
+    }
+
+    fn temporary(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "latchet-resolved-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn detection_needs_both_the_run_directory_and_the_command() {
+        let dir = temporary("detect");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let program = dir.join("resolvectl");
+        let runner: Arc<dyn CommandRunner> = Arc::new(RecordingRunner::default());
+
+        // No run directory yet.
+        assert!(ResolvedLink::detect_with(
+            &dir.join("missing"),
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_none());
+        // The directory exists but resolvectl is missing.
+        assert!(
+            ResolvedLink::detect_with(&dir, &program, "latchet0", Arc::clone(&runner)).is_none()
+        );
+        // A plain file is not executable.
+        std::fs::write(
+            &program,
+            "#!/bin/sh
+",
+        )
+        .expect("program");
+        assert!(
+            ResolvedLink::detect_with(&dir, &program, "latchet0", Arc::clone(&runner)).is_none()
+        );
+        // An executable in the directory is detected.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let detected = ResolvedLink::detect_with(&dir, &program, "latchet0", Arc::clone(&runner))
+            .expect("detect");
+        assert_eq!(detected.device(), "latchet0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_lookup_finds_an_executable_and_skips_the_rest() {
+        let dir = temporary("path");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let program = bin.join("resolvectl");
+        std::fs::write(
+            &program,
+            "#!/bin/sh
+",
+        )
+        .expect("program");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let path = std::env::join_paths([dir.join("empty"), bin.clone()]).expect("path");
+        assert_eq!(find_in_path("resolvectl", Some(path)), Some(program));
+        // A command that is not there is not invented.
+        assert!(find_in_path("resolvectl-not-there", std::env::var_os("PATH")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn domains(search: &[&str], route: &[&str]) -> Domains {
+        Domains {
+            search: strings(search),
+            route: strings(route),
+        }
+    }
+
+    #[test]
+    fn the_link_is_configured_by_dns_and_routing_domains() {
+        let runner = Arc::new(RecordingRunner::default());
+        let link = ResolvedLink::new(
+            "/usr/bin/resolvectl",
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>,
+        );
+        link.write(
+            Ipv4Addr::new(100, 127, 255, 53),
+            &domains(
+                &["latchet.internal"],
+                &["latchet.internal", "db.corp.internal", "latchet.internal"],
+            ),
+        )
+        .expect("write");
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].0, "/usr/bin/resolvectl");
+        assert_eq!(calls[0].1, strings(&["dns", "latchet0", "100.127.255.53"]));
+        // Routing domains first, then the search domain without the mark.
+        assert_eq!(
+            calls[1].1,
+            strings(&[
+                "domain",
+                "latchet0",
+                "~latchet.internal",
+                "~db.corp.internal",
+                "latchet.internal"
+            ])
+        );
+        // The private names are not signed, so the link does not validate.
+        assert_eq!(calls[2].1, strings(&["dnssec", "latchet0", "no"]));
+    }
+
+    #[test]
+    fn an_update_replaces_the_routing_domains() {
+        let runner = Arc::new(RecordingRunner::default());
+        let link = ResolvedLink::new(
+            "resolvectl",
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>,
+        );
+        let address = Ipv4Addr::new(100, 127, 255, 53);
+        link.write(address, &domains(&[], &["a.internal"]))
+            .expect("first map");
+        link.write(address, &domains(&[], &["b.internal"]))
+            .expect("second map");
+        let calls = runner.calls();
+        assert_eq!(calls[4].1, strings(&["domain", "latchet0", "~b.internal"]));
+    }
+
+    #[test]
+    fn an_empty_domain_list_resets_split_dns() {
+        let runner = Arc::new(RecordingRunner::default());
+        let link = ResolvedLink::new(
+            "resolvectl",
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>,
+        );
+        link.write(Ipv4Addr::new(100, 127, 255, 53), &Domains::default())
+            .expect("write");
+        let calls = runner.calls();
+        assert_eq!(calls[1].1, strings(&["domain", "latchet0", ""]));
+    }
+
+    #[test]
+    fn a_failing_command_is_reported() {
+        let runner = Arc::new(RecordingRunner::default());
+        *runner.failing.lock().expect("runner lock") = true;
+        let link = ResolvedLink::new(
+            "resolvectl",
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>,
+        );
+        let error = link
+            .write(
+                Ipv4Addr::new(100, 127, 255, 53),
+                &domains(&[], &["a.internal"]),
+            )
+            .expect_err("a failing resolvectl must be reported");
+        assert!(error.to_string().contains("resolvectl dns failed"));
+    }
+
+    #[test]
+    fn network_manager_is_used_only_in_dnsmasq_mode_and_gets_routing_domains() {
+        let runner = Arc::new(RecordingRunner::default());
+        let program = Path::new("/usr/bin/nmcli");
+        let daemon = Path::new("/usr/sbin/NetworkManager");
+        let set = |nmcli: &str, config: &str| {
+            let mut outputs = runner.stdout_for.lock().expect("runner lock");
+            outputs.insert(String::from("nmcli"), nmcli.to_owned());
+            outputs.insert(String::from("NetworkManager"), config.to_owned());
+        };
+        let detect = || {
+            NetworkManagerLink::detect_with(
+                program,
+                daemon,
+                "latchet0",
+                runner.clone() as Arc<dyn CommandRunner>,
+            )
+        };
+        set("not running\n", "[main]\ndns=dnsmasq\n");
+        assert!(detect().is_none(), "NetworkManager is not running");
+        // The default mode merges every server into the resolver file, where
+        // the answerer would see every query of the machine.
+        set("running\n", "[main]\nplugins=ifupdown\n");
+        assert!(detect().is_none(), "default mode must not be used");
+        set("running\n", "[main]\ndns=default\n");
+        assert!(detect().is_none(), "default mode must not be used");
+        set("running\n", "[main]\ndns=dnsmasq\n");
+        let link = detect().expect("dnsmasq mode");
+        let before = runner.calls().len();
+        link.write(
+            Ipv4Addr::new(100, 127, 255, 53),
+            &domains(
+                &["latchet.internal"],
+                &["latchet.internal", "api.example.com"],
+            ),
+        )
+        .expect("write");
+        link.revert().expect("revert");
+        let calls = runner.calls();
+        // No priority: a negative one would make the answerer the machine's
+        // only server.
+        assert_eq!(
+            calls[before].1,
+            strings(&[
+                "device",
+                "modify",
+                "latchet0",
+                "ipv4.dns",
+                "100.127.255.53",
+                "ipv4.dns-search",
+                "~latchet.internal,~api.example.com,latchet.internal",
+            ])
+        );
+        assert_eq!(
+            calls[before + 1].1,
+            strings(&[
+                "device",
+                "modify",
+                "latchet0",
+                "ipv4.dns",
+                "",
+                "ipv4.dns-search",
+                "",
+            ])
+        );
+    }
+
+    #[test]
+    fn openresolv_gets_an_interface_entry_and_loses_it_again() {
+        let runner = Arc::new(RecordingRunner::default());
+        *runner.stdout.lock().expect("runner lock") = String::from("resolvconf (Debian)\n");
+        let program = Path::new("/sbin/resolvconf");
+        assert!(OpenresolvLink::detect_with(
+            program,
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>
+        )
+        .is_none());
+        *runner.stdout.lock().expect("runner lock") = String::from("openresolv 3.13.2\n");
+        let link = OpenresolvLink::detect_with(
+            program,
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>,
+        )
+        .expect("openresolv");
+        link.write(
+            Ipv4Addr::new(100, 127, 255, 53),
+            &domains(&["latchet.internal"], &["latchet.internal"]),
+        )
+        .expect("write");
+        link.revert().expect("revert");
+        let calls = runner.calls();
+        assert_eq!(calls[2].1, strings(&["-a", "latchet0.latchet"]));
+        assert_eq!(calls[3].1, strings(&["-d", "latchet0.latchet"]));
+        assert_eq!(
+            runner.inputs.lock().expect("runner lock").clone(),
+            vec![String::from(
+                "nameserver 100.127.255.53\nsearch latchet.internal\n"
+            )]
+        );
+    }
+
+    #[test]
+    fn openwrt_dnsmasq_forwards_the_domains_and_cleans_up_after_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temporary("dnsmasq");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let release = dir.join("openwrt_release");
+        let uci = dir.join("uci");
+        let init = dir.join("dnsmasq");
+        let runner: Arc<dyn CommandRunner> = Arc::new(RecordingRunner::default());
+        assert!(
+            DnsmasqLink::detect_with(&release, &uci, &init, Arc::clone(&runner)).is_none(),
+            "a machine without the OpenWrt files is not OpenWrt"
+        );
+        std::fs::write(&release, "DISTRIB_ID='OpenWrt'\n").expect("release");
+        std::fs::write(&init, "#!/bin/sh\n").expect("init");
+        std::fs::write(&uci, "#!/bin/sh\n").expect("uci");
+        std::fs::set_permissions(&uci, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let recording = Arc::new(RecordingRunner::default());
+        // A leftover entry of a killed daemon is listed by uci and removed first.
+        *recording.stdout.lock().expect("runner lock") =
+            String::from("/old.example.com/100.127.255.53 /lan/203.0.113.1");
+        let link = DnsmasqLink::detect_with(
+            &release,
+            &uci,
+            &init,
+            recording.clone() as Arc<dyn CommandRunner>,
+        )
+        .expect("openwrt");
+        let address = Ipv4Addr::new(100, 127, 255, 53);
+        link.write(
+            address,
+            &domains(
+                &["latchet.internal"],
+                &["latchet.internal", "api.example.com"],
+            ),
+        )
+        .expect("write");
+        let calls = recording.calls();
+        let uci_args: Vec<Vec<String>> = calls
+            .iter()
+            .filter(|(program, _)| program.ends_with("/uci"))
+            .map(|(_, args)| args.clone())
+            .collect();
+        assert_eq!(
+            uci_args[0],
+            strings(&["-q", "get", "dhcp.@dnsmasq[0].server"])
+        );
+        assert_eq!(
+            uci_args[1],
+            strings(&[
+                "del_list",
+                "dhcp.@dnsmasq[0].server=/old.example.com/100.127.255.53"
+            ])
+        );
+        assert_eq!(
+            uci_args[2],
+            strings(&[
+                "add_list",
+                "dhcp.@dnsmasq[0].server=/latchet.internal/100.127.255.53"
+            ])
+        );
+        assert_eq!(
+            uci_args[3],
+            strings(&[
+                "add_list",
+                "dhcp.@dnsmasq[0].server=/api.example.com/100.127.255.53"
+            ])
+        );
+        assert_eq!(uci_args[4], strings(&["commit", "dhcp"]));
+        assert!(calls.last().is_some_and(
+            |(program, args)| program.ends_with("/dnsmasq") && args == &strings(&["reload"])
+        ));
+        // The same list again changes nothing.
+        let before = recording.calls().len();
+        assert!(!link
+            .write(
+                address,
+                &domains(
+                    &["latchet.internal"],
+                    &["latchet.internal", "api.example.com"]
+                ),
+            )
+            .expect("again"));
+        assert_eq!(recording.calls().len(), before);
+        // Reverting removes what was added, and the router's own entry stays.
+        *recording.stdout.lock().expect("runner lock") = String::new();
+        link.revert().expect("revert");
+        let calls = recording.calls();
+        let deleted: Vec<&Vec<String>> = calls[before..]
+            .iter()
+            .filter(|(_, args)| args.first().is_some_and(|arg| arg == "del_list"))
+            .map(|(_, args)| args)
+            .collect();
+        assert_eq!(deleted.len(), 2);
+        assert!(deleted
+            .iter()
+            .all(|args| args[1].ends_with("/100.127.255.53")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reverting_removes_the_link_configuration() {
+        let runner = Arc::new(RecordingRunner::default());
+        let link = ResolvedLink::new(
+            "resolvectl",
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>,
+        );
+        link.revert().expect("revert");
+        assert_eq!(
+            runner.calls(),
+            vec![(String::from("resolvectl"), strings(&["revert", "latchet0"]))]
+        );
+    }
+}

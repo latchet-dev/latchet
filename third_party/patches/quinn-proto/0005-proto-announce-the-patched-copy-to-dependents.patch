@@ -1,0 +1,40 @@
+From: Latchet
+Subject: [PATCH 5/5] proto: announce the patched copy to dependent build scripts
+
+Upstream: none. This is not a fix to quinn-proto; it lets a crate that depends
+on it find out that the copy it is linked against carries the patches (the
+key exchange group in rustls HandshakeData, from the patch before this one).
+License: MIT OR Apache-2.0, as quinn-proto.
+
+The package declares `links` and a build script that emits one metadata key.
+Cargo gives that to the build scripts of the crates that depend on this one
+directly as DEP_LATCHET_QUINN_PROTO_KEY_EXCHANGE_GROUP, so latchet-core reads
+what it is really linked against and not what sits next to it on disk.
+
+diff -ruN a/build.rs b/build.rs
+--- a/build.rs	1970-01-01 08:00:00.000000000 +0800
++++ b/build.rs	2026-12-08 06:10:16.569561565 +0800
+@@ -0,0 +1,10 @@
++// Tells the crates that depend on this one that it is the patched copy.
++//
++// Cargo hands the metadata of a build script to the build scripts of the
++// crates that depend on the crate directly, under DEP_<links>_<key>. The
++// patched copy is the only one that carries it, so a dependent that reads the
++// variable knows which quinn-proto it is really linked against, wherever that
++// copy came from.
++fn main() {
++    println!("cargo:key_exchange_group=1");
++}
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-08 06:10:16.545561798 +0800
++++ b/Cargo.toml	2026-12-08 06:10:16.565561603 +0800
+@@ -14,7 +14,8 @@
+ rust-version = "1.85"
+ name = "quinn-proto"
+ version = "0.11.19"
+-build = false
++build = "build.rs"
++links = "latchet-quinn-proto"
+ autolib = false
+ autobins = false
+ autoexamples = false

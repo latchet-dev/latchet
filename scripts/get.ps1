@@ -1,0 +1,504 @@
+# Install or upgrade Latchet on Windows with PowerShell 5.1 or later.
+# Usage: & ([scriptblock]::Create((irm @LATCHET_DOWNLOAD_BASE@/windows))) -Key '...'
+#        Supply the key through LATCHET_JOIN, for example from a CI secret.
+#        Without a key the installer runs "latchet login": it prints a link and a code,
+#        waits until you confirm this machine in the browser, then installs as usual.
+#        Use -Version to select a version, -User to install without admin rights, -Ephemeral for a temporary node, -LocalProxy to serve the local HTTP and SOCKS5 proxy, or -Router to enable routing.
+#        -Router and -LocalProxy turn on settings of the node, which stay until "latchet set" turns them off;
+#        running the installer again only upgrades.
+[CmdletBinding()]
+param(
+    [string]$Key = $env:LATCHET_JOIN,
+    [ValidateScript({ $_ -cmatch '\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z' })]
+    [string]$Name,
+    [string]$Version = $env:LATCHET_VERSION,
+    [switch]$User,
+    [switch]$Ephemeral,
+    [switch]$Router,
+    [switch]$LocalProxy
+)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+# Show a failure as the plain sentences it carries, as the shell installer
+# does, not as a PowerShell error record. Exit only when run as a file: run
+# from irm, exit would close the person's PowerShell window.
+$runAsFile = [bool]$MyInvocation.MyCommand.Path
+trap {
+    if ($script:printed) { $Host.UI.WriteErrorLine('') }
+    $Host.UI.WriteErrorLine($_.Exception.Message)
+    $global:LASTEXITCODE = 1
+    if ($runAsFile) { exit 1 }
+    return
+}
+$releaseSigners = '@LATCHET_ALLOWED_SIGNERS@'
+
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    throw 'This installer needs Windows. On Linux or macOS use @LATCHET_DOWNLOAD_BASE@.'
+}
+if ($Version -and ($Version -notmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -or $Version.Contains('..'))) {
+    throw 'The version contains invalid characters.'
+}
+# Query the host CPU so a shell running under emulation gets the native binary.
+$architecture = Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1 -ExpandProperty Architecture
+$arch = switch ($architecture) {
+    9 { 'amd64' }
+    12 { 'arm64' }
+    default { throw 'Latchet for Windows requires an x64 or ARM64 computer.' }
+}
+if ($Ephemeral) {
+    if (-not $Key) { throw 'Set LATCHET_JOIN or pass -Key to join as a temporary node.' }
+    $User = $true
+}
+if (-not $User) {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Open PowerShell as Administrator, or run the installer with -User.'
+    }
+}
+
+$installRoot = if ($User) { [Environment]::GetFolderPath('LocalApplicationData') } else { [Environment]::GetFolderPath('ProgramFiles') }
+$installDir = Join-Path $installRoot 'Latchet'
+if ($Ephemeral) { $installDir = Join-Path $installDir 'temporary' }
+$state = Join-Path $installDir 'state'
+$exe = Join-Path $installDir 'latchet.exe'
+$stateFile = Join-Path $state 'state.json'
+$registered = Test-Path -LiteralPath $stateFile -PathType Leaf
+$networkName = ''
+$oldVersion = ''
+$newVersion = ''
+if ($registered) {
+    if ($Key) {
+        $logout = '& "{0}" down --logout --state-dir "{1}"' -f $exe, $state
+        # The state directory belongs to the service account; the name is a
+        # courtesy, so a file this shell cannot read still gives the next step.
+        $identity = $null
+        try { $identity = Get-Content -LiteralPath $stateFile -Raw -ErrorAction Stop | ConvertFrom-Json } catch { }
+        if ($identity) {
+            throw "This machine is already the node $($identity.name).`n`nTo rejoin with a new key, run this first:`n`n    $logout"
+        }
+        throw "This machine is already a node.`n`nTo rejoin with a new key, run this first:`n`n    $logout"
+    }
+}
+# Whether the node serves the local proxy after this run, for the hint at the
+# end: this run turns it on, or an earlier latchet set did.
+$proxyHint = [bool]$LocalProxy
+if (-not $proxyHint -and -not $Ephemeral) {
+    try {
+        $saved = Get-Content -LiteralPath (Join-Path $state 'node-config.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+        $proxyHint = [bool]$saved.local_proxy
+    } catch { }
+}
+# A registered node keeps its name; assigning to the validated -Name parameter
+# would re-run its validation and reject the empty value.
+$nodeName = if ($registered) { '' } else { $Name }
+
+# Saves what -Router and -LocalProxy turn on with latchet set, while the node is
+# stopped; the node reads it at every start. An ephemeral node saves nothing.
+function Set-LatchetSettings {
+    if ($Ephemeral) { return }
+    $settings = @()
+    if ($Router) { $settings += 'router' }
+    if ($LocalProxy) { $settings += 'local-proxy' }
+    foreach ($setting in $settings) {
+        $ErrorActionPreference = 'Continue'
+        $output = & $exe set $setting on --state-dir $state 2>&1 | Out-String
+        $setExit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($setExit -ne 0) { throw ("Latchet could not turn on {0}:{1}{2}" -f $setting, [Environment]::NewLine, $output.Trim()) }
+    }
+}
+
+# The message and hint of the error the daemon printed last, or $null.
+function Get-LatchetDaemonError {
+    param([string]$LogPath)
+    if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf)) { return $null }
+    $found = $null
+    foreach ($line in (Get-Content -LiteralPath $LogPath -Tail 40)) {
+        try { $entry = $line | ConvertFrom-Json } catch { continue }
+        if ($entry.code -and $entry.message) { $found = (@($entry.message, $entry.hint) | Where-Object { $_ }) -join [Environment]::NewLine }
+    }
+    return $found
+}
+
+# Every message is a paragraph, with a blank line between it and the one before.
+# A command or a link goes on a line of its own, indented four spaces, with
+# blank lines around it and nothing after it, so copying the line copies only it.
+$script:printed = $false
+function Write-LatchetGap {
+    if ($script:printed) { Write-Output '' }
+    $script:printed = $true
+}
+function Write-LatchetParagraph {
+    param([string[]]$Lines)
+    Write-LatchetGap
+    foreach ($line in $Lines) { Write-Output $line }
+}
+function Write-LatchetCommand {
+    param([string]$Command)
+    Write-Output ''
+    Write-Output ('    ' + $Command)
+}
+
+function Write-LatchetProxyHint {
+    if ($proxyHint) {
+        Write-LatchetParagraph 'Point this PowerShell at the local proxy:'
+        Write-LatchetCommand ('& "{0}" local-proxy --env --state-dir "{1}" | Invoke-Expression' -f $exe, $state)
+    }
+}
+
+# The connected message, the name note when the network gave another name than
+# the one asked for, the modes kept or dropped, and the proxy hint.
+function Write-LatchetResult {
+    param($Status)
+    if (-not $newVersion) {
+        Write-LatchetGap
+    } elseif (-not $oldVersion) {
+        Write-LatchetParagraph "Installed Latchet $newVersion."
+    } elseif ($oldVersion -eq $newVersion) {
+        Write-LatchetParagraph "Latchet $newVersion is already installed."
+    } else {
+        Write-LatchetParagraph "Upgraded Latchet from $oldVersion to $newVersion."
+    }
+    if ($networkName) {
+        Write-Output ('Connected to {0} as {1} ({2}).' -f $networkName, $Status.name, $Status.ip)
+    } else {
+        Write-Output ('Connected as {0} ({1}).' -f $Status.name, $Status.ip)
+    }
+    if (-not $registered -and $nodeName -and $nodeName -ne $Status.name) {
+        Write-Output ('The name {0} was taken, so this node got {1}.' -f $nodeName, $Status.name)
+    }
+    Write-LatchetProxyHint
+}
+
+function Wait-LatchetStatus {
+    param([string]$Executable, [string]$State, [Diagnostics.Process]$Daemon)
+    # Windows PowerShell may wrap a native program's redirected stderr in error records.
+    $ErrorActionPreference = 'Continue'
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $result = & $Executable status --state-dir $State --json 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $status = $result | ConvertFrom-Json
+            if ($status.control.state -eq 'registered') { return $status }
+        }
+        # A daemon that already exited will not connect; its log says why.
+        if ($Daemon -and $Daemon.HasExited) { throw 'The node stopped before it connected.' }
+        Start-Sleep -Milliseconds 250
+    } while ($timer.Elapsed.TotalSeconds -lt 58)
+    throw 'Timed out after 60s waiting to connect. Check the join key and network, then retry.'
+}
+
+function Initialize-LatchetMachineDirectory {
+    param([string]$Path)
+    [void][IO.Directory]::CreateDirectory($Path)
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'The Latchet installation folder points to another location. Choose a regular folder before reinstalling.'
+    }
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($sid), 'FullControl',
+            'ContainerInherit, ObjectInherit', 'None', 'Allow'
+        )
+        $acl.AddAccessRule($rule)
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Invoke-LatchetTaskCommand {
+    param($TaskPrincipal, [string]$PowerShellExe, [string]$Launcher, [string]$Operation, [string]$ResultPath)
+    $name = 'Latchet-' + [Guid]::NewGuid().ToString('N')
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Operation {1} -ResultPath "{2}"' -f $Launcher, $Operation, $ResultPath
+    $action = New-ScheduledTaskAction -Execute $PowerShellExe -Argument $arguments
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $name -Action $action -Principal $TaskPrincipal -Settings $settings | Out-Null
+    try {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        Start-ScheduledTask -TaskName $name
+        do {
+            if (Test-Path -LiteralPath $ResultPath -PathType Leaf) {
+                return (Get-Content -LiteralPath $ResultPath -Raw | ConvertFrom-Json)
+            }
+            Start-Sleep -Milliseconds 250
+        } while ($timer.Elapsed.TotalSeconds -lt 60)
+        throw 'The Latchet task did not respond within 60 seconds. Check Task Scheduler and run the installer again.'
+    } finally {
+        Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $name -Confirm:$false
+        Remove-Item -LiteralPath $ResultPath, "$ResultPath.tmp" -ErrorAction SilentlyContinue
+    }
+}
+
+$launcherSource = @'
+param([string]$Operation = 'Start', [string]$ResultPath)
+$ErrorActionPreference = 'Stop'
+$exe = Join-Path $PSScriptRoot 'latchet.exe'
+$state = Join-Path $PSScriptRoot 'state'
+$joinFile = Join-Path $PSScriptRoot 'join.env'
+Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
+switch ($Operation) {
+    'Start' {
+        # --json puts errors on stdout, which is what daemon.log keeps.
+        $arguments = @('--json', 'up', '--state-dir', $state)
+        if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json'))) {
+            if (-not (Test-Path -LiteralPath $joinFile -PathType Leaf)) { exit 0 }
+            $join = Get-Content -LiteralPath $joinFile -Raw | ConvertFrom-Json
+            $env:LATCHET_JOIN = $join.key
+            if ($join.name) { $arguments += @('--name', $join.name) }
+        }
+        $ErrorActionPreference = 'Continue'
+        # The last lines it printed, kept for the installer to read when it exits at once.
+        & $exe @arguments 2>$null | Select-Object -Last 20 | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'daemon.log')
+        exit $LASTEXITCODE
+    }
+    'Stop' {
+        $ErrorActionPreference = 'Continue'
+        & $exe down --state-dir $state --json 2>$null | Out-Null
+        $ErrorActionPreference = 'Stop'
+        $result = @{ stopped = ($LASTEXITCODE -eq 0) } | ConvertTo-Json -Compress
+    }
+    'Status' {
+        if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json')) -and
+            -not (Test-Path -LiteralPath $joinFile)) {
+            $result = '{"configured":false}'
+            break
+        }
+        $ErrorActionPreference = 'Continue'
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $result = '{"configured":true,"connected":false}'
+        do {
+            $json = & $exe status --state-dir $state --json 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $status = $json | ConvertFrom-Json
+                if ($status.control.state -eq 'registered') {
+                    $result = @{ configured = $true; connected = $true; name = $status.name; ip = $status.ip } | ConvertTo-Json -Compress
+                    break
+                }
+            }
+            # The task stops when the node exits; it will not connect after that.
+            $task = Get-ScheduledTask -TaskName 'Latchet' -TaskPath '\' -ErrorAction SilentlyContinue
+            if ($timer.Elapsed.TotalSeconds -gt 3 -and $task -and $task.State -ne 'Running') { break }
+            Start-Sleep -Milliseconds 250
+        } while ($timer.Elapsed.TotalSeconds -lt 56)
+        $ErrorActionPreference = 'Stop'
+    }
+}
+[IO.File]::WriteAllText("$ResultPath.tmp", $result)
+[IO.File]::Move("$ResultPath.tmp", $ResultPath)
+'@
+
+# The release build fills in the site this copy was published on.
+$defaultBase = '@LATCHET_DOWNLOAD_BASE@'
+$base = if ($env:LATCHET_DOWNLOAD_BASE) { $env:LATCHET_DOWNLOAD_BASE.TrimEnd('/') } elseif ($defaultBase -ne ('@' + 'LATCHET_DOWNLOAD_BASE@')) { $defaultBase } else {
+    throw 'This installer has no download address. Download it from the release site, or set LATCHET_DOWNLOAD_BASE.'
+}
+$uri = [Uri]$base
+if (-not $uri.IsAbsoluteUri -or $uri.Scheme -notin 'http', 'https' -or $uri.Query -or $uri.Fragment) {
+    throw 'Set LATCHET_DOWNLOAD_BASE to an HTTP or HTTPS URL without a query or fragment.'
+}
+$downloadBase = if ($Version) { "$base/$Version" } else { $base }
+$archive = "latchet-windows-$arch.zip"
+$downloadRoot = if ($User) { [IO.Path]::GetTempPath() } else { [Environment]::GetFolderPath('ProgramFiles') }
+$download = Join-Path $downloadRoot ('latchet-' + [Guid]::NewGuid().ToString('N'))
+$oldJoin = $env:LATCHET_JOIN
+# Windows PowerShell draws a progress bar per received block, which makes a
+# download many times slower; this scope only.
+$ProgressPreference = 'SilentlyContinue'
+$oldProtocol = [Net.ServicePointManager]::SecurityProtocol
+Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
+try {
+    [void][IO.Directory]::CreateDirectory($download)
+    if ($PSVersionTable.PSVersion.Major -eq 5) {
+        [Net.ServicePointManager]::SecurityProtocol = $oldProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
+    $sums = Join-Path $download 'SHA256SUMS'
+    $zip = Join-Path $download $archive
+    Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS" -OutFile $sums -UseBasicParsing
+    # ssh-keygen 8.2 or newer can check the release signature; older ones do
+    # not know `-Y verify` and answer with an option error.
+    $sshKeygen = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $canVerify = $false
+    if ($sshKeygen) {
+        $nullFile = Join-Path $download 'empty'
+        [IO.File]::WriteAllBytes($nullFile, [byte[]]@())
+        $probeErr = Join-Path $download 'probe.err'
+        $probe = Start-Process -FilePath $sshKeygen.Source -ArgumentList @('-Y', 'verify', '-f', ('"' + $nullFile + '"'), '-I', 'probe', '-n', 'probe', '-s', ('"' + $nullFile + '"')) `
+            -RedirectStandardInput $nullFile -RedirectStandardOutput (Join-Path $download 'probe.out') -RedirectStandardError $probeErr -NoNewWindow -Wait -PassThru
+        $canVerify = -not ((Get-Content -Raw -LiteralPath $probeErr) -match 'unknown option|invalid option|illegal option')
+    }
+    if ($canVerify) {
+        if ($releaseSigners.StartsWith('@')) { throw 'The installer has no release verification keys. Use a signed release with a configured installer.' }
+        $signature = Join-Path $download 'SHA256SUMS.sig'
+        Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS.sig" -OutFile $signature -UseBasicParsing
+        $signersFile = Join-Path $download 'allowed_signers'
+        [IO.File]::WriteAllText($signersFile, (($releaseSigners -split '~') -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+        $identity = ($releaseSigners -split ' ')[0]
+        $check = Start-Process -FilePath $sshKeygen.Source -ArgumentList @('-Y', 'verify', '-f', ('"' + $signersFile + '"'), '-I', $identity, '-n', 'latchet-release', '-s', ('"' + $signature + '"')) `
+            -RedirectStandardInput $sums -RedirectStandardOutput (Join-Path $download 'verify.out') -RedirectStandardError (Join-Path $download 'verify.err') -NoNewWindow -Wait -PassThru
+        if ($check.ExitCode -ne 0) { throw 'The release signature did not verify. Download the installer again from the Latchet download site.' }
+    } else {
+        Write-LatchetParagraph 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify the release signature.'
+    }
+    $pattern = '\A([0-9a-fA-F]{64}) [ *]' + [Regex]::Escape($archive) + '\z'
+    $matchesForArchive = @(Select-String -LiteralPath $sums -Pattern $pattern)
+    if ($matchesForArchive.Count -eq 0) {
+        $releaseLabel = if ($Version) { "version $Version" } else { 'the current release' }
+        throw "Latchet has no Windows $arch download ($archive) in $releaseLabel. Try a newer release, omit -Version, or build latchet-cli from source with Cargo."
+    }
+    if ($matchesForArchive.Count -gt 1) {
+        throw "The checksum list has multiple entries for $archive. Download the installer again from the Latchet download site."
+    }
+    $expected = $matchesForArchive[0].Matches[0].Groups[1].Value
+    Invoke-WebRequest -Uri "$downloadBase/$archive" -OutFile $zip -UseBasicParsing
+    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) {
+        throw 'The Windows download did not match its SHA-256 checksum. Download it again before installing.'
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $verifiedExe = Join-Path $download 'latchet.exe'
+    $package = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        $entry = $package.GetEntry('latchet.exe')
+        if (-not $entry) { throw 'The Windows archive is missing latchet.exe. Download the matching Windows release.' }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $verifiedExe)
+    } finally {
+        $package.Dispose()
+    }
+    # A binary that cannot start would otherwise surface only as a task that
+    # never connects; say what is wrong before anything is installed.
+    $probe = Start-Process -FilePath $verifiedExe -ArgumentList '--version' -Wait -PassThru -WindowStyle Hidden
+    if ($probe.ExitCode -ne 0) {
+        throw ('latchet.exe could not start on this computer (exit code 0x{0:x8}). Install the latest Windows updates, then run the installer again.' -f $probe.ExitCode)
+    }
+
+    # The versions, for the result: the one installed now and the one this replaces.
+    $versionPattern = '\A\S+ (\S+)'
+    $newOutput = "$(& $verifiedExe --version 2>$null)"
+    if ($newOutput -match $versionPattern) { $newVersion = $Matches[1] }
+    if (Test-Path -LiteralPath $exe -PathType Leaf) {
+        $oldOutput = "$(& $exe --version 2>$null)"
+        if ($oldOutput -match $versionPattern) { $oldVersion = $Matches[1] }
+    }
+
+    if (-not $Key -and -not $registered) {
+        # Sign in as the person running the installer, before anything is installed.
+        # The key goes to a file in the private download folder, never to the output.
+        # The release build fills in the sign-in site that goes with the download
+        # site; an address the caller already chose wins.
+        $defaultLogin = '@LATCHET_LOGIN_SERVER@'
+        if (-not $env:LATCHET_LOGIN_SERVER -and $defaultLogin -and $defaultLogin -ne ('@' + 'LATCHET_LOGIN_SERVER@')) {
+            $env:LATCHET_LOGIN_SERVER = $defaultLogin
+        }
+        # A task an earlier install left behind has no identity to run; it must not
+        # run while the person signs in, or after the sign-in fails.
+        if (-not $User) { Stop-ScheduledTask -TaskName 'Latchet' -TaskPath '\' -ErrorAction SilentlyContinue }
+        $loginFile = Join-Path $download 'login.env'
+        $loginArguments = @('login', '--state-dir', $state, '--env-file', $loginFile)
+        if ($Name) { $loginArguments += @('--name', $Name) }
+        $ErrorActionPreference = 'Continue'
+        # The sign-in prints its own paragraph: the link, the code, the wait.
+        Write-LatchetGap
+        & $verifiedExe @loginArguments
+        $loginExit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($loginExit -ne 0) { throw 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.' }
+        foreach ($line in Get-Content -LiteralPath $loginFile) {
+            if ($line -cmatch '\ALATCHET_JOIN=(latchet1[._][A-Za-z0-9._-]+)\z') { $Key = $Matches[1] }
+            if ($line -cmatch '\ALATCHET_NAME=([a-z0-9][a-z0-9-]*)\z') { $nodeName = $Matches[1] }
+            if ($line -cmatch '\ALATCHET_NETWORK=(.+)\z') { $networkName = $Matches[1] }
+        }
+        Remove-Item -LiteralPath $loginFile -Force
+        if (-not $Key -or -not $nodeName) { throw 'The sign-in did not return a usable key. Run the installer again.' }
+    }
+
+    if ($User) {
+        [void][IO.Directory]::CreateDirectory($installDir)
+        $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object Path -EQ $exe)
+        if ($running) {
+            & $exe down --state-dir $state --json 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Latchet could not stop. Stop it before running the installer again.' }
+            $running | Wait-Process -Timeout 30
+        }
+        Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
+        Set-LatchetSettings
+        $arguments = @('--json', 'up', '--state-dir', ('"{0}"' -f $state))
+        if ($nodeName) { $arguments += @('--name', $nodeName) }
+        if ($Ephemeral) {
+            # An ephemeral node saves nothing, so it takes its settings as options.
+            $arguments += '--ephemeral'
+            if ($Router) { $arguments += '--router' }
+            if ($LocalProxy) { $arguments += '--local-proxy' }
+        }
+        $env:LATCHET_JOIN = $Key
+        try {
+            $daemonLog = Join-Path $installDir 'daemon.log'
+            $daemon = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $daemonLog
+        } finally {
+            Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
+        }
+        try {
+            $status = Wait-LatchetStatus $exe $state $daemon
+        } catch {
+            if (-not $daemon.HasExited) { $daemon.Kill() }
+            $reported = Get-LatchetDaemonError $daemonLog
+            if ($reported) { throw $reported }
+            throw
+        }
+        Write-LatchetResult $status
+        Write-LatchetParagraph 'The node runs in the background. To stop it:'
+        Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
+        return
+    }
+
+    Initialize-LatchetMachineDirectory $installDir
+    $taskName = 'Latchet'
+    $launcher = Join-Path $installDir 'daemon.ps1'
+    $joinFile = Join-Path $installDir 'join.env'
+    $resultPath = Join-Path $installDir ('task-' + [Guid]::NewGuid().ToString('N') + '.json')
+    $powerShellExe = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+    $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+    $previous = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($previous.State -eq 'Running') {
+        $result = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Stop -ResultPath $resultPath
+        if (-not $result.stopped) { throw 'Latchet could not stop. Check the Latchet task in Task Scheduler, then try the upgrade again.' }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        while ((Get-ScheduledTask -TaskName $taskName -TaskPath '\').State -eq 'Running') {
+            if ($timer.Elapsed.TotalSeconds -ge 30) { throw 'Latchet did not stop. Try the upgrade again after the task stops.' }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
+    Set-LatchetSettings
+    [IO.File]::WriteAllText($launcher, $launcherSource)
+    $taskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $launcher
+    $action = New-ScheduledTaskAction -Execute $powerShellExe -Argument $taskArguments
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Principal $taskPrincipal -Settings $settings -Force | Out-Null
+    try {
+        if ($Key) {
+            $join = @{ key = $Key; name = $nodeName } | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText($joinFile, $join)
+        }
+        Remove-Item -LiteralPath (Join-Path $installDir 'daemon.log') -ErrorAction SilentlyContinue
+        Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+        $status = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Status -ResultPath $resultPath
+        if (-not $status.configured) {
+            Write-LatchetParagraph "Installed $exe." 'Set LATCHET_JOIN and run the installer again to join.'
+        } elseif ($status.connected) {
+            Write-LatchetResult $status
+            Write-LatchetParagraph 'The node starts at boot. To stop it:'
+            Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
+        } else {
+            $reported = Get-LatchetDaemonError (Join-Path $installDir 'daemon.log')
+            if ($reported) { throw $reported }
+            throw 'Timed out after 60s waiting to connect. Check the join key and network, then retry.'
+        }
+    } finally {
+        Remove-Item -LiteralPath $joinFile -ErrorAction SilentlyContinue
+    }
+} finally {
+    $env:LATCHET_JOIN = $oldJoin
+    [Net.ServicePointManager]::SecurityProtocol = $oldProtocol
+    Remove-Item -LiteralPath $download -Recurse -Force -ErrorAction SilentlyContinue
+}

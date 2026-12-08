@@ -1,0 +1,1433 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Latchet contributors
+
+//! Control channel tests: real TLS, real framing, an in-memory handler.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use latchet_core::tls::{client_config_control, Identity, NodeKey, SERVER_NAME};
+use latchet_proto::control::{
+    encode_frame, EmptyResult, FrameDecoder, Method, MintChildKeyParams, MintChildKeyResult,
+    PushEvent, RegisterParams, RegisterResult, ReportEventsParams, Request, Response,
+    SetEndpointsParams, SetServicesParams,
+};
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::{NetworkId, NodeId, NodeName, Tag};
+use latchet_proto::netmap::{Netmap, Network, RelayTicket, SelfNode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
+
+use super::{Config, ControlServer, Handler, NetmapKind, NetmapPush, NetmapRequest};
+
+const SUFFIX: &str = "latchet.internal";
+
+#[derive(Default)]
+struct TestState {
+    registered: HashSet<NodeKey>,
+    logouts: Vec<NodeKey>,
+    /// Every node that reached the handler's register.
+    registrations: Vec<NodeKey>,
+    /// For every push request the handler received.
+    netmap_requests: Vec<NetmapRequest>,
+    /// For every ended connection, whether its registration had been counted.
+    disconnects: Vec<(NodeKey, bool)>,
+    /// Every change in the number of connections waiting for their first
+    /// register, as the deltas the handler was told about.
+    pending_registration_changes: Vec<i32>,
+}
+
+#[derive(Clone, Default)]
+struct TestHandler {
+    state: Arc<Mutex<TestState>>,
+    version: Arc<Mutex<u64>>,
+    notifications: Arc<Mutex<HashMap<NetworkId, watch::Sender<u64>>>>,
+    other_network: Arc<Mutex<HashSet<NodeKey>>>,
+    removed: Arc<Mutex<HashMap<NodeKey, ErrorCode>>>,
+    netmap_calls: Arc<Mutex<HashMap<NetworkId, usize>>>,
+    wakeups: Arc<AtomicUsize>,
+    /// Pings the session reported through `on_ping`.
+    pings: Arc<AtomicUsize>,
+    /// Makes netmap_for report that the map does not fit a control frame.
+    map_error: Arc<Mutex<bool>>,
+    /// Splits every push into this many part frames (1 keeps one frame).
+    parts: Arc<Mutex<u32>>,
+    stale_once: Arc<Mutex<bool>>,
+    map_build_gate: Arc<Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+}
+
+impl TestHandler {
+    fn bump(&self) {
+        let mut version = self.version.lock().unwrap();
+        *version += 1;
+        if let Some(notify) = self.notifications.lock().unwrap().get(&network_a()) {
+            notify.send_replace(*version);
+        }
+    }
+
+    fn network_for(&self, key: NodeKey) -> NetworkId {
+        if self.other_network.lock().unwrap().contains(&key) {
+            network_b()
+        } else {
+            network_a()
+        }
+    }
+}
+
+impl Handler for TestHandler {
+    fn on_ping(&self, _key: NodeKey) {
+        self.pings.fetch_add(1, Ordering::Relaxed);
+    }
+
+    async fn register(
+        &self,
+        key: NodeKey,
+        params: RegisterParams,
+        _peer: SocketAddr,
+    ) -> Result<RegisterResult, ErrorObject> {
+        params.validate()?;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.registered.insert(key);
+            state.registrations.push(key);
+        }
+        let network = self.network_for(key);
+        if network == network_a() {
+            self.bump();
+        }
+        Ok(RegisterResult {
+            name: NodeName::parse("node-a").unwrap(),
+            ip: "100.64.0.5".parse().unwrap(),
+            tags: vec![],
+            network: latchet_proto::control::NetworkInfo {
+                id: network,
+                suffix: SUFFIX.to_owned(),
+                range: "100.64.0.0/24".parse().unwrap(),
+            },
+            expires_at: None,
+        })
+    }
+
+    async fn set_endpoints(
+        &self,
+        _key: NodeKey,
+        _params: SetEndpointsParams,
+    ) -> Result<(), ErrorObject> {
+        Ok(())
+    }
+
+    async fn set_services(
+        &self,
+        _key: NodeKey,
+        _params: SetServicesParams,
+    ) -> Result<(), ErrorObject> {
+        Ok(())
+    }
+
+    async fn report_events(
+        &self,
+        _key: NodeKey,
+        _params: ReportEventsParams,
+    ) -> Result<(), ErrorObject> {
+        Ok(())
+    }
+
+    async fn logout(&self, key: NodeKey) -> Result<(), ErrorObject> {
+        self.state.lock().unwrap().logouts.push(key);
+        Ok(())
+    }
+
+    async fn mint_child_key(
+        &self,
+        _key: NodeKey,
+        _params: MintChildKeyParams,
+    ) -> Result<MintChildKeyResult, ErrorObject> {
+        Err(ErrorObject::from_code(ErrorCode::DelegationDenied))
+    }
+
+    fn subscribe(&self, network: &NetworkId) -> watch::Receiver<u64> {
+        self.notifications.lock().unwrap()[network].subscribe()
+    }
+
+    async fn netmap_for(
+        &self,
+        network: &NetworkId,
+        key: NodeKey,
+        request: NetmapRequest,
+    ) -> Result<Option<NetmapPush>, ErrorObject> {
+        *self
+            .netmap_calls
+            .lock()
+            .unwrap()
+            .entry(*network)
+            .or_default() += 1;
+        if let Some(code) = self.removed.lock().unwrap().get(&key) {
+            return Err(ErrorObject::from_code(*code));
+        }
+        if !self.notifications.lock().unwrap().contains_key(network) {
+            return Err(ErrorObject::new(
+                ErrorCode::NodeRemoved,
+                "The network was deleted.",
+            ));
+        }
+        if !self.state.lock().unwrap().registered.contains(&key) {
+            return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .netmap_requests
+            .push(request.clone());
+        if *self.map_error.lock().unwrap() {
+            return Err(ErrorObject::new(
+                ErrorCode::NetmapTooLarge,
+                "The network map for this node is larger than the control frame limit.",
+            )
+            .with_hint("Reduce the number of nodes, services or ingress entries."));
+        }
+        let gate = self.map_build_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        let version = if *network == network_a() {
+            *self.version.lock().unwrap()
+        } else {
+            1
+        };
+        let mut map = make_netmap_in(version, key, *network);
+        if std::mem::take(&mut *self.stale_once.lock().unwrap()) {
+            map.version -= 1;
+        }
+        let version = map.version;
+        if !request.first_map && !request.force_full && version <= request.last_version {
+            return Ok(None);
+        }
+        let payload = PushEvent::Netmap(Box::new(map))
+            .encode()
+            .expect("encode the netmap event");
+        let count = *self.parts.lock().unwrap();
+        if count > 1 {
+            let chunk = payload.len().div_ceil(count as usize).max(1);
+            let slices: Vec<&[u8]> = payload.chunks(chunk).collect();
+            let total = slices.len() as u8;
+            let frames = slices
+                .iter()
+                .enumerate()
+                .map(|(index, bytes)| {
+                    let part =
+                        latchet_proto::netmap::NetmapPart::new(version, index as u8, total, bytes);
+                    let event = PushEvent::Part(Box::new(part))
+                        .encode()
+                        .expect("encode a part");
+                    encode_frame(&event).expect("frame a part")
+                })
+                .collect();
+            return Ok(Some(NetmapPush {
+                version,
+                kind: NetmapKind::Full,
+                frames,
+                bytes: payload.len(),
+            }));
+        }
+        Ok(Some(NetmapPush {
+            version,
+            kind: NetmapKind::Full,
+            frames: vec![encode_frame(&payload).expect("frame the netmap event")],
+            bytes: payload.len(),
+        }))
+    }
+
+    async fn disconnected(&self, key: NodeKey, counted: bool) {
+        self.state.lock().unwrap().disconnects.push((key, counted));
+    }
+
+    fn netmap_build_estimate(&self) -> Duration {
+        self.wakeups.fetch_add(1, Ordering::Relaxed);
+        Duration::from_millis(20)
+    }
+
+    fn pending_registration(&self, delta: i32) {
+        self.state
+            .lock()
+            .unwrap()
+            .pending_registration_changes
+            .push(delta);
+    }
+}
+
+fn network_a() -> NetworkId {
+    NetworkId::from_slice(&[7; 16]).unwrap()
+}
+
+fn network_b() -> NetworkId {
+    NetworkId::from_slice(&[8; 16]).unwrap()
+}
+
+fn make_netmap(version: u64, key: NodeKey) -> Netmap {
+    make_netmap_in(version, key, network_a())
+}
+
+fn make_netmap_in(version: u64, key: NodeKey, network: NetworkId) -> Netmap {
+    Netmap {
+        version,
+        network: Network {
+            id: network,
+            suffix: SUFFIX.to_owned(),
+        },
+        self_node: SelfNode {
+            key: NodeId::from_slice(&key).unwrap(),
+            name: NodeName::parse("node-a").unwrap(),
+            ip: "100.64.0.5".parse().unwrap(),
+            tags: vec![Tag::parse("svc").unwrap()],
+            expires_at: None,
+            routes_out: None,
+            routes_in: None,
+            ip6: None,
+        },
+        peers: vec![],
+        relays: vec![],
+        relay_ticket: {
+            let payload = latchet_proto::netmap::RelayTicketPayload::new(
+                NodeId::from_slice(&key).unwrap(),
+                network,
+                1_760_003_600,
+            );
+            let bytes = serde_json::to_vec(&payload).unwrap();
+            RelayTicket::from_raw(&bytes, &[0u8; 64])
+        },
+        endpoints: vec![],
+        server_time: 1_760_000_000,
+        server_key_next: None,
+        lock_policy: None,
+        names: None,
+        multihop_offers: None,
+    }
+}
+
+struct TestServer {
+    addr: SocketAddr,
+    handler: TestHandler,
+    version: watch::Sender<u64>,
+    shutdown: watch::Sender<bool>,
+    server_key: NodeKey,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TestServer {
+    async fn start(config: Config) -> Self {
+        let identity = Arc::new(Identity::generate().unwrap());
+        let server_key = identity.node_key();
+        let version = watch::channel(0u64).0;
+        let handler = TestHandler {
+            notifications: Arc::new(Mutex::new(HashMap::from([
+                (network_a(), version.clone()),
+                (network_b(), watch::channel(1).0),
+            ]))),
+            ..TestHandler::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let server = Arc::new(ControlServer::new(
+            move || Arc::clone(&identity),
+            Arc::new(handler.clone()),
+            config,
+        ));
+        let task = tokio::spawn(async move {
+            let _ = server.serve(listener, shutdown_rx).await;
+        });
+        Self {
+            addr,
+            handler,
+            version,
+            shutdown,
+            server_key,
+            task,
+        }
+    }
+
+    /// Starts a server whose handler reports every map as too large.
+    async fn start_map_error() -> Self {
+        let identity = Arc::new(Identity::generate().unwrap());
+        let server_key = identity.node_key();
+        let version = watch::channel(0u64).0;
+        let handler = TestHandler {
+            notifications: Arc::new(Mutex::new(HashMap::from([
+                (network_a(), version.clone()),
+                (network_b(), watch::channel(1).0),
+            ]))),
+            map_error: Arc::new(Mutex::new(true)),
+            ..TestHandler::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let server = Arc::new(ControlServer::new(
+            move || Arc::clone(&identity),
+            Arc::new(handler.clone()),
+            Config::default(),
+        ));
+        let task = tokio::spawn(async move {
+            let _ = server.serve(listener, shutdown_rx).await;
+        });
+        Self {
+            addr,
+            handler,
+            version,
+            shutdown,
+            server_key,
+            task,
+        }
+    }
+
+    /// Starts a server whose handler splits every push into `count` part frames.
+    async fn start_parts(count: u32) -> Self {
+        let identity = Arc::new(Identity::generate().unwrap());
+        let server_key = identity.node_key();
+        let version = watch::channel(0u64).0;
+        let handler = TestHandler {
+            notifications: Arc::new(Mutex::new(HashMap::from([
+                (network_a(), version.clone()),
+                (network_b(), watch::channel(1).0),
+            ]))),
+            parts: Arc::new(Mutex::new(count)),
+            ..TestHandler::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let server = Arc::new(ControlServer::new(
+            move || Arc::clone(&identity),
+            Arc::new(handler.clone()),
+            Config::default(),
+        ));
+        let task = tokio::spawn(async move {
+            let _ = server.serve(listener, shutdown_rx).await;
+        });
+        Self {
+            addr,
+            handler,
+            version,
+            shutdown,
+            server_key,
+            task,
+        }
+    }
+
+    async fn connect(&self) -> Client {
+        Client::connect(self.addr, self.server_key).await
+    }
+
+    /// Connects with the control ALPN, or without any ALPN.
+    async fn connect_version(&self, alpn: bool) -> Client {
+        Client::connect_version(
+            self.addr,
+            self.server_key,
+            Identity::generate().unwrap(),
+            alpn,
+        )
+        .await
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        self.task.abort();
+    }
+}
+
+enum Message {
+    Response(Response),
+    Event(PushEvent),
+    Closed,
+}
+
+struct Client {
+    tls: TlsStream<TcpStream>,
+    decoder: FrameDecoder,
+}
+
+impl Client {
+    async fn connect(addr: SocketAddr, server_key: NodeKey) -> Self {
+        Self::connect_with(addr, server_key, Identity::generate().unwrap()).await
+    }
+
+    /// Connects with a caller supplied identity, so a test can hold two
+    /// connections that present the same node key.
+    async fn connect_with(addr: SocketAddr, server_key: NodeKey, identity: Identity) -> Self {
+        Self::connect_version(addr, server_key, identity, true).await
+    }
+
+    /// Connects with the control-channel ALPN, or with no ALPN at all to
+    /// check that the server refuses such a client.
+    async fn connect_version(
+        addr: SocketAddr,
+        server_key: NodeKey,
+        identity: Identity,
+        alpn: bool,
+    ) -> Self {
+        let mut config = client_config_control(&identity, server_key).unwrap();
+        if !alpn {
+            config.alpn_protocols.clear();
+        }
+        let connector = TlsConnector::from(Arc::new(config));
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from(SERVER_NAME).unwrap();
+        let tls = connector.connect(name, stream).await.unwrap();
+        Self {
+            tls,
+            decoder: FrameDecoder::new(),
+        }
+    }
+
+    async fn send_raw(&mut self, payload: &[u8]) {
+        let frame = encode_frame(payload).unwrap();
+        self.tls.write_all(&frame).await.unwrap();
+        self.tls.flush().await.unwrap();
+    }
+
+    async fn send(&mut self, id: u64, method: Method, params: serde_json::Value) {
+        let request = Request { id, method, params };
+        let payload = request.encode().unwrap();
+        self.send_raw(&payload).await;
+    }
+
+    async fn send_json(&mut self, value: &serde_json::Value) {
+        let payload = serde_json::to_vec(value).unwrap();
+        self.send_raw(&payload).await;
+    }
+
+    async fn next(&mut self) -> Message {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(payload) = self.decoder.next_frame().unwrap() {
+                let value: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                if value.get("event").is_some() {
+                    return Message::Event(PushEvent::decode(&payload).unwrap());
+                }
+                return Message::Response(Response::decode(&payload).unwrap());
+            }
+            let mut buffer = [0u8; 4096];
+            let read = match tokio::time::timeout_at(deadline, self.tls.read(&mut buffer)).await {
+                Ok(Ok(read)) => read,
+                // A closed or reset stream is what a client sees when the
+                // server ends the connection; both mean "closed" here.
+                Ok(Err(_)) => return Message::Closed,
+                Err(_) => panic!("timed out waiting for a server message"),
+            };
+            if read == 0 {
+                return Message::Closed;
+            }
+            self.decoder.push(&buffer[..read]).unwrap();
+        }
+    }
+
+    fn register_params() -> RegisterParams {
+        RegisterParams {
+            join_secret: None,
+            name: None,
+            hostname: "test-host".to_owned(),
+            os: "linux".to_owned(),
+            arch: "x86_64".to_owned(),
+            version: "0.1.0".to_owned(),
+            ephemeral: None,
+            protocol: 1,
+            lock: None,
+        }
+    }
+
+    async fn watch(&mut self) -> u64 {
+        self.send(2, Method::WatchNetmap, ping_params()).await;
+        assert!(matches!(
+            self.next().await,
+            Message::Response(Response::Ok { id: 2, .. })
+        ));
+        self.next_map().await
+    }
+
+    async fn next_map(&mut self) -> u64 {
+        match self.next().await {
+            Message::Event(PushEvent::Netmap(map)) => map.version,
+            other => panic!("expected a map, got {}", describe(other)),
+        }
+    }
+
+    async fn register(&mut self) {
+        let params = serde_json::to_value(Self::register_params()).unwrap();
+        self.send(1, Method::Register, params).await;
+        match self.next().await {
+            Message::Response(Response::Ok { id, .. }) => assert_eq!(id, 1),
+            other => panic!("register failed: {}", describe(other)),
+        }
+    }
+}
+
+fn describe(message: Message) -> String {
+    match message {
+        Message::Response(response) => format!("{response:?}"),
+        Message::Event(event) => format!("{event:?}"),
+        Message::Closed => "closed".to_owned(),
+    }
+}
+
+fn ping_params() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+#[tokio::test]
+async fn a_client_without_the_control_alpn_is_closed_before_register() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect_version(false).await;
+    let params = serde_json::to_value(Client::register_params()).unwrap();
+    client.send(1, Method::Register, params).await;
+    assert!(matches!(client.next().await, Message::Closed));
+    assert!(server
+        .handler
+        .state
+        .lock()
+        .unwrap()
+        .registrations
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_register_of_another_protocol_version_says_which_side_to_upgrade() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    // A newer node sends its own protocol number and a member this version
+    // does not know; it still learns which side to upgrade.
+    let mut params = serde_json::to_value(Client::register_params()).unwrap();
+    params["protocol"] = 2.into();
+    params["version"] = "0.9.0".into();
+    params["new_member"] = true.into();
+    client.send(1, Method::Register, params).await;
+    match client.next().await {
+        Message::Response(Response::Err { id, error }) => {
+            assert_eq!(id, 1);
+            assert_eq!(error.code, ErrorCode::VersionUnsupported);
+            assert!(
+                error
+                    .hint
+                    .starts_with("The control plane needs Latchet 0.9.0 to work with this node. "),
+                "{}",
+                error.hint
+            );
+        }
+        other => panic!("expected version_unsupported, got {}", describe(other)),
+    }
+    assert!(matches!(client.next().await, Message::Closed));
+    assert!(server
+        .handler
+        .state
+        .lock()
+        .unwrap()
+        .registrations
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_network_change_wakes_only_its_own_sessions() {
+    let server = TestServer::start(Config::default()).await;
+    let mut a = [server.connect().await, server.connect().await];
+    let mut b = Vec::new();
+    for _ in 0..2 {
+        let identity = Identity::generate().unwrap();
+        server
+            .handler
+            .other_network
+            .lock()
+            .unwrap()
+            .insert(identity.node_key());
+        b.push(Client::connect_with(server.addr, server.server_key, identity).await);
+    }
+    for client in a.iter_mut().chain(&mut b) {
+        client.register().await;
+    }
+    for client in a.iter_mut().chain(&mut b) {
+        client.watch().await;
+    }
+    let before = server.handler.netmap_calls.lock().unwrap().clone();
+    let wakeups = server.handler.wakeups.load(Ordering::Relaxed);
+    server.handler.bump();
+    let version = *server.version.borrow();
+    for client in &mut a {
+        assert_eq!(client.next_map().await, version);
+    }
+    for client in &mut b {
+        // Wait through the push coalescing window. A spurious wake that does
+        // not produce a map still shows up in the handler counters.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), client.next())
+                .await
+                .is_err()
+        );
+    }
+    let after = server.handler.netmap_calls.lock().unwrap();
+    assert_eq!(after[&network_a()], before[&network_a()] + 2);
+    assert_eq!(after[&network_b()], before[&network_b()]);
+    assert_eq!(server.handler.wakeups.load(Ordering::Relaxed), wakeups + 2);
+}
+
+#[tokio::test]
+async fn removed_and_expired_sessions_close_after_one_wake() {
+    let server = TestServer::start(Config::default()).await;
+    let mut victims = Vec::new();
+    for code in [ErrorCode::NodeRemoved, ErrorCode::NodeExpired] {
+        let identity = Identity::generate().unwrap();
+        let key = identity.node_key();
+        victims.push((
+            Client::connect_with(server.addr, server.server_key, identity).await,
+            key,
+            code,
+        ));
+    }
+    let mut survivor = server.connect().await;
+    for (client, ..) in &mut victims {
+        client.register().await;
+    }
+    survivor.register().await;
+    for (client, ..) in &mut victims {
+        client.watch().await;
+    }
+    survivor.watch().await;
+    for (_, key, code) in &victims {
+        server.handler.removed.lock().unwrap().insert(*key, *code);
+    }
+    server.handler.bump();
+    for (client, _, code) in &mut victims {
+        assert!(
+            matches!(client.next().await, Message::Event(PushEvent::MapError { error }) if error.code == *code)
+        );
+        assert!(matches!(client.next().await, Message::Closed));
+    }
+    assert_eq!(survivor.next_map().await, *server.version.borrow());
+    survivor.send(3, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        survivor.next().await,
+        Message::Response(Response::Ok { id: 3, .. })
+    ));
+}
+
+#[tokio::test]
+async fn closed_network_watch_checks_removal_once_without_a_version_change() {
+    let server = TestServer::start(Config::default()).await;
+    let identity = Identity::generate().unwrap();
+    server
+        .handler
+        .other_network
+        .lock()
+        .unwrap()
+        .insert(identity.node_key());
+    let mut client = Client::connect_version(server.addr, server.server_key, identity, true).await;
+    client.register().await;
+    client.watch().await;
+    server
+        .handler
+        .notifications
+        .lock()
+        .unwrap()
+        .remove(&network_b());
+    assert!(
+        matches!(client.next().await, Message::Event(PushEvent::MapError { error }) if error.code == ErrorCode::NodeRemoved && error.message.contains("network was deleted"))
+    );
+    assert!(matches!(client.next().await, Message::Closed));
+    assert_eq!(server.handler.netmap_calls.lock().unwrap()[&network_b()], 2);
+}
+
+#[tokio::test]
+async fn register_then_ping() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::Ping, ping_params()).await;
+    match client.next().await {
+        Message::Response(Response::Ok { id, .. }) => assert_eq!(id, 2),
+        other => panic!("expected ok ping, got {}", describe(other)),
+    }
+}
+
+#[tokio::test]
+async fn ping_before_register_is_unauthorized_and_closes() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.send(1, Method::Ping, ping_params()).await;
+    match client.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::Unauthorized);
+        }
+        other => panic!("expected unauthorized, got {}", describe(other)),
+    }
+    assert!(matches!(client.next().await, Message::Closed));
+}
+
+#[tokio::test]
+async fn answered_pings_reach_the_handler_and_refused_ones_do_not() {
+    let server = TestServer::start(Config::default()).await;
+    let mut early = server.connect().await;
+    early.send(1, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        early.next().await,
+        Message::Response(Response::Err { .. })
+    ));
+    assert_eq!(server.handler.pings.load(Ordering::Relaxed), 0);
+
+    let mut client = server.connect().await;
+    client.register().await;
+    let mut answered = 0;
+    let mut limited = false;
+    for id in 10..200 {
+        client.send(id, Method::Ping, ping_params()).await;
+        match client.next().await {
+            Message::Response(Response::Ok { .. }) => answered += 1,
+            Message::Response(Response::Err { error, .. }) => {
+                assert_eq!(error.code, ErrorCode::RateLimited);
+                limited = true;
+                break;
+            }
+            other => panic!("expected a ping answer, got {}", describe(other)),
+        }
+    }
+    assert!(limited, "the ping bucket should refuse a burst this long");
+    assert!(answered >= 3);
+    assert_eq!(server.handler.pings.load(Ordering::Relaxed), answered);
+}
+
+#[tokio::test]
+async fn no_admin_capability_exists_on_the_control_channel() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    for (id, method) in [
+        (10, "policy_apply"),
+        (11, "policy_propose"),
+        (12, "key_create"),
+        (13, "node_remove"),
+        (14, "endpoint_create"),
+    ] {
+        client
+            .send_json(&serde_json::json!({"id": id, "method": method, "params": {}}))
+            .await;
+        match client.next().await {
+            Message::Response(Response::Err { error, .. }) => {
+                assert_eq!(
+                    error.code,
+                    ErrorCode::UnknownMethod,
+                    "{method} must not exist"
+                );
+            }
+            other => panic!("{method} must not be callable, got {}", describe(other)),
+        }
+    }
+    client.send(20, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+}
+
+#[tokio::test]
+async fn unknown_method_stays_open() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client
+        .send_json(&serde_json::json!({"id": 7, "method": "bogus", "params": {}}))
+        .await;
+    match client.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::UnknownMethod);
+        }
+        other => panic!("expected unknown_method, got {}", describe(other)),
+    }
+    client.send(8, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+}
+
+#[tokio::test]
+async fn watch_netmap_pushes_immediately() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    match client.next().await {
+        Message::Event(PushEvent::Netmap(map)) => {
+            assert_eq!(map.self_node.name.as_str(), "node-a");
+        }
+        other => panic!("expected netmap, got {}", describe(other)),
+    }
+}
+
+#[tokio::test]
+async fn ping_is_answered_while_the_first_map_is_still_building() {
+    let server = TestServer::start(Config::default()).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *server.handler.map_build_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { id: 2, .. })
+    ));
+    client.send(3, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { id: 3, .. })
+    ));
+    gate.add_permits(1);
+    assert!(matches!(
+        client.next().await,
+        Message::Event(PushEvent::Netmap(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_map_that_does_not_fit_is_pushed_as_map_error() {
+    let server = TestServer::start_map_error().await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    match client.next().await {
+        Message::Event(PushEvent::MapError { error }) => {
+            assert_eq!(error.code, ErrorCode::NetmapTooLarge);
+            assert!(error.hint.contains("Reduce the number"));
+        }
+        other => panic!("expected map_error, got {}", describe(other)),
+    }
+    assert!(matches!(client.next().await, Message::Closed));
+}
+
+#[tokio::test]
+async fn netmap_is_pushed_when_the_version_changes() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    assert!(matches!(
+        client.next().await,
+        Message::Event(PushEvent::Netmap(_))
+    ));
+    let before = *server.version.borrow();
+    server.handler.bump();
+    match client.next().await {
+        Message::Event(PushEvent::Netmap(map)) => assert!(map.version > before),
+        other => panic!("expected newer netmap, got {}", describe(other)),
+    }
+}
+
+#[tokio::test]
+async fn malformed_frame_length_closes_the_connection() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    // A declared length of one byte is below the minimum frame size.
+    client.tls.write_all(&1u32.to_be_bytes()).await.unwrap();
+    client.tls.write_all(&[0x7b]).await.unwrap();
+    client.tls.flush().await.unwrap();
+    assert!(matches!(client.next().await, Message::Closed));
+}
+
+#[tokio::test]
+async fn idle_connections_are_closed() {
+    let config = Config {
+        idle_timeout: Duration::from_millis(150),
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    assert!(matches!(client.next().await, Message::Closed));
+}
+
+#[tokio::test]
+async fn logout_is_answered_then_closes() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::Logout, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    assert!(matches!(client.next().await, Message::Closed));
+    assert_eq!(server.handler.state.lock().unwrap().logouts.len(), 1);
+}
+
+#[tokio::test]
+async fn pause_returns_unknown_method_for_default_handler_without_closing() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::Pause, ping_params()).await;
+    match client.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::UnknownMethod);
+        }
+        other => panic!("expected unknown_method, got {}", describe(other)),
+    }
+    // Bad params on pause are still rejected strictly.
+    client
+        .send(3, Method::Pause, serde_json::json!({"extra": 1}))
+        .await;
+    match client.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::InvalidParams);
+        }
+        other => panic!("expected invalid_params, got {}", describe(other)),
+    }
+}
+
+#[tokio::test]
+async fn netmap_event_round_trips() {
+    let key = [3u8; 32];
+    let map = make_netmap(1, key);
+    let event = PushEvent::Netmap(Box::new(map));
+    let payload = event.encode().unwrap();
+    match PushEvent::decode(&payload) {
+        Ok(_) => {}
+        Err(error) => panic!(
+            "netmap event did not decode: {error:?} payload={}",
+            String::from_utf8_lossy(&payload)
+        ),
+    }
+}
+
+#[tokio::test]
+async fn report_events_is_rate_limited() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    let params = serde_json::json!({"events": [{
+        "peer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "proto": "tcp",
+        "port": 8000,
+        "result": "denied",
+        "ts": 1_760_000_000u64
+    }]});
+    client.send(2, Method::ReportEvents, params.clone()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    client.send(3, Method::ReportEvents, params).await;
+    match client.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!("expected rate_limited, got {}", describe(other)),
+    }
+}
+
+#[tokio::test]
+async fn empty_result_round_trips() {
+    let value = serde_json::to_value(EmptyResult {}).unwrap();
+    assert!(value.is_object());
+}
+
+/// Waits until the pending-registration count the handler was told about
+/// reaches `want`: the accept path and the test client are separate tasks.
+async fn wait_for_pending(server: &TestServer, want: i64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let current: i64 = server
+            .handler
+            .state
+            .lock()
+            .unwrap()
+            .pending_registration_changes
+            .iter()
+            .map(|delta| i64::from(*delta))
+            .sum();
+        if current == want {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pending-registration count stayed at {current}, wanted {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_connection_waiting_for_register_is_counted_until_it_registers() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    wait_for_pending(&server, 1).await;
+    client.register().await;
+    wait_for_pending(&server, 0).await;
+}
+
+#[tokio::test]
+async fn a_connection_that_never_registers_is_counted_until_it_closes() {
+    let server = TestServer::start(Config::default()).await;
+    let socket = TcpStream::connect(server.addr).await.unwrap();
+    wait_for_pending(&server, 1).await;
+    drop(socket);
+    wait_for_pending(&server, 0).await;
+}
+
+#[tokio::test]
+async fn connections_above_the_unregistered_limit_are_dropped() {
+    let config = Config {
+        max_unregistered: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    // The first connection stays in its TLS handshake, so it holds the only
+    // permit and the second one must be refused before it costs a handshake.
+    let first = TcpStream::connect(server.addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut second = TcpStream::connect(server.addr).await.unwrap();
+    let mut buffer = [0u8; 1];
+    match tokio::time::timeout(Duration::from_secs(2), second.read(&mut buffer)).await {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        Ok(Ok(_)) => panic!("the refused connection was served instead of closed"),
+        Err(_) => panic!("the refused connection stayed open"),
+    }
+    drop(first);
+}
+
+#[tokio::test]
+async fn a_node_cannot_hold_more_connections_than_the_limit() {
+    let config = Config {
+        max_connections_per_node: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let seed = [21u8; 32];
+    let mut first = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    first.register().await;
+    // The same node key may not register a second connection while the first
+    // one is held: the answer says so and the connection is closed.
+    let mut second = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    second
+        .send(
+            1,
+            Method::Register,
+            serde_json::to_value(Client::register_params()).unwrap(),
+        )
+        .await;
+    match second.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!("expected rate_limited, got {}", describe(other)),
+    }
+    assert!(matches!(second.next().await, Message::Closed));
+    // The refused attempt did not consume the node's slot: the first
+    // connection still works.
+    first.send(2, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        first.next().await,
+        Message::Response(Response::Ok { id: 2, .. })
+    ));
+    // Once the first connection is gone the same key registers again.
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut third = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    third.register().await;
+}
+
+#[tokio::test]
+async fn registration_attempts_are_limited_per_source_address() {
+    let config = Config {
+        registration_attempts_per_minute: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let mut first = server.connect().await;
+    first.register().await;
+    let mut second = server.connect().await;
+    second
+        .send(
+            1,
+            Method::Register,
+            serde_json::to_value(Client::register_params()).unwrap(),
+        )
+        .await;
+    assert!(matches!(second.next().await, Message::Closed));
+    assert_eq!(server.handler.state.lock().unwrap().registered.len(), 1);
+}
+#[tokio::test]
+async fn a_registered_connection_is_counted_and_a_refused_one_is_not() {
+    // The handler counts live control connections; the flag it receives on the
+    // disconnect callback must say whether the connection was counted, or a
+    // hand-over would take the node offline on the old connection.
+    let server = TestServer::start(Config::default()).await;
+
+    // A connection whose registration succeeded is counted.
+    let mut registered = server.connect().await;
+    registered.register().await;
+    drop(registered);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let recorded = server.handler.state.lock().unwrap().disconnects.clone();
+        if recorded.iter().any(|(_, counted)| *counted) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a registered connection must be reported as counted: {recorded:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // A connection refused before registering is not counted.
+    let mut refused = server.connect().await;
+    refused.send(1, Method::Ping, ping_params()).await;
+    assert!(matches!(refused.next().await, Message::Response(_)));
+    assert!(matches!(refused.next().await, Message::Closed));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let recorded = server.handler.state.lock().unwrap().disconnects.clone();
+        if recorded.iter().any(|(_, counted)| !*counted) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a connection refused before registration must not be counted: {recorded:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_of_map_changes_is_pushed_once() {
+    // A policy apply or several nodes joining in the same moment must not cost
+    // one full map write per change on every watched connection.
+    let config = Config {
+        netmap_push_delay: Duration::from_millis(80),
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    let first = match client.next().await {
+        Message::Event(PushEvent::Netmap(map)) => map.version,
+        other => panic!("expected netmap, got {}", describe(other)),
+    };
+
+    // Bump on a multithreaded runtime with a short pause: the connection task
+    // runs between two changes, so without coalescing each change would be its
+    // own push.
+    let burst = 6;
+    for _ in 0..burst {
+        server.handler.bump();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    match client.next().await {
+        Message::Event(PushEvent::Netmap(map)) => assert_eq!(map.version, first + burst),
+        other => panic!("expected the newest map, got {}", describe(other)),
+    }
+    // The whole burst was already coalesced; nothing else may arrive.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), client.next())
+            .await
+            .is_err(),
+        "a burst of changes produced more than one push"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_push_does_not_consume_the_latest_map_notification() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    let first = match client.next().await {
+        Message::Event(PushEvent::Netmap(map)) => map.version,
+        other => panic!("expected the first map, got {}", describe(other)),
+    };
+
+    // The cached snapshot is newer than the client's map, but it has not
+    // incorporated the change that woke the watch. No subsequent change will
+    // wake it again.
+    *server.handler.stale_once.lock().unwrap() = true;
+    *server.handler.version.lock().unwrap() = first + 1;
+    server.handler.bump();
+    match client.next().await {
+        Message::Event(PushEvent::Netmap(map)) => assert_eq!(map.version, first + 2),
+        other => panic!("expected the announced map, got {}", describe(other)),
+    }
+}
+
+#[tokio::test]
+async fn netmap_resync_repeats_the_map_and_is_rate_limited() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    let first_version = match client.next().await {
+        Message::Event(PushEvent::Netmap(map)) => map.version,
+        other => panic!("expected netmap, got {}", describe(other)),
+    };
+    // A resync is answered, and then the map is pushed again even though its
+    // version is not newer: that is how a node whose merged view is unusable
+    // returns to a known state.
+    client.send(3, Method::NetmapResync, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    match client.next().await {
+        Message::Event(PushEvent::Netmap(map)) => assert_eq!(map.version, first_version),
+        other => panic!("expected the repeated netmap, got {}", describe(other)),
+    }
+    // A second resync in the same second is refused instead of amplified.
+    client.send(4, Method::NetmapResync, ping_params()).await;
+    match client.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!("expected rate_limited, got {}", describe(other)),
+    }
+}
+
+#[tokio::test]
+async fn the_push_request_carries_the_resync_flag() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    let params = RegisterParams {
+        ..Client::register_params()
+    };
+    client
+        .send(1, Method::Register, serde_json::to_value(&params).unwrap())
+        .await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    assert!(matches!(
+        client.next().await,
+        Message::Event(PushEvent::Netmap(_))
+    ));
+    {
+        let state = server.handler.state.lock().unwrap();
+        let request = state.netmap_requests.last().expect("a push request");
+        assert!(request.first_map);
+        assert!(!request.force_full);
+    }
+    client.send(3, Method::NetmapResync, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    assert!(matches!(
+        client.next().await,
+        Message::Event(PushEvent::Netmap(_))
+    ));
+    {
+        let state = server.handler.state.lock().unwrap();
+        assert!(
+            state
+                .netmap_requests
+                .last()
+                .expect("a push request")
+                .force_full,
+            "a resync must ask the handler for a whole map"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sharded_push_writes_consecutive_part_frames() {
+    let server = TestServer::start_parts(2).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client.send(2, Method::WatchNetmap, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        match client.next().await {
+            Message::Event(PushEvent::Part(part)) => seen.push(*part),
+            other => panic!("expected a part, got {}", describe(other)),
+        }
+    }
+    assert_eq!(seen[0].index, 0);
+    assert_eq!(seen[1].index, 1);
+    assert!(seen.iter().all(|part| part.count == 2));
+    assert!(seen.iter().all(|part| part.version == seen[0].version));
+    // The connection stays usable after a sharded push.
+    client.send(3, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { .. })
+    ));
+}
+
+#[test]
+fn the_push_window_shares_a_build_round_among_the_build_workers() {
+    // Four workers building 3 ms maps for 2,000 connections take 1.5 s a
+    // round, so the window sits at its four second ceiling. Sharing the round
+    // among 44 CPUs instead made it 2 s, and a fast build then doubled the
+    // pushes after a join burst.
+    let config = Config::default();
+    let window = config.netmap_push_delay_for(2000, Duration::from_millis(3), 4);
+    assert_eq!(window, Duration::from_secs(4));
+    let per_cpu = config.netmap_push_delay_for(2000, Duration::from_millis(3), 44);
+    assert_eq!(per_cpu, Duration::from_secs(2));
+    // A small network keeps the short window.
+    assert_eq!(
+        config.netmap_push_delay_for(3, Duration::from_millis(3), 4),
+        config.netmap_push_delay
+    );
+}

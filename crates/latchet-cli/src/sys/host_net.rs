@@ -1,0 +1,610 @@
+//! Reads the host's addresses and routes for the TUN conflict checks.
+//!
+//! The route installer in this crate drives the system tools, so the readers do
+//! the same: no netlink or routing socket code of our own. Linux is read with
+//! `ip`; macOS with `ifconfig`, `netstat -rn` and `route -n get`. Elsewhere the
+//! readers say "unsupported" and the callers report the check as not made.
+
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::path::Path;
+
+use latchet_proto::ip::Ipv4Cidr;
+
+use crate::tun_check::{HostFacts, LocalRoute, Subnet};
+
+/// Most lines of command output or resolver file that are read.
+const MAX_LINES: usize = 4096;
+
+/// Reads interface subnets, main-table routes, default gateways, the system
+/// name servers and the addresses of the control plane host.
+///
+/// An error means the host cannot be inspected here.
+pub fn gather(resolv_conf: &Path, control_host: Option<&str>) -> io::Result<HostFacts> {
+    let (interfaces, (routes, gateways)) = if cfg!(target_os = "macos") {
+        let addresses = run_tool("ifconfig", &[])?;
+        let routes = run_tool("netstat", &["-rn", "-f", "inet"])?;
+        (parse_ifconfig(&addresses), parse_netstat_routes(&routes))
+    } else {
+        let addresses = run_ip(&["-4", "-o", "addr", "show"])?;
+        let routes = run_ip(&["-4", "route", "show", "table", "main"])?;
+        (parse_addresses(&addresses), parse_routes(&routes))
+    };
+    let mut facts = HostFacts {
+        interfaces,
+        ..HostFacts::default()
+    };
+    facts.routes = routes;
+    facts.gateways = gateways;
+    if let Ok(text) = std::fs::read_to_string(resolv_conf) {
+        facts.nameservers = parse_nameservers(&text);
+    }
+    if let Some(host) = control_host {
+        facts.control = resolve_ipv4(host);
+    }
+    Ok(facts)
+}
+
+/// Asks the kernel which interface it would send a packet for `address` through.
+///
+/// `Ok(None)` means the kernel has no route. Platforms without the tool return
+/// an `Unsupported` error.
+pub fn route_get(address: Ipv4Addr) -> io::Result<Option<String>> {
+    if cfg!(target_os = "macos") {
+        return bsd_route_get(&["-n", "get", "-inet", &address.to_string()]);
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let output = std::process::Command::new("ip")
+        .args(["-4", "route", "get", &address.to_string()])
+        .output()
+        .map_err(unsupported_when_missing)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Asks the kernel which interface it would send an IPv6 packet for `address` through.
+pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
+    if cfg!(target_os = "macos") {
+        return bsd_route_get(&["-n", "get", "-inet6", &address.to_string()]);
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let output = std::process::Command::new("ip")
+        .args(["-6", "route", "get", &address.to_string()])
+        .output()
+        .map_err(unsupported_when_missing)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Reports whether IPv6 is disabled on this Linux host (or on `device` if given).
+///
+/// Returns `None` on non-Linux platforms where `/proc/sys/net/ipv6` does not apply.
+pub fn ipv6_disabled(device: Option<&str>) -> Option<bool> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    Some(ipv6_disabled_at(Path::new("/proc/sys/net/ipv6"), device))
+}
+
+/// Inspects a sysctl directory shaped like `/proc/sys/net/ipv6`.
+pub fn ipv6_disabled_at(ipv6_root: &Path, device: Option<&str>) -> bool {
+    if !ipv6_root.is_dir() {
+        return true;
+    }
+    let is_one = |rel: &str| {
+        std::fs::read_to_string(ipv6_root.join(rel))
+            .map(|text| text.trim() == "1")
+            .unwrap_or(false)
+    };
+    if is_one("conf/all/disable_ipv6") || is_one("conf/default/disable_ipv6") {
+        return true;
+    }
+    if let Some(dev) = device {
+        if !dev.is_empty() && !dev.contains('/') && is_one(&format!("conf/{dev}/disable_ipv6")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn run_ip(args: &[&str]) -> io::Result<String> {
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let output = std::process::Command::new("ip")
+        .args(args)
+        .output()
+        .map_err(unsupported_when_missing)?;
+    if !output.status.success() {
+        return Err(io::Error::other("the ip tool could not list the addresses"));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs `route` with the arguments of one lookup and returns the interface.
+fn bsd_route_get(args: &[&str]) -> io::Result<Option<String>> {
+    let output = std::process::Command::new("route")
+        .args(args)
+        .output()
+        .map_err(unsupported_when_missing)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(BsdRoute::parse(&String::from_utf8_lossy(&output.stdout)).and_then(|route| route.interface))
+}
+
+fn run_tool(program: &str, args: &[&str]) -> io::Result<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(unsupported_when_missing)?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "{program} could not read the host"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn unsupported_when_missing(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::NotFound {
+        io::Error::from(io::ErrorKind::Unsupported)
+    } else {
+        error
+    }
+}
+
+/// The IPv4 addresses of a host name, or the address itself.
+pub fn resolve_ipv4(host: &str) -> Vec<Ipv4Addr> {
+    if let Ok(address) = host.parse::<Ipv4Addr>() {
+        return vec![address];
+    }
+    match (host, 0).to_socket_addrs() {
+        Ok(found) => found
+            .filter_map(|address| match address.ip() {
+                std::net::IpAddr::V4(v4) => Some(v4),
+                std::net::IpAddr::V6(_) => None,
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Parses `ip -4 -o addr show`.
+pub fn parse_addresses(text: &str) -> Vec<Subnet> {
+    let mut subnets = Vec::new();
+    for line in text.lines().take(MAX_LINES) {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let (Some(device), Some(at)) = (
+            tokens.get(1),
+            tokens.iter().position(|token| *token == "inet"),
+        ) else {
+            continue;
+        };
+        let Some(first) = tokens.get(at + 1) else {
+            continue;
+        };
+        let device = device.trim_end_matches(':');
+        // A point-to-point address prints "local peer remote/prefix"; the
+        // remote end is the subnet that matters.
+        let text = if first.contains('/') {
+            Some(*first)
+        } else {
+            tokens
+                .iter()
+                .position(|token| *token == "peer")
+                .and_then(|peer| tokens.get(peer + 1).copied())
+        };
+        if let Some(cidr) = text.and_then(parse_destination) {
+            subnets.push(Subnet {
+                device: device.to_owned(),
+                cidr,
+            });
+        }
+    }
+    subnets
+}
+
+/// Parses `ip -4 route show table main` into non-default routes and the
+/// gateways of default routes.
+pub fn parse_routes(text: &str) -> (Vec<LocalRoute>, Vec<Ipv4Addr>) {
+    let mut routes = Vec::new();
+    let mut gateways = Vec::new();
+    for line in text.lines().take(MAX_LINES) {
+        if line.starts_with(char::is_whitespace) {
+            // Continuation lines of a multipath route.
+            continue;
+        }
+        let mut tokens: Vec<&str> = line.split_whitespace().collect();
+        if matches!(
+            tokens.first(),
+            Some(&"blackhole" | &"unreachable" | &"prohibit" | &"throw")
+        ) {
+            tokens.remove(0);
+        }
+        let Some(destination) = tokens.first() else {
+            continue;
+        };
+        let value_after = |key: &str| {
+            tokens
+                .iter()
+                .position(|token| *token == key)
+                .and_then(|at| tokens.get(at + 1))
+                .copied()
+        };
+        if *destination == "default" || *destination == "0.0.0.0/0" {
+            if let Some(gateway) = value_after("via").and_then(|via| via.parse().ok()) {
+                gateways.push(gateway);
+            }
+            continue;
+        }
+        let Some(cidr) = parse_destination(destination) else {
+            continue;
+        };
+        routes.push(LocalRoute {
+            cidr,
+            device: value_after("dev").unwrap_or_default().to_owned(),
+        });
+    }
+    (routes, gateways)
+}
+
+/// Parses the name servers of a resolver file.
+pub fn parse_nameservers(text: &str) -> Vec<Ipv4Addr> {
+    text.lines()
+        .take(MAX_LINES)
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("nameserver"))
+                .then(|| words.next().and_then(|word| word.parse().ok()))
+                .flatten()
+        })
+        .collect()
+}
+
+/// Parses the interface of `ip -4 route get` output.
+pub fn parse_route_get(text: &str) -> Option<String> {
+    let first = text.lines().next()?;
+    let tokens: Vec<&str> = first.split_whitespace().collect();
+    let at = tokens.iter().position(|token| *token == "dev")?;
+    tokens.get(at + 1).map(|device| (*device).to_owned())
+}
+
+/// Parses macOS `ifconfig`: the IPv4 subnet of every interface address.
+///
+/// A point-to-point address (`inet A --> B netmask M`) counts as the subnet of
+/// its remote end, as on Linux.
+pub fn parse_ifconfig(text: &str) -> Vec<Subnet> {
+    let mut subnets = Vec::new();
+    let mut device = String::new();
+    for line in text.lines().take(MAX_LINES) {
+        if !line.starts_with(char::is_whitespace) {
+            if let Some((name, _)) = line.split_once(':') {
+                device = name.to_owned();
+            }
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first() != Some(&"inet") {
+            continue;
+        }
+        let Some(local) = tokens.get(1).and_then(|text| text.parse::<Ipv4Addr>().ok()) else {
+            continue;
+        };
+        let value_after = |key: &str| {
+            tokens
+                .iter()
+                .position(|token| *token == key)
+                .and_then(|at| tokens.get(at + 1))
+                .copied()
+        };
+        let address = value_after("-->")
+            .and_then(|text| text.parse::<Ipv4Addr>().ok())
+            .unwrap_or(local);
+        let Some(prefix) = value_after("netmask").and_then(parse_hex_mask) else {
+            continue;
+        };
+        subnets.push(Subnet {
+            device: device.clone(),
+            cidr: Ipv4Cidr::new(address, prefix),
+        });
+    }
+    subnets
+}
+
+/// A netmask as `ifconfig` prints it (`0xffffff00`), as a prefix length.
+fn parse_hex_mask(text: &str) -> Option<u8> {
+    let mask = u32::from_str_radix(text.strip_prefix("0x")?, 16).ok()?;
+    let prefix = mask.leading_ones();
+    // A mask with holes is not a prefix.
+    (mask.checked_shl(prefix).unwrap_or(0) == 0).then_some(prefix as u8)
+}
+
+/// Parses macOS `netstat -rn -f inet` into non-default routes and the gateways
+/// of default routes, like [parse_routes].
+///
+/// Interface-scoped routes (flag `I`) only apply to sockets bound to that
+/// interface, and cloned neighbour entries (flag `W`) are the link layer cache,
+/// not routes anybody configured; both are left out.
+pub fn parse_netstat_routes(text: &str) -> (Vec<LocalRoute>, Vec<Ipv4Addr>) {
+    let mut routes = Vec::new();
+    let mut gateways = Vec::new();
+    let mut netif = None;
+    for line in text.lines().take(MAX_LINES) {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first() == Some(&"Destination") {
+            netif = tokens.iter().position(|token| *token == "Netif");
+            continue;
+        }
+        let (Some(netif), Some(destination), Some(gateway), Some(flags)) =
+            (netif, tokens.first(), tokens.get(1), tokens.get(2))
+        else {
+            continue;
+        };
+        if flags.contains('I') || flags.contains('W') {
+            continue;
+        }
+        if *destination == "default" {
+            if let Ok(gateway) = gateway.parse() {
+                gateways.push(gateway);
+            }
+            continue;
+        }
+        let Some(cidr) = parse_bsd_destination(destination, flags.contains('H')) else {
+            continue;
+        };
+        routes.push(LocalRoute {
+            cidr,
+            device: tokens.get(netif).copied().unwrap_or_default().to_owned(),
+        });
+    }
+    (routes, gateways)
+}
+
+/// A BSD route destination as `netstat` prints it: trailing zero octets are
+/// left out (`172.20.10/24`), and so is the prefix when it is the address
+/// class's own (`127` is `127.0.0.0/8`, `192.0.2` is `192.0.2.0/24`, and
+/// `192.0` is `192.0.0.0/24` too). A host route (flag `H`) has no mask.
+fn parse_bsd_destination(text: &str, host: bool) -> Option<Ipv4Cidr> {
+    let (address, prefix) = match text.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix.parse::<u8>().ok()?)),
+        None => (text, None),
+    };
+    let mut octets = [0u8; 4];
+    let mut count = 0;
+    for part in address.split('.') {
+        if count == 4 {
+            return None;
+        }
+        octets[count] = part.parse().ok()?;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let prefix = match prefix {
+        Some(prefix) => prefix,
+        None if host => 32,
+        None => match octets[0] {
+            0..=127 => 8,
+            128..=191 => 16,
+            192..=223 => 24,
+            _ => 4,
+        },
+    };
+    (prefix <= 32).then(|| Ipv4Cidr::new(Ipv4Addr::from(octets), prefix))
+}
+
+/// The answer of `route -n get` on macOS.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BsdRoute {
+    /// The destination of the route that matched (`default` for the default
+    /// route).
+    pub destination: String,
+    /// The next hop, when the route has one.
+    pub gateway: Option<String>,
+    /// The interface the packet would leave through.
+    pub interface: Option<String>,
+}
+
+impl BsdRoute {
+    /// Parses the `key: value` lines; `None` when there is no destination.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut route = BsdRoute::default();
+        for line in text.lines().take(MAX_LINES) {
+            let Some((key, value)) = line.trim().split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match key.trim() {
+                "destination" => route.destination = value.to_owned(),
+                "gateway" => route.gateway = Some(value.to_owned()),
+                "interface" => route.interface = Some(value.to_owned()),
+                _ => {}
+            }
+        }
+        (!route.destination.is_empty()).then_some(route)
+    }
+}
+
+fn parse_destination(text: &str) -> Option<Ipv4Cidr> {
+    match text.split_once('/') {
+        Some((address, prefix)) => {
+            let address: Ipv4Addr = address.parse().ok()?;
+            let prefix: u8 = prefix.parse().ok()?;
+            (prefix <= 32).then(|| Ipv4Cidr::new(address, prefix))
+        }
+        None => text.parse().ok().map(|address| Ipv4Cidr::new(address, 32)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interface_addresses_are_read_with_their_prefix_and_peer_form() {
+        let text = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n\
+                    2: eth0    inet 172.30.0.10/24 brd 172.30.0.255 scope global eth0\\       valid_lft forever\n\
+                    5: ppp0    inet 10.9.0.1 peer 10.9.0.2/32 scope global ppp0\\       valid_lft forever\n";
+        let subnets = parse_addresses(text);
+        assert_eq!(subnets.len(), 3);
+        assert_eq!(subnets[1].device, "eth0");
+        assert_eq!(subnets[1].cidr, Ipv4Cidr::parse("172.30.0.0/24").unwrap());
+        assert_eq!(subnets[2].cidr, Ipv4Cidr::parse("10.9.0.2/32").unwrap());
+    }
+
+    #[test]
+    fn routes_split_into_gateways_and_destinations() {
+        let text = "default via 172.30.0.1 dev eth0 \n\
+                    172.30.0.0/24 dev eth0 proto kernel scope link src 172.30.0.10\n\
+                    10.1.2.3 dev wg0 scope link\n\
+                    blackhole 192.0.2.0/24\n\
+                    10.50.0.0/16 proto static\n\tnexthop via 172.30.0.2 dev eth0 weight 1\n";
+        let (routes, gateways) = parse_routes(text);
+        assert_eq!(gateways, vec![Ipv4Addr::new(172, 30, 0, 1)]);
+        assert_eq!(routes.len(), 4);
+        assert_eq!(routes[1].cidr, Ipv4Cidr::parse("10.1.2.3/32").unwrap());
+        assert_eq!(routes[1].device, "wg0");
+        assert_eq!(routes[2].device, "");
+    }
+
+    #[test]
+    fn name_servers_ignore_comments_and_non_ipv4() {
+        let text = "# comment\nnameserver 10.99.1.1\nnameserver ::1\nsearch example\nnameserver 8.8.8.8 # x\n";
+        assert_eq!(
+            parse_nameservers(text),
+            vec![Ipv4Addr::new(10, 99, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
+        );
+    }
+
+    #[test]
+    fn the_egress_device_comes_from_the_first_line() {
+        assert_eq!(
+            parse_route_get("100.64.0.5 dev latchet0 src 100.64.0.2 uid 0 \n    cache \n"),
+            Some(String::from("latchet0"))
+        );
+        assert_eq!(
+            parse_route_get("local 100.64.0.2 dev lo table local src 100.64.0.2 uid 0\n"),
+            Some(String::from("lo"))
+        );
+        assert_eq!(parse_route_get(""), None);
+    }
+
+    #[test]
+    fn macos_interface_addresses_are_read_with_their_mask_and_peer_form() {
+        let text = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\
+                    \tinet 127.0.0.1 netmask 0xff000000\n\
+                    \tinet6 ::1 prefixlen 128\n\
+                    en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\
+                    \tether 00:00:5e:00:53:01\n\
+                    \tinet 172.20.10.95 netmask 0xffffff00 broadcast 172.20.10.255\n\
+                    utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\
+                    \tinet 10.235.0.3 --> 10.235.0.3 netmask 0xffffffff\n";
+        let subnets = parse_ifconfig(text);
+        assert_eq!(subnets.len(), 3);
+        assert_eq!(subnets[0].cidr, Ipv4Cidr::parse("127.0.0.0/8").unwrap());
+        assert_eq!(subnets[1].device, "en0");
+        assert_eq!(subnets[1].cidr, Ipv4Cidr::parse("172.20.10.0/24").unwrap());
+        assert_eq!(subnets[2].device, "utun4");
+        assert_eq!(subnets[2].cidr, Ipv4Cidr::parse("10.235.0.3/32").unwrap());
+    }
+
+    #[test]
+    fn macos_routes_expand_short_destinations_and_skip_scoped_and_cloned_entries() {
+        let text = "Routing tables\n\nInternet:\n\
+                    Destination        Gateway            Flags               Netif Expire\n\
+                    default            172.20.10.1        UGScg                 en0       \n\
+                    default            172.20.10.1        UGScIg                en0       \n\
+                    default            link#20            UCSIg               utun3       \n\
+                    127                127.0.0.1          UCS                   lo0       \n\
+                    169.254            link#11            UCS                   en0      !\n\
+                    172.20.10/24       link#11            UCS                   en0      !\n\
+                    172.20.10.1        0:0:5e:0:53:2     UHLWIir               en0   1186\n\
+                    10.235.0.2         10.235.0.3         UH                  utun4       \n\
+                    192.0.2/24         link#21            UCS                 vpn0        \n\
+                    192.0               link#22            UCS                 en7         \n\
+                    10.1               10.9.0.1           UGHS                en7         \n";
+        let (routes, gateways) = parse_netstat_routes(text);
+        assert_eq!(gateways, vec![Ipv4Addr::new(172, 20, 10, 1)]);
+        let listed: Vec<String> = routes
+            .iter()
+            .map(|route| format!("{} {}", route.cidr, route.device))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "127.0.0.0/8 lo0",
+                "169.254.0.0/16 en0",
+                "172.20.10.0/24 en0",
+                "10.235.0.2/32 utun4",
+                "192.0.2.0/24 vpn0",
+                "192.0.0.0/24 en7",
+                "10.1.0.0/32 en7",
+            ]
+        );
+    }
+
+    #[test]
+    fn macos_route_get_names_destination_gateway_and_interface() {
+        let text = "   route to: 10.9.120.103\n\
+                    destination: default\n\
+                           mask: default\n\
+                        gateway: 172.20.10.1\n\
+                      interface: en0\n\
+                          flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n";
+        let route = BsdRoute::parse(text).expect("route");
+        assert_eq!(route.destination, "default");
+        assert_eq!(route.gateway.as_deref(), Some("172.20.10.1"));
+        assert_eq!(route.interface.as_deref(), Some("en0"));
+        assert_eq!(
+            BsdRoute::parse("route: writing to routing socket: not in table\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn ipv6_disabled_detects_missing_tree_and_sysctl_flags() {
+        let root = std::env::temp_dir().join(format!(
+            "latchet-ipv6-sysctl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        // Missing /proc/sys/net/ipv6 means kernel booted with ipv6.disable=1.
+        assert!(ipv6_disabled_at(&root, None));
+
+        let conf = root.join("conf");
+        std::fs::create_dir_all(conf.join("all")).unwrap();
+        std::fs::create_dir_all(conf.join("default")).unwrap();
+        std::fs::create_dir_all(conf.join("latchet0")).unwrap();
+        std::fs::write(conf.join("all/disable_ipv6"), "0\n").unwrap();
+        std::fs::write(conf.join("default/disable_ipv6"), "0\n").unwrap();
+        std::fs::write(conf.join("latchet0/disable_ipv6"), "0\n").unwrap();
+        assert!(!ipv6_disabled_at(&root, Some("latchet0")));
+
+        std::fs::write(conf.join("latchet0/disable_ipv6"), "1\n").unwrap();
+        assert!(ipv6_disabled_at(&root, Some("latchet0")));
+        assert!(!ipv6_disabled_at(&root, None));
+
+        std::fs::write(conf.join("latchet0/disable_ipv6"), "0\n").unwrap();
+        std::fs::write(conf.join("all/disable_ipv6"), "1\n").unwrap();
+        assert!(ipv6_disabled_at(&root, Some("latchet0")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

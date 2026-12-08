@@ -1,0 +1,83 @@
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+# Recipe: an Express or Node.js HTTP service on the network
+
+Goal: the server keeps listening on loopback and one node publishes the port
+inside the network.
+
+## 1. Install the SDK
+
+Install the Node.js SDK per [Installing an SDK](install-sdk.md).
+
+Add it to `dependencies` in `package.json`. The join key stays in the
+environment (`LATCHET_JOIN`); it is not part of the repository.
+
+## 2. Start the node next to the server
+
+```js
+// server.js
+import express from 'express'
+import { up } from 'latchet'
+
+const app = express()
+app.get('/', (req, res) => {
+  res.json({ ok: true, caller: caller(req) })
+})
+
+// The peer behind a request that came through the exposed port, or null.
+function caller(req) {
+  try {
+    return node.whois(req.socket.remoteAddress, req.socket.remotePort).name
+  } catch {
+    return null
+  }
+}
+
+// 1. Bind the HTTP server to loopback only.
+const server = app.listen(8000, '127.0.0.1')
+
+// 2. Join the network and publish the same port number.
+const node = await up({ name: 'api', stateDir: './latchet-state' })           // reads LATCHET_JOIN
+const exposed = await node.expose(8000, '127.0.0.1:8000')
+
+// 3. Shut down on SIGINT or SIGTERM.
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => {
+    exposed.close()
+    await node.shutdown()
+    server.close(() => process.exit(0))
+  })
+}
+```
+
+`caller()` asks `node.whois()` with the address and port the request came from.
+It knows only connections that arrived through the exposed port and are still
+open; for any other request it throws, and `caller()` returns `null`.
+
+## 3. Run it
+
+Inject `LATCHET_JOIN` into the service process, then start it:
+
+```sh
+node server.js
+```
+
+Do not start the process twice (a cluster worker, a watcher, `nodemon`): each
+process would join as a separate node. One process, one node.
+
+## 4. Prove it
+
+```sh
+latchet doctor --json --connect api:8000
+```
+
+Send an HTTP request from the peer and check the response. Confirm the
+Express listener uses only `127.0.0.1:8000`.
+
+## What goes wrong
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `policy_denied` on the peer | no policy rule for peer → this node on `tcp:8000` | ask for a rule; do not widen the bind |
+| `port_not_published` | `expose` handle was dropped or the process exited | keep the handle for the process lifetime |
+| the port is open on the LAN | `app.listen(8000)` without a host | pass `'127.0.0.1'` |
+| the process exits before the peer connects | a top-level await or the listener was not awaited | await `up()` and `expose()`, keep the event loop alive |

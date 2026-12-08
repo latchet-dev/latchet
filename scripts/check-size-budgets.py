@@ -1,0 +1,785 @@
+#!/usr/bin/env python3
+"""Check SDK size increments, release artifacts, and idle memory increments against budgets.
+
+Usage:
+  scripts/check-size-budgets.py [--budgets PATH] [--size-json PATH] [--release-dir PATH]
+                                [--installer-dir PATH] [--sdk-dir PATH] [--memory-json PATH]
+                                [--resource-json PATH] [--validate-budgets]
+                                [--strict] [--self-test]
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import pathlib
+import re
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DEFAULT_BUDGETS = ROOT / "scripts" / "size-budgets.json"
+
+REQUIRED_BUDGET_SCHEMA = {
+    "sdk_size_increments": {
+        "rust": {
+            "x86_64-unknown-linux-gnu": ("max_increment_bytes", "max_default_increment_bytes"),
+            "aarch64-unknown-linux-gnu": ("max_increment_bytes", "max_default_increment_bytes"),
+            "x86_64-pc-windows-msvc": ("max_increment_bytes", "max_default_increment_bytes"),
+            "aarch64-pc-windows-msvc": ("max_increment_bytes", "max_default_increment_bytes"),
+            "aarch64-apple-darwin": ("max_increment_bytes", "max_default_increment_bytes"),
+        },
+        "python": {
+            "linux_x86_64": ("max_native_lib_bytes", "max_wheel_bytes"),
+        },
+        "node": {
+            "linux-x64-gnu": ("max_native_addon_bytes", "max_package_tgz_bytes"),
+            "darwin-arm64": ("max_native_addon_bytes", "max_package_tgz_bytes"),
+        },
+        "go": {
+            "linux-amd64": ("max_increment_bytes", "max_stripped_increment_bytes", "max_archive_bytes"),
+            "darwin-arm64": ("max_increment_bytes", "max_stripped_increment_bytes", "max_archive_bytes"),
+        },
+        "android": {
+            "__scalar__": ("max_aar_bytes",),
+            "arm64-v8a": ("max_increment_bytes", "max_native_so_bytes"),
+            "x86_64": ("max_increment_bytes", "max_native_so_bytes"),
+        },
+        "swift": {
+            "linux-x86_64": ("max_increment_bytes", "max_archive_bytes"),
+            "macos-arm64": ("max_increment_bytes", "max_archive_bytes"),
+            "ios-arm64": ("max_increment_bytes", "max_archive_bytes"),
+            "ios-arm64-simulator": ("max_archive_bytes",),
+            "x86_64-ios-simulator": ("max_archive_bytes",),
+        },
+        "packages": (
+            "max_go_targz_bytes",
+            "max_rust_targz_bytes",
+            "max_swift_src_targz_bytes",
+        ),
+    },
+    "release_artifacts": {
+        "cli_binary_bytes": (
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "riscv64gc-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+        ),
+        "installer_archive_bytes": (
+            "latchet-linux-amd64.tar.gz",
+            "latchet-linux-arm64.tar.gz",
+            "latchet-linux-riscv64.tar.gz",
+            "latchet-linux-amd64-musl.tar.gz",
+            "latchet-linux-arm64-musl.tar.gz",
+            "latchet-darwin-amd64.tar.gz",
+            "latchet-darwin-arm64.tar.gz",
+            "latchet-windows-amd64.zip",
+            "latchet-windows-arm64.zip",
+            "latchet-skill.tar.gz",
+        ),
+    },
+    "sdk_idle_memory_kb": {
+        "network_sizes": {
+            "10": {
+                "rust": "max_idle_increment_kb",
+                "cli": "max_idle_increment_kb",
+                "python": "max_idle_increment_kb",
+                "node": "max_idle_increment_kb",
+                "go": "max_idle_increment_kb",
+                "kotlin": "max_idle_increment_kb",
+                "swift": "max_idle_increment_kb",
+                "android": "max_idle_pss_increment_kb",
+            },
+            "200": {
+                "rust": "max_idle_increment_kb",
+                "cli": "max_idle_increment_kb",
+                "python": "max_idle_increment_kb",
+                "node": "max_idle_increment_kb",
+                "go": "max_idle_increment_kb",
+                "kotlin": "max_idle_increment_kb",
+                "swift": "max_idle_increment_kb",
+                "android": "max_idle_pss_increment_kb",
+            },
+        },
+    },
+}
+
+
+def _positive_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def validate_budgets_config(budgets: dict) -> list[str]:
+    problems: list[str] = []
+    if not isinstance(budgets, dict):
+        return ["budgets config must be a JSON object"]
+
+    sdk_cfg = budgets.get("sdk_size_increments")
+    if not isinstance(sdk_cfg, dict):
+        problems.append("budgets: missing sdk_size_increments object")
+    else:
+        for sdk, spec in REQUIRED_BUDGET_SCHEMA["sdk_size_increments"].items():
+            entry = sdk_cfg.get(sdk)
+            if not isinstance(entry, dict):
+                problems.append(f"budgets: missing sdk_size_increments.{sdk}")
+                continue
+            if isinstance(spec, tuple):
+                for key in spec:
+                    if not _positive_int(entry.get(key)):
+                        problems.append(f"budgets: missing or invalid sdk_size_increments.{sdk}.{key}")
+                continue
+            for target, fields in spec.items():
+                if target == "__scalar__":
+                    for key in fields:
+                        if not _positive_int(entry.get(key)):
+                            problems.append(f"budgets: missing or invalid sdk_size_increments.{sdk}.{key}")
+                    continue
+                t_cfg = entry.get(target)
+                if not isinstance(t_cfg, dict):
+                    problems.append(f"budgets: missing sdk_size_increments.{sdk}.{target}")
+                    continue
+                for key in fields:
+                    if not _positive_int(t_cfg.get(key)):
+                        problems.append(
+                            f"budgets: missing or invalid sdk_size_increments.{sdk}.{target}.{key}"
+                        )
+
+    rel_cfg = budgets.get("release_artifacts")
+    if not isinstance(rel_cfg, dict):
+        problems.append("budgets: missing release_artifacts object")
+    else:
+        for section, keys in REQUIRED_BUDGET_SCHEMA["release_artifacts"].items():
+            sec_cfg = rel_cfg.get(section)
+            if not isinstance(sec_cfg, dict):
+                problems.append(f"budgets: missing release_artifacts.{section}")
+                continue
+            for key in keys:
+                if not _positive_int(sec_cfg.get(key)):
+                    problems.append(f"budgets: missing or invalid release_artifacts.{section}.{key}")
+
+    mem_cfg = (budgets.get("sdk_idle_memory_kb") or {}).get("network_sizes")
+    if not isinstance(mem_cfg, dict):
+        problems.append("budgets: missing sdk_idle_memory_kb.network_sizes object")
+    else:
+        for size_key, sdks in REQUIRED_BUDGET_SCHEMA["sdk_idle_memory_kb"]["network_sizes"].items():
+            size_entry = mem_cfg.get(size_key)
+            if not isinstance(size_entry, dict):
+                problems.append(f"budgets: missing sdk_idle_memory_kb.network_sizes.{size_key}")
+                continue
+            for sdk, limit_key in sdks.items():
+                s_cfg = size_entry.get(sdk)
+                if not isinstance(s_cfg, dict) or not _positive_int(s_cfg.get(limit_key)):
+                    problems.append(
+                        f"budgets: missing or invalid sdk_idle_memory_kb.network_sizes.{size_key}.{sdk}.{limit_key}"
+                    )
+
+    return problems
+
+
+def _normalize_python_platform(tag: str) -> list[str]:
+    candidates = [tag]
+    if "x86_64" in tag and ("manylinux" in tag or "linux" in tag):
+        candidates.append("linux_x86_64")
+    elif ("aarch64" in tag or "arm64" in tag) and ("manylinux" in tag or "linux" in tag):
+        candidates.append("linux_aarch64")
+    elif "arm64" in tag and "macosx" in tag:
+        candidates.append("macosx_arm64")
+    elif "x86_64" in tag and "macosx" in tag:
+        candidates.append("macosx_x86_64")
+    return candidates
+
+
+def _lookup_platform_budget(table: dict, key: str, aliases: list[str] | None = None):
+    if key in table:
+        return table[key]
+    for alias in aliases or ():
+        if alias in table:
+            return table[alias]
+    return None
+
+
+def _inspect_wheel(whl_path: pathlib.Path) -> tuple[str, int, int]:
+    m = re.match(r"latchet-[^-]+-[^-]+-[^-]+-(.+)\.whl$", whl_path.name)
+    plat = m.group(1) if m else whl_path.name
+    native_bytes = 0
+    with zipfile.ZipFile(whl_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            base = info.filename.rsplit("/", 1)[-1]
+            if base.startswith("_latchet") and (base.endswith(".so") or base.endswith(".pyd")):
+                native_bytes += info.file_size
+    return plat, whl_path.stat().st_size, native_bytes
+
+
+def _inspect_node_tgz(tgz_path: pathlib.Path) -> tuple[list[tuple[str, int]], int]:
+    addons = []
+    with tarfile.open(tgz_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            base = member.name.rsplit("/", 1)[-1]
+            if base.endswith(".node"):
+                mm = re.match(r"latchet-node\.(.+)\.node$", base)
+                tag = mm.group(1) if mm else base
+                addons.append((tag, member.size))
+    return addons, tgz_path.stat().st_size
+
+
+def _inspect_aar_jni(aar_path: pathlib.Path) -> dict[str, int]:
+    so_sizes: dict[str, int] = {}
+    with zipfile.ZipFile(aar_path, "r") as zf:
+        for info in zf.infolist():
+            if info.filename.startswith("jni/") and info.filename.endswith(".so"):
+                parts = info.filename.split("/")
+                if len(parts) >= 3:
+                    abi = parts[1]
+                    so_sizes[abi] = so_sizes.get(abi, 0) + info.file_size
+    return so_sizes
+
+
+def _check_limit(
+    problems: list[str], label: str, metrics: dict, field: str, cfg: dict, limit_key: str
+) -> None:
+    if field not in metrics:
+        return
+    if limit_key not in cfg or not _positive_int(cfg[limit_key]):
+        problems.append(f"{label}: missing budget key {limit_key}")
+        return
+    val = metrics[field]
+    limit = cfg[limit_key]
+    if val > limit:
+        problems.append(f"{label} {field}={val} exceeds budget {limit}")
+
+
+def check_size_json(size_data: dict, budgets: dict, strict: bool = False) -> list[str]:
+    del strict  # Missing budget entries always fail.
+    problems: list[str] = []
+    sdk_budgets = budgets.get("sdk_size_increments", {})
+
+    for triple, metrics in sorted(size_data.get("rust", {}).items()):
+        cfg = sdk_budgets.get("rust", {}).get(triple)
+        if not isinstance(cfg, dict):
+            problems.append(f"rust[{triple}]: missing budget entry")
+            continue
+        _check_limit(problems, f"rust[{triple}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        _check_limit(
+            problems, f"rust[{triple}]", metrics, "default_increment_bytes", cfg, "max_default_increment_bytes"
+        )
+
+    for plat, metrics in sorted(size_data.get("python", {}).items()):
+        cfg = _lookup_platform_budget(
+            sdk_budgets.get("python", {}), plat, _normalize_python_platform(plat)
+        )
+        if not isinstance(cfg, dict):
+            problems.append(f"python[{plat}]: missing budget entry")
+            continue
+        _check_limit(problems, f"python[{plat}]", metrics, "native_lib_bytes", cfg, "max_native_lib_bytes")
+        _check_limit(problems, f"python[{plat}]", metrics, "wheel_bytes", cfg, "max_wheel_bytes")
+
+    for tag, metrics in sorted(size_data.get("node", {}).items()):
+        cfg = sdk_budgets.get("node", {}).get(tag)
+        if not isinstance(cfg, dict):
+            problems.append(f"node[{tag}]: missing budget entry")
+            continue
+        _check_limit(problems, f"node[{tag}]", metrics, "native_addon_bytes", cfg, "max_native_addon_bytes")
+        _check_limit(problems, f"node[{tag}]", metrics, "package_tgz_bytes", cfg, "max_package_tgz_bytes")
+
+    for plat, metrics in sorted(size_data.get("go", {}).items()):
+        cfg = sdk_budgets.get("go", {}).get(plat)
+        if not isinstance(cfg, dict):
+            problems.append(f"go[{plat}]: missing budget entry")
+            continue
+        _check_limit(problems, f"go[{plat}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        _check_limit(
+            problems, f"go[{plat}]", metrics, "stripped_increment_bytes", cfg, "max_stripped_increment_bytes"
+        )
+        _check_limit(problems, f"go[{plat}]", metrics, "archive_bytes", cfg, "max_archive_bytes")
+
+    android_cfg = sdk_budgets.get("android", {})
+    for abi, metrics in sorted(size_data.get("android", {}).items()):
+        cfg = android_cfg.get(abi)
+        if not isinstance(cfg, dict):
+            problems.append(f"android[{abi}]: missing budget entry")
+            continue
+        _check_limit(problems, f"android[{abi}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        _check_limit(
+            problems, f"android[{abi}]", metrics, "native_so_uncompressed_bytes", cfg, "max_native_so_bytes"
+        )
+        _check_limit(problems, f"android[{abi}]", metrics, "aar_bytes", android_cfg, "max_aar_bytes")
+
+    for plat, metrics in sorted(size_data.get("swift", {}).items()):
+        cfg = sdk_budgets.get("swift", {}).get(plat)
+        if not isinstance(cfg, dict):
+            problems.append(f"swift[{plat}]: missing budget entry")
+            continue
+        _check_limit(problems, f"swift[{plat}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        _check_limit(problems, f"swift[{plat}]", metrics, "archive_bytes", cfg, "max_archive_bytes")
+
+    pkg_metrics = size_data.get("packages")
+    if isinstance(pkg_metrics, dict):
+        pkg_budgets = sdk_budgets.get("packages", {})
+        for field, limit_key in (
+            ("go_targz_bytes", "max_go_targz_bytes"),
+            ("rust_targz_bytes", "max_rust_targz_bytes"),
+            ("swift_src_targz_bytes", "max_swift_src_targz_bytes"),
+        ):
+            _check_limit(problems, "packages", pkg_metrics, field, pkg_budgets, limit_key)
+
+    return problems
+
+
+def check_sdk_dir(sdk_dir: pathlib.Path, budgets: dict, strict: bool = False) -> list[str]:
+    del strict  # Missing budget entries always fail.
+    problems: list[str] = []
+    sdk_budgets = budgets.get("sdk_size_increments", {})
+
+    for whl in sorted(sdk_dir.glob("latchet-*.whl")):
+        plat, whl_bytes, native_bytes = _inspect_wheel(whl)
+        cfg = _lookup_platform_budget(
+            sdk_budgets.get("python", {}), plat, _normalize_python_platform(plat)
+        )
+        if not isinstance(cfg, dict):
+            problems.append(f"sdk-dir {whl.name}: missing python[{plat}] budget")
+            continue
+        if not _positive_int(cfg.get("max_wheel_bytes")):
+            problems.append(f"sdk-dir {whl.name}: missing python[{plat}].max_wheel_bytes budget")
+        elif whl_bytes > cfg["max_wheel_bytes"]:
+            problems.append(f"sdk-dir {whl.name} size={whl_bytes} exceeds budget {cfg['max_wheel_bytes']}")
+        if not _positive_int(cfg.get("max_native_lib_bytes")):
+            problems.append(f"sdk-dir {whl.name}: missing python[{plat}].max_native_lib_bytes budget")
+        elif native_bytes > cfg["max_native_lib_bytes"]:
+            problems.append(
+                f"sdk-dir {whl.name} native_lib_bytes={native_bytes} exceeds budget {cfg['max_native_lib_bytes']}"
+            )
+
+    for tgz in sorted(sdk_dir.glob("latchet-*.tgz")):
+        addons, tgz_bytes = _inspect_node_tgz(tgz)
+        if not addons:
+            problems.append(f"sdk-dir {tgz.name}: no native .node addon found")
+            continue
+        for tag, addon_bytes in addons:
+            cfg = sdk_budgets.get("node", {}).get(tag)
+            if not isinstance(cfg, dict):
+                problems.append(f"sdk-dir {tgz.name}: missing node[{tag}] budget")
+                continue
+            if not _positive_int(cfg.get("max_package_tgz_bytes")):
+                problems.append(f"sdk-dir {tgz.name}: missing node[{tag}].max_package_tgz_bytes budget")
+            elif tgz_bytes > cfg["max_package_tgz_bytes"]:
+                problems.append(
+                    f"sdk-dir {tgz.name} size={tgz_bytes} exceeds budget {cfg['max_package_tgz_bytes']}"
+                )
+            if not _positive_int(cfg.get("max_native_addon_bytes")):
+                problems.append(f"sdk-dir {tgz.name}: missing node[{tag}].max_native_addon_bytes budget")
+            elif addon_bytes > cfg["max_native_addon_bytes"]:
+                problems.append(
+                    f"sdk-dir {tgz.name} ({tag}) native_addon_bytes={addon_bytes} exceeds budget {cfg['max_native_addon_bytes']}"
+                )
+
+    android_cfg = sdk_budgets.get("android", {})
+    for aar in sorted(sdk_dir.glob("latchet-*.aar")):
+        aar_bytes = aar.stat().st_size
+        if not _positive_int(android_cfg.get("max_aar_bytes")):
+            problems.append(f"sdk-dir {aar.name}: missing android.max_aar_bytes budget")
+        elif aar_bytes > android_cfg["max_aar_bytes"]:
+            problems.append(
+                f"sdk-dir {aar.name} size={aar_bytes} exceeds budget {android_cfg['max_aar_bytes']}"
+            )
+        jni_so = _inspect_aar_jni(aar)
+        if not jni_so:
+            problems.append(f"sdk-dir {aar.name}: no jni/<abi>/*.so found")
+        for abi, so_bytes in sorted(jni_so.items()):
+            abi_cfg = android_cfg.get(abi)
+            if not isinstance(abi_cfg, dict) or not _positive_int(abi_cfg.get("max_native_so_bytes")):
+                problems.append(f"sdk-dir {aar.name}: missing android[{abi}].max_native_so_bytes budget")
+            elif so_bytes > abi_cfg["max_native_so_bytes"]:
+                problems.append(
+                    f"sdk-dir {aar.name} jni/{abi} size={so_bytes} exceeds budget {abi_cfg['max_native_so_bytes']}"
+                )
+
+    pkg_budgets = sdk_budgets.get("packages", {})
+    for prefix, limit_key in (
+        ("latchet-go-", "max_go_targz_bytes"),
+        ("latchet-rust-", "max_rust_targz_bytes"),
+        ("latchet-swift-", "max_swift_src_targz_bytes"),
+    ):
+        for arc in sorted(sdk_dir.glob(f"{prefix}*.tar.gz")):
+            if arc.name.endswith("-src.tar.gz") and prefix != "latchet-swift-":
+                continue
+            if prefix == "latchet-swift-" and not arc.name.endswith("-src.tar.gz"):
+                continue
+            limit = pkg_budgets.get(limit_key)
+            if not _positive_int(limit):
+                problems.append(f"sdk-dir {arc.name}: missing packages.{limit_key} budget")
+            elif arc.stat().st_size > limit:
+                problems.append(f"sdk-dir {arc.name} size={arc.stat().st_size} exceeds budget {limit}")
+
+    return problems
+
+
+def check_release_dir(release_dir: pathlib.Path, budgets: dict, strict: bool = False) -> list[str]:
+    problems: list[str] = []
+    rel_cfg = budgets.get("release_artifacts", {})
+    cli_budgets = rel_cfg.get("cli_binary_bytes", {})
+    targets_dir = release_dir / "targets"
+    if targets_dir.is_dir():
+        for triple_dir in sorted(p for p in targets_dir.iterdir() if p.is_dir()):
+            triple = triple_dir.name
+            limit = cli_budgets.get(triple)
+            for exe_name in ("latchet", "latchet.exe"):
+                exe = triple_dir / exe_name
+                if exe.is_file():
+                    if not _positive_int(limit):
+                        problems.append(f"release-dir cli[{triple}]: missing budget entry")
+                    elif exe.stat().st_size > limit:
+                        problems.append(
+                            f"release-dir targets/{triple}/{exe_name} size={exe.stat().st_size} exceeds budget {limit}"
+                        )
+    bindings_dir = release_dir / "bindings"
+    if bindings_dir.is_dir():
+        problems.extend(check_sdk_dir(bindings_dir, budgets, strict=strict))
+    return problems
+
+
+def check_installer_dir(installer_dir: pathlib.Path, budgets: dict, strict: bool = False) -> list[str]:
+    problems: list[str] = []
+    arc_budgets = budgets.get("release_artifacts", {}).get("installer_archive_bytes", {})
+    present = sorted(
+        p
+        for p in installer_dir.iterdir()
+        if p.is_file()
+        and p.name.startswith("latchet-")
+        and (p.name.endswith(".tar.gz") or p.name.endswith(".zip"))
+    )
+    for path in present:
+        limit = arc_budgets.get(path.name)
+        if not _positive_int(limit):
+            problems.append(f"installer {path.name}: missing budget entry")
+            continue
+        sz = path.stat().st_size
+        if sz > limit:
+            problems.append(f"installer {path.name} size={sz} exceeds budget {limit}")
+    if strict:
+        present_names = {p.name for p in present}
+        for name in sorted(arc_budgets):
+            if name not in present_names:
+                problems.append(f"installer {name}: missing archive")
+    return problems
+
+
+def check_memory_json(mem_data: dict, budgets: dict, strict: bool = False) -> list[str]:
+    del strict  # Missing budget entries always fail.
+    problems: list[str] = []
+    mem_budgets = budgets.get("sdk_idle_memory_kb", {}).get("network_sizes", {})
+    sizes = mem_data.get("sizes", {})
+    if not sizes:
+        return ["memory-json: sizes map is empty"]
+    first_size = str(min(sizes, key=lambda s: int(s)))
+    controls = sizes[first_size]
+
+    for size_key, entries in sorted(sizes.items(), key=lambda kv: int(kv[0])):
+        size_cfg = mem_budgets.get(str(size_key))
+        if not isinstance(size_cfg, dict):
+            problems.append(f"memory[{size_key}]: missing budget entry")
+            continue
+        for sdk, entry in sorted(entries.items()):
+            cfg = size_cfg.get(sdk)
+            if not isinstance(cfg, dict):
+                problems.append(f"memory[{size_key}].{sdk}: missing budget entry")
+                continue
+            if sdk == "android":
+                if "pss_idle" not in entry or "pss_harness" not in entry:
+                    continue
+                limit = cfg.get("max_idle_pss_increment_kb")
+                if not _positive_int(limit):
+                    problems.append(f"memory[{size_key}].android: missing max_idle_pss_increment_kb budget")
+                    continue
+                inc = entry["pss_idle"] - entry["pss_harness"]
+                if inc > limit:
+                    problems.append(
+                        f"android@{size_key} idle PSS increment={inc} KiB exceeds budget {limit} KiB"
+                    )
+                continue
+            if "idle" not in entry:
+                continue
+            limit = cfg.get("max_idle_increment_kb")
+            if not _positive_int(limit):
+                problems.append(f"memory[{size_key}].{sdk}: missing max_idle_increment_kb budget")
+                continue
+            ctrl_idle = controls.get(sdk, {}).get("control_idle", 0)
+            inc = entry["idle"] - ctrl_idle
+            if inc > limit:
+                problems.append(
+                    f"{sdk}@{size_key} idle memory increment={inc} KiB (idle={entry['idle']} control={ctrl_idle}) exceeds budget {limit} KiB"
+                )
+    return problems
+
+
+def check_resource_json(res_data: dict, budgets: dict, strict: bool = False) -> list[str]:
+    problems: list[str] = []
+    size_impact = res_data.get("size_impact")
+    if not isinstance(size_impact, dict):
+        problems.append("resource-json: missing size_impact object")
+    else:
+        problems.extend(check_size_json(size_impact, budgets, strict=strict))
+    problems.extend(check_memory_json(res_data, budgets, strict=strict))
+    return problems
+
+
+def run_self_test() -> int:
+    budgets = {
+        "sdk_size_increments": {
+            "rust": {"x86_64-unknown-linux-gnu": {"max_increment_bytes": 1000}},
+            "python": {"linux_x86_64": {"max_native_lib_bytes": 500, "max_wheel_bytes": 700}},
+            "node": {"linux-x64-gnu": {"max_native_addon_bytes": 500, "max_package_tgz_bytes": 700}},
+            "android": {
+                "max_aar_bytes": 1200,
+                "arm64-v8a": {"max_increment_bytes": 900, "max_native_so_bytes": 600},
+            },
+            "packages": {
+                "max_go_targz_bytes": 800,
+                "max_rust_targz_bytes": 600,
+                "max_swift_src_targz_bytes": 400,
+            },
+        },
+        "release_artifacts": {
+            "cli_binary_bytes": {"x86_64-unknown-linux-gnu": 2000},
+            "installer_archive_bytes": {"latchet-linux-amd64.tar.gz": 1500},
+        },
+        "sdk_idle_memory_kb": {
+            "network_sizes": {
+                "10": {
+                    "rust": {"max_idle_increment_kb": 8000},
+                    "python": {"max_idle_increment_kb": 15000},
+                }
+            }
+        },
+    }
+
+    ok_size = {
+        "rust": {"x86_64-unknown-linux-gnu": {"increment_bytes": 1000}},
+        "python": {"manylinux_2_31_x86_64": {"native_lib_bytes": 500, "wheel_bytes": 700}},
+        "node": {"linux-x64-gnu": {"native_addon_bytes": 500, "package_tgz_bytes": 700}},
+        "android": {"arm64-v8a": {"increment_bytes": 900, "native_so_uncompressed_bytes": 600, "aar_bytes": 1200}},
+        "packages": {"go_targz_bytes": 800, "rust_targz_bytes": 600, "swift_src_targz_bytes": 400},
+    }
+    assert not check_size_json(ok_size, budgets), "valid size_json must pass"
+
+    over_rust = json.loads(json.dumps(ok_size))
+    over_rust["rust"]["x86_64-unknown-linux-gnu"]["increment_bytes"] = 1001
+    probs = check_size_json(over_rust, budgets)
+    assert probs and "rust[x86_64-unknown-linux-gnu]" in probs[0], "over-budget rust size must fail"
+
+    over_android = json.loads(json.dumps(ok_size))
+    over_android["android"]["arm64-v8a"]["increment_bytes"] = 901
+    probs = check_size_json(over_android, budgets)
+    assert probs and "android[arm64-v8a]" in probs[0], "over-budget android size must fail"
+
+    # Missing budget entries must fail even without --strict.
+    missing_target_budgets = json.loads(json.dumps(budgets))
+    del missing_target_budgets["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]
+    probs = check_size_json(ok_size, missing_target_budgets)
+    assert probs and "missing budget entry" in probs[0], "missing target budget in size_json must fail"
+
+    missing_key_budgets = json.loads(json.dumps(budgets))
+    del missing_key_budgets["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]["max_increment_bytes"]
+    probs = check_size_json(ok_size, missing_key_budgets)
+    assert probs and "missing budget key max_increment_bytes" in probs[0], "missing field budget key in size_json must fail"
+
+    ok_mem = {
+        "sizes": {
+            "10": {
+                "rust": {"control_idle": 2000, "idle": 10000},
+                "python": {"control_idle": 20000, "idle": 35000},
+            }
+        }
+    }
+    assert not check_memory_json(ok_mem, budgets), "valid memory_json must pass"
+
+    over_mem = json.loads(json.dumps(ok_mem))
+    over_mem["sizes"]["10"]["rust"]["idle"] = 10001
+    probs = check_memory_json(over_mem, budgets)
+    assert probs and "rust@10 idle memory increment=8001" in probs[0], "over-budget idle memory must fail"
+
+    missing_mem_sdk = json.loads(json.dumps(budgets))
+    del missing_mem_sdk["sdk_idle_memory_kb"]["network_sizes"]["10"]["rust"]
+    probs = check_memory_json(ok_mem, missing_mem_sdk)
+    assert probs and "memory[10].rust: missing budget entry" in probs[0], "missing SDK memory budget must fail"
+
+    missing_mem_size = json.loads(json.dumps(budgets))
+    del missing_mem_size["sdk_idle_memory_kb"]["network_sizes"]["10"]
+    probs = check_memory_json(ok_mem, missing_mem_size)
+    assert probs and "memory[10]: missing budget entry" in probs[0], "missing size memory budget must fail"
+
+    # Real size-budgets.json must pass schema validation, and removing a key must fail.
+    if DEFAULT_BUDGETS.is_file():
+        real_budgets = json.loads(DEFAULT_BUDGETS.read_text(encoding="utf-8"))
+        assert not validate_budgets_config(real_budgets), f"real {DEFAULT_BUDGETS} failed schema validation"
+        broken = json.loads(json.dumps(real_budgets))
+        del broken["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"]
+        probs = validate_budgets_config(broken)
+        assert probs and "cli_binary_bytes.x86_64-unknown-linux-gnu" in probs[0], "schema check must reject missing budget entry"
+
+    with tempfile.TemporaryDirectory(prefix="latchet-budget-selftest.") as tmp_s:
+        tmp = pathlib.Path(tmp_s)
+        sdk_dir = tmp / "sdk"
+        sdk_dir.mkdir()
+        whl = sdk_dir / "latchet-0.1.0-cp39-abi3-manylinux_2_31_x86_64.whl"
+        with zipfile.ZipFile(whl, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("latchet/_latchet.abi3.so", b"x" * 500)
+        assert not check_sdk_dir(sdk_dir, budgets), "valid wheel under budget must pass"
+
+        no_py = json.loads(json.dumps(budgets))
+        del no_py["sdk_size_increments"]["python"]["linux_x86_64"]
+        probs = check_sdk_dir(sdk_dir, no_py)
+        assert probs and "missing python" in probs[0], "missing wheel platform budget must fail"
+
+        with zipfile.ZipFile(whl, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("latchet/_latchet.abi3.so", b"x" * 501)
+        probs = check_sdk_dir(sdk_dir, budgets)
+        assert probs and "native_lib_bytes=501" in probs[0], "over-budget wheel native lib must fail"
+        with zipfile.ZipFile(whl, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("latchet/_latchet.abi3.so", b"x" * 500)
+
+        tgz = sdk_dir / "latchet-0.1.0.tgz"
+        with tarfile.open(tgz, "w:gz") as tf:
+            ti = tarfile.TarInfo("package/latchet-node.linux-x64-gnu.node")
+            payload = b"y" * 500
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+        assert not check_sdk_dir(sdk_dir, budgets), "valid npm tgz under budget must pass"
+        no_node = json.loads(json.dumps(budgets))
+        del no_node["sdk_size_increments"]["node"]["linux-x64-gnu"]
+        probs = check_sdk_dir(sdk_dir, no_node)
+        assert probs and "missing node[linux-x64-gnu] budget" in probs[0], "missing node tag budget must fail"
+        with tarfile.open(tgz, "w:gz") as tf:
+            ti = tarfile.TarInfo("package/latchet-node.linux-x64-gnu.node")
+            payload = b"y" * 501
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+        probs = check_sdk_dir(sdk_dir, budgets)
+        assert probs and "native_addon_bytes=501" in probs[0], "over-budget npm addon must fail"
+        tgz.unlink()
+
+        aar = sdk_dir / "latchet-0.1.0.aar"
+        with zipfile.ZipFile(aar, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("jni/arm64-v8a/liblatchet_jni.so", b"z" * 600)
+        assert not check_sdk_dir(sdk_dir, budgets), "valid android aar under budget must pass"
+        no_abi = json.loads(json.dumps(budgets))
+        del no_abi["sdk_size_increments"]["android"]["arm64-v8a"]
+        probs = check_sdk_dir(sdk_dir, no_abi)
+        assert probs and "missing android[arm64-v8a]" in probs[0], "missing aar abi budget must fail"
+        with zipfile.ZipFile(aar, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("jni/arm64-v8a/liblatchet_jni.so", b"z" * 601)
+        probs = check_sdk_dir(sdk_dir, budgets)
+        assert probs and "jni/arm64-v8a size=601" in probs[0], "over-budget aar native .so must fail"
+        aar.unlink()
+
+        rel_dir = tmp / "release"
+        cli = rel_dir / "targets" / "x86_64-unknown-linux-gnu" / "latchet"
+        cli.parent.mkdir(parents=True)
+        cli.write_bytes(b"a" * 2000)
+        assert not check_release_dir(rel_dir, budgets), "valid CLI under budget must pass"
+        no_cli = json.loads(json.dumps(budgets))
+        del no_cli["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"]
+        probs = check_release_dir(rel_dir, no_cli)
+        assert probs and "missing budget entry" in probs[0], "missing CLI triple budget must fail"
+        cli.write_bytes(b"a" * 2001)
+        probs = check_release_dir(rel_dir, budgets)
+        assert probs and "size=2001" in probs[0], "over-budget CLI binary must fail"
+
+        inst_dir = tmp / "installer"
+        inst_dir.mkdir()
+        arc = inst_dir / "latchet-linux-amd64.tar.gz"
+        with tarfile.open(arc, "w:gz") as tf:
+            ti = tarfile.TarInfo("latchet")
+            payload = b"z" * 100
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+        assert not check_installer_dir(inst_dir, budgets), "valid installer under budget must pass"
+        no_inst = json.loads(json.dumps(budgets))
+        del no_inst["release_artifacts"]["installer_archive_bytes"]["latchet-linux-amd64.tar.gz"]
+        probs = check_installer_dir(inst_dir, no_inst)
+        assert probs and "missing budget entry" in probs[0], "missing installer archive budget must fail"
+        arc.write_bytes(b"b" * 1501)
+        probs = check_installer_dir(inst_dir, budgets)
+        assert probs and "size=1501" in probs[0], "over-budget installer archive must fail"
+
+    print(
+        "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, and missing-entry gates verified)"
+    )
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--budgets", type=pathlib.Path, default=DEFAULT_BUDGETS)
+    parser.add_argument("--size-json", type=pathlib.Path)
+    parser.add_argument("--release-dir", type=pathlib.Path)
+    parser.add_argument("--installer-dir", type=pathlib.Path)
+    parser.add_argument("--sdk-dir", type=pathlib.Path)
+    parser.add_argument("--memory-json", type=pathlib.Path)
+    parser.add_argument("--resource-json", type=pathlib.Path)
+    parser.add_argument("--validate-budgets", action="store_true")
+    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    if not any(
+        (
+            args.size_json,
+            args.release_dir,
+            args.installer_dir,
+            args.sdk_dir,
+            args.memory_json,
+            args.resource_json,
+            args.validate_budgets,
+        )
+    ):
+        parser.error(
+            "pass at least one target (--size-json, --release-dir, --installer-dir, --sdk-dir, "
+            "--memory-json, --resource-json, --validate-budgets) or --self-test"
+        )
+
+    budgets = json.loads(args.budgets.read_text(encoding="utf-8"))
+    problems: list[str] = []
+    if args.validate_budgets:
+        problems.extend(validate_budgets_config(budgets))
+    if args.size_json:
+        problems.extend(
+            check_size_json(json.loads(args.size_json.read_text(encoding="utf-8")), budgets, strict=args.strict)
+        )
+    if args.release_dir:
+        problems.extend(check_release_dir(args.release_dir, budgets, strict=args.strict))
+    if args.installer_dir:
+        problems.extend(check_installer_dir(args.installer_dir, budgets, strict=args.strict))
+    if args.sdk_dir:
+        problems.extend(check_sdk_dir(args.sdk_dir, budgets, strict=args.strict))
+    if args.memory_json:
+        problems.extend(
+            check_memory_json(json.loads(args.memory_json.read_text(encoding="utf-8")), budgets, strict=args.strict)
+        )
+    if args.resource_json:
+        problems.extend(
+            check_resource_json(json.loads(args.resource_json.read_text(encoding="utf-8")), budgets, strict=args.strict)
+        )
+
+    if problems:
+        for problem in problems:
+            print(f"size-budget FAILED: {problem}", file=sys.stderr)
+        return 1
+    print("size-budgets: all checked metrics within limits")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

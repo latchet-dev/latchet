@@ -1,0 +1,89 @@
+From: mahdi-mysten <mahdi@mystenlabs.com>
+Subject: [PATCH 2/4] proto: expose negotiated key exchange group in rustls HandshakeData
+
+Upstream: https://github.com/quinn-rs/quinn/pull/3008 (merged into main for
+0.12 as da3ae8bd426bd585ebe6e3d00bf57bb2758c274e). Its 0.11.x backport,
+https://github.com/quinn-rs/quinn/pull/3018, was closed because adding a field
+to `HandshakeData`, which is not `#[non_exhaustive]` on 0.11, breaks semver.
+License: MIT OR Apache-2.0, as quinn-proto.
+
+Backport to 0.11.19: that release has no `protocol_version` and `cipher_suite`
+fields, so only the key exchange group applies. The field is public as
+`key_exchange_group`, the private `__rustls-post-quantum-test` feature that
+used to add it is removed, and the minimum rustls is 0.23.11, as upstream.
+Drop this patch when moving to quinn-proto 0.12.
+
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -40,7 +40,6 @@
+ ]
+ 
+ [features]
+-__rustls-post-quantum-test = []
+ aws-lc-rs = [
+     "dep:aws-lc-rs",
+     "aws-lc-rs?/aws-lc-sys",
+@@ -120,7 +119,7 @@
+ version = "2"
+ 
+ [dependencies.rustls]
+-version = "0.23.5"
++version = "0.23.11"
+ features = ["std"]
+ optional = true
+ default-features = false
+diff --git a/Cargo.toml.orig b/Cargo.toml.orig
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -35,11 +35,6 @@
+ rustls-log = ["rustls?/logging"]
+ # Enable qlog support
+ qlog = ["dep:qlog"]
+-
+-# Internal (PRIVATE!) features used to aid testing.
+-# Don't rely on these whatsoever. They may disappear at any time.
+-
+-__rustls-post-quantum-test =  []
+ 
+ [dependencies]
+ arbitrary = { workspace = true, optional = true }
+diff --git a/src/crypto/rustls.rs b/src/crypto/rustls.rs
+--- a/src/crypto/rustls.rs
++++ b/src/crypto/rustls.rs
+@@ -6,10 +6,8 @@
+ #[cfg(feature = "ring")]
+ use ring::aead;
+ pub use rustls::Error;
+-#[cfg(feature = "__rustls-post-quantum-test")]
+-use rustls::NamedGroup;
+ use rustls::{
+-    self, CipherSuite,
++    self, CipherSuite, NamedGroup,
+     client::danger::ServerCertVerifier,
+     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+     quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+@@ -67,12 +65,7 @@
+                 Connection::Client(_) => None,
+                 Connection::Server(ref session) => session.server_name().map(|x| x.into()),
+             },
+-            #[cfg(feature = "__rustls-post-quantum-test")]
+-            negotiated_key_exchange_group: self
+-                .inner
+-                .negotiated_key_exchange_group()
+-                .expect("key exchange group is negotiated")
+-                .name(),
++            key_exchange_group: self.inner.negotiated_key_exchange_group()?.name(),
+         }))
+     }
+ 
+@@ -266,8 +259,7 @@
+     /// Always `None` for outgoing connections
+     pub server_name: Option<String>,
+     /// The key exchange group negotiated with the peer
+-    #[cfg(feature = "__rustls-post-quantum-test")]
+-    pub negotiated_key_exchange_group: NamedGroup,
++    pub key_exchange_group: NamedGroup,
+ }
+ 
+ /// A QUIC-compatible TLS client configuration

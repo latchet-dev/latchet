@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Latchet contributors
+
+//! The customer-connector example launcher.
+//!
+//! A connector is one node: it joins the vendor network with the router role
+//! and runs the cross-organization mode over a directory of signed
+//! authorizations and revocations. This launcher exists so an operator or a
+//! lab scenario starts the whole deployment with one command instead of
+//! remembering the flags; it holds no logic of its own and every flag maps
+//! one to one onto the latchet daemon's own flags.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+
+
+/// Builds and signs one revocation list from a JSON draft.
+///
+/// The draft carries the list version, the publisher's network id and the
+/// entries; the output is the signed object the connector's revocation
+/// directory holds. Signing happens on the operator's own machine with the
+/// authorization key file, exactly like the authorization side.
+fn build_revocation(
+    draft: &str,
+    key_file: &std::path::Path,
+    role: latchet_proto::cross_org::Role,
+) -> Result<Vec<u8>, String> {
+    use ring::signature::Ed25519KeyPair;
+    use latchet_proto::cross_org::{CrossOrgRevocation, RevocationEntry};
+
+    let value: serde_json::Value =
+        serde_json::from_str(draft).map_err(|error| format!("the draft is not valid JSON: {error}"))?;
+    let list_version = value
+        .get("list_version")
+        .and_then(|item| item.as_u64())
+        .ok_or_else(|| String::from("the draft is missing list_version"))?;
+    let network = value
+        .get("network_id")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| String::from("the draft is missing network_id"))?;
+    let entries: Vec<RevocationEntry> = value
+        .get("entries")
+        .and_then(|item| item.as_array())
+        .ok_or_else(|| String::from("the draft is missing entries"))?
+        .iter()
+        .map(|item| {
+            let kind = item.get("kind").and_then(|item| item.as_u64()).unwrap_or(1);
+            match kind {
+                1 => {
+                    let text = item
+                        .get("authorization_id")
+                        .and_then(|item| item.as_str())
+                        .ok_or("a kind 1 entry is missing authorization_id")?;
+                    let mut id = [0u8; 16];
+                    for (index, pair) in text.as_bytes().chunks_exact(2).enumerate() {
+                        let high = (pair[0] as char).to_digit(16).ok_or("authorization_id is not hex")? as u8;
+                        let low = (pair[1] as char).to_digit(16).ok_or("authorization_id is not hex")? as u8;
+                        id[index] = (high << 4) | low;
+                    }
+                    Ok(RevocationEntry::Authorization(id))
+                }
+                2 => {
+                    let text = item
+                        .get("subject")
+                        .and_then(|item| item.as_str())
+                        .ok_or("a kind 2 entry is missing subject")?;
+                    let mut key = [0u8; 32];
+                    for (index, pair) in text.as_bytes().chunks_exact(2).enumerate() {
+                        let high = (pair[0] as char).to_digit(16).ok_or("subject is not hex")? as u8;
+                        let low = (pair[1] as char).to_digit(16).ok_or("subject is not hex")? as u8;
+                        key[index] = (high << 4) | low;
+                    }
+                    Ok(RevocationEntry::VendorSubject(latchet_proto::identity::NodeId::from_bytes(key)))
+                }
+                other => Err(format!("unknown entry kind {other}")),
+            }
+        })
+        .collect::<Result<Vec<RevocationEntry>, String>>()?;
+    let revocation = CrossOrgRevocation {
+        list_version,
+        network_id: latchet_proto::identity::NetworkId::parse(network)
+            .map_err(|error| format!("network_id is not a valid network id: {error}"))?,
+        issued_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or(0),
+        entries,
+    };
+    let bytes = revocation.sign_bytes().map_err(|error| format!("the draft is not encodable: {error}"))?;
+    // The role check runs on the signer's own machine: a customer draft
+    // carrying kind 2 is refused here, not only by the connector later.
+    let unsigned = {
+        let mut object = bytes.clone();
+        object.extend_from_slice(&[0u8; 64]);
+        CrossOrgRevocation::decode_signed_for_role(&object, role)
+            .map_err(|error| format!("this role may not issue that list: {error}"))?
+    };
+    let _ = unsigned;
+    let document = std::fs::read(key_file).map_err(|error| format!("the key file could not be read: {error}"))?;
+    let pair = Ed25519KeyPair::from_pkcs8(&document)
+        .map_err(|_| String::from("the key file is not a PKCS#8 ed25519 private key"))?;
+    let signature = pair.sign(&bytes);
+    let mut signature_bytes = [0u8; 64];
+    signature_bytes.copy_from_slice(signature.as_ref());
+    revocation
+        .encode_signed(&signature_bytes)
+        .map_err(|error| format!("the object could not be encoded: {error}"))
+}
+
+/// The entry point of the revocation subcommand.
+fn run_revocation(args: &[String]) -> ExitCode {
+    let mut input = None;
+    let mut output = None;
+    let mut key = None;
+    let mut role_text = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--draft" => input = args.next().cloned(),
+            "--out" => output = args.next().cloned(),
+            "--key" => key = args.next().cloned(),
+            "--role" => role_text = args.next().cloned(),
+            other => {
+                eprintln!("customer-connector revocation: unknown flag {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (Some(input), Some(output), Some(key), Some(role_text)) = (input, output, key, role_text)
+    else {
+        eprintln!("usage: customer-connector revocation --draft DRAFT --out FILE --key KEY --role customer|vendor");
+        return ExitCode::from(2);
+    };
+    let role = match latchet_proto::cross_org::Role::parse(&role_text) {
+        Some(role) => role,
+        None => {
+            eprintln!("customer-connector revocation: --role must be customer or vendor");
+            return ExitCode::from(2);
+        }
+    };
+    let draft = match std::fs::read_to_string(&input) {
+        Ok(draft) => draft,
+        Err(error) => {
+            eprintln!("customer-connector revocation: the draft could not be read: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    match build_revocation(&draft, std::path::Path::new(&key), role) {
+        Ok(bytes) => {
+            if let Err(error) = std::fs::write(&output, &bytes) {
+                eprintln!("customer-connector revocation: the output could not be written: {error}");
+                return ExitCode::from(2);
+            }
+            println!("wrote {} signed revocation bytes to {output}", bytes.len());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("customer-connector revocation: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Builds the canonical body bytes of one authorization from a JSON draft.
+///
+/// The draft fields mirror the specification's body fields; the output is
+/// exactly the bytes both signatures cover, so the signer tools never
+/// re-encode. This keeps the JSON-to-canonical step in one place: the
+/// example, which is also the deployment helper.
+fn build_body(draft: &str) -> Result<Vec<u8>, String> {
+    use latchet_proto::cross_org::{CrossOrgAuthorization, ServiceEntry, ServiceTarget};
+    use latchet_proto::identity::{NetworkId, NodeId};
+
+    let value: serde_json::Value =
+        serde_json::from_str(draft).map_err(|error| format!("the draft is not valid JSON: {error}"))?;
+    let field = |name: &str| -> Result<String, String> {
+        value
+            .get(name)
+            .and_then(|item| item.as_str())
+            .map(|text| text.to_owned())
+            .ok_or_else(|| format!("the draft is missing {name}"))
+    };
+    let id_text = field("authorization_id")?;
+    let id: [u8; 16] = (0..16)
+        .map(|index| {
+            u8::from_str_radix(&id_text[index * 2..index * 2 + 2], 16)
+                .map_err(|error| format!("authorization_id is not hex: {error}"))
+        })
+        .collect::<Result<Vec<u8>, String>>()?
+        .try_into()
+        .map_err(|_| String::from("authorization_id must be 32 hex characters"))?;
+    let version = value
+        .get("version")
+        .and_then(|item| item.as_u64())
+        .ok_or_else(|| String::from("the draft is missing version"))?;
+    let customer_network =
+        NetworkId::parse(&field("customer_network_id")?).map_err(|error| format!("{error}"))?;
+    let vendor_network =
+        NetworkId::parse(&field("vendor_network_id")?).map_err(|error| format!("{error}"))?;
+    let connector_key_text = field("connector_vendor_key")?;
+    let mut connector_key = [0u8; 32];
+    for (index, pair) in connector_key_text.as_bytes().chunks_exact(2).enumerate() {
+        let high = (pair[0] as char).to_digit(16).ok_or("connector key is not hex")? as u8;
+        let low = (pair[1] as char).to_digit(16).ok_or("connector key is not hex")? as u8;
+        connector_key[index] = (high << 4) | low;
+    }
+    let subjects: Vec<NodeId> = value
+        .get("subjects")
+        .and_then(|item| item.as_array())
+        .ok_or_else(|| String::from("the draft is missing subjects"))?
+        .iter()
+        .map(|item| {
+            let text = item.as_str().ok_or("a subject is not a string")?;
+            let mut key = [0u8; 32];
+            for (index, pair) in text.as_bytes().chunks_exact(2).enumerate() {
+                let high = (pair[0] as char).to_digit(16).ok_or("a subject is not hex")? as u8;
+                let low = (pair[1] as char).to_digit(16).ok_or("a subject is not hex")? as u8;
+                key[index] = (high << 4) | low;
+            }
+            Ok(NodeId::from_bytes(key))
+        })
+        .collect::<Result<Vec<NodeId>, String>>()?;
+    let services: Vec<ServiceEntry> = value
+        .get("services")
+        .and_then(|item| item.as_array())
+        .ok_or_else(|| String::from("the draft is missing services"))?
+        .iter()
+        .map(|item| {
+            let port = item.get("port").and_then(|item| item.as_u64()).ok_or("a service is missing port")? as u16;
+            let kind = item.get("kind").and_then(|item| item.as_u64()).unwrap_or(1);
+            let target = match kind {
+                1 => ServiceTarget::Address(item.get("address").and_then(|item| item.as_str()).ok_or("a service is missing address")?.parse::<std::net::Ipv4Addr>().map_err(|error| format!("bad address: {error}"))?),
+                2 => ServiceTarget::HostName(item.get("host").and_then(|item| item.as_str()).ok_or("a host service is missing host")?.to_owned()),
+                other => return Err(format!("unknown service kind {other}")),
+            };
+            Ok(ServiceEntry { target, port })
+        })
+        .collect::<Result<Vec<ServiceEntry>, String>>()?;
+    let max_streams = value.get("max_streams").and_then(|item| item.as_u64()).unwrap_or(64) as u32;
+    let max_new = value
+        .get("max_new_streams_per_sec")
+        .and_then(|item| item.as_u64())
+        .unwrap_or(50) as u16;
+    let auth = CrossOrgAuthorization {
+        id,
+        version,
+        customer_network_id: customer_network,
+        vendor_network_id: vendor_network,
+        connector_vendor_key: NodeId::from_bytes(connector_key),
+        not_before: value.get("not_before").and_then(|item| item.as_u64()).unwrap_or(0),
+        not_after: value
+            .get("not_after")
+            .and_then(|item| item.as_u64())
+            .ok_or_else(|| String::from("the draft is missing not_after"))?,
+        subjects,
+        services,
+        max_streams,
+        max_new_streams_per_sec: max_new,
+    };
+    auth.sign_bytes().map_err(|error| format!("the draft is not encodable: {error}"))
+}
+
+/// The entry point of the body subcommand.
+fn run_body(args: &[String]) -> ExitCode {
+    let mut input = None;
+    let mut output = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--draft" => input = args.next().cloned(),
+            "--out" => output = args.next().cloned(),
+            other => {
+                eprintln!("customer-connector body: unknown flag {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let (Some(input), Some(output)) = (input, output) else {
+        eprintln!("usage: customer-connector body --draft DRAFT --out FILE");
+        return ExitCode::from(2);
+    };
+    let draft = match std::fs::read_to_string(&input) {
+        Ok(draft) => draft,
+        Err(error) => {
+            eprintln!("customer-connector body: the draft could not be read: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    match build_body(&draft) {
+        Ok(bytes) => {
+            if let Err(error) = std::fs::write(&output, &bytes) {
+                eprintln!("customer-connector body: the output could not be written: {error}");
+                return ExitCode::from(2);
+            }
+            println!("wrote {} canonical body bytes to {output}", bytes.len());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("customer-connector body: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// The draft's validity window is capped at 30 days by the format: the
+/// encoder refuses a span past it with a clear message, so an operator sees
+/// the limit at signing time, not on the connector.
+fn usage() -> &'static str {
+    "usage:
+  customer-connector body --draft DRAFT --out FILE
+      Build the canonical body bytes of one authorization from a JSON draft.
+  customer-connector --join KEY_FILE --cross-org-dir DIR [options]
+
+Starts the latchet daemon as a cross-organization connector: one node that
+joins the vendor network with the router role and serves routed requests
+only when a doubly signed authorization covers them.
+
+Options:
+  --join FILE         Join key file (or set LATCHET_JOIN); the token must
+                      belong to the vendor network.
+  --cross-org-dir DIR The watched directory: the two pinned public keys, the
+                      network pair file, and the signed objects.
+  --state-dir DIR     This node's state directory (default: ./connector-state).
+  --name NAME         Node name to request in the vendor network.
+  --latchet BINARY     The latchet binary to run (default: latchet on PATH).
+  --foreground-arg A  Extra argument passed to latchet up, repeatable.
+
+The deployment files in --cross-org-dir are documented in the protocol
+specification: cross-org.json names the two networks, the two .pub files pin
+the customer and vendor authorization keys, .coa files are signed
+authorizations, and customer/ or vendor/ subdirectories hold .corev
+revocation lists."
+}
+
+struct Options {
+    join: Option<PathBuf>,
+    cross_org_dir: PathBuf,
+    state_dir: PathBuf,
+    name: Option<String>,
+    latchet: PathBuf,
+    extra: Vec<String>,
+}
+
+fn fail(message: &str) -> ExitCode {
+    eprintln!("customer-connector: {message}");
+    eprintln!("{}", usage());
+    ExitCode::from(2)
+}
+
+fn parse_args() -> Result<Options, ExitCode> {
+    let mut options = Options {
+        join: None,
+        cross_org_dir: PathBuf::new(),
+        state_dir: PathBuf::from("connector-state"),
+        name: None,
+        latchet: PathBuf::from("latchet"),
+        extra: Vec::new(),
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = |options: &mut Options, field: &mut Option<String>| {
+            match args.next() {
+                Some(value) => {
+                    *field = Some(value);
+                    Ok(())
+                }
+                None => {
+                    let _ = options;
+                    Err(format!("{arg} needs a value"))
+                }
+            }
+        };
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            "--join" => {
+                let mut path = None;
+                value(&mut options, &mut path).map_err(|error| fail(&error))?;
+                options.join = path.map(PathBuf::from);
+            }
+            "--cross-org-dir" => {
+                let mut path = None;
+                value(&mut options, &mut path).map_err(|error| fail(&error))?;
+                options.cross_org_dir = path.map(PathBuf::from).unwrap_or_default();
+            }
+            "--state-dir" => {
+                let mut path = None;
+                value(&mut options, &mut path).map_err(|error| fail(&error))?;
+                options.state_dir = path.map(PathBuf::from).unwrap_or_default();
+            }
+            "--name" => {
+                let mut name = None;
+                value(&mut options, &mut name).map_err(|error| fail(&error))?;
+                options.name = name;
+            }
+            "--latchet" => {
+                let mut path = None;
+                value(&mut options, &mut path).map_err(|error| fail(&error))?;
+                options.latchet = path.map(PathBuf::from).unwrap_or_default();
+            }
+            "--foreground-arg" => {
+                let mut value_text = None;
+                value(&mut options, &mut value_text).map_err(|error| fail(&error))?;
+                options.extra.push(value_text.unwrap_or_default());
+            }
+            other => {
+                return Err(fail(&format!("unknown flag {other}")));
+            }
+        }
+    }
+    if options.cross_org_dir.as_os_str().is_empty() {
+        return Err(fail("--cross-org-dir is required"));
+    }
+    if options.join.is_none() && std::env::var_os("LATCHET_JOIN").is_none() {
+        return Err(fail("a join key is required: pass --join FILE or set LATCHET_JOIN"));
+    }
+    Ok(options)
+}
+
+fn main() -> ExitCode {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|arg| arg == "body").unwrap_or(false) {
+        args.remove(0);
+        return run_body(&args);
+    }
+    if args.first().map(|arg| arg == "revocation").unwrap_or(false) {
+        args.remove(0);
+        return run_revocation(&args);
+    }
+    let options = match parse_args() {
+        Ok(options) => options,
+        Err(code) => return code,
+    };
+    if !options.latchet.exists() {
+        eprintln!(
+            "customer-connector: the latchet binary {} does not exist; pass --latchet",
+            options.latchet.display()
+        );
+        return ExitCode::from(2);
+    }
+    let mut command = std::process::Command::new(&options.latchet);
+    command.arg("up").arg("--router").arg("--cross-org-dir").arg(&options.cross_org_dir);
+    command.arg("--state-dir").arg(&options.state_dir);
+    if let Some(name) = &options.name {
+        command.arg("--name").arg(name);
+    }
+    // The token file never lands on a command line: the daemon reads the
+    // environment, and the launcher feeds the file into it.
+    let mut join_taken = false;
+    if let Some(join) = &options.join {
+        match std::fs::read_to_string(join) {
+            Ok(token) => {
+                command.env("LATCHET_JOIN", token.trim());
+                join_taken = true;
+            }
+            Err(error) => {
+                eprintln!(
+                    "customer-connector: the join key file {} could not be read: {error}",
+                    join.display()
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let _ = join_taken;
+    for extra in &options.extra {
+        command.arg(extra);
+    }
+    println!(
+        "starting the connector daemon: {:?}",
+        command
+    );
+    match command.status() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1).clamp(1, 255) as u8),
+        Err(error) => {
+            eprintln!("customer-connector: the daemon could not start: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

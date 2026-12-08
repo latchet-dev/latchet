@@ -1,0 +1,2957 @@
+//! The self check behind `latchet doctor`.
+//!
+//! The doctor judges what a user can act on from this host: the join key, the
+//! control plane, the relay, the path to peers, the policy as this node sees it
+//! and the service helpers. Every check ends in a verdict, and every failure
+//! carries the protocol error code that names it plus the hint that says what
+//! to do next.
+//!
+//! The check runs against the daemon when one is running, so it reports the
+//! live node; otherwise it runs standalone.
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
+
+use latchet_core::proxy::{ProxyError, ProxySettings, TargetAddr};
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::{JoinToken, NodeId};
+use latchet_proto::relay::{Hello, RelayMessage};
+
+use crate::daemon::view::{DialCheckView, DoctorSnapshot, EventView, PeerView};
+
+/// How long one relay probe waits for the challenge.
+pub const RELAY_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Most relays one doctor run probes.
+pub const MAX_RELAY_PROBES: usize = 4;
+/// Most peer services one doctor run dials.
+pub const MAX_SERVICE_PROBES: usize = 8;
+/// Schema identifier carried by files written by `latchet doctor --report`.
+pub const DIAGNOSTIC_REPORT_FORMAT: &str = "latchet-doctor-report/1";
+/// Default output filename when `--report` is passed without a path.
+pub const DEFAULT_DIAGNOSTIC_REPORT_PATH: &str = "latchet-doctor-report.json";
+/// Hard size limit of a rendered diagnostic report (256 KiB, matching feedback upload limits).
+pub const MAX_DIAGNOSTIC_REPORT_BYTES: usize = 256 * 1024;
+/// Maximum peer path entries kept in one diagnostic report.
+pub const MAX_DIAGNOSTIC_PEERS: usize = 128;
+/// Maximum recent error entries kept in one diagnostic report.
+pub const MAX_DIAGNOSTIC_EVENTS: usize = 64;
+
+/// A boxed future used by the dial prober.
+pub type ProberFuture =
+    Pin<Box<dyn Future<Output = Result<DialCheckView, ErrorObject>> + Send + 'static>>;
+
+/// Tries one access, so the doctor can classify a real failure.
+pub trait Prober: Send + Sync {
+    /// Dials one peer, port and transport and classifies the outcome.
+    fn dial(&self, node: &str, port: u16, proto: &str) -> ProberFuture;
+}
+
+/// Which check could be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    /// Everything is in order.
+    Ok,
+    /// Not wrong, but worth looking at.
+    Warn,
+    /// A real failure.
+    Fail,
+}
+
+/// One check result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Check {
+    /// Check name.
+    pub name: String,
+    /// Verdict.
+    pub verdict: Verdict,
+    /// Protocol error code that names a failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// What the check found.
+    pub message: String,
+    /// What to do about it.
+    pub hint: String,
+}
+
+impl Check {
+    fn new(name: &str, verdict: Verdict, message: String, hint: String) -> Self {
+        Self {
+            name: name.to_owned(),
+            verdict,
+            code: None,
+            message,
+            hint,
+        }
+    }
+
+    pub(crate) fn ok(name: &str, message: String) -> Self {
+        Self::new(name, Verdict::Ok, message, String::new())
+    }
+
+    pub(crate) fn warn(name: &str, message: String, hint: String) -> Self {
+        Self::new(name, Verdict::Warn, message, hint)
+    }
+
+    fn fail(name: &str, code: ErrorCode, message: String) -> Self {
+        Self {
+            name: name.to_owned(),
+            verdict: Verdict::Fail,
+            code: Some(code.as_str().to_owned()),
+            message,
+            hint: code.hint().to_owned(),
+        }
+    }
+
+    fn fail_with(name: &str, code: ErrorCode, message: String, hint: String) -> Self {
+        Self {
+            name: name.to_owned(),
+            verdict: Verdict::Fail,
+            code: Some(code.as_str().to_owned()),
+            message,
+            hint,
+        }
+    }
+}
+
+/// Notice printed when standalone doctor runs against a temporary throwaway node.
+pub const TEMPORARY_NODE_NOTICE: &str =
+    "No running daemon was found; diagnosing a temporary throwaway node, not an installed node.";
+
+/// Notice printed when standalone doctor runs against a stopped node's saved identity.
+pub const STOPPED_NODE_NOTICE: &str =
+    "No running daemon was found; running a standalone check against the saved node identity.";
+
+/// The whole doctor answer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Report {
+    /// True when no check failed.
+    pub ok: bool,
+    /// daemon or standalone.
+    pub mode: String,
+    /// True when standalone doctor diagnosed a temporary throwaway node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary_node: bool,
+    /// Notice shown when doctor is not querying a live daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// The checks in output order.
+    pub checks: Vec<Check>,
+}
+
+impl Report {
+    /// The exit code the command returns.
+    pub fn exit_ok(&self) -> bool {
+        self.ok
+    }
+
+    /// Marks whether a standalone report ran on a temporary throwaway node.
+    pub fn with_standalone_context(mut self, temporary_node: bool) -> Self {
+        if self.mode == "standalone" {
+            self.temporary_node = temporary_node;
+            self.notice = Some(String::from(if temporary_node {
+                TEMPORARY_NODE_NOTICE
+            } else {
+                STOPPED_NODE_NOTICE
+            }));
+        }
+        self
+    }
+}
+
+/// CLI and daemon version strings included in a diagnostic report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticVersion {
+    /// Version of the CLI binary generating the report.
+    pub cli: String,
+    /// Version reported by the running daemon, when connected to one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<String>,
+}
+
+/// Operating system and CPU architecture summary.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticPlatform {
+    /// Operating system identifier (for example `linux`, `macos`, `windows`).
+    pub os: String,
+    /// CPU architecture identifier (for example `x86_64`, `aarch64`).
+    pub arch: String,
+    /// OS family (`unix` or `windows`).
+    pub family: String,
+}
+
+/// Control-plane and node mode summary without local filesystem paths or keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticControl {
+    /// Control connection state (`connecting`, `registered`, `reconnecting`, `failed`, `stopped`).
+    pub state: String,
+    /// Consecutive reconnect attempts, when reconnecting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// Last control error code, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Key exchange group of the control connection (`X25519MLKEM768` or `X25519`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kx: Option<String>,
+    /// Network map generation currently applied.
+    pub map_version: u64,
+    /// Whether the router role is enabled on this node.
+    pub router: bool,
+    /// Active TUN termination mode, when `--tun` is running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tun_mode: Option<String>,
+}
+
+/// Redacted path summary for one visible peer (overlay addresses and path state only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticPeerPath {
+    /// Peer IPv4 overlay address.
+    pub ip: String,
+    /// Peer IPv6 overlay address, when assigned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip6: Option<String>,
+    /// Whether the peer currently holds a control connection.
+    pub online: bool,
+    /// Selected path class (`direct` or `relay:<id>`), when established.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Smoothed round-trip time in milliseconds, when measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    /// Key exchange group of the live session (`X25519MLKEM768` or `X25519`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kx: Option<String>,
+}
+
+/// One recent error code or non-allowed local event, stripped of personal metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticErrorEntry {
+    /// Where the error was observed (`control`, `check:<name>`, or `event:<kind>`).
+    pub source: String,
+    /// Stable protocol error code or event result string.
+    pub code: String,
+    /// Transport protocol, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proto: Option<String>,
+    /// Service port, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// Shareable, redacted diagnostic report written by `latchet doctor --report`.
+///
+/// Contains only version, platform, path state, doctor check verdicts, and
+/// recent error codes; never private keys, join keys, API tokens, or local user
+/// directory paths.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiagnosticReport {
+    /// Format identifier (`latchet-doctor-report/1`).
+    pub format: String,
+    /// CLI and daemon versions.
+    pub version: DiagnosticVersion,
+    /// Host OS and architecture.
+    pub platform: DiagnosticPlatform,
+    /// `daemon` or `standalone`.
+    pub mode: String,
+    /// True when standalone doctor diagnosed a temporary throwaway node.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary_node: bool,
+    /// Notice shown when the report did not come from a live daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// True when no doctor check failed.
+    pub ok: bool,
+    /// Control-plane connection summary.
+    pub control: DiagnosticControl,
+    /// Visible peer path states (overlay addresses and path/RTT only).
+    pub paths: Vec<DiagnosticPeerPath>,
+    /// Doctor checks after secret/path redaction.
+    pub checks: Vec<Check>,
+    /// Recent control errors, failed check codes, and non-allowed local events.
+    pub recent_errors: Vec<DiagnosticErrorEntry>,
+    /// True when entries were trimmed to stay within the 256 KiB limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl DiagnosticReport {
+    /// Builds a redacted diagnostic report from a doctor run and snapshot.
+    pub fn from_doctor(
+        report: &Report,
+        snapshot: &DoctorSnapshot,
+        recent_events: &[EventView],
+    ) -> Self {
+        let mut truncated = false;
+        let daemon_version = if report.mode == "daemon" && !snapshot.status.version.is_empty() {
+            Some(redact_sensitive_text(&snapshot.status.version))
+        } else {
+            None
+        };
+        let control_code = snapshot
+            .status
+            .control
+            .code
+            .as_deref()
+            .or_else(|| {
+                snapshot
+                    .status
+                    .control
+                    .error
+                    .as_ref()
+                    .map(|error| error.code.as_str())
+            })
+            .map(redact_sensitive_text);
+
+        let mut paths = Vec::with_capacity(snapshot.peers.len().min(MAX_DIAGNOSTIC_PEERS));
+        if snapshot.peers.len() > MAX_DIAGNOSTIC_PEERS {
+            truncated = true;
+        }
+        for peer in snapshot.peers.iter().take(MAX_DIAGNOSTIC_PEERS) {
+            paths.push(DiagnosticPeerPath {
+                ip: redact_sensitive_text(&peer.ip),
+                ip6: peer.ip6.as_deref().map(redact_sensitive_text),
+                online: peer.online,
+                path: peer.path.as_deref().map(redact_sensitive_text),
+                rtt_ms: peer.rtt_ms,
+                kx: peer.kx.clone(),
+            });
+        }
+
+        let checks: Vec<Check> = report
+            .checks
+            .iter()
+            .map(|check| Check {
+                name: redact_sensitive_text(&check.name),
+                verdict: check.verdict,
+                code: check.code.as_deref().map(redact_sensitive_text),
+                message: redact_sensitive_text(&check.message),
+                hint: redact_sensitive_text(&check.hint),
+            })
+            .collect();
+
+        let mut recent_errors = Vec::new();
+        if let Some(code) = &control_code {
+            recent_errors.push(DiagnosticErrorEntry {
+                source: String::from("control"),
+                code: code.clone(),
+                proto: None,
+                port: None,
+            });
+        }
+        for check in &checks {
+            if check.verdict == Verdict::Fail {
+                recent_errors.push(DiagnosticErrorEntry {
+                    source: format!("check:{}", check.name),
+                    code: check
+                        .code
+                        .clone()
+                        .unwrap_or_else(|| String::from("check_failed")),
+                    proto: None,
+                    port: None,
+                });
+            }
+        }
+        for event in recent_events.iter().rev() {
+            if event.result == "allowed" {
+                continue;
+            }
+            if recent_errors.len() >= MAX_DIAGNOSTIC_EVENTS {
+                truncated = true;
+                break;
+            }
+            recent_errors.push(DiagnosticErrorEntry {
+                source: format!("event:{}", redact_sensitive_text(&event.kind)),
+                code: redact_sensitive_text(&event.result),
+                proto: Some(redact_sensitive_text(&event.proto)),
+                port: event.port,
+            });
+        }
+        if recent_errors.len() > MAX_DIAGNOSTIC_EVENTS {
+            recent_errors.truncate(MAX_DIAGNOSTIC_EVENTS);
+            truncated = true;
+        }
+
+        Self {
+            format: String::from(DIAGNOSTIC_REPORT_FORMAT),
+            version: DiagnosticVersion {
+                cli: env!("CARGO_PKG_VERSION").to_owned(),
+                daemon: daemon_version,
+            },
+            platform: DiagnosticPlatform {
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+                family: std::env::consts::FAMILY.to_owned(),
+            },
+            mode: redact_sensitive_text(&report.mode),
+            temporary_node: report.temporary_node,
+            notice: report.notice.as_deref().map(redact_sensitive_text),
+            ok: report.ok,
+            control: DiagnosticControl {
+                state: redact_sensitive_text(&snapshot.status.control.state),
+                attempt: snapshot.status.control.attempt,
+                code: control_code,
+                kx: snapshot.status.control_kx.clone(),
+                map_version: snapshot.status.map_version,
+                router: snapshot.router || snapshot.status.router,
+                tun_mode: snapshot
+                    .status
+                    .tun
+                    .as_ref()
+                    .map(|tun| redact_sensitive_text(&tun.mode)),
+            },
+            paths,
+            checks,
+            recent_errors,
+            truncated,
+        }
+    }
+
+    /// Serializes the report as pretty JSON guaranteed to fit within 256 KiB.
+    pub fn render_json(&self) -> Result<String, serde_json::Error> {
+        let mut bounded = self.clone();
+        loop {
+            let mut rendered = serde_json::to_string_pretty(&bounded)?;
+            rendered.push('\n');
+            if rendered.len() <= MAX_DIAGNOSTIC_REPORT_BYTES {
+                return Ok(rendered);
+            }
+            bounded.truncated = true;
+            if !bounded.paths.is_empty() {
+                let next = bounded.paths.len() / 2;
+                bounded.paths.truncate(next);
+                continue;
+            }
+            if !bounded.recent_errors.is_empty() {
+                let next = bounded.recent_errors.len() / 2;
+                bounded.recent_errors.truncate(next);
+                continue;
+            }
+            let mut shortened = false;
+            for check in &mut bounded.checks {
+                if check.message.len() > 256 {
+                    check.message = truncate_utf8(&check.message, 256);
+                    shortened = true;
+                }
+                if check.hint.len() > 256 {
+                    check.hint = truncate_utf8(&check.hint, 256);
+                    shortened = true;
+                }
+            }
+            if !shortened && !bounded.checks.is_empty() {
+                bounded.checks.pop();
+            } else if !shortened {
+                return Ok(rendered);
+            }
+        }
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes.saturating_sub(3);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// Strips credentials, keys, tokens, and local user home paths from diagnostic text.
+///
+/// The report is meant to be shared with support or attached to a feedback form,
+/// so every free-form string passes through this scrubber even if the caller did
+/// not expect a secret to appear there.
+pub fn redact_sensitive_text(input: &str) -> String {
+    let text = strip_pem_blocks(input);
+    let text = strip_url_userinfo(&text);
+    let text = strip_prefixed_tokens(&text);
+    let text = strip_auth_headers(&text);
+    let text = strip_labeled_secrets(&text);
+    let text = strip_hex_keys(&text);
+    strip_home_paths(&text)
+}
+
+fn strip_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("-----BEGIN ") {
+        out.push_str(&rest[..start]);
+        out.push_str("[REDACTED_KEY]");
+        let after = &rest[start + "-----BEGIN ".len()..];
+        if let Some(end_marker) = after.find("-----END ") {
+            let tail = &after[end_marker + "-----END ".len()..];
+            if let Some(close) = tail.find("-----") {
+                rest = &tail[close + "-----".len()..];
+                continue;
+            }
+        }
+        return out;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme) = rest.find("://") {
+        let after_scheme = scheme + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let auth_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("[REDACTED]@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
+}
+
+fn strip_prefixed_tokens(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prefix_replacement =
+            if bytes[i..].starts_with(b"latchet1.") || bytes[i..].starts_with(b"latchet1_") {
+                Some((9usize, "[REDACTED_JOIN_KEY]"))
+            } else if bytes[i..].starts_with(b"lct_")
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            {
+                Some((4usize, "[REDACTED_TOKEN]"))
+            } else {
+                None
+            };
+        if let Some((prefix_len, replacement)) = prefix_replacement {
+            let mut end = i + prefix_len;
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                end += 1;
+            }
+            // Keep trailing sentence punctuation (for example a period at the end of a hint).
+            while end > i + prefix_len && bytes[end - 1] == b'.' {
+                end -= 1;
+            }
+            out.push_str(replacement);
+            i = end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_auth_headers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let tail = &input[i..];
+        let matched = ["Bearer ", "Basic "]
+            .iter()
+            .find(|prefix| {
+                tail.len() >= prefix.len()
+                    && tail[..prefix.len()].eq_ignore_ascii_case(prefix)
+                    && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            })
+            .copied();
+        if let Some(prefix) = matched {
+            out.push_str(&tail[..prefix.len()]);
+            let mut end = i + prefix.len();
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'"' | b'\'' | b',' | b';' | b')' | b']')
+            {
+                end += 1;
+            }
+            out.push_str("[REDACTED]");
+            i = end;
+            continue;
+        }
+        let ch = tail.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_labeled_secrets(input: &str) -> String {
+    const LABELS: &[&str] = &[
+        "latchet_join",
+        "private_key",
+        "api_key",
+        "secret_key",
+        "access_token",
+        "refresh_token",
+        "password",
+        "secret",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let tail = &input[i..];
+        let mut matched = None;
+        if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' {
+            for label in LABELS {
+                if tail.len() > label.len() && tail[..label.len()].eq_ignore_ascii_case(label) {
+                    let sep = tail.as_bytes()[label.len()];
+                    if sep == b'=' || sep == b':' {
+                        matched = Some(label.len() + 1);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(prefix_len) = matched {
+            out.push_str(&tail[..prefix_len]);
+            let mut value_start = i + prefix_len;
+            while value_start < bytes.len() && bytes[value_start] == b' ' {
+                out.push(' ');
+                value_start += 1;
+            }
+            let mut end = value_start;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}')
+            {
+                end += 1;
+            }
+            if end > value_start {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+            i = value_start;
+            continue;
+        }
+        let ch = tail.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_hex_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut end = i;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            let len = end - i;
+            let boundary_after = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if len >= 64 && boundary_after {
+                out.push_str("[REDACTED_HEX_KEY]");
+                i = end;
+                continue;
+            }
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_home_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let tail = &input[i..];
+        let unix_prefix_len = if bytes[i] == b'/' {
+            let after_slash = &tail[1..];
+            let rest = after_slash.as_bytes();
+            // Avoid trailing slashes in literals so adjacent rodata strings
+            // cannot coalesce into `/home/<next-literal>` under binary string audits.
+            if rest.starts_with(b"Users") && rest.get(5) == Some(&b'/') {
+                Some(1 + 6)
+            } else if rest.starts_with(b"home") && rest.get(4) == Some(&b'/') {
+                Some(1 + 5)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(prefix_len) = unix_prefix_len {
+            out.push_str(&tail[..prefix_len]);
+            let mut end = i + prefix_len;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(
+                    bytes[end],
+                    b'/' | b'\\' | b'"' | b'\'' | b',' | b';' | b')' | b']'
+                )
+            {
+                end += 1;
+            }
+            if end > i + prefix_len {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+            i += prefix_len;
+            continue;
+        }
+        if tail.len() >= 10
+            && bytes[i].is_ascii_alphabetic()
+            && tail[1..10].eq_ignore_ascii_case(":\\Users\\")
+        {
+            out.push_str(&tail[..10]);
+            let mut end = i + 10;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(
+                    bytes[end],
+                    b'\\' | b'/' | b'"' | b'\'' | b',' | b';' | b')' | b']'
+                )
+            {
+                end += 1;
+            }
+            if end > i + 10 {
+                out.push_str("[REDACTED]");
+                i = end;
+                continue;
+            }
+            i += 10;
+            continue;
+        }
+        let ch = tail.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// What the caller knows about the join key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenState {
+    /// The node is registered, so the token is not needed.
+    NotNeeded,
+    /// A token was used and the control plane accepted it.
+    Valid,
+    /// No token was given and the node has no saved identity.
+    Missing,
+    /// The token could not be parsed.
+    Invalid,
+    /// The token was not needed for this check.
+    Unverified,
+    /// The control plane rejected the token; the code says why.
+    Rejected {
+        /// Error code the server reported.
+        code: String,
+        /// What the server said.
+        message: String,
+    },
+}
+
+/// Everything the checks need.
+pub struct Inputs {
+    /// daemon or standalone.
+    pub mode: String,
+    /// The live state of the node.
+    pub snapshot: DoctorSnapshot,
+    /// The join key state.
+    pub token: TokenState,
+    /// Extra accesses to probe, from --connect.
+    pub targets: Vec<(String, u16)>,
+}
+
+/// Runs every check.
+pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
+    let mut checks = Vec::new();
+    // The proxy is resolved from the environment exactly as the node resolves
+    // it, so a doctor run in a different shell than the node reports the same
+    // behaviour. A malformed value is a failure of its own, not a reason to
+    // skip the check.
+    let proxy = match ProxySettings::from_environment(None, None) {
+        Ok(settings) => settings,
+        Err(error) => {
+            checks.push(Check::fail_with(
+                "proxy",
+                ErrorCode::InvalidArgument,
+                format!("The outbound proxy setting is not usable: {error}."),
+                String::from(
+                    "Write the proxy as http://host:port or socks5://host:port, or unset LATCHET_PROXY, HTTPS_PROXY and ALL_PROXY.",
+                ),
+            ));
+            None
+        }
+    };
+    checks.push(token_check(&inputs));
+    let registered = inputs.snapshot.status.control.is_registered();
+    checks.push(control_check(&inputs.snapshot));
+    if let Some(proxy) = proxy.as_ref() {
+        checks.push(proxy_check(&inputs.snapshot, proxy).await);
+    }
+    checks.push(relay_check(&inputs.snapshot, registered, proxy.as_ref()).await);
+    checks.push(path_check(&inputs.snapshot, registered));
+    checks.push(policy_check(&inputs.snapshot, registered));
+    checks.push(services_check(&inputs.snapshot, registered, prober).await);
+    for (node, port) in &inputs.targets {
+        checks.push(connect_check(node, *port, prober).await);
+    }
+    checks.extend(route_checks(&inputs.snapshot));
+    checks.extend(tun_checks(&inputs.snapshot));
+    checks.extend(dns_checks(&inputs.snapshot));
+    let ok = checks.iter().all(|check| check.verdict != Verdict::Fail);
+    Report {
+        ok,
+        mode: inputs.mode,
+        temporary_node: false,
+        notice: None,
+        checks,
+    }
+}
+
+fn token_check(inputs: &Inputs) -> Check {
+    if inputs.snapshot.status.control.is_registered() {
+        return Check::ok("token", String::from("Registered; join key not needed."));
+    }
+    match &inputs.token {
+        TokenState::NotNeeded => Check::ok(
+            "token",
+            String::from("Using saved identity; join key not needed."),
+        ),
+        TokenState::Valid => Check::ok("token", String::from("Join key is valid.")),
+        TokenState::Missing => Check::fail_with(
+            "token",
+            ErrorCode::JoinSecretRequired,
+            String::from("No join key or saved identity."),
+            String::from("Set LATCHET_JOIN or pass --join, then retry."),
+        ),
+        TokenState::Invalid => Check::fail(
+            "token",
+            ErrorCode::InvalidJoinToken,
+            String::from("Join key could not be parsed."),
+        ),
+        TokenState::Unverified => Check::warn(
+            "token",
+            String::from("Join key unverified; node is not registered."),
+            String::from("Fix the control check below first, then retry."),
+        ),
+        TokenState::Rejected { code, message } => {
+            let parsed = ErrorCode::parse(code);
+            let hint = parsed
+                .map(|code| code.hint().to_owned())
+                .unwrap_or_else(|| String::from("Ask an administrator for a new join key."));
+            Check {
+                name: String::from("token"),
+                verdict: Verdict::Fail,
+                code: Some(code.clone()),
+                message: message.clone(),
+                hint,
+            }
+        }
+    }
+}
+
+fn control_check(snapshot: &DoctorSnapshot) -> Check {
+    let control = &snapshot.status.control;
+    match control.state.as_str() {
+        "registered" => {
+            let who = match (&snapshot.status.name, &snapshot.status.ip) {
+                (Some(name), Some(ip)) => format!("{name} ({ip})"),
+                (Some(name), None) => name.clone(),
+                _ => snapshot.status.node.clone(),
+            };
+            Check::ok(
+                "control",
+                format!(
+                    "Registered as {who}; network map version {}.",
+                    snapshot.status.map_version
+                ),
+            )
+        }
+        "connecting" => Check::warn(
+            "control",
+            String::from("The node is still connecting to the control plane."),
+            String::from("Wait a moment and run latchet doctor again."),
+        ),
+        "reconnecting" => {
+            let code = control.code.as_deref().unwrap_or("control_unavailable");
+            let parsed = ErrorCode::parse(code).unwrap_or(ErrorCode::ControlUnavailable);
+            let mut message = String::from("The control plane is not reachable.");
+            if let Some(attempt) = control.attempt {
+                message = format!("The control plane is not reachable (attempt {attempt}).");
+            }
+            Check::fail("control", parsed, message)
+        }
+        "failed" => {
+            if let Some(error) = &control.error {
+                Check {
+                    name: String::from("control"),
+                    verdict: Verdict::Fail,
+                    code: Some(error.code.as_str().to_owned()),
+                    message: error.message.clone(),
+                    hint: if error.hint.is_empty() {
+                        error.code.hint().to_owned()
+                    } else {
+                        error.hint.clone()
+                    },
+                }
+            } else {
+                Check::fail(
+                    "control",
+                    ErrorCode::ControlUnavailable,
+                    String::from("The node could not register and will not retry."),
+                )
+            }
+        }
+        other => Check::fail(
+            "control",
+            ErrorCode::ControlUnavailable,
+            format!("The control connection is {other}."),
+        ),
+    }
+}
+
+async fn relay_check(
+    snapshot: &DoctorSnapshot,
+    registered: bool,
+    proxy: Option<&ProxySettings>,
+) -> Check {
+    if !registered {
+        return Check::warn(
+            "relay",
+            String::from("Skipped: the node has no network map, so no relay is known."),
+            String::from("Fix the control plane check above first."),
+        );
+    }
+    if snapshot.relays.is_empty() {
+        return Check::fail(
+            "relay",
+            ErrorCode::RelayUnavailable,
+            String::from("The network has no relay, so peers behind a NAT cannot be reached."),
+        );
+    }
+    let Some(self_node) = &snapshot.self_node else {
+        return Check::warn(
+            "relay",
+            String::from("Skipped: the node has no network map entry."),
+            String::from("Fix the control plane check above first."),
+        );
+    };
+    let Ok(node_key) = NodeId::from_hex(&self_node.key) else {
+        return Check::fail(
+            "relay",
+            ErrorCode::Internal,
+            String::from("The node identity in the network map is not valid."),
+        );
+    };
+    let mut probes = JoinSet::new();
+    let proxy = proxy.cloned();
+    for relay in snapshot.relays.iter().take(MAX_RELAY_PROBES) {
+        let id = relay.id.clone();
+        let key = NodeId::from_hex(&relay.key).ok();
+        let udp = relay.udp.clone();
+        let tcp = relay.tcp.clone();
+        let proxy = proxy.clone();
+        probes.spawn(async move {
+            match probe_relay_any(&udp, &tcp, key, node_key, proxy.as_ref()).await {
+                Ok((transport, elapsed)) => Ok((id, transport, elapsed)),
+                Err(error) => Err((id, error)),
+            }
+        });
+    }
+    let mut failures = Vec::new();
+    while let Some(joined) = probes.join_next().await {
+        match joined {
+            Ok(Ok((id, transport, elapsed))) => {
+                return Check::ok(
+                    "relay",
+                    format!(
+                        "Relay {id} answered over {transport} in {} ms.",
+                        elapsed.as_millis()
+                    ),
+                );
+            }
+            Ok(Err((id, error))) => failures.push(format!("{id}: {error}")),
+            Err(_) => failures.push(String::from("relay probe did not complete")),
+        }
+    }
+    Check::fail_with(
+        "relay",
+        ErrorCode::RelayUnavailable,
+        format!(
+            "No relay answered a UDP probe ({}).",
+            if failures.is_empty() {
+                String::from("no UDP address configured")
+            } else {
+                failures.join("; ")
+            }
+        ),
+        String::from(
+            "Check that the relay is running and that this host may send UDP to its address, then run latchet doctor again.",
+        ),
+    )
+}
+
+async fn probe_relay_any(
+    udp: &[String],
+    tcp: &[String],
+    relay_key: Option<NodeId>,
+    node: NodeId,
+    proxy: Option<&ProxySettings>,
+) -> Result<(&'static str, Duration), String> {
+    let mut failures = Vec::new();
+    for address in udp {
+        match probe_relay(address, node).await {
+            Ok(elapsed) => return Ok(("UDP", elapsed)),
+            Err(error) => failures.push(format!("udp {address}: {error}")),
+        }
+    }
+    if let Some(relay_key) = relay_key {
+        for address in tcp {
+            match probe_relay_tcp(address, relay_key, proxy).await {
+                Ok(elapsed) => return Ok(("TCP", elapsed)),
+                Err(error) => failures.push(format!("tcp {address}: {error}")),
+            }
+        }
+    }
+    if failures.is_empty() {
+        Err(String::from("no relay address is configured"))
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
+/// Proves the relay answers on its TCP/TLS fallback with the expected key.
+///
+/// With an outbound proxy configured the TCP connection is tunnelled through
+/// it; the pinning handshake is unchanged, so a proxy that decrypts TLS fails
+/// here exactly as the node would fail.
+async fn probe_relay_tcp(
+    address: &str,
+    relay_key: NodeId,
+    proxy: Option<&ProxySettings>,
+) -> Result<Duration, String> {
+    let config = latchet_core::tls::client_config_relay_fallback(*relay_key.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let server_name = rustls::pki_types::ServerName::try_from(String::from("relay.invalid"))
+        .map_err(|_| String::from("could not prepare the TLS connection"))?;
+    let started = Instant::now();
+    let proxy = proxy.cloned();
+    let address = address.to_owned();
+    let connect = async move {
+        let target: TargetAddr = parse_target_addr(&address)?;
+        let stream = match proxy.as_ref() {
+            Some(proxy) => proxy
+                .connect(&target, RELAY_PROBE_TIMEOUT)
+                .await
+                .map_err(|error| error.to_string())?,
+            None => tokio::net::TcpStream::connect(address.as_str())
+                .await
+                .map_err(|error| error.to_string())?,
+        };
+        connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|error| error.to_string())
+    };
+    match tokio::time::timeout(RELAY_PROBE_TIMEOUT, connect).await {
+        Ok(Ok(_stream)) => Ok(started.elapsed()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(String::from("no answer in time")),
+    }
+}
+
+async fn probe_relay(address: &str, node: NodeId) -> Result<Duration, String> {
+    let address: SocketAddr = address
+        .parse()
+        .map_err(|_| format!("{address} is not an address"))?;
+    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+        .await
+        .map_err(|error| error.to_string())?;
+    socket
+        .connect(address)
+        .await
+        .map_err(|error| error.to_string())?;
+    use ring::rand::SecureRandom;
+    let mut nonce = [0; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| String::from("could not initialize the relay probe"))?;
+    let hello = RelayMessage::Hello(Hello { nonce, node })
+        .encode()
+        .map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    socket
+        .send(&hello)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut buffer = [0u8; 1500];
+    tokio::time::timeout(RELAY_PROBE_TIMEOUT, async {
+        loop {
+            let len = socket.recv(&mut buffer).await.map_err(|error| error.to_string())?;
+            if matches!(RelayMessage::decode(&buffer[..len]), Ok(RelayMessage::Challenge(challenge)) if challenge.nonce == nonce) {
+                return Ok(started.elapsed());
+            }
+        }
+    }).await.map_err(|_| String::from("no answer in time"))?
+}
+
+fn path_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
+    if !registered {
+        return Check::warn(
+            "path",
+            String::from("Skipped: the node has no network map."),
+            String::from("Fix the control plane check above first."),
+        );
+    }
+    if snapshot.peers.is_empty() {
+        return Check::warn(
+            "path",
+            String::from("No peer is visible, so there is no path to check."),
+            String::from("See the policy check: a node with no relation to any peer sees none."),
+        );
+    }
+    let established: Vec<&PeerView> = snapshot
+        .peers
+        .iter()
+        .filter(|peer| peer.path.is_some())
+        .collect();
+    if established.is_empty() {
+        return Check::warn(
+            "path",
+            format!(
+                "{} peers are visible but no connection is established yet.",
+                snapshot.peers.len()
+            ),
+            String::from("Paths are chosen when traffic starts; open a connection and run latchet doctor again."),
+        );
+    }
+    let described: Vec<String> = established
+        .iter()
+        .map(|peer| match (&peer.path, peer.rtt_ms) {
+            (Some(path), Some(rtt)) => format!("{} {path} {rtt} ms{}", peer.name, kx_text(peer)),
+            (Some(path), None) => format!("{} {path}{}", peer.name, kx_text(peer)),
+            (None, _) => peer.name.clone(),
+        })
+        .collect();
+    Check::ok(
+        "path",
+        format!(
+            "{} of {} peers have an established path: {}.",
+            established.len(),
+            snapshot.peers.len(),
+            described.join(", ")
+        ),
+    )
+}
+
+/// The key exchange group of a session, as a suffix for the path check.
+fn kx_text(peer: &PeerView) -> String {
+    peer.kx
+        .as_deref()
+        .map(|group| format!(" ({group})"))
+        .unwrap_or_default()
+}
+
+fn policy_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
+    if !registered {
+        return Check::warn(
+            "policy",
+            String::from("Skipped: the node has no network map."),
+            String::from("Fix the control plane check above first."),
+        );
+    }
+    if snapshot.peers.is_empty() {
+        return Check::fail_with(
+            "policy",
+            ErrorCode::PolicyDenied,
+            String::from("No policy rule includes this node."),
+            String::from("Add an allow rule for this node, then retry."),
+        );
+    }
+    let peer_phrase = if snapshot.peers.len() == 1 {
+        String::from("1 peer is")
+    } else {
+        format!("{} peers are", snapshot.peers.len())
+    };
+    Check::ok(
+        "policy",
+        format!("{peer_phrase} allowed by policy; other traffic is denied by default."),
+    )
+}
+
+async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dyn Prober) -> Check {
+    let published = snapshot.expose.len();
+    if !registered {
+        return Check::warn(
+            "services",
+            String::from("Skipped: the node has no network map."),
+            String::from("Fix the control plane check above first."),
+        );
+    }
+    let mut probes = 0usize;
+    for peer in &snapshot.peers {
+        for service in &peer.services {
+            if probes >= MAX_SERVICE_PROBES {
+                break;
+            }
+            probes += 1;
+            let probe = match prober.dial(&peer.name, service.port, &service.proto).await {
+                Ok(probe) => probe,
+                Err(error) => {
+                    return Check::fail_with(
+                        "services",
+                        error.code,
+                        format!(
+                            "Probing {}:{} failed: {}.",
+                            peer.name, service.port, error.message
+                        ),
+                        if error.hint.is_empty() {
+                            error.code.hint().to_owned()
+                        } else {
+                            error.hint
+                        },
+                    );
+                }
+            };
+            match probe.result.as_str() {
+                "ok" => {}
+                "policy_denied" => {
+                    return Check::fail(
+                        "services",
+                        ErrorCode::PolicyDenied,
+                        format!(
+                            "The policy does not allow this node to reach {}:{}.",
+                            peer.name, service.port
+                        ),
+                    )
+                }
+                "port_not_published" => {
+                    return Check::fail(
+                        "services",
+                        ErrorCode::PortNotPublished,
+                        format!(
+                            "{} does not publish the port {} that its network map entry advertises.",
+                            peer.name, service.port
+                        ),
+                    )
+                }
+                _ => {
+                    return Check::fail_with(
+                        "services",
+                        ErrorCode::PeerUnreachable,
+                        format!(
+                            "{}:{} could not be reached ({}).",
+                            peer.name, service.port, probe.result
+                        ),
+                        String::from(
+                            "Check the path and relay checks; if both pass, the peer may have gone away.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    let local = match published {
+        0 => String::from("This node publishes no port"),
+        1 => String::from("This node publishes one port"),
+        count => format!("This node publishes {count} ports"),
+    };
+    match probes {
+        0 => Check::ok(
+            "services",
+            format!("{local}; no peer publishes a port to probe."),
+        ),
+        count => Check::ok(
+            "services",
+            format!("{local}; {count} published peer ports answered."),
+        ),
+    }
+}
+
+async fn connect_check(node: &str, port: u16, prober: &dyn Prober) -> Check {
+    let name = format!("connect:{node}:{port}");
+    let probe = match prober.dial(node, port, "tcp").await {
+        Ok(probe) => probe,
+        Err(error) => {
+            return Check::fail_with(
+                &name,
+                error.code,
+                format!(
+                    "Could not probe {node}:{port}: {}.",
+                    error.message.trim_end_matches('.')
+                ),
+                if error.hint.is_empty() {
+                    error.code.hint().to_owned()
+                } else {
+                    error.hint
+                },
+            )
+        }
+    };
+    match probe.result.as_str() {
+        "ok" => Check::ok(
+            &name,
+            format!(
+                "{node}:{port} accepted a connection in {} ms.",
+                probe.elapsed_ms
+            ),
+        ),
+        "policy_denied" => Check::fail(
+            &name,
+            ErrorCode::PolicyDenied,
+            format!("The policy does not allow this node to reach {node}:{port}."),
+        ),
+        "port_not_published" => Check::fail(
+            &name,
+            ErrorCode::PortNotPublished,
+            format!("{node} does not publish the port {port}."),
+        ),
+        "service_unavailable" => Check::fail(
+            &name,
+            ErrorCode::ServiceUnavailable,
+            format!("{node} publishes the port {port}, but its local service is not reachable."),
+        ),
+        "peer_paused" => Check::fail(
+            &name,
+            ErrorCode::PeerPaused,
+            format!("{node} is paused in silent power mode."),
+        ),
+        _ => {
+            // An unrecognised dial result keeps the code the daemon reported when
+            // it knows one, so a new classification does not disappear here.
+            let code = probe
+                .code
+                .as_deref()
+                .and_then(ErrorCode::parse)
+                .filter(|code| *code != ErrorCode::Unknown)
+                .unwrap_or(ErrorCode::PeerUnreachable);
+            Check::fail_with(
+                &name,
+                code,
+                format!("{node}:{port} could not be reached ({}).", probe.result),
+                String::from("Check the path and relay checks above."),
+            )
+        }
+    }
+}
+
+// --- outbound proxy -----------------------------------------------------
+
+/// Most a proxy probe waits for the tunnel and the TLS hello.
+pub const PROXY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Parses host:port or [v6]:port into a proxy target.
+fn parse_target_addr(address: &str) -> Result<TargetAddr, String> {
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("{address} is not a bracketed address"))?;
+        let port = tail
+            .strip_prefix(':')
+            .ok_or_else(|| format!("{address} has no port"))?;
+        (host.to_owned(), port)
+    } else {
+        let (host, port) = address
+            .rsplit_once(':')
+            .ok_or_else(|| format!("{address} is not address:port"))?;
+        (host.to_owned(), port)
+    };
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("{address} has no numeric port"))?;
+    TargetAddr::new(host, port).map_err(|error| error.to_string())
+}
+
+/// The control endpoint and server key this node knows, if any.
+fn known_control_endpoint(snapshot: &DoctorSnapshot) -> Option<(String, u16, NodeId)> {
+    // A join key in the environment is what a standalone doctor run has; a
+    // registered node instead has its endpoint in the state file.
+    if let Ok(text) = std::env::var(latchet_proto::naming::JOIN_TOKEN_ENV) {
+        if let Ok(token) = JoinToken::parse(&text) {
+            return Some((
+                token.endpoint().host().to_owned(),
+                token.endpoint().port(),
+                token.server_key(),
+            ));
+        }
+    }
+    let location = latchet_core::state::StateLocation::directory(&snapshot.status.state_dir);
+    let state = latchet_core::state::load(&location).ok().flatten()?;
+    let endpoint = state.endpoint().ok()?;
+    Some((
+        endpoint.host().to_owned(),
+        endpoint.port(),
+        state.server_key,
+    ))
+}
+
+/// Records the certificate a TLS peer presents without trusting it.
+///
+/// The doctor needs to know which key the far end of the tunnel presented. The
+/// handshake itself is expected to fail when the far end is the control plane,
+/// because that listener requires a client certificate; the certificate is
+/// recorded before the handshake ends, which is all this check needs.
+#[derive(Debug)]
+struct ObserveCertificate {
+    seen: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for ObserveCertificate {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if !intermediates.is_empty() {
+            return Err(bad_certificate());
+        }
+        // The certificate is recorded as it arrived and interpreted later: a
+        // proxy that decrypts TLS can present any key type, and the check only
+        // needs to know whether it is the pinned key or something else.
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = Some(end_entity.as_ref().to_vec());
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        // Every scheme the provider can verify is offered. The probe must reach
+        // the certificate of a proxy that terminates TLS, and such a proxy may
+        // hold any key type; advertising only ed25519 would make it fail the
+        // handshake before it ever sends a certificate.
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// The error a certificate that is not a well formed ed25519 one produces.
+fn bad_certificate() -> rustls::Error {
+    rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+}
+
+/// Which key the far end of a proxy tunnel presents.
+async fn observed_server_certificate(
+    settings: &ProxySettings,
+    target: &TargetAddr,
+) -> Result<Option<Vec<u8>>, ProxyError> {
+    let stream = settings.connect(target, PROXY_PROBE_TIMEOUT).await?;
+    let provider = latchet_core::tls::crypto_provider();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let verifier = std::sync::Arc::new(ObserveCertificate {
+        seen: seen.clone(),
+        provider: provider.clone(),
+    });
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|error| ProxyError::Handshake {
+            reason: error.to_string(),
+        })?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![latchet_proto::naming::CONTROL_ALPN.to_vec()];
+    config.enable_early_data = false;
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let Ok(server_name) = rustls::pki_types::ServerName::try_from(String::from("node")) else {
+        return Ok(None);
+    };
+    // The outcome of the handshake is deliberately ignored: the control
+    // listener wants a client certificate this probe does not have, so a
+    // successful certificate observation followed by a failure is the normal
+    // case for an honest tunnel.
+    let _ = tokio::time::timeout(PROXY_PROBE_TIMEOUT, connector.connect(server_name, stream)).await;
+    let certificate = seen.lock().ok().and_then(|seen| seen.clone());
+    Ok(certificate)
+}
+
+/// Explains what the configured outbound proxy does to the control channel.
+///
+/// Latchet pins the control plane key, so a proxy that terminates TLS cannot
+/// work. The check connects through the proxy, watches which certificate comes
+/// back and reports whether that is the pinned key or an interposed one.
+async fn proxy_check(snapshot: &DoctorSnapshot, settings: &ProxySettings) -> Check {
+    let Some((host, port, expected)) = known_control_endpoint(snapshot) else {
+        return Check::warn(
+            "proxy",
+            format!(
+                "The outbound proxy {} is configured but the control endpoint is unknown, so its effect was not checked.",
+                settings.proxy()
+            ),
+            String::from(
+                "Run latchet doctor with the join key or from the node's state directory.",
+            ),
+        );
+    };
+    let Ok(target) = TargetAddr::new(host.clone(), port) else {
+        return Check::warn(
+            "proxy",
+            format!(
+                "The control endpoint {host}:{port} is not an address the proxy can be asked for."
+            ),
+            String::from("Check the join key or the node state file."),
+        );
+    };
+    if !settings.uses_proxy_for(&target) {
+        return Check::ok(
+            "proxy",
+            format!(
+                "The outbound proxy {} is configured; the control endpoint matches NO_PROXY and is dialled directly.",
+                settings.proxy()
+            ),
+        );
+    }
+    match observed_server_certificate(settings, &target).await {
+        // The tunnel carried the control plane's own certificate when the
+        // presented certificate parses to the pinned key.
+        Ok(Some(certificate))
+            if latchet_core::tls::peer_key_from_certificate(&certificate)
+                .is_ok_and(|key| key == *expected.as_bytes()) =>
+        {
+            Check::ok(
+                "proxy",
+                format!(
+                    "The outbound proxy {} tunnelled TLS to the control plane without decrypting it.",
+                    settings.proxy()
+                ),
+            )
+        }
+        Ok(Some(_)) => Check::fail_with(
+            "proxy",
+            ErrorCode::ControlUnavailable,
+            String::from(
+                "An intercepting proxy is terminating TLS for the control plane: the proxy presented a certificate for a different key than the server has.",
+            ),
+            String::from(
+                "Latchet pins the control plane key, so a proxy that decrypts TLS cannot be used. Add the control endpoint to NO_PROXY, or use a proxy that only tunnels TCP.",
+            ),
+        ),
+        Ok(None) => Check::fail_with(
+            "proxy",
+            ErrorCode::ControlUnavailable,
+            format!(
+                "The outbound proxy {} accepted the tunnel but no TLS certificate came back from the control plane.",
+                settings.proxy()
+            ),
+            String::from(
+                "Check that the proxy forwards the connection; a proxy that answers itself instead of tunnelling cannot be used.",
+            ),
+        ),
+        Err(error) => Check::fail_with(
+            "proxy",
+            ErrorCode::ControlUnavailable,
+            format!("The outbound proxy could not be used: {error}."),
+            String::from(
+                "Check the proxy URL, the credentials in it, and that this host may reach the proxy.",
+            ),
+        ),
+    }
+}
+// --- routes ---------------------------------------------------------------
+
+/// Checks the routes this node reaches and the routes it serves.
+///
+/// An empty route list is healthy: a node that no route names simply reaches
+/// nothing through a router. The dangerous state is a node the policy routes
+/// connections through that was started without the router role, because every
+/// such request is refused and nothing else in the output says why.
+fn route_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
+    let mut checks = Vec::new();
+    if snapshot.routes.is_empty() {
+        checks.push(Check::ok(
+            "routes",
+            String::from("No route names this node, so it dials its peers directly."),
+        ));
+    } else {
+        let mut via: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for route in &snapshot.routes {
+            *via.entry(route.via.as_str()).or_default() += 1;
+        }
+        let described: Vec<String> = via
+            .iter()
+            .map(|(peer, count)| match count {
+                1 => format!("1 via {peer}"),
+                count => format!("{count} via {peer}"),
+            })
+            .collect();
+        checks.push(Check::ok(
+            "routes",
+            format!(
+                "{} route(s) are available to this node: {}.",
+                snapshot.routes.len(),
+                described.join(", ")
+            ),
+        ));
+    }
+    let served = snapshot.routes_in.len();
+    if served > 0 && !snapshot.router {
+        checks.push(Check::warn(
+            "router",
+            format!(
+                "The policy routes {served} connection(s) through this node, but the router role is off.",
+            ),
+            String::from(
+                "Run latchet set router on if this node is meant to be a connector, or change the policy if it is not.",
+            ),
+        ));
+    } else if served > 0 {
+        checks.push(Check::ok(
+            "router",
+            format!("This node is a router and serves {served} route(s)."),
+        ));
+    } else {
+        checks.push(Check::ok(
+            "router",
+            String::from("This node serves no routes; it is not a connector for another network."),
+        ));
+    }
+    if snapshot.router || served > 0 {
+        let support = snapshot.icmp_support.clone().unwrap_or_else(|| {
+            let probed = latchet_core::sys::probe_unprivileged_icmp();
+            crate::daemon::view::IcmpSupportView {
+                supported: probed.supported,
+                reason: probed.reason,
+                fix_hint: probed.fix_hint,
+            }
+        });
+        if support.supported {
+            checks.push(Check::ok(
+                "router-icmp",
+                String::from(
+                    "Unprivileged ICMP echo sockets are available for routes that allow icmp.",
+                ),
+            ));
+        } else {
+            let reason = support
+                .reason
+                .unwrap_or_else(|| String::from("the operating system refused unprivileged ICMP"));
+            let hint = support.fix_hint.unwrap_or_else(|| {
+                String::from(
+                    "Allow unprivileged ICMP echo on this host (on Linux: sudo sysctl -w net.ipv4.ping_group_range=\"0 2147483647\").",
+                )
+            });
+            checks.push(Check::warn(
+                "router-icmp",
+                format!("Routed ICMP ping cannot be forwarded from this router: {reason}."),
+                hint,
+            ));
+        }
+    }
+    checks
+}
+
+/// The TUN address conflict checks.
+///
+/// With TUN mode running the daemon's live findings are reported; without it the
+/// doctor says what enabling TUN mode would run into, as a warning because
+/// nothing is broken yet.
+fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
+    const HINT_CONFLICT: &str = "Use the library API or the local proxy instead of TUN mode (they are not affected by address conflicts), or ask the network admin to give the network a different address range.";
+    let mut checks = Vec::new();
+    let (active, found) = match (&snapshot.status.tun, &snapshot.tun_check) {
+        (Some(tun), _) => (true, &tun.checks),
+        (None, Some(found)) => (false, found),
+        (None, None) => return checks,
+    };
+    if !found.checked {
+        checks.push(Check::ok(
+            "tun-addr",
+            String::from("Address conflicts for TUN mode were not checked on this platform."),
+        ));
+    } else if !found.conflicts.is_empty() {
+        let text = found
+            .conflicts
+            .iter()
+            .map(|conflict| conflict.text())
+            .collect::<Vec<_>>()
+            .join("; ");
+        if active {
+            checks.push(Check::fail_with(
+                "tun-addr",
+                ErrorCode::InvalidArgument,
+                format!("The addresses TUN mode uses clash with this host: {text}."),
+                String::from(HINT_CONFLICT),
+            ));
+        } else {
+            checks.push(Check::warn(
+                "tun-addr",
+                format!(
+                    "TUN mode would be refused because its addresses clash with this host: {text}."
+                ),
+                String::from(HINT_CONFLICT),
+            ));
+        }
+    } else {
+        let mut message =
+            String::from("No address on this host clashes with the ranges TUN mode takes over.");
+        for hint in &found.hints {
+            message.push_str(" Note: ");
+            message.push_str(hint);
+        }
+        checks.push(Check::ok("tun-addr", message));
+    }
+    if !found.skipped_routes.is_empty() {
+        let text = found
+            .skipped_routes
+            .iter()
+            .map(|conflict| conflict.text())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let lead = if active {
+            "These route targets were not installed"
+        } else {
+            "These route targets would be skipped"
+        };
+        checks.push(Check::warn(
+            "tun-routes",
+            format!("{lead} because they clash with this host: {text}."),
+            String::from("The other routes work. Ask the network admin to pick route targets that do not overlap this host's own networks, or reach those targets through the local proxy."),
+        ));
+    }
+    if active {
+        use crate::tun_check::EgressState;
+        let egress = &found.egress;
+        match egress.state {
+            EgressState::Ok => checks.push(Check::ok(
+                "tun-egress",
+                format!(
+                    "Traffic to {} of {} overlay addresses enters the TUN device as it should.",
+                    egress.checked, egress.total
+                ),
+            )),
+            EgressState::Pending => checks.push(Check::ok(
+                "tun-egress",
+                String::from("The route check for overlay traffic has not finished yet."),
+            )),
+            EgressState::NotChecked => checks.push(Check::ok(
+                "tun-egress",
+                String::from(
+                    "Which interface overlay traffic leaves through was not checked on this platform.",
+                ),
+            )),
+            EgressState::Error => {
+                let text = egress
+                    .leaks
+                    .iter()
+                    .take(3)
+                    .map(|leak| format!("{} leaves through {}", leak.address, leak.device))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                checks.push(Check::fail_with(
+                    "tun-egress",
+                    ErrorCode::IoError,
+                    format!("Overlay traffic does not enter the TUN device and would leave this host without Latchet's encryption: {text}."),
+                    String::from("Another VPN or a policy routing rule (ip rule) takes these addresses. Remove that rule or stop the other VPN, or use the library API or the local proxy instead of TUN mode."),
+                ));
+            }
+        }
+    }
+    match found.ipv6_disabled {
+        Some(true) => checks.push(Check::warn(
+            "tun-ipv6",
+            String::from(
+                "IPv6 is disabled on this host, so IPv6 overlay addresses cannot be routed through the TUN device.",
+            ),
+            String::from(
+                "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) to use IPv6 overlay addresses; IPv4 overlay traffic still works.",
+            ),
+        )),
+        Some(false) => checks.push(Check::ok(
+            "tun-ipv6",
+            String::from("IPv6 is enabled on this host for IPv6 overlay addresses."),
+        )),
+        None => {}
+    }
+    checks
+}
+
+/// What the DNS side of TUN mode does and cannot do on this machine.
+fn dns_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
+    let Some(tun) = &snapshot.status.tun else {
+        return Vec::new();
+    };
+    let mut checks = Vec::new();
+    // Names the hosts file cannot carry: a wildcard, and every host name a
+    // route covers, because the address of such a name is chosen per connection.
+    let mut dns_only: Vec<String> = snapshot
+        .names
+        .iter()
+        .filter(|name| name.starts_with("*."))
+        .cloned()
+        .collect();
+    for route in &snapshot.routes {
+        dns_only.extend(
+            route
+                .targets
+                .iter()
+                .filter(|target| {
+                    target.parse::<std::net::Ipv4Addr>().is_err() && !target.contains('/')
+                })
+                .cloned(),
+        );
+    }
+    match tun.dns.as_str() {
+        "off" | "" => {
+            if !dns_only.is_empty() {
+                checks.push(Check::warn(
+                    "tun-dns",
+                    format!(
+                        "These names cannot be resolved without the DNS answerer: {}.",
+                        dns_only.join(", ")
+                    ),
+                    String::from("Start the daemon with --dns, or reach them through the library API or the local proxy."),
+                ));
+            }
+        }
+        "hosts" => {
+            let mut message = String::from(
+                "This machine has no per-domain resolver (systemd-resolved, NetworkManager in its dnsmasq mode, or an OpenWrt dnsmasq), so only the hosts file names the peers.",
+            );
+            if !dns_only.is_empty() {
+                message.push_str(&format!(
+                    " These names do not resolve: {}.",
+                    dns_only.join(", ")
+                ));
+            }
+            checks.push(Check::warn(
+                "tun-dns",
+                message,
+                String::from("Use the library API or the local proxy for those names, or start the daemon with --dns=resolv-conf to let the answerer take every query on this machine."),
+            ));
+        }
+        connection => checks.push(Check::ok(
+            "tun-dns",
+            format!("The DNS answerer is connected to {connection}."),
+        )),
+    }
+    if tun.dns_listen.is_none() && crate::sys::docker::present() {
+        checks.push(Check::warn(
+            "tun-dns-containers",
+            String::from("Docker runs on this machine, and its containers cannot see the DNS answerer of this host."),
+            String::from("Start the daemon with --dns --dns-listen <bridge address>:53 and set \"dns\" in Docker's daemon.json to that address, or use the library API or a proxy inside the container."),
+        ));
+    }
+    checks
+}
+
+// --- running the checks -----------------------------------------------------
+
+use std::path::Path;
+
+use latchet_core::node::{Node, Target};
+
+use crate::daemon::protocol::{self, Method};
+use crate::daemon::publications::Publications;
+use crate::daemon::view::doctor_snapshot;
+
+/// Probes one access through the running daemon.
+pub struct DaemonProber {
+    state_dir: std::path::PathBuf,
+}
+
+impl DaemonProber {
+    /// Builds a prober for the daemon of one state directory.
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            state_dir: state_dir.to_path_buf(),
+        }
+    }
+}
+
+impl Prober for DaemonProber {
+    fn dial(&self, node: &str, port: u16, proto: &str) -> ProberFuture {
+        let state_dir = self.state_dir.clone();
+        let node = node.to_owned();
+        let proto = proto.to_owned();
+        Box::pin(async move {
+            protocol::call_typed_once::<DialCheckView>(
+                &state_dir,
+                Method::DialCheck,
+                serde_json::json!({ "node": node, "port": port, "proto": proto }),
+            )
+            .await
+        })
+    }
+}
+
+/// Runs every check against the daemon of one state directory.
+pub async fn daemon_report(state_dir: &Path, mode: &str) -> Result<Report, ErrorObject> {
+    let snapshot: DoctorSnapshot =
+        protocol::call_typed_once(state_dir, Method::Doctor, serde_json::json!({})).await?;
+    let prober = DaemonProber::new(state_dir);
+    Ok(report(
+        Inputs {
+            mode: mode.to_owned(),
+            snapshot,
+            token: TokenState::Unverified,
+            targets: Vec::new(),
+        },
+        &prober,
+    )
+    .await)
+}
+
+/// Runs every check against a node the caller started itself.
+pub async fn node_report(
+    node: &Node,
+    mode: &str,
+    state_dir: &Path,
+    token: TokenState,
+    targets: Vec<(String, u16)>,
+) -> Report {
+    node_report_with_snapshot(node, mode, state_dir, token, targets)
+        .await
+        .0
+}
+
+/// Runs every check against a node the caller started itself, returning both the
+/// report and the snapshot used to build it.
+pub async fn node_report_with_snapshot(
+    node: &Node,
+    mode: &str,
+    state_dir: &Path,
+    token: TokenState,
+    targets: Vec<(String, u16)>,
+) -> (Report, DoctorSnapshot) {
+    let publications = Publications::default();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let snapshot = doctor_snapshot(node, state_dir, "", &publications, None, started);
+    let prober = NodeProber::new(node.clone());
+    let report = report(
+        Inputs {
+            mode: mode.to_owned(),
+            snapshot: snapshot.clone(),
+            token,
+            targets,
+        },
+        &prober,
+    )
+    .await;
+    (report, snapshot)
+}
+
+/// Probes one access directly through a node the doctor started itself.
+pub struct NodeProber {
+    node: Node,
+}
+
+impl NodeProber {
+    /// Builds a prober for one node handle.
+    pub fn new(node: Node) -> Self {
+        Self { node }
+    }
+}
+
+impl Prober for NodeProber {
+    fn dial(&self, node: &str, port: u16, proto: &str) -> ProberFuture {
+        let handle = self.node.clone();
+        let text = node.to_owned();
+        let proto = proto.to_owned();
+        Box::pin(async move {
+            let target = Target::from(text.clone());
+            let peer = handle.resolve(&target)?;
+            let started = Instant::now();
+            let udp = proto == "udp";
+            let dial = async move {
+                if udp {
+                    let socket = handle.dial_udp(peer, port).await?;
+                    socket.close();
+                    Ok::<(), ErrorObject>(())
+                } else {
+                    let stream = handle.dial_tcp(peer, port).await?;
+                    drop(stream);
+                    Ok::<(), ErrorObject>(())
+                }
+            };
+            let (result, code) = match tokio::time::timeout(Duration::from_secs(10), dial).await {
+                Ok(Ok(())) => (String::from("ok"), None),
+                Ok(Err(error)) => {
+                    let result = match error.code {
+                        ErrorCode::PolicyDenied => "policy_denied",
+                        ErrorCode::PortNotPublished => "port_not_published",
+                        _ => "unreachable",
+                    };
+                    (result.to_owned(), Some(error.code.as_str().to_owned()))
+                }
+                Err(_) => (String::from("unreachable"), Some(String::from("timeout"))),
+            };
+            Ok(DialCheckView {
+                node: text,
+                port,
+                proto,
+                result,
+                code,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::view::{
+        ControlView, NetworkView, PeerView, RelayView, SelfView, ServiceView, StatusView,
+    };
+    use latchet_proto::ip::EndpointAddr;
+    use latchet_proto::policy::Proto;
+    use latchet_proto::relay::{Challenge, RelayMessage};
+    use std::net::Ipv4Addr;
+
+    fn registered() -> ControlView {
+        ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        }
+    }
+
+    fn status(control: ControlView, peers: usize) -> StatusView {
+        StatusView {
+            version: String::from("test"),
+            commit: None,
+            node: String::from("ab").repeat(32),
+            name: Some(String::from("a")),
+            ip: Some(String::from("100.64.0.5")),
+            ip6: None,
+            network: Some(NetworkView {
+                id: String::from("x").repeat(22),
+                suffix: String::from("latchet.internal"),
+            }),
+            control_kx: None,
+            ready: control.is_registered(),
+            control,
+            map_version: 3,
+            peers,
+            published: 0,
+            state_dir: String::from("/tmp/state"),
+            socket: String::from("/tmp/state/daemon.sock"),
+            started_unix: 0,
+            router: false,
+            routes_waiting: Vec::new(),
+            tun: None,
+            saved: Default::default(),
+            settings: None,
+        }
+    }
+
+    fn self_node() -> SelfView {
+        SelfView {
+            key: String::from("ab").repeat(32),
+            name: String::from("a"),
+            ip: String::from("100.64.0.5"),
+            ip6: None,
+            tags: Vec::new(),
+            expires_at: None,
+        }
+    }
+
+    fn peer(name: &str, path: Option<&str>, services: &[(Proto, u16)]) -> PeerView {
+        PeerView {
+            key: String::from("cd").repeat(32),
+            name: name.to_owned(),
+            ip: String::from("100.64.0.6"),
+            ip6: None,
+            tags: Vec::new(),
+            online: true,
+            paused: false,
+            path: path.map(str::to_owned),
+            rtt_ms: path.map(|_| 7),
+            kx: None,
+            allow_in: vec![String::from("*")],
+            allow_out: vec![String::from("*")],
+            services: services
+                .iter()
+                .map(|(proto, port)| ServiceView::new(*proto, *port))
+                .collect(),
+        }
+    }
+
+    fn relay_view(address: &str) -> RelayView {
+        RelayView {
+            id: String::from("r1"),
+            key: String::from("ef").repeat(32),
+            udp: vec![address.to_owned()],
+            tcp: Vec::new(),
+        }
+    }
+
+    fn snapshot(
+        control: ControlView,
+        peers: Vec<PeerView>,
+        relays: Vec<RelayView>,
+    ) -> DoctorSnapshot {
+        DoctorSnapshot {
+            status: status(control, peers.len()),
+            self_node: Some(self_node()),
+            relays,
+            peers,
+            expose: Vec::new(),
+            forward: Vec::new(),
+            proxy: None,
+            routes: Vec::new(),
+            router: false,
+            routes_in: Vec::new(),
+            icmp_support: None,
+            tun_check: None,
+            names: Vec::new(),
+        }
+    }
+
+    struct FixedProber {
+        result: &'static str,
+        code: Option<&'static str>,
+    }
+
+    impl Prober for FixedProber {
+        fn dial(&self, node: &str, port: u16, proto: &str) -> ProberFuture {
+            let result = self.result.to_owned();
+            let code = self.code.map(str::to_owned);
+            let node = node.to_owned();
+            let proto = proto.to_owned();
+            Box::pin(async move {
+                Ok(DialCheckView {
+                    node,
+                    port,
+                    proto,
+                    result,
+                    code,
+                    elapsed_ms: 1,
+                })
+            })
+        }
+    }
+
+    fn accepted() -> FixedProber {
+        FixedProber {
+            result: "ok",
+            code: None,
+        }
+    }
+
+    fn find<'a>(report: &'a Report, name: &str) -> &'a Check {
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == name)
+            .unwrap_or_else(|| panic!("no {name} check in {report:?}"))
+    }
+
+    /// Starts a UDP socket that answers HELLO with a CHALLENGE.
+    async fn fake_relay() -> String {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind the fake relay");
+        let address = socket.local_addr().expect("the fake relay address");
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            loop {
+                let Ok((length, from)) = socket.recv_from(&mut buffer).await else {
+                    return;
+                };
+                let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(&buffer[..length]) else {
+                    continue;
+                };
+                let challenge = RelayMessage::Challenge(Challenge {
+                    nonce: hello.nonce,
+                    cookie: [7u8; 16],
+                    observed_addr: EndpointAddr::new(Ipv4Addr::LOCALHOST, from.port()),
+                })
+                .encode()
+                .expect("encode the challenge");
+                let _ = socket.send_to(&challenge, from).await;
+            }
+        });
+        format!("127.0.0.1:{}", address.port())
+    }
+
+    #[tokio::test]
+    async fn a_healthy_node_passes_every_check() {
+        let relay = fake_relay().await;
+        let snapshot = snapshot(
+            registered(),
+            vec![peer("b", Some("direct"), &[(Proto::Tcp, 8000)])],
+            vec![relay_view(&relay)],
+        );
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot,
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert!(result.ok, "{result:?}");
+        for check in &result.checks {
+            assert_ne!(check.verdict, Verdict::Fail, "{check:?}");
+        }
+        assert_eq!(find(&result, "control").verdict, Verdict::Ok);
+        assert_eq!(find(&result, "relay").verdict, Verdict::Ok);
+        assert_eq!(find(&result, "policy").verdict, Verdict::Ok);
+        assert_eq!(find(&result, "services").verdict, Verdict::Ok);
+        assert!(
+            find(&result, "policy").message.starts_with("1 peer is "),
+            "{}",
+            find(&result, "policy").message
+        );
+        assert!(
+            find(&result, "services")
+                .message
+                .starts_with("This node publishes "),
+            "{}",
+            find(&result, "services").message
+        );
+    }
+
+    #[tokio::test]
+    async fn skipped_checks_point_to_the_control_check_in_the_right_direction() {
+        let control = ControlView {
+            state: String::from("reconnecting"),
+            attempt: Some(1),
+            delay_ms: Some(1000),
+            code: Some(String::from("control_unavailable")),
+            error: None,
+        };
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(control, Vec::new(), Vec::new()),
+                token: TokenState::Unverified,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert!(
+            find(&result, "token").hint.contains("below first"),
+            "{:?}",
+            find(&result, "token")
+        );
+        for name in ["relay", "path", "policy", "services"] {
+            let check = find(&result, name);
+            assert!(
+                check.hint.contains("above first"),
+                "{name} hint should point above: {:?}",
+                check
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_is_classified_as_a_token_failure() {
+        let mut control = ControlView {
+            state: String::from("failed"),
+            attempt: None,
+            delay_ms: None,
+            code: Some(String::from("join_secret_expired")),
+            error: None,
+        };
+        control.error = Some(latchet_proto::errors::ErrorObject::new(
+            ErrorCode::JoinSecretExpired,
+            "The join key has expired.",
+        ));
+        let result = report(
+            Inputs {
+                mode: String::from("standalone"),
+                snapshot: snapshot(control, Vec::new(), Vec::new()),
+                token: TokenState::Rejected {
+                    code: String::from("join_secret_expired"),
+                    message: String::from("The join key has expired."),
+                },
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert!(!result.ok);
+        let token = find(&result, "token");
+        assert_eq!(token.verdict, Verdict::Fail);
+        assert_eq!(token.code.as_deref(), Some("join_secret_expired"));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_control_plane_is_classified() {
+        let control = ControlView {
+            state: String::from("reconnecting"),
+            attempt: Some(3),
+            delay_ms: Some(2000),
+            code: Some(String::from("control_unavailable")),
+            error: None,
+        };
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(control, Vec::new(), Vec::new()),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        assert!(!result.ok);
+        let check = find(&result, "control");
+        assert_eq!(check.verdict, Verdict::Fail);
+        assert_eq!(check.code.as_deref(), Some("control_unavailable"));
+        assert!(check.hint.contains("control plane") || !check.hint.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missing_relay_is_classified() {
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[])],
+                    Vec::new(),
+                ),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let check = find(&result, "relay");
+        assert_eq!(check.verdict, Verdict::Fail);
+        assert_eq!(check.code.as_deref(), Some("relay_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn a_dead_relay_is_classified() {
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[])],
+                    vec![relay_view("127.0.0.1:1")],
+                ),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let check = find(&result, "relay");
+        assert_eq!(check.verdict, Verdict::Fail);
+        assert_eq!(check.code.as_deref(), Some("relay_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_relates_no_peer_is_classified() {
+        let relay = fake_relay().await;
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(registered(), Vec::new(), vec![relay_view(&relay)]),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &accepted(),
+        )
+        .await;
+        let check = find(&result, "policy");
+        assert_eq!(check.verdict, Verdict::Fail);
+        assert_eq!(check.code.as_deref(), Some("policy_denied"));
+    }
+
+    #[tokio::test]
+    async fn a_policy_denied_access_is_classified() {
+        let relay = fake_relay().await;
+        let denied = FixedProber {
+            result: "policy_denied",
+            code: Some("policy_denied"),
+        };
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[(Proto::Tcp, 8000)])],
+                    vec![relay_view(&relay)],
+                ),
+                token: TokenState::NotNeeded,
+                targets: vec![(String::from("b"), 8000)],
+            },
+            &denied,
+        )
+        .await;
+        assert!(!result.ok);
+        let services = find(&result, "services");
+        assert_eq!(services.verdict, Verdict::Fail);
+        assert_eq!(services.code.as_deref(), Some("policy_denied"));
+        let connect = find(&result, "connect:b:8000");
+        assert_eq!(connect.verdict, Verdict::Fail);
+        assert_eq!(connect.code.as_deref(), Some("policy_denied"));
+    }
+
+    #[tokio::test]
+    async fn an_unpublished_port_is_classified() {
+        let relay = fake_relay().await;
+        let unpublished = FixedProber {
+            result: "port_not_published",
+            code: Some("port_not_published"),
+        };
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[(Proto::Tcp, 8000)])],
+                    vec![relay_view(&relay)],
+                ),
+                token: TokenState::NotNeeded,
+                targets: vec![(String::from("b"), 8000)],
+            },
+            &unpublished,
+        )
+        .await;
+        assert!(!result.ok);
+        let connect = find(&result, "connect:b:8000");
+        assert_eq!(connect.verdict, Verdict::Fail);
+        assert_eq!(connect.code.as_deref(), Some("port_not_published"));
+        let services = find(&result, "services");
+        assert_eq!(services.code.as_deref(), Some("port_not_published"));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_local_service_is_classified_with_its_own_code() {
+        let relay = fake_relay().await;
+        let down = FixedProber {
+            result: "service_unavailable",
+            code: Some("service_unavailable"),
+        };
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[(Proto::Tcp, 8000)])],
+                    vec![relay_view(&relay)],
+                ),
+                token: TokenState::NotNeeded,
+                targets: vec![(String::from("b"), 8000)],
+            },
+            &down,
+        )
+        .await;
+        assert!(!result.ok);
+        let connect = find(&result, "connect:b:8000");
+        assert_eq!(connect.verdict, Verdict::Fail);
+        assert_eq!(connect.code.as_deref(), Some("service_unavailable"));
+        assert!(!connect.hint.is_empty());
+    }
+
+    fn conflict(range: &str, with: &str) -> crate::tun_check::Conflict {
+        crate::tun_check::Conflict {
+            range: range.to_owned(),
+            with: with.to_owned(),
+        }
+    }
+
+    fn tun_view(checks: crate::tun_check::TunChecks) -> crate::daemon::view::TunView {
+        crate::daemon::view::TunView {
+            device: String::from("latchet0"),
+            overlay: String::from("100.64.0.0/10"),
+            overlay6: None,
+            hosts_file: String::from("/etc/hosts"),
+            mode: String::from("system-stack"),
+            dns: String::from("off"),
+            dns_listen: None,
+            checks,
+        }
+    }
+
+    #[test]
+    fn a_stolen_overlay_route_is_a_failure_with_a_fix() {
+        use crate::tun_check::{Egress, EgressLeak, EgressState, TunChecks};
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.status.tun = Some(tun_view(TunChecks {
+            checked: true,
+            egress: Egress {
+                state: EgressState::Error,
+                checked: 2,
+                total: 2,
+                leaks: vec![EgressLeak {
+                    address: String::from("100.64.0.6"),
+                    device: String::from("wg0"),
+                }],
+            },
+            ..TunChecks::default()
+        }));
+        let checks = tun_checks(&snap);
+        let egress = checks
+            .iter()
+            .find(|c| c.name == "tun-egress")
+            .expect("egress");
+        assert_eq!(egress.verdict, Verdict::Fail);
+        assert!(egress.message.contains("100.64.0.6 leaves through wg0"));
+        assert!(!egress.hint.is_empty());
+    }
+
+    #[test]
+    fn doctor_reports_whether_host_ipv6_is_disabled() {
+        use crate::tun_check::TunChecks;
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.status.tun = Some(tun_view(TunChecks {
+            checked: true,
+            ipv6_disabled: Some(true),
+            ..TunChecks::default()
+        }));
+        let checks = tun_checks(&snap);
+        let ipv6 = checks
+            .iter()
+            .find(|c| c.name == "tun-ipv6")
+            .expect("tun-ipv6 check");
+        assert_eq!(ipv6.verdict, Verdict::Warn);
+        assert!(ipv6.message.contains("IPv6 is disabled"));
+        assert!(!ipv6.hint.is_empty());
+
+        snap.status.tun = Some(tun_view(TunChecks {
+            checked: true,
+            ipv6_disabled: Some(false),
+            ..TunChecks::default()
+        }));
+        let checks = tun_checks(&snap);
+        let ipv6 = checks
+            .iter()
+            .find(|c| c.name == "tun-ipv6")
+            .expect("tun-ipv6 check");
+        assert_eq!(ipv6.verdict, Verdict::Ok);
+        assert!(ipv6.message.contains("enabled"));
+    }
+
+    #[test]
+    fn the_dns_check_names_what_a_machine_without_a_resolver_cannot_resolve() {
+        use crate::tun_check::TunChecks;
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.names = vec![
+            String::from("*.dev.example.com"),
+            String::from("api.example.com"),
+        ];
+        snap.routes = vec![crate::daemon::view::RouteView {
+            name: String::from("crm"),
+            via: String::from("connector"),
+            targets: vec![
+                String::from("10.20.0.0/24"),
+                String::from("*.corp.internal"),
+            ],
+            ports: vec![String::from("tcp:8080")],
+            router_enabled: true,
+        }];
+        let mut view = tun_view(TunChecks::default());
+        view.dns = String::from("hosts");
+        snap.status.tun = Some(view.clone());
+        let checks = dns_checks(&snap);
+        let dns = checks
+            .iter()
+            .find(|c| c.name == "tun-dns")
+            .expect("dns check");
+        assert_eq!(dns.verdict, Verdict::Warn);
+        assert!(dns.message.contains("*.dev.example.com"));
+        assert!(dns.message.contains("*.corp.internal"));
+        assert!(
+            !dns.message.contains("api.example.com"),
+            "an exact name is in the hosts file"
+        );
+        assert!(!dns.message.contains("10.20.0.0/24"));
+        assert!(dns.hint.contains("--dns=resolv-conf"));
+        // With the answerer off the same names are reported with the way out.
+        view.dns = String::from("off");
+        snap.status.tun = Some(view.clone());
+        let off = dns_checks(&snap);
+        assert!(off
+            .iter()
+            .any(|c| c.name == "tun-dns" && c.hint.contains("--dns")));
+        // A connected answerer is a pass and names the connection.
+        view.dns = String::from("systemd-resolved");
+        snap.status.tun = Some(view);
+        let connected = dns_checks(&snap);
+        let dns = connected
+            .iter()
+            .find(|c| c.name == "tun-dns")
+            .expect("dns check");
+        assert_eq!(dns.verdict, Verdict::Ok);
+        assert!(dns.message.contains("systemd-resolved"));
+    }
+
+    #[test]
+    fn skipped_routes_warn_and_live_conflicts_fail() {
+        use crate::tun_check::TunChecks;
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.status.tun = Some(tun_view(TunChecks {
+            checked: true,
+            conflicts: vec![conflict("overlay address 100.64.0.5", "interface eth1")],
+            skipped_routes: vec![conflict("route target 10.99.1.0/24", "interface eth0")],
+            ..TunChecks::default()
+        }));
+        let checks = tun_checks(&snap);
+        let addr = checks.iter().find(|c| c.name == "tun-addr").expect("addr");
+        assert_eq!(addr.verdict, Verdict::Fail);
+        let routes = checks
+            .iter()
+            .find(|c| c.name == "tun-routes")
+            .expect("routes");
+        assert_eq!(routes.verdict, Verdict::Warn);
+        assert!(routes.message.contains("10.99.1.0/24"));
+    }
+
+    #[test]
+    fn without_tun_a_conflict_is_only_a_warning_and_a_clean_host_is_ok() {
+        use crate::tun_check::TunChecks;
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.tun_check = Some(TunChecks {
+            checked: true,
+            conflicts: vec![conflict("overlay address 100.64.0.5", "interface eth1")],
+            ..TunChecks::default()
+        });
+        let warn = tun_checks(&snap);
+        assert_eq!(warn[0].verdict, Verdict::Warn);
+        assert!(warn[0].message.contains("would be refused"));
+
+        snap.tun_check = Some(TunChecks {
+            checked: true,
+            hints: vec![String::from("some cloud providers use 100.100.0.0/16")],
+            ..TunChecks::default()
+        });
+        let clean = tun_checks(&snap);
+        assert_eq!(clean[0].verdict, Verdict::Ok);
+        assert!(clean[0].message.contains("100.100.0.0/16"));
+
+        snap.tun_check = Some(TunChecks::default());
+        assert!(tun_checks(&snap)[0].message.contains("not checked"));
+        snap.tun_check = None;
+        assert!(tun_checks(&snap).is_empty());
+    }
+
+    #[test]
+    fn router_icmp_check_reports_ping_group_range_when_unsupported() {
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.router = true;
+        snap.routes_in = vec![String::from("exit")];
+        snap.icmp_support = Some(crate::daemon::view::IcmpSupportView {
+            supported: false,
+            reason: Some(String::from(
+                "unprivileged ICMP echo is disabled (net.ipv4.ping_group_range is 1 0)",
+            )),
+            fix_hint: Some(String::from(
+                "Run: sudo sysctl -w net.ipv4.ping_group_range=\"0 2147483647\"",
+            )),
+        });
+        let checks = route_checks(&snap);
+        let icmp = checks
+            .iter()
+            .find(|c| c.name == "router-icmp")
+            .expect("router-icmp check");
+        assert_eq!(icmp.verdict, Verdict::Warn);
+        assert!(icmp.message.contains("ping_group_range"));
+        assert!(icmp.hint.contains("net.ipv4.ping_group_range"));
+
+        snap.icmp_support = Some(crate::daemon::view::IcmpSupportView {
+            supported: true,
+            reason: None,
+            fix_hint: None,
+        });
+        let checks = route_checks(&snap);
+        let icmp = checks
+            .iter()
+            .find(|c| c.name == "router-icmp")
+            .expect("router-icmp check");
+        assert_eq!(icmp.verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn diagnostic_report_strips_secrets_join_keys_tokens_pems_and_home_paths() {
+        let hex_fixture: String = (0u8..32).map(|b| format!("{b:02x}")).collect();
+        let secret_hex = hex_fixture.as_str();
+        let full_join = "latchet1.eyJ2IjoxLCJzZWNyZXQiOiJzdXBlcnNlY3JldGtleSJ9";
+        let short_join = "latchet1_AbCdEf0123456789.join.example.com";
+        let api_token_buf = ["lct", "_live_", "0123456789abcdef", "SECRET"].concat();
+        let api_token = api_token_buf.as_str();
+        let pem = concat!(
+            "-----BEGIN ",
+            "PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEINotARealKey\n-----END ",
+            "PRIVATE KEY-----"
+        );
+        let mac_home_prefix = format!("/{}/alice/", "Users");
+
+        let mut snap = snapshot(
+            registered(),
+            vec![PeerView {
+                key: secret_hex.to_owned(),
+                name: String::from("alice-laptop"),
+                ip: String::from("100.64.0.2"),
+                ip6: Some(String::from("fd88:833a:6602::2")),
+                tags: vec![String::from("dev")],
+                online: true,
+                paused: false,
+                path: Some(String::from("relay:r1")),
+                rtt_ms: Some(18),
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: Vec::new(),
+            }],
+            Vec::new(),
+        );
+        snap.status.node = secret_hex.to_owned();
+        snap.status.state_dir = format!("{mac_home_prefix}private/.latchet");
+        snap.status.socket = String::from("/home/bob/.latchet/daemon.sock");
+
+        let report = Report {
+            ok: false,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: None,
+            checks: vec![
+                Check {
+                    name: String::from("token"),
+                    verdict: Verdict::Fail,
+                    code: Some(String::from("join_secret_invalid")),
+                    message: format!(
+                        "Bad key {full_join} and {short_join} with LATCHET_JOIN={short_join} and {api_token}"
+                    ),
+                    hint: format!(
+                        "Check {mac_home_prefix}.latchet/node.key, /home/bob/.latchet/state.json, C:\\Users\\carol\\AppData\\Local\\Latchet, Bearer my-secret-jwt, http://alice:s3cr3t@127.0.0.1:8080, key {secret_hex}, and {pem}."
+                    ),
+                },
+                Check::ok("path", String::from("1 of 1 peer uses a relay.")),
+            ],
+        };
+        let events = vec![
+            EventView {
+                seq: 1,
+                ts: 1_760_000_000,
+                kind: String::from("connection"),
+                node: Some(secret_hex.to_owned()),
+                name: Some(String::from("alice-laptop")),
+                proto: String::from("tcp"),
+                port: Some(5432),
+                result: String::from("allowed"),
+                ingress: None,
+                source: None,
+            },
+            EventView {
+                seq: 2,
+                ts: 1_760_000_001,
+                kind: String::from("connection"),
+                node: Some(secret_hex.to_owned()),
+                name: Some(String::from("alice-laptop")),
+                proto: String::from("tcp"),
+                port: Some(5432),
+                result: String::from("denied"),
+                ingress: None,
+                source: Some(String::from("198.51.100.77:54321")),
+            },
+        ];
+
+        let diag = DiagnosticReport::from_doctor(&report, &snap, &events);
+        let rendered = diag.render_json().expect("render diagnostic report");
+        assert!(rendered.len() <= MAX_DIAGNOSTIC_REPORT_BYTES);
+
+        for forbidden in [
+            secret_hex,
+            full_join,
+            short_join,
+            api_token,
+            "MC4CAQAwBQYDK2VwBCIEINotARealKey",
+            concat!("BEGIN ", "PRIVATE KEY"),
+            "my-secret-jwt",
+            "s3cr3t",
+            mac_home_prefix.as_str(),
+            "/home/bob/",
+            "C:\\Users\\carol\\",
+            "alice-laptop",
+            "198.51.100.77",
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "diagnostic report leaked forbidden text {forbidden:?}:\n{rendered}"
+            );
+        }
+
+        let parsed: DiagnosticReport =
+            serde_json::from_str(&rendered).expect("valid diagnostic report JSON");
+        assert_eq!(parsed.format, DIAGNOSTIC_REPORT_FORMAT);
+        assert_eq!(parsed.platform.os, std::env::consts::OS);
+        assert_eq!(parsed.platform.arch, std::env::consts::ARCH);
+        assert_eq!(parsed.paths.len(), 1);
+        assert_eq!(parsed.paths[0].ip, "100.64.0.2");
+        assert_eq!(parsed.paths[0].path.as_deref(), Some("relay:r1"));
+        assert!(parsed
+            .recent_errors
+            .iter()
+            .any(|entry| entry.source == "check:token" && entry.code == "join_secret_invalid"));
+        assert!(parsed
+            .recent_errors
+            .iter()
+            .any(|entry| entry.source == "event:connection"
+                && entry.code == "denied"
+                && entry.port == Some(5432)));
+        assert!(!parsed
+            .recent_errors
+            .iter()
+            .any(|entry| entry.code == "allowed"));
+    }
+
+    #[test]
+    fn diagnostic_report_stays_within_256_kib_limit() {
+        let mut peers = Vec::new();
+        for i in 0..500u32 {
+            peers.push(PeerView {
+                key: format!("{i:064x}"),
+                name: format!("peer-{i}"),
+                ip: format!("100.64.{}.{}", (i / 250) + 1, (i % 250) + 1),
+                ip6: None,
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                path: Some(String::from("direct")),
+                rtt_ms: Some(4),
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: Vec::new(),
+            });
+        }
+        let snap = snapshot(registered(), peers, Vec::new());
+        let huge = "x".repeat(400_000);
+        let report = Report {
+            ok: false,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: None,
+            checks: vec![Check::fail("control", ErrorCode::ControlUnavailable, huge)],
+        };
+        let diag = DiagnosticReport::from_doctor(&report, &snap, &[]);
+        let rendered = diag.render_json().expect("bounded JSON");
+        assert!(
+            rendered.len() <= MAX_DIAGNOSTIC_REPORT_BYTES,
+            "rendered report was {} bytes",
+            rendered.len()
+        );
+        let parsed: DiagnosticReport =
+            serde_json::from_str(&rendered).expect("truncated report must remain valid JSON");
+        assert!(parsed.truncated);
+    }
+
+    #[tokio::test]
+    async fn connect_check_does_not_double_trailing_period() {
+        struct NotFoundProber;
+        impl Prober for NotFoundProber {
+            fn dial(&self, _node: &str, _port: u16, _proto: &str) -> ProberFuture {
+                Box::pin(async {
+                    Err(ErrorObject::new(
+                        ErrorCode::NotFound,
+                        "No peer matching \"srv\" is visible in the current network map.",
+                    ))
+                })
+            }
+        }
+        let check = connect_check("srv", 18080, &NotFoundProber).await;
+        assert_eq!(check.verdict, Verdict::Fail);
+        assert_eq!(check.code.as_deref(), Some("not_found"));
+        assert!(check.message.ends_with('.'));
+        assert!(
+            !check.message.ends_with(".."),
+            "unexpected double period: {}",
+            check.message
+        );
+    }
+
+    #[test]
+    fn standalone_context_flags_temporary_node_in_report_and_diagnostic() {
+        let snap = snapshot(registered(), Vec::new(), Vec::new());
+        let daemon_report = Report {
+            ok: true,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: None,
+            checks: Vec::new(),
+        };
+        let daemon_diag = DiagnosticReport::from_doctor(&daemon_report, &snap, &[]);
+        let daemon_json = serde_json::to_value(&daemon_diag).expect("daemon diag json");
+        assert!(daemon_json.get("temporary_node").is_none());
+        assert!(daemon_json.get("notice").is_none());
+
+        let temp_report = Report {
+            ok: false,
+            mode: String::from("standalone"),
+            temporary_node: false,
+            notice: None,
+            checks: Vec::new(),
+        }
+        .with_standalone_context(true);
+        assert!(temp_report.temporary_node);
+        assert_eq!(temp_report.notice.as_deref(), Some(TEMPORARY_NODE_NOTICE));
+
+        let temp_diag = DiagnosticReport::from_doctor(&temp_report, &snap, &[]);
+        assert!(temp_diag.temporary_node);
+        assert_eq!(temp_diag.notice.as_deref(), Some(TEMPORARY_NODE_NOTICE));
+        let temp_json = serde_json::to_value(&temp_diag).expect("temp diag json");
+        assert_eq!(temp_json["temporary_node"], true);
+        assert!(temp_json["notice"]
+            .as_str()
+            .is_some_and(|text| text.contains("temporary throwaway node")));
+    }
+}

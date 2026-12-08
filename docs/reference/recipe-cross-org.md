@@ -1,0 +1,131 @@
+<!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
+# Recipe: cross-organization access through a connector
+
+Two organizations, one grant: the customer signs exactly which vendor nodes
+may reach exactly which customer services for exactly how long, and the
+vendor signs the same bytes. A **connector** in the customer's deployment
+joins the vendor network with the router role and serves only what a valid,
+doubly signed authorization covers; without one, it forwards nothing. This
+page is the deployment recipe; the wire format and the rules are in
+[the specification](../spec/cross-org.md).
+
+## What goes where
+
+| Piece | Where it runs | Owner |
+|---|---|---|
+| customer authorization key (CAK) | customer's own machine, offline | customer |
+| vendor authorization key (VAK) | vendor's own machine, offline | vendor |
+| connector node (`--router --cross-org-dir`) | customer deployment | customer operates |
+| signed objects (`*.coa`, `*.corev`) | the connector's watched directory | both sign, customer deploys |
+| pinned public keys (`*.pub`) | the connector's watched directory | exchanged out of band |
+| route to the connector | vendor network's policy | vendor approves |
+| vendor code (`dial_via`) | vendor application | you |
+
+Only the two offline keys (`CAK` and `VAK`) can sign an authorization.
+
+## 1. Exchange the public halves and the connector key
+
+```sh
+# On the customer's own machine (the private half never leaves it).
+latchet cross-org keygen --out /secure/cak.pem
+# prints: public key: <64 hex characters>   -> send to the vendor
+
+# On the vendor's own machine.
+latchet cross-org keygen --out /secure/vak.pem
+# prints: public key: <64 hex characters>   -> send to the customer
+```
+
+The connector's node key is generated where the connector runs. After the
+connector joins the vendor network, its public key and the two network ids
+are the remaining facts the authorization body names; read them from
+`latchet-server admin node list` and the network's `status`.
+
+## 2. Prepare the connector's directory
+
+```text
+/etc/latchet/cross-org/
+  cross-org.json                       {"customer_network": "<id>", "vendor_network": "<id>"}
+  cross-org-customer-key.pub           the customer's 64 hex characters
+  cross-org-vendor-key.pub             the vendor's 64 hex characters
+  customer/*.corev                     revocation lists the customer signed
+  vendor/*.corev                       revocation lists the vendor signed
+  *.coa                                signed authorizations land here
+```
+
+The directory holds only public objects; backing it up is safe. The
+connector writes `cross-org-state.json` itself - the accepted-version
+watermarks it enforces across restarts.
+
+## 3. Sign an authorization
+
+The `customer-connector` program used below is described in
+[Recipe: a customer-side connector](recipe-customer-connector.md); it is built
+from `examples/customer-connector/connector`.
+
+```sh
+# The body: build it once from a JSON draft.
+customer-connector body --draft auth.json --out auth.body.coa
+
+# The customer signs first.
+latchet cross-org sign --key /secure/cak.pem \
+  --input auth.body.coa --out auth.signed-by-cust.coa --role customer
+
+# Send auth.signed-by-cust.coa to the vendor, who co-signs it after checking
+# the customer signature with the public half they were given.
+latchet cross-org sign --key /secure/vak.pem \
+  --input auth.signed-by-cust.coa --out auth.final.coa \
+  --role vendor --peer-key cak.pub
+```
+
+The draft is JSON with `authorization_id` (32 hex), `version` (raise it for
+every change), the two network ids, the connector's public key,
+`not_before`/`not_after` (at most 30 days apart; plan shorter), the subject
+public keys in sorted order, one `services` entry per exact address or
+exact host name plus a single TCP port, and the two stream limits.
+
+Both sides record the finished object in their approval logs:
+
+```sh
+latchet-server admin cross-org record --file auth.final.coa --role customer
+latchet-server admin cross-org record --file auth.final.coa --role vendor
+```
+
+## 4. Run the connector
+
+```sh
+customer-connector --join /run/secrets/latchet-join \
+  --cross-org-dir /etc/latchet/cross-org \
+  --state-dir /var/lib/latchet/connector1 \
+  --name connector1 \
+  --latchet /usr/local/bin/latchet
+```
+
+which is `latchet up --router --cross-org-dir ...` with the join key fed
+from a file. The vendor network's policy still needs the route to the
+connector for the vendor tag; the authorization is the second gate, never a
+replacement.
+
+## 5. Narrow or revoke
+
+```sh
+# Revoke the whole authorization (either side may).
+customer-connector revocation --draft rev.json --out rev.corev \
+  --key /secure/cak.pem --role customer
+
+# Drop one vendor node key (vendor only).
+customer-connector revocation --draft rev.json --out rev.corev \
+  --key /secure/vak.pem --role vendor
+```
+
+Put the signed list into the connector's `customer/` or `vendor/`
+subdirectory. It takes effect once the file arrives; a lower list version is
+refused, and narrowing means signing a new authorization.
+
+## What an agent must not do
+
+- Never put a private key file in the connector's directory, an image, a
+  compose file or a repository; the directory holds public objects only.
+- Never edit a signed object: any byte change breaks the signature, and
+  re-signing is the only valid path.
+- Do not treat an approval-log entry as the grant: the signed `.coa` file is the
+  grant.

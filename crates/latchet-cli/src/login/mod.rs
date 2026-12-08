@@ -1,0 +1,906 @@
+//! `latchet login`: join a network by confirming this machine in a browser.
+//!
+//! The command asks the sign-in server for a short code, shows the link and
+//! the code, and polls until the person confirms (or refuses) in the browser.
+//! The server then hands back a one-time join key, and the node starts exactly
+//! as `up --join` would start it. The key lives in memory, in a private file
+//! when an installer asks for one, and nowhere else: it is never printed or
+//! logged. Servers without the sign-in calls (a self-hosted one) answer 404 and
+//! the command says to use a join key.
+
+pub mod http;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::NodeName;
+use latchet_proto::naming;
+use serde_json::{json, Value};
+
+use crate::cli::UpArgs;
+use crate::daemon::protocol::{self, Method};
+use crate::daemon::view::StatusView;
+use crate::sys;
+use http::{HttpError, Response, Server};
+
+const AUTHORIZE_PATH: &str = "/api/v1/device/authorize";
+const TOKEN_PATH: &str = "/api/v1/device/token";
+/// Added to the polling interval each time the server says to slow down.
+const SLOW_DOWN_STEP: Duration = Duration::from_secs(5);
+/// No wait between polls is longer than this, whatever the server asks for.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+/// The sign-in code lives at most this long, whatever the server says.
+const MAX_LIFETIME: Duration = Duration::from_secs(1800);
+/// How many answers in a row may fail before the command gives up.
+const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+/// Longest value copied out of a server answer.
+const MAX_FIELD_BYTES: usize = 1024;
+/// Longest network display name shown to the person.
+const MAX_DISPLAY_CHARS: usize = 128;
+
+/// What the sign-in server returns for a new request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Authorization {
+    device_code: String,
+    /// The short code shown to the person, such as `BCDF-GHJK`.
+    pub user_code: String,
+    /// The page where the code is entered.
+    pub verification_uri: String,
+    /// The same page with the code filled in, when the server offers it.
+    pub verification_uri_complete: Option<String>,
+    /// Seconds between polls.
+    pub interval: Duration,
+    /// How long the code stays valid.
+    pub expires_in: Duration,
+}
+
+impl std::fmt::Debug for Authorization {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Authorization")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Authorization {
+    /// The link to show and open: the one with the code filled in if there is one.
+    pub fn link(&self) -> &str {
+        self.verification_uri_complete
+            .as_deref()
+            .unwrap_or(&self.verification_uri)
+    }
+}
+
+/// The approval: a one-time join key and where it leads.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Grant {
+    join_key: String,
+    /// Name of the network the person chose.
+    pub network: String,
+    /// Node name the person chose.
+    pub node_name: String,
+}
+
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Grant")
+            .field("network", &self.network)
+            .field("node_name", &self.node_name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One answer of the token call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenOutcome {
+    /// The person approved.
+    Granted(Grant),
+    /// Not yet.
+    Pending,
+    /// Polling too fast.
+    SlowDown,
+    /// The person refused.
+    Denied,
+    /// The code ran out.
+    Expired,
+    /// Too many requests; wait this long if the server said how long.
+    RateLimited(Option<Duration>),
+    /// The call failed; asking again may work.
+    Unavailable,
+    /// The server answered something this command cannot use.
+    Broken,
+}
+
+/// The calls the polling loop needs, so tests can run it without a network.
+pub(crate) trait Api {
+    async fn token(&mut self, device_code: &str) -> TokenOutcome;
+    async fn pause(&mut self, duration: Duration);
+}
+
+/// Polls until the person decides, the code expires or the server fails.
+pub(crate) async fn wait_for_grant<A: Api>(
+    api: &mut A,
+    authorization: &Authorization,
+) -> Result<Grant, ErrorObject> {
+    let mut interval = authorization
+        .interval
+        .clamp(Duration::from_secs(1), MAX_WAIT);
+    let lifetime = authorization.expires_in.min(MAX_LIFETIME);
+    let mut elapsed = Duration::ZERO;
+    let mut wait = interval;
+    let mut failures = 0;
+    let mut limited = 0;
+    while elapsed < lifetime {
+        api.pause(wait).await;
+        elapsed += wait;
+        wait = interval;
+        match api.token(&authorization.device_code).await {
+            TokenOutcome::Granted(grant) => return Ok(grant),
+            TokenOutcome::Pending => {
+                failures = 0;
+                limited = 0;
+            }
+            TokenOutcome::SlowDown => {
+                interval = (interval + SLOW_DOWN_STEP).min(MAX_WAIT);
+                wait = interval;
+            }
+            TokenOutcome::Denied => return Err(denied()),
+            TokenOutcome::Expired => return Err(expired()),
+            TokenOutcome::RateLimited(retry_after) => {
+                limited += 1;
+                if limited >= MAX_CONSECUTIVE_FAILURES {
+                    return Err(rate_limited());
+                }
+                wait = retry_after.unwrap_or(interval).clamp(interval, MAX_WAIT);
+            }
+            TokenOutcome::Unavailable => {
+                failures += 1;
+                if failures >= MAX_CONSECUTIVE_FAILURES {
+                    return Err(unreachable_server());
+                }
+            }
+            TokenOutcome::Broken => return Err(bad_answer()),
+        }
+    }
+    Err(expired())
+}
+
+fn denied() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Forbidden,
+        "The sign-in was refused in the browser, so this machine was not added.",
+    )
+    .with_hint(
+        "Run latchet login again and confirm this machine, or ask an administrator to add it.",
+    )
+}
+
+fn expired() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        "The sign-in code ran out before anyone confirmed it.",
+    )
+    .with_hint("Run latchet login again and confirm within a few minutes.")
+}
+
+fn rate_limited() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::RateLimited,
+        "The sign-in server is receiving too many requests from this machine.",
+    )
+    .with_hint("Wait a minute, then run latchet login again.")
+}
+
+fn unreachable_server() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "The sign-in server stopped answering.",
+    )
+    .with_hint("Check the network connection, then run latchet login again.")
+}
+
+fn bad_answer() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "The sign-in server sent an answer this version of latchet cannot read.",
+    )
+    .with_hint("Update latchet, then run latchet login again.")
+}
+
+fn no_device_login() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Unsupported,
+        "This server does not offer sign-in in a browser.",
+    )
+    .with_hint(
+        "This server uses join keys; get one from its administrator and run: LATCHET_JOIN=KEY latchet up",
+    )
+}
+
+fn connect_error(server: &Server, error: &HttpError) -> ErrorObject {
+    let origin = server.origin();
+    match error {
+        HttpError::Tls(_) => ErrorObject::new(
+            ErrorCode::TlsInvalid,
+            format!("The certificate of {origin} was not accepted."),
+        )
+        .with_hint("Check the --server address and this machine's clock, then try again."),
+        HttpError::Timeout => ErrorObject::new(
+            ErrorCode::Timeout,
+            format!("{origin} did not answer in time."),
+        )
+        .with_hint("Check the network connection, then run latchet login again."),
+        HttpError::Connect(_) => ErrorObject::new(
+            ErrorCode::ControlUnavailable,
+            format!("Could not reach the sign-in server at {origin}."),
+        )
+        .with_hint("Check the network connection and the --server address, then try again."),
+        HttpError::Malformed => bad_answer(),
+    }
+}
+
+/// The error code a server answer carries, when it has a plain one.
+fn answer_code(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let code = value.get("error")?.get("code")?.as_str()?;
+    (code.len() <= 64
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_'))
+    .then(|| code.to_owned())
+}
+
+/// A text field from a server answer, kept only if it is short, printable ASCII.
+fn field(value: &Value, name: &str) -> Option<String> {
+    let text = value.get(name)?.as_str()?;
+    (!text.is_empty()
+        && text.len() <= MAX_FIELD_BYTES
+        && text.bytes().all(|byte| byte.is_ascii_graphic()))
+    .then(|| text.to_owned())
+}
+
+/// True for a link a browser may be pointed at: https, or http on this machine.
+pub fn is_safe_link(link: &str) -> bool {
+    let Some((tls, rest)) = link
+        .strip_prefix("https://")
+        .map(|rest| (true, rest))
+        .or_else(|| link.strip_prefix("http://").map(|rest| (false, rest)))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    link.len() <= MAX_FIELD_BYTES
+        && link.bytes().all(|byte| {
+            byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'"' | b'\'' | b'<' | b'>' | b'`')
+        })
+        && !authority.is_empty()
+        && !authority.contains('@')
+        && (tls || Server::parse(&format!("http://{authority}")).is_ok())
+}
+
+fn parse_authorization(body: &[u8]) -> Result<Authorization, ErrorObject> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| bad_answer())?;
+    let device_code = field(&value, "device_code").ok_or_else(bad_answer)?;
+    let user_code = field(&value, "user_code").ok_or_else(bad_answer)?;
+    let verification_uri = field(&value, "verification_uri")
+        .filter(|link| is_safe_link(link))
+        .ok_or_else(bad_answer)?;
+    let verification_uri_complete = field(&value, "verification_uri_complete");
+    if verification_uri_complete
+        .as_deref()
+        .is_some_and(|link| !is_safe_link(link))
+    {
+        return Err(bad_answer());
+    }
+    let seconds = |name: &str, default: u64| {
+        value
+            .get(name)
+            .and_then(Value::as_u64)
+            .map_or(default, |seconds| seconds)
+    };
+    Ok(Authorization {
+        device_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        interval: Duration::from_secs(seconds("interval", 5))
+            .clamp(Duration::from_secs(1), MAX_WAIT),
+        expires_in: Duration::from_secs(seconds("expires_in", 600)).min(MAX_LIFETIME),
+    })
+}
+
+/// True when `text` can safely be written into an environment file and a command line.
+fn is_plain_token(text: &str, extra: &[u8]) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_FIELD_BYTES
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
+}
+
+fn parse_grant(body: &[u8]) -> Option<Grant> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let join_key = field(&value, "join_key")?;
+    let node_name = field(&value, "node_name")?;
+    let network = display_text(value.get("network")?.as_str()?)?;
+    let key_ok = (join_key.starts_with(naming::JOIN_TOKEN_PREFIX)
+        || join_key.starts_with(naming::SHORT_JOIN_KEY_PREFIX))
+        && is_plain_token(&join_key, b"._-");
+    (key_ok && NodeName::parse(&node_name).is_ok()).then_some(Grant {
+        join_key,
+        network,
+        node_name,
+    })
+}
+
+/// A name meant for people (the network's display name): any text is fine, so spaces and
+/// non-ASCII letters pass, but control characters are dropped so a server cannot steer the
+/// terminal, and the length is capped.
+fn display_text(text: &str) -> Option<String> {
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DISPLAY_CHARS)
+        .collect();
+    (!clean.trim().is_empty()).then_some(clean)
+}
+
+/// The answer of the token call, read from the HTTP response.
+pub(crate) fn token_outcome(response: &Response) -> TokenOutcome {
+    match response.status {
+        200 => parse_grant(&response.body).map_or(TokenOutcome::Broken, TokenOutcome::Granted),
+        429 => TokenOutcome::RateLimited(response.retry_after.map(Duration::from_secs)),
+        400 => match answer_code(&response.body).as_deref() {
+            Some("authorization_pending") => TokenOutcome::Pending,
+            Some("slow_down") => TokenOutcome::SlowDown,
+            Some("access_denied") => TokenOutcome::Denied,
+            Some("expired_token") => TokenOutcome::Expired,
+            _ => TokenOutcome::Broken,
+        },
+        500..=599 => TokenOutcome::Unavailable,
+        _ => TokenOutcome::Broken,
+    }
+}
+
+struct HttpApi<'a> {
+    server: &'a Server,
+}
+
+impl Api for HttpApi<'_> {
+    async fn token(&mut self, device_code: &str) -> TokenOutcome {
+        let body = json!({ "device_code": device_code }).to_string();
+        match self.server.post_json(TOKEN_PATH, &body).await {
+            Ok(response) => token_outcome(&response),
+            Err(HttpError::Malformed) => TokenOutcome::Broken,
+            Err(_) => TokenOutcome::Unavailable,
+        }
+    }
+
+    async fn pause(&mut self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+/// Cuts text to `limit` characters and drops control characters.
+fn clip(text: &str, limit: usize) -> String {
+    text.chars()
+        .filter(|character| !character.is_control())
+        .take(limit)
+        .collect()
+}
+
+/// The request body of the authorize call.
+pub fn authorize_body() -> String {
+    let hostname = clip(&latchet_core::control::hostname(), 100);
+    json!({
+        "hostname": if hostname.is_empty() { "unknown".to_owned() } else { hostname },
+        "os": clip(&latchet_core::control::platform_os(), 32),
+        "arch": clip(&latchet_core::control::platform_arch(), 32),
+        "version": clip(naming::PRODUCT_VERSION, 64),
+    })
+    .to_string()
+}
+
+async fn authorize(server: &Server) -> Result<Authorization, ErrorObject> {
+    let response = server
+        .post_json(AUTHORIZE_PATH, &authorize_body())
+        .await
+        .map_err(|error| connect_error(server, &error))?;
+    match response.status {
+        200 => parse_authorization(&response.body),
+        404 => Err(no_device_login()),
+        429 => Err(rate_limited()),
+        _ => Err(ErrorObject::new(
+            ErrorCode::ControlUnavailable,
+            match answer_code(&response.body) {
+                Some(code) => format!(
+                    "The sign-in server refused the request ({code}, HTTP {}).",
+                    response.status
+                ),
+                None => format!(
+                    "The sign-in server answered with an error (HTTP {}).",
+                    response.status
+                ),
+            },
+        )
+        .with_hint("Try again in a minute; if it keeps failing, check the --server address.")),
+    }
+}
+
+/// The last line of the sign-in section, printed once the link and code are shown.
+pub const WAITING_LINE: &str = "Waiting for you to confirm in the browser...";
+
+/// The lines shown to a person before the wait, link first. The link is on a line
+/// of its own, indented, so copying the line copies only the link.
+pub fn human_lines(authorization: &Authorization) -> [String; 5] {
+    [
+        "Open this link to sign in:".to_owned(),
+        String::new(),
+        format!("    {}", authorization.link()),
+        String::new(),
+        format!("Your code: {}", authorization.user_code),
+    ]
+}
+
+/// The first JSON line: where to go and which code to expect.
+pub fn pending_json(authorization: &Authorization) -> Value {
+    json!({
+        "login": "pending",
+        "verification_uri": authorization.verification_uri,
+        "verification_uri_complete": authorization.verification_uri_complete,
+        "user_code": authorization.user_code,
+        "expires_in": authorization.expires_in.as_secs(),
+    })
+}
+
+/// The JSON line once the person approved. It never carries the key.
+pub fn approved_json(grant: &Grant) -> Value {
+    json!({
+        "login": "approved",
+        "network": grant.network,
+        "node": grant.node_name,
+    })
+}
+
+/// What `latchet login` does after the options are known.
+pub async fn login_command(
+    server: &str,
+    no_browser: bool,
+    env_file: Option<PathBuf>,
+    mut args: UpArgs,
+    state_dir: PathBuf,
+    join: Option<String>,
+    json_output: bool,
+) -> Result<ExitCode, ErrorObject> {
+    if join.is_some() || args.join_file.is_some() {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "latchet login signs in with your account, so it takes no join key.",
+        )
+        .with_hint("Use latchet up with the key, or leave the key out to sign in."));
+    }
+    let server = Server::parse(server).map_err(|reason| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The sign-in server address is not usable: {reason}."),
+        )
+        .with_hint(format!(
+            "Pass --server with an https:// address, for example {}.",
+            naming::login_base()
+        ))
+    })?;
+    refuse_if_already_a_node(&state_dir, args.ephemeral).await?;
+
+    let authorization = authorize(&server).await?;
+    if json_output {
+        println!("{}", pending_json(&authorization));
+    } else {
+        for line in human_lines(&authorization) {
+            eprintln!("{line}");
+        }
+    }
+    if !no_browser
+        && sys::browser::available()
+        && !sys::browser::open(authorization.link())
+        && !json_output
+    {
+        eprintln!("The browser could not be opened. Open the link above yourself.");
+    }
+    if !json_output {
+        eprintln!("{WAITING_LINE}");
+    }
+
+    let grant = wait_for_grant(&mut HttpApi { server: &server }, &authorization).await?;
+    if json_output {
+        println!("{}", approved_json(&grant));
+    } else if env_file.is_none() {
+        // With --env-file the installer that called this prints the result.
+        eprintln!();
+        eprintln!(
+            "Confirmed. Joining {} as {}.",
+            grant.network, grant.node_name
+        );
+    }
+    let name = args.name.take().unwrap_or_else(|| grant.node_name.clone());
+    if let Some(path) = env_file {
+        let text = format!(
+            "{}={}\n{}={name}\nLATCHET_NETWORK={}\n",
+            naming::JOIN_TOKEN_ENV,
+            grant.join_key,
+            "LATCHET_NAME",
+            grant.network
+        );
+        if !is_plain_token(&name, b"-") {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidName,
+                "The chosen node name is not a valid node name.",
+            )
+            .with_hint("Pass --name with lowercase letters, digits and hyphens."));
+        }
+        sys::private_file::write_new(&path, text.as_bytes()).map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!(
+                    "The join key could not be saved to {}: {error}.",
+                    path.display()
+                ),
+            )
+            .with_hint("Pass a path that does not exist yet in a directory only you can read.")
+        })?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    args.name = Some(name);
+    crate::cli::start_up(args, state_dir, Some(grant.join_key), json_output).await
+}
+
+/// Stops early when this machine is already a node, so nobody signs in for nothing.
+async fn refuse_if_already_a_node(
+    state_dir: &std::path::Path,
+    ephemeral: bool,
+) -> Result<(), ErrorObject> {
+    let running = protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({}))
+        .await
+        .is_ok();
+    if running || (!ephemeral && sys::state_dir::has_registration(state_dir)) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "This machine is already a node.",
+        )
+        .with_hint(
+            "To sign in as a new node, run latchet down --logout first, then latchet login.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct Script {
+        answers: VecDeque<TokenOutcome>,
+        pauses: Vec<Duration>,
+        asked: Vec<String>,
+    }
+
+    impl Script {
+        fn new(answers: Vec<TokenOutcome>) -> Self {
+            Self {
+                answers: answers.into(),
+                pauses: Vec::new(),
+                asked: Vec::new(),
+            }
+        }
+    }
+
+    impl Api for Script {
+        async fn token(&mut self, device_code: &str) -> TokenOutcome {
+            self.asked.push(device_code.to_owned());
+            self.answers.pop_front().unwrap_or(TokenOutcome::Pending)
+        }
+
+        async fn pause(&mut self, duration: Duration) {
+            self.pauses.push(duration);
+        }
+    }
+
+    fn authorization() -> Authorization {
+        Authorization {
+            device_code: "device-code-value".to_owned(),
+            user_code: "BCDF-GHJK".to_owned(),
+            verification_uri: "https://app.latchet.dev/device".to_owned(),
+            verification_uri_complete: Some(
+                "https://app.latchet.dev/device?code=BCDF-GHJK".to_owned(),
+            ),
+            interval: Duration::from_secs(5),
+            expires_in: Duration::from_secs(600),
+        }
+    }
+
+    fn grant() -> Grant {
+        Grant {
+            join_key: "latchet1_secretsecretsecret".to_owned(),
+            network: "acme".to_owned(),
+            node_name: "laptop".to_owned(),
+        }
+    }
+
+    fn secs(values: &[u64]) -> Vec<Duration> {
+        values
+            .iter()
+            .map(|value| Duration::from_secs(*value))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pending_then_slow_down_backs_off_then_succeeds() {
+        let mut api = Script::new(vec![
+            TokenOutcome::Pending,
+            TokenOutcome::SlowDown,
+            TokenOutcome::Pending,
+            TokenOutcome::SlowDown,
+            TokenOutcome::Granted(grant()),
+        ]);
+        let result = wait_for_grant(&mut api, &authorization())
+            .await
+            .expect("grant");
+        assert_eq!(result, grant());
+        // Each slow_down adds five seconds to the interval, from the next wait on.
+        assert_eq!(api.pauses, secs(&[5, 5, 10, 10, 15]));
+        assert!(api.asked.iter().all(|code| code == "device-code-value"));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_ends_the_wait() {
+        let mut api = Script::new(vec![TokenOutcome::Pending, TokenOutcome::Denied]);
+        let error = wait_for_grant(&mut api, &authorization())
+            .await
+            .expect_err("denied");
+        assert_eq!(error.code, ErrorCode::Forbidden);
+        assert!(error.message.contains("refused"), "{}", error.message);
+        assert!(!error.hint.is_empty());
+        assert_eq!(api.pauses.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_expired_code_says_to_log_in_again() {
+        let mut api = Script::new(vec![TokenOutcome::Expired]);
+        let error = wait_for_grant(&mut api, &authorization())
+            .await
+            .expect_err("expired");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.hint.contains("latchet login"), "{}", error.hint);
+    }
+
+    #[tokio::test]
+    async fn the_wait_ends_when_the_lifetime_runs_out() {
+        let mut short = authorization();
+        short.expires_in = Duration::from_secs(20);
+        let mut api = Script::new(Vec::new());
+        let error = wait_for_grant(&mut api, &short).await.expect_err("expired");
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert_eq!(api.pauses, secs(&[5, 5, 5, 5]));
+    }
+
+    #[tokio::test]
+    async fn rate_limiting_honours_retry_after_then_gives_up() {
+        let mut api = Script::new(vec![
+            TokenOutcome::RateLimited(Some(Duration::from_secs(30))),
+            TokenOutcome::Pending,
+            TokenOutcome::Granted(grant()),
+        ]);
+        wait_for_grant(&mut api, &authorization())
+            .await
+            .expect("grant");
+        assert_eq!(api.pauses, secs(&[5, 30, 5]));
+
+        let mut api = Script::new(vec![TokenOutcome::RateLimited(None); 5]);
+        let error = wait_for_grant(&mut api, &authorization())
+            .await
+            .expect_err("limited");
+        assert_eq!(error.code, ErrorCode::RateLimited);
+
+        // A hostile Retry-After cannot park the command for an hour.
+        let mut api = Script::new(vec![
+            TokenOutcome::RateLimited(Some(Duration::from_secs(3600))),
+            TokenOutcome::Granted(grant()),
+        ]);
+        wait_for_grant(&mut api, &authorization())
+            .await
+            .expect("grant");
+        assert_eq!(api.pauses, secs(&[5, 60]));
+    }
+
+    #[tokio::test]
+    async fn failures_in_a_row_stop_the_wait_but_one_is_forgiven() {
+        let mut api = Script::new(vec![
+            TokenOutcome::Unavailable,
+            TokenOutcome::Pending,
+            TokenOutcome::Unavailable,
+            TokenOutcome::Granted(grant()),
+        ]);
+        wait_for_grant(&mut api, &authorization())
+            .await
+            .expect("grant");
+        let mut api = Script::new(vec![TokenOutcome::Unavailable; 5]);
+        let error = wait_for_grant(&mut api, &authorization())
+            .await
+            .expect_err("down");
+        assert_eq!(error.code, ErrorCode::ControlUnavailable);
+        let mut api = Script::new(vec![TokenOutcome::Broken]);
+        assert!(wait_for_grant(&mut api, &authorization()).await.is_err());
+    }
+
+    fn response(status: u16, body: &str) -> Response {
+        Response {
+            status,
+            retry_after: None,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn token_answers_map_to_outcomes() {
+        let error =
+            |code: &str| format!(r#"{{"error":{{"code":"{code}","message":"m","hint":"h"}}}}"#);
+        assert_eq!(
+            token_outcome(&response(400, &error("authorization_pending"))),
+            TokenOutcome::Pending
+        );
+        assert_eq!(
+            token_outcome(&response(400, &error("slow_down"))),
+            TokenOutcome::SlowDown
+        );
+        assert_eq!(
+            token_outcome(&response(400, &error("access_denied"))),
+            TokenOutcome::Denied
+        );
+        assert_eq!(
+            token_outcome(&response(400, &error("expired_token"))),
+            TokenOutcome::Expired
+        );
+        assert_eq!(
+            token_outcome(&response(400, &error("other"))),
+            TokenOutcome::Broken
+        );
+        assert_eq!(token_outcome(&response(502, "")), TokenOutcome::Unavailable);
+        let mut limited = response(429, &error("rate_limited"));
+        limited.retry_after = Some(9);
+        assert_eq!(
+            token_outcome(&limited),
+            TokenOutcome::RateLimited(Some(Duration::from_secs(9)))
+        );
+        let granted = token_outcome(&response(
+            200,
+            r#"{"join_key":"latchet1_abc","network":"acme","node_name":"laptop"}"#,
+        ));
+        assert!(matches!(granted, TokenOutcome::Granted(grant) if grant.node_name == "laptop"));
+    }
+
+    #[test]
+    fn a_network_display_name_may_contain_spaces_and_is_cleaned() {
+        let body = |network: &str| {
+            format!(r#"{{"join_key":"latchet1_abc","network":"{network}","node_name":"laptop"}}"#)
+        };
+        let granted = token_outcome(&response(200, &body("reauth-net mwqrb1ccd")));
+        assert!(
+            matches!(granted, TokenOutcome::Granted(grant) if grant.network == "reauth-net mwqrb1ccd")
+        );
+        let cleaned = token_outcome(&response(200, &body(r"my\u001b[31m net\n")));
+        assert!(matches!(cleaned, TokenOutcome::Granted(grant) if grant.network == "my[31m net"));
+        assert_eq!(
+            token_outcome(&response(200, &body("  "))),
+            TokenOutcome::Broken
+        );
+    }
+
+    #[test]
+    fn a_grant_with_odd_characters_is_refused() {
+        for body in [
+            r#"{"join_key":"latchet1_abc","network":"acme","node_name":"Laptop"}"#,
+            r#"{"join_key":"latchet1_abc def","network":"acme","node_name":"laptop"}"#,
+            r#"{"join_key":"latchet1_abc","network":"acme","node_name":"lap\ntop"}"#,
+            r#"{"join_key":"latchet1_abc","network":"acme","node_name":"Laptop;rm"}"#,
+            r#"{"join_key":"notakey","network":"acme","node_name":"laptop"}"#,
+            r#"{"join_key":"latchet1_abc","network":"acme"}"#,
+        ] {
+            assert_eq!(
+                token_outcome(&response(200, body)),
+                TokenOutcome::Broken,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_link_and_code_are_printed_and_the_key_never_is() {
+        let authorization = authorization();
+        let lines = human_lines(&authorization);
+        assert_eq!(lines[0], "Open this link to sign in:");
+        assert_eq!(lines[1], "");
+        assert_eq!(
+            lines[2],
+            "    https://app.latchet.dev/device?code=BCDF-GHJK"
+        );
+        assert_eq!(lines[3], "");
+        assert_eq!(lines[4], "Your code: BCDF-GHJK");
+        let pending = pending_json(&authorization);
+        assert_eq!(pending["login"], "pending");
+        assert_eq!(pending["user_code"], "BCDF-GHJK");
+        assert!(pending.get("device_code").is_none());
+
+        let grant = grant();
+        let approved = approved_json(&grant).to_string();
+        assert!(approved.contains("laptop") && approved.contains("acme"));
+        let everything = format!(
+            "{lines:?} {pending} {approved} {:?} {:?}",
+            grant, authorization
+        );
+        assert!(!everything.contains("secretsecret"), "{everything}");
+        assert!(!everything.contains("device-code-value"), "{everything}");
+    }
+
+    #[test]
+    fn the_plain_link_is_used_when_there_is_no_complete_one() {
+        let mut bare = authorization();
+        bare.verification_uri_complete = None;
+        assert_eq!(bare.link(), "https://app.latchet.dev/device");
+    }
+
+    #[test]
+    fn authorization_answers_are_checked() {
+        let good = r#"{"device_code":"abc","user_code":"BCDF-GHJK","verification_uri":"https://app.latchet.dev/device","verification_uri_complete":"https://app.latchet.dev/device?code=BCDF-GHJK","interval":5,"expires_in":600}"#;
+        let parsed = parse_authorization(good.as_bytes()).expect("parse");
+        assert_eq!(parsed.interval, Duration::from_secs(5));
+        assert_eq!(parsed.expires_in, Duration::from_secs(600));
+        let hostile = good.replace("https://app.latchet.dev/device?", "javascript:alert(1)//?");
+        assert!(parse_authorization(hostile.as_bytes()).is_err());
+        let plain = good.replace(
+            "\"https://app.latchet.dev/device\"",
+            "\"http://evil.example/device\"",
+        );
+        assert!(parse_authorization(plain.as_bytes()).is_err());
+        let huge = good.replace("600", "99999999");
+        assert_eq!(
+            parse_authorization(huge.as_bytes())
+                .expect("parse")
+                .expires_in,
+            MAX_LIFETIME
+        );
+    }
+
+    #[test]
+    fn links_for_the_browser_are_https_or_local() {
+        assert!(is_safe_link(
+            "https://app.latchet.dev/device?code=ABCD-EFGH"
+        ));
+        assert!(is_safe_link("http://127.0.0.1:8080/device"));
+        assert!(!is_safe_link("http://app.latchet.dev/device"));
+        assert!(!is_safe_link("https://app.latchet.dev/a b"));
+        assert!(!is_safe_link("https://app.latchet.dev/\"&calc"));
+        assert!(!is_safe_link("https://user\x40app.latchet.dev/"));
+        assert!(!is_safe_link("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn the_authorize_body_fits_the_server_limits() {
+        let body: Value = serde_json::from_str(&authorize_body()).expect("json");
+        for (name, limit) in [("hostname", 100), ("os", 32), ("arch", 32), ("version", 64)] {
+            let text = body[name].as_str().expect(name);
+            assert!(!text.is_empty() && text.len() <= limit, "{name}");
+        }
+    }
+
+    #[test]
+    fn no_device_login_points_at_join_keys() {
+        let error = no_device_login();
+        assert_eq!(error.code, ErrorCode::Unsupported);
+        assert!(error.hint.contains("join keys"));
+    }
+}

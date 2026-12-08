@@ -1,0 +1,167 @@
+# Public CI for the Apache-2.0 repository: full check gate plus Python, Node.js, and Go bindings.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.25"
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm patchelf shellcheck
+          GOBIN="$RUNNER_TEMP/public-tools" go install github.com/zricethezav/gitleaks/v8@v8.24.3
+          echo "$RUNNER_TEMP/public-tools" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install --no-cache-dir "maturin>=1.8,<2" pytest
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-xwin
+      - run: make check
+      - name: Python binding
+        run: |
+          bindings/python/build.sh
+          pip install --no-deps --force-reinstall bindings/python/dist/latchet-*.whl
+          pytest bindings/python/tests/test_sdk_unit.py
+      - name: Node.js binding
+        run: bindings/node/build.sh --check
+      - name: Go binding
+        run: |
+          bindings/go/build.sh
+          cd bindings/go
+          go vet ./...
+          CGO_ENABLED=1 go test -race -count=1 ./...
+
+  windows-arm64:
+    name: Windows arm64
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          components: clippy
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Clippy Windows ARM64 crates
+        run: cargo clippy --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli --all-targets -- -D warnings
+      - name: Test Windows ARM64 crates
+        run: cargo test --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli
+      - name: Build release installer zip and smoke-test get.ps1 -User
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo build --release --locked --target aarch64-pc-windows-msvc -p latchet-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $staging = Join-Path $env:RUNNER_TEMP 'latchet-winarm-smoke'
+          $installDir = Join-Path $env:LOCALAPPDATA 'Latchet'
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+          $archive = Join-Path $staging 'latchet-windows-arm64.zip'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::Open($archive, 'Create')
+          try {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, 'target\aarch64-pc-windows-msvc\release\latchet.exe', 'latchet.exe') | Out-Null
+          } finally {
+            $zip.Dispose()
+          }
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $staging 'SHA256SUMS'), "$hash  latchet-windows-arm64.zip`n")
+
+          $portFile = Join-Path $staging 'port.txt'
+          $job = Start-Job -ArgumentList $staging, $portFile -ScriptBlock {
+            param([string]$Root, [string]$PortFile)
+            $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $listener.Start()
+            [IO.File]::WriteAllText($PortFile, ([int]$listener.LocalEndpoint.Port).ToString())
+            try {
+              while ($true) {
+                $client = $listener.AcceptTcpClient()
+                try {
+                  $stream = $client.GetStream()
+                  $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::ASCII, $false, 1024, $true)
+                  $requestLine = $reader.ReadLine()
+                  while ($null -ne ($header = $reader.ReadLine()) -and $header -ne '') {}
+                  $rel = if ($requestLine -match '^GET\s+/([^\s?]+)') { $Matches[1] } else { '' }
+                  $target = if ($rel) { Join-Path $Root $rel } else { '' }
+                  if ($rel -and ($rel -notmatch '[/\\]') -and (Test-Path -LiteralPath $target -PathType Leaf)) {
+                    $body = [IO.File]::ReadAllBytes($target)
+                    $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n")
+                    $stream.Write($head, 0, $head.Length)
+                    $stream.Write($body, 0, $body.Length)
+                  } else {
+                    $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 404 Not Found`r`nContent-Length: 0`r`nConnection: close`r`n`r`n")
+                    $stream.Write($head, 0, $head.Length)
+                  }
+                  $stream.Flush()
+                } finally {
+                  $client.Dispose()
+                }
+              }
+            } finally {
+              $listener.Stop()
+            }
+          }
+
+          $oldBase = $env:LATCHET_DOWNLOAD_BASE
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            while (-not (Test-Path -LiteralPath $portFile -PathType Leaf)) {
+              if ($job.State -in 'Failed', 'Stopped') {
+                Receive-Job -Job $job
+                throw 'Local HTTP smoke-test server exited before binding a port.'
+              }
+              if ([DateTime]::UtcNow -gt $deadline) {
+                throw 'Timed out waiting for the local HTTP smoke-test server.'
+              }
+              Start-Sleep -Milliseconds 100
+            }
+            $port = (Get-Content -LiteralPath $portFile -Raw).Trim()
+            $env:LATCHET_DOWNLOAD_BASE = "http://127.0.0.1:$port"
+            & .\scripts\get.ps1 -User
+            $installedExe = Join-Path $installDir 'latchet.exe'
+            if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
+              throw "Expected installed binary at $installedExe"
+            }
+            $reported = ((& $installedExe --version | Out-String).Trim())
+            if ($LASTEXITCODE -ne 0 -or $reported -notmatch '^latchet \d+\.\d+\.\d+ \([^)]+\)') {
+              throw "Unexpected latchet.exe --version output: $reported"
+            }
+            Write-Output "Verified installed binary: $reported"
+          } finally {
+            $env:LATCHET_DOWNLOAD_BASE = $oldBase
+            if ($job) {
+              Stop-Job -Job $job -ErrorAction SilentlyContinue
+              Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+          }

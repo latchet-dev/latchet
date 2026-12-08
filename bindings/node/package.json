@@ -1,0 +1,51 @@
+{
+  "name": "latchet",
+  "version": "0.1.0",
+  "description": "Node.js SDK for Latchet: join a private, end-to-end encrypted network from a Node.js process.",
+  "license": "Apache-2.0",
+  "author": "Latchet contributors",
+  "homepage": "https://latchet.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/latchet-dev/latchet.git",
+    "directory": "bindings/node"
+  },
+  "bugs": {
+    "url": "https://github.com/latchet-dev/latchet/issues"
+  },
+  "keywords": [
+    "latchet",
+    "networking",
+    "private-network",
+    "quic",
+    "encryption",
+    "tunnel"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "index.js",
+  "types": "index.d.ts",
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "native.js",
+    "README.md",
+    "LICENSE-APACHE",
+    "NOTICE",
+    "*.node"
+  ],
+  "scripts": {
+    "build": "bash build.sh",
+    "test": "node --test tests/api.test.mjs",
+    "check": "bash build.sh --check",
+    "check:types": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^18.19.0",
+    "typescript": "^5.6.0"
+  }
+}

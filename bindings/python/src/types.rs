@@ -1,0 +1,260 @@
+//! The value types the SDK returns to Python.
+//!
+//! They are read-only snapshots: the node builds a fresh value on every call, so
+//! holding one never keeps the node from moving on.
+
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+
+/// What the node knows about one peer.
+#[derive(Clone)]
+#[pyclass(module = "latchet._latchet", frozen)]
+pub struct PeerInfo {
+    key: String,
+    name: String,
+    tags: Vec<String>,
+    ip: String,
+}
+
+impl PeerInfo {
+    /// Converts the SDK's snapshot into the Python value.
+    pub fn from_peer(peer: &latchet::PeerInfo) -> Self {
+        Self {
+            key: peer.key.to_hex(),
+            name: peer.name.as_str().to_owned(),
+            tags: peer
+                .tags
+                .iter()
+                .map(|tag| tag.as_str().to_owned())
+                .collect(),
+            ip: peer.ip.to_string(),
+        }
+    }
+}
+
+#[pymethods]
+impl PeerInfo {
+    /// The peer's NodeId as 64 lowercase hexadecimal characters.
+    #[getter]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The name the network assigned to the peer.
+    #[getter]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The tags the peer was admitted with.
+    #[getter]
+    pub fn tags(&self) -> Vec<String> {
+        self.tags.clone()
+    }
+
+    /// The peer's overlay address, as text.
+    #[getter]
+    pub fn ip(&self) -> &str {
+        &self.ip
+    }
+
+    /// The same fields as a plain dictionary, for JSON and for scope state.
+    pub fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        dict.set_item("key", &self.key)?;
+        dict.set_item("name", &self.name)?;
+        dict.set_item("tags", self.tags.clone())?;
+        dict.set_item("ip", &self.ip)?;
+        Ok(dict)
+    }
+
+    fn __repr__(&self) -> String {
+        format!("PeerInfo(name={:?}, key={:?})", self.name, self.key)
+    }
+
+    /// Two peer snapshots are equal when they describe the same node.
+    fn __eq__(&self, other: PyRef<'_, PeerInfo>) -> bool {
+        self.key == other.key
+    }
+}
+
+/// One peer in a status snapshot, with its path and round trip time.
+#[derive(Clone)]
+#[pyclass(module = "latchet._latchet", frozen)]
+pub struct PeerStatus {
+    peer: PeerInfo,
+    online: bool,
+    paused: bool,
+    path: Option<String>,
+    rtt_ms: Option<u32>,
+}
+
+#[pymethods]
+impl PeerStatus {
+    /// Identity and attributes of the peer.
+    #[getter]
+    pub fn peer(&self) -> PeerInfo {
+        self.peer.clone()
+    }
+
+    /// Whether the peer currently holds a control connection.
+    #[getter]
+    pub fn online(&self) -> bool {
+        self.online
+    }
+
+    /// Whether the peer intentionally paused its connections in silent power mode.
+    #[getter]
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// The selected path ("direct", "relay:<id>", "relay-tcp:<id>"), or None.
+    #[getter]
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
+    /// Smoothed round trip time in milliseconds, when one was measured.
+    #[getter]
+    pub fn rtt_ms(&self) -> Option<u32> {
+        self.rtt_ms
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PeerStatus(name={:?}, online={}, paused={}, path={:?})",
+            self.peer.name, self.online, self.paused, self.path
+        )
+    }
+}
+
+/// UDP drop counters since the node started.
+#[pyclass(module = "latchet._latchet", frozen, get_all)]
+pub struct NodeStats {
+    pub udp_reassembly_timeout: u64,
+    pub udp_reassembly_limit: u64,
+    pub udp_invalid_fragment: u64,
+    pub udp_send_dropped: u64,
+    pub udp_receive_dropped: u64,
+}
+
+impl From<latchet::NodeStats> for NodeStats {
+    fn from(stats: latchet::NodeStats) -> Self {
+        Self {
+            udp_reassembly_timeout: stats.udp_reassembly_timeout,
+            udp_reassembly_limit: stats.udp_reassembly_limit,
+            udp_invalid_fragment: stats.udp_invalid_fragment,
+            udp_send_dropped: stats.udp_send_dropped,
+            udp_receive_dropped: stats.udp_receive_dropped,
+        }
+    }
+}
+
+/// A point-in-time snapshot of the node.
+#[pyclass(module = "latchet._latchet", frozen)]
+pub struct Status {
+    state: String,
+    node_id: String,
+    name: Option<String>,
+    ip: Option<String>,
+    network_id: Option<String>,
+    network_suffix: Option<String>,
+    map_version: u64,
+    peers: Vec<PeerStatus>,
+}
+
+impl Status {
+    /// Converts the SDK's snapshot into the Python value.
+    pub fn from_status(status: &latchet::Status) -> Self {
+        Self {
+            state: state_text(&status.state),
+            node_id: status.node_id.to_hex(),
+            name: status.name.as_ref().map(|name| name.as_str().to_owned()),
+            ip: status.ip.map(|ip| ip.to_string()),
+            network_id: status.network.as_ref().map(|network| network.id.clone()),
+            network_suffix: status
+                .network
+                .as_ref()
+                .map(|network| network.suffix.clone()),
+            map_version: status.map_version,
+            peers: status
+                .peers
+                .iter()
+                .map(|peer| PeerStatus {
+                    peer: PeerInfo::from_peer(&peer.peer),
+                    online: peer.online,
+                    paused: peer.paused,
+                    path: peer.path.as_ref().map(|path| path.kind.to_string()),
+                    rtt_ms: peer.path.as_ref().and_then(|path| path.rtt_ms),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[pymethods]
+impl Status {
+    /// The control connection state as text:
+    /// "connecting", "registered", "reconnecting", "paused", "failed" or "stopped".
+    #[getter]
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+
+    /// This node's NodeId.
+    #[getter]
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// The assigned name, once the node is registered.
+    #[getter]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The assigned overlay address, once the node is registered.
+    #[getter]
+    pub fn ip(&self) -> Option<&str> {
+        self.ip.as_deref()
+    }
+
+    /// The network this node joined, or None before the first map.
+    #[getter]
+    pub fn network<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let (Some(id), Some(suffix)) = (&self.network_id, &self.network_suffix) else {
+            return Ok(None);
+        };
+        let dict = PyDict::new(py);
+        dict.set_item("id", id)?;
+        dict.set_item("suffix", suffix)?;
+        Ok(Some(dict))
+    }
+
+    /// Version of the network map in force, zero before the first map.
+    #[getter]
+    pub fn map_version(&self) -> u64 {
+        self.map_version
+    }
+
+    /// Visible peers, in network map order.
+    #[getter]
+    pub fn peers(&self) -> Vec<PeerStatus> {
+        self.peers.clone()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Status(state={:?}, name={:?}, peers={})",
+            self.state,
+            self.name,
+            self.peers.len()
+        )
+    }
+}
+
+/// The control state as the stable text form the CLI and the docs use.
+pub fn state_text(state: &latchet::ConnectionState) -> String {
+    state.as_str().to_owned()
+}

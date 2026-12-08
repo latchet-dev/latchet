@@ -1,0 +1,27 @@
+[package]
+name = "agent-subagents-example"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# A standalone project, not a workspace member: it is the example's own
+# program, built with the SDK from this checkout.
+[workspace]
+
+[[bin]]
+name = "subagent-orchestrator"
+path = "src/bin/orchestrator.rs"
+
+[[bin]]
+name = "subagent-worker"
+path = "src/bin/worker.rs"
+
+[dependencies]
+latchet = { path = "../../crates/latchet" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
+serde_json = "1"
+
+# The patched quinn-proto of the root workspace (see scripts/vendor-quinn-proto.sh).
+[patch.crates-io]
+quinn-proto = { path = "../../third_party/quinn-proto" }

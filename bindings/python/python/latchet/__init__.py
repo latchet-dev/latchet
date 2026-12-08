@@ -1,0 +1,100 @@
+"""Python SDK for Latchet.
+
+Join a private network from Python: `node = await latchet.up(state_dir=...)` and the process
+can publish the ports it listens on and reach the ports other nodes publish. The network is end to end encrypted, deny by default, and needs no root, virtual
+network device, or public port.
+
+The API is asyncio first. `latchet.sync` offers the same calls as blocking
+functions for scripts and frameworks that do not run an event loop, and
+`latchet.asgi` and `latchet.httpx` adapt a node to a web framework and to httpx.
+"""
+
+from __future__ import annotations
+
+from ._latchet import (
+    Conn,
+    ConnReader,
+    ConnWriter,
+    EventStream,
+    ExposeHandle,
+    ForwardHandle,
+    Listener,
+    Node,
+    NodeStats,
+    PeerInfo,
+    PeerStatus,
+    Status,
+    LatchetError,
+    UDP_MAX_PAYLOAD,
+    UdpDatagram,
+    UdpListener,
+    UdpSocket,
+    __commit__,
+    __version__,
+    up as _up,
+)
+from . import sync
+from .asgi import PeerMiddleware
+from .httpx import httpx_client
+
+
+async def up(
+    join: str | None = None,
+    name: str | None = None,
+    ephemeral: bool | None = None,
+    state_dir: str | None = None,
+    shutdown_timeout: float | None = None,
+) -> Node:
+    """Join the network and return a node.
+
+    The join key is read from the `LATCHET_JOIN` environment variable when
+    `join` is omitted. A node has to be told where its key lives: pass
+    `state_dir` to keep the node key and the assigned name across runs, or
+    `ephemeral=True` to keep the key in memory, which gives the node a new
+    identity on every run and suits short lived processes. Passing neither
+    raises `LatchetError` with the `invalid_argument` code.
+
+    `shutdown_timeout` bounds how long `node.shutdown()` waits for the peers to
+    acknowledge data that was already written (default 2 seconds).
+
+    This is a plain Python coroutine so the call can be made before the event
+    loop exists, which asyncio.run(latchet.up(...)) depends on.
+    """
+    return await _up(
+        join=join,
+        name=name,
+        ephemeral=ephemeral,
+        state_dir=state_dir,
+        shutdown_timeout=shutdown_timeout,
+    )
+
+# The Rust SDK calls the error type `Error`; Python code that follows that
+# documentation gets the same class under that name.
+Error = LatchetError
+
+__all__ = [
+    "Conn",
+    "ConnReader",
+    "ConnWriter",
+    "Error",
+    "EventStream",
+    "ExposeHandle",
+    "ForwardHandle",
+    "Listener",
+    "Node",
+    "NodeStats",
+    "PeerInfo",
+    "PeerMiddleware",
+    "PeerStatus",
+    "Status",
+    "LatchetError",
+    "UDP_MAX_PAYLOAD",
+    "UdpDatagram",
+    "UdpListener",
+    "UdpSocket",
+    "__commit__",
+    "__version__",
+    "httpx_client",
+    "sync",
+    "up",
+]

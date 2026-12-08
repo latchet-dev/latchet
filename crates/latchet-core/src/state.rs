@@ -1,0 +1,755 @@
+//! Node state directory: the long lived key and the identity the server assigned.
+//!
+//! A persistent node keeps two files in its state directory:
+//!
+//! * `node.key` holds the 32 byte ed25519 seed of the node key and nothing else.
+//!   It is the only secret in the directory.
+//! * `state.json` holds what the control plane assigned to that key: the NodeId,
+//!   the node name, the overlay address, the network, and the control endpoint
+//!   together with the server key needed to verify it again. It contains no
+//!   secret, so it may be inspected and copied.
+//!
+//! Keeping the server key and endpoint in `state.json` is what lets a node
+//! reconnect without the join key: the token is only needed for the first
+//! registration. Ephemeral nodes keep both values in memory and never touch the
+//! file system.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use latchet_proto::control::{NetworkInfo, RegisterResult};
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_proto::identity::{ControlEndpoint, NodeId, NodeName};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::sys;
+use crate::tls::{Identity, TlsError};
+
+pub use latchet_proto::naming::{
+    NODE_CONFIG_FILE, NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE,
+};
+/// Schema version written to [`STATE_FILE`]. Raise it whenever the layout of
+/// [`NodeState`] changes; a unit test fails when the layout changes without it.
+pub const STATE_VERSION: u32 = 1;
+/// Largest `node-config.json` this node accepts.
+const MAX_NODE_CONFIG_BYTES: usize = 512;
+/// Length of the stored node key seed.
+pub const SEED_LEN: usize = 32;
+/// Largest `state.json` this node accepts, so a damaged file cannot be parsed
+/// without bound.
+const MAX_STATE_BYTES: usize = 64 * 1024;
+/// Largest `server-key-next.json` this node accepts.
+///
+/// The file holds one key and one timestamp; the bound is generous for the
+/// format and tiny for a parser.
+const MAX_SERVER_KEY_NEXT_BYTES: usize = 512;
+
+/// Where the node keeps its key and the identity assigned to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateLocation {
+    /// A directory on disk holding `node.key` and `state.json`.
+    Directory(PathBuf),
+    /// Nothing is written; the key and the identity only exist in memory.
+    Memory,
+}
+
+impl StateLocation {
+    /// Stores state in `path`, creating the directory when needed.
+    pub fn directory(path: impl Into<PathBuf>) -> Self {
+        StateLocation::Directory(path.into())
+    }
+
+    /// Keeps state in memory for the lifetime of the node.
+    pub fn memory() -> Self {
+        StateLocation::Memory
+    }
+
+    /// True when nothing may be written to disk.
+    pub fn is_memory(&self) -> bool {
+        matches!(self, StateLocation::Memory)
+    }
+
+    /// The directory, when there is one.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            StateLocation::Directory(path) => Some(path),
+            StateLocation::Memory => None,
+        }
+    }
+}
+
+impl fmt::Display for StateLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StateLocation::Directory(path) => write!(f, "{}", path.display()),
+            StateLocation::Memory => f.write_str("memory"),
+        }
+    }
+}
+
+/// The identity the control plane assigned to this node.
+///
+/// The file is written after every successful registration. It holds no secret:
+/// the join key is never stored, so a copy of the directory is not a
+/// credential.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeState {
+    /// Schema version; a file written by another version is rejected.
+    pub version: u32,
+    /// This node's NodeId.
+    pub node_id: NodeId,
+    /// The node name the server assigned.
+    pub name: NodeName,
+    /// The control endpoint as `host:port`.
+    pub control: String,
+    /// The server key the control channel certificate must match.
+    pub server_key: NodeId,
+    /// Network id and suffix.
+    pub network: NetworkInfo,
+    /// Overlay address assigned to this node.
+    pub ip: Ipv4Addr,
+    /// The identity must have a valid lock record to restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lock_required: bool,
+}
+
+impl NodeState {
+    /// Builds the state to persist from a successful registration.
+    pub fn from_registration(
+        node_id: NodeId,
+        server_key: NodeId,
+        result: &RegisterResult,
+        endpoint: &ControlEndpoint,
+    ) -> Self {
+        Self {
+            version: STATE_VERSION,
+            node_id,
+            name: result.name.clone(),
+            control: endpoint.to_string(),
+            server_key,
+            network: result.network.clone(),
+            ip: result.ip,
+            lock_required: false,
+        }
+    }
+
+    /// The control endpoint recorded in the file.
+    pub fn endpoint(&self) -> Result<ControlEndpoint, ErrorObject> {
+        ControlEndpoint::parse(&self.control).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::StateCorrupt,
+                "The saved control endpoint is not a valid host:port pair.",
+            )
+        })
+    }
+
+    /// True when this state was written for `identity`'s key.
+    pub fn belongs_to(&self, identity: &Identity) -> bool {
+        self.node_id == NodeId::from_bytes(identity.node_key())
+    }
+}
+
+/// Loads the assigned identity, returning `None` before the first registration
+/// and in ephemeral mode.
+pub fn load(location: &StateLocation) -> Result<Option<NodeState>, ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(None);
+    };
+    let path = directory.join(STATE_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error("read", &path, error)),
+    };
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The state file {} is larger than {MAX_STATE_BYTES} bytes.",
+                path.display()
+            ),
+        ));
+    }
+    let corrupt = |error: serde_json::Error| {
+        ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The state file {} could not be parsed: {error}.",
+                path.display()
+            ),
+        )
+    };
+    // The version is read first: a file from an older release is not damaged,
+    // it has a layout this release no longer reads.
+    let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(corrupt)?;
+    if let Some(version) = document.get("version").and_then(serde_json::Value::as_u64) {
+        // Builds before the first release candidate also wrote version 1, but
+        // without the network range; that layout is told apart here, once.
+        let before_range = version == u64::from(STATE_VERSION)
+            && document
+                .get("network")
+                .is_some_and(|network| network.is_object() && network.get("range").is_none());
+        if version < u64::from(STATE_VERSION) || before_range {
+            return Err(ErrorObject::new(
+                ErrorCode::StateOld,
+                format!(
+                    "The node state in {} was written by an older Latchet, and this release cannot read it.",
+                    path.display()
+                ),
+            ));
+        }
+        if version > u64::from(STATE_VERSION) {
+            return Err(ErrorObject::new(
+                ErrorCode::StateCorrupt,
+                format!(
+                    "The state file {} uses unsupported schema version {version} (expected {STATE_VERSION}).",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let state: NodeState = serde_json::from_value(document).map_err(corrupt)?;
+    Ok(Some(state))
+}
+
+/// Writes the assigned identity atomically. Does nothing in ephemeral mode.
+pub fn save(location: &StateLocation, state: &NodeState) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    sys::create_private_dir(directory)
+        .map_err(|error| io_error("create the state directory", directory, error))?;
+    let bytes = serde_json::to_vec_pretty(state).map_err(|_| {
+        ErrorObject::new(ErrorCode::Internal, "The node state could not be encoded.")
+    })?;
+    let path = directory.join(STATE_FILE);
+    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+}
+
+/// What the local administrator switched on for this node.
+///
+/// It lives apart from `state.json` because it is the administrator's choice,
+/// not something the control plane assigned, and it must survive a new
+/// registration of the same node key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePreferences {
+    /// The node offers to forward routed requests.
+    #[serde(default)]
+    pub router: bool,
+    /// The daemon runs the TUN device. The SDK never reads it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tun: bool,
+    /// The daemon serves the public ingress entries the network map assigns.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gateway: bool,
+    /// Loopback address of the daemon's local proxy, when it serves one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_proxy: Option<std::net::SocketAddr>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Loads the node preferences; a missing file means everything is off.
+pub fn load_preferences(location: &StateLocation) -> Result<NodePreferences, ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(NodePreferences::default());
+    };
+    let path = directory.join(NODE_CONFIG_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(NodePreferences::default())
+        }
+        Err(error) => return Err(io_error("read", &path, error)),
+    };
+    if bytes.len() > MAX_NODE_CONFIG_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The node preferences file {} is larger than {MAX_NODE_CONFIG_BYTES} bytes.",
+                path.display()
+            ),
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The node preferences file {} could not be parsed: {error}.",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Persists the node preferences. Does nothing in memory-only mode.
+pub fn save_preferences(
+    location: &StateLocation,
+    config: &NodePreferences,
+) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    sys::create_private_dir(directory)
+        .map_err(|error| io_error("create the state directory", directory, error))?;
+    let bytes = serde_json::to_vec(config).map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::Internal,
+            "The node preferences could not be encoded.",
+        )
+    })?;
+    let path = directory.join(NODE_CONFIG_FILE);
+    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+}
+
+/// The announced next server key, as it is persisted.
+///
+/// This is not part of `state.json` on purpose: it arrives after registration,
+/// in a network map, and rewriting the identity file for it would mean a second
+/// schema version for one optional value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerKeyNextRecord {
+    /// The announced key.
+    pub key: NodeId,
+    /// UNIX seconds when the server switches to it.
+    pub at: u64,
+}
+
+/// Loads the announced next server key, if one was persisted.
+pub fn load_server_key_next(
+    location: &StateLocation,
+) -> Result<Option<ServerKeyNextRecord>, ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(None);
+    };
+    let path = directory.join(SERVER_KEY_NEXT_FILE);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error("read", &path, error)),
+    };
+    if bytes.len() > MAX_SERVER_KEY_NEXT_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The announced server key file {} is larger than {MAX_SERVER_KEY_NEXT_BYTES} bytes.",
+                path.display()
+            ),
+        ));
+    }
+    let record: ServerKeyNextRecord = serde_json::from_slice(&bytes).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The announced server key file {} could not be parsed: {error}.",
+                path.display()
+            ),
+        )
+    })?;
+    if record.at == 0 {
+        return Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            "The announced server key has a switch time of zero.",
+        ));
+    }
+    Ok(Some(record))
+}
+
+/// Persists an announced next server key. Does nothing in memory-only mode.
+pub fn save_server_key_next(
+    location: &StateLocation,
+    record: &ServerKeyNextRecord,
+) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    sys::create_private_dir(directory)
+        .map_err(|error| io_error("create the state directory", directory, error))?;
+    let bytes = serde_json::to_vec(record).map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::Internal,
+            "The announced server key could not be encoded.",
+        )
+    })?;
+    let path = directory.join(SERVER_KEY_NEXT_FILE);
+    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+}
+
+/// Removes the persisted announced next server key.
+pub fn clear_server_key_next(location: &StateLocation) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    remove_saved_file(directory, SERVER_KEY_NEXT_FILE)
+}
+
+/// Forgets a registration after an explicit logout that the server accepted.
+pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    for name in [
+        NODE_KEY_FILE,
+        SERVER_KEY_NEXT_FILE,
+        NODE_CONFIG_FILE,
+        latchet_proto::naming::PUBLISHED_FILE,
+        latchet_proto::naming::PROXY_FILE,
+        crate::lock::LOCK_STATE_FILE,
+        // Keep the constant literal here so SDK builds without the `cross-org`
+        // feature still clean up stale connector files on logout.
+        "cross-org-state.json",
+        STATE_FILE,
+    ] {
+        remove_saved_file(directory, name)?;
+    }
+    Ok(())
+}
+
+fn remove_saved_file(directory: &Path, name: &str) -> Result<(), ErrorObject> {
+    let path = directory.join(name);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error("remove", &path, error)),
+    }
+}
+
+/// Loads the node key, creating and persisting one on first use.
+///
+/// In ephemeral mode a fresh key is generated every time and nothing is written.
+pub fn load_or_create_identity(location: &StateLocation) -> Result<Arc<Identity>, ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Identity::generate()
+            .map(Arc::new)
+            .map_err(|error| tls_error(&error));
+    };
+    sys::create_private_dir(directory)
+        .map_err(|error| io_error("create the state directory", directory, error))?;
+    let path = directory.join(NODE_KEY_FILE);
+    sys::secure_existing_node_key(&path)
+        .map_err(|error| io_error("secure the node key", &path, error))?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let identity = Identity::generate().map_err(|error| tls_error(&error))?;
+            let seed = identity.to_seed();
+            sys::write_new_private(&path, &*seed)
+                .map_err(|error| io_error("write", &path, error))?;
+            return Ok(Arc::new(identity));
+        }
+        Err(error) => return Err(io_error("read", &path, error)),
+    };
+    let bytes = Zeroizing::new(bytes);
+    check_private(&path)?;
+    let seed: [u8; SEED_LEN] = bytes.as_slice().try_into().map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The node key {} does not hold a {SEED_LEN} byte ed25519 seed.",
+                path.display()
+            ),
+        )
+    })?;
+    Identity::from_seed(&seed)
+        .map(Arc::new)
+        .map_err(|error| tls_error(&error))
+}
+
+/// Refuses to use a node key that other local users can read.
+///
+/// On Unix, report open modes with a fix because the key may already have leaked.
+/// Windows repairs the key ACL before the file is read.
+fn check_private(path: &Path) -> Result<(), ErrorObject> {
+    let Ok(Some(mode)) = sys::file_mode(path) else {
+        return Ok(());
+    };
+    if mode & 0o077 == 0 {
+        return Ok(());
+    }
+    Err(ErrorObject::new(
+        ErrorCode::PermissionDenied,
+        format!(
+            "The node key {} is readable by other local users (mode {mode:o}).",
+            path.display()
+        ),
+    )
+    .with_hint(format!(
+        "Run chmod 600 {} and start the node again.",
+        path.display()
+    )))
+}
+
+fn io_error(action: &str, path: &Path, error: io::Error) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::IoError,
+        format!("Could not {action} {}: {error}.", path.display()),
+    )
+}
+
+fn tls_error(error: &TlsError) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Internal,
+        format!("The node key could not be used: {error}."),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latchet_proto::identity::NodeId;
+
+    fn directory(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "latchet-node-state-{name}-{}-{}",
+            std::process::id(),
+            crate::server_key::unix_now()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("temp directory");
+        directory
+    }
+
+    fn key(byte: u8) -> NodeId {
+        NodeId::from_slice(&[byte; 32]).expect("node id")
+    }
+
+    fn sample_state() -> NodeState {
+        NodeState {
+            version: STATE_VERSION,
+            node_id: key(1),
+            name: NodeName::parse("laptop").expect("name"),
+            control: "control.example:7000".to_owned(),
+            server_key: key(2),
+            network: NetworkInfo {
+                id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
+                suffix: "latchet.internal".to_owned(),
+                range: "100.64.0.0/10".parse().expect("range"),
+            },
+            ip: Ipv4Addr::new(100, 64, 0, 2),
+            lock_required: true,
+        }
+    }
+
+    /// Every member name of a JSON document, nested ones as `parent.child`.
+    fn member_names(prefix: &str, value: &serde_json::Value, names: &mut Vec<String>) {
+        if let serde_json::Value::Object(members) = value {
+            for (name, inner) in members {
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                member_names(&path, inner, names);
+                names.push(path);
+            }
+        }
+    }
+
+    /// The layouts of `state.json`, one per format version. Changing the
+    /// layout of [`NodeState`] (or of what it holds) without raising
+    /// [`STATE_VERSION`] and adding the new layout here fails this test: an
+    /// older release's file would otherwise be reported as damaged instead of
+    /// as written by another release.
+    const STATE_LAYOUTS: &[(u32, &str)] = &[(
+        1,
+        "control ip lock_required name network network.id network.range network.suffix node_id server_key version",
+    )];
+
+    #[test]
+    fn a_changed_state_layout_needs_a_new_state_version() {
+        let document = serde_json::to_value(sample_state()).expect("encode");
+        let mut names = Vec::new();
+        member_names("", &document, &mut names);
+        names.sort();
+        let layout = names.join(" ");
+        let recorded = STATE_LAYOUTS
+            .iter()
+            .find(|(version, _)| *version == STATE_VERSION)
+            .unwrap_or_else(|| {
+                panic!("STATE_VERSION {STATE_VERSION} has no recorded layout; add `({STATE_VERSION}, \"{layout}\")` to STATE_LAYOUTS")
+            });
+        assert_eq!(
+            recorded.1, layout,
+            "the layout of state.json changed: raise STATE_VERSION and record the new layout in STATE_LAYOUTS"
+        );
+    }
+
+    #[test]
+    fn a_state_file_from_another_release_is_not_reported_as_damaged() {
+        let path = directory("old-state");
+        let location = StateLocation::directory(&path);
+        save(&location, &sample_state()).expect("save");
+        assert!(load(&location).expect("load").is_some());
+
+        // The format of release 0.1.0: version 1 and no network range.
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
+        old["version"] = 1.into();
+        old["network"]
+            .as_object_mut()
+            .expect("network")
+            .remove("range");
+        fs::write(
+            path.join(STATE_FILE),
+            serde_json::to_vec(&old).expect("encode"),
+        )
+        .expect("write");
+        let error = load(&location).expect_err("an older file");
+        assert_eq!(error.code, ErrorCode::StateOld);
+        assert!(
+            error.message.contains("written by an older Latchet"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("missing field"),
+            "{}",
+            error.message
+        );
+
+        old["version"] = 99.into();
+        fs::write(
+            path.join(STATE_FILE),
+            serde_json::to_vec(&old).expect("encode"),
+        )
+        .expect("write");
+        let error = load(&location).expect_err("a newer file");
+        assert_eq!(error.code, ErrorCode::StateCorrupt);
+        assert!(error.message.contains("unsupported schema version 99"));
+
+        // Real damage stays damage: broken JSON, a wrong member type under the
+        // current version, a file with no version at all.
+        fs::write(path.join(STATE_FILE), b"{ not json").expect("write");
+        assert_eq!(load(&location).unwrap_err().code, ErrorCode::StateCorrupt);
+        old["version"] = STATE_VERSION.into();
+        old["network"]["range"] = "100.64.0.0/10".into();
+        old["ip"] = 7.into();
+        fs::write(
+            path.join(STATE_FILE),
+            serde_json::to_vec(&old).expect("encode"),
+        )
+        .expect("write");
+        assert_eq!(load(&location).unwrap_err().code, ErrorCode::StateCorrupt);
+        fs::write(path.join(STATE_FILE), b"{\"name\":\"x\"}").expect("write");
+        assert_eq!(load(&location).unwrap_err().code, ErrorCode::StateCorrupt);
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_node_preferences_default_off_round_trip_and_reject_damage() {
+        let path = directory("preferences");
+        let location = StateLocation::directory(&path);
+        assert_eq!(
+            load_preferences(&location).expect("missing file"),
+            NodePreferences::default()
+        );
+        save_preferences(
+            &location,
+            &NodePreferences {
+                router: true,
+                ..NodePreferences::default()
+            },
+        )
+        .expect("save");
+        assert!(load_preferences(&location).expect("load").router);
+        let every = NodePreferences {
+            router: true,
+            tun: true,
+            gateway: true,
+            local_proxy: Some("127.0.0.1:7378".parse().expect("addr")),
+        };
+        save_preferences(&location, &every).expect("save every setting");
+        assert_eq!(load_preferences(&location).expect("load every"), every);
+        // A new registration of the same key keeps the choice; logging out forgets it.
+        clear_registration(&location).expect("logout");
+        assert!(!load_preferences(&location).expect("after logout").router);
+        fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":true,\"x\":1}").expect("write");
+        assert_eq!(
+            load_preferences(&location).unwrap_err().code,
+            ErrorCode::StateCorrupt
+        );
+        fs::write(path.join(NODE_CONFIG_FILE), vec![b' '; 1024]).expect("write");
+        assert_eq!(
+            load_preferences(&location).unwrap_err().code,
+            ErrorCode::StateCorrupt
+        );
+        // Memory-only nodes keep nothing.
+        let memory = StateLocation::memory();
+        save_preferences(
+            &memory,
+            &NodePreferences {
+                router: true,
+                ..NodePreferences::default()
+            },
+        )
+        .expect("memory save");
+        assert!(!load_preferences(&memory).expect("memory load").router);
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_announced_next_key_round_trips() {
+        let path = directory("next-key");
+        let location = StateLocation::directory(&path);
+        assert_eq!(load_server_key_next(&location).expect("load"), None);
+        let record = ServerKeyNextRecord {
+            key: key(9),
+            at: 1_760_003_600,
+        };
+        save_server_key_next(&location, &record).expect("save");
+        assert_eq!(load_server_key_next(&location).expect("load"), Some(record));
+        // The file is owner only, like the other state material.
+        if let Some(mode) = sys::file_mode(&path.join(SERVER_KEY_NEXT_FILE)).expect("permissions") {
+            assert_eq!(mode, 0o600);
+        }
+        clear_server_key_next(&location).expect("clear");
+        assert_eq!(load_server_key_next(&location).expect("load"), None);
+        // Clearing twice is not an error.
+        clear_server_key_next(&location).expect("clear again");
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_damaged_announced_key_is_reported() {
+        let path = directory("next-key-damaged");
+        let location = StateLocation::directory(&path);
+        fs::write(path.join(SERVER_KEY_NEXT_FILE), b"not json").expect("write");
+        let error = load_server_key_next(&location).expect_err("damaged file");
+        assert_eq!(error.code, ErrorCode::StateCorrupt);
+        // A zero switch time is not an announcement either.
+        fs::write(
+            path.join(SERVER_KEY_NEXT_FILE),
+            format!(r#"{{"key":"{}","at":0}}"#, key(1).to_hex()),
+        )
+        .expect("write");
+        assert_eq!(
+            load_server_key_next(&location)
+                .expect_err("zero switch time")
+                .code,
+            ErrorCode::StateCorrupt
+        );
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_memory_only_node_keeps_the_announcement_in_memory() {
+        let location = StateLocation::Memory;
+        let record = ServerKeyNextRecord {
+            key: key(3),
+            at: 1_760_003_600,
+        };
+        save_server_key_next(&location, &record).expect("save is a no-op");
+        assert_eq!(load_server_key_next(&location).expect("load"), None);
+        clear_server_key_next(&location).expect("clear is a no-op");
+    }
+}

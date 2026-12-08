@@ -1,0 +1,100 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/latchet-proto",
+    "crates/latchet-policy",
+    "crates/latchet-audit",
+    "crates/latchet-core",
+    "crates/latchet",
+    "crates/latchet-cli",
+    "crates/latchet-tun",
+    "crates/latchet-sys",
+    "crates/latchet-ffi",
+    "crates/latchet-control",
+]
+exclude = ["third_party"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+authors = ["Latchet contributors"]
+repository = "https://github.com/latchet-dev/latchet"
+homepage = "https://latchet.dev"
+documentation = "https://docs.latchet.dev"
+
+[workspace.dependencies]
+# Encoding and data types.
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+bytes = "1"
+thiserror = "2"
+
+# Crypto and TLS. ring is the single cryptography provider for the whole
+# project (ed25519, HMAC, CSPRNG) and is also the rustls provider.
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# Named directly only for the type in the congestion controller interface,
+# which quinn does not re-export; it is already part of quinn.
+quinn-proto = { version = "0.11", default-features = false }
+
+# Runtime.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+socket2 = { version = "0.6", features = ["all"] }
+if-addrs = "0.13"
+getrandom = "0.2"
+
+# Platform layer.
+libc = "0.2"
+
+# Utilities.
+base64 = "0.22"
+# Public web CA roots for the sign-in call of `latchet login`; data only, no code.
+webpki-roots = "1"
+hex = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# Command line and logging for binaries.
+clap = { version = "4", default-features = false, features = ["derive", "env", "std", "help", "usage", "error-context"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+# TUN mode. The userspace stack is device independent; the TUN device crate is
+# Linux/macOS only and is pulled in by the CLI crate for Unix targets.
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp", "socket-udp"] }
+tokio-tun = "1.0"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+[profile.release.package.quinn]
+opt-level = 3
+
+[profile.release.package.quinn-udp]
+opt-level = 3
+
+[profile.release.package.latchet-relay]
+opt-level = 3
+
+# Proc macros and build scripts never ship, and on macOS Xcode's strip leaves
+# proc-macro dylibs that dyld refuses to load.
+[profile.release.build-override]
+strip = false
+
+# quinn-proto 0.11.19 with the patches in third_party/patches/quinn-proto, each
+# tied to an upstream pull request. scripts/vendor-quinn-proto.sh rebuilds the
+# tree from the crates.io release and checks it. Every workspace that builds
+# quinn carries the same section.
+[patch.crates-io]
+quinn-proto = { path = "third_party/quinn-proto" }

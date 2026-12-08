@@ -1,0 +1,2071 @@
+//! The node side of the relay protocol.
+//!
+//! One task per relay keeps the authentication state machine, the keepalive
+//! timer and the forwarding queue. The path layer feeds it inbound relay
+//! messages and outbound datagrams through a bounded queue, so a slow or dead
+//! relay can never block QUIC's driver thread.
+//!
+//! UDP is the primary transport. When a middlebox silently drops UDP the relay
+//! never answers a HELLO, and after three unanswered HELLOs (about three
+//! seconds) the client opens the TCP/TLS fallback and runs the same state
+//! machine over it. While the fallback carries traffic the client probes UDP
+//! again on every retry interval and moves back as soon as a HELLO is
+//! answered, because UDP is cheaper and it is what the network was measured
+//! with.
+
+mod relay_transport;
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use latchet_proto::identity::NodeId;
+use latchet_proto::ip::EndpointAddr;
+use latchet_proto::netmap::{RelayId, RelayTicket};
+use latchet_proto::relay::{
+    auth_ok_signing_input, auth_signing_input, Auth, AuthErrCode, AuthOk, Challenge, Hello,
+    MultihopMessage, NatProbe, Nonce, RelayMessage, RelayWireId, Send as RelaySend,
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use tracing::{debug, warn};
+
+use crate::proxy::ProxySettings;
+use crate::server_key::ServerKeyTrust;
+use crate::tls::NodeKey;
+use crate::transport::udp::PeerSocket;
+
+pub use relay_transport::RelayTransport;
+use relay_transport::{send_encoded_frame, send_frame, Link, TcpLink};
+
+/// Pending outbound datagrams before new ones are dropped.
+pub const ACTION_QUEUE: usize = 256;
+/// Largest payload that fits one SEND message with the relay envelope.
+pub const MAX_PAYLOAD: usize = latchet_proto::limits::MAX_RELAY_PAYLOAD;
+/// Outbound datagrams held while one relay handshake is in flight.
+///
+/// QUIC sends the first packets of a dial immediately, which is usually before
+/// the relay session is ready. Holding a few of them until the session is up
+/// keeps the first connection from waiting for a retransmission; the bound is
+/// small because only the handshake packets of a just started connection can
+/// arrive inside this window.
+const DEFERRED_SENDS: usize = 16;
+/// HELLO attempts on UDP before the TCP fallback is used.
+const MAX_UDP_ATTEMPTS: u32 = 3;
+
+/// How long before the ticket expiry the node renews its relay session.
+const TICKET_REAUTH_WINDOW_SECS: u64 = 10 * 60;
+
+/// The expiry of the ticket currently in the network map, in UNIX seconds.
+fn ticket_expires_at(config: &ClientConfig) -> Option<u64> {
+    let ticket = {
+        let ticket = config.ticket.lock().expect("ticket lock");
+        ticket.clone()?
+    };
+    ticket.decoded_payload().ok().map(|payload| payload.exp)
+}
+
+/// Current UNIX time in seconds.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// True when the session must be renewed: its ticket is close to expiry and a
+/// later one is already in the network map.
+fn reauth_due(config: &ClientConfig, session_expires_at: u64, now_secs: u64) -> bool {
+    if session_expires_at == 0 {
+        return false;
+    }
+    if session_expires_at.saturating_sub(now_secs) > TICKET_REAUTH_WINDOW_SECS {
+        return false;
+    }
+    ticket_expires_at(config).is_some_and(|expiry| expiry > session_expires_at)
+}
+/// Keepalive answers that may be missed before the session is declared dead.
+const MAX_MISSED_KEEPALIVES: u32 = 3;
+
+/// Timings of the UDP to TCP fallback, with the protocol defaults.
+///
+/// They are configurable only so that a test can exercise a fallback and a
+/// switch back without waiting a minute; a node in the field uses the default.
+#[derive(Debug, Clone, Copy)]
+pub struct FallbackConfig {
+    /// How long one HELLO on UDP waits for a CHALLENGE.
+    pub udp_handshake_timeout: Duration,
+    /// Delay before a new authentication after a refused or ended session.
+    pub handshake_backoff: Duration,
+    /// TCP connect and TLS handshake timeout for the fallback.
+    pub tcp_connect_timeout: Duration,
+    /// How often a session on the fallback probes UDP again.
+    pub retry_udp_after: Duration,
+}
+
+impl Default for FallbackConfig {
+    fn default() -> Self {
+        Self {
+            udp_handshake_timeout: Duration::from_secs(1),
+            handshake_backoff: Duration::from_secs(2),
+            tcp_connect_timeout: Duration::from_secs(10),
+            retry_udp_after: Duration::from_secs(60),
+        }
+    }
+}
+
+/// What the relay client is doing, for the path layer and status reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum State {
+    /// Not authenticated yet.
+    #[default]
+    Idle,
+    /// A HELLO/CHALLENGE/AUTH exchange is in flight.
+    Handshaking,
+    /// Authenticated; the relay forwards our datagrams.
+    Ready {
+        /// Our address as the relay sees it, when reported.
+        observed: Option<EndpointAddr>,
+        /// Measured HELLO to CHALLENGE round trip, when measured.
+        rtt: Option<Duration>,
+        /// The transport carrying this session.
+        transport: RelayTransport,
+    },
+    /// Authentication failed for a reason that is not retried.
+    Failed,
+}
+
+/// Work handed to one relay client task.
+#[derive(Debug)]
+pub enum Action {
+    /// Forward an opaque datagram to a peer.
+    Send {
+        /// The relay SEND message, already encoded.
+        ///
+        /// Encoding happens where the datagram is produced, so the payload is
+        /// copied once instead of twice and the session task only hands the
+        /// bytes to the kernel.
+        message: Vec<u8>,
+    },
+    /// One inbound message from the relay.
+    Inbound(RelayMessage),
+    /// Ask the relay for a delayed NAT probe echo. Only a UDP session carries
+    /// it; it is dropped while the session is not ready or on the fallback.
+    NatProbe(NatProbe),
+}
+
+/// Most relay messages one wake may hand to the kernel in one batch.
+const MAX_BATCH_MESSAGES: usize = 32;
+
+/// Byte cap for one batch, so a burst cannot hold an unbounded buffer.
+const MAX_BATCH_BYTES: usize = 32 * 1024;
+
+/// The actions taken from the queue in one wake.
+#[derive(Default)]
+struct Outbound {
+    sends: Vec<Vec<u8>>,
+    inbounds: Vec<RelayMessage>,
+    probes: Vec<NatProbe>,
+    bytes: usize,
+}
+
+impl Outbound {
+    fn is_full(&self) -> bool {
+        self.sends.len() >= MAX_BATCH_MESSAGES || self.bytes >= MAX_BATCH_BYTES
+    }
+
+    fn push(&mut self, action: Action) {
+        match action {
+            Action::Send { message } => {
+                self.bytes = self.bytes.saturating_add(message.len());
+                self.sends.push(message);
+            }
+            Action::Inbound(message) => self.inbounds.push(message),
+            Action::NatProbe(probe) => self.probes.push(probe),
+        }
+    }
+}
+
+/// Takes the actions already queued behind `first`, up to the batch bounds.
+///
+/// Batching happens on the consumer side: whatever QUIC handed over before the
+/// task ran is sent with one batch syscall instead of one syscall per datagram.
+/// Nothing is held back waiting for a batch, so a single datagram leaves
+/// immediately and no timer adds latency.
+fn drain_outbound(actions: &mut mpsc::Receiver<Action>, first: Action) -> Outbound {
+    let mut out = Outbound::default();
+    out.push(first);
+    while !out.is_full() {
+        match actions.try_recv() {
+            Ok(action) => out.push(action),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+/// Outbound datagrams that arrived before the session could carry them.
+///
+/// The handshake and the session share one action queue, so a datagram that
+/// QUIC hands over while the relay is still being authenticated is held here
+/// instead of being dropped with the queue item. When the queue is full the
+/// oldest datagram is discarded: QUIC rediscovers it exactly as it would a
+/// packet lost on the path.
+#[derive(Default)]
+struct Deferred {
+    datagrams: VecDeque<Vec<u8>>,
+}
+
+impl Deferred {
+    /// Holds one encoded message, discarding the oldest when the bound is
+    /// reached.
+    fn push(&mut self, message: Vec<u8>) {
+        if self.datagrams.len() >= DEFERRED_SENDS {
+            self.datagrams.pop_front();
+        }
+        self.datagrams.push_back(message);
+    }
+
+    /// Sends everything held, in arrival order.
+    async fn flush(&mut self, session: &mut Session) {
+        while let Some(message) = self.datagrams.pop_front() {
+            if session.link.send_encoded(&message).await.is_ok() {
+                session.replies.sent(&message);
+            }
+        }
+    }
+}
+
+/// The keys and ticket one relay client needs for the handshake.
+struct Credentials {
+    key_pair: Ed25519KeyPair,
+    local_id: NodeId,
+    relay_id: NodeId,
+    server_keys: Arc<ServerKeyTrust>,
+    ticket: Arc<Mutex<Option<RelayTicket>>>,
+}
+
+/// Everything one relay client task needs.
+pub struct ClientConfig {
+    /// Relay identifier, for logs and status.
+    pub id: RelayId,
+    /// Relay public key, also the key the auth signature binds to.
+    pub relay_key: NodeKey,
+    /// UDP addresses to try.
+    pub addrs: Vec<SocketAddr>,
+    /// TCP/TLS addresses for the fallback, used when UDP does not answer.
+    pub tcp_addrs: Vec<SocketAddr>,
+    /// This node's key.
+    pub local: NodeKey,
+    /// Seed used to sign the authentication message.
+    pub seed: [u8; 32],
+    /// Server keys that may sign relay tickets.
+    ///
+    /// During a server key rotation a fresh map may carry a ticket signed by the
+    /// announced next key while the node still pins the old one.
+    pub server_keys: Arc<ServerKeyTrust>,
+    /// Shared UDP socket owned by the path layer.
+    pub udp: Arc<UdpSocket>,
+    /// Current ticket, refreshed when the network map changes.
+    pub ticket: Arc<Mutex<Option<RelayTicket>>>,
+    /// The QUIC side of this node, for delivering inbound datagrams.
+    pub socket: Arc<PeerSocket>,
+    /// Inbound work queue.
+    pub actions: mpsc::Receiver<Action>,
+    /// Counts inbound datagrams the path layer delivered to QUIC itself.
+    ///
+    /// The path layer hands an authenticated relayed RECV straight to the QUIC
+    /// engine instead of queueing it here, so the session task watches this
+    /// counter: traffic that never reaches the queue still proves the relay is
+    /// alive.
+    pub activity: Arc<std::sync::atomic::AtomicU64>,
+    /// Published state for the path layer.
+    pub state: watch::Sender<State>,
+    /// Shutdown signal.
+    pub shutdown: watch::Receiver<bool>,
+    /// Fallback timings; the defaults are the protocol values.
+    pub fallback: FallbackConfig,
+    /// Outbound proxy for the TCP fallback, when the host may only reach the
+    /// network through one. UDP cannot traverse an HTTP or SOCKS5 proxy, so a
+    /// configured proxy means the fallback is used straight away.
+    pub proxy: Option<Arc<ProxySettings>>,
+    /// Keepalive interval chosen by the node, in seconds; 0 means the interval
+    /// the relay announced. Read before every keepalive, so a change applies
+    /// from the next one. Only the UDP session uses it.
+    pub keepalive_secs: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// An authenticated relay session, ready to carry datagrams.
+struct Session {
+    link: Link,
+    keepalive: Duration,
+    observed: EndpointAddr,
+    rtt: Option<Duration>,
+    /// UNIX seconds when the ticket used for this session expires. The session
+    /// is renewed on the same link before this point.
+    expires_at: u64,
+    replies: PendingReplies,
+}
+
+/// Why an authentication attempt did not produce a session.
+enum AuthFailure {
+    /// UDP HELLOs went unanswered, so the fallback may be tried.
+    Unanswered,
+    /// The attempt failed for a reason that is simply retried.
+    Retry,
+}
+
+/// What a session ended with.
+enum Served {
+    /// The task should stop.
+    Stop,
+    /// The session ended; authenticate again after a backoff.
+    Ended,
+    /// A UDP session replaced the TCP fallback and is ready to serve.
+    Switched(Session),
+}
+
+fn request_nonce() -> Option<Nonce> {
+    let mut nonce = Nonce::default();
+    SystemRandom::new().fill(&mut nonce).ok()?;
+    Some(nonce)
+}
+
+/// What building the AUTH message needs beyond the challenge.
+enum AuthBuild {
+    Ready(Box<RelayMessage>),
+    NoTicket,
+    BadTicket,
+}
+
+/// One UDP probe while a TCP session is carrying traffic.
+struct Probe {
+    addr: SocketAddr,
+    deadline: Instant,
+    sent_at: Instant,
+    request: ProbeRequest,
+}
+
+#[derive(Clone, Copy)]
+enum ProbeRequest {
+    Hello(Nonce),
+    Auth(Nonce),
+}
+
+/// Transport restriction for relay measurement probes.
+#[cfg(feature = "transport-probe")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProbeRelayTransport {
+    /// Normal behavior: UDP primary with TCP/TLS fallback when UDP fails.
+    #[default]
+    Auto,
+    /// Only authenticate and run over UDP; never fall back to TCP.
+    UdpOnly,
+    /// Skip UDP and remain on the TCP/TLS fallback without probing UDP.
+    TcpOnly,
+}
+
+/// Runs one relay client until shutdown or a permanent failure.
+pub async fn run(config: ClientConfig) {
+    #[cfg(feature = "transport-probe")]
+    {
+        run_with_probe(config, ProbeRelayTransport::Auto).await;
+    }
+    #[cfg(not(feature = "transport-probe"))]
+    {
+        run_inner(config).await;
+    }
+}
+
+/// Runs one relay client with an explicit transport mode for measurement probes.
+#[cfg(feature = "transport-probe")]
+pub async fn run_with_probe(config: ClientConfig, probe_transport: ProbeRelayTransport) {
+    run_inner(config, probe_transport).await;
+}
+
+async fn run_inner(
+    mut config: ClientConfig,
+    #[cfg(feature = "transport-probe")] probe_transport: ProbeRelayTransport,
+) {
+    let Some(credentials) = credentials(&config) else {
+        warn!(relay = %config.id, "relay client has no usable key material");
+        let _ = config.state.send(State::Failed);
+        return;
+    };
+
+    let mut pending: Option<Session> = None;
+    // Datagrams handed over while a handshake is running wait here for the
+    // session the handshake produces.
+    let mut deferred = Deferred::default();
+    loop {
+        if stopping(&config) {
+            return;
+        }
+        let mut session = match pending.take() {
+            Some(session) => session,
+            None => {
+                let _ = config.state.send(State::Handshaking);
+                // UDP cannot be carried by an HTTP CONNECT or SOCKS5 proxy, so
+                // a node that may only leave through one goes straight to the
+                // fallback instead of waiting for UDP handshakes nobody sees.
+                #[cfg(feature = "transport-probe")]
+                let tcp_only =
+                    config.proxy.is_some() || probe_transport == ProbeRelayTransport::TcpOnly;
+                #[cfg(not(feature = "transport-probe"))]
+                let tcp_only = config.proxy.is_some();
+                if tcp_only {
+                    match tcp_authenticate(&mut config, &credentials).await {
+                        Ok(session) => session,
+                        Err(_) => {
+                            let _ = config.state.send(State::Idle);
+                            if !backoff(&mut config).await {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    match udp_authenticate(&mut config, &credentials, &mut deferred).await {
+                        Ok(session) => session,
+                        Err(AuthFailure::Unanswered) => {
+                            // The UDP wait can end because the path layer retired
+                            // this client. A new TCP AUTH would replace its successor.
+                            if stopping(&config) {
+                                return;
+                            }
+                            #[cfg(feature = "transport-probe")]
+                            if probe_transport == ProbeRelayTransport::UdpOnly {
+                                debug!(
+                                    relay = %config.id,
+                                    "UDP-only probe skips TCP fallback after unanswered HELLO"
+                                );
+                                let _ = config.state.send(State::Idle);
+                                if !backoff(&mut config).await {
+                                    return;
+                                }
+                                continue;
+                            }
+                            if config.tcp_addrs.is_empty() {
+                                debug!(
+                                    relay = %config.id,
+                                    "the relay does not answer on UDP and has no TCP address"
+                                );
+                                let _ = config.state.send(State::Idle);
+                                if !backoff(&mut config).await {
+                                    return;
+                                }
+                                continue;
+                            }
+                            debug!(
+                                relay = %config.id,
+                                "the relay does not answer on UDP; trying the TCP fallback"
+                            );
+                            match tcp_authenticate(&mut config, &credentials).await {
+                                Ok(session) => session,
+                                Err(_) => {
+                                    let _ = config.state.send(State::Idle);
+                                    if !backoff(&mut config).await {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(AuthFailure::Retry) => {
+                            let _ = config.state.send(State::Idle);
+                            if !backoff(&mut config).await {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+
+        let transport = session.link.transport();
+        let _ = config.state.send(State::Ready {
+            observed: Some(session.observed),
+            rtt: session.rtt,
+            transport,
+        });
+        debug!(
+            relay = %config.id,
+            ?transport,
+            keepalive_secs = session.keepalive.as_secs(),
+            "relay session established"
+        );
+        // The first QUIC packets of a dial arrive before this point; send them
+        // on the session that just became ready instead of waiting for QUIC's
+        // probe timeout.
+        deferred.flush(&mut session).await;
+        let served = match transport {
+            RelayTransport::Udp => serve_udp(&mut config, session).await,
+            RelayTransport::Tcp => {
+                #[cfg(feature = "transport-probe")]
+                let skip_udp_retry = probe_transport == ProbeRelayTransport::TcpOnly;
+                #[cfg(not(feature = "transport-probe"))]
+                let skip_udp_retry = false;
+                serve_tcp(&mut config, session, skip_udp_retry).await
+            }
+        };
+        let _ = config.state.send(State::Idle);
+        match served {
+            Served::Stop => return,
+            Served::Switched(session) => pending = Some(session),
+            Served::Ended => {
+                if !backoff(&mut config).await {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Builds the signing material once, so the session loops never touch the
+/// configuration mutably while they also read from it.
+fn credentials(config: &ClientConfig) -> Option<Credentials> {
+    let key_pair = Ed25519KeyPair::from_seed_unchecked(&config.seed).ok()?;
+    let local_id = NodeId::from_slice(&config.local).ok()?;
+    let relay_id = NodeId::from_slice(&config.relay_key).ok()?;
+    Some(Credentials {
+        key_pair,
+        local_id,
+        relay_id,
+        server_keys: Arc::clone(&config.server_keys),
+        ticket: config.ticket.clone(),
+    })
+}
+
+/// The path layer closes the queue when it replaces a relay client.
+fn stopping(config: &ClientConfig) -> bool {
+    *config.shutdown.borrow() || config.actions.is_closed()
+}
+
+/// Sleeps for the handshake backoff unless shutdown or queue closure fires. False means stop.
+async fn backoff(config: &mut ClientConfig) -> bool {
+    if stopping(config) {
+        return false;
+    }
+    let mut shutdown = config.shutdown.clone();
+    let actions = &mut config.actions;
+    tokio::select! {
+        _ = tokio::time::sleep(config.fallback.handshake_backoff) => !*shutdown.borrow(),
+        _ = shutdown.changed() => !*shutdown.borrow(),
+        _ = async {
+            while actions.recv().await.is_some() {}
+        } => false,
+    }
+}
+
+/// Authenticates over UDP.
+async fn udp_authenticate(
+    config: &mut ClientConfig,
+    credentials: &Credentials,
+    deferred: &mut Deferred,
+) -> Result<Session, AuthFailure> {
+    if config.addrs.is_empty() {
+        return Err(AuthFailure::Unanswered);
+    }
+    for attempt in 0..MAX_UDP_ATTEMPTS {
+        if stopping(config) {
+            return Err(AuthFailure::Retry);
+        }
+        let addr = config.addrs[attempt as usize % config.addrs.len()];
+        let mut link = Link::udp(config.udp.clone(), addr);
+        let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
+        let hello = RelayMessage::Hello(Hello {
+            nonce: hello_nonce,
+            node: credentials.local_id,
+        });
+        if link.send(&hello).await.is_err() {
+            continue;
+        }
+        let sent_at = Instant::now();
+        let deadline = sent_at + config.fallback.udp_handshake_timeout;
+        let Some(challenge) = wait_udp_challenge(config, deadline, deferred, hello_nonce).await
+        else {
+            debug!(relay = %config.id, %addr, "UDP HELLO went unanswered");
+            continue;
+        };
+        let auth_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
+        let auth = match build_auth(credentials, &challenge, auth_nonce) {
+            AuthBuild::Ready(message) => *message,
+            AuthBuild::NoTicket => {
+                debug!(relay = %config.id, "no relay ticket yet");
+                return Err(AuthFailure::Retry);
+            }
+            AuthBuild::BadTicket => {
+                debug!(relay = %config.id, "the relay ticket is not usable");
+                return Err(AuthFailure::Retry);
+            }
+        };
+        if link.send(&auth).await.is_err() {
+            continue;
+        }
+        let rtt = sent_at.elapsed();
+        match wait_udp_auth(config, deferred, credentials, auth_nonce).await {
+            Some(Ok(auth_ok)) => {
+                return Ok(Session {
+                    expires_at: ticket_expires_at(config).unwrap_or(0),
+                    link,
+                    keepalive: keepalive_of(&auth_ok),
+                    observed: auth_ok.observed_addr,
+                    rtt: Some(rtt),
+                    replies: PendingReplies::default(),
+                })
+            }
+            Some(Err(code)) => {
+                debug!(relay = %config.id, code = %code.name(), "the relay refused authentication");
+                return Err(AuthFailure::Retry);
+            }
+            None => continue,
+        }
+    }
+    Err(AuthFailure::Unanswered)
+}
+
+/// Authenticates over the TCP/TLS fallback.
+async fn tcp_authenticate(
+    config: &mut ClientConfig,
+    credentials: &Credentials,
+) -> Result<Session, AuthFailure> {
+    for addr in config.tcp_addrs.clone() {
+        if stopping(config) {
+            return Err(AuthFailure::Retry);
+        }
+        let mut link = match TcpLink::connect(
+            config.relay_key,
+            addr,
+            config.fallback.tcp_connect_timeout,
+            config.shutdown.clone(),
+            config.proxy.as_deref(),
+        )
+        .await
+        {
+            Ok(link) => link,
+            Err(error) => {
+                debug!(relay = %config.id, %addr, %error, "the relay TCP fallback could not connect");
+                continue;
+            }
+        };
+        let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
+        let hello = RelayMessage::Hello(Hello {
+            nonce: hello_nonce,
+            node: credentials.local_id,
+        });
+        if link.send(&hello).await.is_err() {
+            continue;
+        }
+        let sent_at = Instant::now();
+        let deadline = sent_at + config.fallback.udp_handshake_timeout;
+        let Some(challenge) = wait_tcp_challenge(config, &mut link, deadline, hello_nonce).await
+        else {
+            debug!(relay = %config.id, %addr, "the relay TCP fallback did not answer");
+            continue;
+        };
+        let auth_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
+        let auth = match build_auth(credentials, &challenge, auth_nonce) {
+            AuthBuild::Ready(message) => *message,
+            AuthBuild::NoTicket => {
+                debug!(relay = %config.id, "no relay ticket yet");
+                return Err(AuthFailure::Retry);
+            }
+            AuthBuild::BadTicket => {
+                debug!(relay = %config.id, "the relay ticket is not usable");
+                return Err(AuthFailure::Retry);
+            }
+        };
+        if link.send(&auth).await.is_err() {
+            continue;
+        }
+        let rtt = sent_at.elapsed();
+        match wait_tcp_auth(config, &mut link, credentials, auth_nonce).await {
+            Some(Ok(auth_ok)) => {
+                debug!(relay = %config.id, %addr, "relay TCP fallback session established");
+                return Ok(Session {
+                    expires_at: ticket_expires_at(config).unwrap_or(0),
+                    link: Link::Tcp(link),
+                    keepalive: keepalive_of(&auth_ok),
+                    observed: auth_ok.observed_addr,
+                    rtt: Some(rtt),
+                    replies: PendingReplies::default(),
+                });
+            }
+            Some(Err(code)) => {
+                debug!(
+                    relay = %config.id,
+                    code = %code.name(),
+                    "the relay refused authentication over TCP"
+                );
+                return Err(AuthFailure::Retry);
+            }
+            None => continue,
+        }
+    }
+    Err(AuthFailure::Retry)
+}
+
+/// The keepalive interval the relay asked for, clamped to a sane minimum.
+fn keepalive_of(auth_ok: &AuthOk) -> Duration {
+    Duration::from_secs(u64::from(auth_ok.keepalive_secs.max(1)))
+}
+
+/// Builds the AUTH message for one challenge.
+fn build_auth(credentials: &Credentials, challenge: &Challenge, nonce: Nonce) -> AuthBuild {
+    let ticket = {
+        let ticket = credentials.ticket.lock().expect("ticket lock");
+        ticket.clone()
+    };
+    let Some(ticket) = ticket else {
+        return AuthBuild::NoTicket;
+    };
+    let payload = match ticket.payload_bytes() {
+        Ok(payload) => payload,
+        Err(_) => return AuthBuild::BadTicket,
+    };
+    let signature = match ticket.signature() {
+        Ok(signature) => signature,
+        Err(_) => return AuthBuild::BadTicket,
+    };
+    // The ticket is signed by the server; a node must not use one it cannot
+    // verify, because that would mean trusting an unauthenticated source. The
+    // accepted keys include the announced next one while a rotation is in
+    // flight, so a map that arrives during the switch is still usable.
+    if !credentials
+        .server_keys
+        .verifies_ticket(&payload, &signature, crate::server_key::unix_now())
+    {
+        return AuthBuild::BadTicket;
+    }
+    let context = auth_signing_input(&challenge.cookie, credentials.relay_id, nonce);
+    let node_sig: [u8; 64] = match credentials.key_pair.sign(&context).as_ref().try_into() {
+        Ok(signature) => signature,
+        Err(_) => return AuthBuild::BadTicket,
+    };
+    AuthBuild::Ready(Box::new(RelayMessage::Auth(Auth {
+        nonce,
+        node: credentials.local_id,
+        cookie: challenge.cookie,
+        ticket_payload: payload,
+        ticket_sig: signature,
+        node_sig,
+    })))
+}
+
+fn challenge_reply(message: RelayMessage, nonce: Nonce) -> Option<Challenge> {
+    match message {
+        RelayMessage::Challenge(challenge) if challenge.nonce == nonce => Some(challenge),
+        _ => None,
+    }
+}
+
+fn auth_reply(
+    message: RelayMessage,
+    credentials: &Credentials,
+    nonce: Nonce,
+) -> Option<Result<AuthOk, AuthErrCode>> {
+    match message {
+        RelayMessage::AuthOk(ok) if ok.nonce == nonce => {
+            let input = auth_ok_signing_input(
+                nonce,
+                credentials.local_id,
+                credentials.relay_id,
+                ok.observed_addr,
+                ok.keepalive_secs,
+            );
+            UnparsedPublicKey::new(&ED25519, credentials.relay_id.as_bytes())
+                .verify(&input, &ok.signature)
+                .ok()?;
+            Some(Ok(ok))
+        }
+        RelayMessage::AuthErr(error) if error.nonce == nonce => Some(Err(error.code)),
+        _ => None,
+    }
+}
+
+/// Waits for a CHALLENGE on the UDP action queue.
+async fn wait_udp_challenge(
+    config: &mut ClientConfig,
+    deadline: Instant,
+    deferred: &mut Deferred,
+    nonce: Nonce,
+) -> Option<Challenge> {
+    let mut shutdown = config.shutdown.clone();
+    let actions = &mut config.actions;
+    loop {
+        let message = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return None;
+                }
+                continue;
+            }
+            action = actions.recv() => match action {
+                None => return None,
+                Some(Action::Inbound(message)) => message,
+                Some(Action::Send { message }) => {
+                    deferred.push(message);
+                    continue;
+                }
+                Some(Action::NatProbe(_)) => continue,
+            },
+        };
+        if let Some(challenge) = challenge_reply(message, nonce) {
+            return Some(challenge);
+        }
+    }
+}
+
+/// Waits for AUTH_OK or AUTH_ERR on the UDP action queue.
+async fn wait_udp_auth(
+    config: &mut ClientConfig,
+    deferred: &mut Deferred,
+    credentials: &Credentials,
+    nonce: Nonce,
+) -> Option<Result<AuthOk, AuthErrCode>> {
+    let deadline = Instant::now() + config.fallback.udp_handshake_timeout * 2;
+    let mut shutdown = config.shutdown.clone();
+    let actions = &mut config.actions;
+    loop {
+        let message = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return None;
+                }
+                continue;
+            }
+            action = actions.recv() => match action {
+                None => return None,
+                Some(Action::Inbound(message)) => message,
+                Some(Action::Send { message }) => {
+                    deferred.push(message);
+                    continue;
+                }
+                Some(Action::NatProbe(_)) => continue,
+            },
+        };
+        if let Some(reply) = auth_reply(message, credentials, nonce) {
+            return Some(reply);
+        }
+    }
+}
+
+/// Waits for a CHALLENGE on the TCP fallback.
+async fn wait_tcp_challenge(
+    config: &mut ClientConfig,
+    link: &mut TcpLink,
+    deadline: Instant,
+    nonce: Nonce,
+) -> Option<Challenge> {
+    let mut shutdown = config.shutdown.clone();
+    loop {
+        let message = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return None;
+                }
+                continue;
+            }
+            message = link.recv() => message?,
+        };
+        if let Some(challenge) = challenge_reply(message, nonce) {
+            return Some(challenge);
+        }
+    }
+}
+
+/// Waits for AUTH_OK or AUTH_ERR on the TCP fallback.
+async fn wait_tcp_auth(
+    config: &mut ClientConfig,
+    link: &mut TcpLink,
+    credentials: &Credentials,
+    nonce: Nonce,
+) -> Option<Result<AuthOk, AuthErrCode>> {
+    let deadline = Instant::now() + config.fallback.udp_handshake_timeout * 2;
+    let mut shutdown = config.shutdown.clone();
+    loop {
+        let message = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return None;
+                }
+                continue;
+            }
+            message = link.recv() => message?,
+        };
+        if let Some(reply) = auth_reply(message, credentials, nonce) {
+            return Some(reply);
+        }
+    }
+}
+
+/// Serves an authenticated session over UDP.
+async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
+    let chosen = Arc::clone(&config.keepalive_secs);
+    let mut last_sent = Instant::now();
+    let mut next = last_sent + keepalive_interval(&chosen, session.keepalive);
+    let mut shutdown = config.shutdown.clone();
+    let socket = config.socket.clone();
+    let relay = config.id.clone();
+    let mut missed: u32 = 0;
+    let activity = Arc::clone(&config.activity);
+    let mut delivered = activity.load(Ordering::Relaxed);
+    loop {
+        // Renew the session on the same link before its ticket runs out. Renewal
+        // only happens when a later ticket has already arrived with a map, so a
+        // removed node cannot extend its own relay access.
+        if reauth_due(config, session.expires_at, unix_now()) {
+            if let Some(credentials) = credentials(config) {
+                let mut deferred = Deferred::default();
+                match udp_authenticate(config, &credentials, &mut deferred).await {
+                    Ok(mut refreshed) => {
+                        debug!(relay = %relay, "renewed the relay session before the ticket expired");
+                        deferred.flush(&mut refreshed).await;
+                        last_sent = Instant::now();
+                        next = last_sent + keepalive_interval(&chosen, refreshed.keepalive);
+                        let _ = config.state.send(State::Ready {
+                            observed: Some(refreshed.observed),
+                            rtt: refreshed.rtt,
+                            transport: RelayTransport::Udp,
+                        });
+                        session = refreshed;
+                        missed = 0;
+                    }
+                    Err(_) => {
+                        debug!(relay = %relay, "the relay session could not be renewed");
+                    }
+                }
+            }
+        }
+        let actions = &mut config.actions;
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return Served::Stop;
+                }
+            }
+            _ = tokio::time::sleep_until(next) => {
+                // Datagrams the path layer delivered for this session are as
+                // good a liveness proof as a keepalive answer.
+                let current = activity.load(Ordering::Relaxed);
+                if current != delivered {
+                    delivered = current;
+                    missed = 0;
+                }
+                let interval = keepalive_interval(&chosen, session.keepalive);
+                let now = Instant::now();
+                // With an interval longer than the relay's, the keepalive is
+                // checked at the relay's pace; an answered one waits out the
+                // rest of the interval, so a dead relay is still noticed a few
+                // relay intervals after the keepalive that found it.
+                if session.replies.keepalive.is_none() && now < last_sent + interval {
+                    next = last_sent + interval;
+                    continue;
+                }
+                missed = missed.saturating_add(1);
+                if missed >= MAX_MISSED_KEEPALIVES {
+                    debug!(relay = %relay, "the relay stopped answering keepalives over UDP");
+                    return Served::Ended;
+                }
+                let Some(nonce) = request_nonce() else { return Served::Ended; };
+                if session.link.send(&RelayMessage::Keepalive(nonce)).await.is_err() {
+                    return Served::Ended;
+                }
+                session.replies.keepalive = Some(nonce);
+                last_sent = now;
+                next = now + interval.min(session.keepalive);
+            }
+            action = actions.recv() => match action {
+                None => return Served::Stop,
+                Some(action) => {
+                    let out = drain_outbound(actions, action);
+                    for message in out.inbounds {
+                        if handle_inbound(&socket, &mut session.replies, message) {
+                            missed = 0;
+                        }
+                    }
+                    for probe in out.probes {
+                        let _ = session.link.send(&RelayMessage::NatProbe(probe)).await;
+                    }
+                    if !out.sends.is_empty() {
+                        // A send failure is a lost datagram, exactly as before:
+                        // QUIC recovers it like any packet lost on the path.
+                        if session.link.send_batch_encoded(&out.sends).await.is_ok() {
+                            for message in &out.sends {
+                                session.replies.sent(message);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Waits for a CHALLENGE on an already established TCP link's inbound queue.
+async fn wait_challenge_parts(
+    inbound: &mut mpsc::Receiver<RelayMessage>,
+    deadline: Instant,
+    mut shutdown: watch::Receiver<bool>,
+    nonce: Nonce,
+) -> Option<Challenge> {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return None;
+                }
+                continue;
+            }
+            message = inbound.recv() => {
+                let message = message?;
+                if let Some(challenge) = challenge_reply(message, nonce) {
+                    return Some(challenge);
+                }
+            }
+        }
+    }
+}
+
+/// Waits for AUTH_OK or AUTH_ERR on an already established TCP link.
+async fn wait_auth_parts(
+    inbound: &mut mpsc::Receiver<RelayMessage>,
+    deadline: Instant,
+    mut shutdown: watch::Receiver<bool>,
+    credentials: &Credentials,
+    nonce: Nonce,
+) -> Option<AuthOk> {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return None,
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    return None;
+                }
+                continue;
+            }
+            message = inbound.recv() => {
+                if let Some(reply) = auth_reply(message?, credentials, nonce) {
+                    return reply.ok();
+                }
+            }
+        }
+    }
+}
+
+/// Re-runs HELLO, CHALLENGE and AUTH on the TCP link already in use.
+async fn tcp_reauth_inline(
+    config: &ClientConfig,
+    writer: &mut tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    inbound: &mut mpsc::Receiver<RelayMessage>,
+) -> Option<AuthOk> {
+    let credentials = credentials(config)?;
+    let hello_nonce = request_nonce()?;
+    let hello = RelayMessage::Hello(Hello {
+        nonce: hello_nonce,
+        node: credentials.local_id,
+    });
+    send_frame(writer, &hello).await.ok()?;
+    let attempt = config.fallback.udp_handshake_timeout * 3;
+    let challenge = wait_challenge_parts(
+        inbound,
+        Instant::now() + attempt,
+        config.shutdown.clone(),
+        hello_nonce,
+    )
+    .await?;
+    let auth_nonce = request_nonce()?;
+    let auth = match build_auth(&credentials, &challenge, auth_nonce) {
+        AuthBuild::Ready(message) => *message,
+        _ => return None,
+    };
+    send_frame(writer, &auth).await.ok()?;
+    wait_auth_parts(
+        inbound,
+        Instant::now() + attempt,
+        config.shutdown.clone(),
+        &credentials,
+        auth_nonce,
+    )
+    .await
+}
+
+/// Serves an authenticated session over the TCP/TLS fallback.
+///
+/// While it runs, the session also probes UDP on every retry interval: a HELLO
+/// that is answered leads to a full UDP authentication, and a successful one
+/// replaces this session because the relay keeps one transport per node. The
+/// probe leaves the TCP session running meanwhile, so the switch costs one
+/// handshake and does not disturb traffic on the old transport before it
+/// happens.
+async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: bool) -> Served {
+    let Session {
+        link,
+        keepalive,
+        observed: _,
+        rtt,
+        expires_at,
+        mut replies,
+    } = session;
+    let Link::Tcp(tcp) = link else {
+        return Served::Ended;
+    };
+    let parts = tcp.into_parts();
+    let mut writer = parts.writer;
+    let mut inbound = parts.inbound;
+    let mut expires_at = expires_at;
+
+    // Everything the loop needs is copied out first, so no branch of the select
+    // borrows the configuration while another branch reads from it.
+    let Some(credentials) = credentials(config) else {
+        return Served::Ended;
+    };
+    let udp = config.udp.clone();
+    let socket = config.socket.clone();
+    let fallback = config.fallback;
+    let relay = config.id.clone();
+    let addrs = config.addrs.clone();
+    let mut shutdown = config.shutdown.clone();
+
+    let mut timer = keepalive_timer(keepalive);
+    let retry = fallback.retry_udp_after;
+    // Behind a proxy (or a TCP-only probe) the fallback is the only transport,
+    // so probing UDP again would disturb the measurement.
+    let proxy_egress = config.proxy.is_some() || skip_udp_retry;
+    let mut udp_retry = tokio::time::interval_at(Instant::now() + retry, retry);
+    udp_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut missed: u32 = 0;
+    let mut probe: Option<Probe> = None;
+    let mut next_udp = 0usize;
+
+    let served = loop {
+        // Renew the session on the same link before its ticket runs out, with
+        // the later ticket that arrived with a map. A node the server has
+        // removed stops receiving maps, so it cannot renew beyond its ticket.
+        if reauth_due(config, expires_at, unix_now()) {
+            match tcp_reauth_inline(config, &mut writer, &mut inbound).await {
+                Some(ok) => {
+                    debug!(relay = %relay, "renewed the relay session before the ticket expired");
+                    expires_at = ticket_expires_at(config).unwrap_or(expires_at);
+                    timer = keepalive_timer(keepalive_of(&ok));
+                    replies = PendingReplies::default();
+                    let _ = config.state.send(State::Ready {
+                        observed: Some(ok.observed_addr),
+                        rtt,
+                        transport: RelayTransport::Tcp,
+                    });
+                    missed = 0;
+                }
+                None => break Served::Ended,
+            }
+        }
+        let actions = &mut config.actions;
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break Served::Stop;
+                }
+            }
+            _ = timer.tick() => {
+                missed = missed.saturating_add(1);
+                if missed >= MAX_MISSED_KEEPALIVES {
+                    debug!(relay = %relay, "the relay stopped answering keepalives over TCP");
+                    break Served::Ended;
+                }
+                let Some(nonce) = request_nonce() else { break Served::Ended; };
+                if send_frame(&mut writer, &RelayMessage::Keepalive(nonce)).await.is_err() {
+                    break Served::Ended;
+                }
+                replies.keepalive = Some(nonce);
+            }
+            _ = udp_retry.tick() => {
+                if !proxy_egress && probe.is_none() && !addrs.is_empty() {
+                    let addr = addrs[next_udp % addrs.len()];
+                    next_udp = next_udp.wrapping_add(1);
+                    let Some(nonce) = request_nonce() else { break Served::Ended; };
+                    let hello = RelayMessage::Hello(Hello { nonce, node: credentials.local_id });
+                    if let Ok(bytes) = hello.encode() {
+                        if udp.send_to(&bytes, addr).await.is_ok() {
+                            let sent_at = Instant::now();
+                            probe = Some(Probe {
+                                addr,
+                                deadline: sent_at + fallback.udp_handshake_timeout,
+                                sent_at,
+                                request: ProbeRequest::Hello(nonce),
+                            });
+                        }
+                    }
+                }
+            }
+            action = actions.recv() => match action {
+                None => break Served::Stop,
+                Some(Action::Send { message }) => {
+                    if send_encoded_frame(&mut writer, &message).await.is_err() {
+                        break Served::Ended;
+                    }
+                    replies.sent(&message);
+                }
+                Some(Action::NatProbe(_)) => {}
+                Some(Action::Inbound(message)) => match probe.take() {
+                    Some(current) if Instant::now() < current.deadline => match current.request {
+                        ProbeRequest::Hello(nonce) => {
+                            if let Some(challenge) = challenge_reply(message, nonce) {
+                                let Some(auth_nonce) = request_nonce() else { break Served::Ended; };
+                                if let AuthBuild::Ready(auth) = build_auth(&credentials, &challenge, auth_nonce) {
+                                    if let Ok(bytes) = auth.encode() {
+                                        if udp.send_to(&bytes, current.addr).await.is_ok() {
+                                            probe = Some(Probe {
+                                                deadline: Instant::now() + fallback.udp_handshake_timeout * 2,
+                                                request: ProbeRequest::Auth(auth_nonce),
+                                                ..current
+                                            });
+                                        }
+                                    }
+                                }
+                            } else {
+                                probe = Some(current);
+                            }
+                        }
+                        ProbeRequest::Auth(nonce) => match auth_reply(message, &credentials, nonce) {
+                            Some(Ok(ok)) => {
+                                debug!(relay = %relay, "UDP answers again; moving the session off TCP");
+                                break Served::Switched(Session {
+                                    expires_at: ticket_expires_at(config).unwrap_or(expires_at),
+                                    link: Link::udp(udp, current.addr),
+                                    keepalive: keepalive_of(&ok),
+                                    observed: ok.observed_addr,
+                                    rtt: Some(current.sent_at.elapsed()),
+                                    replies: PendingReplies::default(),
+                                });
+                            }
+                            Some(Err(code)) => {
+                                debug!(relay = %relay, code = %code.name(), "the UDP probe was refused");
+                            }
+                            None => probe = Some(current),
+                        },
+                    },
+                    Some(_) => {},
+                    None => {
+                        if handle_inbound(&socket, &mut replies, message) {
+                            missed = 0;
+                        }
+                    }
+                },
+            },
+            message = inbound.recv() => match message {
+                None => break Served::Ended,
+                Some(message) => {
+                    if handle_inbound(&socket, &mut replies, message) {
+                        missed = 0;
+                    }
+                }
+            }
+        }
+        let expired = probe
+            .as_ref()
+            .is_some_and(|current| Instant::now() >= current.deadline);
+        if expired {
+            probe = None;
+        }
+    };
+    let _ = writer.shutdown().await;
+    parts.reader.abort();
+    served
+}
+
+/// The keepalive interval of a UDP session: the node's own choice when it set
+/// one that is longer than the relay's, otherwise the relay's.
+fn keepalive_interval(chosen: &std::sync::atomic::AtomicU64, relay: Duration) -> Duration {
+    match chosen.load(Ordering::Relaxed) {
+        0 => relay,
+        secs => Duration::from_secs(secs).max(relay),
+    }
+}
+
+fn keepalive_timer(interval: Duration) -> tokio::time::Interval {
+    let mut timer = tokio::time::interval_at(Instant::now() + interval, interval);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    timer
+}
+
+// SEND has no positive acknowledgement. Bound the window for negative replies
+// by both count and time, and consume a matching reply at most once.
+const PENDING_SENDS: usize = 64;
+const PEER_GONE_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct PendingReplies {
+    keepalive: Option<Nonce>,
+    sends: VecDeque<(Nonce, NodeId, Instant)>,
+}
+
+impl PendingReplies {
+    fn sent(&mut self, message: &[u8]) {
+        if let Ok((nonce, dst, _)) = RelaySend::decode_parts(message) {
+            if self.sends.len() == PENDING_SENDS {
+                self.sends.pop_front();
+            }
+            self.sends
+                .push_back((nonce, dst, Instant::now() + PEER_GONE_WINDOW));
+        }
+    }
+
+    fn peer_gone(&mut self, nonce: Nonce, dst: NodeId) -> bool {
+        let now = Instant::now();
+        while self.sends.front().is_some_and(|entry| entry.2 <= now) {
+            self.sends.pop_front();
+        }
+        let Some(position) = self
+            .sends
+            .iter()
+            .position(|entry| (entry.0, entry.1) == (nonce, dst))
+        else {
+            return false;
+        };
+        self.sends.remove(position);
+        true
+    }
+}
+
+/// Handles one inbound message from the relay. True when it proves liveness.
+fn handle_inbound(
+    socket: &Arc<PeerSocket>,
+    replies: &mut PendingReplies,
+    message: RelayMessage,
+) -> bool {
+    match message {
+        RelayMessage::Recv(recv) => {
+            // The decoded payload is a fresh buffer; handing it over without
+            // copying it again is what the relay framing already paid for.
+            socket.deliver_owned(*recv.src.as_bytes(), recv.payload);
+            true
+        }
+        RelayMessage::KeepaliveAck(ack) if replies.keepalive == Some(ack.nonce) => {
+            replies.keepalive = None;
+            true
+        }
+        RelayMessage::PeerGone(gone) => replies.peer_gone(gone.nonce, gone.dst),
+        _ => false,
+    }
+}
+
+/// Encodes one outbound datagram as a relay SEND message.
+///
+/// The message is built from the borrowed datagram, so its payload is copied
+/// once: the session task then hands the bytes to the kernel as they are. An
+/// empty or oversized datagram is not a SEND message and is dropped, exactly as
+/// before.
+pub fn encode_send(dst: &NodeKey, payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let dst = NodeId::from_slice(dst).ok()?;
+    RelaySend::encode_parts(request_nonce()?, &dst, payload).ok()
+}
+
+/// Encodes one outbound datagram as a `0x2B MULTIHOP_SEND` frame to the entry relay.
+pub fn encode_multihop_send(
+    destination: RelayWireId,
+    dst: &NodeKey,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > MAX_PAYLOAD {
+        return None;
+    }
+    let dst = NodeId::from_slice(dst).ok()?;
+    MultihopMessage::Send {
+        destination,
+        dst,
+        payload,
+    }
+    .encode()
+    .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fallback_defaults_are_the_protocol_values() {
+        let fallback = FallbackConfig::default();
+        assert_eq!(fallback.udp_handshake_timeout, Duration::from_secs(1));
+        assert_eq!(fallback.handshake_backoff, Duration::from_secs(2));
+        assert_eq!(fallback.tcp_connect_timeout, Duration::from_secs(10));
+        assert_eq!(fallback.retry_udp_after, Duration::from_secs(60));
+        // Three attempts of one second each is the "about three seconds" of the
+        // path layer specification.
+        assert_eq!(MAX_UDP_ATTEMPTS, 3);
+        assert_eq!(
+            fallback.udp_handshake_timeout * MAX_UDP_ATTEMPTS,
+            Duration::from_secs(3)
+        );
+    }
+
+    #[test]
+    fn a_datagram_that_cannot_be_forwarded_is_refused() {
+        let peer = [7u8; 32];
+        assert!(encode_send(&peer, &[]).is_none());
+        assert!(encode_send(&peer, &[0u8; MAX_PAYLOAD + 1]).is_none());
+        let message = encode_send(&peer, &[1, 2, 3]).expect("a small datagram is forwarded");
+        match RelayMessage::decode(&message).expect("the encoded message decodes") {
+            RelayMessage::Send(send) => {
+                assert_eq!(send.dst.as_bytes(), &peer);
+                assert_eq!(send.payload, vec![1, 2, 3]);
+            }
+            other => panic!("expected a SEND message, got {other:?}"),
+        }
+    }
+
+    /// A datagram handed over during the handshake must not be lost: QUIC sent
+    /// its first flight before the relay session was ready, and waiting for the
+    /// probe timeout is what made the first dial take about a second.
+    #[tokio::test]
+    async fn a_datagram_queued_during_the_handshake_is_sent_when_the_session_is_ready() {
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+
+        use latchet_proto::identity::NetworkId;
+        use latchet_proto::netmap::{RelayTicket, RelayTicketPayload};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tokio::net::UdpSocket;
+        use tokio::sync::Notify;
+
+        use crate::transport::udp::{Config as SocketConfig, PeerKey, PeerSocket, Sender};
+
+        #[derive(Debug)]
+        struct NullSender;
+        impl Sender for NullSender {
+            fn send(&self, _peer: PeerKey, _datagram: &[u8]) {}
+        }
+
+        fn keypair(byte: u8) -> Ed25519KeyPair {
+            Ed25519KeyPair::from_seed_unchecked(&[byte; 32]).expect("key pair")
+        }
+        fn key_id(pair: &Ed25519KeyPair) -> NodeId {
+            NodeId::from_slice(pair.public_key().as_ref()).expect("node id")
+        }
+
+        let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay socket");
+        let relay_addr = relay.local_addr().expect("relay address");
+        let server = keypair(0x51);
+        let server_key = key_id(&server);
+        let client_keys = keypair(0x52);
+        let node = key_id(&client_keys);
+        let peer = NodeId::from_bytes([0x33; 32]);
+        let payload = vec![0x44u8; 1200];
+        let ticket_payload = serde_json::to_vec(&RelayTicketPayload::new(
+            node,
+            NetworkId::from_bytes([0x31; 16]),
+            4_000_000_000,
+        ))
+        .expect("ticket payload");
+        let mut signature = [0u8; 64];
+        let signing_input = latchet_proto::sign::relay_ticket_signing_input(&ticket_payload);
+        signature.copy_from_slice(server.sign(&signing_input).as_ref());
+        let ticket = RelayTicket::from_raw(&ticket_payload, &signature);
+
+        let hello_seen = Arc::new(Notify::new());
+        let relay_hello_seen = hello_seen.clone();
+        let action_payload = payload.clone();
+        let relay_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            // The first HELLO opens the handshake; the caller queues its
+            // datagram only after this arrives, which puts it inside the window
+            // this test is about.
+            let (len, from) = relay.recv_from(&mut buffer).await.expect("HELLO");
+            let RelayMessage::Hello(hello) =
+                RelayMessage::decode(&buffer[..len]).expect("decode HELLO")
+            else {
+                panic!("expected HELLO")
+            };
+            relay_hello_seen.notify_one();
+            // Hold the challenge back so the datagram is certainly in the
+            // action queue while the handshake is still running.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut challenge = Challenge {
+                nonce: hello.nonce,
+                cookie: [0x33; 16],
+                observed_addr: EndpointAddr::new(Ipv4Addr::LOCALHOST, 1),
+            };
+            challenge.nonce[0] ^= 1;
+            challenge.cookie[0] ^= 1;
+            relay
+                .send_to(&RelayMessage::Challenge(challenge).encode().unwrap(), from)
+                .await
+                .unwrap();
+            challenge.nonce = hello.nonce;
+            challenge.cookie[0] ^= 1;
+            relay
+                .send_to(
+                    &RelayMessage::Challenge(challenge)
+                        .encode()
+                        .expect("challenge"),
+                    from,
+                )
+                .await
+                .expect("send challenge");
+            let (len, _) = relay.recv_from(&mut buffer).await.expect("AUTH");
+            let RelayMessage::Auth(auth) =
+                RelayMessage::decode(&buffer[..len]).expect("decode AUTH")
+            else {
+                panic!("expected AUTH")
+            };
+            assert_eq!(auth.cookie, challenge.cookie);
+            let observed_addr = EndpointAddr::new(Ipv4Addr::LOCALHOST, 2);
+            let mut stale_nonce = auth.nonce;
+            stale_nonce[0] ^= 1;
+            let signed = |nonce, observed_addr, signer: &Ed25519KeyPair| {
+                let mut signature = [0; 64];
+                signature.copy_from_slice(
+                    signer
+                        .sign(&auth_ok_signing_input(
+                            nonce,
+                            auth.node,
+                            server_key,
+                            observed_addr,
+                            60,
+                        ))
+                        .as_ref(),
+                );
+                AuthOk {
+                    nonce,
+                    keepalive_secs: 60,
+                    observed_addr,
+                    signature,
+                }
+            };
+            let ok = signed(auth.nonce, observed_addr, &server);
+            let impostor = keypair(0x53);
+            for invalid in [
+                RelayMessage::AuthErr(latchet_proto::relay::AuthErr {
+                    nonce: stale_nonce,
+                    code: AuthErrCode::BadCookie,
+                }),
+                RelayMessage::AuthOk(signed(stale_nonce, challenge.observed_addr, &server)),
+                RelayMessage::AuthOk(signed(auth.nonce, challenge.observed_addr, &impostor)),
+                RelayMessage::AuthOk(AuthOk {
+                    keepalive_secs: 1,
+                    observed_addr: challenge.observed_addr,
+                    ..ok
+                }),
+                RelayMessage::AuthOk(AuthOk {
+                    observed_addr: challenge.observed_addr,
+                    ..ok
+                }),
+            ] {
+                relay
+                    .send_to(&invalid.encode().unwrap(), from)
+                    .await
+                    .unwrap();
+            }
+            let auth_ok = RelayMessage::AuthOk(ok);
+            relay
+                .send_to(&auth_ok.encode().expect("auth ok"), from)
+                .await
+                .expect("send auth ok");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "the queued datagram was never forwarded"
+                );
+                let received = tokio::time::timeout(remaining, relay.recv_from(&mut buffer)).await;
+                let Ok(Ok((len, _))) = received else {
+                    panic!("the queued datagram was never forwarded");
+                };
+                if let Ok(RelayMessage::Send(send)) = RelayMessage::decode(&buffer[..len]) {
+                    assert_eq!(send.dst, peer);
+                    assert_eq!(send.payload, payload);
+                    return;
+                }
+            }
+        });
+
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("client socket"));
+        let socket = PeerSocket::new(
+            udp.local_addr().expect("client address"),
+            Arc::new(NullSender),
+            SocketConfig::default(),
+        );
+        let (actions_tx, actions_rx) = mpsc::channel(ACTION_QUEUE);
+        // The path layer normally feeds inbound relay messages into the action
+        // queue; act as that pump for the shared socket here.
+        let pump_socket = udp.clone();
+        let pump_actions = actions_tx.clone();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let Ok((len, _from)) = pump_socket.recv_from(&mut buffer).await else {
+                    continue;
+                };
+                if let Ok(message) = RelayMessage::decode(&buffer[..len]) {
+                    let _ = pump_actions.try_send(Action::Inbound(message));
+                }
+            }
+        });
+        let (state_tx, mut state_rx) = watch::channel(State::Idle);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let config = ClientConfig {
+            id: "r1".parse().expect("relay id"),
+            relay_key: *server_key.as_bytes(),
+            addrs: vec![relay_addr],
+            tcp_addrs: Vec::new(),
+            local: *node.as_bytes(),
+            seed: [0x52; 32],
+            server_keys: ServerKeyTrust::new(server_key, None),
+            udp,
+            ticket: Arc::new(Mutex::new(Some(ticket))),
+            socket,
+            actions: actions_rx,
+            activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            state: state_tx,
+            shutdown: shutdown_rx,
+            fallback: FallbackConfig {
+                udp_handshake_timeout: Duration::from_millis(500),
+                ..FallbackConfig::default()
+            },
+            proxy: None,
+            keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let client = tokio::spawn(run(config));
+
+        tokio::time::timeout(Duration::from_secs(1), hello_seen.notified())
+            .await
+            .expect("the client sent a HELLO");
+        actions_tx
+            .send(Action::Send {
+                message: encode_send(peer.as_bytes(), &action_payload).expect("encoded send"),
+            })
+            .await
+            .expect("action queue");
+
+        tokio::time::timeout(Duration::from_secs(3), relay_task)
+            .await
+            .expect("the relay task finished")
+            .expect("the relay task did not panic");
+        let ready = state_rx
+            .wait_for(|state| matches!(state, State::Ready { .. }))
+            .await
+            .unwrap();
+        assert!(matches!(*ready, State::Ready { observed: Some(addr), .. } if addr.port() == 2));
+        client.abort();
+    }
+
+    /// A keepalive interval chosen by the node replaces the relay's, and a
+    /// relay that stops answering is still noticed a couple of relay intervals
+    /// after the keepalive that found it.
+    #[tokio::test]
+    async fn a_longer_keepalive_interval_is_used_and_a_silent_relay_is_still_noticed() {
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+        use std::sync::Arc;
+
+        use latchet_proto::identity::NetworkId;
+        use latchet_proto::netmap::{RelayTicket, RelayTicketPayload};
+        use latchet_proto::relay::KeepaliveAck;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use tokio::net::UdpSocket;
+
+        use crate::transport::udp::{Config as SocketConfig, PeerKey, PeerSocket, Sender};
+
+        #[derive(Debug)]
+        struct NullSender;
+        impl Sender for NullSender {
+            fn send(&self, _peer: PeerKey, _datagram: &[u8]) {}
+        }
+
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("relay socket"));
+        let relay_addr = relay.local_addr().expect("relay address");
+        let server = Ed25519KeyPair::from_seed_unchecked(&[0x61; 32]).expect("key pair");
+        let server_key = NodeId::from_slice(server.public_key().as_ref()).expect("node id");
+        let client_keys = Ed25519KeyPair::from_seed_unchecked(&[0x62; 32]).expect("key pair");
+        let node = NodeId::from_slice(client_keys.public_key().as_ref()).expect("node id");
+        let ticket_payload = serde_json::to_vec(&RelayTicketPayload::new(
+            node,
+            NetworkId::from_bytes([0x31; 16]),
+            4_000_000_000,
+        ))
+        .expect("ticket payload");
+        let mut signature = [0u8; 64];
+        let signing_input = latchet_proto::sign::relay_ticket_signing_input(&ticket_payload);
+        signature.copy_from_slice(server.sign(&signing_input).as_ref());
+        let ticket = RelayTicket::from_raw(&ticket_payload, &signature);
+
+        // A relay that announces a one second interval, answers keepalives
+        // while `answering` is set and counts the keepalives it sees.
+        let answering = Arc::new(AtomicBool::new(true));
+        let keepalives = Arc::new(AtomicUsize::new(0));
+        let relay_task = {
+            let relay = relay.clone();
+            let answering = answering.clone();
+            let keepalives = keepalives.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 2048];
+                let observed_addr = EndpointAddr::new(Ipv4Addr::LOCALHOST, 2);
+                loop {
+                    let Ok((len, from)) = relay.recv_from(&mut buffer).await else {
+                        return;
+                    };
+                    let reply = match RelayMessage::decode(&buffer[..len]) {
+                        Ok(RelayMessage::Hello(hello)) => RelayMessage::Challenge(Challenge {
+                            nonce: hello.nonce,
+                            cookie: [0x33; 16],
+                            observed_addr,
+                        }),
+                        Ok(RelayMessage::Auth(auth)) => {
+                            let mut signature = [0; 64];
+                            signature.copy_from_slice(
+                                server
+                                    .sign(&auth_ok_signing_input(
+                                        auth.nonce,
+                                        auth.node,
+                                        server_key,
+                                        observed_addr,
+                                        1,
+                                    ))
+                                    .as_ref(),
+                            );
+                            RelayMessage::AuthOk(AuthOk {
+                                nonce: auth.nonce,
+                                keepalive_secs: 1,
+                                observed_addr,
+                                signature,
+                            })
+                        }
+                        Ok(RelayMessage::Keepalive(nonce)) => {
+                            keepalives.fetch_add(1, Ordering::Relaxed);
+                            if !answering.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            RelayMessage::KeepaliveAck(KeepaliveAck {
+                                nonce,
+                                observed_addr,
+                            })
+                        }
+                        _ => continue,
+                    };
+                    let _ = relay.send_to(&reply.encode().expect("reply"), from).await;
+                }
+            })
+        };
+
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("client socket"));
+        let socket = PeerSocket::new(
+            udp.local_addr().expect("client address"),
+            Arc::new(NullSender),
+            SocketConfig::default(),
+        );
+        let (actions_tx, actions_rx) = mpsc::channel(ACTION_QUEUE);
+        let pump_socket = udp.clone();
+        let pump_actions = actions_tx.clone();
+        let pump = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            loop {
+                let Ok((len, _from)) = pump_socket.recv_from(&mut buffer).await else {
+                    continue;
+                };
+                if let Ok(message) = RelayMessage::decode(&buffer[..len]) {
+                    let _ = pump_actions.try_send(Action::Inbound(message));
+                }
+            }
+        });
+        let (state_tx, mut state_rx) = watch::channel(State::Idle);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let client = tokio::spawn(run(ClientConfig {
+            id: "r1".parse().expect("relay id"),
+            relay_key: *server_key.as_bytes(),
+            addrs: vec![relay_addr],
+            tcp_addrs: Vec::new(),
+            local: *node.as_bytes(),
+            seed: [0x62; 32],
+            server_keys: ServerKeyTrust::new(server_key, None),
+            udp,
+            ticket: Arc::new(Mutex::new(Some(ticket))),
+            socket,
+            actions: actions_rx,
+            activity: Arc::new(AtomicU64::new(0)),
+            state: state_tx,
+            shutdown: shutdown_rx,
+            fallback: FallbackConfig::default(),
+            proxy: None,
+            keepalive_secs: Arc::new(AtomicU64::new(2)),
+        }));
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            state_rx.wait_for(|state| matches!(state, State::Ready { .. })),
+        )
+        .await
+        .expect("the session became ready")
+        .expect("state");
+        // Two keepalives in four and a half seconds, where the relay's own
+        // interval would have asked for four.
+        tokio::time::sleep(Duration::from_millis(4_500)).await;
+        assert_eq!(keepalives.load(Ordering::Relaxed), 2);
+
+        // The relay goes silent: the next keepalive is due at six seconds and
+        // retried at the relay's pace, so the session ends near eight.
+        answering.store(false, Ordering::Relaxed);
+        tokio::time::timeout(
+            Duration::from_millis(4_500),
+            state_rx.wait_for(|state| !matches!(state, State::Ready { .. })),
+        )
+        .await
+        .expect("the silent relay was noticed")
+        .expect("state");
+        assert_eq!(keepalives.load(Ordering::Relaxed), 4);
+        client.abort();
+        pump.abort();
+        relay_task.abort();
+    }
+
+    #[test]
+    fn live_replies_match_one_pending_request_on_the_session() {
+        use crate::transport::udp::{Config, PeerKey, Sender};
+        use latchet_proto::relay::{KeepaliveAck, PeerGone};
+
+        #[derive(Debug)]
+        struct NullSender;
+        impl Sender for NullSender {
+            fn send(&self, _: PeerKey, _: &[u8]) {}
+        }
+
+        let endpoint = "127.0.0.1:1234";
+        let socket = PeerSocket::new(
+            endpoint.parse().unwrap(),
+            Arc::new(NullSender),
+            Config::default(),
+        );
+        let mut replies = PendingReplies {
+            keepalive: Some([1; 16]),
+            ..PendingReplies::default()
+        };
+        let ack = |nonce| {
+            RelayMessage::KeepaliveAck(KeepaliveAck {
+                nonce,
+                observed_addr: EndpointAddr::parse(endpoint).unwrap(),
+            })
+        };
+        assert!(!handle_inbound(&socket, &mut replies, ack([2; 16])));
+        assert!(handle_inbound(&socket, &mut replies, ack([1; 16])));
+        assert!(!handle_inbound(&socket, &mut replies, ack([1; 16])));
+
+        let dst = NodeId::from_bytes([3; 32]);
+        let other = NodeId::from_bytes([4; 32]);
+        let gone = |nonce, dst| RelayMessage::PeerGone(PeerGone { nonce, dst });
+        let send = RelaySend::encode_parts([3; 16], &dst, b"data").unwrap();
+        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
+        replies.sent(&send);
+        assert!(!handle_inbound(&socket, &mut replies, gone([1; 16], dst)));
+        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], other)));
+        assert!(handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
+        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
+    }
+
+    fn queued_send(index: u8, len: usize) -> Action {
+        Action::Send {
+            message: encode_send(&[index; 32], &vec![index; len]).expect("encoded send"),
+        }
+    }
+
+    fn queued_inbound() -> Action {
+        Action::Inbound(RelayMessage::Keepalive([1; 16]))
+    }
+
+    #[test]
+    fn a_batch_stops_at_the_message_limit() {
+        let (queue, mut actions) = mpsc::channel(64);
+        for index in 0..40u8 {
+            queue.try_send(queued_send(index, 8)).expect("queue");
+        }
+        let first = actions.try_recv().expect("first");
+        let batch = drain_outbound(&mut actions, first);
+        assert_eq!(batch.sends.len(), MAX_BATCH_MESSAGES);
+        assert!(batch.inbounds.is_empty());
+        // The rest stays queued for the next wake: batching never blocks the
+        // producer and never grows the buffer past its bound.
+        assert!(actions.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_batch_stops_at_the_byte_limit() {
+        let (queue, mut actions) = mpsc::channel(64);
+        for index in 0..40u8 {
+            queue
+                .try_send(queued_send(index, MAX_PAYLOAD))
+                .expect("queue");
+        }
+        let first = actions.try_recv().expect("first");
+        let batch = drain_outbound(&mut actions, first);
+        // The batch bound counts the encoded message, which is the payload plus
+        // the one-byte type and the 32-byte destination.
+        let message_len = 1 + 32 + MAX_PAYLOAD;
+        assert_eq!(batch.sends.len(), MAX_BATCH_BYTES / MAX_PAYLOAD);
+        assert!(batch.bytes >= MAX_BATCH_BYTES);
+        assert!(batch.bytes < MAX_BATCH_BYTES + message_len);
+    }
+
+    #[test]
+    fn inbound_actions_are_kept_inside_a_batch() {
+        let (queue, mut actions) = mpsc::channel(8);
+        queue.try_send(queued_inbound()).expect("queue");
+        queue.try_send(queued_send(2, 8)).expect("queue");
+        queue.try_send(queued_inbound()).expect("queue");
+        let first = actions.try_recv().expect("first");
+        let batch = drain_outbound(&mut actions, first);
+        assert_eq!(batch.inbounds.len(), 2);
+        assert_eq!(batch.sends.len(), 1);
+        assert_eq!(batch.bytes, latchet_proto::relay::SEND_HEADER_LEN + 8);
+    }
+
+    #[test]
+    fn draining_every_batch_loses_nothing() {
+        let (queue, mut actions) = mpsc::channel(64);
+        for index in 0..40u8 {
+            queue.try_send(queued_send(index, 8)).expect("queue");
+        }
+        let mut taken = 0usize;
+        while let Ok(first) = actions.try_recv() {
+            taken += drain_outbound(&mut actions, first).sends.len();
+        }
+        assert_eq!(taken, 40);
+    }
+
+    #[tokio::test]
+    async fn a_udp_link_sends_every_message_of_a_batch() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind relay");
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind client");
+        let relay_addr = relay.local_addr().expect("relay address");
+        let mut link = Link::udp(Arc::new(client), relay_addr);
+        let messages = vec![
+            RelaySend::encode_parts([1; 16], &NodeId::from_bytes([1; 32]), b"first")
+                .expect("encode first"),
+            RelaySend::encode_parts([1; 16], &NodeId::from_bytes([2; 32]), b"second")
+                .expect("encode second"),
+        ];
+        link.send_batch_encoded(&messages)
+            .await
+            .expect("send batch");
+        let mut buffer = vec![0u8; 2048];
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(1), relay.recv_from(&mut buffer))
+                    .await
+                    .expect("receive in time")
+                    .expect("receive");
+            seen.push(RelayMessage::decode(&buffer[..len]).expect("decode"));
+        }
+        assert!(matches!(seen[0], RelayMessage::Send(ref send) if send.payload == b"first"));
+        assert!(matches!(seen[1], RelayMessage::Send(ref send) if send.payload == b"second"));
+    }
+
+    #[cfg(feature = "transport-probe")]
+    #[tokio::test]
+    async fn tcp_only_probe_skips_udp_and_uses_tcp_fallback_without_probing_udp() {
+        use crate::transport::udp::{Config as SocketConfig, PeerKey, PeerSocket, Sender};
+
+        #[derive(Debug)]
+        struct NullSender;
+        impl Sender for NullSender {
+            fn send(&self, _peer: PeerKey, _datagram: &[u8]) {}
+        }
+
+        let relay_key = [0x61; 32];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("tcp bind");
+        let tcp_addr = listener.local_addr().expect("tcp addr");
+        let udp_socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("udp bind");
+        let udp_addr = udp_socket.local_addr().expect("udp addr");
+        let udp_saw_packet = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let udp_seen_flag = Arc::clone(&udp_saw_packet);
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if tokio::time::timeout(Duration::from_millis(400), udp_socket.recv_from(&mut buf))
+                .await
+                .is_ok()
+            {
+                udp_seen_flag.store(true, Ordering::Release);
+            }
+        });
+
+        let client_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("client udp"));
+        let socket = PeerSocket::new(
+            client_udp.local_addr().expect("client addr"),
+            Arc::new(NullSender),
+            SocketConfig::default(),
+        );
+        let (actions_tx, actions_rx) = mpsc::channel(ACTION_QUEUE);
+        let (state_tx, state_rx) = watch::channel(State::Idle);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let tcp_seen = Arc::new(tokio::sync::Notify::new());
+        let tcp_seen_notify = Arc::clone(&tcp_seen);
+        let tcp_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tcp_seen_notify.notify_one();
+            }
+        });
+        let server_key = NodeId::from_bytes([0x62; 32]);
+        let client = tokio::spawn(run_with_probe(
+            ClientConfig {
+                id: "r1".parse().expect("relay id"),
+                relay_key,
+                addrs: vec![udp_addr],
+                tcp_addrs: vec![tcp_addr],
+                local: [0x63; 32],
+                seed: [0x64; 32],
+                server_keys: ServerKeyTrust::new(server_key, None),
+                udp: client_udp,
+                ticket: Arc::new(Mutex::new(None)),
+                socket,
+                actions: actions_rx,
+                activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                state: state_tx,
+                shutdown: shutdown_rx,
+                fallback: FallbackConfig {
+                    udp_handshake_timeout: Duration::from_millis(100),
+                    handshake_backoff: Duration::from_millis(50),
+                    tcp_connect_timeout: Duration::from_secs(2),
+                    retry_udp_after: Duration::from_secs(60),
+                },
+                proxy: None,
+                keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            },
+            ProbeRelayTransport::TcpOnly,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), tcp_seen.notified())
+            .await
+            .expect("tcp_only probe connects over TCP directly");
+        let _ = udp_task.await;
+        assert!(
+            !udp_saw_packet.load(Ordering::Acquire),
+            "tcp_only probe must not send UDP HELLO probes"
+        );
+        let _ = shutdown_tx.send(true);
+        drop(actions_tx);
+        let _ = state_rx.borrow();
+        let _ = client.await;
+        let _ = tcp_task.await;
+    }
+}

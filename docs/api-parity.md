@@ -1,0 +1,90 @@
+# SDK and CLI features
+
+Use this table when choosing an interface. See the [Rust](reference/api-rust.md),
+[Python](reference/api-python.md), [Node.js](reference/api-node.md),
+[Go](reference/api-go.md), [Kotlin](reference/api-kotlin.md), and
+[Swift](reference/api-swift.md) references for call signatures, or the
+[CLI reference](reference/cli.md) for daemon commands. [What is stable](stability.md)
+says which of these interfaces are stable.
+
+| Feature | Rust | Python | Node.js | Go and C ABI | Kotlin | Swift | CLI |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Publish or reach a member over TCP | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
+| UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Publish a UDP port |
+| TCP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| UDP through a router | Yes | Yes | Yes | No | No | No | Through the SOCKS5 proxy |
+| Serve as a router | Yes | No | No | No | No | No | Yes |
+| Switch the router role while running | Yes, `set_router` | No | No | No | No | No | Yes, `latchet set router` |
+| Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
+| Mint a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
+| Stream connection events | Yes | Yes | Yes | No | Yes, polled from the node status | Yes, polled from the node status | Yes |
+| Several ports in one command | No | No | No | No | No | No | Yes |
+| Unix socket forwards | No | No | No | No | No | No | Yes, except on Windows |
+| PROXY protocol headers | No | No | No | No | No | No | Yes |
+| Daemon, TUN mode and doctor | No | No | No | No | No | No | Yes |
+| Local proxy for browsers and proxy apps | No | No | No | No | No | No | Yes, `latchet set local-proxy on` |
+
+## Names
+
+The SDKs use the same words for the same things. Each language writes them in
+its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `DialVia` in Go.
+
+| What it does | Rust | Python | Node.js | Go | Kotlin | Swift | C ABI |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Join a network | `Node::builder()...build()` | `up()` | `up()` | `Up()` | `Latchet.up()` | `Latchet.up()` | `latchet_up` |
+| Stop the node | `shutdown` | `shutdown` | `shutdown` | `Close`, `Shutdown` | `close`, `shutdown` | `shutdown`, `close` | `latchet_shutdown`, `latchet_node_free` |
+| Publish a TCP port | `listen` | `listen` | `listen` | `Listen` | `listen` | `listen` | `latchet_listen` |
+| Reach a member over TCP | `dial` | `dial` | `dial` | `Dial` | `dial` | `dial` | `latchet_dial` |
+| Reach a target through a router | `dial_via` | `dial_via` | `dialVia` | `DialVia` | `dialVia` | `dialVia` | `latchet_dial_via` |
+| Publish a local service | `expose` | `expose` | `expose` | `Expose` | `expose` | `expose` | `latchet_expose` |
+| Forward a local port | `forward` | `forward` | `forward` | `Forward` | `forward` | `forward` | `latchet_forward` |
+| Start the loopback proxy | `proxy` | `proxy`, `socks5_proxy` | `proxy` | `Proxy`, `ProxyURLs` | `proxy` | `proxy` | `latchet_proxy` |
+| Publish a UDP port | `bind_udp` | `bind_udp` | `bindUdp` | `BindUDP` | `bindUdp` | `bindUdp` | `latchet_bind_udp` |
+| Open a UDP association | `dial_udp` | `dial_udp` | `dialUdp` | `DialUDP` | `dialUdp` | `dialUdp` | `latchet_dial_udp` |
+| UDP through a router | `dial_udp_via` | `dial_udp_via` | `dialUdpVia` | not available | not available | not available | not available |
+| Wait until the peer has the data | `wait_closed` | `wait_closed` | `waitClosed` | `WaitClosed` | `waitClosed` | `waitClosed` | `latchet_stream_wait_closed` |
+| Who is behind a local address | `whois` | `whois` | `whois` | `Whois` | `whois` | `whois` | `latchet_whois` |
+| Node snapshot | `status` | `status` | `status` | `Status` | `status` | `status` | `latchet_status_json` |
+| Visible members | `peers` | `peers` | `peers` | `Peers` | `peers` | `peers` | in `latchet_status_json` |
+| Routes this node may use | `routes` | `routes` | `routes` | not available | not available | not available | not available |
+| Mint a child join key | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
+| Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
+| Event stream | `events` | `events` | `events` | not available | `events` | `events`, polled from the node status | not available |
+
+The options that start a node also share their names: the join key (`join_token`
+in Rust and C, `join` in Python and Node.js, `JoinToken` in Go, `joinKey` in Kotlin and Swift), `name`,
+`state_dir`, `ephemeral` and the shutdown timeout.
+
+## Behaviour that is the same everywhere
+
+**Where the key lives.** Pass a state directory to keep the node's key and
+identity across restarts, or choose ephemeral mode to keep the key in memory.
+The C ABI and the Rust, Python, Node.js, Go, and Kotlin SDKs refuse to start
+with `invalid_argument` when given neither or both. The Swift SDK also refuses
+both, and supplies a default state directory (`Application Support/Latchet` on
+Apple platforms, `$XDG_DATA_HOME/latchet` on Linux) when given neither before
+calling the C ABI.
+
+**Shutdown.** The node runs its own shutdown. If the caller stops waiting (a
+cancelled future in Rust, Python or Node.js, a timeout in C), the shutdown
+carries on. Calling shutdown again waits for that same shutdown and returns
+success only once the node has stopped.
+
+**Events.** The event stream is bounded. A receiver that falls behind loses the
+oldest events and receives `NodeEvent::Lagged` (Rust) or a `lagged` event with
+the missed count (Python and Node.js); read node status to catch up.
+
+**UDP size.** Maximum payload is 65,507 bytes; larger payloads fail with
+`frame_too_large`.
+
+**Errors.** Every failure returns a stable `code`, a `message`, and a `hint`.
+Branch on `code`; see [Handling errors](reference/error-codes.md).
+
+**Power modes.** Rust, Kotlin, Swift, Go, and the C ABI support `foreground`,
+`background`, and `silent` power modes. `silent` pauses the control connection,
+closes active sessions, and stops all network traffic until switched back to
+`foreground` or `background`.
+
+**Dial timeout.** A dial waits at most 10 seconds before failing with `timeout`
+or `peer_unreachable`; use a caller deadline (such as a Go context) to time out
+sooner.

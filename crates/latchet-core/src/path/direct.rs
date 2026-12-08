@@ -1,0 +1,3067 @@
+//! The direct path state machine: candidate probing, verification and selection.
+//!
+//! The path layer owns the one UDP socket and decides which datagrams are path
+//! control messages; this module holds the state that turns those messages into
+//! a selected path per peer. It never performs I/O: every datagram it wants to
+//! send is returned to the caller as an Outbound value. That keeps the whole
+//! handshake drivable by a deterministic loopback link in tests and by the real
+//! socket in the runtime, with the same code.
+//!
+//! Per peer the state machine keeps a candidate list (from the network map and
+//! from CALLME messages), a per-candidate status and smoothed RTT, and the
+//! currently selected direct path. A candidate becomes verified when a matching
+//! PONG arrives; only verified candidates that also received traffic recently
+//! are selectable. A selected path that goes silent falls back to the relay
+//! while probing continues, which is what makes a connection survive a NAT
+//! rebinding or a temporary outage.
+//!
+//! All decisions use the monotonic Instant passed in by the caller so that time
+//! is explicit and testable. The only wall clock read is the UNIX timestamp
+//! that PING and CALLME messages carry on the wire.
+//!
+//! Wire formats, validation order and the normative intervals are defined in
+//! the path layer specification; this module implements exactly that ordering
+//! so that a message from an unknown or unauthenticated source is dropped
+//! before any signature work happens.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use latchet_proto::identity::NodeId;
+use latchet_proto::ip::EndpointAddr;
+use latchet_proto::limits::MAX_PATH_CANDIDATES;
+use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathKind, RelayId};
+use latchet_proto::path::{classify, Callme, Candidate, DatagramClass, Ping, Pong, TX_ID_LEN};
+use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use tracing::debug;
+
+/// Largest number of candidate addresses tracked for one node.
+///
+/// The protocol bounds this for our own published set and for a peer's set in
+/// the network map; the same bound is enforced for candidates learned from
+/// CALLME messages.
+pub const MAX_CANDIDATES: usize = MAX_PATH_CANDIDATES;
+
+/// How often a candidate is probed while the peer has an active connection.
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a freshly opened connection counts as carrying a flow in the
+/// economy mode, before the first stream had a chance to open.
+pub const FLOW_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a selected direct path may stay silent before the relay is used.
+pub const DIRECT_DEAD_AFTER: Duration = Duration::from_secs(6);
+
+/// How long QUIC traffic may keep leaving on a selected direct path without
+/// any QUIC datagram arriving on it before the path is treated as stalled.
+///
+/// Small PING/PONG probes can keep answering across an MTU black hole or a
+/// one-way NAT mapping where larger QUIC packets or unverified reverse flows
+/// are dropped; waiting only on PONG liveness would pin the peer to the
+/// broken path forever.
+pub const DIRECT_QUIC_BLACKHOLE_AFTER: Duration = Duration::from_secs(3);
+
+/// How long a candidate that answered PING/PONG while dropping QUIC traffic is
+/// skipped by path selection. Cleared early on a network change or if a QUIC
+/// datagram actually arrives from that candidate.
+pub const DIRECT_BLACKHOLE_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Shortest gap between two reads of a peer's authenticated QUIC progress.
+///
+/// Direct QUIC traffic only counts as liveness once the QUIC engine has
+/// decrypted something from the peer, and the engine runs on its own tasks,
+/// so the path layer compares its counters over windows. A window must be
+/// longer than the engine's processing lag, and short enough that a few
+/// windows fit in [`DIRECT_QUIC_BLACKHOLE_AFTER`].
+pub const AUTH_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Largest accepted difference between a message timestamp and the local clock.
+pub const TIMESTAMP_WINDOW_SECS: u64 = 60;
+
+/// How long a PING may be answered by its PONG, in seconds.
+pub const PONG_WINDOW_SECS: u64 = 60;
+
+const PING_REPLAY_GLOBAL: usize = 4096;
+const PING_REPLAY_PER_PEER: usize = 64;
+
+/// A competing direct path must be faster than this percentage of the current
+/// one before it is selected. This is the anti-flapping hysteresis.
+pub const SWITCH_HYSTERESIS_PERCENT: u64 = 80;
+
+/// CALLME cadence while a connection has just been established or has just
+/// fallen back to the relay.
+pub const CALLME_FAST_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long the fast CALLME cadence lasts after probing starts or restarts.
+pub const CALLME_FAST_PERIOD: Duration = Duration::from_secs(60);
+
+/// CALLME cadence after the fast period, while the connection is idle.
+pub const CALLME_SLOW_INTERVAL: Duration = Duration::from_secs(30);
+
+/// A CALLME only re-probes candidates whose last probe is older than this.
+pub const CALLME_REPROBE_AFTER: Duration = Duration::from_secs(1);
+
+/// How long after a network change small packets to a peer also travel
+/// through the relay.
+///
+/// Right after a change neither the old direct path nor a new one is known to
+/// work, and the relay session may be re-authenticating. Sending small packets
+/// both ways for this long means whichever path works first carries them; QUIC
+/// discards the duplicate by packet number.
+pub const DUAL_SEND_WINDOW: Duration = Duration::from_secs(2);
+
+/// How long a selected direct path may stay silent once there is a reason to
+/// doubt it (a network change, or the peer reaching us from somewhere new).
+///
+/// The doubt comes with a PING on that path, so a working path answers well
+/// inside this window; one that does not is abandoned without waiting for the
+/// full dead-path window.
+pub const SUSPECT_WINDOW: Duration = Duration::from_secs(1);
+
+/// Consecutive unanswered probes before a candidate is backed off.
+const PROBE_FAILURES_BEFORE_BACKOFF: u32 = 4;
+
+/// First probe backoff; it doubles for every further failure.
+const PROBE_BACKOFF_BASE: Duration = Duration::from_secs(5);
+
+/// Largest probe backoff. A CALLME from the peer still probes immediately.
+const PROBE_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Number of doublings before the backoff is capped.
+const PROBE_BACKOFF_STEPS: u32 = 3;
+
+/// Inbound path messages accepted per source address, per second.
+const INBOUND_PER_SOURCE_RATE: f64 = 100.0;
+/// Burst of the per source address bucket.
+const INBOUND_PER_SOURCE_BURST: f64 = 200.0;
+/// Largest number of source addresses whose bucket is remembered.
+///
+/// A per-source limiter that can grow without bound is itself a resource an
+/// attacker controls, so the table has a fixed capacity and forgets the oldest
+/// source when it is full. A forgotten source starts again at full burst, which
+/// only ever lets one source send more, never fewer.
+const MAX_RATE_SOURCES: usize = 256;
+/// PING answers sent to one peer, per second.
+const PING_REPLY_RATE: f64 = 50.0;
+/// Burst of the PING answer bucket.
+const PING_REPLY_BURST: f64 = 50.0;
+/// PONGs accepted per peer and candidate address, per second.
+const PONG_ACCEPT_RATE: f64 = 10.0;
+/// Burst of the PONG acceptance bucket.
+const PONG_ACCEPT_BURST: f64 = 20.0;
+/// CALLMEs accepted per peer, per second.
+const CALLME_ACCEPT_RATE: f64 = 1.0;
+/// Burst of the CALLME acceptance bucket.
+const CALLME_ACCEPT_BURST: f64 = 2.0;
+/// Outbound PINGs per peer and candidate address, per second.
+const PING_OUT_RATE: f64 = 1.0;
+/// Burst of the per candidate outbound PING bucket.
+const PING_OUT_BURST: f64 = 2.0;
+/// Outbound PINGs to all peers, per second.
+const PING_OUT_GLOBAL_RATE: f64 = 20.0;
+/// Burst of the global outbound PING bucket.
+const PING_OUT_GLOBAL_BURST: f64 = 40.0;
+/// Outbound CALLMEs to one peer: one every five seconds.
+const CALLME_OUT_RATE: f64 = 0.2;
+/// Burst of the outbound CALLME bucket.
+const CALLME_OUT_BURST: f64 = 2.0;
+
+/// How many reflexive addresses learned from PONGs are remembered.
+///
+/// Reflexive addresses are the fastest to go stale when a NAT rebinds, so only
+/// a small, recent set is kept instead of letting old observations crowd out
+/// the addresses the path layer reports.
+const MAX_LEARNED_REFLEXIVE: usize = 8;
+
+/// Where an outbound path control message must be sent.
+///
+/// The path layer turns these into socket writes. A path message never carries
+/// application data, so this type stays small and cloneable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outbound {
+    /// Send straight to one UDP address (a PING, or the answer to a direct PING).
+    Direct {
+        /// Destination address.
+        to: EndpointAddr,
+        /// Encoded path message.
+        datagram: Vec<u8>,
+    },
+    /// Send through the relay session for one peer (a CALLME, or the answer to
+    /// a relayed PING).
+    Relay {
+        /// Destination node.
+        to: NodeId,
+        /// Encoded path message.
+        datagram: Vec<u8>,
+    },
+}
+
+/// How an outbound QUIC datagram should leave for one peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatagramTarget {
+    /// Send straight to the peer's verified address.
+    Direct(EndpointAddr),
+    /// Send through the named relay; the path layer picks UDP or its TCP
+    /// fallback for that relay.
+    Relay(RelayId),
+}
+
+/// Counters for diagnostics and tests.
+///
+/// They are cumulative for the lifetime of the state machine and deliberately
+/// count drops by reason instead of logging payloads: a path message must never
+/// end up in a log.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// PINGs sent.
+    pub pings_sent: u64,
+    /// PONGs sent in answer to a PING.
+    pub pongs_sent: u64,
+    /// PONGs accepted, which verified a candidate.
+    pub pongs_accepted: u64,
+    /// CALLMEs sent.
+    pub callmes_sent: u64,
+    /// CALLMEs accepted.
+    pub callmes_accepted: u64,
+    /// Direct QUIC datagrams attributed to a verified address.
+    pub direct_packets: u64,
+    /// Candidate addresses learned from the source of a valid PING.
+    pub learned_candidates: u64,
+    /// Messages dropped because their framing was invalid.
+    pub dropped_framing: u64,
+    /// Messages dropped by a rate limit.
+    pub dropped_rate_limited: u64,
+    /// Messages dropped because the sender is not in the network map.
+    pub dropped_not_in_map: u64,
+    /// Messages dropped because they were not addressed to this node.
+    pub dropped_not_for_us: u64,
+    /// Messages dropped because their timestamp was outside the window.
+    pub dropped_stale_timestamp: u64,
+    /// Messages dropped because their signature did not verify.
+    pub dropped_bad_signature: u64,
+    /// Messages dropped for any other reason (unknown transaction, unexpected
+    /// path, and so on).
+    pub dropped_unexpected: u64,
+    /// PINGs dropped because the transaction was already answered or the replay quota was full.
+    pub dropped_replayed_ping: u64,
+    /// PONG observations dropped because no relay had observed this node from
+    /// an address of the same family.
+    pub dropped_unconfirmed_reflexive: u64,
+    /// Peers the periodic step visited, summed over every step.
+    pub tick_visits: u64,
+}
+
+/// Fixed rate for one token bucket with continuous refill.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    capacity: f64,
+    refill_per_sec: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn new(capacity: f64, refill_per_sec: f64, now: Instant) -> Self {
+        Self {
+            capacity,
+            refill_per_sec,
+            tokens: capacity,
+            last: now,
+        }
+    }
+
+    /// Takes one token even when the bucket is empty.
+    ///
+    /// Only a probe that answers a message the peer just sent uses this: the
+    /// peer's own inbound limits and the global outbound bucket already bound
+    /// how many such answers can leave, and a lost first probe would otherwise
+    /// delay verification by a whole refill interval.
+    fn take_reactive(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last = now;
+        }
+        self.tokens = (self.tokens - 1.0).max(0.0);
+    }
+
+    /// Takes one token if one is available.
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// One source address in the bounded inbound limiter.
+#[derive(Debug, Clone, Copy)]
+struct SourceEntry {
+    bucket: Bucket,
+    generation: u64,
+}
+
+/// Bounded token-bucket table keyed by source address.
+#[derive(Debug)]
+struct SourceLimiter {
+    entries: HashMap<EndpointAddr, SourceEntry>,
+    order: VecDeque<(u64, EndpointAddr)>,
+    next_generation: u64,
+}
+
+impl SourceLimiter {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_generation: 0,
+        }
+    }
+
+    fn allow(&mut self, now: Instant, source: EndpointAddr) -> bool {
+        if !self.entries.contains_key(&source) {
+            while self.entries.len() >= MAX_RATE_SOURCES {
+                let Some((generation, oldest)) = self.order.pop_front() else {
+                    break;
+                };
+                if self
+                    .entries
+                    .get(&oldest)
+                    .is_some_and(|entry| entry.generation == generation)
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+            self.next_generation += 1;
+            self.entries.insert(
+                source,
+                SourceEntry {
+                    bucket: Bucket::new(INBOUND_PER_SOURCE_BURST, INBOUND_PER_SOURCE_RATE, now),
+                    generation: self.next_generation,
+                },
+            );
+            self.order.push_back((self.next_generation, source));
+        }
+        self.entries
+            .get_mut(&source)
+            .is_some_and(|entry| entry.bucket.allow(now))
+    }
+}
+
+/// State of one candidate address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateStatus {
+    /// Never probed.
+    Unknown,
+    /// A probe is outstanding and no answer has ever arrived.
+    Probing,
+    /// A PONG verified the address.
+    Verified,
+    /// Verified once, but nothing arrived on it for the dead-path window.
+    Stale,
+    /// Repeated probes went unanswered; probing backs off.
+    Failed,
+}
+
+/// One PING that may still be answered.
+#[derive(Debug, Clone, Copy)]
+struct PendingProbe {
+    tx_id: [u8; TX_ID_LEN],
+    addr: EndpointAddr,
+    sent_at: Instant,
+}
+
+/// One candidate address of one peer.
+#[derive(Debug)]
+struct CandidateState {
+    addr: EndpointAddr,
+    #[allow(dead_code)]
+    kind: EndpointKind,
+    status: CandidateStatus,
+    /// Smoothed round trip time in milliseconds, once measured.
+    srtt_ms: Option<u32>,
+    last_probe: Option<Instant>,
+    last_rx: Option<Instant>,
+    /// When a PONG last arrived on this candidate.
+    last_pong_rx: Option<Instant>,
+    /// When QUIC traffic from this candidate last counted as liveness: on
+    /// arrival while the address is trusted, otherwise once a later window
+    /// showed the QUIC engine authenticated it.
+    last_quic_rx: Option<Instant>,
+    /// When a QUIC datagram last arrived from this address, before decryption.
+    quic_seen_at: Option<Instant>,
+    /// The last arrival from this address in a window whose progress the QUIC
+    /// engine confirmed.
+    quic_confirmed_at: Option<Instant>,
+    /// Set when a window showed arrivals from this address but no
+    /// authenticated progress they could explain: someone may be forging the
+    /// peer's address. Until a window confirms the address again, its
+    /// arrivals are only marks, never liveness.
+    quic_unproven: bool,
+    /// A QUIC datagram arrived from this address since the last progress read.
+    quic_seen_window: bool,
+    /// A QUIC datagram arrived from this address in the window before that.
+    quic_seen_prev: bool,
+    /// When a full-MTU QUIC datagram last arrived from this address, before
+    /// decryption.
+    full_quic_seen_at: Option<Instant>,
+    /// When a PONG last verified the address.
+    verified_at: Option<Instant>,
+    /// The source address this peer reported seeing us from in a verified PONG.
+    ///
+    /// Kept per peer so a reverse direct PING from this peer can be accepted
+    /// even when no relay observed us on this address family or NAT layer,
+    /// without publishing an unconfirmed reflexive address to other peers.
+    observed_by_peer: Option<EndpointAddr>,
+    /// Until then, selection skips this candidate because PING/PONG answered
+    /// while QUIC traffic made no progress on it.
+    blackholed_until: Option<Instant>,
+    /// True once the peer has directly proved it can reach and recognize our
+    /// path on this candidate with a signed direct PING. Unauthenticated
+    /// traffic from the address never sets it.
+    peer_confirmed: bool,
+    failures: u32,
+    backoff_until: Option<Instant>,
+    probe_bucket: Bucket,
+    pong_bucket: Bucket,
+}
+
+impl CandidateState {
+    fn new(addr: EndpointAddr, kind: EndpointKind, now: Instant) -> Self {
+        Self {
+            addr,
+            kind,
+            status: CandidateStatus::Unknown,
+            srtt_ms: None,
+            last_probe: None,
+            last_rx: None,
+            last_pong_rx: None,
+            last_quic_rx: None,
+            quic_seen_at: None,
+            quic_confirmed_at: None,
+            quic_unproven: false,
+            quic_seen_window: false,
+            quic_seen_prev: false,
+            full_quic_seen_at: None,
+            verified_at: None,
+            observed_by_peer: None,
+            blackholed_until: None,
+            peer_confirmed: false,
+            failures: 0,
+            backoff_until: None,
+            probe_bucket: Bucket::new(PING_OUT_BURST, PING_OUT_RATE, now),
+            pong_bucket: Bucket::new(PONG_ACCEPT_BURST, PONG_ACCEPT_RATE, now),
+        }
+    }
+}
+
+/// What the network map says about one peer.
+#[derive(Debug, Clone)]
+struct MapPeer {
+    endpoints: Vec<Endpoint>,
+    home_relay: Option<RelayId>,
+}
+
+/// Rate limiters for messages a peer sends to us.
+#[derive(Debug, Clone, Copy)]
+struct ReplyBuckets {
+    ping_reply: Bucket,
+    callme_accept: Bucket,
+}
+
+impl ReplyBuckets {
+    fn new(now: Instant) -> Self {
+        Self {
+            ping_reply: Bucket::new(PING_REPLY_BURST, PING_REPLY_RATE, now),
+            callme_accept: Bucket::new(CALLME_ACCEPT_BURST, CALLME_ACCEPT_RATE, now),
+        }
+    }
+}
+
+/// Per peer direct path state.
+#[derive(Debug)]
+struct PeerState {
+    key: NodeId,
+    home_relay: Option<RelayId>,
+    candidates: Vec<CandidateState>,
+    pending: Vec<PendingProbe>,
+    selected: Option<EndpointAddr>,
+    active: bool,
+    /// The connection carries open streams or recent datagrams. Only read in
+    /// the economy mode.
+    flowing: bool,
+    /// When the connection opened, for the flow grace period.
+    active_since: Option<Instant>,
+    probing_since: Option<Instant>,
+    next_callme: Option<Instant>,
+    callme_bucket: Bucket,
+    /// Set when the selected path is in doubt; it is abandoned unless
+    /// something arrives on it within the suspect window.
+    suspect_since: Option<Instant>,
+    /// Until then, small packets to this peer also go through the relay.
+    dual_until: Option<Instant>,
+    /// Direct QUIC datagrams sent to the selected path; checked on the 1s tick
+    /// so the send hot path does not need to read the clock.
+    direct_quic_tx: u64,
+    /// Value of `direct_quic_tx` observed on the last tick.
+    direct_quic_tx_seen: u64,
+    /// First tick that saw direct QUIC sends with no inbound QUIC packet since.
+    direct_quic_first_tx: Option<Instant>,
+    /// Second tick that saw further direct QUIC sends without inbound QUIC;
+    /// requiring a second send tick avoids treating a lone trailing delayed
+    /// ACK before an idle period as a black hole.
+    direct_quic_second_tx: Option<Instant>,
+    /// The last two reads of the peer's authenticated QUIC progress.
+    auth: Option<AuthWindow>,
+    /// When a read of the progress was last decided on, with or without a
+    /// live connection.
+    auth_read_at: Option<Instant>,
+}
+
+/// Two consecutive reads of a peer's authenticated QUIC progress.
+///
+/// The QUIC engine counts frames only after a packet decrypted, so a rising
+/// frame count proves the peer sent something. It cannot say which way the
+/// packet came. Every counted frame takes at least one byte of its datagram,
+/// so the datagrams that reached the engine for this peer by another way
+/// during a window, or during the window before (the engine may still have
+/// been working through those), explain at most as many frames as they had
+/// bytes. A window confirms a direct address when the frames rose by more
+/// than that, and contradicts the arrivals of the window before when the
+/// frames of both windows together did not.
+#[derive(Debug, Clone, Copy)]
+struct AuthWindow {
+    /// Frames the QUIC engine has authenticated from the peer so far.
+    frames: u64,
+    /// Bytes handed to the engine for this peer not from a verified direct
+    /// address (the relay, mostly).
+    indirect: u64,
+    /// When this read was taken.
+    at: Instant,
+    /// `frames`, `indirect` and the time of the read before it.
+    prev: Option<(u64, u64, Instant)>,
+}
+
+impl PeerState {
+    fn new(key: NodeId, now: Instant) -> Self {
+        Self {
+            key,
+            home_relay: None,
+            candidates: Vec::new(),
+            pending: Vec::new(),
+            selected: None,
+            active: false,
+            flowing: false,
+            active_since: None,
+            probing_since: None,
+            next_callme: None,
+            callme_bucket: Bucket::new(CALLME_OUT_BURST, CALLME_OUT_RATE, now),
+            suspect_since: None,
+            dual_until: None,
+            direct_quic_tx: 0,
+            direct_quic_tx_seen: 0,
+            direct_quic_first_tx: None,
+            direct_quic_second_tx: None,
+            auth: None,
+            auth_read_at: None,
+        }
+    }
+}
+
+/// Remembers answered PING transactions so a replay is not answered twice.
+struct PingReplay {
+    seen: HashMap<NodeId, HashSet<[u8; TX_ID_LEN]>>,
+    expirations: BinaryHeap<Reverse<(Instant, NodeId, [u8; TX_ID_LEN])>>,
+}
+
+impl PingReplay {
+    fn new() -> Self {
+        Self {
+            seen: HashMap::new(),
+            expirations: BinaryHeap::new(),
+        }
+    }
+
+    fn accept(
+        &mut self,
+        now: Instant,
+        expires_at: Instant,
+        from: NodeId,
+        tx_id: [u8; TX_ID_LEN],
+    ) -> bool {
+        while let Some(&Reverse((expiry, peer, tx))) = self.expirations.peek() {
+            if expiry > now {
+                break;
+            }
+            self.expirations.pop();
+            let transactions = self.seen.get_mut(&peer).expect("expiry has a replay entry");
+            transactions.remove(&tx);
+            if transactions.is_empty() {
+                self.seen.remove(&peer);
+            }
+        }
+        // Evicting a live entry would let that transaction be replayed.
+        if self.expirations.len() >= PING_REPLAY_GLOBAL {
+            return false;
+        }
+        let peer = self.seen.entry(from).or_default();
+        if peer.len() >= PING_REPLAY_PER_PEER || !peer.insert(tx_id) {
+            return false;
+        }
+        self.expirations.push(Reverse((expires_at, from, tx_id)));
+        true
+    }
+}
+
+/// The direct path state machine of one node.
+pub struct DirectPath {
+    local: NodeId,
+    key_pair: Ed25519KeyPair,
+    /// Peers of the currently applied network map.
+    map: HashMap<NodeId, MapPeer>,
+    /// Peers whose candidates or verified paths are tracked.
+    peers: HashMap<NodeId, PeerState>,
+    /// The tracked peers the periodic step has work for: connected, waiting
+    /// for a probe answer, or holding a direct path that has to be watched.
+    /// Every other peer only keeps its candidates, so the step and the send
+    /// lock it holds cost nothing for the peers a node once talked to.
+    busy: HashSet<NodeId>,
+    /// Rate limiters for peers that sent us path messages.
+    reply: HashMap<NodeId, ReplyBuckets>,
+    /// Candidate addresses reported by the path layer (interfaces, relays,
+    /// configured addresses).
+    local_base: Vec<Endpoint>,
+    /// Temporary/privacy global IPv6 interface addresses reported by the OS.
+    temporary_v6: HashSet<Ipv6Addr>,
+    /// Reflexive addresses learned from PONGs, most recent first.
+    learned_reflexive: Vec<(EndpointAddr, Instant)>,
+    /// The published candidate set, deduplicated and capped.
+    local_candidates: Vec<Endpoint>,
+    local_changed: bool,
+    source_limiter: SourceLimiter,
+    outbound_pings: Bucket,
+    /// Outbound PINGs sent in answer to a peer, separate from background probes.
+    reactive_pings: Bucket,
+    /// Verified address to peer, for attributing inbound direct datagrams.
+    addr_index: HashMap<EndpointAddr, NodeId>,
+    /// Answered PING transactions, for replay protection.
+    ping_replay: PingReplay,
+    /// Address families relays observed for this node. A PONG may only publish
+    /// a reflexive candidate whose IP matches one of them.
+    observed_ips: BTreeSet<IpAddr>,
+    /// When the host's network last changed. Probes and verifications from
+    /// before it belong to the previous network.
+    network_epoch: Option<Instant>,
+    /// Economy mode: connected peers without a flow are not probed and get no
+    /// CALLME, so an idle node sends nothing on their behalf.
+    economy: bool,
+    #[cfg(feature = "transport-probe")]
+    disabled: bool,
+    stats: Stats,
+}
+
+impl std::fmt::Debug for DirectPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectPath")
+            .field("local", &self.local.short())
+            .field("known_peers", &self.map.len())
+            .field("tracked_peers", &self.peers.len())
+            .field("local_candidates", &self.local_candidates.len())
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl DirectPath {
+    /// Creates the state machine for one node.
+    ///
+    /// The seed is the node's ed25519 seed; it is only ever used to sign path
+    /// messages and is never logged or included in an error.
+    pub fn new(local: NodeId, seed: [u8; 32]) -> Self {
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(seed.as_slice())
+            .expect("a 32 byte seed is always a valid ed25519 key");
+        let now = Instant::now();
+        Self {
+            local,
+            key_pair,
+            map: HashMap::new(),
+            peers: HashMap::new(),
+            busy: HashSet::new(),
+            reply: HashMap::new(),
+            local_base: Vec::new(),
+            temporary_v6: HashSet::new(),
+            learned_reflexive: Vec::new(),
+            local_candidates: Vec::new(),
+            local_changed: false,
+            source_limiter: SourceLimiter::new(),
+            outbound_pings: Bucket::new(PING_OUT_GLOBAL_BURST, PING_OUT_GLOBAL_RATE, now),
+            reactive_pings: Bucket::new(PING_OUT_GLOBAL_BURST, PING_OUT_GLOBAL_RATE, now),
+            addr_index: HashMap::new(),
+            ping_replay: PingReplay::new(),
+            observed_ips: BTreeSet::new(),
+            network_epoch: None,
+            economy: false,
+            #[cfg(feature = "transport-probe")]
+            disabled: false,
+            stats: Stats::default(),
+        }
+    }
+
+    /// Disables direct path probing and selection for relay-only probe measurements.
+    #[cfg(feature = "transport-probe")]
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+        if disabled {
+            self.pause();
+        }
+    }
+
+    /// Turns the economy mode on or off.
+    ///
+    /// In the economy mode a connected peer is probed only while its
+    /// connection carries a flow (see [`DirectPath::set_flowing`]). Turning it
+    /// off restores the default at the next tick.
+    pub fn set_economy(&mut self, economy: bool) {
+        self.economy = economy;
+    }
+
+    /// True when the economy mode is on.
+    pub fn economy(&self) -> bool {
+        self.economy
+    }
+
+    /// Records whether a connected peer's connection carries a flow.
+    ///
+    /// A peer whose flow starts is probed at once, so the direct path is back
+    /// within one round trip. A connection keeps counting as flowing for the
+    /// grace period after it opened.
+    pub fn set_flowing(&mut self, now: Instant, peer: NodeId, flowing: bool) -> Vec<Outbound> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let Some(mut state) = self.peers.remove(&peer) else {
+            return out;
+        };
+        let in_grace = state
+            .active_since
+            .is_some_and(|since| now.saturating_duration_since(since) < FLOW_GRACE);
+        let flowing = flowing || in_grace;
+        let started = flowing && !state.flowing;
+        state.flowing = flowing;
+        if started && self.economy && state.active {
+            if state.selected.is_none() {
+                state.probing_since = Some(now);
+            }
+            state.next_callme = Some(now);
+            self.service_peer(&mut state, now, &mut out);
+        }
+        self.store_peer(state);
+        out
+    }
+
+    /// True when the state machine probes this peer and sends it CALLMEs.
+    fn probes(&self, state: &PeerState) -> bool {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return false;
+        }
+        state.active && (!self.economy || state.flowing)
+    }
+
+    /// The node this state machine belongs to.
+    pub fn node_key(&self) -> NodeId {
+        self.local
+    }
+
+    /// Cumulative counters.
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    // ------------------------------------------------------------------
+    // Network map and local candidates
+    // ------------------------------------------------------------------
+
+    /// Applies a new network map: peer candidates, home relays and peers that
+    /// disappeared.
+    pub fn on_netmap(&mut self, now: Instant, netmap: &Netmap) {
+        let mut map: HashMap<NodeId, MapPeer> = HashMap::with_capacity(netmap.peers.len());
+        for peer in &netmap.peers {
+            if peer.key == self.local {
+                continue;
+            }
+            map.insert(
+                peer.key,
+                MapPeer {
+                    endpoints: sanitize_endpoints(&peer.endpoints),
+                    home_relay: peer.home_relay.clone(),
+                },
+            );
+        }
+
+        let gone: Vec<NodeId> = self
+            .peers
+            .keys()
+            .copied()
+            .filter(|key| !map.contains_key(key))
+            .collect();
+        for key in gone {
+            self.remove_peer(&key);
+        }
+        self.reply.retain(|key, _| map.contains_key(key));
+
+        // Every peer in the map is tracked, connected or not: a peer without a
+        // connection is never probed, but its PING must still be answered
+        // with a probe back, and that needs somewhere to keep the candidate.
+        for (&key, map_peer) in &map {
+            let home_relay = map_peer.home_relay.clone();
+            let endpoints = map_peer.endpoints.clone();
+            let previous_map: HashSet<EndpointAddr> = self
+                .map
+                .get(&key)
+                .map(|old| old.endpoints.iter().map(|e| e.addr).collect())
+                .unwrap_or_default();
+            let next_map: HashSet<EndpointAddr> = endpoints.iter().map(|e| e.addr).collect();
+            let mut state = self
+                .peers
+                .remove(&key)
+                .unwrap_or_else(|| PeerState::new(key, now));
+            let relay_changed = state.home_relay != home_relay;
+            state.home_relay = home_relay;
+            // Prune dead map endpoints that the peer stopped publishing (e.g.
+            // old ephemeral ports after restart) while keeping live paths and
+            // direct PING-learned reflexive NAT mappings intact.
+            let mut pruned = Vec::new();
+            state.candidates.retain(|candidate| {
+                let stale_map_entry =
+                    previous_map.contains(&candidate.addr) && !next_map.contains(&candidate.addr);
+                if stale_map_entry
+                    && state.selected != Some(candidate.addr)
+                    && !is_working(candidate, now)
+                {
+                    pruned.push(candidate.addr);
+                    false
+                } else {
+                    true
+                }
+            });
+            for addr in pruned {
+                state.pending.retain(|probe| probe.addr != addr);
+                self.unindex_candidate(key, addr);
+            }
+            for endpoint in &endpoints {
+                self.ensure_candidate(&mut state, endpoint.addr, endpoint.kind, now);
+            }
+            if relay_changed && self.probes(&state) {
+                // A new home relay means the old relay path is gone; asking the
+                // peer to probe us again is what restores a direct path.
+                state.next_callme = Some(now);
+            }
+            self.store_peer(state);
+        }
+
+        self.map = map;
+    }
+
+    /// Updates the set of local temporary/privacy IPv6 addresses reported by the OS.
+    pub(crate) fn set_temporary_ipv6(&mut self, temporary: HashSet<Ipv6Addr>) {
+        self.temporary_v6 = temporary;
+    }
+
+    /// Replaces the candidate set the path layer collected locally.
+    ///
+    /// These are the addresses of local interfaces, addresses relays reported
+    /// for this node, and operator configured addresses. Addresses the peer
+    /// reported in a PONG are kept on top of this set.
+    pub fn set_local_candidates(&mut self, now: Instant, candidates: Vec<Endpoint>) {
+        if self.apply_local_base(candidates) {
+            self.on_local_change(now);
+        }
+    }
+
+    /// Stores the locally collected candidates and reports whether the
+    /// published set changed.
+    fn apply_local_base(&mut self, candidates: Vec<Endpoint>) -> bool {
+        let base = select_bounded_candidates(&candidates, &self.temporary_v6);
+        let mut changed = base != self.local_base;
+        self.local_base = base;
+        if self.rebuild_local_candidates() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Handles a change of the host's network: an address or a route the node
+    /// used is gone, or a new one appeared.
+    ///
+    /// `keep` lists the selected direct paths whose local address still exists
+    /// and is still the one the host routes them from; every other selected
+    /// path is marked stale at once instead of waiting for it to go silent.
+    /// Kept paths are put in doubt and probed. Every candidate of a connected
+    /// peer is probed again from the new address, verified ones first, and
+    /// small packets go both ways for the dual-send window.
+    ///
+    /// CALLMEs are not sent here: the relay session is usually being
+    /// re-established at this moment, so the caller asks for them with
+    /// [`DirectPath::announce_change`] once the relay is ready.
+    pub fn network_changed(
+        &mut self,
+        now: Instant,
+        candidates: Vec<Endpoint>,
+        keep: &[EndpointAddr],
+    ) -> Vec<Outbound> {
+        let _ = self.apply_local_base(candidates);
+        self.network_epoch = Some(now);
+        // Published even when the set looks the same: the server's view of
+        // this node may be what the change made stale.
+        self.local_changed = true;
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let keys: Vec<NodeId> = self.peers.keys().copied().collect();
+        for key in keys {
+            let Some(mut state) = self.peers.remove(&key) else {
+                continue;
+            };
+            // Probes sent from the previous network can no longer be answered.
+            state.pending.clear();
+            for candidate in &mut state.candidates {
+                candidate.last_probe = None;
+                // Reflexive mappings and prior black-hole flags belong to the
+                // old network and must not carry over to the new one.
+                candidate.observed_by_peer = None;
+                candidate.blackholed_until = None;
+                candidate.peer_confirmed = false;
+                // A candidate that failed from the old network may work from
+                // the new one.
+                if candidate.status == CandidateStatus::Failed {
+                    candidate.status = CandidateStatus::Unknown;
+                    candidate.failures = 0;
+                    candidate.backoff_until = None;
+                }
+            }
+            if let Some(selected) = state.selected {
+                if keep.contains(&selected) {
+                    state.suspect_since = Some(now);
+                } else {
+                    if let Some(candidate) =
+                        state.candidates.iter_mut().find(|c| c.addr == selected)
+                    {
+                        candidate.status = CandidateStatus::Stale;
+                    }
+                    debug!(
+                        peer = %state.key.short(),
+                        addr = %selected,
+                        "the local address of the direct path is gone; using the relay"
+                    );
+                    state.selected = None;
+                    state.suspect_since = None;
+                    Self::reset_quic_progress(&mut state);
+                }
+            }
+            if self.probes(&state) {
+                state.dual_until = Some(now + DUAL_SEND_WINDOW);
+                if state.selected.is_none() {
+                    state.probing_since = Some(now);
+                }
+                // Held back until the relay is ready again; see above.
+                state.next_callme = Some(now + CALLME_FAST_INTERVAL);
+                // Addresses that worked before are the likeliest to work again,
+                // so they are probed first and outside the steady probe rate.
+                for index in 0..state.candidates.len() {
+                    if matches!(
+                        state.candidates[index].status,
+                        CandidateStatus::Verified | CandidateStatus::Stale
+                    ) {
+                        self.send_ping(&mut state, index, now, true, true, &mut out);
+                    }
+                }
+                self.service_peer(&mut state, now, &mut out);
+            }
+            self.store_peer(state);
+        }
+        out
+    }
+
+    /// Sends a CALLME to every peer with an active connection, after a
+    /// network change, so each of them probes this node's new addresses.
+    pub fn announce_change(&mut self, now: Instant) -> Vec<Outbound> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let keys: Vec<NodeId> = self.peers.keys().copied().collect();
+        for key in keys {
+            let Some(mut state) = self.peers.remove(&key) else {
+                continue;
+            };
+            if self.probes(&state) && self.send_callme(&mut state, now, &mut out) {
+                state.next_callme = Some(now + CALLME_FAST_INTERVAL);
+            }
+            self.store_peer(state);
+        }
+        out
+    }
+
+    /// The direct paths currently selected, one per peer that has one.
+    pub fn selected_paths(&self) -> Vec<EndpointAddr> {
+        let mut paths: Vec<EndpointAddr> = self
+            .peers
+            .values()
+            .filter_map(|state| state.selected)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// The candidate set to publish with the endpoint update.
+    ///
+    /// Reflexive addresses come first, then manual ones, then host ones, with
+    /// ties broken by address bytes, so a set that has to be truncated keeps
+    /// the addresses a peer can most likely reach.
+    pub fn local_candidates(&self) -> Vec<Endpoint> {
+        self.local_candidates.clone()
+    }
+
+    /// Returns the new candidate set once and clears the pending update.
+    ///
+    /// The path layer forwards this to the control channel after a roaming
+    /// change or a newly learned reflexive address.
+    pub fn take_local_change(&mut self) -> Option<Vec<Endpoint>> {
+        if self.local_changed {
+            self.local_changed = false;
+            Some(self.local_candidates.clone())
+        } else {
+            None
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Peer lifecycle and the periodic tick
+    // ------------------------------------------------------------------
+
+    /// Marks a peer as having an active QUIC connection and starts probing.
+    pub fn on_peer_active(&mut self, now: Instant, peer: NodeId) -> Vec<Outbound> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let Some(map_peer) = self.map.get(&peer) else {
+            return out;
+        };
+        let endpoints = map_peer.endpoints.clone();
+        let home_relay = map_peer.home_relay.clone();
+        let mut state = self
+            .peers
+            .remove(&peer)
+            .unwrap_or_else(|| PeerState::new(peer, now));
+        state.home_relay = home_relay;
+        for endpoint in &endpoints {
+            self.ensure_candidate(&mut state, endpoint.addr, endpoint.kind, now);
+        }
+        if !state.active {
+            state.active = true;
+            state.flowing = true;
+            state.active_since = Some(now);
+            state.probing_since = Some(now);
+            state.next_callme = Some(now);
+        }
+        self.service_peer(&mut state, now, &mut out);
+        self.store_peer(state);
+        out
+    }
+
+    /// Marks a peer as no longer having a connection.
+    ///
+    /// Candidate state is kept so that reopening the connection can reuse a
+    /// still valid direct path, but probing and CALLMEs stop.
+    pub fn on_peer_inactive(&mut self, peer: NodeId) {
+        if let Some(mut state) = self.peers.remove(&peer) {
+            state.active = false;
+            state.flowing = false;
+            state.active_since = None;
+            state.pending.clear();
+            state.next_callme = None;
+            Self::reset_quic_progress(&mut state);
+            self.store_peer(state);
+        }
+    }
+
+    /// Stops all active probing, CALLMEs and direct path selection for silent mode.
+    ///
+    /// Existing verified candidates become stale so leaving silent mode must
+    /// re-verify direct reachability instead of trusting aged NAT mappings.
+    pub fn pause(&mut self) {
+        self.busy.clear();
+        self.addr_index.clear();
+        self.observed_ips.clear();
+        self.local_changed = false;
+        for state in self.peers.values_mut() {
+            state.active = false;
+            state.flowing = false;
+            state.active_since = None;
+            state.probing_since = None;
+            state.next_callme = None;
+            state.pending.clear();
+            state.selected = None;
+            state.suspect_since = None;
+            state.dual_until = None;
+            Self::reset_quic_progress(state);
+            for candidate in &mut state.candidates {
+                if candidate.status == CandidateStatus::Verified {
+                    candidate.status = CandidateStatus::Stale;
+                }
+                candidate.last_probe = None;
+                candidate.peer_confirmed = false;
+            }
+        }
+    }
+
+    /// One periodic step: fallback, selection, probes and CALLME cadence.
+    ///
+    /// Call this at least once per second so that a silent direct path is
+    /// abandoned within the protocol's window.
+    pub fn tick(&mut self, now: Instant) -> Vec<Outbound> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let keys: Vec<NodeId> = self.busy.iter().copied().collect();
+        self.stats.tick_visits += keys.len() as u64;
+        for key in keys {
+            let Some(mut state) = self.peers.remove(&key) else {
+                continue;
+            };
+            self.expire_pending(&mut state, now);
+            if self.probes(&state) {
+                self.service_peer(&mut state, now, &mut out);
+            } else if state.selected.is_some() {
+                // Sends nothing, but a direct path that went silent while the
+                // peer had no connection (or, in the economy mode, no flow)
+                // must not carry the next handshake.
+                self.check_selected_alive(&mut state, now);
+                state.next_callme = None;
+            }
+            self.store_peer(state);
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------
+    // Inbound datagrams
+    // ------------------------------------------------------------------
+
+    /// Handles a path control message that arrived directly on our UDP socket.
+    ///
+    /// A CALLME is dropped here on purpose: it only has meaning when it arrives
+    /// through the relay, because it exists to bootstrap paths that do not work
+    /// yet.
+    pub fn on_path_datagram(
+        &mut self,
+        now: Instant,
+        source: EndpointAddr,
+        datagram: &[u8],
+    ) -> Vec<Outbound> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match classify(datagram.first().copied().unwrap_or(0)) {
+            DatagramClass::Ping => self.handle_ping(now, source, datagram, None, &mut out),
+            DatagramClass::Pong => self.handle_pong(now, source, datagram),
+            _ => {}
+        }
+        out
+    }
+
+    /// Handles a path control message that arrived inside a relay RECV.
+    ///
+    /// The relay has already authenticated the source node, so a message whose
+    /// own sender differs from that node is rejected instead of being answered.
+    pub fn on_relay_datagram(
+        &mut self,
+        now: Instant,
+        relay: EndpointAddr,
+        peer: NodeId,
+        payload: &[u8],
+    ) -> Vec<Outbound> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match classify(payload.first().copied().unwrap_or(0)) {
+            DatagramClass::Ping => self.handle_ping(now, relay, payload, Some(peer), &mut out),
+            DatagramClass::Callme => self.handle_callme(now, relay, peer, payload, &mut out),
+            // A PONG that travelled through a relay cannot verify a candidate:
+            // its source address is the relay, not the candidate it names.
+            _ => {}
+        }
+        out
+    }
+
+    /// The peer a direct address belongs to.
+    ///
+    /// Only a PONG that answers our probe can bind an address.
+    pub fn peer_for_direct_addr(&self, source: EndpointAddr) -> Option<NodeId> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return None;
+        }
+        self.addr_index.get(&source).copied()
+    }
+
+    /// Records that a QUIC datagram was sent on the peer's selected direct path.
+    ///
+    /// Called on the send hot path without reading the clock; the periodic tick
+    /// compares the counter against inbound QUIC traffic to detect a path where
+    /// small PING/PONG probes answer while QUIC packets are dropped.
+    pub fn on_direct_send(&mut self, peer: NodeId) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            if state.selected.is_some() {
+                state.direct_quic_tx = state.direct_quic_tx.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Records that a QUIC datagram arrived on a verified direct address, before
+    /// the QUIC engine has decrypted it.
+    ///
+    /// On the selected path the arrival keeps the path alive at once, the way
+    /// any packet does: waiting for the engine would leave the last packets
+    /// before an idle period uncounted. Anyone who can forge the source address
+    /// could produce such a datagram, so [`DirectPath::on_quic_authenticated`]
+    /// checks each window against the engine's authenticated progress and
+    /// takes the liveness back, and stops trusting the address, when the
+    /// engine saw nothing the arrivals could account for. Arrivals never
+    /// verify a stale candidate or end a black-hole cooldown; only an
+    /// authenticated window does. Returns the peer when its authenticated
+    /// progress is due to be read again.
+    pub fn on_direct_quic(
+        &mut self,
+        now: Instant,
+        source: EndpointAddr,
+        len: usize,
+    ) -> Option<NodeId> {
+        let peer = self.addr_index.get(&source).copied()?;
+        self.stats.direct_packets += 1;
+        let state = self.peers.get_mut(&peer)?;
+        let selected = state.selected == Some(source);
+        let candidate = state.candidates.iter_mut().find(|c| c.addr == source)?;
+        candidate.quic_seen_at = Some(now);
+        candidate.quic_seen_window = true;
+        // The size only tells a full-MTU datagram from a small one.
+        if len >= usize::from(crate::transport::MIN_QUIC_UDP_PAYLOAD) {
+            candidate.full_quic_seen_at = Some(now);
+        }
+        if selected && !candidate.quic_unproven {
+            candidate.last_rx = Some(now);
+            candidate.last_quic_rx = Some(now);
+            Self::reset_quic_progress(state);
+        }
+        Self::reserve_auth_read(state, now).then_some(peer)
+    }
+
+    /// True, and the slot taken, when the peer's progress may be read again.
+    ///
+    /// Taken when the read is decided rather than when it lands, so the
+    /// receive path and the periodic step never read twice within one window:
+    /// a window shorter than the engine's lag could credit relayed traffic.
+    fn reserve_auth_read(state: &mut PeerState, now: Instant) -> bool {
+        let due = state
+            .auth_read_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= AUTH_SAMPLE_INTERVAL);
+        if due {
+            state.auth_read_at = Some(now);
+        }
+        due
+    }
+
+    /// The connected peers whose authenticated QUIC progress the periodic step
+    /// should read: those with a direct path in use or direct QUIC arriving.
+    pub fn peers_to_authenticate(&mut self, now: Instant) -> Vec<NodeId> {
+        let mut due = Vec::new();
+        for key in &self.busy {
+            let Some(state) = self.peers.get_mut(key) else {
+                continue;
+            };
+            let watched = state.active
+                && (state.selected.is_some()
+                    || state.candidates.iter().any(|c| c.quic_seen_at.is_some()));
+            if watched && Self::reserve_auth_read(state, now) {
+                due.push(*key);
+            }
+        }
+        due
+    }
+
+    /// Takes one read of a peer's authenticated QUIC progress: the frames the
+    /// QUIC engine has authenticated from it so far and the bytes handed to
+    /// the engine for it not from a verified direct address. `None` means the
+    /// peer has no live QUIC connection.
+    ///
+    /// A window confirms the direct address that delivered in it when the
+    /// frame count rose by more than the other datagrams could account for;
+    /// only one direct address may have delivered, since the engine cannot
+    /// say which one the authenticated packets came from. A window in which
+    /// the frames did not rise beyond that contradicts the arrivals of the
+    /// window before it.
+    pub fn on_quic_authenticated(
+        &mut self,
+        now: Instant,
+        peer: NodeId,
+        reading: Option<(u64, u64)>,
+    ) {
+        let Some(mut state) = self.peers.remove(&peer) else {
+            return;
+        };
+        let Some((frames, indirect)) = reading else {
+            state.auth = None;
+            self.store_peer(state);
+            return;
+        };
+        let previous = state.auth;
+        state.auth = Some(AuthWindow {
+            frames,
+            indirect,
+            at: now,
+            prev: previous.map(|prev| (prev.frames, prev.indirect, prev.at)),
+        });
+        // Frames the engine counted since the last read came from datagrams
+        // that arrived since the read before it. Those that came another way
+        // explain at most their byte count.
+        let span = previous.and_then(|prev| {
+            let (frames_before, indirect_before, window_start) = prev.prev?;
+            let relayed = indirect.wrapping_sub(indirect_before);
+            let gained = frames.checked_sub(prev.frames)?;
+            let gained_both = frames.checked_sub(frames_before)?;
+            Some((gained > relayed, gained_both <= relayed, window_start))
+        });
+        // Arrivals of the window before this one had both windows to show up
+        // in the engine. When the frames of both windows are not more than
+        // the other datagrams explain, those arrivals were not the peer's
+        // traffic: their liveness is taken back and the address is no longer
+        // trusted until a window confirms it.
+        if let Some((_, true, _)) = span {
+            for candidate in &mut state.candidates {
+                if !candidate.quic_seen_prev {
+                    continue;
+                }
+                if !candidate.quic_unproven {
+                    debug!(
+                        peer = %state.key.short(),
+                        addr = %candidate.addr,
+                        "direct QUIC arrivals were not authenticated; no longer counting them as liveness"
+                    );
+                }
+                candidate.quic_unproven = true;
+                candidate.last_quic_rx = candidate.quic_confirmed_at;
+                candidate.last_rx = candidate.last_pong_rx.max(candidate.quic_confirmed_at);
+            }
+        }
+        for candidate in &mut state.candidates {
+            candidate.quic_seen_prev = std::mem::take(&mut candidate.quic_seen_window);
+        }
+        let since = match span {
+            Some((true, _, window_start)) => Some(window_start),
+            _ => None,
+        };
+        if let Some(since) = since {
+            let mut delivering = state
+                .candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.quic_seen_at.is_some_and(|seen| seen > since));
+            if let (Some((index, _)), None) = (delivering.next(), delivering.next()) {
+                self.credit_direct_quic(&mut state, index, since, now);
+            }
+        }
+        self.store_peer(state);
+    }
+
+    /// Credits authenticated direct QUIC traffic to one candidate.
+    fn credit_direct_quic(
+        &mut self,
+        state: &mut PeerState,
+        index: usize,
+        since: Instant,
+        now: Instant,
+    ) {
+        let candidate = &mut state.candidates[index];
+        let Some(seen) = candidate.quic_seen_at else {
+            return;
+        };
+        let source = candidate.addr;
+        let blackholed = candidate.blackholed_until.is_some_and(|until| now < until);
+        let full_mtu = candidate.full_quic_seen_at.is_some_and(|at| at > since);
+        candidate.quic_unproven = false;
+        candidate.quic_confirmed_at = Some(seen);
+        candidate.last_rx = Some(candidate.last_rx.map_or(seen, |last| last.max(seen)));
+        candidate.last_quic_rx = Some(candidate.last_quic_rx.map_or(seen, |last| last.max(seen)));
+        if !blackholed || full_mtu {
+            // Only full-MTU QUIC traffic arriving on a cooled-down path proves
+            // it can carry normal QUIC datagrams again.
+            // Deliberately not `peer_confirmed`: the engine authenticated the
+            // peer's traffic but cannot say it came on this address, so a
+            // one-way address family switch still needs a signed PING from the
+            // peer on this address.
+            candidate.blackholed_until = None;
+            candidate.failures = 0;
+            candidate.backoff_until = None;
+            if candidate.status == CandidateStatus::Stale {
+                candidate.status = CandidateStatus::Verified;
+            }
+            if state.selected == Some(source) {
+                Self::reset_quic_progress(state);
+            }
+            self.reselect(state, now);
+        }
+    }
+
+    /// Falls back to the relay when a peer sends a bulk QUIC datagram through
+    /// the relay while our selected direct path has seen no recent direct QUIC.
+    ///
+    /// A peer on a working direct path only dual-sends small packets through the
+    /// relay, so a larger relayed QUIC packet means the peer has no direct path
+    /// or already fell back from a QUIC black hole.
+    pub fn on_relay_quic(&mut self, now: Instant, peer: NodeId) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        let Some(mut state) = self.peers.remove(&peer) else {
+            return out;
+        };
+        let Some(selected) = state.selected else {
+            self.store_peer(state);
+            return out;
+        };
+        let should_fallback = state
+            .candidates
+            .iter()
+            .find(|c| c.addr == selected)
+            .is_some_and(|candidate| {
+                let settled = candidate.verified_at.is_some_and(|verified| {
+                    now.saturating_duration_since(verified) >= SUSPECT_WINDOW
+                });
+                let no_recent_quic = candidate
+                    .last_quic_rx
+                    .is_none_or(|quic| now.saturating_duration_since(quic) >= SUSPECT_WINDOW);
+                settled && no_recent_quic
+            });
+        if should_fallback {
+            debug!(
+                peer = %state.key.short(),
+                addr = %selected,
+                "peer sent bulk QUIC over the relay while direct path had no QUIC traffic; falling back"
+            );
+            Self::fall_back_to_relay(&mut state, selected, now, false);
+            if self.probes(&state) && self.send_callme(&mut state, now, &mut out) {
+                state.next_callme = Some(now + CALLME_FAST_INTERVAL);
+            }
+        }
+        self.store_peer(state);
+        out
+    }
+
+    // ------------------------------------------------------------------
+    // Queries
+    // ------------------------------------------------------------------
+
+    pub(super) fn direct_datagram_target(&self, peer: NodeId) -> Option<EndpointAddr> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return None;
+        }
+        self.peers.get(&peer)?.selected
+    }
+
+    /// The selected direct path and, while one is open, the end of the window
+    /// in which small packets also go through the relay.
+    ///
+    /// The deadline is returned rather than compared here so that the send
+    /// path reads the clock only while a window exists.
+    pub fn direct_send_target(&self, peer: NodeId) -> Option<(EndpointAddr, Option<Instant>)> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            return None;
+        }
+        let state = self.peers.get(&peer)?;
+        Some((state.selected?, state.dual_until))
+    }
+
+    /// Where an outbound QUIC datagram for one peer should go.
+    ///
+    /// The relay target is only returned when the peer is in the map; a peer
+    /// that disappeared has no path at all.
+    pub fn datagram_target(&self, peer: NodeId) -> Option<DatagramTarget> {
+        if let Some(addr) = self.direct_datagram_target(peer) {
+            return Some(DatagramTarget::Direct(addr));
+        }
+        let relay = self.map.get(&peer)?.home_relay.clone()?;
+        Some(DatagramTarget::Relay(relay))
+    }
+
+    /// The path currently used for one peer, as reported by status output.
+    ///
+    /// The TCP fallback of a relay is chosen by the relay session layer, so a
+    /// relay answer here is the peer's home relay, not a transport.
+    pub fn path_to(&self, peer: NodeId) -> Option<PathKind> {
+        #[cfg(feature = "transport-probe")]
+        if self.disabled {
+            let relay = self.map.get(&peer)?.home_relay.clone()?;
+            return Some(PathKind::Relay(relay));
+        }
+        if let Some(state) = self.peers.get(&peer) {
+            if state.selected.is_some() {
+                return Some(PathKind::Direct);
+            }
+        }
+        let relay = self.map.get(&peer)?.home_relay.clone()?;
+        Some(PathKind::Relay(relay))
+    }
+
+    /// Smoothed round trip time of the selected direct path, in milliseconds.
+    pub fn rtt_ms(&self, peer: NodeId) -> Option<u32> {
+        let state = self.peers.get(&peer)?;
+        let addr = state.selected?;
+        state
+            .candidates
+            .iter()
+            .find(|candidate| candidate.addr == addr)
+            .and_then(|candidate| candidate.srtt_ms)
+    }
+
+    // ------------------------------------------------------------------
+    // Internals
+    // ------------------------------------------------------------------
+
+    /// One periodic step for a single peer.
+    fn service_peer(&mut self, state: &mut PeerState, now: Instant, out: &mut Vec<Outbound>) {
+        self.check_selected_alive(state, now);
+        self.reselect(state, now);
+
+        for index in 0..state.candidates.len() {
+            let due = {
+                let candidate = &state.candidates[index];
+                let interval_due = candidate
+                    .last_probe
+                    .is_none_or(|last| now.saturating_duration_since(last) >= PROBE_INTERVAL);
+                let backoff_due = candidate.backoff_until.is_none_or(|until| now >= until);
+                interval_due && backoff_due
+            };
+            if due {
+                self.send_ping(state, index, now, false, false, out);
+            }
+        }
+
+        // Probe the selected candidate once QUIC sends have crossed two ticks
+        // without inbound QUIC progress, so black-hole detection learns whether
+        // small probes still answer before the 5 s keepalive interval arrives.
+        if let (Some(selected), Some(first), Some(_)) = (
+            state.selected,
+            state.direct_quic_first_tx,
+            state.direct_quic_second_tx,
+        ) {
+            if let Some(index) = state.candidates.iter().position(|c| c.addr == selected) {
+                let candidate = &state.candidates[index];
+                let pong_since_stall = candidate.last_pong_rx.is_some_and(|pong| pong >= first);
+                let probed_since_stall = candidate.last_probe.is_some_and(|probe| probe >= first);
+                if !pong_since_stall && !probed_since_stall {
+                    self.send_ping(state, index, now, true, false, out);
+                }
+            }
+        }
+
+        if state.selected.is_none() {
+            let interval = match state.probing_since {
+                Some(start) if now.saturating_duration_since(start) < CALLME_FAST_PERIOD => {
+                    CALLME_FAST_INTERVAL
+                }
+                _ => CALLME_SLOW_INTERVAL,
+            };
+            let due = state.next_callme.is_none_or(|next| now >= next);
+            if due && self.send_callme(state, now, out) {
+                state.next_callme = Some(now + interval);
+            }
+        }
+    }
+
+    /// Resets the direct QUIC progress tracker whenever the selected path changes
+    /// or receives a QUIC datagram.
+    fn reset_quic_progress(state: &mut PeerState) {
+        state.direct_quic_tx_seen = state.direct_quic_tx;
+        state.direct_quic_first_tx = None;
+        state.direct_quic_second_tx = None;
+    }
+
+    /// Falls back to the relay when the selected direct path has gone silent
+    /// or drops QUIC packets while still answering small probes.
+    fn check_selected_alive(&mut self, state: &mut PeerState, now: Instant) {
+        let Some(selected) = state.selected else {
+            return;
+        };
+        if state.direct_quic_tx != state.direct_quic_tx_seen {
+            state.direct_quic_tx_seen = state.direct_quic_tx;
+            match (state.direct_quic_first_tx, state.direct_quic_second_tx) {
+                (None, _) => state.direct_quic_first_tx = Some(now),
+                (Some(first), None)
+                    if now.saturating_duration_since(first) >= DIRECT_DEAD_AFTER =>
+                {
+                    // A lone trailing packet (such as a delayed ACK) before an
+                    // idle period must not pair with the first packet of a much
+                    // later burst to trigger an immediate stall.
+                    state.direct_quic_first_tx = Some(now);
+                }
+                (Some(_), None) => state.direct_quic_second_tx = Some(now),
+                (Some(_), Some(_)) => {}
+            }
+        }
+        let quic_stalled = match (state.direct_quic_first_tx, state.direct_quic_second_tx) {
+            (Some(first), Some(second)) => {
+                now.saturating_duration_since(first) >= DIRECT_QUIC_BLACKHOLE_AFTER
+                    && now.saturating_duration_since(second) >= Duration::from_secs(1)
+            }
+            _ => false,
+        };
+        let silent = match state.candidates.iter().find(|c| c.addr == selected) {
+            Some(candidate) => {
+                let dead = candidate
+                    .last_rx
+                    .is_none_or(|last| now.saturating_duration_since(last) >= DIRECT_DEAD_AFTER);
+                // A path in doubt that answered since is fine again; one that
+                // stayed quiet for the suspect window is treated as dead.
+                let heard_since_doubt = state
+                    .suspect_since
+                    .is_some_and(|since| candidate.last_rx.is_some_and(|last| last > since));
+                if heard_since_doubt {
+                    state.suspect_since = None;
+                }
+                let doubted_and_quiet = state
+                    .suspect_since
+                    .is_some_and(|since| now.saturating_duration_since(since) >= SUSPECT_WINDOW);
+                dead || doubted_and_quiet
+            }
+            None => true,
+        };
+        if !silent && !quic_stalled {
+            return;
+        }
+        let pong_alive_without_quic = quic_stalled
+            && state
+                .candidates
+                .iter()
+                .find(|c| c.addr == selected)
+                .is_some_and(|candidate| {
+                    let never_received_quic_since_verify =
+                        match (candidate.verified_at, candidate.last_quic_rx) {
+                            (Some(verified), Some(quic)) => quic < verified,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                    let pong_during_stall = state.direct_quic_first_tx.is_some_and(|first| {
+                        candidate.last_pong_rx.is_some_and(|pong| pong >= first)
+                    });
+                    never_received_quic_since_verify || pong_during_stall
+                });
+        if quic_stalled && !silent {
+            debug!(
+                peer = %state.key.short(),
+                addr = %selected,
+                cooldown = pong_alive_without_quic,
+                "direct path made no QUIC progress; falling back"
+            );
+        } else {
+            debug!(
+                peer = %state.key.short(),
+                addr = %selected,
+                "direct path went silent; using the relay again"
+            );
+        }
+        Self::fall_back_to_relay(state, selected, now, pong_alive_without_quic);
+    }
+
+    /// Marks `selected` stale (with optional black-hole cooldown) and drops back
+    /// to the peer's home relay while resuming CALLME probing.
+    fn fall_back_to_relay(
+        state: &mut PeerState,
+        selected: EndpointAddr,
+        now: Instant,
+        cooldown: bool,
+    ) {
+        if let Some(candidate) = state.candidates.iter_mut().find(|c| c.addr == selected) {
+            if candidate.status == CandidateStatus::Verified {
+                candidate.status = CandidateStatus::Stale;
+            }
+            candidate.peer_confirmed = false;
+            // Only apply the cooldown when probes answered without QUIC
+            // progress; a link that went completely silent recovers as soon as
+            // the peer answers again.
+            if cooldown {
+                candidate.blackholed_until = Some(now + DIRECT_BLACKHOLE_COOLDOWN);
+            }
+        }
+        state.selected = None;
+        state.suspect_since = None;
+        Self::reset_quic_progress(state);
+        state.probing_since = Some(now);
+        state.next_callme = Some(now);
+    }
+
+    /// Puts the selected direct path in doubt and probes it.
+    ///
+    /// Called when the peer shows signs of having moved: it reached us from an
+    /// address we had not verified, or it asked us to probe it again. If the
+    /// old path still works the PING's answer clears the doubt; if not, the
+    /// path is abandoned after the suspect window. Small packets go both ways
+    /// meanwhile.
+    fn suspect_selected(&mut self, state: &mut PeerState, now: Instant, out: &mut Vec<Outbound>) {
+        let Some(selected) = state.selected else {
+            return;
+        };
+        state.dual_until = Some(now + DUAL_SEND_WINDOW);
+        if state.suspect_since.is_some() {
+            return;
+        }
+        state.suspect_since = Some(now);
+        if let Some(index) = state.candidates.iter().position(|c| c.addr == selected) {
+            self.send_ping(state, index, now, true, true, out);
+        }
+    }
+
+    /// Picks the direct path with the lowest smoothed RTT, with hysteresis.
+    fn reselect(&mut self, state: &mut PeerState, now: Instant) {
+        let current = state.selected;
+        let current_state = current
+            .and_then(|addr| state.candidates.iter().find(|c| c.addr == addr))
+            .filter(|candidate| is_working(candidate, now))
+            .and_then(|candidate| {
+                // Authenticated direct QUIC still arriving on the current path
+                // keeps us where we are. It never makes another candidate win:
+                // the engine cannot say which address the packets came on, and
+                // a one-way switch needs a signed PING from the new one.
+                let delivering = candidate
+                    .last_quic_rx
+                    .is_some_and(|last| now.saturating_duration_since(last) < DIRECT_DEAD_AFTER);
+                candidate
+                    .srtt_ms
+                    .map(|rtt| (rtt, candidate.peer_confirmed || delivering))
+            });
+
+        if let (Some(current_addr), Some((current_rtt, current_confirmed))) =
+            (current, current_state)
+        {
+            let mut best: Option<(EndpointAddr, u32, bool)> = None;
+            for candidate in &state.candidates {
+                if candidate.addr == current_addr || !is_working(candidate, now) {
+                    continue;
+                }
+                let rtt = candidate.srtt_ms.unwrap_or(u32::MAX);
+                let confirmed = candidate.peer_confirmed;
+                let same_family = candidate.addr.ip().is_ipv6() == current_addr.ip().is_ipv6();
+                let confirmed_upgrade = confirmed && !current_confirmed;
+                let ipv6_upgrade =
+                    candidate.addr.ip().is_ipv6() && current_addr.ip().is_ipv4() && confirmed;
+                let faster = same_family
+                    && u64::from(rtt) * 100 < u64::from(current_rtt) * SWITCH_HYSTERESIS_PERCENT;
+                if !(confirmed_upgrade || ipv6_upgrade || faster) {
+                    continue;
+                }
+                let rank = |confirmed: bool, addr: EndpointAddr, rtt: u32| {
+                    (!confirmed, addr.ip().is_ipv4(), rtt, addr)
+                };
+                if best.is_none_or(|(best_addr, best_rtt, best_confirmed)| {
+                    rank(confirmed, candidate.addr, rtt) < rank(best_confirmed, best_addr, best_rtt)
+                }) {
+                    best = Some((candidate.addr, rtt, confirmed));
+                }
+            }
+            if let Some((addr, _, _)) = best {
+                debug!(
+                    peer = %state.key.short(),
+                    from = %current_addr,
+                    to = %addr,
+                    "switching to a faster direct path"
+                );
+                state.selected = Some(addr);
+                Self::reset_quic_progress(state);
+            }
+            return;
+        }
+
+        let next = best_candidate(&state.candidates, now, None).map(|(addr, _)| addr);
+        if state.selected != next {
+            state.selected = next;
+            state.suspect_since = None;
+            Self::reset_quic_progress(state);
+            if let Some(addr) = next {
+                debug!(peer = %state.key.short(), addr = %addr, "using a direct path");
+            }
+        }
+    }
+
+    /// Drops probes that can no longer be answered and counts them as failures.
+    fn expire_pending(&mut self, state: &mut PeerState, now: Instant) {
+        let window = Duration::from_secs(PONG_WINDOW_SECS);
+        let mut expired: Vec<EndpointAddr> = Vec::new();
+        state.pending.retain(|probe| {
+            if now.saturating_duration_since(probe.sent_at) > window {
+                expired.push(probe.addr);
+                false
+            } else {
+                true
+            }
+        });
+        for addr in expired {
+            if let Some(index) = state
+                .candidates
+                .iter()
+                .position(|candidate| candidate.addr == addr)
+            {
+                let peer = state.key;
+                let candidate = &mut state.candidates[index];
+                self.note_probe_failure(peer, candidate, now);
+            }
+        }
+    }
+
+    /// Sends a PING for one candidate.
+    ///
+    /// The force flag bypasses the probe backoff; a CALLME from the peer is
+    /// fresh information and must not wait for an old backoff to expire.
+    ///
+    /// The reactive flag marks a probe sent because the peer just proved the
+    /// path is worth confirming. It may exceed the candidate's steady probe
+    /// rate once; the global outbound bucket still applies.
+    fn send_ping(
+        &mut self,
+        state: &mut PeerState,
+        index: usize,
+        now: Instant,
+        force: bool,
+        reactive: bool,
+        out: &mut Vec<Outbound>,
+    ) -> bool {
+        if !force {
+            let backoff = state.candidates[index].backoff_until;
+            if backoff.is_some_and(|until| now < until) {
+                return false;
+            }
+        }
+        // Probes that answer a peer (its PING or CALLME) draw from their own
+        // budget: background probing of a large map would otherwise use the
+        // shared one up and leave a newly arrived peer's path one-sided.
+        let budget = if reactive {
+            &mut self.reactive_pings
+        } else {
+            &mut self.outbound_pings
+        };
+        if !budget.allow(now) {
+            self.stats.dropped_rate_limited += 1;
+            return false;
+        }
+
+        let peer = state.key;
+        let candidate = &mut state.candidates[index];
+        if reactive {
+            candidate.probe_bucket.take_reactive(now);
+        } else if !candidate.probe_bucket.allow(now) {
+            self.stats.dropped_rate_limited += 1;
+            return false;
+        }
+        // Retransmitting after an unanswered RTT window retires the aged probe;
+        // keeping sub-second probes alive prevents concurrent reactive probes
+        // (e.g. from an inbound PING) from invalidating an in-flight PONG.
+        if let Some(position) = state.pending.iter().position(|probe| {
+            probe.addr == candidate.addr
+                && now.saturating_duration_since(probe.sent_at) >= SUSPECT_WINDOW
+        }) {
+            state.pending.remove(position);
+            self.note_probe_failure(peer, candidate, now);
+        }
+        let for_addr = state
+            .pending
+            .iter()
+            .filter(|probe| probe.addr == candidate.addr)
+            .count();
+        if for_addr >= 2 {
+            if let Some(position) = state
+                .pending
+                .iter()
+                .position(|probe| probe.addr == candidate.addr)
+            {
+                state.pending.remove(position);
+            }
+        }
+
+        let mut tx_id = [0u8; TX_ID_LEN];
+        if getrandom::getrandom(&mut tx_id).is_err() {
+            self.stats.dropped_unexpected += 1;
+            return false;
+        }
+        let mut ping = Ping::new(tx_id, self.local, peer, unix_seconds(), candidate.addr);
+        let signature = self.key_pair.sign(&ping.signing_bytes());
+        ping.sig.copy_from_slice(signature.as_ref());
+        let datagram = ping.encode();
+
+        if candidate.status == CandidateStatus::Unknown {
+            candidate.status = CandidateStatus::Probing;
+        }
+        candidate.last_probe = Some(now);
+        state.pending.push(PendingProbe {
+            tx_id,
+            addr: candidate.addr,
+            sent_at: now,
+        });
+        if state.pending.len() > MAX_CANDIDATES * 2 {
+            state.pending.remove(0);
+        }
+        self.stats.pings_sent += 1;
+        out.push(Outbound::Direct {
+            to: candidate.addr,
+            datagram,
+        });
+        true
+    }
+
+    /// Sends a CALLME with our candidates to one peer through the relay.
+    fn send_callme(
+        &mut self,
+        state: &mut PeerState,
+        now: Instant,
+        out: &mut Vec<Outbound>,
+    ) -> bool {
+        if self.local_candidates.is_empty() {
+            return false;
+        }
+        if !state.callme_bucket.allow(now) {
+            self.stats.dropped_rate_limited += 1;
+            return false;
+        }
+        let candidates: Vec<Candidate> = self
+            .local_candidates
+            .iter()
+            .take(MAX_CANDIDATES)
+            .map(|endpoint| Candidate {
+                kind: endpoint.kind,
+                addr: endpoint.addr,
+            })
+            .collect();
+        let mut callme = Callme::new(self.local, state.key, unix_seconds(), candidates);
+        let Ok(signing) = callme.signing_bytes() else {
+            self.stats.dropped_unexpected += 1;
+            return false;
+        };
+        let signature = self.key_pair.sign(&signing);
+        callme.sig.copy_from_slice(signature.as_ref());
+        let Ok(datagram) = callme.encode() else {
+            self.stats.dropped_unexpected += 1;
+            return false;
+        };
+        self.stats.callmes_sent += 1;
+        out.push(Outbound::Relay {
+            to: state.key,
+            datagram,
+        });
+        true
+    }
+
+    /// Validates and answers a PING.
+    fn handle_ping(
+        &mut self,
+        now: Instant,
+        source: EndpointAddr,
+        datagram: &[u8],
+        relayed_from: Option<NodeId>,
+        out: &mut Vec<Outbound>,
+    ) {
+        let Ok(ping) = Ping::decode(datagram) else {
+            self.stats.dropped_framing += 1;
+            return;
+        };
+        if !self.source_limiter.allow(now, source) {
+            self.stats.dropped_rate_limited += 1;
+            return;
+        }
+        if ping.from == self.local || !self.map.contains_key(&ping.from) {
+            self.stats.dropped_not_in_map += 1;
+            return;
+        }
+        if relayed_from.is_some_and(|peer| peer != ping.from) {
+            self.stats.dropped_unexpected += 1;
+            return;
+        }
+        if ping.to != self.local {
+            self.stats.dropped_not_for_us += 1;
+            return;
+        }
+        // A direct reverse PING may also name the source address that this
+        // same peer reported seeing us from in a verified PONG. That covers
+        // NAT layers or address families that no relay observed, without
+        // accepting arbitrary targets from other peers or publishing them.
+        let peer_observed = relayed_from.is_none()
+            && self.peers.get(&ping.from).is_some_and(|state| {
+                state
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.observed_by_peer == Some(ping.target_addr))
+            });
+        if !peer_observed
+            && !self.local_base.iter().any(|candidate| {
+                candidate.kind != EndpointKind::Manual
+                    && (candidate.addr == ping.target_addr
+                        || (candidate.kind == EndpointKind::Reflexive
+                            && candidate.addr.ip() == ping.target_addr.ip()))
+            })
+            && !self
+                .learned_reflexive
+                .iter()
+                .any(|(addr, _)| *addr == ping.target_addr)
+        {
+            self.stats.dropped_not_for_us += 1;
+            return;
+        }
+        let wall_now = unix_seconds();
+        if ping.ts.abs_diff(wall_now) > TIMESTAMP_WINDOW_SECS {
+            self.stats.dropped_stale_timestamp += 1;
+            return;
+        }
+        if !verify(ping.from, &ping.signing_bytes(), &ping.sig) {
+            self.stats.dropped_bad_signature += 1;
+            return;
+        }
+        // The reply bucket is charged before the replay table is consulted, so
+        // a flood that is already over the per-peer answer rate costs one bucket
+        // lookup and no scan of the replay table.
+        let reply = self
+            .reply
+            .entry(ping.from)
+            .or_insert_with(|| ReplyBuckets::new(now));
+        if !reply.ping_reply.allow(now) {
+            self.stats.dropped_rate_limited += 1;
+            return;
+        }
+        // A replayed PING must not produce a second PONG (or a second probe
+        // back and its side effects) while it is inside the timestamp window.
+        // The timestamp is valid through the end of its last accepted second.
+        let remaining = ping.ts.saturating_add(TIMESTAMP_WINDOW_SECS) - wall_now;
+        let expires_at = now + Duration::from_secs(remaining + 1);
+        if !self
+            .ping_replay
+            .accept(now, expires_at, ping.from, ping.tx_id)
+        {
+            self.stats.dropped_replayed_ping += 1;
+            return;
+        }
+
+        // The answer goes back the way the question came, so a relayed PING is
+        // answered through the relay and a direct one straight to its source.
+        let mut pong = Pong::new(ping.tx_id, self.local, ping.from, source);
+        let signature = self.key_pair.sign(&pong.signing_bytes());
+        pong.sig.copy_from_slice(signature.as_ref());
+        let datagram = pong.encode();
+        self.stats.pongs_sent += 1;
+        out.push(match relayed_from {
+            Some(peer) => Outbound::Relay { to: peer, datagram },
+            None => Outbound::Direct {
+                to: source,
+                datagram,
+            },
+        });
+
+        // Send the PONG first so the peer can learn its reflexive address
+        // before the reverse probe names it. A relay address is not a candidate.
+        if relayed_from.is_none() {
+            self.learn_candidate_from_source(now, ping.from, source, out);
+        }
+    }
+
+    /// Validates and applies a PONG, which verifies one candidate address.
+    fn handle_pong(&mut self, now: Instant, source: EndpointAddr, datagram: &[u8]) {
+        let Ok(pong) = Pong::decode(datagram) else {
+            self.stats.dropped_framing += 1;
+            return;
+        };
+        if !self.source_limiter.allow(now, source) {
+            self.stats.dropped_rate_limited += 1;
+            return;
+        }
+        if pong.from == self.local || !self.map.contains_key(&pong.from) {
+            self.stats.dropped_not_in_map += 1;
+            return;
+        }
+        if pong.to != self.local {
+            self.stats.dropped_not_for_us += 1;
+            return;
+        }
+        if !verify(pong.from, &pong.signing_bytes(), &pong.sig) {
+            self.stats.dropped_bad_signature += 1;
+            return;
+        }
+
+        let Some(mut state) = self.peers.remove(&pong.from) else {
+            self.stats.dropped_unexpected += 1;
+            return;
+        };
+        // A PONG answers exactly one PING, sent to exactly this address; it is
+        // single use because the matching probe is removed here.
+        let Some(position) = state
+            .pending
+            .iter()
+            .position(|probe| probe.tx_id == pong.tx_id && probe.addr == source)
+        else {
+            self.store_peer(state);
+            self.stats.dropped_unexpected += 1;
+            return;
+        };
+        let probe = state.pending.remove(position);
+        if now.saturating_duration_since(probe.sent_at) > Duration::from_secs(PONG_WINDOW_SECS) {
+            self.store_peer(state);
+            self.stats.dropped_unexpected += 1;
+            return;
+        }
+        let Some(index) = state
+            .candidates
+            .iter()
+            .position(|candidate| candidate.addr == probe.addr)
+        else {
+            self.store_peer(state);
+            self.stats.dropped_unexpected += 1;
+            return;
+        };
+        if !state.candidates[index].pong_bucket.allow(now) {
+            self.store_peer(state);
+            self.stats.dropped_rate_limited += 1;
+            return;
+        }
+
+        let sample = rtt_millis(now.saturating_duration_since(probe.sent_at));
+        let newly_verified = state.candidates[index].status != CandidateStatus::Verified;
+        let blackholed = state.candidates[index]
+            .blackholed_until
+            .is_some_and(|until| now < until);
+        {
+            let candidate = &mut state.candidates[index];
+            candidate.srtt_ms = Some(match candidate.srtt_ms {
+                None => sample,
+                Some(previous) => {
+                    let smoothed = (u64::from(previous) * 7 + u64::from(sample)) / 8;
+                    u32::try_from(smoothed).unwrap_or(u32::MAX)
+                }
+            });
+            candidate.status = CandidateStatus::Verified;
+            candidate.last_rx = Some(now);
+            candidate.last_pong_rx = Some(now);
+            if !blackholed {
+                candidate.verified_at = Some(now);
+            }
+            if usable(pong.observed_addr) {
+                candidate.observed_by_peer = Some(pong.observed_addr);
+            }
+            candidate.failures = 0;
+            candidate.backoff_until = None;
+        }
+        self.stats.pongs_accepted += 1;
+        self.index_candidate(pong.from, probe.addr);
+        // An endpoint reported by a peer may only become a reflexive candidate
+        // when a relay independently observed this node from an address of the
+        // same family; otherwise a peer could publish an arbitrary address in
+        // our name.
+        if self.observed_ips.contains(&pong.observed_addr.ip()) {
+            if self.learn_reflexive(pong.observed_addr, now) {
+                self.on_local_change(now);
+            }
+        } else if !pong.observed_addr.is_unspecified() {
+            self.stats.dropped_unconfirmed_reflexive += 1;
+            debug!(
+                addr = %pong.observed_addr,
+                "ignored a reflexive address that no relay confirmed"
+            );
+        }
+        if newly_verified && !blackholed {
+            self.prefer_fresh_path(&mut state, probe.addr, probe.sent_at);
+        }
+        self.reselect(&mut state, now);
+        debug!(peer = %pong.from.short(), addr = %probe.addr, "direct path verified");
+        self.store_peer(state);
+    }
+
+    /// Moves to a path that just got verified when the selected one has gone
+    /// quiet in the meantime.
+    ///
+    /// The usual reason is that the peer changed networks: the new address
+    /// answered, while nothing has arrived on the old one since the probe was
+    /// sent. Waiting for the old path's dead-path window would black-hole
+    /// traffic for seconds. The old path is marked stale so the hysteresis
+    /// does not switch back to it; a packet arriving on it revives it.
+    fn prefer_fresh_path(
+        &mut self,
+        state: &mut PeerState,
+        fresh: EndpointAddr,
+        probed_at: Instant,
+    ) {
+        let Some(current) = state.selected else {
+            return;
+        };
+        if current == fresh {
+            return;
+        }
+        // Cross-family upgrades wait for symmetric confirmation in `reselect`
+        // so an unconfirmed IPv6 PONG from a concurrent CALLME reprobe cannot
+        // mark a working IPv4 path stale within milliseconds.
+        if current.ip().is_ipv6() != fresh.ip().is_ipv6() {
+            return;
+        }
+        let fresh_confirmed = state
+            .candidates
+            .iter()
+            .find(|c| c.addr == fresh)
+            .is_some_and(|c| c.peer_confirmed);
+        if !fresh_confirmed {
+            return;
+        }
+        let Some(old) = state.candidates.iter_mut().find(|c| c.addr == current) else {
+            return;
+        };
+        if old.last_rx.is_some_and(|last| last >= probed_at) {
+            return;
+        }
+        old.status = CandidateStatus::Stale;
+        old.peer_confirmed = false;
+        debug!(
+            peer = %state.key.short(),
+            from = %current,
+            to = %fresh,
+            "the direct path went quiet while a new one answered; switching"
+        );
+        state.selected = Some(fresh);
+        state.suspect_since = None;
+        Self::reset_quic_progress(state);
+    }
+
+    /// Validates and acts on a CALLME that arrived through the relay.
+    fn handle_callme(
+        &mut self,
+        now: Instant,
+        relay: EndpointAddr,
+        peer: NodeId,
+        payload: &[u8],
+        out: &mut Vec<Outbound>,
+    ) {
+        let Ok(callme) = Callme::decode(payload) else {
+            self.stats.dropped_framing += 1;
+            return;
+        };
+        if !self.source_limiter.allow(now, relay) {
+            self.stats.dropped_rate_limited += 1;
+            return;
+        }
+        if callme.from == self.local || !self.map.contains_key(&callme.from) {
+            self.stats.dropped_not_in_map += 1;
+            return;
+        }
+        if callme.from != peer {
+            self.stats.dropped_unexpected += 1;
+            return;
+        }
+        if callme.to != self.local {
+            self.stats.dropped_not_for_us += 1;
+            return;
+        }
+        if timestamp_off(callme.ts) > TIMESTAMP_WINDOW_SECS {
+            self.stats.dropped_stale_timestamp += 1;
+            return;
+        }
+        let Ok(signing) = callme.signing_bytes() else {
+            self.stats.dropped_framing += 1;
+            return;
+        };
+        if !verify(callme.from, &signing, &callme.sig) {
+            self.stats.dropped_bad_signature += 1;
+            return;
+        }
+        let accepted = self
+            .reply
+            .entry(peer)
+            .or_insert_with(|| ReplyBuckets::new(now));
+        if !accepted.callme_accept.allow(now) {
+            self.stats.dropped_rate_limited += 1;
+            return;
+        }
+        self.stats.callmes_accepted += 1;
+
+        let mut state = self
+            .peers
+            .remove(&peer)
+            .unwrap_or_else(|| PeerState::new(peer, now));
+        // In the economy mode a connection without a flow stays on the relay:
+        // a peer that wants a direct path for a new flow opens a stream, and
+        // that makes this side flow too. A peer without a connection to us is
+        // still answered, because it is about to dial.
+        if self.economy && state.active && !state.flowing {
+            self.store_peer(state);
+            return;
+        }
+        if let Some(map_peer) = self.map.get(&peer) {
+            let endpoints = map_peer.endpoints.clone();
+            state.home_relay = map_peer.home_relay.clone();
+            for endpoint in &endpoints {
+                self.ensure_candidate(&mut state, endpoint.addr, endpoint.kind, now);
+            }
+        }
+        // A CALLME means the peer has no direct path to us, so ours to it may
+        // be one-sided or gone too.
+        self.suspect_selected(&mut state, now, out);
+        for offered in &callme.candidates {
+            let Some(index) = self.ensure_candidate(&mut state, offered.addr, offered.kind, now)
+            else {
+                continue;
+            };
+            let due = {
+                let candidate = &state.candidates[index];
+                let probed_now = candidate.last_probe == Some(now);
+                !probed_now
+                    && (candidate.status != CandidateStatus::Verified
+                        || candidate.last_probe.is_none_or(|last| {
+                            now.saturating_duration_since(last) >= CALLME_REPROBE_AFTER
+                        }))
+            };
+            if due {
+                // An answer to the peer's CALLME: the punch only works while
+                // both sides probe at the same moment.
+                self.send_ping(&mut state, index, now, true, true, out);
+            }
+        }
+        self.store_peer(state);
+    }
+
+    /// Records the source of a valid PING as a candidate and probes it back.
+    ///
+    /// The candidate list is bounded and the probe goes through the normal
+    /// outbound buckets, so a peer cannot use this to make the node allocate or
+    /// send without bound.
+    fn learn_candidate_from_source(
+        &mut self,
+        now: Instant,
+        peer: NodeId,
+        source: EndpointAddr,
+        out: &mut Vec<Outbound>,
+    ) {
+        if !usable(source) {
+            return;
+        }
+        let Some(mut state) = self.peers.remove(&peer) else {
+            return;
+        };
+        let known = state
+            .candidates
+            .iter()
+            .any(|candidate| candidate.addr == source);
+        if let Some(index) = self.ensure_candidate(&mut state, source, EndpointKind::Reflexive, now)
+        {
+            if !known {
+                self.stats.learned_candidates += 1;
+            }
+            state.candidates[index].peer_confirmed = true;
+            // A PING is fresh evidence that the path is worth confirming, and it
+            // proves the peer reaches us from there. A probe back is what
+            // verifies the reverse direction; a lost first probe must not cost a
+            // whole refill interval, so this one is reactive.
+            if state.candidates[index].status == CandidateStatus::Verified {
+                self.reselect(&mut state, now);
+            } else {
+                self.send_ping(&mut state, index, now, true, true, out);
+                // The peer reaches us from an address we never verified while
+                // we use another one: it has probably moved.
+                if state.selected.is_some_and(|selected| selected != source) {
+                    self.suspect_selected(&mut state, now, out);
+                }
+            }
+        }
+        self.store_peer(state);
+    }
+
+    /// Adds a candidate if there is room, dropping a useless one to make room.
+    fn ensure_candidate(
+        &mut self,
+        state: &mut PeerState,
+        addr: EndpointAddr,
+        kind: EndpointKind,
+        now: Instant,
+    ) -> Option<usize> {
+        if !usable(addr) {
+            return None;
+        }
+        if let Some(index) = state
+            .candidates
+            .iter()
+            .position(|candidate| candidate.addr == addr)
+        {
+            return Some(index);
+        }
+        if state.candidates.len() < MAX_CANDIDATES {
+            state.candidates.push(CandidateState::new(addr, kind, now));
+            return Some(state.candidates.len() - 1);
+        }
+        let selected = state.selected;
+        let replacement = state
+            .candidates
+            .iter()
+            .position(|candidate| candidate.status == CandidateStatus::Failed)
+            .or_else(|| {
+                state
+                    .candidates
+                    .iter()
+                    .position(|candidate| candidate.status == CandidateStatus::Unknown)
+            })
+            .or_else(|| {
+                state.candidates.iter().position(|candidate| {
+                    candidate.status == CandidateStatus::Stale && selected != Some(candidate.addr)
+                })
+            })
+            .or_else(|| {
+                // Evict an unconfirmed, lower-priority, or oldest Probing entry
+                // rather than silently dropping a live inbound PING source or
+                // rotated endpoint when all 16 slots are still probing.
+                state
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| {
+                        candidate.status == CandidateStatus::Probing
+                            && selected != Some(candidate.addr)
+                    })
+                    .max_by_key(|(_, candidate)| {
+                        (
+                            Reverse(candidate.peer_confirmed),
+                            candidate.failures,
+                            addr_scope_rank(candidate.addr.ip()),
+                            Reverse(candidate.last_probe),
+                        )
+                    })
+                    .map(|(index, _)| index)
+            })?;
+        let dropped = state.candidates[replacement].addr;
+        state.candidates[replacement] = CandidateState::new(addr, kind, now);
+        state.pending.retain(|probe| probe.addr != dropped);
+        self.unindex_candidate(state.key, dropped);
+        Some(replacement)
+    }
+
+    /// Remembers that a probe went unanswered and backs the candidate off.
+    fn note_probe_failure(&mut self, peer: NodeId, candidate: &mut CandidateState, now: Instant) {
+        // A path that is still delivering traffic is not dead just because one
+        // answer was lost.
+        if candidate
+            .last_rx
+            .is_some_and(|last| now.saturating_duration_since(last) < DIRECT_DEAD_AFTER)
+        {
+            return;
+        }
+        candidate.failures = candidate.failures.saturating_add(1);
+        if candidate.failures < PROBE_FAILURES_BEFORE_BACKOFF {
+            return;
+        }
+        candidate.status = CandidateStatus::Failed;
+        candidate.peer_confirmed = false;
+        let steps = (candidate.failures - PROBE_FAILURES_BEFORE_BACKOFF).min(PROBE_BACKOFF_STEPS);
+        let backoff = PROBE_BACKOFF_BASE
+            .saturating_mul(1u32 << steps)
+            .min(PROBE_BACKOFF_MAX);
+        candidate.backoff_until = Some(now + backoff);
+        self.unindex_candidate(peer, candidate.addr);
+    }
+
+    /// Binds a verified address to its peer for inbound attribution.
+    fn index_candidate(&mut self, peer: NodeId, addr: EndpointAddr) {
+        // Two peers claiming one address is a map anomaly; the first binding
+        // wins so that a later peer cannot redirect another peer's datagrams.
+        self.addr_index.entry(addr).or_insert(peer);
+    }
+
+    fn unindex_candidate(&mut self, peer: NodeId, addr: EndpointAddr) {
+        if self.addr_index.get(&addr) == Some(&peer) {
+            self.addr_index.remove(&addr);
+        }
+    }
+
+    /// Puts a peer's state back and records whether the periodic step has
+    /// work for it.
+    fn store_peer(&mut self, state: PeerState) {
+        let busy = state.active || state.selected.is_some() || !state.pending.is_empty();
+        if busy {
+            self.busy.insert(state.key);
+        } else {
+            self.busy.remove(&state.key);
+        }
+        self.peers.insert(state.key, state);
+    }
+
+    fn remove_peer(&mut self, key: &NodeId) {
+        self.busy.remove(key);
+        if let Some(state) = self.peers.remove(key) {
+            for candidate in &state.candidates {
+                self.unindex_candidate(*key, candidate.addr);
+            }
+        }
+        self.reply.remove(key);
+    }
+
+    /// Sets the local addresses relays observed for this node.
+    ///
+    /// A PONG-observed address whose IP is not in this set is not published:
+    /// the relay's observation is the independent confirmation that the address
+    /// belongs to us. Reports whether the published candidate set changed.
+    pub fn set_observed_ips(
+        &mut self,
+        now: Instant,
+        ips: impl IntoIterator<Item = IpAddr>,
+    ) -> bool {
+        let next: BTreeSet<IpAddr> = ips.into_iter().collect();
+        if next == self.observed_ips {
+            return false;
+        }
+        self.observed_ips = next;
+        self.learned_reflexive
+            .retain(|(addr, _)| self.observed_ips.contains(&addr.ip()));
+        let changed = self.rebuild_local_candidates();
+        if changed {
+            self.on_local_change(now);
+        }
+        changed
+    }
+
+    /// Adds a reflexive address learned from a PONG and reports a change.
+    fn learn_reflexive(&mut self, addr: EndpointAddr, now: Instant) -> bool {
+        if !usable(addr) || self.local_candidates.iter().any(|known| known.addr == addr) {
+            return false;
+        }
+        self.learned_reflexive.retain(|(known, _)| *known != addr);
+        self.learned_reflexive.insert(0, (addr, now));
+        self.learned_reflexive.truncate(MAX_LEARNED_REFLEXIVE);
+        self.rebuild_local_candidates()
+    }
+
+    /// Recomputes the published candidate set and reports whether it changed.
+    fn rebuild_local_candidates(&mut self) -> bool {
+        let mut merged: Vec<Endpoint> = self.local_base.clone();
+        for (addr, _) in &self.learned_reflexive {
+            if usable(*addr) {
+                merged.push(Endpoint {
+                    addr: *addr,
+                    kind: EndpointKind::Reflexive,
+                });
+            }
+        }
+        let merged = select_bounded_candidates(&merged, &self.temporary_v6);
+        let changed = merged != self.local_candidates;
+        self.local_candidates = merged;
+        changed
+    }
+
+    /// Handles a local candidate change: probes restart from the new address.
+    fn on_local_change(&mut self, now: Instant) {
+        self.local_changed = true;
+        let keys: Vec<NodeId> = self.peers.keys().copied().collect();
+        for key in keys {
+            let Some(mut state) = self.peers.remove(&key) else {
+                continue;
+            };
+            // Probes sent from the previous address can no longer be answered,
+            // and every candidate has to be probed again from the new one.
+            // Only a network change starts a new address: what was sent or
+            // verified since the last one already used the current address,
+            // and the candidate change that follows it (the relay reporting
+            // the new reflexive address) must not undo that work.
+            let epoch = self.network_epoch;
+            let current = |at: Instant| epoch.is_some_and(|epoch| at >= epoch);
+            state.pending.retain(|probe| current(probe.sent_at));
+            let keep_selected = state
+                .selected
+                .and_then(|addr| state.candidates.iter().find(|c| c.addr == addr))
+                .and_then(|candidate| candidate.verified_at)
+                .is_some_and(current);
+            for candidate in &mut state.candidates {
+                candidate.last_probe = None;
+                // A selected path was verified from the old address; the peer's
+                // mapping back to us is gone with it, so use the relay until a
+                // PONG verifies a path again.
+                if !keep_selected && state.selected == Some(candidate.addr) {
+                    candidate.status = CandidateStatus::Stale;
+                }
+            }
+            if !keep_selected {
+                state.selected = None;
+                state.suspect_since = None;
+                Self::reset_quic_progress(&mut state);
+            }
+            if self.probes(&state) {
+                state.next_callme = Some(now);
+            }
+            self.store_peer(state);
+        }
+    }
+}
+
+/// True when an address can be a usable candidate.
+///
+/// Loopback, link-local, unspecified, broadcast and multicast addresses never
+/// name a peer reachable across a network, so probing them would only waste
+/// packets and advertise addresses nobody can use.
+fn usable(addr: EndpointAddr) -> bool {
+    if addr.is_unspecified() {
+        return false;
+    }
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            !(ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.octets() == [255, 255, 255, 255]
+                || ip.octets()[0] == 0)
+        }
+        // Only link-local IPv6 addresses are unusable; a global or unique-local
+        // address names a peer the same way an IPv4 one does.
+        IpAddr::V6(ip) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unicast_link_local())
+        }
+    }
+}
+
+/// Publish order of candidate kinds: reflexive, manual, host.
+fn publish_rank(kind: EndpointKind) -> u8 {
+    match kind {
+        EndpointKind::Reflexive => 0,
+        EndpointKind::Manual => 1,
+        EndpointKind::Host => 2,
+    }
+}
+
+/// Returns true for IPv6 Unique Local Addresses (`fc00::/7`).
+fn is_ula_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+/// Returns true for IPv4 shared CGNAT addresses (`100.64.0.0/10`).
+fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0xc0) == 64
+}
+
+/// Slots reserved for each IP address family (IPv4 and IPv6) before filling
+/// the remaining capacity under [`MAX_CANDIDATES`] in global priority order.
+///
+/// Guarantees neither family can crowd the other out when a host accumulates
+/// many addresses of one family.
+const RESERVED_PER_FAMILY: usize = 4;
+
+/// Scope preference for ordering candidates before truncating to 16 entries.
+///
+/// Stable public/global addresses sort ahead of temporary IPv6 and private LAN
+/// IPv4 addresses, which sort ahead of shared CGNAT (`100.64.0.0/10`) and IPv6
+/// ULA (`fc00::/7`).
+pub(crate) fn addr_scope_rank(ip: IpAddr) -> u8 {
+    match ip {
+        IpAddr::V4(v4) if is_cgnat_v4(v4) => 2,
+        IpAddr::V4(v4) if v4.is_private() => 1,
+        IpAddr::V6(v6) if is_ula_v6(v6) => 3,
+        _ => 0,
+    }
+}
+
+pub(crate) fn addr_scope_rank_with(ip: IpAddr, temporary_v6: &HashSet<Ipv6Addr>) -> u8 {
+    match ip {
+        IpAddr::V6(v6) if !is_ula_v6(v6) && temporary_v6.contains(&v6) => 1,
+        _ => addr_scope_rank(ip),
+    }
+}
+
+/// Sort key shared by local candidate collection and outbound candidate pruning.
+pub(crate) fn publish_sort_key_with(
+    endpoint: &Endpoint,
+    temporary_v6: &HashSet<Ipv6Addr>,
+) -> (u8, u8, EndpointAddr) {
+    (
+        publish_rank(endpoint.kind),
+        addr_scope_rank_with(endpoint.addr.ip(), temporary_v6),
+        endpoint.addr,
+    )
+}
+
+/// Deduplicates usable endpoints (keeping the highest-priority `EndpointKind`
+/// per socket address), sorts by priority/scope, and caps at [`MAX_CANDIDATES`]
+/// while reserving up to [`RESERVED_PER_FAMILY`] slots per address family.
+pub(crate) fn select_bounded_candidates(
+    endpoints: &[Endpoint],
+    temporary_v6: &HashSet<Ipv6Addr>,
+) -> Vec<Endpoint> {
+    let mut unique: Vec<Endpoint> = Vec::new();
+    for endpoint in endpoints {
+        if !usable(endpoint.addr) {
+            continue;
+        }
+        if let Some(existing) = unique.iter_mut().find(|known| known.addr == endpoint.addr) {
+            if publish_rank(endpoint.kind) < publish_rank(existing.kind) {
+                existing.kind = endpoint.kind;
+            }
+        } else {
+            unique.push(endpoint.clone());
+        }
+    }
+    unique.sort_by_key(|endpoint| publish_sort_key_with(endpoint, temporary_v6));
+    if unique.len() <= MAX_CANDIDATES {
+        return unique;
+    }
+
+    let mut keep = vec![false; unique.len()];
+    let mut kept = 0usize;
+    let mut v4_reserved = 0usize;
+    let mut v6_reserved = 0usize;
+    for (idx, endpoint) in unique.iter().enumerate() {
+        match endpoint.addr.ip() {
+            IpAddr::V4(_) if v4_reserved < RESERVED_PER_FAMILY => {
+                keep[idx] = true;
+                v4_reserved += 1;
+                kept += 1;
+            }
+            IpAddr::V6(_) if v6_reserved < RESERVED_PER_FAMILY => {
+                keep[idx] = true;
+                v6_reserved += 1;
+                kept += 1;
+            }
+            _ => {}
+        }
+    }
+    for (idx, _) in unique.iter().enumerate() {
+        if kept >= MAX_CANDIDATES {
+            break;
+        }
+        if !keep[idx] {
+            keep[idx] = true;
+            kept += 1;
+        }
+    }
+    unique
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, endpoint)| keep[idx].then_some(endpoint))
+        .collect()
+}
+
+/// Filters and deduplicates a peer's published candidate list.
+fn sanitize_endpoints(endpoints: &[Endpoint]) -> Vec<Endpoint> {
+    select_bounded_candidates(endpoints, &HashSet::new())
+}
+
+/// True when a candidate is verified, not cooling down from a QUIC black hole,
+/// and recently alive.
+fn is_working(candidate: &CandidateState, now: Instant) -> bool {
+    candidate.status == CandidateStatus::Verified
+        && candidate.blackholed_until.is_none_or(|until| now >= until)
+        && candidate
+            .last_rx
+            .is_some_and(|last| now.saturating_duration_since(last) < DIRECT_DEAD_AFTER)
+}
+
+/// Picks the working candidate to use: peer-confirmed before unconfirmed, then
+/// IPv6 before IPv4, then the lowest smoothed RTT, ties by address.
+///
+/// Peer-confirmed candidates rank first so an asymmetric one-way PONG cannot
+/// displace a working confirmed path; IPv6 comes before IPv4 within each tier
+/// because it usually needs no NAT mapping.
+fn best_candidate(
+    candidates: &[CandidateState],
+    now: Instant,
+    skip: Option<EndpointAddr>,
+) -> Option<(EndpointAddr, u32)> {
+    best_candidate_ranked(candidates, now, skip).map(|(addr, rtt, _)| (addr, rtt))
+}
+
+fn best_candidate_ranked(
+    candidates: &[CandidateState],
+    now: Instant,
+    skip: Option<EndpointAddr>,
+) -> Option<(EndpointAddr, u32, bool)> {
+    let mut best: Option<(EndpointAddr, u32, bool)> = None;
+    for candidate in candidates {
+        if skip == Some(candidate.addr) || !is_working(candidate, now) {
+            continue;
+        }
+        let rtt = candidate.srtt_ms.unwrap_or(u32::MAX);
+        let confirmed = candidate.peer_confirmed;
+        let rank = |confirmed: bool, addr: EndpointAddr, rtt: u32| {
+            (!confirmed, addr.ip().is_ipv4(), rtt, addr)
+        };
+        let better = best.is_none_or(|(best_addr, best_rtt, best_confirmed)| {
+            rank(confirmed, candidate.addr, rtt) < rank(best_confirmed, best_addr, best_rtt)
+        });
+        if better {
+            best = Some((candidate.addr, rtt, confirmed));
+        }
+    }
+    best
+}
+
+/// Round trip time in whole milliseconds, rounded and never zero.
+fn rtt_millis(sample: Duration) -> u32 {
+    let micros = sample.as_micros();
+    let millis = (micros + 500) / 1000;
+    u32::try_from(millis).unwrap_or(u32::MAX).max(1)
+}
+
+/// Current UNIX time in seconds, as path messages carry it.
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Distance between a message timestamp and the local clock, in seconds.
+fn timestamp_off(ts: u64) -> u64 {
+    ts.abs_diff(unix_seconds())
+}
+
+/// Verifies an ed25519 signature made by a node key.
+fn verify(from: NodeId, bytes: &[u8], signature: &[u8; 64]) -> bool {
+    UnparsedPublicKey::new(&ED25519, from.as_bytes())
+        .verify(bytes, signature)
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(text: &str) -> EndpointAddr {
+        EndpointAddr::parse(text).expect("address")
+    }
+
+    #[test]
+    fn unusable_addresses_are_rejected() {
+        assert!(!usable(endpoint("127.0.0.1:1000")));
+        assert!(!usable(endpoint("169.254.1.1:1000")));
+        assert!(!usable(endpoint("0.0.0.0:1000")));
+        assert!(!usable(endpoint("224.0.0.1:1000")));
+        assert!(!usable(endpoint("255.255.255.255:1000")));
+        assert!(usable(endpoint("203.0.113.7:1000")));
+    }
+
+    #[test]
+    fn local_candidates_prefer_reflexive_then_manual_then_host() {
+        assert_eq!(publish_rank(EndpointKind::Reflexive), 0);
+        assert_eq!(publish_rank(EndpointKind::Manual), 1);
+        assert_eq!(publish_rank(EndpointKind::Host), 2);
+    }
+
+    fn transaction(index: u16) -> [u8; TX_ID_LEN] {
+        let mut tx = [0; TX_ID_LEN];
+        tx[..2].copy_from_slice(&index.to_be_bytes());
+        tx
+    }
+
+    #[test]
+    fn ping_replay_quota_is_per_peer_and_recovers_when_an_entry_expires() {
+        let mut replay = PingReplay::new();
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(1);
+        let later = now + Duration::from_secs(121);
+        let peer = NodeId::from_bytes([7; 32]);
+        let other = NodeId::from_bytes([8; 32]);
+        assert!(replay.accept(now, soon, peer, transaction(0)));
+        for index in 1..64 {
+            assert!(replay.accept(now, later, peer, transaction(index)));
+        }
+        assert!(!replay.accept(now, later, peer, transaction(64)));
+        assert!(replay.accept(now, later, other, transaction(0)));
+        assert!(replay.accept(soon, later, peer, transaction(64)));
+        assert!(!replay.accept(soon, later, peer, transaction(1)));
+        assert!(replay.accept(later, later + Duration::from_secs(1), peer, transaction(1)));
+    }
+
+    #[test]
+    fn ping_replay_global_cap_fails_closed_and_recovers_after_expiry() {
+        let mut replay = PingReplay::new();
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(1);
+        let later = now + Duration::from_secs(61);
+        let first = NodeId::from_bytes([0; 32]);
+        for peer in 0..64 {
+            let key = NodeId::from_bytes([peer; 32]);
+            for index in 0..64 {
+                let expires_at = if peer == 0 && index == 0 { soon } else { later };
+                assert!(replay.accept(now, expires_at, key, transaction(index)));
+            }
+        }
+        let extra = NodeId::from_bytes([64; 32]);
+        assert!(!replay.accept(now, later, extra, transaction(0)));
+        assert!(replay.accept(soon, later, extra, transaction(0)));
+        assert!(!replay.accept(soon, later, first, transaction(1)));
+        assert!(!replay.accept(soon, later, extra, transaction(1)));
+    }
+
+    #[test]
+    fn pause_stops_all_tick_probes_and_clears_selected_paths() {
+        let mut machine = DirectPath::new(NodeId::from_bytes([1; 32]), [2; 32]);
+        let peer = NodeId::from_bytes([3; 32]);
+        let now = Instant::now();
+        let netmap = Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: latchet_proto::identity::NetworkId::from_bytes([4; 16]),
+                suffix: "latchet.internal".to_owned(),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: NodeId::from_bytes([1; 32]),
+                name: latchet_proto::identity::NodeName::parse("self").unwrap(),
+                ip: std::net::Ipv4Addr::new(100, 64, 0, 1),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+                ip6: None,
+            },
+            peers: vec![latchet_proto::netmap::Peer {
+                key: peer,
+                name: latchet_proto::identity::NodeName::parse("peer").unwrap(),
+                ip: std::net::Ipv4Addr::new(100, 64, 0, 2),
+                ip6: None,
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                endpoints: vec![Endpoint {
+                    addr: endpoint("192.0.2.20:4000"),
+                    kind: EndpointKind::Host,
+                }],
+                home_relay: Some(RelayId::parse("r1").unwrap()),
+                services: Vec::new(),
+                allow_in: Default::default(),
+                allow_out: Default::default(),
+                lock: None,
+                offers: Default::default(),
+            }],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: "AA".to_owned(),
+                sig: "AA".to_owned(),
+            },
+            endpoints: Vec::new(),
+            server_time: 1,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+        machine.on_netmap(now, &netmap);
+        machine.set_local_candidates(
+            now,
+            vec![Endpoint {
+                addr: endpoint("192.0.2.10:4000"),
+                kind: EndpointKind::Host,
+            }],
+        );
+        let initial = machine.on_peer_active(now, peer);
+        assert!(!initial.is_empty());
+
+        machine.pause();
+        assert!(machine.selected_paths().is_empty());
+        assert!(machine.tick(now + PROBE_INTERVAL).is_empty());
+        assert!(machine.tick(now + CALLME_SLOW_INTERVAL).is_empty());
+
+        let resumed = machine.on_peer_active(now + CALLME_SLOW_INTERVAL, peer);
+        assert!(!resumed.is_empty());
+    }
+
+    #[cfg(feature = "transport-probe")]
+    #[test]
+    fn disabled_direct_path_suppresses_probes_and_stays_on_relay() {
+        let mut machine = DirectPath::new(NodeId::from_bytes([1; 32]), [2; 32]);
+        let peer = NodeId::from_bytes([3; 32]);
+        let now = Instant::now();
+        let netmap = Netmap {
+            version: 1,
+            network: latchet_proto::netmap::Network {
+                id: latchet_proto::identity::NetworkId::from_bytes([4; 16]),
+                suffix: "latchet.internal".to_owned(),
+            },
+            self_node: latchet_proto::netmap::SelfNode {
+                key: NodeId::from_bytes([1; 32]),
+                name: latchet_proto::identity::NodeName::parse("self").unwrap(),
+                ip: std::net::Ipv4Addr::new(100, 64, 0, 1),
+                tags: Vec::new(),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+                ip6: None,
+            },
+            peers: vec![latchet_proto::netmap::Peer {
+                key: peer,
+                name: latchet_proto::identity::NodeName::parse("peer").unwrap(),
+                ip: std::net::Ipv4Addr::new(100, 64, 0, 2),
+                ip6: None,
+                tags: Vec::new(),
+                online: true,
+                paused: false,
+                endpoints: vec![Endpoint {
+                    addr: endpoint("192.0.2.20:4000"),
+                    kind: EndpointKind::Host,
+                }],
+                home_relay: Some(RelayId::parse("r1").unwrap()),
+                services: Vec::new(),
+                allow_in: Default::default(),
+                allow_out: Default::default(),
+                lock: None,
+                offers: Default::default(),
+            }],
+            relays: Vec::new(),
+            relay_ticket: latchet_proto::netmap::RelayTicket {
+                payload: "AA".to_owned(),
+                sig: "AA".to_owned(),
+            },
+            endpoints: Vec::new(),
+            server_time: 1,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+        machine.on_netmap(now, &netmap);
+        machine.set_local_candidates(
+            now,
+            vec![Endpoint {
+                addr: endpoint("192.0.2.10:4000"),
+                kind: EndpointKind::Host,
+            }],
+        );
+        machine.set_disabled(true);
+
+        assert!(machine.on_peer_active(now, peer).is_empty());
+        assert!(machine.tick(now + PROBE_INTERVAL).is_empty());
+        assert!(machine.set_flowing(now, peer, true).is_empty());
+        assert!(machine.direct_datagram_target(peer).is_none());
+        assert!(machine.direct_send_target(peer).is_none());
+        assert!(matches!(
+            machine.path_to(peer),
+            Some(PathKind::Relay(id)) if id.as_str() == "r1"
+        ));
+    }
+}

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "latchet"
+version = "0.1.0"
+description = "Python SDK for Latchet: private, end-to-end encrypted networking for apps and agents"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+authors = [{ name = "Latchet contributors" }]
+keywords = ["latchet", "networking", "private-network", "quic", "encryption", "tunnel"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: System :: Networking",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://latchet.dev"
+Repository = "https://github.com/latchet-dev/latchet"
+Documentation = "https://docs.latchet.dev"
+Issues = "https://github.com/latchet-dev/latchet/issues"
+
+[tool.maturin]
+# The native module lives inside the Python package so users only ever see
+# "latchet" and the compiled artifact stays an implementation detail.
+module-name = "latchet._latchet"
+python-source = "python"
+features = ["pyo3/extension-module"]
+# Lab scripts and tests are for this repository, not for people who build the package.
+exclude = ["lab/**", "tests/**"]
+strip = true

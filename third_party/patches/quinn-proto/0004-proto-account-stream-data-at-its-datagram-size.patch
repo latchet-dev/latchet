@@ -1,0 +1,73 @@
+From: Latchet contributors
+Subject: [PATCH 4/4] proto: account received stream data at its datagram's size
+
+Not upstream; the data and this approach are offered on
+https://github.com/quinn-rs/quinn/issues/3006 (question 1 there).
+License: MIT OR Apache-2.0, as quinn-proto.
+
+A STREAM or CRYPTO frame the assembler keeps is a slice of the buffer its
+datagram was received in and keeps all of that buffer alive, but it was
+accounted at the size of its packet's payload. A datagram can carry more than
+the packet that holds the frame (coalesced packets, some of which may not
+decrypt), so a peer could keep up to the 2048 chunks the assembler allows
+before compacting, each holding a whole datagram, while the over-allocation
+check saw only a few bytes each.
+
+The data is now accounted at the length of the datagram it arrived in, so the
+over-allocation check sees what is held and compacts once it exceeds
+max(32 KiB, 1.5 x the data buffered). This bounds what one stream holds only
+when each received datagram is its own allocation: quinn's endpoint copies
+each `poll_recv` buffer into one allocation, so the socket must hand over one
+datagram per buffer (`max_receive_segments() == 1`), as Latchet's socket does.
+Drop this patch when upstream accounts received data at its backing
+allocation.
+
+diff --git a/src/connection/mod.rs b/src/connection/mod.rs
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -247,6 +247,11 @@
+     stats: ConnectionStats,
+     /// QUIC version used for the connection.
+     version: u32,
++    /// Length of the datagram whose packets are being processed, or 0 outside of that
++    ///
++    /// A received datagram is one allocation and buffered STREAM and CRYPTO data keeps all of
++    /// it alive, so this, not the packet payload, is what the data is accounted at.
++    rx_datagram_len: usize,
+ }
+ 
+ impl Connection {
+@@ -365,6 +370,7 @@
+             rng,
+             stats: ConnectionStats::default(),
+             version,
++            rx_datagram_len: 0,
+         };
+         if path_validated {
+             this.on_path_validated();
+@@ -1140,6 +1146,7 @@
+                 self.stats.udp_rx.datagrams += 1;
+                 self.stats.udp_rx.bytes += first_decode.len() as u64;
+                 let data_len = first_decode.len();
++                self.rx_datagram_len = data_len + remaining.as_ref().map_or(0, |data| data.len());
+ 
+                 self.handle_decode(now, remote, ecn, first_decode);
+                 // The current `path` might have changed inside `handle_decode`,
+@@ -1152,6 +1159,7 @@
+                     self.stats.udp_rx.bytes += data.len() as u64;
+                     self.handle_coalesced(now, remote, ecn, data);
+                 }
++                self.rx_datagram_len = 0;
+ 
+                 self.config.qlog_sink.emit_recovery_metrics(
+                     self.pto_count,
+@@ -2754,7 +2762,8 @@
+         let payload = packet.payload.freeze();
+         let mut is_probing_packet = true;
+         let mut close = None;
+-        let payload_len = payload.len();
++        // What buffered data from this packet keeps allocated: the whole datagram
++        let payload_len = payload.len().max(self.rx_datagram_len);
+         let mut ack_eliciting = false;
+         for result in frame::Iter::new(payload)? {
+             let frame = result?;

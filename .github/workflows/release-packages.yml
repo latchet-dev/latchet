@@ -1,0 +1,308 @@
+name: Release packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build, audit, and run registry dry-runs without publishing
+        type: boolean
+        default: true
+      publish_test_registries:
+        description: Publish pre-release packages to TestPyPI (never production registries)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  audit-crates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - name: Check version consistency
+        run: python3 scripts/check-versions.py
+      - name: Package crates in dependency order and audit
+        run: |
+          set -euo pipefail
+          mkdir -p dist/crates
+          : > dist/cargo-list.txt
+          for crate in latchet-proto latchet-sys latchet-audit latchet-policy latchet-tun latchet-core latchet latchet-control latchet-ffi; do
+            echo "=== $crate ===" >> dist/cargo-list.txt
+            cargo package -p "$crate" --list >> dist/cargo-list.txt
+          done
+          # Pack each crate and build it from its tarball against crates.io,
+          # with the packed siblings standing in for the unpublished ones.
+          bash scripts/crates-dry-run.sh
+          if [ -x scripts/audit-packages.sh ]; then
+            bash scripts/audit-packages.sh --cargo-list dist/cargo-list.txt
+          fi
+
+  build-python:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            manylinux: auto
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: auto
+          - os: macos-15
+            target: x86_64-apple-darwin
+            manylinux: off
+          - os: macos-15
+            target: aarch64-apple-darwin
+            manylinux: off
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            manylinux: off
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            manylinux: off
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install maturin
+        run: pip install "maturin>=1.16,<2"
+      - name: Build abi3 wheel with remapped paths
+        shell: bash
+        run: |
+          extra=()
+          if [ "${{ matrix.manylinux }}" != "off" ]; then
+            extra+=(--compatibility "${{ matrix.manylinux }}")
+          fi
+          bindings/python/build.sh --target "${{ matrix.target }}" --out-dir dist/python "${extra[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: python-wheels-${{ matrix.target }}
+          path: bindings/python/dist/python/*.whl
+
+  build-python-sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: pip install "maturin>=1.16,<2"
+      - name: Build source distribution
+        run: |
+          bindings/python/sdist.sh --out-dir bindings/python/dist/sdist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: python-sdist
+          path: bindings/python/dist/sdist/*.tar.gz
+
+  build-node:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            pkg_suffix: linux-x64-gnu
+            npm_os: linux
+            npm_cpu: x64
+            npm_libc: glibc
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            pkg_suffix: linux-arm64-gnu
+            npm_os: linux
+            npm_cpu: arm64
+            npm_libc: glibc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            pkg_suffix: linux-x64-musl
+            npm_os: linux
+            npm_cpu: x64
+            npm_libc: musl
+          - os: macos-15
+            target: x86_64-apple-darwin
+            pkg_suffix: darwin-x64
+            npm_os: darwin
+            npm_cpu: x64
+            npm_libc: ""
+          - os: macos-15
+            target: aarch64-apple-darwin
+            pkg_suffix: darwin-arm64
+            npm_os: darwin
+            npm_cpu: arm64
+            npm_libc: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            pkg_suffix: win32-x64-msvc
+            npm_os: win32
+            npm_cpu: x64
+            npm_libc: ""
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            pkg_suffix: win32-arm64-msvc
+            npm_os: win32
+            npm_cpu: arm64
+            npm_libc: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Build platform native addon
+        shell: bash
+        run: bindings/node/build.sh --target "${{ matrix.target }}"
+      - name: Pack platform prebuild package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./bindings/node/package.json').version")"
+          stage="dist/node-platform/latchet-${{ matrix.pkg_suffix }}"
+          mkdir -p "$stage"
+          cp "bindings/node/latchet-node.${{ matrix.pkg_suffix }}.node" "$stage/"
+          cp LICENSE-APACHE NOTICE "$stage/"
+          node -e '
+            const fs = require("fs");
+            const pkg = {
+              name: "latchet-" + process.argv[1],
+              version: process.argv[2],
+              description: "Prebuilt native addon for latchet (" + process.argv[1] + ")",
+              license: "Apache-2.0",
+              main: "latchet-node." + process.argv[1] + ".node",
+              os: [process.argv[3]],
+              cpu: [process.argv[4]],
+              ...(process.argv[5] ? { libc: [process.argv[5]] } : {}),
+              repository: { type: "git", url: "git+https://github.com/latchet-dev/latchet.git", directory: "bindings/node" },
+              publishConfig: { access: "public" },
+              files: ["latchet-node." + process.argv[1] + ".node", "LICENSE-APACHE", "NOTICE"]
+            };
+            fs.writeFileSync(process.argv[6] + "/package.json", JSON.stringify(pkg, null, 2) + "\n");
+          ' "${{ matrix.pkg_suffix }}" "$version" "${{ matrix.npm_os }}" "${{ matrix.npm_cpu }}" "${{ matrix.npm_libc }}" "$stage"
+          (cd "$stage" && npm pack --pack-destination ../../tarballs)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: node-platform-${{ matrix.pkg_suffix }}
+          path: dist/tarballs/*.tgz
+
+  publish-testpypi:
+    needs: [audit-crates, build-python, build-python-sdist]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_test_registries == true
+    runs-on: ubuntu-latest
+    environment: release-testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: python-*
+          path: dist/python
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/python
+
+  publish-crates:
+    needs: [audit-crates]
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
+    runs-on: ubuntu-latest
+    environment: release-crates
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - name: Obtain short-lived crates.io OIDC token
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: |
+          bash scripts/publish-crates.sh
+
+  publish-pypi:
+    needs: [audit-crates, build-python, build-python-sdist]
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
+    runs-on: ubuntu-latest
+    environment: release-pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: python-*
+          path: dist/python
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/python
+
+  publish-npm:
+    needs: [audit-crates, build-node]
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
+    runs-on: ubuntu-latest
+    environment: release-npm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+      # Node 22 ships npm 10; publishing with the workflow's identity needs 11.5.1 or newer.
+      - name: Use an npm that can publish with OIDC
+        run: |
+          set -euo pipefail
+          npm install -g "npm@>=11.5.1"
+          npm --version | awk -F. '{ if ($1 < 11 || ($1 == 11 && $2 < 5) || ($1 == 11 && $2 == 5 && $3 < 1)) { print "npm is older than 11.5.1"; exit 1 } }'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: node-platform-*
+          path: dist/node-platform
+          merge-multiple: true
+      - name: Publish platform prebuild packages with OIDC provenance
+        run: |
+          set -euo pipefail
+          for tgz in dist/node-platform/*.tgz; do
+            npm publish "$tgz" --provenance --access public
+          done
+      - name: Publish main latchet package with optionalDependencies
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./bindings/node/package.json').version")"
+          stage="dist/node-main"
+          mkdir -p "$stage"
+          cp bindings/node/index.js bindings/node/index.d.ts bindings/node/native.js bindings/node/README.md LICENSE-APACHE NOTICE "$stage/"
+          node -e '
+            const fs = require("fs");
+            const pkg = JSON.parse(fs.readFileSync("bindings/node/package.json", "utf8"));
+            const v = pkg.version;
+            pkg.files = ["index.js", "index.d.ts", "native.js", "README.md", "LICENSE-APACHE", "NOTICE"];
+            pkg.optionalDependencies = {
+              "latchet-linux-x64-gnu": v,
+              "latchet-linux-arm64-gnu": v,
+              "latchet-linux-x64-musl": v,
+              "latchet-darwin-x64": v,
+              "latchet-darwin-arm64": v,
+              "latchet-win32-x64-msvc": v,
+              "latchet-win32-arm64-msvc": v
+            };
+            fs.writeFileSync(process.argv[1] + "/package.json", JSON.stringify(pkg, null, 2) + "\n");
+          ' "$stage"
+          (cd "$stage" && npm publish --provenance --access public)

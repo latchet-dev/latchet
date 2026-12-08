@@ -1,0 +1,234 @@
+//! Application-facing sides of terminated flows.
+
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::sync::{mpsc, Notify};
+
+/// One TCP connection terminated by the stack.
+///
+/// The flow is an ordinary async byte stream: bytes written to it are sent to
+/// the peer that the local application connected to, bytes read from it are
+/// what that peer sent back. Addresses describe the application side (local)
+/// and the peer the application originally dialed (remote).
+pub struct TcpFlow {
+    local: SocketAddr,
+    remote: SocketAddr,
+    stream: DuplexStream,
+    abort: mpsc::Sender<()>,
+}
+
+impl TcpFlow {
+    pub(crate) fn new(
+        local: SocketAddr,
+        remote: SocketAddr,
+        stream: DuplexStream,
+        abort: mpsc::Sender<()>,
+    ) -> Self {
+        Self {
+            local,
+            remote,
+            stream,
+            abort,
+        }
+    }
+
+    /// The application's address and port.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// The peer address and port the application dialed.
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.remote
+    }
+
+    /// Rejects the connection instead of closing it.
+    ///
+    /// The local application sees a reset, which is what a refused connection
+    /// looks like, rather than the orderly end of a connection that was never
+    /// established with the peer. The daemon calls this when it cannot open the
+    /// network stream for a flow.
+    pub fn abort(self) {
+        let _ = self.abort.try_send(());
+        drop(self.stream);
+    }
+}
+
+impl std::fmt::Debug for TcpFlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TcpFlow")
+            .field("local", &self.local)
+            .field("remote", &self.remote)
+            .finish()
+    }
+}
+
+impl AsyncRead for TcpFlow {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TcpFlow {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+/// One UDP flow: a local application endpoint and one overlay endpoint.
+///
+/// Each flow corresponds to one network UDP association, so the daemon has
+/// exactly one place to send the datagrams it receives here and exactly one
+/// place to hand payloads back to. UDP is lossy: a queue that is full drops
+/// datagrams in the direction of the network instead of stalling the stack, and
+/// a write back to the application waits for room so that the stack's own
+/// bounded queue is never exceeded.
+pub struct UdpFlow {
+    local: SocketAddr,
+    remote: SocketAddr,
+    from_app: mpsc::Receiver<Vec<u8>>,
+    to_app: mpsc::Sender<Vec<u8>>,
+}
+
+impl UdpFlow {
+    pub(crate) fn new(
+        local: SocketAddr,
+        remote: SocketAddr,
+        from_app: mpsc::Receiver<Vec<u8>>,
+        to_app: mpsc::Sender<Vec<u8>>,
+    ) -> Self {
+        Self {
+            local,
+            remote,
+            from_app,
+            to_app,
+        }
+    }
+
+    /// The application's address and port.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// The overlay address and port the application sent to.
+    pub fn remote_addr(&self) -> SocketAddr {
+        self.remote
+    }
+
+    /// Waits for the next datagram the local application sent.
+    ///
+    /// Returns `None` when the flow is gone: the stack dropped it after the
+    /// idle timeout, or it shut down.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.from_app.recv().await
+    }
+
+    /// Takes the next datagram the local application sent, if one is waiting.
+    pub fn try_recv(&mut self) -> Option<Vec<u8>> {
+        self.from_app.try_recv().ok()
+    }
+
+    /// Writes one payload back to the local application that owns this flow.
+    ///
+    /// Returns an error once the flow is gone. A full stack queue is not an
+    /// error: the write waits for room.
+    pub async fn send(&self, payload: Vec<u8>) -> Result<(), UdpClosed> {
+        self.to_app.send(payload).await.map_err(|_| UdpClosed)
+    }
+}
+
+impl std::fmt::Debug for UdpFlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpFlow")
+            .field("local", &self.local)
+            .field("remote", &self.remote)
+            .finish()
+    }
+}
+
+/// The flow a payload was meant for is gone.
+#[derive(Debug, thiserror::Error)]
+#[error("UDP flow is closed")]
+pub struct UdpClosed;
+
+/// Moves bytes between one terminated TCP connection and its application-side
+/// stream.
+///
+/// The stack owns the smoltcp socket and the bridge task owns the stream, so
+/// both halves talk through bounded channels. A full channel is the
+/// backpressure signal: it stops the stack from reading from or writing to the
+/// socket, and smoltcp's own buffers then push back on the peer.
+pub(crate) async fn bridge(
+    stream: DuplexStream,
+    mut to_app: mpsc::Receiver<Vec<u8>>,
+    from_app: mpsc::Sender<Vec<u8>>,
+    wake: Arc<Notify>,
+) {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut to_stack = Some(from_app);
+    let mut write_open = true;
+    loop {
+        if to_stack.is_none() && !write_open {
+            break;
+        }
+        tokio::select! {
+            read = reader.read(&mut buf), if to_stack.is_some() => {
+                match read {
+                    Ok(0) | Err(_) => {
+                        // The application closed its write side; forward the
+                        // half-close so the peer sees a FIN.
+                        to_stack = None;
+                        wake.notify_one();
+                    }
+                    Ok(n) => {
+                        if let Some(tx) = to_stack.as_ref() {
+                            if tx.send(buf[..n].to_vec()).await.is_err() {
+                                to_stack = None;
+                            }
+                            wake.notify_one();
+                        }
+                    }
+                }
+            }
+            data = to_app.recv(), if write_open => {
+                match data {
+                    Some(data) => {
+                        if writer.write_all(&data).await.is_err() {
+                            write_open = false;
+                        }
+                        // The stack may have room for more socket data now.
+                        wake.notify_one();
+                    }
+                    None => {
+                        let _ = writer.shutdown().await;
+                        write_open = false;
+                        wake.notify_one();
+                    }
+                }
+            }
+        }
+    }
+    wake.notify_one();
+}

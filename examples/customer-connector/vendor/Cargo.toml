@@ -1,0 +1,19 @@
+[package]
+name = "customer-vendor"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# A standalone project, not a workspace member: it is the example's own
+# program, built with the SDK from this checkout.
+[workspace]
+
+[dependencies]
+latchet = { path = "../../../crates/latchet" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+serde_json = "1"
+
+# The patched quinn-proto of the root workspace (see scripts/vendor-quinn-proto.sh).
+[patch.crates-io]
+quinn-proto = { path = "../../../third_party/quinn-proto" }

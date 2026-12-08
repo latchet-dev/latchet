@@ -1,0 +1,113 @@
+# Run a Latchet node in Kubernetes
+
+Run a Latchet node in your cluster without root privileges, a virtual network
+device, or `NET_ADMIN`. Configure it through Helm values or a `ConfigMap`.
+
+## Install with Helm (recommended)
+
+```sh
+helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace
+printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join \
+  --from-file=LATCHET_JOIN=/dev/stdin
+```
+
+Add `--version <version>` to pin a specific chart release. Reading
+`LATCHET_JOIN` from standard input keeps the key out of shell history and
+process arguments. To declare exposed services or the router role, put them in
+`values.yaml` and apply it with `-f`:
+
+```yaml
+config:
+  router: true
+  expose:
+    - "8080 --target web.shop.svc.cluster.local:80"
+```
+
+```sh
+helm upgrade --install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace -f values.yaml
+```
+
+## Install with the standalone manifest
+
+```sh
+kubectl apply -f https://get.latchet.dev/k8s.yaml
+printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join \
+  --from-file=LATCHET_JOIN=/dev/stdin
+```
+
+The pod starts at once. Until the `latchet-join` Secret exists, it logs what is
+missing (`kubectl -n latchet logs latchet-0`) and waits. A minute or two after
+you create the Secret, the node joins.
+
+The node keeps its identity in the `100 Mi` volume. If the pod is deleted or
+moved, it comes back as the same node, and the `latchet-join` Secret can be
+deleted after first registration.
+
+For an air-gapped cluster or a private registry mirror, override
+`image.repository` / `image.tag` in Helm values (or the `image:` field in
+`k8s.yaml`).
+
+## Expose services and router role
+
+Edit the `latchet-config` `ConfigMap` (or run `helm upgrade`) to declare exposed
+cluster services, local forwards, or router consent:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: latchet-config
+  namespace: latchet
+data:
+  node.conf: |
+    expose 8080 --target web.shop.svc.cluster.local:80
+    expose 5353 --udp --target 10.43.0.10:53
+    router on
+```
+
+`--target` accepts a Kubernetes Service DNS name and port. The node resolves the
+name on every new TCP connection so Service IP changes keep working.
+
+Editing the `ConfigMap` takes effect automatically without restarting the pod;
+syntax errors are logged and ignored while active ports stay up.
+
+Other nodes reach an exposed port at `NODE_NAME.latchet.internal:8080` once the
+network policy allows them.
+
+## Optional: store state in a Kubernetes Secret (Deployment mode)
+
+If your cluster has no `StorageClass` or you prefer a `Deployment` without a
+PVC, set `state.mode=secret`:
+
+```sh
+helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace \
+  --set state.mode=secret
+```
+
+In Secret mode:
+
+* The workload is a `Deployment` (`strategy: Recreate`) with an in-memory
+  `emptyDir` for `/var/lib/latchet`.
+* The chart creates a `Secret` (`latchet-state`) and a `Role` scoped via
+  `resourceNames: [latchet-state]` with verbs `[get, patch]`.
+* On pod restart or rescheduling, the new pod pulls its identity (`node.key`,
+  `state.json`, `node-config.json`) from that Secret and rejoins as the same
+  node.
+
+## Readiness and liveness
+
+* **Liveness** (`latchet --state-dir /var/lib/latchet/node status --live`):
+  exits `0` while the daemon responds and is not failed or stopped (including
+  while waiting for the initial `latchet-join` Secret).
+* **Readiness** (`latchet --state-dir /var/lib/latchet/node status --ready`):
+  exits `0` only after the node is `registered` and holds a network map.
+
+Check status with `kubectl`:
+
+```sh
+kubectl -n latchet get pods
+kubectl -n latchet logs -l app.kubernetes.io/name=latchet
+```

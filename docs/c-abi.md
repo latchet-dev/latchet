@@ -1,0 +1,97 @@
+# C ABI
+
+The C ABI is the shared native library used by the Go, Kotlin, and Swift SDKs
+and by direct C callers. `latchet.h` defines the base API; `latchet_packet.h`
+defines optional packet-mode symbols.
+
+## The rules every call follows
+
+**Version.** Call `latchet_abi_version()` and compare it with
+`LATCHET_ABI_VERSION` from `latchet.h` before any other call.
+
+**Handles.** A node, listener, stream, service, UDP listener, and UDP
+association are each a 64-bit handle. Zero is never valid, and freed handles
+are never reused. Release each handle with its matching `_free` function.
+
+**Options.** Zero `latchet_options`, set `size` to `sizeof(latchet_options)`,
+and fill in the needed fields. Trailing bytes beyond what the loaded library
+knows must be zero (`LATCHET_UNSUPPORTED` otherwise).
+
+Pass either `state_dir` (persistent identity) or `LATCHET_FLAG_EPHEMERAL`
+(in-memory key). Setting neither or both returns an error.
+
+**Errors.** Every fallible function returns a status code and accepts
+`char **out_error` (may be null). On failure, `*out_error` is set to a JSON
+object `{"code","message","hint"}` that you release with
+`latchet_string_free()`.
+
+**Out parameters.** Required out parameters must not be null.
+
+**Strings.** Release every returned `char *` with `latchet_string_free()`,
+except the static strings from `latchet_version()` and `latchet_commit()`.
+
+## Streams
+
+`latchet_dial()`, `latchet_dial_via()`, and `latchet_accept()` return:
+
+- a file descriptor for reading, writing, deadlines, half-close, and close;
+- an optional `latchet_stream` handle (pass null if unused) for
+  `latchet_stream_wait_closed()`, released with `latchet_stream_free()` without
+  closing the descriptor.
+
+## Shutdown
+
+`latchet_shutdown()` initiates shutdown and waits up to the supplied timeout
+(`LATCHET_TIMEOUT` if still draining; repeat calls join the same shutdown).
+`latchet_node_free()` waits up to 10 seconds for shutdown and releases the
+handle.
+
+## Packet mode
+
+The optional packet build (`--features packet`, header `latchet_packet.h`)
+adds `latchet_packet_attach()`, `latchet_packet_input()`,
+`latchet_packet_detach()`, and `latchet_packet_config_json()` for hosts that
+manage their own virtual network interface. A node allows one attached packet
+interface at a time, and the callback must not call `latchet_packet_detach()`.
+
+## Base symbols
+
+Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
+
+- `latchet_abi_version`
+- `latchet_version`
+- `latchet_commit`
+- `latchet_string_free`
+- `latchet_up`
+- `latchet_shutdown`
+- `latchet_node_free`
+- `latchet_listen`
+- `latchet_listener_free`
+- `latchet_accept`
+- `latchet_dial`
+- `latchet_dial_via`
+- `latchet_stream_wait_closed`
+- `latchet_stream_free`
+- `latchet_expose`
+- `latchet_forward`
+- `latchet_proxy`
+- `latchet_service_free`
+- `latchet_bind_udp`
+- `latchet_udp_listener_free`
+- `latchet_udp_recv_from`
+- `latchet_udp_send_to`
+- `latchet_dial_udp`
+- `latchet_udp_socket_free`
+- `latchet_udp_send`
+- `latchet_udp_recv`
+- `latchet_whois`
+- `latchet_status_json`
+- `latchet_set_power_mode`
+- `latchet_mint_join_token`
+
+## Packet symbols (experimental)
+
+- `latchet_packet_attach`
+- `latchet_packet_input`
+- `latchet_packet_detach`
+- `latchet_packet_config_json`
