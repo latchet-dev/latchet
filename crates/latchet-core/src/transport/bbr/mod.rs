@@ -102,6 +102,9 @@ pub(crate) struct Bbr {
     /// Bytes declared lost over the connection's life.
     total_lost: u64,
     policer: Policer,
+    /// xorshift64 state for the gain cycle's start, seeded once per
+    /// connection; never zero.
+    cycle_rng: u64,
     #[cfg(feature = "transport-probe")]
     probe: ProbeMetrics,
 }
@@ -109,6 +112,8 @@ pub(crate) struct Bbr {
 impl Bbr {
     fn new(current_mtu: u16) -> Self {
         let current_mtu = u64::from(current_mtu);
+        let mut seed = [0u8; 8];
+        let _ = getrandom::getrandom(&mut seed);
         Self {
             current_mtu,
             max_bandwidth: BandwidthEstimation::default(),
@@ -143,6 +148,7 @@ impl Bbr {
             round_wait_bytes: 0,
             total_lost: 0,
             policer: Policer::default(),
+            cycle_rng: u64::from_le_bytes(seed) | 1,
             #[cfg(feature = "transport-probe")]
             probe: ProbeMetrics::default(),
         }
@@ -388,16 +394,9 @@ impl Bbr {
         self.mode = Mode::ProbeBw;
         self.last_cycle_start = Some(now);
         // A random start in the gain cycle keeps connections that share a
-        // bottleneck from probing in lockstep. Offset 1 is skipped so the
-        // drain phase always follows the probe phase.
-        let mut byte = [0u8];
-        let _ = getrandom::getrandom(&mut byte);
-        let mut offset = byte[0] % (PACING_GAIN.len() as u8 - 1);
-        if offset >= 1 {
-            offset += 1;
-        }
-        self.current_cycle_offset = offset;
-        self.pacing_gain = PACING_GAIN[offset as usize];
+        // bottleneck from probing in lockstep.
+        self.current_cycle_offset = next_cycle_offset(&mut self.cycle_rng);
+        self.pacing_gain = PACING_GAIN[self.current_cycle_offset as usize];
         self.cwnd_gain = cwnd_gain_for_pacing_gain(self.pacing_gain);
     }
 
@@ -931,6 +930,20 @@ impl RecoveryState {
     }
 }
 
+/// A random start in the gain cycle, never offset 1, so the drain phase
+/// always follows the probe phase.
+fn next_cycle_offset(rng: &mut u64) -> u8 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    let offset = (*rng % (PACING_GAIN.len() as u64 - 1)) as u8;
+    if offset >= 1 {
+        offset + 1
+    } else {
+        offset
+    }
+}
+
 fn min_window(current_mtu: u64) -> u64 {
     4 * current_mtu
 }
@@ -984,11 +997,14 @@ const POLICED_HOLD: Duration = Duration::from_secs(10);
 const POLICED_CHECK_ROUNDS: u32 = 2 * INTERVAL_MIN_ROUNDS;
 const POLICED_CHECK_SKIP_ROUNDS: u32 = 2;
 /// Window gain steps per check period, its ceiling, and the round trips
-/// below which it may rise.
+/// below which it may rise. The ceiling only bounds how far the window may
+/// overshoot before losses pull it back; the policer's drops, not the
+/// ceiling, should stop it. A host that wakes 0.3 ms after the ACK that
+/// opens its window on a 0.8 ms path already needs about 1.4.
 const POLICED_GAIN_RTT: Duration = Duration::from_millis(5);
 const POLICED_GAIN_UP: f32 = 0.02;
 const POLICED_GAIN_DOWN: f32 = 0.05;
-const POLICED_GAIN_MAX: f32 = 1.3;
+const POLICED_GAIN_MAX: f32 = 1.5;
 /// An ACK gap longer than two smoothed RTTs, and at least this, is a stall.
 /// A stall says nothing about the policed rate and voids the interval.
 const POLICED_STALL_MIN: Duration = Duration::from_millis(20);

@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "latchet"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "latchet-core",
  "latchet-proto",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bytes",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-node"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "latchet",
  "napi",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "hex",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-sys"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
 ]

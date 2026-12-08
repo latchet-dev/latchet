@@ -25,7 +25,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
       - name: Check version consistency
-        run: python3 scripts/check-versions.py
+        # The version check reads the whole development tree; the public
+        # repository runs it only where that tree is present.
+        run: |
+          if [ -f scripts/check-versions.py ]; then
+            python3 scripts/check-versions.py
+          fi
       - name: Package crates in dependency order and audit
         run: |
           set -euo pipefail
@@ -163,7 +168,18 @@ jobs:
           node-version: "22"
       - name: Build platform native addon
         shell: bash
-        run: bindings/node/build.sh --target "${{ matrix.target }}"
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
+            # A musl addon must link against musl itself; on a glibc runner the
+            # result loads glibc's dynamic linker and fails on Alpine.
+            docker run --rm -v "$PWD:/work" -w /work/bindings/node \
+              rust:1.89-alpine@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46 \
+              sh -c "apk add -q bash musl-dev && bash build.sh --target x86_64-unknown-linux-musl"
+            sudo chown -R "$(id -u):$(id -g)" bindings/node
+          else
+            bindings/node/build.sh --target "${{ matrix.target }}"
+          fi
       - name: Pack platform prebuild package
         shell: bash
         run: |
@@ -190,6 +206,7 @@ jobs:
             };
             fs.writeFileSync(process.argv[6] + "/package.json", JSON.stringify(pkg, null, 2) + "\n");
           ' "${{ matrix.pkg_suffix }}" "$version" "${{ matrix.npm_os }}" "${{ matrix.npm_cpu }}" "${{ matrix.npm_libc }}" "$stage"
+          mkdir -p dist/tarballs
           (cd "$stage" && npm pack --pack-destination ../../tarballs)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -276,10 +293,13 @@ jobs:
           pattern: node-platform-*
           path: dist/node-platform
           merge-multiple: true
+      # npm's name filter refuses latchet-win32-x64-msvc, so that addon ships
+      # inside the main package instead; native.js loads it from beside itself.
       - name: Publish platform prebuild packages with OIDC provenance
         run: |
           set -euo pipefail
           for tgz in dist/node-platform/*.tgz; do
+            case "$tgz" in *latchet-win32-x64-msvc-*) continue ;; esac
             npm publish "$tgz" --provenance --access public
           done
       - name: Publish main latchet package with optionalDependencies
@@ -289,18 +309,18 @@ jobs:
           stage="dist/node-main"
           mkdir -p "$stage"
           cp bindings/node/index.js bindings/node/index.d.ts bindings/node/native.js bindings/node/README.md LICENSE-APACHE NOTICE "$stage/"
+          tar -xzf dist/node-platform/latchet-win32-x64-msvc-"$version".tgz -C "$stage" --strip-components=1 package/latchet-node.win32-x64-msvc.node
           node -e '
             const fs = require("fs");
             const pkg = JSON.parse(fs.readFileSync("bindings/node/package.json", "utf8"));
             const v = pkg.version;
-            pkg.files = ["index.js", "index.d.ts", "native.js", "README.md", "LICENSE-APACHE", "NOTICE"];
+            pkg.files = ["index.js", "index.d.ts", "native.js", "latchet-node.win32-x64-msvc.node", "README.md", "LICENSE-APACHE", "NOTICE"];
             pkg.optionalDependencies = {
               "latchet-linux-x64-gnu": v,
               "latchet-linux-arm64-gnu": v,
               "latchet-linux-x64-musl": v,
               "latchet-darwin-x64": v,
               "latchet-darwin-arm64": v,
-              "latchet-win32-x64-msvc": v,
               "latchet-win32-arm64-msvc": v
             };
             fs.writeFileSync(process.argv[1] + "/package.json", JSON.stringify(pkg, null, 2) + "\n");

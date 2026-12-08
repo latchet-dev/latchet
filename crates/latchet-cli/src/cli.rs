@@ -290,7 +290,7 @@ pub enum Command {
         #[arg(value_name = "on|off")]
         value: String,
     },
-    /// Print the URL of the loopback proxy that reaches the network.
+    /// Print the app proxy URL: a password in the URL, reaches all this node can.
     ///
     /// The address (port and token) is saved in the state directory and comes
     /// back at the next start, so it can be stored in other programs. The URL
@@ -304,7 +304,9 @@ pub enum Command {
         #[arg(long)]
         new: bool,
     },
-    /// Show the local proxy's addresses and what this machine already does about proxies.
+    /// Show the browser and system proxy: no password, only private names go through Latchet.
+    ///
+    /// It also reports what this machine already does about proxies.
     ///
     /// Needs local-proxy on (latchet set local-proxy on). Prints the proxy, the script
     /// and the name lists it serves, whether the system proxy is set and to what,
@@ -325,6 +327,8 @@ pub enum Command {
         /// Peer node name.
         node: String,
     },
+    /// Log out of the network and stop the daemon; the same as down --logout.
+    Logout,
     /// Stop the daemon of this state directory.
     Down {
         /// Log out of the network before stopping.
@@ -385,6 +389,10 @@ pub enum ExposeAction {
         /// Local port of the service, or a list or range of ports.
         #[arg(value_name = "PORTS")]
         ports: String,
+        /// Local service as HOST:PORT, the same as --target. Without it the
+        /// service is 127.0.0.1 on the same port.
+        #[arg(value_name = "TARGET", conflicts_with = "target")]
+        target_arg: Option<String>,
         /// Overlay port to publish, when it differs from the local port.
         #[arg(long = "as", value_name = "PORT")]
         as_port: Option<u16>,
@@ -405,12 +413,16 @@ pub enum ExposeAction {
         #[arg(long)]
         proxy_protocol: bool,
     },
+    /// List the ports this node publishes; the same as expose with no subcommand.
+    #[command(visible_alias = "ls")]
+    List,
     /// Stop publishing ports that expose add published.
     ///
     /// PORTS is the overlay port, or a list or range such as 47984,47989 or
     /// 47998-48000. The port is also removed from the saved set, so it does not
     /// come back at the next start. A port declared with --expose or a config
     /// file is changed there instead.
+    #[command(visible_aliases = ["rm", "remove"])]
     Del {
         /// Overlay port, or a list or range of ports.
         #[arg(value_name = "PORTS")]
@@ -435,8 +447,8 @@ pub enum ForwardAction {
     /// match. Either every port is forwarded or none is. A list cannot be
     /// combined with --unix or --via.
     Add {
-        /// Local loopback port to listen on, or a list or range of ports; with
-        /// --unix, the target NODE:PORT.
+        /// Local loopback port to listen on, or a list or range of ports. With
+        /// --unix the socket path goes to --unix and this is the target NODE:PORT.
         #[arg(value_name = "LOCAL_PORT")]
         local_port: String,
         /// Target inside the network as NODE:PORT, or HOST:PORT with --via; with
@@ -455,6 +467,9 @@ pub enum ForwardAction {
         #[arg(long)]
         udp: bool,
     },
+    /// List the forwards of this node; the same as forward with no subcommand.
+    #[command(visible_alias = "ls")]
+    List,
     /// Stop forwards that forward add started.
     ///
     /// LOCAL_PORT is the local port the forward listens on, or a list or range
@@ -462,6 +477,7 @@ pub enum ForwardAction {
     /// also removed from the saved set, so it does not come back at the next
     /// start. A forward declared with --forward or a config file is changed
     /// there instead.
+    #[command(visible_aliases = ["rm", "remove"])]
     Del {
         /// Local loopback port, or a list or range of ports.
         #[arg(value_name = "LOCAL_PORT", required_unless_present = "unix")]
@@ -894,13 +910,17 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             print_services(json, &services);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Expose { action: None } => {
+        Command::Expose {
+            action: None | Some(ExposeAction::List),
+        } => {
             let services: ServicesView =
                 protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
             print_expose_list(json, &services);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Forward { action: None } => {
+        Command::Forward {
+            action: None | Some(ForwardAction::List),
+        } => {
             let services: ServicesView =
                 protocol::call_typed_once(&state_dir, Method::Services, json!({})).await?;
             print_forward_list(json, &services);
@@ -910,12 +930,14 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             action:
                 Some(ExposeAction::Add {
                     ports,
+                    target_arg,
                     as_port,
                     target,
                     udp,
                     proxy_protocol,
                 }),
         } => {
+            let target = target.or(target_arg);
             if udp && proxy_protocol {
                 return Err(ErrorObject::new(
                     ErrorCode::InvalidArgument,
@@ -1154,7 +1176,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             print_ping(json, &view);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Down { logout } => {
+        command @ (Command::Down { .. } | Command::Logout) => {
+            let logout = matches!(command, Command::Logout | Command::Down { logout: true });
             let params = if logout {
                 json!({ "logout": true })
             } else {
@@ -3177,6 +3200,48 @@ mod tests {
         assert!(!is_port_list(&ports));
         assert_eq!(parse_port_list(&ports).expect("one port"), vec![8000]);
         assert_eq!(as_port, Some(80));
+    }
+
+    #[test]
+    fn expose_add_takes_the_target_as_a_second_argument() {
+        let command = Cli::try_parse_from(["latchet", "expose", "add", "8000", "127.0.0.1:8080"])
+            .expect("expose with a target argument");
+        let Command::Expose {
+            action: Some(ExposeAction::Add {
+                target_arg, target, ..
+            }),
+        } = command.command
+        else {
+            panic!("expected expose add");
+        };
+        assert_eq!(target_arg.as_deref(), Some("127.0.0.1:8080"));
+        assert_eq!(target, None);
+        assert!(Cli::try_parse_from([
+            "latchet",
+            "expose",
+            "add",
+            "8000",
+            "127.0.0.1:8080",
+            "--target",
+            "127.0.0.1:9000",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn the_common_short_names_parse() {
+        for argv in [
+            &["latchet", "expose", "rm", "8000"][..],
+            &["latchet", "expose", "remove", "8000"],
+            &["latchet", "forward", "rm", "18000"],
+            &["latchet", "expose", "ls"],
+            &["latchet", "expose", "list"],
+            &["latchet", "forward", "ls"],
+        ] {
+            Cli::try_parse_from(argv).unwrap_or_else(|error| panic!("{argv:?}: {error}"));
+        }
+        let command = Cli::try_parse_from(["latchet", "logout"]).expect("logout");
+        assert!(matches!(command.command, Command::Logout));
     }
 
     #[test]

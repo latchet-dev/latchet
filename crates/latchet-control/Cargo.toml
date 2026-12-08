@@ -19,9 +19,9 @@ lab-counters = []
 
 [dependencies]
 hex = { workspace = true }
-latchet-core = { version = "0.1.0", path = "../latchet-core" }
-latchet-policy = { version = "0.1.0", path = "../latchet-policy" }
-latchet-proto = { version = "0.1.0", path = "../latchet-proto" }
+latchet-core = { version = "0.1.1", path = "../latchet-core" }
+latchet-policy = { version = "0.1.1", path = "../latchet-policy" }
+latchet-proto = { version = "0.1.1", path = "../latchet-proto" }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

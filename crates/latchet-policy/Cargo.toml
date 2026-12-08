@@ -15,7 +15,7 @@ categories = ["network-programming"]
 include = ["Cargo.toml", "src/**"]
 
 [dependencies]
-latchet-proto = { version = "0.1.0", path = "../latchet-proto" }
+latchet-proto = { version = "0.1.1", path = "../latchet-proto" }
 serde = { workspace = true }
 
 [dev-dependencies]

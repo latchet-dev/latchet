@@ -19,10 +19,10 @@ name = "latchet"
 path = "src/main.rs"
 
 [dependencies]
-latchet = { version = "0.1.0", path = "../latchet" }
-latchet-audit = { version = "0.1.0", path = "../latchet-audit" }
-latchet-core = { version = "0.1.0", path = "../latchet-core", features = ["cross-org"] }
-latchet-proto = { version = "0.1.0", path = "../latchet-proto", features = ["cross-org"] }
+latchet = { version = "0.1.1", path = "../latchet" }
+latchet-audit = { version = "0.1.1", path = "../latchet-audit" }
+latchet-core = { version = "0.1.1", path = "../latchet-core", features = ["cross-org"] }
+latchet-proto = { version = "0.1.1", path = "../latchet-proto", features = ["cross-org"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -42,7 +42,7 @@ webpki-roots = { workspace = true }
 
 # TUN mode is Unix only: Windows cross builds must not pull the device crate in.
 [target.'cfg(unix)'.dependencies]
-latchet-tun = { version = "0.1.0", path = "../latchet-tun" }
+latchet-tun = { version = "0.1.1", path = "../latchet-tun" }
 tokio-tun = { workspace = true }
 
 # The TUN bridge unit tests build IPv4 packets with the same wire types the

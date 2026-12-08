@@ -1068,6 +1068,7 @@ latchet status --ready --state-dir /tmp/state-api   # exit 0 when registered wit
 latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
+latchet logout --state-dir /tmp/state-api           # leave the network, then stop
 ```
 
 In containers and Kubernetes, declare exposed ports, local forwards, and router
@@ -1175,12 +1176,14 @@ exits 0 under the same condition). `routes_waiting` names routes whose router ha
 These examples use the default state directory; pass `--state-dir` if needed.
 
 ```sh
-latchet expose add 8000 --target 127.0.0.1:8080 --json
-latchet expose add 9000 --udp --target 127.0.0.1:9000 --json
+latchet expose add 8000                          # the service on 127.0.0.1:8000
+latchet expose add 8000 127.0.0.1:8080 --json    # a service on another port
+latchet expose add 9000 --udp --json
 latchet expose add 8000 --target 127.0.0.1:8080 --proxy-protocol --json
 ```
 
-`--target` accepts `HOST:PORT` (DNS names are resolved per new TCP connection;
+Without a target the service is `127.0.0.1` on the same port. The target is the
+second argument or `--target`; `--target` accepts `HOST:PORT` (DNS names are resolved per new TCP connection;
 UDP requires an IP address). `--proxy-protocol` (TCP only, incompatible with
 `--udp`) sends a PROXY protocol v2 header carrying peer node name and tags; see
 [Recipe: pass Latchet identity to an HTTP proxy](reference/recipe-proxy-protocol.md).
@@ -1213,6 +1216,9 @@ latchet forward del 18000          # also: --udp, a list or range, --unix /tmp/l
 latchet expose                     # list the ports this node publishes
 latchet forward                    # list the forwards of this node
 ```
+
+`del` is also `rm` or `remove`, and the lists are also `latchet expose ls` (or
+`list`) and `latchet forward ls`.
 
 A node started with `--ephemeral` saves nothing: its ports and forwards last
 until the daemon stops. `latchet down --logout` deletes them with the rest of

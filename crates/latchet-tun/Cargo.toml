@@ -18,7 +18,7 @@ include = ["Cargo.toml", "src/**"]
 # The DNS records and route targets come from the network map types, so this
 # crate uses the same parsing and matching code as the node instead of a second
 # copy of it.
-latchet-proto = { version = "0.1.0", path = "../latchet-proto" }
+latchet-proto = { version = "0.1.1", path = "../latchet-proto" }
 smoltcp = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }

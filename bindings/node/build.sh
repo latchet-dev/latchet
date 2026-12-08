@@ -114,10 +114,19 @@ extra_target_flags=""
 if [[ "$target" == *-pc-windows-msvc ]]; then
     # Bundle the static C runtime so Windows hosts without VCRUNTIME140 can load the addon.
     extra_target_flags=" -C target-feature=+crt-static"
+elif [[ "$target" == *-linux-musl ]]; then
+    # musl links statically by default, which cannot produce a shared library;
+    # the addon loads into a Node process that already has the C runtime.
+    extra_target_flags=" -C target-feature=-crt-static"
 fi
 remap_flags="--remap-path-prefix=${REPO_ROOT}=latchet --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo --remap-path-prefix=/usr/local/cargo=cargo --remap-path-prefix=/work=latchet"
 (
     export "$var_name=${cur_flags:+$cur_flags }${remap_flags}${extra_target_flags}"
+    if [[ "$target" == *-apple-darwin ]]; then
+        # Cargo's strip leaves a dylib that current dyld refuses ("mis-aligned
+        # LINKEDIT string pool"); strip it with the system tool below instead.
+        export CARGO_PROFILE_RELEASE_STRIP=false
+    fi
     "${build[@]}"
 )
 
@@ -147,6 +156,12 @@ if [ ! -f "$artifact_dir/$library" ]; then
     exit 1
 fi
 cp "$artifact_dir/$library" "latchet-node.$tag.node"
+if [[ "$target" == *-apple-darwin ]] && [ "$profile" = release ]; then
+    # Strip local symbols, then sign again: stripping breaks the ad-hoc
+    # signature, and arm64 macOS refuses to load an unsigned library.
+    strip -x "latchet-node.$tag.node"
+    codesign --force --sign - "latchet-node.$tag.node"
+fi
 echo "addon: $(pwd)/latchet-node.$tag.node"
 
 if [ "$check" = 1 ]; then

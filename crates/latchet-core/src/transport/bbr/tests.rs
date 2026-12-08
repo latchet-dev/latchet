@@ -7,6 +7,30 @@ const MSS: u64 = 1200;
 const RTT: Duration = Duration::from_millis(50);
 /// 10 Mbit/s in bytes per second.
 const FAST: u64 = 1_250_000;
+/// Gain cycle seed for the simulated paths, so every run is the same.
+const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// A controller whose gain cycle starts from `seed`.
+fn seeded(seed: u64) -> Bbr {
+    let mut bbr = Bbr::new(MSS as u16);
+    bbr.cycle_rng = seed;
+    bbr
+}
+
+/// One seed for each offset the gain cycle can start at.
+fn seeds_for_every_cycle_start() -> Vec<u64> {
+    let mut seeds: Vec<(u8, u64)> = Vec::new();
+    let mut seed = SEED;
+    while seeds.len() < PACING_GAIN.len() - 1 {
+        let mut probe = seed;
+        let offset = next_cycle_offset(&mut probe);
+        if seeds.iter().all(|&(o, _)| o != offset) {
+            seeds.push((offset, seed));
+        }
+        seed = seed.wrapping_add(2);
+    }
+    seeds.into_iter().map(|(_, seed)| seed).collect()
+}
 
 /// An ACK-clocked bulk sender on a link that delivers one packet at a time.
 ///
@@ -24,7 +48,7 @@ struct Path {
 impl Path {
     fn new() -> Self {
         Self {
-            bbr: Bbr::new(MSS as u16),
+            bbr: seeded(SEED),
             base: Instant::now(),
             clock: RTT,
             next_pn: 0,
@@ -379,7 +403,7 @@ impl Sim {
             Limit::Shaper { .. } => 0,
         };
         Self {
-            bbr: Bbr::new(MSS as u16),
+            bbr: seeded(SEED),
             base: Instant::now(),
             now: Duration::ZERO,
             rtt,
@@ -783,32 +807,44 @@ fn after_the_hold_one_matching_interval_resumes_the_policed_rate() {
 #[test]
 fn a_short_path_widens_the_policed_window_until_the_policer_drops() {
     let rate = POLICED * 4;
-    for (rtt, widens) in [
-        (Duration::from_micros(800), true),
-        (Duration::from_millis(20), false),
-    ] {
-        let mut sim = Sim::new(
-            rtt,
-            Limit::Policer {
-                rate,
-                burst: 4 << 20,
-            },
-        );
-        // 0.3 ms from the ACK that opens the window to the next send: on a
-        // 0.8 ms path a third of the round, on a 20 ms path nothing.
-        sim.wake = Duration::from_micros(300);
-        sim.run(secs(2.0), |_, _| {});
-        assert!(sim.bbr.policer.in_use, "policer not found at {rtt:?}");
-        let (loss, delivered) = sim.measure(secs(2.0), secs(5.0));
-        let gain = sim.bbr.policer.gain;
-        assert_eq!(gain > 1.0, widens, "gain {gain} at {rtt:?}");
-        assert!(loss <= 0.05, "loss {:.1}% at {rtt:?}", loss * 100.0);
-        assert!(
-            delivered * 10 >= rate * 9,
-            "delivered {:.1} Mbit/s behind a {:.1} Mbit/s policer at {rtt:?}",
-            mbit(delivered),
-            mbit(rate)
-        );
+    // Where the gain cycle starts decides when the policer is found and how
+    // far below its rate the policed rate lands, so every start is checked.
+    for seed in seeds_for_every_cycle_start() {
+        for (rtt, widens) in [
+            (Duration::from_micros(800), true),
+            (Duration::from_millis(20), false),
+        ] {
+            let mut sim = Sim::new(
+                rtt,
+                Limit::Policer {
+                    rate,
+                    burst: 4 << 20,
+                },
+            );
+            sim.bbr.cycle_rng = seed;
+            // 0.3 ms from the ACK that opens the window to the next send: on
+            // a 0.8 ms path a third of the round, on a 20 ms path nothing.
+            sim.wake = Duration::from_micros(300);
+            sim.run(secs(2.0), |_, _| {});
+            assert!(
+                sim.bbr.policer.in_use,
+                "policer not found at {rtt:?}, seed {seed:#x}"
+            );
+            let (loss, delivered) = sim.measure(secs(2.0), secs(5.0));
+            let gain = sim.bbr.policer.gain;
+            assert_eq!(gain > 1.0, widens, "gain {gain} at {rtt:?}, seed {seed:#x}");
+            assert!(
+                loss <= 0.05,
+                "loss {:.1}% at {rtt:?}, seed {seed:#x}",
+                loss * 100.0
+            );
+            assert!(
+                delivered * 10 >= rate * 9,
+                "delivered {:.1} Mbit/s behind a {:.1} Mbit/s policer at {rtt:?}, seed {seed:#x}",
+                mbit(delivered),
+                mbit(rate)
+            );
+        }
     }
 }
 
