@@ -1,14 +1,12 @@
 # The Swift SDK's memory on Apple platforms, read the way the platform counts it
 # (phys_footprint and resident size of the test process), in the iOS simulator
-# and on macOS, against a real control plane, relay and Rust echo node on this
-# Mac's loopback. The numbers go to the log and the job summary.
+# and on macOS, against a real control plane, relay and Rust echo node on the
+# runner's loopback. The numbers go to the log and the job summary.
 #
-# Everything a job installs or builds stays under the runner directory (see
+# The jobs run on GitHub-hosted Apple silicon runners (macos-15, arm64). What a
+# job installs or builds stays under the runner's tool cache (see
 # scripts/apple-toolchain.sh); the simulator device a job creates is deleted at
 # its end, also when it fails.
-# The jobs run on a self-hosted Mac. A public repository must not let a pull
-# request run code there, so this workflow only starts by hand and every job
-# waits for approval in the self-hosted-mac environment.
 name: iOS memory
 
 on:
@@ -24,8 +22,7 @@ defaults:
 jobs:
   xcframework:
     name: XCFramework
-    runs-on: [self-hosted, latchet-mac]
-    environment: self-hosted-mac
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain and the Apple targets
@@ -41,8 +38,7 @@ jobs:
   simulator:
     name: Memory in the iOS simulator
     needs: xcframework
-    runs-on: [self-hosted, latchet-mac]
-    environment: self-hosted-mac
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain and the Apple targets
@@ -92,8 +88,7 @@ jobs:
   macos:
     name: Memory on macOS
     needs: xcframework
-    runs-on: [self-hosted, latchet-mac]
-    environment: self-hosted-mac
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain and the Apple targets

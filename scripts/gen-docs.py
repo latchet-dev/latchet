@@ -42,7 +42,7 @@ target/lab-work/perf-gnu.json and perf-musl.json (what lab/bench.sh writes)
 replace "builds"; and a fresh target/lab-work/size-impact.json (what
 scripts/measure-sdk-impact.sh writes) replaces "size_impact", so a release
 reruns those measurements and then this script. The "mobile" member takes the
-lines the Android and Swift memory tests print on the Mac runner
+lines the Android and Swift memory tests print on the CI runners
 (.github/workflows/android-memory.yml and ios-memory.yml), saved as
 target/lab-work/mobile/android-arm64-v8a.txt and ios-simulator.txt, and
 target/lab-work/perf-memory-first.json, the perf-gnu.json of lab/bench.sh run
@@ -210,7 +210,7 @@ RESOURCE_HEAP_MOMENTS = ("heap_idle", "heap_connections", "heap_transfer") + tup
     "heap_transfer" + str(n) for n in range(2, 9)
 )
 # The phone measurements: what the Android and Swift memory tests print when run
-# on the Mac runner, and lab/bench.sh run with the memory-first build.
+# on the CI runners, and lab/bench.sh run with the memory-first build.
 MOBILE_LOGS = {
     "android-arm64-v8a": "target/lab-work/mobile/android-arm64-v8a.txt",
     "ios-simulator": "target/lab-work/mobile/ios-simulator.txt",

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host orchestrator for AndroidPowerAndRecoveryTest on an arm64 Android emulator.
+# Host orchestrator for AndroidPowerAndRecoveryTest on an Android emulator.
 # Synchronizes window boundaries, dumpsys batterystats, adb svc wifi/data toggles,
 # and userspace proxy fault injection over ADB broadcasts.
 #
