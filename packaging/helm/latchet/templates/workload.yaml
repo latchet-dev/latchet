@@ -1,0 +1,128 @@
+{{- $mode := include "latchet.stateMode" . -}}
+{{- $fullname := include "latchet.fullname" . -}}
+apiVersion: apps/v1
+kind: {{ if eq $mode "secret" }}Deployment{{ else }}StatefulSet{{ end }}
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "latchet.labels" . | nindent 4 }}
+spec:
+  {{- if eq $mode "statefulset" }}
+  serviceName: {{ $fullname }}
+  {{- else }}
+  strategy:
+    type: Recreate
+  {{- end }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "latchet.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "latchet.selectorLabels" . | nindent 8 }}
+        {{- include "latchet.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $fullname }}
+      automountServiceAccountToken: {{ eq $mode "secret" }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: latchet
+          image: {{ include "latchet.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - up
+            - --state-dir
+            - /var/lib/latchet/node
+            - --join-file
+            - /etc/latchet-join/{{ .Values.joinSecret.key }}
+            - --config
+            - /etc/latchet/node.conf
+            {{- if eq $mode "secret" }}
+            - --state-secret
+            - {{ include "latchet.stateSecretName" . }}
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- if or .Values.nodeName .Values.extraEnv }}
+          env:
+            {{- if .Values.nodeName }}
+            - name: LATCHET_NAME
+              value: {{ .Values.nodeName | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- if .Values.probes.enabled }}
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/latchet
+                - --state-dir
+                - /var/lib/latchet/node
+                - status
+                - --live
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/latchet
+                - --state-dir
+                - /var/lib/latchet/node
+                - status
+                - --ready
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/latchet
+            - name: join
+              mountPath: /etc/latchet-join
+              readOnly: true
+            - name: config
+              mountPath: /etc/latchet
+              readOnly: true
+      volumes:
+        - name: join
+          secret:
+            secretName: {{ .Values.joinSecret.name }}
+            optional: {{ .Values.joinSecret.optional }}
+        - name: config
+          configMap:
+            name: {{ include "latchet.configMapName" . }}
+        {{- if eq $mode "secret" }}
+        - name: state
+          emptyDir:
+            medium: Memory
+        {{- end }}
+  {{- if eq $mode "statefulset" }}
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- if .Values.state.storageClassName }}
+        storageClassName: {{ .Values.state.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.state.storageSize }}
+  {{- end }}

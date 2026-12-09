@@ -1,0 +1,91 @@
+{
+  "service": "Redis",
+  "summary": "In-memory data store that speaks RESP.",
+  "listening_ports": [
+    {
+      "port": 6379,
+      "proto": "tcp",
+      "purpose": "The RESP protocol: the whole data store, including administrative commands such as CONFIG, ACL and FLUSHALL."
+    }
+  ],
+  "must_not_publish": [
+    {
+      "port": 26379,
+      "proto": "tcp",
+      "reason": "Sentinel announces primaries and replicas and votes on failover; publishing it lets a peer see and influence how the deployment fails over."
+    },
+    {
+      "port": 16379,
+      "proto": "tcp",
+      "reason": "The cluster bus carries membership and slot gossip; it must stay between cluster nodes."
+    },
+    {
+      "port": 9121,
+      "proto": "tcp",
+      "reason": "The metrics exporter is unauthenticated and reveals keys, memory use and command rates."
+    }
+  ],
+  "policy": {
+    "rules": [
+      {
+        "src": [
+          "{client}"
+        ],
+        "dst": [
+          "{server}"
+        ],
+        "ports": [
+          "tcp:6379"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:6379",
+        "expect": "allow"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:26379",
+        "expect": "deny"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:16379",
+        "expect": "deny"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:9121",
+        "expect": "deny"
+      }
+    ]
+  },
+  "detect": {
+    "images": [
+      "redis",
+      "valkey"
+    ],
+    "dependencies": [
+      "redis",
+      "ioredis",
+      "aioredis",
+      "redis-py",
+      "go-redis",
+      "lettuce",
+      "jedis"
+    ],
+    "ports": [
+      6379
+    ]
+  },
+  "notes": [
+    "There is no per-key authorization in the network layer: a peer allowed on 6379 gets the whole database, including FLUSHALL and CONFIG SET. Use Redis ACLs and a dedicated user for each allowed client.",
+    "Keep Sentinel, the cluster bus and the metrics exporter off the published port list."
+  ]
+}

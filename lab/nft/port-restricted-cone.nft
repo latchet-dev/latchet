@@ -1,0 +1,22 @@
+# Port restricted cone NAT (RFC 4787 terms, usually called NAT type 3).
+#
+# Mapping:   endpoint independent. The external port stays the source port, so
+#            every destination sees the same external address and port.
+# Filtering: address and port dependent. An inbound UDP packet is delivered only
+#            when it comes from an address and port the LAN host has sent to,
+#            which is what connection tracking gives a plain masquerade rule.
+#            There is no rule that delivers unsolicited packets.
+#
+# Placeholders: __WAN_IF__ __CIDR__ (the others are unused here).
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr __CIDR__ masquerade
+    }
+    # An unsolicited packet is dropped silently, instead of being answered with
+    # an ICMP error.
+    chain input {
+        type filter hook input priority 0; policy accept;
+        iifname "__WAN_IF__" meta l4proto udp drop
+    }
+}

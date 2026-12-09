@@ -1,0 +1,171 @@
+# Go SDK quick reference
+
+Module: `latchet.dev/latchet` (Apache-2.0), Go 1.21 or newer, cgo enabled.
+Install per [Installing an SDK](install-sdk.md).
+
+<!-- sdk-footprint:go -->
+Measured footprint on Linux amd64 (`v0.1.0`): **6.6 MiB** binary increment by default (**6.0 MiB** with `go build -ldflags="-s -w"`; 7.4 MiB / 4.9 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+<!-- /sdk-footprint:go -->
+
+## Join
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+
+node, err := latchet.Up(ctx, latchet.Options{
+	Name:      "api",
+	StateDir:  "./latchet-state",   // keeps the key and the identity across runs
+	Timeout:   30 * time.Second,   // default deadline for control calls
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer node.Close()
+```
+
+`Options`:
+
+| Field | Meaning |
+|---|---|
+| `JoinToken` | the join key; empty reads `LATCHET_JOIN` |
+| `StateDir` | the directory that keeps `node.key` across runs |
+| `Name` | requested on the first registration |
+| `Ephemeral` | keep the key in memory and write nothing to disk |
+| `Gateway` | serve the public ingress entries the network assigns to a gateway node |
+| `Timeout` | default deadline for control calls |
+| `ShutdownTimeout` | how long `Close` waits for peers to acknowledge in-flight data (default 2 s) |
+
+Set exactly one of `StateDir` or `Ephemeral` (`invalid_argument` otherwise).
+Never commit the state directory.
+
+## Publish and serve
+
+```go
+listener, err := node.Listen(8000)   // publishes tcp:8000 inside the network
+if err != nil {
+	log.Fatal(err)
+}
+http.Serve(listener, handler)        // ordinary net/http
+```
+
+`Accept` returns `net.Conn`; assert it to `*latchet.Conn` for the peer identity:
+
+```go
+conn, err := listener.Accept()
+if peer, ok := conn.(*latchet.Conn); ok {
+	log.Printf("caller %s (%s)", peer.Peer().Name, peer.Peer().IP)
+}
+```
+
+To publish an existing loopback service without touching its code:
+
+```go
+if err := node.Expose(8000, "127.0.0.1:8080"); err != nil {
+	log.Fatal(err)
+}
+```
+
+Closing `Listener` unpublishes the port; `Expose` is released by `node.Close`.
+
+## Dial, forward, proxy
+
+```go
+conn, err := node.Dial(ctx, "db", 5432)             // *latchet.Conn, a net.Conn
+conn, err := node.DialVia(ctx, "connector1", "10.20.0.5", 5432)
+
+err = node.Forward(15432, "db", 5432)               // 127.0.0.1:15432 -> db:5432
+httpURL, socksURL, err := node.ProxyURLs()          // both loopback proxies
+url, err := node.Proxy()                            // HTTP CONNECT URL only
+```
+
+Call `conn.WaitClosed()` after `CloseWrite()` to wait until the peer's
+transport acknowledges all written bytes:
+
+```go
+conn, err := node.Dial(ctx, "db", 5432)
+if err != nil { return err }
+defer conn.Close()
+if _, err := conn.Write(request); err != nil { return err }
+if err := conn.CloseWrite(); err != nil { return err }
+if err := conn.WaitClosed(); err != nil { return err }
+```
+
+`Node.Close()` stops accepting new streams and waits up to
+`Options.ShutdownTimeout` (default 2 s) for in-flight bytes to flush.
+
+`HTTPClient()` and `HTTPTransport()` dial through the node (ignoring host
+`HTTP_PROXY`):
+
+```go
+response, err := node.HTTPClient().Get("http://db.latchet.internal:8080/health")
+```
+
+## UDP
+
+```go
+listener, err := node.BindUDP(5353)      // publishes udp:5353 inside the network
+data, peer, err := listener.RecvFrom()   // blocks until a datagram arrives
+err = listener.SendTo(peer, data)        // reply to that member
+
+socket, err := node.DialUDP(ctx, "dns", 53)
+err = socket.Send(query)
+reply, err := socket.Recv()              // io.EOF once the association ended
+```
+
+Payloads above `latchet.MaxUDPPayload` (65,507 bytes) fail with
+`frame_too_large`; unpublished ports fail with `port_not_published`.
+`RecvFrom` and `Recv` honour `SetReadDeadline`.
+
+## Routes
+
+```go
+db, err := node.DialVia(ctx, "connector1", "10.20.0.5", 5432)
+```
+
+A routed target is an IPv4 address or a host name, resolved once by the router.
+See [Recipe: deploy a router node](recipe-router.md).
+
+## Delegation
+
+```go
+token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
+if err != nil {
+	log.Fatal(err)   // delegation_denied, delegation_tag_denied, delegation_ttl_denied, delegation_limit
+}
+```
+
+Pass the minted token to the child through its environment; never log or commit it.
+
+## Observe
+
+```go
+status, err := node.Status()   // state, node id, name, ip, peers, map version
+peers, err := node.Peers()
+name, err := node.Name()
+peer, err := node.Whois(localAddress)   // caller behind an exposed connection
+version := latchet.Version()
+commit := latchet.Commit()
+```
+
+Use `node.SetPowerMode(latchet.PowerForeground)`, `latchet.PowerBackground`,
+or `latchet.PowerSilent` to reduce idle probing or pause control and data
+traffic until resumed.
+
+## Errors
+
+Every failure is `*latchet.Error` with `Code`, `Message`, and `Hint`. Branch on
+`Code`:
+
+```go
+var e *latchet.Error
+if errors.As(err, &e) && e.CodeIs("policy_denied") {
+	// ask for a policy allowance; do not widen anything yourself
+}
+```
+
+`e.Timeout()` is true for `timeout`. See [Handling errors](error-codes.md).
+
+## Platforms
+
+Linux (`amd64` and `arm64`) and macOS are supported. Windows is not supported.

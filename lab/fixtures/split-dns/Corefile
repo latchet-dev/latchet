@@ -1,0 +1,13 @@
+example.com {
+    log
+    errors
+    file /dns/example.com.zone
+}
+
+. {
+    log
+    errors
+    template ANY ANY {
+        rcode NXDOMAIN
+    }
+}

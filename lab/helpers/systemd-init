@@ -1,0 +1,16 @@
+#!/bin/sh
+# PID 1 entry of the lab's systemd container (systemd).
+#
+# The container runs systemd for real so the packaged units and
+# systemd-resolved are exercised as they run on a host. When the lab image is
+# older than the systemd packages in lab/Dockerfile, the container stays up
+# with a clear message instead of crash-looping: the other scenarios must not
+# fail because this one needs a rebuild (lab/build-image.sh --force).
+if [ -x /lib/systemd/systemd ]; then
+    exec /lib/systemd/systemd --system --unit=multi-user.target
+fi
+if [ -x /sbin/init ] && /sbin/init --version >/dev/null 2>&1; then
+    exec /sbin/init
+fi
+echo "systemd-init: this lab image has no systemd; run lab/build-image.sh --force" >&2
+exec sleep infinity

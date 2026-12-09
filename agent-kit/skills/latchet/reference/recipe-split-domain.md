@@ -1,0 +1,79 @@
+# Recipe: the same domain on the public internet and in the private network
+
+You have `api.example.com`. On the public internet it points at a public address.
+Inside the network you want the same name to reach one of your machines, over the
+encrypted connection, with the certificate you already have. This recipe does
+that without changing any member.
+
+Naming a machine is the job of a person on the admin machine. It changes what a
+name means on the members, so it is not something an agent does. The agent's part
+is to use the name.
+
+## What the person does
+
+On the admin machine, with the server's data directory:
+
+```sh
+latchet-server --data /var/lib/latchet admin name add api.example.com --node web1
+latchet-server --data /var/lib/latchet admin name list
+```
+
+A name can point at several machines (`--node web1 --node web2`, at most 8), at
+every machine with a tag (`--tag web`), or at a whole family of names with a
+leading `*.` (`*.dev.example.com` covers `a.dev.example.com`, `a.b.dev.example.com`
+and so on, never `dev.example.com` itself). Remove it again with `admin name
+remove api.example.com`.
+
+Only members that can reach the machine behind a name see the name. Members that
+cannot reach the machine, and everyone outside the network, still get the public
+address from public DNS. You do not change the public record or run a split DNS
+server.
+
+A name can also stand for a service: `admin name add postgres.latchet.internal
+--node db1` makes `postgres` a name that follows the service. To move the service,
+remove the name and add it again pointing at `db2`. The members change nothing,
+and the next new connection goes to `db2`.
+
+## What the code does
+
+In a program that uses the library, give the name where a machine name would go:
+
+```python
+stream = await node.dial("api.example.com", 443)
+```
+
+The library looks the name up in the network map first, so it never asks the
+public DNS. A name that was not given to this member is an error with the code
+`not_found`.
+
+With `--tun --dns` on a machine, any program resolves the name:
+
+```sh
+getent hosts api.example.com      # a private address on a member that can reach it
+curl https://api.example.com/     # the same certificate as on the internet
+```
+
+`curl` works with your public certificate because the program still believes it is
+talking to `api.example.com`: the name, the certificate and the port are the same,
+only the path to the machine is private.
+
+The mapped address printed by `getent` is local to this host; do not copy it to
+another machine.
+
+## Things that surprise people
+
+- A name with two labels, such as `example.com`, hands every name under it to the
+  private resolver of the members that see it, so `www.example.com` stops working
+  on them. Name `api.example.com`, not `example.com`.
+- A machine that has no per-domain resolver (systemd-resolved, NetworkManager
+  in its dnsmasq mode, or OpenWrt's dnsmasq) only gets the exact names in its hosts file.
+  Wildcards do not resolve there. `latchet doctor` says so. Use the library or the
+  proxy, or start with `--dns=resolv-conf`.
+- Docker containers cannot see the host's resolver. Start the daemon with
+  `--dns --dns-listen 172.17.0.1:53` (the bridge address) and give Docker the
+  address in `/etc/docker/daemon.json`: `{"dns": ["172.17.0.1"]}`. For CoreDNS use
+  `forward api.example.com 172.17.0.1`. A program inside the container that uses
+  the library or the proxy needs none of this.
+- Browsers that use their own DNS over HTTPS ("secure DNS") skip the system
+  resolver and cannot see the private name. Turn that setting off for the browser.
+- If a name is also a host name a route covers, the name wins.

@@ -1,0 +1,8 @@
+[package]
+name = "api"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+latchet = { path = "../../latchet/crates/latchet" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }

@@ -1,0 +1,120 @@
+# systemd unit for the Latchet daemon (the latchet binary).
+#
+# The daemon runs in the foreground and stops cleanly on SIGTERM, so stopping
+# the service is what undoes the per-link resolver configuration, the routes
+# and the TUN device. The join key is only needed for the first
+# registration; keep it in a root-readable EnvironmentFile, never in ExecStart.
+#
+# Install:
+#   install -m 0644 packaging/systemd/latchet.service /etc/systemd/system/
+#   install -d -m 0755 /etc/latchet
+#   install -m 0600 -o root -g root /etc/latchet/join.env  # LATCHET_JOIN=...
+#   systemctl daemon-reload && systemctl enable --now latchet
+#
+# On a host that does not run systemd-resolved, install the drop-in as well.
+# It is the only supported way to give the daemon write access under /etc:
+#   install -d -m 0755 /etc/systemd/system/latchet.service.d
+#   install -m 0644 packaging/systemd/latchet.service.d/resolv-conf.conf \
+#       /etc/systemd/system/latchet.service.d/
+#   systemctl daemon-reload
+#
+# ExecStart enables TUN mode with DNS answering. A machine that runs
+# systemd-resolved keeps /etc/resolv.conf as its own: the daemon configures the
+# latchet0 link per link through resolvectl and never edits a file under /etc,
+# which is why this unit leaves /etc read-only. NetworkManager in its dnsmasq
+# mode is connected the same way, per domain, through its own command. A machine
+# with neither gets only the marked block in /etc/hosts, and therefore needs the
+# drop-in above; so does a daemon started with --tun but without --dns. Change
+# --dns to --dns=resolv-conf to put the answerer among the machine's servers
+# instead (through openresolv where it owns /etc/resolv.conf, otherwise by
+# rewriting the file), which also needs the drop-in.
+# For a daemon that never creates the device remove --tun --dns from ExecStart
+# and drop the AmbientCapabilities, CapabilityBoundingSet, DeviceAllow lines and
+# the /var/lib/latchet entry in ReadWritePaths.
+
+[Unit]
+Description=Latchet private network daemon
+# The per-link resolver configuration only exists while systemd-resolved runs;
+# starting before it would make resolvectl dns/domain fail at startup.
+Wants=network-online.target systemd-resolved.service
+After=network-online.target systemd-resolved.service
+
+[Service]
+Type=simple
+# Root, for exactly two interfaces: creating the TUN device and changing the
+# routes needs CAP_NET_ADMIN, and resolvectl is refused to a non-root caller
+# when no polkit agent answers. The capability bounding set drops every other
+# capability, ProtectSystem keeps the file system read-only outside the state
+# directory and the system call filter removes the rest of the surface, so root
+# here reaches those two interfaces and little else.
+User=root
+Group=root
+# The state directory holds the node key, so systemd creates it with mode 0700
+# owned by the service user. The daemon also creates it when missing.
+StateDirectory=latchet
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/latchet
+
+# Run in the foreground. --state-dir keeps the socket, the key and the map
+# cache in one place; --json makes every printed line a JSON log object.
+ExecStart=/usr/local/bin/latchet up --state-dir /var/lib/latchet --tun --dns --json
+
+# The join key for the first registration:
+#   LATCHET_JOIN=latchet1...
+# The leading dash makes the file optional: a state directory that already
+# holds a registered node starts without it.
+EnvironmentFile=-/etc/latchet/join.env
+
+# A clean stop undoes the resolver and route changes; only the main process
+# gets the SIGTERM, the helper processes are killed after it exits.
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=2
+# `latchet up` exits with 78 when starting again cannot help: no identity and
+# no join key, or saved state this release cannot use. Retrying only fills the log.
+RestartPreventExitStatus=78
+
+# --- sandbox ---------------------------------------------------------------
+# The daemon needs exactly: its state directory, the TUN device node, the right
+# to create the device and change the routes (CAP_NET_ADMIN) and ordinary exec
+# of ip and resolvectl.
+NoNewPrivileges=true
+PrivateTmp=true
+# A private /dev would hide the TUN device node the daemon must open, so the
+# shared /dev stays visible and DeviceAllow below pins the one device the
+# service may use.
+PrivateDevices=false
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+# The daemon reads no /proc entries of other users, so they are hidden from it.
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+# Ordinary service calls, including the socket, ioctl and event loop calls the
+# daemon needs and the fork/exec of ip and resolvectl, are allowed; anything
+# else fails with EPERM instead of being killed with SIGSYS.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+DeviceAllow=/dev/net/tun rw
+# CAP_NET_ADMIN covers creating the device and changing the routes.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+# The state directory is the only path this unit makes writable. Everything
+# under /etc stays read-only; the optional drop-in adds /etc back for hosts
+# that do not run systemd-resolved.
+ReadWritePaths=/var/lib/latchet
+
+[Install]
+WantedBy=multi-user.target

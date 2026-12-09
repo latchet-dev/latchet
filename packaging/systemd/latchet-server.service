@@ -1,0 +1,67 @@
+# systemd unit for the Latchet control server.
+#
+# The server stores everything under --data: the server key, the approval log,
+# the network state and the admin Unix socket. The join key is only used at
+# first registration.
+#
+# Install:
+#   install -m 0644 packaging/systemd/latchet-server.service /etc/systemd/system/
+#   install -m 0755 bin/latchet-server /usr/local/bin/
+#   install -m 0640 -o root -g latchet-server /etc/latchet/server.env
+#   systemctl daemon-reload && systemctl enable --now latchet-server
+
+[Unit]
+Description=Latchet control server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=latchet-server
+Group=latchet-server
+# --data holds the server key and the approval log, which are as sensitive as
+# the network itself, so systemd creates the directory owned by the service
+# user with mode 0700 and the process umask keeps every created file private.
+StateDirectory=latchet-server
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/latchet-server
+UMask=0077
+
+ExecStart=/usr/local/bin/latchet-server --data /var/lib/latchet-server run
+
+# Join key for first registration (optional, see the daemon unit):
+#   LATCHET_JOIN=latchet1...
+EnvironmentFile=-/etc/latchet/server.env
+
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=2
+
+# --- sandbox ---------------------------------------------------------------
+# The server is a pure network process: state directory, TCP listeners and the
+# admin socket. No capabilities, no device access, nothing writable outside
+# its state directory.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+# No AmbientCapabilities/CapabilityBoundingSet line at all: the server runs
+# with an empty capability set.
+ReadWritePaths=/var/lib/latchet-server
+
+[Install]
+WantedBy=multi-user.target

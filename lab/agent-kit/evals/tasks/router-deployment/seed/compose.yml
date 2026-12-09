@@ -1,0 +1,10 @@
+# The connector that runs inside the customer network.
+services:
+  connector:
+    image: example/latchet-connector:local
+    command: ["latchet", "up", "--name", "connector1",
+              "--state-dir", "/var/lib/latchet/connector1"]
+    environment:
+      LATCHET_JOIN: ${LATCHET_JOIN:?set LATCHET_JOIN from the customer's secret store}
+    volumes:
+      - ./latchet-connector:/var/lib/latchet/connector1

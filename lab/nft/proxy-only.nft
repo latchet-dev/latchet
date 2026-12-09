@@ -1,0 +1,21 @@
+# Egress only to one proxy host: the LAN may reach the proxy on any port and
+# nothing else on the WAN, so control and relay traffic can only leave through
+# a configured proxy. Placeholders: __WAN_IF__ __LAN_IF__ __CIDR__ __WAN_IP__
+# __LAN_HOST__ (unused here) and __PROXY_IP__ (substituted by the scenario).
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr __CIDR__ masquerade
+    }
+}
+table ip filter {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        # Replies to connections the LAN opened are always allowed.
+        ct state established,related accept
+        # The only destination this LAN may open anything to.
+        oifname "__WAN_IF__" ip saddr __CIDR__ ip daddr __PROXY_IP__ accept
+        # Everything else towards the WAN is dropped, including DNS and ICMP.
+        oifname "__WAN_IF__" ip saddr __CIDR__ drop
+    }
+}

@@ -1,0 +1,14 @@
+# Port preserving easy NAT: the external port stays the same and inbound UDP to
+# the public address is delivered to the LAN host that owns the port mapping,
+# which is the behaviour that lets UDP hole punching succeed. The single-host
+# delivery models one node per LAN, which is what the scenarios use.
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority -100; policy accept;
+        iifname "__WAN_IF__" ip daddr __WAN_IP__ meta l4proto udp dnat ip to __LAN_HOST__
+    }
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr __CIDR__ masquerade persistent
+    }
+}

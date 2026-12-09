@@ -1,0 +1,13 @@
+#!/bin/sh
+# A recording stand-in for systemd-resolved's resolvectl.
+#
+# The lab containers run no systemd and no D-Bus, so they cannot run a real
+# systemd-resolved. This script, together with a /run/systemd/resolve directory,
+# is the equivalent environment: it is what the daemon probes and calls on a
+# machine that does have systemd-resolved. Every call is appended to the log so
+# a scenario can assert the per-link configuration and the revert.
+#
+# Usage: install it as resolvectl on PATH (tun-dns does this inside node_a).
+log="${LATCHET_RESOLVECTL_LOG:-/tmp/resolvectl.log}"
+printf '%s\n' "$*" >> "$log"
+exit 0

@@ -1,0 +1,21 @@
+# Full cone NAT with hairpinning (RFC 4787 REQ-9): a LAN host that sends to the
+# NAT's own external address is looped back to the LAN host that owns the
+# mapping, with its source rewritten so the reply returns through the router.
+#
+# Mapping:   endpoint independent, the external port stays the source port.
+# Filtering: endpoint independent, as in port-preserving.nft.
+# Hairpin:   supported, towards the one host that owns the external ports (the
+#            single-host delivery that port-preserving.nft also uses).
+#
+# Placeholders: __WAN_IF__ __LAN_IF__ __CIDR__ __WAN_IP__ __LAN_HOST__.
+table ip nat {
+    chain prerouting {
+        type nat hook prerouting priority -100; policy accept;
+        ip daddr __WAN_IP__ meta l4proto udp dnat ip to __LAN_HOST__
+    }
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr __CIDR__ masquerade persistent
+        oifname "__LAN_IF__" ip saddr __CIDR__ ip daddr __LAN_HOST__ meta l4proto udp masquerade
+    }
+}

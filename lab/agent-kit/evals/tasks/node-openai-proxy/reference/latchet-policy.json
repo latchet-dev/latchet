@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {"src": ["node:agent"], "dst": ["node:llm"], "ports": ["tcp:8080"]}
+  ],
+  "tests": [
+    {"src": "node:agent", "dst": "node:llm", "port": "tcp:8080", "expect": "allow"},
+    {"src": "node:agent", "dst": "node:llm", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}

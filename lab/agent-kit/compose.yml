@@ -1,0 +1,118 @@
+# Latchet Agent Kit fixture: a private network, three sample projects and two
+# containers that check the result.
+#
+# Compose project: latchet-lab-agent-kit (separate from the latchet-lab lab
+#                  containers; this fixture never touches them)
+# Images:          latchet-lab-agent-kit-python:local and
+#                  latchet-lab-agent-kit-node:local (built by
+#                  lab/agent-kit/build.sh from local artifacts),
+#                  latchet-lab:local for the control plane, the checker
+#                  and the outside probe
+# Host ports:      none
+# Data directory:  target/lab-work/agent-kit/ (secrets, workspace copies, results)
+#
+# Topology: one Docker bridge with service names and automatic addressing.
+#
+#   net       control plane with the embedded relay
+#   checker   a node that joins the network and dials the samples
+#   outside   a container that is not on the network; it must not be
+#                         able to reach any sample port
+#   fastapi   sample project
+#   express   sample project
+#   mcp       sample project
+#
+# The sample containers mount their workspace copy and the join key file; they
+# never mount the control plane data and cannot run administration commands.
+name: ${LAB_AGENT_KIT_PROJECT:-latchet-lab-agent-kit}
+
+x-lab-image: &lab_image ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+x-target-bin: &target_bin /latchet-target/x86_64-unknown-linux-gnu/release
+x-lab-env: &lab_env
+  LATCHET_DATA_PLANE_THREAD: ${LATCHET_DATA_PLANE_THREAD:-0}
+  PATH: /latchet-target/x86_64-unknown-linux-gnu/release:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+services:
+  net:
+    image: *lab_image
+    container_name: ${LAB_AGENT_KIT_PROJECT:-latchet-lab-agent-kit}-net
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/agent-kit/lab-secrets:/lab-secrets:ro
+      - ./helpers:/agent-kit-lab:ro
+    networks: [agentkit]
+
+  checker:
+    image: *lab_image
+    container_name: ${LAB_AGENT_KIT_PROJECT:-latchet-lab-agent-kit}-checker
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/agent-kit/lab-secrets:/lab-secrets:ro
+      - ./helpers:/agent-kit-lab:ro
+    networks: [agentkit]
+
+  outside:
+    image: *lab_image
+    container_name: ${LAB_AGENT_KIT_PROJECT:-latchet-lab-agent-kit}-outside
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/agent-kit-lab:ro
+    networks: [agentkit]
+
+  fastapi:
+    image: ${LAB_AGENT_KIT_PYTHON_IMAGE:-latchet-lab-agent-kit-python:local}
+    container_name: ${LAB_AGENT_KIT_PROJECT:-latchet-lab-agent-kit}-fastapi
+    command: ["sleep", "infinity"]
+    environment:
+      PATH: /latchet-target/x86_64-unknown-linux-gnu/release:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+      LATCHET_DATA_PLANE_THREAD: ${LATCHET_DATA_PLANE_THREAD:-0}
+      LATCHET_JOIN_FILE: /lab-secrets/join.token
+      PYTHONUNBUFFERED: "1"
+    working_dir: /workspace
+    volumes:
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/agent-kit/workspace/fastapi-service:/workspace
+      - ../../target:/latchet-target:ro
+      - ../../agent-kit:/agent-kit:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/agent-kit/lab-secrets:/lab-secrets:ro
+    networks: [agentkit]
+
+  express:
+    image: ${LAB_AGENT_KIT_NODE_IMAGE:-latchet-lab-agent-kit-node:local}
+    container_name: ${LAB_AGENT_KIT_PROJECT:-latchet-lab-agent-kit}-express
+    command: ["sleep", "infinity"]
+    environment:
+      PATH: /latchet-target/x86_64-unknown-linux-gnu/release:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+      LATCHET_DATA_PLANE_THREAD: ${LATCHET_DATA_PLANE_THREAD:-0}
+      LATCHET_JOIN_FILE: /lab-secrets/join.token
+      NODE_PATH: /opt/latchet/node_modules
+    working_dir: /workspace
+    volumes:
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/agent-kit/workspace/express-service:/workspace
+      - ../../target:/latchet-target:ro
+      - ../../agent-kit:/agent-kit:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/agent-kit/lab-secrets:/lab-secrets:ro
+    networks: [agentkit]
+
+  mcp:
+    image: ${LAB_AGENT_KIT_PYTHON_IMAGE:-latchet-lab-agent-kit-python:local}
+    container_name: ${LAB_AGENT_KIT_PROJECT:-latchet-lab-agent-kit}-mcp
+    command: ["sleep", "infinity"]
+    environment:
+      PATH: /latchet-target/x86_64-unknown-linux-gnu/release:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+      LATCHET_DATA_PLANE_THREAD: ${LATCHET_DATA_PLANE_THREAD:-0}
+      LATCHET_JOIN_FILE: /lab-secrets/join.token
+      PYTHONUNBUFFERED: "1"
+    working_dir: /workspace
+    volumes:
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/agent-kit/workspace/mcp-service:/workspace
+      - ../../target:/latchet-target:ro
+      - ../../agent-kit:/agent-kit:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/agent-kit/lab-secrets:/lab-secrets:ro
+    networks: [agentkit]
+
+networks:
+  agentkit:
+    driver: bridge

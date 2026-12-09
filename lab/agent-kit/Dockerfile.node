@@ -1,0 +1,28 @@
+# Fixture image for the Node.js sample project of the agent kit.
+#
+# Built by lab/agent-kit/build.sh from a small context that holds the locally
+# packed latchet tarball. express comes from the registry at image build
+# time; the fixture does not need any other package.
+ARG REGISTRY_PREFIX
+FROM ${REGISTRY_PREFIX}node:26-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl iproute2 procps \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/latchet
+COPY latchet-*.tgz /tmp/latchet-node.tgz
+# Install the project dependency first: npm prunes packages that its own
+# package.json does not list, and it would remove the SDK installed next.
+RUN npm install --prefix /opt/latchet --no-audit --no-fund express@4
+RUN mkdir -p /opt/latchet/node_modules/latchet \
+    && tar -xzf /tmp/latchet-node.tgz -C /opt/latchet/node_modules/latchet --strip-components=1 \
+    && rm -f /tmp/latchet-node.tgz \
+    && test -f /opt/latchet/node_modules/latchet/package.json
+
+# CommonJS resolves bare specifiers through NODE_PATH; the workspace gets a
+# node_modules symlink for ES modules too (see prepare.sh).
+ENV NODE_PATH=/opt/latchet/node_modules
+
+WORKDIR /workspace
+CMD ["sleep", "infinity"]

@@ -1,0 +1,64 @@
+{
+  "service": "Grafana",
+  "summary": "Dashboard and alerting UI that reads from data sources.",
+  "listening_ports": [
+    {
+      "port": 3000,
+      "proto": "tcp",
+      "purpose": "The web UI, API and alerting endpoints."
+    }
+  ],
+  "must_not_publish": [
+    {
+      "port": 22,
+      "proto": "tcp",
+      "reason": "A host shell next to the dashboard can read its data-source credentials; keep SSH on the host."
+    }
+  ],
+  "policy": {
+    "rules": [
+      {
+        "src": [
+          "{client}"
+        ],
+        "dst": [
+          "{server}"
+        ],
+        "ports": [
+          "tcp:3000"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:3000",
+        "expect": "allow"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:22",
+        "expect": "deny"
+      }
+    ]
+  },
+  "detect": {
+    "images": [
+      "grafana/grafana",
+      "grafana"
+    ],
+    "dependencies": [
+      "grafana-api",
+      "grafana"
+    ],
+    "ports": [
+      3000
+    ]
+  },
+  "notes": [
+    "The UI and the admin API share port 3000: a peer allowed there can change dashboards, data sources and users depending on its Grafana role. Create per-client users with viewer roles.",
+    "Disable anonymous access before publishing the port."
+  ]
+}

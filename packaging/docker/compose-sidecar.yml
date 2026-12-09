@@ -1,0 +1,38 @@
+# Sidecar pattern: attach an application container to a Latchet node without
+# root, TUN, Docker socket access, or `docker exec`.
+#
+# The `app` container shares `latchet`'s network namespace (`network_mode:
+# service:latchet`). Because both containers share 127.0.0.1:
+# - LATCHET_EXPOSE publishes `app`'s local port (127.0.0.1:8080) to the network.
+# - LATCHET_FORWARD makes remote peers reachable by `app` on 127.0.0.1:<port>.
+#
+# Usage:
+#   LATCHET_JOIN='JOIN_KEY' docker compose -f packaging/docker/compose-sidecar.yml up -d
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:0.1.1
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+      LATCHET_NAME: "${LATCHET_NAME:-web-sidecar}"
+      LATCHET_EXPOSE: "8080 --target 127.0.0.1:80"
+      # Optional: forward a remote Latchet peer to 127.0.0.1 inside `app`.
+      LATCHET_FORWARD: "${LATCHET_FORWARD:-}"
+    volumes:
+      - latchet-sidecar-state:/var/lib/latchet
+
+  app:
+    image: nginx:1.30.7-alpine
+    restart: unless-stopped
+    network_mode: service:latchet
+    depends_on:
+      latchet:
+        condition: service_healthy
+
+volumes:
+  latchet-sidecar-state:

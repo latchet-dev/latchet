@@ -1,0 +1,15 @@
+# Latchet control server image (glibc build), built entirely from local artifacts.
+# Build with scripts/build-images.sh.
+FROM debian:trixie-slim
+
+RUN groupadd --gid 10001 latchet \
+    && useradd --uid 10001 --gid latchet --no-create-home --shell /usr/sbin/nologin latchet \
+    && mkdir -p /data \
+    && chown latchet:latchet /data
+
+COPY latchet-server /usr/local/bin/latchet-server
+USER latchet
+VOLUME ["/data"]
+EXPOSE 7300
+ENTRYPOINT ["/usr/local/bin/latchet-server"]
+CMD ["--data", "/data", "run"]

@@ -521,6 +521,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "latchet-relay"
+version = "0.1.1"
+dependencies = [
+ "clap",
+ "hex",
+ "latchet-core",
+ "latchet-proto",
+ "latchet-sys",
+ "quinn",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "latchet-server"
+version = "0.1.1"
+dependencies = [
+ "clap",
+ "hex",
+ "latchet-audit",
+ "latchet-control",
+ "latchet-core",
+ "latchet-policy",
+ "latchet-proto",
+ "latchet-relay",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "latchet-sys"
 version = "0.1.1"
 dependencies = [

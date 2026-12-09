@@ -1,0 +1,161 @@
+# Swift SDK quick reference
+
+Package: `Latchet` (Apache-2.0), a Swift Package for iOS 15+, macOS 12+, and
+Linux x86_64 (Swift 5.9+). Install per [Installing an SDK](install-sdk.md).
+
+<!-- sdk-footprint:swift -->
+Measured footprint (`v0.1.0`): **3.4 MiB** static app increment on `ios-arm64` (3.9 MiB on `macos-arm64`, 4.6 MiB on Linux x86_64) and **1.2 MiB** idle `phys_footprint` increment in iOS simulator (6.9 MiB `VmRSS` on Linux; [size and memory table](<DOCS_URL>/resource-usage.md)).
+<!-- /sdk-footprint:swift -->
+
+Network calls are `async`; connections use `DispatchIO` (`AsyncSequence` reads,
+`async` writes). Timeouts are in seconds (`TimeInterval`).
+
+## Join
+
+```swift
+let node = try await Latchet.up(
+    joinKey: joinKey,                    // or nil to read LATCHET_JOIN
+    stateDirectory: nil,                 // nil: Application Support/Latchet (or XDG on Linux)
+    name: "phone-app",                   // requested on the first registration
+    timeout: 30                          // default deadline for control calls
+)
+```
+
+`stateDirectory` defaults to `Latchet.defaultStateDirectory()` when omitted.
+Pass `ephemeral: true` to keep the key in memory (cannot be combined with
+`stateDirectory`). Keep the join key out of source control and logs. Call
+`await node.shutdown()` when stopping.
+
+## Publish and serve
+
+```swift
+let listener = try await node.listen(port: 8000)    // publishes tcp:8000 inside the network
+let socket = try await listener.accept()            // suspends until a member connects
+socket.peer.name                                    // who connected
+for try await socket in listener.connections { ... }   // or as a sequence, until the listener closes
+
+try await node.expose(overlayPort: 8000, localAddress: "127.0.0.1:8080")   // publish a loopback service
+```
+
+Closing the listener unpublishes the port and fails a waiting `accept` with
+`closed`. `expose` is released by `shutdown()`.
+
+## Dial, forward, proxy
+
+```swift
+let socket = try await node.dial("db", port: 5432)    // or node.dial("db:5432")
+let routed = try await node.dialVia(router: "connector1", target: "10.20.0.5", port: 5432)
+
+try await socket.write(request)
+try socket.shutdownWrite()                            // half-close: the peer reads end of stream
+for try await chunk in socket.chunks { ... }          // Data chunks until the peer half-closes
+let reply = try await socket.readToEnd()              // or all of it at once
+try await socket.waitClosed(timeout: 10)              // the peer's transport has every byte
+socket.close()
+
+let port = try await node.forward(localPort: 0, to: "db", port: 5432)   // 127.0.0.1:<port> -> db:5432
+let proxy = try await node.proxy()                    // HTTP CONNECT and SOCKS5 on 127.0.0.1
+```
+
+Only one read may wait on a socket at a time; close the socket to interrupt a
+read in flight.
+
+### URLSession and other HTTP clients
+
+`proxy()` returns a `LoopbackProxy` requiring its credential. On iOS 17+ and
+macOS 14+, pass it to `URLSession` as a `ProxyConfiguration`:
+
+```swift
+import Network
+
+let proxy = try await node.proxy()
+let configuration = ProxyConfiguration(
+    httpCONNECTProxy: .hostPort(host: .init(proxy.host), port: .init(integerLiteral: UInt16(proxy.port)))
+)
+configuration.applyCredential(username: proxy.username, password: proxy.password)
+let sessionConfiguration = URLSessionConfiguration.default
+sessionConfiguration.proxyConfigurations = [configuration]
+let session = URLSession(configuration: sessionConfiguration)
+let (data, _) = try await session.data(from: URL(string: "https://db.latchet.internal:8080/health")!)
+```
+
+On older systems or clients without proxy support, use `forward` and connect to
+`http://127.0.0.1:<port>`.
+
+## UDP
+
+```swift
+let listener = try await node.bindUdp(port: 5353)       // publishes udp:5353 inside the network
+let datagram = try await listener.recvFrom()            // suspends; datagram.data, datagram.peer
+try listener.sendTo(datagram.peer, datagram.data)       // reply to that member
+
+let socket = try await node.dialUdp("dns", port: 53)
+try socket.send(query)
+let reply = try await socket.recv(timeout: 5)           // nil once the association ended
+```
+
+Payloads above `maxUdpPayload` (65,507 bytes) fail with `frame_too_large`;
+unpublished ports fail with `port_not_published`.
+
+## Delegation
+
+```swift
+let token = try await node.mintJoinToken(tags: ["agent"], ttl: 300)
+```
+
+Pass the minted token to the child through its environment; never log or commit it.
+
+## Observe
+
+```swift
+let status = try await node.status()   // state, node id, name, ip, peers with path and rtt
+try await node.peers()
+try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
+Latchet.version
+Latchet.commit
+
+for try await event in node.events() {
+    switch event {
+    case .stateChanged: ...      // connecting, registered, reconnecting, paused, failed, stopped
+    case .reconnecting: ...
+    case .reconnected: ...
+    case .resumed: ...           // the process was frozen and has just resumed
+    case .peerChanged: ...
+    }
+}
+```
+
+`events()` polls the node (every second by default) and ends on shutdown or
+task cancellation.
+
+## Mobile
+
+Services published with `listen`, `expose`, or `bindUdp` are reachable only
+while the app runs. No Network Extension entitlement is needed. Update the
+power mode from `scenePhase`:
+
+```swift
+.onChange(of: scenePhase) { phase in
+    switch phase {
+    case .active: try? node.setPowerMode(.foreground)
+    case .background: try? node.setPowerMode(.background)
+    default: break
+    }
+}
+```
+
+`.foreground` and `.background` probe only active peers and match relay
+keepalives to NAT lifetime; `.background` also closes idle connections.
+`.silent` pauses control registration, closes sessions, and stops all timers
+(peers dialing it receive `peer_paused`); call `try? node.setPowerMode(.foreground)`
+on foreground return or APNs wake to reconnect immediately.
+
+## Errors
+
+Every failure is a `LatchetError` with `code`, `detail`, and `hint`
+(`isTimeout`, `isRetryable`). See [Handling errors](error-codes.md).
+
+## Platforms
+
+iOS 15+, macOS 12+ (via `Latchet.xcframework`), and Linux x86_64 are supported.
+Windows and watchOS are not supported.

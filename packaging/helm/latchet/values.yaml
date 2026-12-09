@@ -1,0 +1,93 @@
+# Default values for the Latchet node chart.
+
+namespace:
+  # Set true when rendering a standalone manifest that creates its own Namespace.
+  create: false
+
+image:
+  repository: ghcr.io/latchet-dev/latchet
+  # Defaults to Chart.appVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Optional requested node name (LATCHET_NAME).
+nodeName: ""
+
+joinSecret:
+  # Pre-created or created after install from stdin:
+  #   printf '%s' "$LATCHET_JOIN" | kubectl -n <ns> create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin
+  name: latchet-join
+  key: LATCHET_JOIN
+  optional: true
+
+state:
+  # "statefulset" keeps node identity in a PersistentVolumeClaim with no RBAC.
+  # "secret" runs a Deployment and persists state in one pre-created Secret using
+  # a Role restricted by resourceNames to that single Secret.
+  mode: statefulset
+  storageSize: 100Mi
+  storageClassName: ""
+  # Defaults to "<release>-state" in secret mode.
+  secretName: ""
+  # Create an empty Secret when mode is "secret" so least-privilege RBAC can
+  # restrict verbs to [get, patch] on resourceNames without namespace-wide create.
+  createSecret: true
+
+config:
+  # Optional router role consent (true, false, or null to omit).
+  router: null
+  # Exposed services in CLI syntax, for example:
+  #   - "8080 --target web.default.svc:80"
+  #   - "5353 --udp --target 127.0.0.1:5353"
+  expose: []
+  # Local forwards in CLI syntax, for example:
+  #   - "15432 db:5432"
+  #   - "18080 10.20.0.5:80 --via connector"
+  forward: []
+  # Optional raw lines appended to node.conf.
+  raw: ""
+  # Use an existing ConfigMap (key: node.conf) instead of creating one.
+  existingConfigMap: ""
+
+extraArgs: []
+extraEnv: []
+
+terminationGracePeriodSeconds: 30
+
+probes:
+  enabled: true
+  liveness:
+    initialDelaySeconds: 5
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    memory: 256Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  # Without OnRootMismatch the kubelet re-applies group write on each mount,
+  # and the node refuses a key file readable by group or others.
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL

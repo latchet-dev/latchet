@@ -1,0 +1,264 @@
+# Latchet service profile fixture: the real service images behind the ten
+# profiles, a control plane and the nodes that publish and dial them.
+#
+# Compose project: latchet-lab-profiles
+# Images:          the official images postgres:16-alpine, ollama/ollama:0.5.7,
+#                  quay.io/jupyter/base-notebook, gitea/gitea, qdrant/qdrant and
+#                  grafana/grafana, the last published Bitnami packaging of the
+#                  upstream MinIO server (upstream stopped publishing images),
+#                  and latchet-lab:local for the control plane and the nodes
+# Host ports:      none
+# Data directory:  target/lab-work/profiles/ (secrets, drafts, server state, logs)
+#
+# Topology: one bridge network 172.43.0.0/24.
+#
+#   net          172.43.0.10  control plane with the embedded relay
+#   client       172.43.0.20  node that dials the services
+#   postgres     172.43.0.42  official image; the node runs in the same container
+#   ollama       172.43.0.43  official image; the node runs in the same container
+#   webui        172.43.0.44  node "open-webui" for the Open WebUI profile
+#   redis        172.43.0.45  node "redis" for the Redis profile
+#   comfyui      172.43.0.46  node "comfyui" for the ComfyUI profile
+#
+# The five images added with their profiles run in their own container, and a
+# lab-image container next to each one runs the node and publishes only the
+# ports the profile names. The official images therefore need neither a shell
+# nor the node binary, and what a node publishes is exactly what the profile
+# says:
+#
+#   jupyter-svc  172.43.0.47  quay.io/jupyter/base-notebook, token required
+#   gitea-svc    172.43.0.48  gitea/gitea, HTTP on 3000
+#   minio-svc    172.43.0.49  MinIO server, API 9000 and console 9001
+#   qdrant-svc   172.43.0.50  qdrant/qdrant, REST 6333 and gRPC 6334
+#   grafana-svc  172.43.0.51  grafana/grafana, UI and API on 3000
+#   jupyter      172.43.0.57  node "jupyter", publishes 8888
+#   gitea        172.43.0.58  node "gitea", publishes 3000
+#   minio        172.43.0.59  node "minio", publishes 9000
+#   qdrant       172.43.0.60  node "qdrant", publishes 6333 and 6334
+#   grafana      172.43.0.61  node "grafana", publishes 3000
+#
+# The ports the profiles mark as must-not-publish (the MinIO console on 9001 and
+# a host shell on 22) are listening in their containers and are deliberately not
+# published by any node, so the policy deny tests describe a real exposure.
+name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}
+
+x-lab-image: &lab_image ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+x-target-bin: &target_bin /latchet-target/x86_64-unknown-linux-gnu/release
+x-lab-env: &lab_env
+  PATH: /latchet-target/x86_64-unknown-linux-gnu/release:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+services:
+  net:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-net
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/drafts:/drafts:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/server:/profiles-data
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.10
+
+  client:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-client
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.20
+
+  # PostgreSQL and Ollama keep their node in the service container: their images
+  # have a shell and the node binary is static.
+  postgres:
+    image: postgres:16-alpine
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: latchet-lab-password
+      POSTGRES_DB: latchet
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.42
+
+  ollama:
+    image: ollama/ollama:0.5.7
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-ollama
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.43
+
+  # Nodes for the profiles that have no real process behind them in this fixture.
+  webui:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-webui
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.44
+
+  redis:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-redis
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.45
+
+  comfyui:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-comfyui
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.46
+
+  # Jupyter publishes 8888 only; the notebook token is a lab-only value and the
+  # scenario proves the API rejects a request without it.
+  jupyter-svc:
+    image: quay.io/jupyter/base-notebook:2026-11-10
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-jupyter-svc
+    environment:
+      JUPYTER_TOKEN: latchet-lab-jupyter-token
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.47
+
+  gitea-svc:
+    image: gitea/gitea:28.3.0
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-gitea-svc
+    environment:
+      GITEA__server__HTTP_PORT: "3000"
+      GITEA__server__ROOT_URL: http://${LAB_NET_PROFILES:-172.43.0}.48:3000/
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__database__DB_TYPE: sqlite3
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.48
+
+  # The upstream MinIO images were removed from Docker Hub and Quay; this is the
+  # last Bitnami packaging of the upstream server, with the API on 9000 and the
+  # console on 9001. It runs as the image's own user and keeps Bitnami's data
+  # directory; the console stays unpublished, which is what the profile says and
+  # what the scenario checks.
+  minio-svc:
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-minio-svc
+    command: ["minio", "server", "/bitnami/minio/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: latchet-lab
+      MINIO_ROOT_PASSWORD: latchet-lab-minio-secret
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.49
+
+  qdrant-svc:
+    image: qdrant/qdrant:v1.20.1
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-qdrant-svc
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.50
+
+  grafana-svc:
+    image: grafana/grafana:13.2.6
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-grafana-svc
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: latchet-lab-grafana-secret
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.51
+
+  # The node containers for the five images above. They publish only the ports
+  # the profile names and dial the service container's fixed address.
+  jupyter:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-jupyter
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.57
+
+  gitea:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-gitea
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.58
+
+  minio:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-minio
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.59
+
+  qdrant:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-qdrant
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.60
+
+  grafana:
+    image: *lab_image
+    container_name: ${LAB_PROFILES_PROJECT:-latchet-lab-profiles}-grafana
+    command: ["sleep", "infinity"]
+    environment: *lab_env
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
+    networks:
+      profiles:
+        ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.61
+
+networks:
+  profiles:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_PROFILES:-172.43.0}.0/24

@@ -1,0 +1,28 @@
+{
+  "samples": [
+    {
+      "name": "fastapi-service",
+      "service": "fastapi",
+      "container_ip": "172.40.0.41",
+      "local_port": 8000,
+      "kind": "http",
+      "mcp_path": null
+    },
+    {
+      "name": "express-service",
+      "service": "express",
+      "container_ip": "172.40.0.42",
+      "local_port": 8000,
+      "kind": "http",
+      "mcp_path": null
+    },
+    {
+      "name": "mcp-service",
+      "service": "mcp",
+      "container_ip": "172.40.0.43",
+      "local_port": 8080,
+      "kind": "mcp",
+      "mcp_path": "/mcp"
+    }
+  ]
+}

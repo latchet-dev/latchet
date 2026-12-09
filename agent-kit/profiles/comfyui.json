@@ -1,0 +1,74 @@
+{
+  "service": "ComfyUI",
+  "summary": "Node-graph UI and API for image generation.",
+  "listening_ports": [
+    {
+      "port": 8188,
+      "proto": "tcp",
+      "purpose": "The web UI, the HTTP API that queues and retrieves generations, and the websocket that streams progress."
+    }
+  ],
+  "must_not_publish": [
+    {
+      "port": 8888,
+      "proto": "tcp",
+      "reason": "Jupyter and other notebook servers shipped in AI images are a shell on the host; they are not part of the generation API."
+    },
+    {
+      "port": 6006,
+      "proto": "tcp",
+      "reason": "TensorBoard and similar training dashboards expose model internals and logs, not the generation API."
+    }
+  ],
+  "policy": {
+    "rules": [
+      {
+        "src": [
+          "{client}"
+        ],
+        "dst": [
+          "{server}"
+        ],
+        "ports": [
+          "tcp:8188"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:8188",
+        "expect": "allow"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:8888",
+        "expect": "deny"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:6006",
+        "expect": "deny"
+      }
+    ]
+  },
+  "detect": {
+    "images": [
+      "comfyui",
+      "comfyanonymous/comfyui"
+    ],
+    "dependencies": [
+      "comfyui"
+    ],
+    "ports": [
+      8188
+    ]
+  },
+  "notes": [
+    "The API has no authentication of its own and the generation queue is shared: every allowed peer can read prompts, download models and consume the GPU.",
+    "Prompts and generated images are sensitive; keep the allowed source list to the nodes that must generate."
+  ]
+}

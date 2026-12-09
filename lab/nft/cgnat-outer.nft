@@ -1,0 +1,23 @@
+# Outer layer of a carrier grade NAT: two NAT routers in a row. This router is
+# the carrier; the router behind it applies port-restricted-cone.nft.
+#
+# Mapping:   address and port dependent (RFC 4787 symmetric): a new random
+#            external port for every destination, so an address learned from
+#            one peer or relay is useless for another.
+# Filtering: address and port dependent, from connection tracking.
+#
+# The inner layer's LAN is never visible here: the inner router masquerades, so
+# every packet arrives from its address on the shared middle network, and
+# __CIDR__ is that middle network. Together the two layers behave like the
+# symmetric NAT of a mobile carrier with a home-router style NAT inside.
+# Placeholders: __WAN_IF__ __CIDR__.
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr __CIDR__ masquerade fully-random
+    }
+    chain input {
+        type filter hook input priority 0; policy accept;
+        iifname "__WAN_IF__" meta l4proto udp drop
+    }
+}

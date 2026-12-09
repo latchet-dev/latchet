@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "db-tools": {
+      "url": "http://db-tools:8080/mcp"
+    }
+  }
+}

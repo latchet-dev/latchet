@@ -1,0 +1,28 @@
+# Preserve the default rules. Where a fixture resembles a generic API key,
+# require both its exact relative path and its exact synthetic value.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "The schema-upgrade fixture stores a SHA-256 digest, not a join key."
+condition = "AND"
+paths = ['^crates/latchet-server/tests/fixtures/server-state-v0\.2\.0-rc4\.json$']
+regexTarget = "secret"
+regexes = ['^2422d79403f15353e8a98572d5435dc6fdd2287de6d55b4c68112a8e0d05d255$']
+
+[[rules.allowlists]]
+description = "The schema-upgrade fixture stores a SHA-256 digest, not a join key."
+condition = "AND"
+paths = ['^crates/latchet-server/tests/fixtures/server-state-v0\.3\.0-rc1\.json$']
+regexTarget = "secret"
+regexes = ['^6bffa5b9e5b0c957f982e52486d500c1a50a0027ad4aafbfeb8e54a1be0382b3$']
+
+[[rules.allowlists]]
+description = "The transport lab report stores the public NodeId of probe-dst, not a secret."
+condition = "AND"
+paths = ['^reports/transport-data/lab-results\.jsonl$']
+regexTarget = "secret"
+regexes = ['^60ceba142bd218ac4ff1469dd81acf9d2cbd053214b4453295e8cf1152980b30$']

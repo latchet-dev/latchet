@@ -1,0 +1,204 @@
+<!-- source-sha256: 899bd7419be9424450094324f65aad611bdd80398a196977fde59f2a231b5466 -->
+# 安装 Latchet 节点
+
+使用加入密钥把 Linux、macOS 或 Windows 主机（x64 或 ARM64）接入网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
+
+## Linux 和 macOS
+
+```sh
+curl -fsSL https://get.latchet.dev | sh -s -- 'JOIN_KEY'
+```
+
+安装脚本把 `latchet` 放到 `/usr/local/bin`，状态存在 `/var/lib/latchet`，并注册开机自启服务（Linux 用 systemd，macOS 用 launchd）。用 `root` 或 `sudo` 看状态：
+
+```sh
+sudo latchet status
+```
+
+没有 systemd 的 Linux 主机上，守护进程在后台运行。
+
+加 `--user` 可以不用 root，装到 `~/.local/bin`，状态放在 `~/.latchet`。节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。
+
+加 `--tun` 开启 TUN（见[用户态还是 TUN](#用户态还是-tun)）。TUN 需要 root，所以 `--tun` 一律装成系统级服务，不能和 `--user` 一起用。
+
+加 `--local-proxy` 会同时打开本机的 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。它能和其他选项一起用，包括 `--user` 和 `--ephemeral`。装完后运行 `eval "$(latchet local-proxy --env)"`，当前终端就会走这个代理。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
+
+`--name NAME` 设置节点名；`--router` 允许这个节点替其他节点转发流量（子网或出口路由，策略允许的才转发）；`--gateway` 用来在 1024 以下的端口提供公网入口；`--ephemeral` 配合临时加入密钥使用，节点身份只留在内存里。把密钥放进 `LATCHET_JOIN` 环境变量、命令行里不写密钥，密钥就不会留在 shell 参数和历史记录里：
+
+```sh
+curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
+```
+
+## 再运行一次安装命令
+
+再运行一次同样的命令就是升级，节点的身份和设置都保持原样。
+
+`--tun`、`--local-proxy`、`--gateway`、`--router` 的作用是打开节点的一项设置，设置存在状态目录里，和 `latchet set tun on` 等命令效果一样。要关掉就用 `latchet set`，例如 `latchet set local-proxy off`；见[设置](../reference/cli.md#settings)。重跑时带上其中某一个，只会打开这一项，其他的不受影响。
+
+TUN 和公网入口还需要服务有相应的权限：建网卡要网络管理权限，公网入口要能监听 1024 以下的端口。设置打开时安装脚本会给这个权限；用 `latchet set` 关掉之后，下次重跑安装就会收回。服务没有这个权限时运行 `latchet set tun on` 会失败并说明原因，节点照常运行；这时改为带 `--tun` 重跑安装。
+
+Windows 上，`-Router` 和 `-LocalProxy` 打开的是同样的设置。
+
+## 重启后的端口和转发
+
+用 `latchet expose add` 发布的端口、用 `latchet forward add` 开的转发，会存在节点的状态目录里。服务重启（重启机器或升级）后它们自己回来，不用再敲一遍命令。`latchet expose del` 和 `latchet forward del` 会停掉它们并删掉保存的记录。用 `--ephemeral` 安装的节点什么都不保存。用 `LATCHET_EXPOSE`、`LATCHET_FORWARD` 或配置文件声明的端口，每次启动时按声明重新应用；详见[已保存的端口和转发](../reference/cli.md#saved-ports-and-forwards)。
+
+## 用户态还是 TUN
+
+节点可以用三种方式让本机程序访问网络：
+
+- **HTTP 代理**（`--local-proxy`）：不需要 root，不改系统设置。浏览器、`curl`、`git` 这类支持代理设置的程序，经 `127.0.0.1:7378` 用私有域名访问；其他流量照常直连。见[在浏览器、curl 和 git 里使用私有域名](local-proxy.md)。
+- **端口转发**：不需要 root，不改系统设置。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。
+- **TUN**（`--tun`）：需要 root。节点会添加网卡、路由和 DNS 设置，所有程序都能直接用节点名访问其他节点，包括 `ping` 和 `ssh`。支持 Linux 和 macOS。见 [TUN DNS 集成](node-networking.md#tun-dns-integration)。
+
+用 SDK 的程序不需要以上任何一种。
+
+## Windows
+
+在管理员权限的 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名：
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
+```
+
+安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。`latchet status`、`latchet expose`、`latchet ping`、`latchet down --logout` 都要在管理员 PowerShell 里运行。
+
+加 `-User` 可以不要管理员权限，装到 `%LOCALAPPDATA%\Latchet`；加 `-Ephemeral` 启动只留在内存里的临时节点。CI 里可以设置 `LATCHET_JOIN`，不写 `-Key`。
+
+加 `-LocalProxy` 会同时打开本机的 HTTP 代理。装完后运行 `latchet local-proxy --env | Invoke-Expression`，当前 PowerShell 就会走这个代理。安装脚本最后会打印带状态目录的完整命令。
+
+## Docker
+
+用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签），首次启动时设置 `LATCHET_JOIN`。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
+
+发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明：
+
+~~~sh
+docker run -d --name latchet \
+    --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    -e LATCHET_JOIN \
+    -e LATCHET_NAME=web \
+    -e LATCHET_EXPOSE='8080 --target app:80' \
+    -v latchet-state:/var/lib/latchet \
+    ghcr.io/latchet-dev/latchet:latest
+~~~
+
+在 Docker Compose 里，可以把 Latchet 当 sidecar，和应用容器共用网络命名空间（`network_mode: service:latchet`）：
+
+~~~yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:latest
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+      LATCHET_NAME: web-sidecar
+      LATCHET_EXPOSE: "8080 --target 127.0.0.1:80"
+    volumes:
+      - latchet-state:/var/lib/latchet
+
+  app:
+    image: nginx:1.30.7-alpine
+    network_mode: service:latchet
+    depends_on:
+      latchet:
+        condition: service_healthy
+~~~
+
+要用 TUN 模式，需要传入 `/dev/net/tun`、`NET_ADMIN` 和 `--tun`：
+
+~~~sh
+docker run -d --name latchet-tun -e LATCHET_JOIN \
+    --user 0 --device /dev/net/tun --cap-add NET_ADMIN \
+    -v latchet-tun-state:/var/lib/latchet ghcr.io/latchet-dev/latchet:latest \
+    up --state-dir /var/lib/latchet --tun
+~~~
+
+## Kubernetes
+
+见[在 Kubernetes 里运行节点](kubernetes.md)（英文）。
+
+## 校验下载包
+
+安装脚本解压前会校验 SHA-256。`PATH` 里有 `ssh-keygen`（OpenSSH 8.2 或更新）的话，还会用内置的发布公钥验 `SHA256SUMS.sig`；没有的话，安装脚本会明说，只校验 SHA-256。手动校验见[校验发布包](../verify.md)。
+
+## 卸载
+
+停止节点，移除自启服务，删除二进制和本地状态目录。
+
+### Linux
+
+系统安装（已经是 root 就省掉 `sudo`）：
+
+```sh
+sudo latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true
+if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl disable --now latchet.service 2>/dev/null || true
+fi
+sudo rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d
+sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
+if command -v systemctl >/dev/null 2>&1; then
+    sudo systemctl daemon-reload 2>/dev/null || true
+fi
+```
+
+用户安装（`--user`）：
+
+```sh
+"$HOME/.local/bin/latchet" down --logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now latchet.service 2>/dev/null || true
+fi
+rm -rf "$HOME/.config/systemd/user/latchet.service"
+rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
+```
+
+### macOS
+
+系统安装：
+
+```sh
+sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true
+sudo latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true
+sudo rm -rf /Library/LaunchDaemons/com.latchet.daemon.plist
+sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
+```
+
+用户安装（`--user`）：
+
+```sh
+"$HOME/.local/bin/latchet" down --logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true
+rm -rf "$HOME/Library/LaunchAgents/com.latchet.agent.plist"
+rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
+```
+
+### Windows
+
+系统安装（管理员 PowerShell）：
+
+```powershell
+Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
+Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue
+Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
+```
+
+用户安装（`-User`）：
+
+```powershell
+if (Test-Path "$env:LOCALAPPDATA\Latchet\latchet.exe") {
+    & "$env:LOCALAPPDATA\Latchet\latchet.exe" down --logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+}
+Get-Process -Name latchet -ErrorAction SilentlyContinue |
+    Where-Object Path -EQ "$env:LOCALAPPDATA\Latchet\latchet.exe" |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
+```
+
+### 删除内容与保留内容
+
+* **会删**：`latchet` 二进制；systemd unit、launchd plist、LaunchAgent、Windows 计划任务；本地状态目录（`node.key`、`state.json`、守护进程 socket、日志）；`/etc/latchet`。
+* **不动**：应用代码和数据、其他服务，以及控制面上的节点记录（用 `latchet-server admin node remove NAME` 删除）。

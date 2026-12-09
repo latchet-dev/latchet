@@ -1,0 +1,7 @@
+{
+  "rules": [
+    {"src": ["*"], "dst": ["*"], "ports": ["*"]}
+  ],
+  "tests": [],
+  "endpoints": []
+}

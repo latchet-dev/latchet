@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {"src": ["node:web"], "dst": ["node:tasks"], "ports": ["tcp:8000"]}
+  ],
+  "tests": [
+    {"src": "node:web", "dst": "node:tasks", "port": "tcp:8000", "expect": "allow"},
+    {"src": "node:web", "dst": "node:tasks", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": [
+    {"name": "review", "gateway": "node:gw1", "listen": "tcp:8443",
+     "target": "node:tasks", "port": "tcp:8000", "allow_cidrs": ["0.0.0.0/0"]}
+  ]
+}

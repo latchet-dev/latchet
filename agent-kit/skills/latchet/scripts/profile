@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Render a service profile into a Latchet policy fragment.
+
+Usage:
+  profile list
+  profile show <service>
+  profile render <service> --client <selector> --server <selector>
+
+A profile describes one service: the ports it listens on and what each is for,
+the ports that must not be published and why, and a policy fragment whose rules
+and tests use the placeholders {client} and {server}.
+
+`profile render` replaces the two placeholders and prints one JSON object with
+the members `rules`, `tests` and `endpoints` (always empty), which is a complete
+latchet-policy.json draft for that one service. Merge several fragments by
+concatenating their rules and their tests and keeping one `endpoints` list; add
+`routes` only when the deployment has a router.
+
+The fragment is a draft. This script never invokes admin commands, connects to
+a network, or writes files. A human still proposes the
+draft, reviews the difference and applies it.
+
+Selectors are `node:<name>` or `tag:<tag>`; a wildcard is refused because the
+fragment is meant to become a least-privilege draft.
+
+Errors are one JSON object on standard output, with the members `error`, `code`
+and `hint`, and exit status 1.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import re
+import sys
+
+# An installed skill carries its profiles next to SKILL.md; a checkout keeps
+# them in agent-kit/profiles, two levels above the skill.
+_SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROFILE_DIR = os.path.join(_SKILL_DIR, "profiles")
+if not os.path.isdir(PROFILE_DIR):
+    PROFILE_DIR = os.path.join(
+        os.path.dirname(os.path.dirname(_SKILL_DIR)), "profiles")
+
+CLIENT = "{client}"
+SERVER = "{server}"
+NAME_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+PORT_PATTERN = re.compile(r"^(tcp|udp):(\d{1,5})$")
+
+
+def fail(code, message, hint):
+    print(json.dumps({"error": message, "code": code, "hint": hint}))
+    return 1
+
+
+def selector_error(name, value):
+    if value == "*":
+        return (("a wildcard selector is not a least-privilege draft",
+                 "pass --" + name + " node:<name> or --" + name + " tag:<tag>"))
+    if value.startswith("node:"):
+        rest = value[len("node:"):]
+        if NAME_PATTERN.match(rest):
+            return None
+        return ("the node name in --" + name + " is not a valid node name",
+                "node names are 1 to 63 characters of lowercase letters, digits and hyphens")
+    if value.startswith("tag:"):
+        rest = value[len("tag:"):]
+        if NAME_PATTERN.match(rest):
+            return None
+        return ("the tag in --" + name + " is not a valid tag",
+                "tags are 1 to 63 characters of lowercase letters, digits and hyphens")
+    return ("--" + name + " must be node:<name> or tag:<tag>",
+            "for example --client node:dashboard --server node:database")
+
+
+def load_profiles():
+    """Returns {slug: profile} for every readable profile file."""
+    profiles = {}
+    try:
+        names = sorted(os.listdir(PROFILE_DIR))
+    except OSError:
+        return profiles
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(PROFILE_DIR, name)
+        slug = name[:-len(".json")]
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                profiles[slug] = json.load(handle)
+        except (OSError, ValueError):
+            continue
+    return profiles
+
+
+def policy_of(profile):
+    policy = profile.get("policy")
+    if not isinstance(policy, dict):
+        return None, "the profile has no policy member"
+    rules = policy.get("rules")
+    tests = policy.get("tests")
+    if not isinstance(rules, list) or not rules:
+        return None, "the policy has no rules"
+    if not isinstance(tests, list) or not tests:
+        return None, "the policy has no tests"
+    return policy, None
+
+
+def substitute(value, client, server):
+    if isinstance(value, str):
+        return value.replace(CLIENT, client).replace(SERVER, server)
+    if isinstance(value, list):
+        return [substitute(item, client, server) for item in value]
+    if isinstance(value, dict):
+        return {key: substitute(item, client, server) for key, item in value.items()}
+    return value
+
+
+def uses_both(value):
+    """True when value names both placeholders, directly or inside a list."""
+    if isinstance(value, str):
+        return CLIENT in value and SERVER in value
+    if isinstance(value, list):
+        text = " ".join(item for item in value if isinstance(item, str))
+        return CLIENT in text and SERVER in text
+    return False
+
+
+def check_fragment(profile, fragment, client, server):
+    """Rejects a fragment a proposal would refuse anyway.
+
+    Every listening port needs an allowing rule and an allow test, every port a
+    profile marks as must-not-publish needs a deny test, and every test must name
+    one port. Catching this here keeps a half-written profile out of a draft.
+    """
+    ports = [record["port"] for record in profile.get("listening_ports", [])
+             if isinstance(record, dict) and isinstance(record.get("port"), int)]
+    rules = fragment["rules"]
+    tests = fragment["tests"]
+    allowed = set()
+    for rule in rules:
+        for selector in ("src", "dst"):
+            if not isinstance(rule.get(selector), list) or not rule[selector]:
+                return "a rule has an empty " + selector + " list"
+            for value in rule[selector]:
+                if value not in (client, server):
+                    return "a rule " + selector + " selector " + str(value) + " is neither the client nor the server"
+        for spec in rule.get("ports", []):
+            match = PORT_PATTERN.match(str(spec))
+            if not match or int(match.group(2)) > 65535:
+                return "a rule has an invalid port " + str(spec)
+            allowed.add(int(match.group(2)))
+    missing = [port for port in ports if port not in allowed]
+    if missing:
+        return ("the rules do not allow the listening port " + str(missing[0]))
+    allow_tests = 0
+    deny_ports = set()
+    for test in tests:
+        if test.get("src") != client or test.get("dst") != server:
+            return "a test names a selector that is not the client or the server"
+        match = PORT_PATTERN.match(str(test.get("port")))
+        if not match or int(match.group(2)) > 65535:
+            return "a test port " + str(test.get("port")) + " is not one tcp:<port> or udp:<port>"
+        port = int(match.group(2))
+        if test.get("expect") == "allow":
+            allow_tests += 1
+            if port not in allowed:
+                return "an allow test uses port " + str(port) + " that no rule allows"
+        elif test.get("expect") == "deny":
+            deny_ports.add(port)
+        else:
+            return "a test has expect " + str(test.get("expect")) + " instead of allow or deny"
+    if allow_tests == 0:
+        return "the tests have no allow test"
+    must_not = [record["port"] for record in profile.get("must_not_publish", [])
+                if isinstance(record, dict) and isinstance(record.get("port"), int)]
+    for port in must_not:
+        if port not in deny_ports:
+            return "the port " + str(port) + " is marked must-not-publish but no deny test covers it"
+    return None
+
+
+def render(profile, profile_slug, client, server):
+    policy, error = policy_of(profile)
+    if error:
+        return fail("invalid_profile", profile_slug + ": " + error,
+                    "fix agent-kit/profiles/" + profile_slug + ".json")
+    rules = substitute(policy["rules"], client, server)
+    tests = substitute(policy["tests"], client, server)
+    # Before substitution every rule must name the placeholders instead of a
+    # node, otherwise the profile cannot be reused by another project.
+    for index, rule in enumerate(policy["rules"]):
+        if rule.get("src") != [CLIENT] or rule.get("dst") != [SERVER]:
+            return fail("invalid_profile",
+                        profile_slug + ": rule " + str(index) + " does not use {client} as src and {server} as dst",
+                        "rules use the placeholders instead of node names")
+    for index, test in enumerate(policy["tests"]):
+        if test.get("src") != CLIENT or test.get("dst") != SERVER:
+            return fail("invalid_profile",
+                        profile_slug + ": test " + str(index) + " does not use both placeholders",
+                        "tests use {client} and {server} instead of node names")
+    # endpoints is part of the document even when empty: the policy parser has no
+    # default for it, so a fragment without it would not parse as policy.json.
+    fragment = {"rules": rules, "tests": tests, "endpoints": []}
+    error = check_fragment(profile, fragment, client, server)
+    if error:
+        return fail("invalid_fragment", profile_slug + ": " + error,
+                    "the fragment must be a proposal-ready draft: fix the profile")
+    print(json.dumps(fragment, indent=2))
+    return 0
+
+
+def main(argv):
+    args = argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if args else 2
+    profiles = load_profiles()
+    command = args[0]
+    if command == "list":
+        rows = []
+        for slug in profiles:
+            profile = profiles[slug]
+            rows.append({
+                "profile": slug,
+                "service": profile.get("service", slug),
+                "listening_ports": [
+                    {"port": record.get("port"), "proto": record.get("proto", "tcp")}
+                    for record in profile.get("listening_ports", [])
+                    if isinstance(record, dict)],
+                "must_not_publish_ports": [
+                    record.get("port") for record in profile.get("must_not_publish", [])
+                    if isinstance(record, dict)],
+            })
+        print(json.dumps({"profiles": rows}, indent=2))
+        return 0
+    if command == "show":
+        if len(args) < 2:
+            return fail("missing_service", "show needs a service name",
+                        "run profile list to see the names")
+        slug = args[1]
+        if slug not in profiles:
+            return fail("unknown_service", "there is no profile named " + slug,
+                        "run profile list to see the names")
+        print(json.dumps(profiles[slug], indent=2))
+        return 0
+    if command == "render":
+        if len(args) < 2:
+            return fail("missing_service", "render needs a service name",
+                        "run profile list to see the names")
+        slug = args[1]
+        client = None
+        server = None
+        index = 2
+        while index < len(args):
+            argument = args[index]
+            if argument in ("--client", "--server") and index + 1 < len(args):
+                if argument == "--client":
+                    client = args[index + 1]
+                else:
+                    server = args[index + 1]
+                index += 2
+                continue
+            return fail("invalid_argument", "unexpected argument " + argument,
+                        "usage: profile render <service> --client <selector> --server <selector>")
+        if client is None or server is None:
+            return fail("missing_selector", "render needs both --client and --server",
+                        "for example: profile render postgresql --client node:dashboard --server node:database")
+        for name, value in (("client", client), ("server", server)):
+            problem = selector_error(name, value)
+            if problem:
+                return fail("invalid_selector", problem[0], problem[1])
+        if slug not in profiles:
+            return fail("unknown_service", "there is no profile named " + slug,
+                        "run profile list to see the names")
+        return render(profiles[slug], slug, client, server)
+    return fail("unknown_command", "unknown command " + command,
+                "use list, show or render")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

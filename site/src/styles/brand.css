@@ -1,0 +1,276 @@
+/* Brand: the same colours, radii and type as the control panel.
+ * The values between the markers repeat the panel's design tokens under the same
+ * names; a check in the panel repository compares them. Everything after the
+ * second marker maps them onto Starlight's variables and may change freely. */
+
+/* tokens:begin */
+:root {
+  --font-sans: "Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI",
+    "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-xl: 16px;
+}
+
+:root, [data-theme="light"] {
+  color-scheme: light;
+  --canvas: oklch(96.6% 0.004 72);
+  --surface: oklch(100% 0 0);
+  --surface-2: oklch(98.3% 0.003 72);
+  --surface-3: oklch(95.1% 0.005 72);
+  --border: oklch(91.2% 0.005 72);
+  --border-strong: oklch(83.8% 0.007 72);
+  --ink: oklch(20.5% 0.006 60);
+  --ink-2: oklch(43.5% 0.008 60);
+  --ink-3: oklch(52% 0.007 60);
+  --ink-inverse: oklch(98.5% 0.002 70);
+  --accent: oklch(63% 0.135 45);
+  --accent-strong: oklch(56% 0.145 40);
+  --accent-ink: oklch(46.5% 0.13 40);
+  --accent-soft: oklch(95.5% 0.026 50);
+  --accent-ring: oklch(64% 0.13 45 / 0.34);
+  --ok: oklch(47% 0.12 155);
+  --ok-soft: oklch(95.5% 0.03 155);
+  --warn: oklch(54% 0.11 78);
+  --warn-ink: oklch(43% 0.10 72);
+  --warn-soft: oklch(96.4% 0.045 88);
+  --bad: oklch(49% 0.18 22);
+  --bad-soft: oklch(95.8% 0.025 24);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: oklch(15.2% 0.004 60);
+  --surface: oklch(18.6% 0.004 60);
+  --surface-2: oklch(21.5% 0.005 60);
+  --surface-3: oklch(24.8% 0.006 60);
+  --border: oklch(26.8% 0.006 60);
+  --border-strong: oklch(34.5% 0.007 60);
+  --ink: oklch(95.2% 0.003 70);
+  --ink-2: oklch(75.5% 0.006 70);
+  --ink-3: oklch(66.5% 0.006 70);
+  --ink-inverse: oklch(17.5% 0.004 60);
+  --accent: oklch(72% 0.13 48);
+  --accent-strong: oklch(78% 0.12 50);
+  --accent-ink: oklch(81% 0.12 48);
+  --accent-soft: oklch(28% 0.042 45);
+  --accent-ring: oklch(72% 0.13 48 / 0.42);
+  --ok: oklch(77% 0.12 155);
+  --ok-soft: oklch(26% 0.04 155);
+  --warn: oklch(82% 0.11 85);
+  --warn-ink: oklch(86% 0.10 85);
+  --warn-soft: oklch(25.5% 0.03 80);
+  --bad: oklch(76% 0.15 22);
+  --bad-soft: oklch(26% 0.05 24);
+}
+/* tokens:end */
+
+/* ---- Starlight mapping ---- */
+:root {
+  --sl-font: var(--font-sans);
+  --sl-font-mono: var(--font-mono);
+  --sl-text-code: 0.8125rem;
+  --sl-sidebar-width: 17.5rem;
+
+  --sl-color-white: var(--ink);
+  --sl-color-gray-1: var(--ink);
+  --sl-color-gray-2: var(--ink-2);
+  --sl-color-gray-3: var(--ink-3);
+  --sl-color-gray-4: var(--ink-3);
+  --sl-color-gray-5: var(--border-strong);
+  --sl-color-gray-6: var(--surface-2);
+  --sl-color-gray-7: var(--surface-3);
+  --sl-color-black: var(--surface);
+
+  --sl-color-text: var(--ink);
+  --sl-color-text-accent: var(--accent-ink);
+  --sl-color-text-invert: var(--ink-inverse);
+  --sl-color-bg: var(--surface);
+  --sl-color-bg-nav: var(--canvas);
+  --sl-color-bg-sidebar: var(--canvas);
+  --sl-color-bg-inline-code: var(--surface-3);
+  --sl-color-hairline-light: var(--border);
+  --sl-color-hairline: var(--border);
+  --sl-color-hairline-shade: var(--border);
+  --sl-color-backdrop-overlay: oklch(18% 0.008 60 / 0.5);
+
+  --sl-color-accent-low: var(--accent-soft);
+  --sl-color-accent: var(--accent-strong);
+  --sl-color-accent-high: var(--accent-ink);
+
+  /* The panel has no purple or blue; asides use its status colours. */
+  --sl-color-green-low: var(--ok-soft);
+  --sl-color-green: var(--ok);
+  --sl-color-green-high: var(--ok);
+  --sl-color-orange-low: var(--warn-soft);
+  --sl-color-orange: var(--warn);
+  --sl-color-orange-high: var(--warn-ink);
+  --sl-color-red-low: var(--bad-soft);
+  --sl-color-red: var(--bad);
+  --sl-color-red-high: var(--bad);
+  --sl-color-blue-low: var(--accent-soft);
+  --sl-color-blue: var(--accent-strong);
+  --sl-color-blue-high: var(--accent-ink);
+  --sl-color-purple-low: var(--ok-soft);
+  --sl-color-purple: var(--ok);
+  --sl-color-purple-high: var(--ok);
+}
+:root[data-theme='dark'] {
+  --sl-color-backdrop-overlay: oklch(4% 0.004 60 / 0.6);
+}
+
+h1, h2, h3, h4 {
+  letter-spacing: -0.015em;
+  font-weight: 650;
+}
+.sl-markdown-content :not(a, strong, em, del, span, input, code, br) + :not(a, strong, em, del, span, input, code, br, :where(.not-content *)) {
+  margin-top: 1.1em;
+}
+
+/* Links in running text use the accent ink; the focus ring is the panel's. */
+:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 2px;
+}
+.sl-markdown-content a:not(.sl-anchor-link, .not-content *) {
+  text-decoration-color: var(--accent-ring);
+  text-underline-offset: 0.2em;
+}
+
+/* Radii. */
+.sl-markdown-content :not(pre) > code {
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  padding: 0.1em 0.35em;
+  background: var(--surface-3);
+}
+.sl-markdown-content table {
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow-x: auto;
+  font-size: var(--sl-text-sm);
+}
+.sl-markdown-content :is(th, td) {
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  padding: 0.5rem 0.75rem;
+}
+.sl-markdown-content thead th {
+  background: var(--surface-2);
+  color: var(--ink-3);
+  font-weight: 600;
+}
+.sl-markdown-content tr:last-child td {
+  border-bottom: 0;
+}
+.sl-markdown-content blockquote {
+  background: var(--accent-soft);
+  border: 0;
+  border-inline-start: 3px solid var(--accent);
+  border-radius: var(--r-md);
+  padding: 0.75rem 1rem;
+  color: var(--ink);
+}
+.sl-markdown-content blockquote > :first-child { margin-top: 0; }
+.sl-markdown-content blockquote > :last-child { margin-bottom: 0; }
+.sl-markdown-content .expressive-code .frame {
+  --ec-brdRad: var(--r-md);
+  --ec-brdCol: var(--border);
+}
+.sl-markdown-content .expressive-code pre {
+  font-size: 12.5px;
+  line-height: 20px;
+}
+.sl-markdown-content .expressive-code {
+  --ec-uiFontFml: var(--font-sans);
+}
+.sl-markdown-content .expressive-code .frame pre {
+  background: var(--surface-2);
+}
+select, button, dialog {
+  border-radius: var(--r-md);
+}
+dialog {
+  border-radius: var(--r-xl);
+}
+
+/* The notice shown on stale and untranslated pages. */
+.sl-banner {
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--sl-text-sm);
+  font-weight: 500;
+}
+.sl-banner a {
+  color: inherit;
+  text-decoration: underline;
+}
+
+/* Terminal blocks look like the panel's code boxes: no window dots. */
+.expressive-code .frame.is-terminal .header {
+  display: none;
+}
+.expressive-code .frame.is-terminal pre {
+  border-top: 0;
+}
+
+/* Header mark reads like the panel's: dark word next to the mark, not an accent headline. */
+.site-title {
+  color: var(--ink);
+  font-size: var(--sl-text-lg);
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  gap: 9px;
+}
+.site-title img { height: 24px; width: auto; }
+
+/* Current page in the sidebar: the panel's quiet raised row, not a filled accent block. */
+.sidebar-content a[aria-current="page"],
+.sidebar-content a[aria-current="page"]:hover,
+.sidebar-content a[aria-current="page"]:focus {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 500;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+/* "On this page" is a short list: give it a fixed narrow column and let the
+   article take the rest, instead of splitting the spare width between them. */
+@media (min-width: 72rem) {
+  .right-sidebar-container {
+    width: 14rem;
+  }
+  [data-has-sidebar][data-has-toc] .main-pane {
+    --sl-content-margin-inline: auto;
+    width: calc(100% - 14rem);
+  }
+}
+
+/* Theme menu: only the icon of the current choice, like the panel; the
+   names show when the menu opens. */
+starlight-theme-select select {
+  width: 2rem;
+  padding-inline: 0;
+  margin-inline: -0.5rem 0;
+  color: transparent;
+}
+starlight-theme-select option {
+  color: var(--sl-color-gray-1);
+}
+starlight-theme-select .caret {
+  display: none;
+}
+
+/* Previous / next links: page titles at body size, not headline size. */
+.pagination-links a {
+  font-size: var(--sl-text-base);
+  font-weight: 500;
+}
+.pagination-links .link-title {
+  font-size: var(--sl-text-base);
+}

@@ -1,0 +1,39 @@
+# Restricted cone NAT (RFC 4787 terms, usually called NAT type 2).
+#
+# Mapping:   endpoint independent. The external port stays the source port, so
+#            every destination sees the same external address and port.
+# Filtering: address dependent. An inbound UDP packet is delivered to the LAN
+#            host only when the host has sent a packet to the source address
+#            (any source port) in the last two minutes.
+#
+# The single-host delivery models one node per LAN, like port-preserving.nft.
+# Placeholders: __WAN_IF__ __LAN_IF__ __CIDR__ __WAN_IP__ __LAN_HOST__.
+table ip nat {
+    # Addresses the LAN host has sent UDP to, refreshed by every outgoing packet.
+    set contacted {
+        type ipv4_addr
+        flags dynamic,timeout
+        timeout 120s
+        size 4096
+    }
+    chain prerouting {
+        type nat hook prerouting priority -100; policy accept;
+        iifname "__WAN_IF__" ip daddr __WAN_IP__ meta l4proto udp ip saddr @contacted dnat ip to __LAN_HOST__
+    }
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr __CIDR__ masquerade persistent
+    }
+    # The NAT chains only see the first packet of a flow, so the set is kept
+    # up to date from the forward hook, which sees all of them.
+    chain track {
+        type filter hook forward priority 0; policy accept;
+        iifname "__LAN_IF__" oifname "__WAN_IF__" meta l4proto udp update @contacted { ip daddr }
+    }
+    # An unsolicited packet that no rule delivered ends here and is dropped
+    # silently, instead of being answered with an ICMP error.
+    chain input {
+        type filter hook input priority 0; policy accept;
+        iifname "__WAN_IF__" meta l4proto udp drop
+    }
+}

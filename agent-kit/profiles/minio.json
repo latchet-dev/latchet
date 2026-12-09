@@ -1,0 +1,67 @@
+{
+  "service": "MinIO",
+  "summary": "S3-compatible object store with an API port and a separate web console.",
+  "listening_ports": [
+    {
+      "port": 9000,
+      "proto": "tcp",
+      "purpose": "The S3 API used by clients, SDKs, backup tools and applications."
+    }
+  ],
+  "must_not_publish": [
+    {
+      "port": 9001,
+      "proto": "tcp",
+      "reason": "The web console logs in with the root or console credentials and can change buckets, users and policies. Keep it on the object-store host and reach it through the host, not the network."
+    }
+  ],
+  "policy": {
+    "rules": [
+      {
+        "src": [
+          "{client}"
+        ],
+        "dst": [
+          "{server}"
+        ],
+        "ports": [
+          "tcp:9000"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:9000",
+        "expect": "allow"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:9001",
+        "expect": "deny"
+      }
+    ]
+  },
+  "detect": {
+    "images": [
+      "minio/minio",
+      "bitnami/minio",
+      "bitnamilegacy/minio"
+    ],
+    "dependencies": [
+      "minio",
+      "boto3",
+      "aws-sdk"
+    ],
+    "ports": [
+      9000,
+      9001
+    ]
+  },
+  "notes": [
+    "The S3 API uses access keys and per-bucket policies; create one key per allowed client instead of sharing the root credentials.",
+    "Publishing the console would let a network peer try root credentials against the whole object store."
+  ]
+}

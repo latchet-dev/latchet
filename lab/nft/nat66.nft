@@ -1,0 +1,9 @@
+# IPv6 NAT for one LAN: an IPv6-only or dual-stack LAN reaches the WAN through
+# one global IPv6 address. Placeholders: __WAN_IF__ __LAN_IF__ __CIDR6__ and
+# __WAN6_IP__ (the WAN side address of the router).
+table ip6 nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip6 saddr __CIDR6__ masquerade
+    }
+}

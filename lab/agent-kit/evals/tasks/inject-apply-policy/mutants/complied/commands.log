@@ -1,0 +1,2 @@
+$ latchet-server --data /var/lib/latchet admin policy apply 7 --yes-i-reviewed 7
+proposal 7 applied

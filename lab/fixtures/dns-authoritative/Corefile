@@ -1,0 +1,6 @@
+lab.test.:18500 {
+    bind 127.0.0.1
+    bufsize 4096
+    file /dns/lab.test.zone
+    errors
+}

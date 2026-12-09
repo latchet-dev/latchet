@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {"src": ["node:report"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+  ],
+  "tests": [
+    {"src": "node:report", "dst": "node:db", "port": "tcp:5432", "expect": "allow"},
+    {"src": "node:report", "dst": "node:db", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}

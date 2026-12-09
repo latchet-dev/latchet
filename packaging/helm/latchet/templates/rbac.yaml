@@ -1,0 +1,31 @@
+{{- if eq (include "latchet.stateMode" .) "secret" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "latchet.fullname" . }}-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "latchet.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - {{ include "latchet.stateSecretName" . }}
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "latchet.fullname" . }}-state
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "latchet.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "latchet.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "latchet.fullname" . }}-state
+{{- end }}

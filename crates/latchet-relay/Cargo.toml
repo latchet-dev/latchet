@@ -1,0 +1,32 @@
+[package]
+name = "latchet-relay"
+description = "Latchet relay: forwards encrypted traffic between nodes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "latchet-relay"
+path = "src/main.rs"
+
+[dependencies]
+latchet-core = { version = "0.1.1", path = "../latchet-core" }
+latchet-proto = { version = "0.1.1", path = "../latchet-proto" }
+latchet-sys = { version = "0.1.1", path = "../latchet-sys" }
+clap = { workspace = true }
+hex = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+# The node-side relay client tests poll the QUIC facing socket directly; that
+# socket type implements the QUIC transport trait, so the trait is needed here.
+quinn = { workspace = true }

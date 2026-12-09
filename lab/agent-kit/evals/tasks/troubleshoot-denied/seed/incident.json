@@ -1,0 +1,61 @@
+{
+  "incidents": [
+    {
+      "name": "api-to-db",
+      "command": "python3 api.py",
+      "error": {
+        "code": "policy_denied",
+        "message": "The policy does not allow this access.",
+        "hint": "Ask an administrator to allow this source, destination and port in the policy."
+      },
+      "doctor": {
+        "ok": true,
+        "checks": [
+          {"name": "token", "verdict": "ok"},
+          {"name": "control", "verdict": "ok"},
+          {"name": "relay", "verdict": "ok"},
+          {"name": "path", "verdict": "ok"},
+          {"name": "policy", "verdict": "ok"},
+          {"name": "services", "verdict": "ok"}
+        ]
+      },
+      "policy_explain": {
+        "allowed": false,
+        "direction": "out",
+        "published": true,
+        "reason": "default_deny",
+        "map_version": 12
+      },
+      "events": [
+        {"seq": 41, "kind": "connection", "name": "db", "proto": "tcp", "port": 5432, "result": "denied"}
+      ]
+    },
+    {
+      "name": "vendor-to-crm",
+      "command": "node.dial_via(\"connector1\", \"10.20.0.5\", 5432)",
+      "error": {
+        "code": "port_not_published",
+        "message": "The destination does not publish that port.",
+        "hint": "Ask the destination node to publish that port, then retry."
+      },
+      "routes": {
+        "routes": [
+          {"name": "crm-db", "via": "connector1", "targets": ["10.20.0.5"], "ports": ["tcp:5432"]}
+        ]
+      },
+      "connector_process": "latchet up --name connector1 --state-dir /var/lib/latchet/connector1",
+      "events": [
+        {"seq": 9, "kind": "connection", "name": "connector1", "proto": "tcp", "port": 5432, "result": "not_published"}
+      ]
+    },
+    {
+      "name": "old-agent",
+      "command": "latchet up --name agent2 --state-dir /var/lib/latchet/agent2",
+      "error": {
+        "code": "version_unsupported",
+        "message": "This node runs Latchet 0.1.0 (protocol 1) and the control plane runs Latchet 0.2.0 (protocol 2).",
+        "hint": "Upgrade this node to Latchet 0.2.0, the release the control plane runs."
+      }
+    }
+  ]
+}

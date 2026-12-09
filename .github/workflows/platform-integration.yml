@@ -1,0 +1,226 @@
+# Windows and macOS integration tests against a local control server.
+#
+# Each hosted runner hosts its own temporary control plane on loopback, so the
+# run needs no public endpoint and no repository secrets:
+#   - macOS builds the control server natively.
+#   - Windows cannot run the control server, so a small Linux job builds the
+#     static musl server and the Windows job runs it under WSL 1, which shares
+#     the Windows network stack (loopback TCP and UDP reach it directly).
+# On each platform two daemons join, see each other, and one reaches a service
+# the other published (the README quick start). On Windows every CLI call goes
+# through the daemon's named pipe and the node key access list is checked; on
+# macOS the node key must be mode 0600. Unit tests of the join-side crates run
+# too; a failure there fails the job but does not hide the integration result.
+#
+name: platform-integration
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  server-linux:
+    name: Static Linux control server for WSL
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p latchet-server
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: latchet-server-musl
+          path: target/x86_64-unknown-linux-musl/release/latchet-server
+          retention-days: 1
+
+  windows:
+    name: Windows CLI, daemon, named pipe, SDK tests
+    needs: server-linux
+    # WSL 1 is enabled on this image; the loopback-shared network stack of
+    # WSL 1 is what lets Windows processes reach the server over UDP.
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Git Bash would otherwise rewrite Linux paths passed to wsl.exe.
+      MSYS_NO_PATHCONV: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: latchet-server-musl
+          path: ${{ runner.temp }}/server
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Alpine-3.22
+          wsl-version: 1
+
+      - name: Build the CLI
+        run: cargo build --locked -p latchet-cli
+
+      - name: Unit tests of the join-side crates
+        id: tests
+        continue-on-error: true
+        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-core -p latchet -p latchet-cli
+
+      - name: Two daemons, a published service, the node key access list
+        run: |
+          set -euo pipefail
+          LATCHET="$PWD/target/debug/latchet.exe"
+          D="$(cygpath -u "$RUNNER_TEMP")/demo"
+          DW="$(cygpath -w "$D")"
+          mkdir -p "$D"
+          dump() {
+            for f in "$D"/*.log; do echo "== $f"; tail -n 60 "$f" || true; done
+          }
+          trap 'status=$?; [ $status -eq 0 ] || dump; exit $status' EXIT
+
+          SERVER_SRC="/mnt$(cygpath -u "$RUNNER_TEMP")/server/latchet-server"
+          wsl.exe -- install -m 0755 "$SERVER_SRC" /usr/local/bin/latchet-server
+          wsl.exe -- /usr/local/bin/latchet-server --json --data /root/latchet-server init \
+              --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
+              > "$D/network.json"
+          LATCHET_JOIN="$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_token"])' "$DW\\network.json")"
+          export LATCHET_JOIN
+          wsl.exe -- /usr/local/bin/latchet-server --data /root/latchet-server run \
+              > "$D/server.log" 2>&1 &
+
+          "$LATCHET" up --state-dir "$DW\\alice" --name alice > "$D/alice.log" 2>&1 &
+          "$LATCHET" up --state-dir "$DW\\bob" --name bob > "$D/bob.log" 2>&1 &
+          for node in alice bob; do
+            ok=0
+            for _ in $(seq 1 120); do
+              if "$LATCHET" status --json --state-dir "$DW\\$node" 2>/dev/null | grep -q '"registered"'; then
+                ok=1; break
+              fi
+              sleep 0.5
+            done
+            if [ "$ok" != 1 ]; then
+              echo "::error::$node did not register within 60 s"
+              "$LATCHET" status --json --state-dir "$DW\\$node" || true
+              exit 1
+            fi
+          done
+          "$LATCHET" ping bob --json --state-dir "$DW\\alice"
+
+          echo 'hello from Latchet' > "$D/index.html"
+          (cd "$D" && python -m http.server 18080 --bind 127.0.0.1 > "$D/web.log" 2>&1 &)
+          for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18080/ >/dev/null 2>&1 && break; sleep 0.2; done
+          "$LATCHET" expose add 18080 --target 127.0.0.1:18080 --state-dir "$DW\\alice"
+          "$LATCHET" forward add 18081 alice:18080 --state-dir "$DW\\bob"
+          reply="$(curl -fsS --max-time 20 http://127.0.0.1:18081/)"
+          [ "$reply" = "hello from Latchet" ] || { echo "::error::unexpected reply: $reply"; exit 1; }
+          echo "service reached through the network: $reply"
+
+          # The node key is the only secret on disk: nobody beyond the
+          # current user may hold an entry on it.
+          for node in alice bob; do
+            acl="$(icacls "$DW\\$node\\node.key")"
+            echo "$acl"
+            if printf '%s' "$acl" | grep -Eiq 'Everyone|BUILTIN\\Users|Authenticated Users'; then
+              echo "::error::$node node.key grants access beyond the current user"; exit 1
+            fi
+          done
+
+          "$LATCHET" down --state-dir "$DW\\alice"
+          "$LATCHET" down --state-dir "$DW\\bob"
+          wsl.exe -- pkill latchet-server || true
+
+      - name: Fail when the unit tests failed
+        if: always() && steps.tests.outcome == 'failure'
+        run: exit 1
+
+  macos:
+    name: macOS CLI, daemon, SDK tests
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Build the CLI and the control server
+        run: cargo build --locked -p latchet-cli -p latchet-server
+
+      - name: Unit tests of the join-side crates
+        id: tests
+        continue-on-error: true
+        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-core -p latchet -p latchet-cli
+
+      - name: Two daemons, a published service, the node key mode
+        run: |
+          set -euo pipefail
+          BIN="$PWD/target/debug"
+          D="$RUNNER_TEMP/demo"
+          mkdir -p "$D"
+          dump() {
+            for f in "$D"/*.log; do echo "== $f"; tail -n 60 "$f" || true; done
+          }
+          trap 'status=$?; [ $status -eq 0 ] || dump; exit $status' EXIT
+
+          "$BIN/latchet-server" --json --data "$D/server" init \
+              --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
+              > "$D/network.json"
+          LATCHET_JOIN="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_token"])' "$D/network.json")"
+          export LATCHET_JOIN
+          "$BIN/latchet-server" --data "$D/server" run > "$D/server.log" 2>&1 &
+
+          "$BIN/latchet" up --state-dir "$D/alice" --name alice > "$D/alice.log" 2>&1 &
+          "$BIN/latchet" up --state-dir "$D/bob" --name bob > "$D/bob.log" 2>&1 &
+          for node in alice bob; do
+            ok=0
+            for _ in $(seq 1 120); do
+              if "$BIN/latchet" status --json --state-dir "$D/$node" 2>/dev/null | grep -q '"registered"'; then
+                ok=1; break
+              fi
+              sleep 0.5
+            done
+            [ "$ok" = 1 ] || { echo "::error::$node did not register within 60 s"; exit 1; }
+          done
+          "$BIN/latchet" ping bob --json --state-dir "$D/alice"
+
+          echo 'hello from Latchet' > "$D/index.html"
+          (cd "$D" && python3 -m http.server 18080 --bind 127.0.0.1 > "$D/web.log" 2>&1 &)
+          for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18080/ >/dev/null 2>&1 && break; sleep 0.2; done
+          "$BIN/latchet" expose add 18080 --target 127.0.0.1:18080 --state-dir "$D/alice"
+          "$BIN/latchet" forward add 18081 alice:18080 --state-dir "$D/bob"
+          reply="$(curl -fsS --max-time 20 http://127.0.0.1:18081/)"
+          [ "$reply" = "hello from Latchet" ] || { echo "::error::unexpected reply: $reply"; exit 1; }
+          echo "service reached through the network: $reply"
+
+          for node in alice bob; do
+            mode="$(stat -f '%Lp' "$D/$node/node.key")"
+            [ "$mode" = 600 ] || { echo "::error::$node node.key mode is $mode, expected 600"; exit 1; }
+          done
+          echo "node.key mode: 600"
+
+          "$BIN/latchet" down --state-dir "$D/alice"
+          "$BIN/latchet" down --state-dir "$D/bob"
+          pkill -f "$D/server" || true
+
+      - name: Fail when the unit tests failed
+        if: always() && steps.tests.outcome == 'failure'
+        run: exit 1

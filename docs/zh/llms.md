@@ -1,0 +1,28 @@
+<!-- source-sha256: 8c8fa339d8bca3bfe11f9a2c01f0458f6405a1b16a619489fb0f32b094dc2cdb -->
+# Latchet
+
+> Latchet 给应用和 AI agent 提供私有网络。进程引入库就能加入一个端到端加密、默认拒绝的网络：端口要由服务方发布，并且策略允许，才能访问。不需要 root、虚拟网卡或公网端口。
+
+要把 Latchet 接入项目，先看 agent 工具包；要实现或审查协议，看协议规范。
+
+## 开始使用
+
+- [把 Latchet 接入项目](AGENT.md)：给不支持 skill 的 coding agent 看的简短指引。
+- [Latchet agent skill](skill/SKILL.md)：接入流程和参考资料，以 Agent Skill 的形式提供。
+- [在一台机器上试用 Latchet](quickstart.md)：在本机跑一个控制服务器和两个节点，访问发布出来的服务。
+
+## 运维
+
+- [安装 Latchet 节点](operator/install.md)：用加入密钥和安装脚本，把 Linux、macOS 或 Windows 主机接入网络。
+- [在 Kubernetes 里运行节点](operator/kubernetes.md)：用 Helm 或一份清单在集群里跑一个节点。
+- [运维 Latchet 控制服务器](operator/server.md)：运行服务端，数据目录、备份、文件描述符上限和事件导出。
+- [运维 Latchet 中继](operator/relay.md)：部署中继、轮换中继密钥、Docker 的 host 网络模式、限流和统计。
+- [在浏览器、curl 和 git 里使用私有域名](operator/local-proxy.md)：浏览器和命令行程序经本机 HTTP 代理用私有域名访问私网服务，不开 TUN，不改系统 DNS。
+- [TUN、DNS 与声明式节点配置](operator/node-networking.md)：系统 DNS 集成、TUN 排查、声明式配置和容器健康检查。
+
+## 参考与背景
+
+- [安装 SDK](reference/install-sdk.md) · [CLI 参考](reference/cli.md) · [策略编写指南](reference/policy-guide.md) · [用自己的反向代理把私网里的 TCP/UDP 服务开放到公网](reference/recipe-public-tcp-udp.md)
+- [冷备控制面](reference/cold-standby.md) · [错误码说明](reference/error-codes.md) · [故障排查](troubleshooting.md)
+- [校验发布包](verify.md) · [校验审批日志](audit.md) · [接口稳定性](stability.md) · [威胁模型](threat-model.md)
+- [集成后体积与内存开销](resource-usage.md)：按语言和平台实测，接入 Latchet 后增加的体积，以及空闲和 100 条连接时增加的内存。

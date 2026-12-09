@@ -1,0 +1,60 @@
+---
+import Default from '@astrojs/starlight/components/PageTitle.astro';
+import site from '../generated/site.json';
+
+// The two entries every page offers for machine readers: copy the Markdown
+// source, or open it as plain text.
+const route = Astro.locals.starlightRoute;
+const locale = route.locale ?? 'en';
+const ui = (site.ui as Record<string, Record<string, string>>)[locale] ?? site.ui.en;
+const source = '/' + (route.entry.data.mdSource ?? '');
+const isHome = source === '/llms.txt';
+---
+
+<Default {...Astro.props} />
+<div class="doc-actions" data-copied={ui.copied}>
+  <button type="button" data-copy-md={source} hidden>{ui.copy_md}</button>
+  <a href={source}>{isHome ? ui.view_txt : ui.view_md}</a>
+</div>
+
+<script>
+  const box = document.querySelector<HTMLElement>('.doc-actions');
+  const button = box?.querySelector<HTMLButtonElement>('button[data-copy-md]');
+  if (box && button && 'clipboard' in navigator) {
+    button.hidden = false;
+    button.addEventListener('click', async () => {
+      const text = await (await fetch(button.dataset.copyMd!)).text();
+      await navigator.clipboard.writeText(text);
+      button.textContent = box.dataset.copied ?? '';
+    });
+  }
+</script>
+
+<style>
+  .doc-actions {
+    display: flex;
+    gap: 1rem;
+    align-items: center;
+    margin-top: 0.75rem;
+    font-size: var(--sl-text-sm);
+  }
+  .doc-actions button {
+    font: inherit;
+    color: var(--sl-color-text);
+    background: var(--sl-color-bg-inline-code);
+    border: 1px solid var(--sl-color-hairline);
+    border-radius: var(--r-sm);
+    padding: 0.15rem 0.7rem;
+    cursor: pointer;
+  }
+  .doc-actions a {
+    color: var(--sl-color-text-accent);
+    text-decoration: none;
+  }
+  .doc-actions a:hover {
+    text-decoration: underline;
+  }
+  .doc-actions button:hover {
+    border-color: var(--sl-color-accent);
+  }
+</style>

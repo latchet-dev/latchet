@@ -1,0 +1,13 @@
+# NAT that forwards TCP but drops every UDP packet leaving the LAN.
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr __CIDR__ masquerade persistent
+    }
+}
+table inet lab_udp_block {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        iifname "__LAN_IF__" ip protocol udp drop
+    }
+}

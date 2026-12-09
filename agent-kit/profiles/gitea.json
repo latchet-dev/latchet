@@ -1,0 +1,64 @@
+{
+  "service": "Gitea",
+  "summary": "Self-hosted Git service with an HTTP web UI and API, plus an optional SSH server.",
+  "listening_ports": [
+    {
+      "port": 3000,
+      "proto": "tcp",
+      "purpose": "The HTTP web UI and API, including git over HTTP."
+    }
+  ],
+  "must_not_publish": [
+    {
+      "port": 22,
+      "proto": "tcp",
+      "reason": "The SSH side of Gitea is a second authentication surface with its own keys. Publish HTTP on 3000 by default; if SSH is needed, put it on its own tagged node and approve that tag separately."
+    }
+  ],
+  "policy": {
+    "rules": [
+      {
+        "src": [
+          "{client}"
+        ],
+        "dst": [
+          "{server}"
+        ],
+        "ports": [
+          "tcp:3000"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:3000",
+        "expect": "allow"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:22",
+        "expect": "deny"
+      }
+    ]
+  },
+  "detect": {
+    "images": [
+      "gitea/gitea",
+      "gitea"
+    ],
+    "dependencies": [
+      "gitea",
+      "tea"
+    ],
+    "ports": [
+      3000
+    ]
+  },
+  "notes": [
+    "HTTP and SSH are two different authentication surfaces: give them different tags and different policy entries so a client using the API does not automatically get push over SSH.",
+    "The HTTP port serves both read and write: allow it only to clients that may push."
+  ]
+}

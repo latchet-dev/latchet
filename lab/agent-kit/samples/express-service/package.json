@@ -1,0 +1,13 @@
+{
+  "name": "express-service",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A small Express service for the agent-kit fixture",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}

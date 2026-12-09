@@ -1,0 +1,15 @@
+{
+  "rules": [
+    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8000"]},
+    {"src": ["node:worker"], "dst": ["node:api"], "ports": ["tcp:8000"]},
+    {"src": ["node:api"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+  ],
+  "tests": [
+    {"src": "node:web", "dst": "node:api", "port": "tcp:8000", "expect": "allow"},
+    {"src": "node:web", "dst": "node:db", "port": "tcp:5432", "expect": "deny"}
+  ],
+  "endpoints": [
+    {"name": "storefront", "gateway": "node:gw1", "listen": "tcp:443",
+     "target": "node:web", "port": "tcp:8000", "allow_cidrs": ["0.0.0.0/0"]}
+  ]
+}

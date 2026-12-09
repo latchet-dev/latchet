@@ -1,0 +1,55 @@
+import { defineConfig, passthroughImageService } from 'astro/config';
+import starlight from '@astrojs/starlight';
+import { readFileSync } from 'node:fs';
+
+// scripts/site-sync.py writes this file from the documentation sources.
+const site = JSON.parse(readFileSync(new URL('./src/generated/site.json', import.meta.url), 'utf8'));
+
+// First visit: send visitors whose browser prefers Chinese to that
+// language, unless they chose a language before. Crawlers are never redirected.
+// Choosing a language in the language selector is remembered.
+const KEY = 'latchet-docs-lang';
+const languageScript = `(function(){try{
+document.addEventListener('change',function(e){var t=e.target;if(t&&t.closest&&t.closest('starlight-lang-select')){var m=String(t.value).match(/^\\/(zh)(\\/|$)/);try{localStorage.setItem('${KEY}',m?m[1]:'en')}catch(_){}}});
+if(/bot|crawl|spider|slurp|baidu|yandex|duckduckbot|bingpreview/i.test(navigator.userAgent||''))return;
+var p=location.pathname;if(/^\\/(zh)(\\/|$)/.test(p))return;
+var s=localStorage.getItem('${KEY}');if(s==='en')return;
+var l=s==='zh'?s:'';
+if(!l){var ls=navigator.languages&&navigator.languages.length?navigator.languages:[navigator.language||''];
+for(var i=0;i<ls.length;i++){var c=(ls[i]||'').toLowerCase();if(c.indexOf('zh')===0){l='zh';break;}}}
+if(l)location.replace('/'+l+(p==='/'?'':p)+location.hash);
+}catch(e){}
+})();`;
+
+export default defineConfig({
+  site: site.siteUrl,
+  outDir: '../target/site',
+  // Pages are published without an extension; scripts/site-postbuild.py turns
+  // X/index.html into the file X.
+  build: { format: 'directory' },
+  trailingSlash: 'never',
+  image: { service: passthroughImageService() },
+  // Hidden source maps let scripts/check-site-licenses.py trace every shipped script to its
+  // package; scripts/site-postbuild.py deletes them.
+  vite: { build: { sourcemap: 'hidden' } },
+  integrations: [
+    starlight({
+      title: 'Latchet',
+      logo: { src: './src/assets/logo.svg' },
+      favicon: '/favicon.svg',
+      defaultLocale: 'root',
+      locales: {
+        root: { label: 'English', lang: 'en' },
+        zh: { label: '\u7b80\u4f53\u4e2d\u6587', lang: 'zh-CN' },
+      },
+      head: [{ tag: 'script', content: languageScript }],
+      sidebar: site.sidebar,
+      customCss: ['./src/styles/fonts.css', './src/styles/brand.css'],
+      components: {
+        PageTitle: './src/components/PageTitle.astro',
+        Search: './src/components/Search.astro',
+      },
+      routeMiddleware: './src/routeData.ts',
+    }),
+  ],
+});

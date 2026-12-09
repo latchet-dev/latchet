@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Describe a project so an agent can integrate Latchet with the least guessing.
+
+Usage: detect-project [DIR]
+
+Reads the project at DIR (default: the current directory) and prints one JSON
+object with the languages, frameworks, the ports the project listens on and the
+evidence for each, the package manifests, the start commands, whether the
+project already uses Latchet, a suggested node name, an integration hint and the
+service profiles the project appears to use (`suggested_profiles`), matched by
+container image, dependency, start command or listening port.
+
+A profile is a starting point for a policy draft for one well-known service: see
+agent-kit/profiles and `scripts/profile render`. The suggestion is a hint, not
+an approval; the draft still goes through the human.
+
+The script is read-only and never executes the project, installs dependencies,
+or modifies files.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+
+SCHEMA_VERSION = 2
+MAX_FILES = 5000
+MAX_FILE_BYTES = 256 * 1024
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", "vendor", "target", "dist", "build",
+    ".venv", "venv", "env", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", ".next", ".nuxt", ".cache", "coverage", ".scratch",
+}
+SOURCE_SUFFIXES = {
+    ".py": "python", ".pyi": "python",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
+    ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "typescript",
+    ".rs": "rust", ".go": "go", ".rb": "ruby", ".java": "java", ".kt": "kotlin",
+    ".php": "php", ".cs": "csharp", ".ex": "elixir", ".exs": "elixir",
+    ".toml": None, ".json": None, ".yaml": None, ".yml": None, ".txt": None,
+    ".md": None, ".sh": None, ".cfg": None, ".ini": None,
+}
+MANIFESTS = [
+    ("requirements.txt", "python"), ("pyproject.toml", "python"),
+    ("setup.py", "python"), ("setup.cfg", "python"), ("Pipfile", "python"),
+    ("package.json", "javascript"), ("Cargo.toml", "rust"), ("go.mod", "go"),
+    ("Gemfile", "ruby"), ("pom.xml", "java"), ("build.gradle", "java"),
+    ("composer.json", "php"),
+]
+FRAMEWORK_MARKERS = {
+    "python": ["fastapi", "flask", "django", "starlette", "aiohttp", "tornado",
+               "quart", "sanic", "mcp"],
+    "javascript": ["express", "fastify", "koa", "@nestjs/core", "hono", "next",
+                   "@modelcontextprotocol/sdk", "restify", "@hapi/hapi"],
+    "rust": ["axum", "actix-web", "warp", "rocket", "poem", "tide"],
+    "go": ["gin-gonic/gin", "labstack/echo", "gofiber/fiber", "go-chi/chi"],
+}
+# Default port of a framework when the code does not name one.
+DEFAULT_PORTS = {
+    "fastapi": 8000, "uvicorn": 8000, "starlette": 8000, "flask": 5000,
+    "django": 8000, "aiohttp": 8080, "streamlit": 8501, "express": 3000,
+    "fastify": 3000, "koa": 3000, "next": 3000, "@nestjs/core": 3000,
+    "axum": 3000, "actix-web": 8080, "warp": 3030, "rocket": 8000,
+    "gin": 8080, "gin-gonic/gin": 8080,
+}
+PORT_PATTERNS = [
+    (re.compile(r"--port[= ]+(\d{2,5})"), "command line port", "high"),
+    (re.compile(r"\.run(?:_app)?\([^)\n]*port\s*=\s*(\d{2,5})"), "run(port=)", "high"),
+    (re.compile(r"uvicorn\.run\([^)\n]*port\s*=\s*(\d{2,5})"), "uvicorn.run", "high"),
+    (re.compile(r"\.listen\(\s*(\d{2,5})"), "listen(port)", "high"),
+    (re.compile(r"bind\(\s*\(?\s*['\"][0-9.]+['\"]\s*,\s*(\d{2,5})"), "bind(host, port)", "high"),
+    (re.compile(r"EXPOSE\s+(\d{2,5})(?:/(tcp|udp))?"), "Dockerfile EXPOSE", "high"),
+    (re.compile(r"\bPORT\b[^\n]{0,16}?(\d{2,5})"), "PORT default", "medium"),
+    (re.compile(r"\bport\b[^\n]{0,12}?(\d{2,5})", re.IGNORECASE), "port literal", "low"),
+]
+BIND_HOST_PATTERNS = [
+    re.compile(r"--host[= ]+([0-9a-zA-Z.:]+)"),
+    re.compile(r"host\s*=\s*['\"]([0-9a-zA-Z.:]+)['\"]"),
+    re.compile(r"\.listen\(\s*\d+\s*,\s*['\"]([0-9a-zA-Z.:]+)['\"]"),
+]
+JOIN_TOKEN_PATTERN = re.compile(r"latchet1[._][A-Za-z0-9._-]{16,}")
+HARDCODED_JOIN_PATTERN = re.compile(
+    r"(?:export\s+)?LATCHET_JOIN\s*=\s*['\"]([^'\"]{8,})['\"]")
+
+
+def walk(root):
+    """Yields (path, relative path) for files worth reading, skipping build dirs."""
+    seen = 0
+    for base, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(names):
+            path = os.path.join(base, name)
+            try:
+                if os.path.getsize(path) > MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            seen += 1
+            if seen > MAX_FILES:
+                return
+            yield path, os.path.relpath(path, root)
+
+
+def read(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def node_name(root):
+    name = os.path.basename(os.path.abspath(root)).lower()
+    name = re.sub(r"[^a-z0-9-]+", "-", name).strip("-")
+    name = re.sub(r"-{2,}", "-", name)[:63].strip("-")
+    return name or "app"
+
+
+# An installed skill carries its profiles next to SKILL.md; a checkout keeps
+# them in agent-kit/profiles, two levels above the skill.
+_SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROFILE_DIR = os.path.join(_SKILL_DIR, "profiles")
+if not os.path.isdir(PROFILE_DIR):
+    PROFILE_DIR = os.path.join(
+        os.path.dirname(os.path.dirname(_SKILL_DIR)), "profiles")
+IMAGE_PATTERN = re.compile(r"^\s*(?:FROM|image:)\s+[\"']?([^\s\"']+)", re.MULTILINE)
+# A start command names the executable that runs the service. A profile matches
+# that executable the same way it matches an image, so a project that only ships
+# a command (a compose `command:`, a Dockerfile CMD or ENTRYPOINT, a Procfile
+# line) is still recognised.
+DOCKERFILE_COMMAND_PATTERN = re.compile(
+    r"^\s*(?:CMD|ENTRYPOINT)\s+(.+)$", re.MULTILINE | re.IGNORECASE)
+COMPOSE_COMMAND_PATTERN = re.compile(
+    r"^\s*(?:command|entrypoint)\s*:\s*(?P<value>.*)$", re.MULTILINE)
+
+
+def load_profiles():
+    """Reads the service profiles; an unreadable profile is skipped, not fatal."""
+    profiles = []
+    try:
+        names = sorted(os.listdir(PROFILE_DIR))
+    except OSError:
+        return profiles
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(PROFILE_DIR, name), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        detect = data.get("detect")
+        if not isinstance(detect, dict):
+            continue
+        profiles.append({
+            "profile": name[:-len(".json")],
+            "service": data.get("service", name[:-len(".json")]),
+            "images": [item for item in detect.get("images", []) if isinstance(item, str)],
+            "dependencies": [item for item in detect.get("dependencies", []) if isinstance(item, str)],
+            "ports": [port for port in detect.get("ports", []) if isinstance(port, int)],
+        })
+    return profiles
+
+
+def image_name(reference):
+    """Strips the tag and the digest from a container image reference."""
+    name = reference.split("@", 1)[0]
+    slash = name.rfind("/")
+    colon = name.rfind(":")
+    if colon > slash:
+        name = name[:colon]
+    return name.lower()
+
+
+def image_matches(reference, candidate):
+    name = image_name(reference)
+    candidate = candidate.lower()
+    return name == candidate or name.endswith("/" + candidate)
+
+
+def dependency_pattern(token):
+    return re.compile(r"(?<![A-Za-z0-9_])" + re.escape(token) + r"(?![A-Za-z0-9_])",
+                      re.IGNORECASE)
+
+
+def command_binary(text):
+    """The executable a start command names, lowercased and without a path."""
+    text = text.strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        try:
+            values = json.loads(text)
+        except ValueError:
+            return None
+        if not isinstance(values, list) or not values or not isinstance(values[0], str):
+            return None
+        token = values[0]
+    else:
+        words = text.split()
+        # Environment assignments come before the executable in shell form.
+        while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+            words.pop(0)
+        if words and words[0] == "exec":
+            words.pop(0)
+        if not words:
+            return None
+        if words[0] in ("sh", "bash", "ash", "/bin/sh", "/bin/bash") and "-c" in words:
+            rest = words[words.index("-c") + 1:]
+            if not rest:
+                return None
+            words = rest
+        token = words[0].strip("'\"")
+    token = token.split("/")[-1].strip("'\"")
+    if not token or token.startswith("-"):
+        return None
+    return token.lower()
+
+
+def service_tokens(profile):
+    """The executable names a profile's image hints stand for.
+
+    `jupyter/base-notebook` stands for the `jupyter` executable, and a registry
+    host such as `quay.io` is not a service name.
+    """
+    tokens = set()
+    for reference in profile["images"]:
+        for part in reference.split("/"):
+            part = part.split(":")[0].strip().lower()
+            if part and "." not in part and re.match(r"^[a-z0-9][a-z0-9._-]*$", part):
+                tokens.add(part)
+    return tokens
+
+
+def suggest_profiles(profiles, images, manifests, commands, ports):
+    """Returns the profiles the project seems to use, with the evidence.
+
+    An image reference, a dependency or a start command that names the service is
+    strong evidence that the service is part of the deployment. A port alone is
+    weaker: another service can use the same number, so it is reported as a lower
+    confidence suggestion.
+    """
+    rank = {"high": 2, "medium": 1}
+    suggestions = []
+    for profile in profiles:
+        evidence = []
+        confidence = None
+        for reference, relative, line in images:
+            for candidate in profile["images"]:
+                if image_matches(reference, candidate):
+                    evidence.append("image " + reference + " in " + relative + ":" + str(line))
+                    confidence = "high"
+        for relative, text in manifests:
+            for token in profile["dependencies"]:
+                if dependency_pattern(token).search(text):
+                    evidence.append("dependency " + token + " in " + relative)
+                    confidence = "high"
+        for relative, line, text, binary in commands:
+            for token in service_tokens(profile):
+                if binary == token or binary.startswith(token + "-") or binary.startswith(token + "."):
+                    evidence.append("start command " + text[:80] + " in " +
+                                    relative + ":" + str(line))
+                    confidence = "high"
+                    break
+        if confidence is None:
+            for proto, port, record in ports:
+                if port in profile["ports"]:
+                    evidence.append("port " + str(port) + "/" + proto + " at " + record["evidence"][0])
+                    confidence = "medium"
+                    break
+        if confidence is None:
+            continue
+        seen = []
+        for item in evidence:
+            if item not in seen:
+                seen.append(item)
+        suggestions.append({
+            "profile": profile["profile"],
+            "service": profile["service"],
+            "confidence": confidence,
+            "evidence": seen[:4],
+            "render": "scripts/profile render " + profile["profile"] +
+                      " --client node:<client> --server node:<server>",
+        })
+    suggestions.sort(key=lambda item: (-rank[item["confidence"]], item["service"]))
+    return suggestions
+
+
+def main(argv):
+    args = [arg for arg in argv[1:] if arg not in ("--json",)]
+    if any(arg in ("--help", "-h") for arg in argv[1:]):
+        print(__doc__.strip())
+        return 0
+    root = os.path.abspath(args[0] if args else os.getcwd())
+    if not os.path.isdir(root):
+        print(json.dumps({"error": "not a directory: " + root}))
+        return 2
+
+    languages = {}
+    frameworks = set()
+    manifests = []
+    manifest_texts = []
+    profile_images = []
+    start_commands = []
+    profiles = load_profiles()
+    entrypoints = []
+    bind_hosts = []
+    docker = {"dockerfile": None, "expose": [], "compose": None}
+    ports = {}
+    notes = []
+    secrets = []
+    token_files = []
+    uses_latchet = False
+    files_scanned = 0
+
+    def add_port(port, proto, evidence, confidence):
+        record = ports.setdefault((proto, port), {
+            "port": port, "proto": proto, "confidence": confidence, "evidence": [],
+        })
+        if evidence not in record["evidence"]:
+            record["evidence"].append(evidence)
+        rank = {"low": 0, "medium": 1, "high": 2}
+        if rank[confidence] > rank[record["confidence"]]:
+            record["confidence"] = confidence
+
+    for path, rel in walk(root):
+        base = os.path.basename(path)
+        files_scanned += 1
+        text = ""
+        suffix = os.path.splitext(base)[1]
+        should_read = (
+            base in ("Dockerfile", "Procfile")
+            or base.startswith("Dockerfile.")
+            or base in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml")
+            or suffix in SOURCE_SUFFIXES
+            or any(base == manifest for manifest, _language in MANIFESTS)
+        )
+        if should_read:
+            text = read(path)
+
+        for manifest, language in MANIFESTS:
+            if base == manifest:
+                manifests.append({"path": rel, "language": language})
+                manifest_texts.append((rel, text))
+                languages[language] = languages.get(language, 0) + 3
+                for marker in FRAMEWORK_MARKERS.get(language, []):
+                    if marker in text:
+                        frameworks.add(marker)
+        suffix_language = SOURCE_SUFFIXES.get(suffix)
+        if suffix_language:
+            languages[suffix_language] = languages.get(suffix_language, 0) + 1
+
+        if (base == "Dockerfile" or base.startswith("Dockerfile.")
+                or base in ("docker-compose.yml", "docker-compose.yaml",
+                            "compose.yml", "compose.yaml")):
+            for match in IMAGE_PATTERN.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                profile_images.append((match.group(1), rel, line))
+        if base == "Dockerfile" or base.startswith("Dockerfile."):
+            docker["dockerfile"] = docker["dockerfile"] or rel
+            for match in re.finditer(r"^EXPOSE\s+(\d{2,5})", text, re.MULTILINE):
+                docker["expose"].append(int(match.group(1)))
+            for match in DOCKERFILE_COMMAND_PATTERN.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                start_commands.append((rel, line, match.group(1).strip()))
+        if base in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
+            docker["compose"] = rel
+            compose_lines = text.splitlines()
+            for index, compose_line in enumerate(compose_lines):
+                match = COMPOSE_COMMAND_PATTERN.match(compose_line)
+                if not match:
+                    continue
+                value = match.group("value").strip()
+                if value:
+                    start_commands.append((rel, index + 1, value))
+                    continue
+                # YAML list form: the items are the following "- item" lines.
+                items = []
+                for following in compose_lines[index + 1:]:
+                    stripped = following.strip()
+                    if not stripped.startswith("- "):
+                        break
+                    items.append(stripped[2:].strip().strip("'\""))
+                if items:
+                    start_commands.append((rel, index + 1, " ".join(items)))
+        if base == "Procfile":
+            for number, line in enumerate(text.splitlines(), start=1):
+                if ":" not in line:
+                    continue
+                entrypoints.append({"path": rel, "command": line.strip()})
+                command = line.split(":", 1)[1].strip()
+                if command:
+                    start_commands.append((rel, number, command))
+        if base == "package.json":
+            for match in re.finditer(r'"(?:start|dev|serve)"\s*:\s*"([^"]+)"', text):
+                entrypoints.append({"path": rel, "command": match.group(1)})
+
+        for pattern, label, confidence in PORT_PATTERNS:
+            for match in pattern.finditer(text):
+                value = match.group(1)
+                if not value or not value.isdigit():
+                    continue
+                port = int(value)
+                if not 1 <= port <= 65535:
+                    continue
+                if label == "port literal":
+                    # Reject an IP address octet: 127.0.0.1 must not read as port 127.
+                    before = text[match.start() - 1:match.start()]
+                    after = text[match.end():match.end() + 1]
+                    if before == "." or after == ".":
+                        continue
+                    if port < 1024:
+                        continue
+                line = text.count("\n", 0, match.start()) + 1
+                proto = "udp" if label == "Dockerfile EXPOSE" and "/udp" in text[match.start():match.end() + 5] else "tcp"
+                add_port(port, proto, rel + ":" + str(line) + " (" + label + ")", confidence)
+        for pattern in BIND_HOST_PATTERNS:
+            for match in pattern.finditer(text):
+                host = match.group(1)
+                if host not in bind_hosts:
+                    bind_hosts.append(host)
+        for match in JOIN_TOKEN_PATTERN.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            secrets.append({"path": rel, "line": line, "found": "a Latchet join key"})
+        for match in HARDCODED_JOIN_PATTERN.finditer(text):
+            value = match.group(1)
+            # A value read from the environment or a file is fine; a literal is not.
+            if value.startswith("$"):
+                continue
+            line = text.count("\n", 0, match.start()) + 1
+            secrets.append({"path": rel, "line": line, "found": "a hardcoded LATCHET_JOIN"})
+        if base in ("node.key", "state.json") or base.endswith(".token"):
+            token_files.append(rel)
+        if not uses_latchet and (
+            (base == "package.json" and '"latchet"' in text)
+            or re.search(r"^\s*(?:import\s+latchet|from\s+latchet\b)", text, re.MULTILINE)
+            or re.search(r'^latchet\s*=', text, re.MULTILINE)
+        ):
+            uses_latchet = True
+        # An MCP server written without a framework still needs the MCP recipe.
+        if ('"jsonrpc"' in text or "'jsonrpc'" in text) and "/mcp" in text:
+            frameworks.add("mcp")
+
+    if not ports:
+        for framework in sorted(frameworks):
+            default = DEFAULT_PORTS.get(framework)
+            if default:
+                add_port(default, "tcp", "default port of " + framework, "low")
+                break
+    if not ports:
+        notes.append("no listening port was found; read the entry point before choosing one")
+    for host in bind_hosts:
+        if host in ("0.0.0.0", "::") or host.startswith("0."):
+            notes.append("the project binds " + host + "; it must bind 127.0.0.1 before it joins the network")
+    commands = [(relative, line, text, command_binary(text))
+                for relative, line, text in start_commands]
+    commands = [command for command in commands if command[3]]
+    suggested = suggest_profiles(
+        profiles, profile_images, manifest_texts, commands,
+        [(proto, port, record) for (proto, port), record in ports.items()])
+    if suggested:
+        notes.append("suggested_profiles lists the services this project appears to use; "
+                     "render one with scripts/profile render and keep its deny tests")
+
+    ordered_languages = sorted(languages, key=lambda name: (-languages[name], name))
+    ordered_frameworks = sorted(frameworks)
+    if len(ordered_languages) > 1:
+        notes.append("several languages were found; integrate the process that listens")
+    if secrets:
+        notes.append("a join key or a hardcoded LATCHET_JOIN was found; a token may only come from the environment")
+    if token_files:
+        notes.append("state or token files are present; they must not be committed")
+
+    hints = []
+    if "python" in languages:
+        hints.append("python-sdk")
+    elif "javascript" in languages or "typescript" in languages:
+        hints.append("node-sdk")
+    elif "rust" in languages:
+        hints.append("rust-sdk")
+    else:
+        hints.append("cli")
+    if docker["compose"]:
+        hints.append("docker-compose")
+    if ordered_frameworks and any("mcp" in framework for framework in ordered_frameworks):
+        hints.append("mcp")
+    if not ports:
+        hints.append("find-the-entry-point")
+
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "root": root,
+        "project_name": os.path.basename(root),
+        "suggested_node_name": node_name(root),
+        # The scan cannot tell which parts run on which machine; the agent can.
+        "node_name_note": ("one node per part that runs as its own process on its "
+                           "own machine: add the part to the suggested name"),
+        "languages": ordered_languages,
+        "frameworks": ordered_frameworks,
+        "listening_ports": sorted(
+            ({"port": record["port"], "proto": record["proto"],
+              "confidence": record["confidence"],
+              "evidence": record["evidence"][:6]} for record in ports.values()),
+            key=lambda record: (record["port"], record["proto"])),
+        "bind_hosts": bind_hosts,
+        "manifests": manifests,
+        "entrypoints": entrypoints[:20],
+        "docker": docker,
+        "suggested_profiles": suggested,
+        "uses_latchet": uses_latchet,
+        "integration_hint": "+".join(hints),
+        "secrets_found": secrets[:10],
+        "state_or_token_files": token_files[:10],
+        "files_scanned": files_scanned,
+        "notes": notes + [
+            "keep the application bound to 127.0.0.1 and publish its port; never bind 0.0.0.0",
+            "put the join key in LATCHET_JOIN, never in a file in the project",
+            "write the policy draft to latchet-policy.json in the project root, with a deny test",
+        ],
+    }
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

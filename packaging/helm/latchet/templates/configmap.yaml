@@ -1,0 +1,25 @@
+{{- if not .Values.config.existingConfigMap }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "latchet.configMapName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "latchet.labels" . | nindent 4 }}
+data:
+  node.conf: |
+    # Declarative Latchet node configuration.
+    # Changes to this ConfigMap are reloaded live without restarting the pod.
+    {{- if not (kindIs "invalid" .Values.config.router) }}
+    router {{ if .Values.config.router }}on{{ else }}off{{ end }}
+    {{- end }}
+    {{- range .Values.config.expose }}
+    expose {{ . }}
+    {{- end }}
+    {{- range .Values.config.forward }}
+    forward {{ . }}
+    {{- end }}
+    {{- if .Values.config.raw }}
+    {{- .Values.config.raw | nindent 4 }}
+    {{- end }}
+{{- end }}

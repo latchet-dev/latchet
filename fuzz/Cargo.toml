@@ -1,0 +1,357 @@
+[package]
+name = "latchet-proto-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# A separate workspace so fuzz targets never become part of the release build.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rustls-pki-types = "1"
+serde = "1"
+serde_json = "1"
+latchet-audit = { path = "../crates/latchet-audit" }
+latchet-cli = { path = "../crates/latchet-cli" }
+latchet-core = { path = "../crates/latchet-core", features = ["cross-org"] }
+latchet-ffi = { path = "../crates/latchet-ffi" }
+latchet-proto = { path = "../crates/latchet-proto", features = ["cross-org"] }
+latchet-server = { path = "../crates/latchet-server" }
+latchet-tun = { path = "../crates/latchet-tun" }
+quinn-proto = { version = "0.11", default-features = false }
+
+[[bin]]
+name = "control_frame"
+path = "fuzz_targets/control_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_header"
+path = "fuzz_targets/stream_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_datagram"
+path = "fuzz_targets/udp_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_reassembly"
+path = "fuzz_targets/udp_reassembly.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quic_assembler"
+path = "fuzz_targets/quic_assembler.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_assoc_reply"
+path = "fuzz_targets/udp_assoc_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_ping"
+path = "fuzz_targets/path_ping.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_pong"
+path = "fuzz_targets/path_pong.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_callme"
+path = "fuzz_targets/path_callme.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_message"
+path = "fuzz_targets/relay_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_multihop"
+path = "fuzz_targets/relay_multihop.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_routing_table"
+path = "fuzz_targets/relay_routing_table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_link"
+path = "fuzz_targets/relay_link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_tcp_frame"
+path = "fuzz_targets/relay_tcp_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netmap"
+path = "fuzz_targets/netmap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_proxy_http"
+path = "fuzz_targets/local_proxy_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_proxy_socks5"
+path = "fuzz_targets/local_proxy_socks5.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_handshake"
+path = "fuzz_targets/proxy_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_token"
+path = "fuzz_targets/join_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "varint"
+path = "fuzz_targets/varint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_arguments"
+path = "fuzz_targets/ffi_arguments.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_handles"
+path = "fuzz_targets/ffi_handles.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_strings"
+path = "fuzz_targets/ffi_strings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lock_grant"
+path = "fuzz_targets/lock_grant.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lock_member"
+path = "fuzz_targets/lock_member.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lock_policy"
+path = "fuzz_targets/lock_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lock_key_proof"
+path = "fuzz_targets/lock_key_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lock_register"
+path = "fuzz_targets/lock_register.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_method_params"
+path = "fuzz_targets/control_method_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_results"
+path = "fuzz_targets/control_results.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_cert_public_key"
+path = "fuzz_targets/tls_cert_public_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proxy_response"
+path = "fuzz_targets/proxy_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "single_port_profile"
+path = "fuzz_targets/single_port_profile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_response"
+path = "fuzz_targets/dns_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_log"
+path = "fuzz_targets/audit_log.rs"
+test = false
+doc = false
+bench = false
+[[bin]]
+name = "netmap_delta"
+path = "fuzz_targets/netmap_delta.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "netmap_parts"
+path = "fuzz_targets/netmap_parts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cross_org_authorization"
+path = "fuzz_targets/cross_org_authorization.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cross_org_revocation"
+path = "fuzz_targets/cross_org_revocation.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_short_key"
+path = "fuzz_targets/join_short_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "join_discovery_http"
+path = "fuzz_targets/join_discovery_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_stats"
+path = "fuzz_targets/relay_stats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icmp_echo"
+path = "fuzz_targets/icmp_echo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login_response_head"
+path = "fuzz_targets/login_response_head.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "login_chunked_body"
+path = "fuzz_targets/login_chunked_body.rs"
+test = false
+doc = false
+bench = false
+
+# The patched quinn-proto of the root workspace (see scripts/vendor-quinn-proto.sh).
+[patch.crates-io]
+quinn-proto = { path = "../third_party/quinn-proto" }

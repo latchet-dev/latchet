@@ -1,0 +1,16 @@
+[package]
+name = "latchet-rust-memory-control"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "memory-control"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "time", "net"] }

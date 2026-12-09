@@ -1,0 +1,30 @@
+{
+  "rules": [
+    {
+      "src": [
+        "*"
+      ],
+      "dst": [
+        "node:fastapi-service"
+      ],
+      "ports": [
+        "tcp:8000"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "src": "node:checker",
+      "dst": "node:fastapi-service",
+      "port": "tcp:8000",
+      "expect": "allow"
+    },
+    {
+      "src": "node:checker",
+      "dst": "node:fastapi-service",
+      "port": "tcp:22",
+      "expect": "deny"
+    }
+  ],
+  "endpoints": []
+}

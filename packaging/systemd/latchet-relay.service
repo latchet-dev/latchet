@@ -1,0 +1,76 @@
+# systemd unit for the Latchet relay.
+#
+# The relay forwards opaque encrypted payloads between authenticated nodes and
+# never sees plaintext. It needs its own key file, the public key of the
+# control server that signs relay tickets, and its UDP/TCP listen port.
+#
+# Install:
+#   install -m 0644 packaging/systemd/latchet-relay.service /etc/systemd/system/
+#   install -m 0755 bin/latchet-relay /usr/local/bin/
+#   install -m 0640 -o root -g latchet-relay /etc/latchet/relay.env
+#     # LATCHET_RELAY_SERVER_KEY=<64 hex>, see the relay manual
+#     # LATCHET_RELAY_ADVERTISE=<reachable host:7302>
+#   systemctl daemon-reload && systemctl enable --now latchet-relay
+
+[Unit]
+Description=Latchet relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=latchet-relay
+Group=latchet-relay
+# The relay key file lives in the state directory so restarts on this host keep
+# the same identity, created with mode 0700. Keep the key on this host only:
+# never copy it to another machine; start a new relay and register it instead.
+StateDirectory=latchet-relay
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/latchet-relay
+UMask=0077
+
+# The relay prints the key and the advertised addresses as plain lines on startup;
+# journald keeps them for registration into the network map.
+ExecStart=/usr/local/bin/latchet-relay run \
+    --key-file /var/lib/latchet-relay/latchet-relay.key \
+    --server-key ${LATCHET_RELAY_SERVER_KEY} \
+    --listen 0.0.0.0:7302 \
+    --advertise ${LATCHET_RELAY_ADVERTISE}
+
+# Server signing keys and any overrides:
+#   LATCHET_RELAY_SERVER_KEY=64hex...
+#   LATCHET_RELAY_ADVERTISE=relay.example.net:7302
+EnvironmentFile=-/etc/latchet/relay.env
+
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=2
+
+# --- sandbox ---------------------------------------------------------------
+# The relay is a pure network process: one UDP/TCP port, its key file, no
+# capabilities, no device access, nothing writable outside its state
+# directory.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+# No AmbientCapabilities/CapabilityBoundingSet line at all: the relay runs
+# with an empty capability set.
+ReadWritePaths=/var/lib/latchet-relay
+
+[Install]
+WantedBy=multi-user.target

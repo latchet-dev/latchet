@@ -1,0 +1,8 @@
+# Symmetric NAT: a new external port is chosen for every destination, so the
+# mapping learned for one peer is useless for another.
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr __CIDR__ masquerade fully-random
+    }
+}

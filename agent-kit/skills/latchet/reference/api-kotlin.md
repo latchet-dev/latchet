@@ -1,0 +1,152 @@
+# Kotlin SDK quick reference
+
+Package: `dev.latchet` (Apache-2.0), Kotlin 2.0 or newer, JDK 17. Builds an
+Android AAR (`arm64-v8a` and `x86_64`, Android 8.0 / API 26+) and a Linux
+x86_64 JVM JAR from source; see [Installing an SDK](install-sdk.md).
+
+<!-- sdk-footprint:kotlin -->
+Measured footprint on Android arm64-v8a (`v0.1.0`): **3.9 MiB** APK increment (code and resource shrinking enabled; **4.1 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (13.6 MiB `VmRSS` on Linux JVM; [size and memory table](<DOCS_URL>/resource-usage.md)).
+<!-- /sdk-footprint:kotlin -->
+
+Calls that wait for the network are `suspend` functions. Connections expose
+`InputStream` and `OutputStream`.
+
+## Join
+
+```kotlin
+val node = Latchet.up(
+    joinKey = BuildConfig.LATCHET_JOIN,                  // or null to read LATCHET_JOIN
+    stateDir = File(context.filesDir, "latchet").path,   // keeps the key and the identity
+    name = "phone-app",                                  // requested on the first registration
+    timeout = 30.seconds,                                // default deadline for control calls
+)
+```
+
+Pass either `stateDir` or `ephemeral = true` (`invalid_argument` otherwise).
+Keep the join key out of source control and logs. Call `node.shutdown()` from a
+coroutine; it suspends.
+
+## Publish and serve
+
+```kotlin
+val listener = node.listen(8000)               // publishes tcp:8000 inside the network
+val socket = listener.accept()                 // suspends until a member connects
+socket.peer.name                               // who connected
+listener.connections().collect { handle(it) }  // or as a flow, until the listener closes
+
+node.expose(8000, "127.0.0.1:8080")            // publish an existing loopback service
+```
+
+Closing the listener unpublishes the port and fails a waiting `accept` with
+`closed`. `expose` is released by `node.close()`.
+
+## Dial, forward, proxy
+
+```kotlin
+val socket = node.dial("db", 5432)             // or node.dial("db:5432")
+val routed = node.dialVia("connector1", "10.20.0.5", 5432)
+
+socket.outputStream.write(request)
+socket.shutdownOutput()                        // half-close: the peer reads end of stream
+val reply = socket.inputStream.readBytes()
+socket.waitClosed(10.seconds)                  // the peer's transport has every byte
+socket.close()
+
+val port = node.forward(0, "db", 5432)         // 127.0.0.1:<port> -> db:5432; 0 picks a port
+val proxy = node.proxy()                       // HTTP CONNECT and SOCKS5 on 127.0.0.1
+```
+
+Run blocking `LatchetSocket` reads and writes on `Dispatchers.IO`, and close
+every socket when done.
+
+### OkHttp and other HTTP clients
+
+`proxy()` returns a `LoopbackProxy` requiring its credential:
+
+```kotlin
+val proxy = node.proxy()
+val client = OkHttpClient.Builder()
+    .proxy(proxy.javaProxy)                                        // Proxy(HTTP, 127.0.0.1:port)
+    .proxyAuthenticator { _, response ->
+        response.request.newBuilder().header("Proxy-Authorization", proxy.authorization).build()
+    }
+    .build()
+client.newCall(Request.Builder().url("http://db.latchet.internal:8080/health").build()).execute()
+```
+
+For clients that cannot use a proxy, call `node.forward(...)` instead.
+
+## UDP
+
+```kotlin
+val listener = node.bindUdp(5353)              // publishes udp:5353 inside the network
+val datagram = listener.recvFrom()             // suspends; datagram.data, datagram.peer
+listener.sendTo(datagram.peer, datagram.data)  // reply to that member
+
+val socket = node.dialUdp("dns", 53)
+socket.send(query)
+val reply = socket.recv(5.seconds)             // null once the association ended
+```
+
+Payloads above `MAX_UDP_PAYLOAD` (65,507 bytes) fail with `frame_too_large`;
+unpublished ports fail with `port_not_published`.
+
+## Delegation
+
+```kotlin
+val token = node.mintJoinToken(listOf("agent"), ttl = 5.minutes)
+```
+
+Pass the minted token to the child through its environment; never log or commit it.
+
+## Observe
+
+```kotlin
+val status = node.status()          // state, node id, name, ip, peers with path and rtt
+node.peers()
+node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
+Latchet.version
+Latchet.commit
+
+node.events().collect { event ->
+    when (event) {
+        is NodeEvent.StateChanged -> ...   // connecting, registered, reconnecting, paused, failed, stopped
+        is NodeEvent.Reconnecting -> ...
+        is NodeEvent.Reconnected -> ...
+        is NodeEvent.Resumed -> ...        // the process was frozen and has just resumed
+        is NodeEvent.PeerChanged -> ...
+    }
+}
+```
+
+`events()` is a cold flow that polls the node (every second by default) and ends
+when the node closes.
+
+## Mobile
+
+Services published with `listen`, `expose`, or `bindUdp` are reachable only
+while the app runs. Update the power mode from your Android lifecycle observer:
+
+```kotlin
+ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+    override fun onStart(owner: LifecycleOwner) = node.setPowerMode(PowerMode.FOREGROUND)
+    override fun onStop(owner: LifecycleOwner) = node.setPowerMode(PowerMode.BACKGROUND)
+})
+```
+
+`FOREGROUND` and `BACKGROUND` probe only active peers and match relay
+keepalives to NAT lifetime; `BACKGROUND` also closes idle connections.
+`PowerMode.SILENT` pauses control registration, closes sessions, and stops all
+timers (peers dialing it receive `peer_paused`); call
+`node.setPowerMode(PowerMode.FOREGROUND)` when the app wakes (for example from
+FCM) to reconnect immediately.
+
+## Errors
+
+Every failure is a `LatchetException` (`IOException`) with `code`, `detail`,
+and `hint` (`isTimeout`, `isRetryable`). See [Handling errors](error-codes.md).
+
+## Platforms
+
+Android (`arm64-v8a` and `x86_64`, API 26 or newer) and Linux x86_64 JVM are
+supported. Windows and macOS JVMs and 32-bit Android ABIs are not supported.

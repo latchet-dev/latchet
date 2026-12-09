@@ -1,0 +1,84 @@
+{
+  "service": "Open WebUI",
+  "summary": "Self-hosted chat UI and OpenAI-compatible API in front of one or more model servers.",
+  "listening_ports": [
+    {
+      "port": 8080,
+      "proto": "tcp",
+      "purpose": "The web UI and its HTTP API, including the OpenAI-compatible endpoint and the websocket that streams replies."
+    }
+  ],
+  "must_not_publish": [
+    {
+      "port": 5432,
+      "proto": "tcp",
+      "reason": "Its PostgreSQL database when one is configured. Database access belongs to the database's own profile and node; publishing it from the UI node turns one approval into two services."
+    },
+    {
+      "port": 6379,
+      "proto": "tcp",
+      "reason": "The Redis instance used for sessions and websocket fan-out. It holds live session data and has no separate access control of its own."
+    },
+    {
+      "port": 11434,
+      "proto": "tcp",
+      "reason": "The model server it calls. Publish that port from the model server's node with the Ollama profile, so the model API has its own rule and its own deny tests."
+    }
+  ],
+  "policy": {
+    "rules": [
+      {
+        "src": [
+          "{client}"
+        ],
+        "dst": [
+          "{server}"
+        ],
+        "ports": [
+          "tcp:8080"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:8080",
+        "expect": "allow"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:5432",
+        "expect": "deny"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:6379",
+        "expect": "deny"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:11434",
+        "expect": "deny"
+      }
+    ]
+  },
+  "detect": {
+    "images": [
+      "open-webui"
+    ],
+    "dependencies": [
+      "open-webui"
+    ],
+    "ports": [
+      8080
+    ]
+  },
+  "notes": [
+    "The first account that signs in becomes the administrator, so publishing this port exposes an admin surface; allow only the people and nodes that need the UI.",
+    "The model server and the database are reached by the UI node over the network; give each of them its own node and its own profile instead of publishing their ports here."
+  ]
+}

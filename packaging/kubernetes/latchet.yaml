@@ -1,0 +1,153 @@
+# Generated from packaging/helm/latchet by scripts/render-k8s-manifest.sh.
+# Do not edit by hand; update the chart and re-run scripts/render-k8s-manifest.sh.
+#
+# One Latchet node in a Kubernetes cluster, in userspace mode without a TUN
+# device, NET_ADMIN, root, or RBAC.
+#
+# Usage:
+#   kubectl apply -f https://get.latchet.dev/k8s.yaml
+#   printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin
+#
+# The pod starts without the Secret and logs what is missing; it joins within a
+# minute or two of the Secret appearing. The join key is read once on the first
+# start. After that the node keeps its identity in the volume, so the Secret can
+# be deleted. Edit ConfigMap latchet-config to expose cluster services or toggle
+# the router role without restarting the pod.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: latchet
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: latchet
+  namespace: latchet
+  labels:
+    app.kubernetes.io/name: latchet
+    app.kubernetes.io/instance: latchet
+    app.kubernetes.io/version: "0.1.1"
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: latchet-config
+  namespace: latchet
+  labels:
+    app.kubernetes.io/name: latchet
+    app.kubernetes.io/instance: latchet
+    app.kubernetes.io/version: "0.1.1"
+data:
+  node.conf: |
+    # Declarative Latchet node configuration.
+    # Changes to this ConfigMap are reloaded live without restarting the pod.
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: latchet
+  namespace: latchet
+  labels:
+    app.kubernetes.io/name: latchet
+    app.kubernetes.io/instance: latchet
+    app.kubernetes.io/version: "0.1.1"
+spec:
+  serviceName: latchet
+  replicas: 1
+  selector:
+    matchLabels:
+      app: latchet
+  template:
+    metadata:
+      labels:
+        app: latchet
+        app.kubernetes.io/name: latchet
+        app.kubernetes.io/instance: latchet
+        app.kubernetes.io/version: "0.1.1"
+    spec:
+      serviceAccountName: latchet
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: latchet
+          image: ghcr.io/latchet-dev/latchet:0.1.1
+          imagePullPolicy: IfNotPresent
+          args:
+            - up
+            - --state-dir
+            - /var/lib/latchet/node
+            - --join-file
+            - /etc/latchet-join/LATCHET_JOIN
+            - --config
+            - /etc/latchet/node.conf
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/latchet
+                - --state-dir
+                - /var/lib/latchet/node
+                - status
+                - --live
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/latchet
+                - --state-dir
+                - /var/lib/latchet/node
+                - status
+                - --ready
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 25m
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+              - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/latchet
+            - name: join
+              mountPath: /etc/latchet-join
+              readOnly: true
+            - name: config
+              mountPath: /etc/latchet
+              readOnly: true
+      volumes:
+        - name: join
+          secret:
+            secretName: latchet-join
+            optional: true
+        - name: config
+          configMap:
+            name: latchet-config
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 100Mi

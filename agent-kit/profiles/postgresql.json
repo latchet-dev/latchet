@@ -1,0 +1,81 @@
+{
+  "service": "PostgreSQL",
+  "summary": "Relational database that speaks the PostgreSQL wire protocol.",
+  "listening_ports": [
+    {
+      "port": 5432,
+      "proto": "tcp",
+      "purpose": "The SQL protocol: applications, drivers, migration tools and replication clients all connect here."
+    }
+  ],
+  "must_not_publish": [
+    {
+      "port": 9187,
+      "proto": "tcp",
+      "reason": "The metrics exporter (postgres_exporter and similar) is unauthenticated and names databases, tables and query shapes; keep it on the database host."
+    },
+    {
+      "port": 6432,
+      "proto": "tcp",
+      "reason": "The PgBouncer admin console can pause, resume and reconfigure the pooler; it must stay on the database host."
+    }
+  ],
+  "policy": {
+    "rules": [
+      {
+        "src": [
+          "{client}"
+        ],
+        "dst": [
+          "{server}"
+        ],
+        "ports": [
+          "tcp:5432"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:5432",
+        "expect": "allow"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:9187",
+        "expect": "deny"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:6432",
+        "expect": "deny"
+      }
+    ]
+  },
+  "detect": {
+    "images": [
+      "postgres",
+      "pgvector",
+      "postgis",
+      "timescaledb"
+    ],
+    "dependencies": [
+      "psycopg2",
+      "psycopg2-binary",
+      "psycopg",
+      "asyncpg",
+      "pg8000",
+      "tokio-postgres"
+    ],
+    "ports": [
+      5432
+    ]
+  },
+  "notes": [
+    "Connections carry database credentials and row data. The network is encrypted, but authorization is the policy: allow only the nodes that run the application.",
+    "Use the database from a client with forward or the SDK's dial, so the database port is bound to loopback on the database host and published only to the network."
+  ]
+}

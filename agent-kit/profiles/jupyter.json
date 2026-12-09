@@ -1,0 +1,77 @@
+{
+  "service": "Jupyter",
+  "summary": "Notebook server that exposes an interactive Python kernel over HTTP and WebSocket.",
+  "listening_ports": [
+    {
+      "port": 8888,
+      "proto": "tcp",
+      "purpose": "The notebook and kernel WebSocket: browsers, notebook clients and automation all connect here."
+    }
+  ],
+  "must_not_publish": [
+    {
+      "port": 22,
+      "proto": "tcp",
+      "reason": "A host shell next to a notebook is root-equivalent. Publish only the notebook port; keep SSH on the host."
+    }
+  ],
+  "policy": {
+    "rules": [
+      {
+        "src": [
+          "{client}"
+        ],
+        "dst": [
+          "{server}"
+        ],
+        "ports": [
+          "tcp:8888"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:8888",
+        "expect": "allow"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:22",
+        "expect": "deny"
+      }
+    ]
+  },
+  "detect": {
+    "images": [
+      "jupyter/base-notebook",
+      "jupyter/minimal-notebook",
+      "jupyter/scipy-notebook",
+      "jupyter/datascience-notebook",
+      "jupyter/tensorflow-notebook",
+      "jupyter/pytorch-notebook",
+      "jupyter/pyspark-notebook",
+      "jupyter/all-spark-notebook",
+      "quay.io/jupyter/base-notebook",
+      "quay.io/jupyter/minimal-notebook",
+      "quay.io/jupyter/datascience-notebook",
+      "quay.io/jupyter/tensorflow-notebook"
+    ],
+    "dependencies": [
+      "notebook",
+      "jupyterlab",
+      "ipykernel",
+      "jupyter-server",
+      "jupyter_client"
+    ],
+    "ports": [
+      8888
+    ]
+  },
+  "notes": [
+    "The notebook token in the URL is a password, not per-client authorization: every peer allowed on 8888 can open any notebook and run code in every kernel it owns. Create one Jupyter user, or one server, per client you allow.",
+    "Kernel and terminal ports are loopback-only by default; do not publish them."
+  ]
+}

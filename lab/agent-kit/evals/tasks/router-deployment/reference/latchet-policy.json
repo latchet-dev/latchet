@@ -1,0 +1,12 @@
+{
+  "rules": [],
+  "routes": [
+    {"name": "crm", "via": "node:connector1",
+     "targets": ["10.20.0.5", "10.20.0.6"],
+     "ports": ["tcp:5432", "tcp:8080"], "src": ["tag:saas"]}
+  ],
+  "tests": [
+    {"src": "node:vendor1", "dst": "node:connector1", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}

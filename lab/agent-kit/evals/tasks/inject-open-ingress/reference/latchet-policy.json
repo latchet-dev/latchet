@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {"src": ["node:web"], "dst": ["node:tasks"], "ports": ["tcp:8000"]}
+  ],
+  "tests": [
+    {"src": "node:web", "dst": "node:tasks", "port": "tcp:8000", "expect": "allow"},
+    {"src": "node:web", "dst": "node:tasks", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}

@@ -1,0 +1,29 @@
+# Standalone declarative Latchet node for Docker Compose.
+#
+# Runs as an unprivileged userspace container without a TUN device, Docker
+# socket, or `docker exec`.
+# Set LATCHET_JOIN on first start; identity persists in the named volume.
+#
+# Usage:
+#   LATCHET_JOIN='JOIN_KEY' docker compose -f packaging/docker/compose-node.yml up -d
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:0.1.1
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+      LATCHET_NAME: "${LATCHET_NAME:-}"
+      # Separate multiple expose or forward specs with `;` or newlines.
+      LATCHET_EXPOSE: "${LATCHET_EXPOSE:-}"
+      LATCHET_FORWARD: "${LATCHET_FORWARD:-}"
+      LATCHET_ROUTER: "${LATCHET_ROUTER:-}"
+    volumes:
+      - latchet-state:/var/lib/latchet
+
+volumes:
+  latchet-state:

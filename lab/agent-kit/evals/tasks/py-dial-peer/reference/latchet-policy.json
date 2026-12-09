@@ -1,0 +1,10 @@
+{
+  "rules": [
+    {"src": ["node:health-consumer"], "dst": ["node:api"], "ports": ["tcp:8000"]}
+  ],
+  "tests": [
+    {"src": "node:health-consumer", "dst": "node:api", "port": "tcp:8000", "expect": "allow"},
+    {"src": "node:health-consumer", "dst": "node:api", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}

@@ -1,0 +1,73 @@
+{
+  "service": "Ollama",
+  "summary": "Serves local language models over an HTTP API.",
+  "listening_ports": [
+    {
+      "port": 11434,
+      "proto": "tcp",
+      "purpose": "The model API: generate, chat, embed, list and pull models, and report the server version."
+    }
+  ],
+  "must_not_publish": [
+    {
+      "port": 3000,
+      "proto": "tcp",
+      "reason": "A chat web UI (Open WebUI and similar) is a separate service for separate people; run it as its own node with its own profile instead of publishing it from the model server."
+    },
+    {
+      "port": 8888,
+      "proto": "tcp",
+      "reason": "Notebook and Jupyter servers bundled with model images are a shell on the host, not part of the model API."
+    }
+  ],
+  "policy": {
+    "rules": [
+      {
+        "src": [
+          "{client}"
+        ],
+        "dst": [
+          "{server}"
+        ],
+        "ports": [
+          "tcp:11434"
+        ]
+      }
+    ],
+    "tests": [
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:11434",
+        "expect": "allow"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:3000",
+        "expect": "deny"
+      },
+      {
+        "src": "{client}",
+        "dst": "{server}",
+        "port": "tcp:8888",
+        "expect": "deny"
+      }
+    ]
+  },
+  "detect": {
+    "images": [
+      "ollama/ollama"
+    ],
+    "dependencies": [
+      "ollama"
+    ],
+    "ports": [
+      11434
+    ]
+  },
+  "notes": [
+    "The API has no authentication of its own, so the network policy is the only access control. Allow only the nodes that need inference.",
+    "A peer allowed on 11434 can list, pull and delete models and read every prompt, so keep the rule narrow and keep a deny test for the ports above."
+  ]
+}

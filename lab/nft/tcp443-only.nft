@@ -1,0 +1,17 @@
+# Only TCP 443 may leave the LAN: this is the environment single-port mode
+# exists for. All UDP (including the relay's primary transport) is dropped, so
+# a node has to carry the control channel and the relay fallback over TCP 443.
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr __CIDR__ masquerade
+    }
+}
+table ip filter {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+        ct state established,related accept
+        oifname "__WAN_IF__" ip saddr __CIDR__ tcp dport 443 accept
+        oifname "__WAN_IF__" ip saddr __CIDR__ drop
+    }
+}

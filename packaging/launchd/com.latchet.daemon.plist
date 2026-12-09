@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+     launchd job for the Latchet daemon on macOS.
+
+     Install (system wide, runs as root):
+       sudo install -m 0644 packaging/launchd/com.latchet.daemon.plist \
+           /Library/LaunchDaemons/com.latchet.daemon.plist
+       sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist
+
+     For the first registration, put LATCHET_JOIN in /etc/latchet/join.env
+     with mode 0600 and root ownership. Delete the file after the node connects.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.latchet.daemon</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>set -a; if [ -r /etc/latchet/join.env ]; then . /etc/latchet/join.env; fi; exec /usr/local/bin/latchet up --state-dir /var/lib/latchet --json</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <!-- A daemon that exits at once is not started again for a minute: the
+         failures that repeat (no identity, saved state this release cannot read)
+         only fill the log. -->
+    <key>ThrottleInterval</key>
+    <integer>60</integer>
+
+    <!-- SIGTERM lets the daemon undo its resolver and route changes. -->
+    <key>ExitTimeout</key>
+    <integer>30</integer>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/latchet.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/latchet.log</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>UserName</key>
+    <string>root</string>
+    <key>GroupName</key>
+    <string>daemon</string>
+</dict>
+</plist>

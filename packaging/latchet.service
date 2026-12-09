@@ -1,0 +1,65 @@
+# Example systemd unit for the Latchet daemon.
+#
+# The daemon runs in the foreground and stops cleanly on SIGTERM, so it needs
+# no daemonising of its own. The join key is only used for the first
+# registration; keep it out of ExecStart so it never appears in process
+# listings. This file is an example: adjust the paths and the user, then copy it
+# to /etc/systemd/system/latchet.service and run
+#   systemctl daemon-reload && systemctl enable --now latchet
+#
+# Non-TUN mode needs no privileges. TUN mode additionally needs CAP_NET_ADMIN
+# and the /dev/net/tun device; see the commented lines at the end.
+
+[Unit]
+Description=Latchet private network daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=latchet
+Group=latchet
+# The state directory holds the node key, so systemd creates it owned by the
+# service user with mode 0700. The daemon also creates it itself when missing.
+StateDirectory=latchet
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/latchet
+
+# Run in the foreground. --state-dir keeps everything in one place; --json makes
+# every line the daemon prints a JSON object for a log collector.
+ExecStart=/usr/local/bin/latchet up --state-dir /var/lib/latchet --json
+
+# The join key for the first registration: a root readable file such as
+#   LATCHET_JOIN=latchet1...
+# The token is never needed again once the state directory exists.
+EnvironmentFile=-/etc/latchet/join.env
+
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+
+# The daemon needs nothing beyond its state directory and outbound network.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/latchet
+
+# TUN mode only: uncomment these four lines and add --tun to ExecStart. The
+# daemon then creates a network device and writes the managed /etc/hosts block,
+# which is why it needs CAP_NET_ADMIN and the device node.
+#AmbientCapabilities=CAP_NET_ADMIN
+#CapabilityBoundingSet=CAP_NET_ADMIN
+#DeviceAllow=/dev/net/tun rw
+#ReadWritePaths=/var/lib/latchet /etc/hosts
+
+[Install]
+WantedBy=multi-user.target

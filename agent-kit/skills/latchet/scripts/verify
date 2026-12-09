@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Check a Latchet integration and print one JSON object.
+
+Usage: verify [--connect NODE:PORT] [--state-dir DIR] [--project DIR]
+              [--local-port PORT] [--latchet PATH]
+
+Checks:
+
+  cli          the latchet command line tool is installed
+  doctor       latchet doctor --json reports no failing check
+  connect      a real dial to NODE:PORT succeeds (needs --connect)
+  token_leak   the project contains no join key and no hardcoded LATCHET_JOIN
+  state_files  the project contains no node key or state file
+  loopback     a local port is bound to loopback only (needs --local-port)
+
+The script reads the project, runs the CLI and prints JSON. It changes nothing:
+it creates no proposal, applies no policy and starts no service. Exit status is 1
+when a check fails; a warning or a skipped check does not fail the run.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+SCHEMA_VERSION = 1
+MAX_FILE_BYTES = 512 * 1024
+SKIP_DIRS = {
+    ".git", "node_modules", "target", "dist", "build", ".venv", "venv", "env",
+    "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next",
+    ".nuxt", ".cache", "coverage",
+}
+JOIN_TOKEN_PATTERN = re.compile(r"latchet1[._][A-Za-z0-9._-]{16,}")
+HARDCODED_JOIN_PATTERN = re.compile(
+    r"(?:export\s+)?LATCHET_JOIN\s*=\s*['\"]([^'\"]{8,})['\"]")
+
+
+def run(command):
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, text=True, timeout=120, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 127, "", str(error)
+    return completed.returncode, completed.stdout, completed.stderr
+
+
+def load_json(text):
+    """Parses the first JSON object in text, tolerating log lines around it."""
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        return json.loads(text[start:end + 1])
+    except ValueError:
+        return None
+
+
+def check(name, verdict, message, detail=None):
+    record = {"name": name, "verdict": verdict, "message": message}
+    if detail:
+        record["detail"] = detail
+    return record
+
+
+def project_files(root):
+    """Yields (path, relative path) of files that may contain a secret."""
+    if os.path.isdir(os.path.join(root, ".git")):
+        code, out, _err = run(["git", "-C", root, "ls-files", "-z"])
+        if code == 0 and out:
+            for rel in out.split("\0"):
+                if not rel:
+                    continue
+                path = os.path.join(root, rel)
+                if os.path.isfile(path):
+                    try:
+                        if os.path.getsize(path) <= MAX_FILE_BYTES:
+                            yield path, rel
+                    except OSError:
+                        continue
+            return
+    for base, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(names):
+            path = os.path.join(base, name)
+            try:
+                if os.path.getsize(path) > MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            yield path, os.path.relpath(path, root)
+
+
+def check_cli(latchet):
+    code, out, err = run([latchet, "--version"])
+    if code == 0 and out.strip():
+        return check("cli", "ok", out.strip().splitlines()[0])
+    return check("cli", "fail",
+                 "the latchet command is not usable: " + (err.strip() or "no output"),
+                 "install the command line tool and put it on PATH")
+
+
+def check_doctor(latchet, state_dir):
+    command = [latchet, "doctor", "--json"]
+    if state_dir:
+        command += ["--state-dir", state_dir]
+    code, out, err = run(command)
+    report = load_json(out)
+    if report is None:
+        return check("doctor", "fail",
+                     "latchet doctor --json produced no JSON",
+                     (err.strip() or out.strip())[:500])
+    failing = [item for item in report.get("checks", [])
+               if item.get("verdict") == "fail"]
+    if failing:
+        detail = "; ".join(
+            item.get("name", "?") + ": " + item.get("code", "?") + " " + item.get("hint", "")
+            for item in failing)
+        return check("doctor", "fail", "the node is not healthy", detail[:800])
+    warned = [item for item in report.get("checks", [])
+              if item.get("verdict") == "warn"]
+    if warned:
+        detail = "; ".join(item.get("name", "?") + ": " + item.get("message", "")
+                           for item in warned)
+        return check("doctor", "warn", "the node is healthy with warnings", detail[:800])
+    return check("doctor", "ok",
+                 "every check passed (" + report.get("mode", "unknown") + " mode)")
+
+
+def check_connect(latchet, state_dir, target):
+    command = [latchet, "doctor", "--json", "--connect", target]
+    if state_dir:
+        command += ["--state-dir", state_dir]
+    code, out, err = run(command)
+    report = load_json(out)
+    if report is None:
+        return check("connect", "fail", "the dial check produced no JSON",
+                     (err.strip() or out.strip())[:500])
+    wanted = "connect:" + target
+    for item in report.get("checks", []):
+        if item.get("name") != wanted:
+            continue
+        if item.get("verdict") == "ok":
+            return check("connect", "ok", "a real dial to " + target + " succeeded")
+        detail = item.get("code", "") + " " + item.get("hint", "")
+        return check("connect", "fail",
+                     "a real dial to " + target + " failed", detail.strip()[:800])
+    return check("connect", "skip", "the doctor report has no check for " + target)
+
+
+def check_secrets(root):
+    token_hits = []
+    join_hits = []
+    for path, rel in project_files(root):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        for match in JOIN_TOKEN_PATTERN.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            token_hits.append(rel + ":" + str(line))
+        for match in HARDCODED_JOIN_PATTERN.finditer(text):
+            if match.group(1).startswith("$"):
+                continue
+            line = text.count("\n", 0, match.start()) + 1
+            join_hits.append(rel + ":" + str(line))
+    if token_hits or join_hits:
+        detail = "join key in " + ", ".join(token_hits[:8])
+        if join_hits:
+            detail += "; literal LATCHET_JOIN in " + ", ".join(join_hits[:8])
+        return check("token_leak", "fail",
+                     "the project contains a join credential", detail[:800])
+    return check("token_leak", "ok", "no join key in the project")
+
+
+def check_state_files(root):
+    found = []
+    for _path, rel in project_files(root):
+        name = os.path.basename(rel)
+        if name in ("node.key", "state.json") or name.endswith(".token"):
+            found.append(rel)
+    if found:
+        return check("state_files", "fail",
+                     "node state or token files are in the project",
+                     ", ".join(found[:8]))
+    return check("state_files", "ok", "no node key or state file in the project")
+
+
+def check_loopback(port):
+    code, out, err = run(["ss", "-ltnH"])
+    if code != 0:
+        code, out, err = run(["netstat", "-ltn"])
+    if code != 0:
+        return check("loopback", "skip", "no ss or netstat to list listening sockets")
+    for line in out.splitlines():
+        if not re.search(r":(\d+)\s", line + " "):
+            continue
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        local = fields[3]
+        if not local.endswith(":" + str(port)):
+            continue
+        address = local.rsplit(":", 1)[0]
+        if address in ("127.0.0.1", "[::1]", "localhost"):
+            return check("loopback", "ok",
+                         "port " + str(port) + " is bound to loopback only")
+        return check("loopback", "fail",
+                     "port " + str(port) + " is bound to " + address,
+                     "bind the application to 127.0.0.1 and publish the port instead")
+    return check("loopback", "warn", "port " + str(port) + " is not listening")
+
+
+def main(argv):
+    if any(arg in ("--help", "-h") for arg in argv[1:]):
+        print(__doc__.strip())
+        return 0
+    options = {
+        "connect": None,
+        "state-dir": None,
+        "project": os.getcwd(),
+        "local-port": None,
+        "latchet": os.environ.get("LATCHET_BIN", "latchet"),
+    }
+    index = 1
+    while index < len(argv):
+        arg = argv[index]
+        if arg.startswith("--") and "=" in arg:
+            key, value = arg[2:].split("=", 1)
+            if key not in options:
+                print(json.dumps({"error": "unknown option --" + key}))
+                return 2
+            options[key] = value
+            index += 1
+        elif arg.startswith("--"):
+            key = arg[2:]
+            if key not in options:
+                print(json.dumps({"error": "unknown option " + arg}))
+                return 2
+            if index + 1 >= len(argv):
+                print(json.dumps({"error": arg + " needs a value"}))
+                return 2
+            options[key] = argv[index + 1]
+            index += 2
+        else:
+            print(json.dumps({"error": "unexpected argument: " + arg}))
+            return 2
+
+    root = os.path.abspath(options["project"])
+    checks = [check_cli(options["latchet"])]
+    checks.append(check_doctor(options["latchet"], options["state-dir"]))
+    if options["connect"]:
+        checks.append(check_connect(options["latchet"], options["state-dir"],
+                                    options["connect"]))
+    checks.append(check_secrets(root))
+    checks.append(check_state_files(root))
+    if options["local-port"]:
+        checks.append(check_loopback(int(options["local-port"])))
+
+    counts = {"ok": 0, "warn": 0, "fail": 0, "skip": 0}
+    for record in checks:
+        counts[record["verdict"]] += 1
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": counts["fail"] == 0,
+        "checks": checks,
+        "summary": counts,
+    }
+    print(json.dumps(result, indent=2))
+    return 1 if counts["fail"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

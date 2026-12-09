@@ -1,0 +1,9 @@
+# NAT for a LAN whose only host has a link-local IPv4 address: the source is
+# 169.254.0.0/16 rather than the usual subnet, so masquerading has to match the
+# link-local range instead of __CIDR__.
+table ip nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "__WAN_IF__" ip saddr 169.254.0.0/16 masquerade
+    }
+}

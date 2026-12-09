@@ -1,0 +1,825 @@
+# Latchet network lab topology.
+#
+# Compose project: latchet-lab
+# Image:           latchet-lab:local (built by lab/build-image.sh)
+# Host ports:      none
+# Data directory:  none (the lab is disposable)
+# Init:            every service but systemd runs under an init process; the lab
+#                  drives containers with docker exec, and children that outlive
+#                  their exec would otherwise stay as zombies under "sleep".
+#
+# Topology:
+#
+#   lan_a 172.31.0.0/24 -- router_a (port preserving NAT) --+
+#   lan_b 172.32.0.0/24 -- router_b (symmetric NAT)        --+-- wan 172.30.0.0/24
+#   lan_c 172.33.0.0/24 -- router_c (NAT, all UDP blocked) --+
+#   lan_d 172.34.0.0/24 -- router_d (port preserving NAT)   --+
+#   lan_e 172.35.0.0/24 -- router_e (symmetric NAT)         --+
+#   lan_f 172.36.0.0/24 -- router_f (NAT, all UDP blocked)  --+
+#
+# NAT behaviour matrix (rules in lab/nft, each file names its RFC 4787 type):
+#   lan_j, lan_k -- router_j, router_k (restricted cone)        --+
+#   lan_l, lan_m -- router_l, router_m (port restricted cone)   --+-- wan
+#   lan_p        -- router_p (full cone with hairpinning)       --+
+#   lan_n -- router_ni -- mid_n -- router_n (carrier NAT: inner port restricted
+#   cone, outer symmetric)                                      --+
+#   lan_o -- router_oi -- mid_o -- router_o (a second carrier NAT)  --+
+# node_roam is the node the roaming scenarios move between lan_l and lan_n.
+#
+# node_a/node_a2 share lan_a, node_b/node_b2 share lan_b and node_c/node_c2
+# share lan_c, so a scenario can build every path combination without changing
+# the topology.
+#
+# Only the routers and the nodes ask for NET_ADMIN, and only because routes and
+# NAT rules must be configured inside their own network namespace. The one
+# exception is the `systemd` container, which runs privileged:
+# the reason is written at its service definition.
+name: ${LATCHET_LAB_PROJECT:-latchet-lab}
+
+x-node-env: &node-env
+  LATCHET_DATA_PLANE_THREAD: ${LATCHET_DATA_PLANE_THREAD:-0}
+  LAB_NET_WAN: ${LAB_NET_WAN:-172.30.0}
+
+services:
+  router_a:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-a
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.10
+      lan_a:
+        ipv4_address: ${LAB_NET_LAN_A:-172.31.0}.10
+  router_b:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-b
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.11
+      lan_b:
+        ipv4_address: ${LAB_NET_LAN_B:-172.32.0}.10
+  router_c:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-c
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.12
+      lan_c:
+        ipv4_address: ${LAB_NET_LAN_C:-172.33.0}.10
+  router_d:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-d
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.13
+      lan_d:
+        ipv4_address: ${LAB_NET_LAN_D:-172.34.0}.10
+
+  router_e:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-e
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.14
+      lan_e:
+        ipv4_address: ${LAB_NET_LAN_E:-172.35.0}.10
+
+  router_f:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-f
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.15
+      lan_f:
+        ipv4_address: ${LAB_NET_LAN_F:-172.36.0}.10
+
+  node_a:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-a
+    init: true
+    devices: ["/dev/net/tun"]
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_a:
+        ipv4_address: ${LAB_NET_LAN_A:-172.31.0}.20
+  node_a2:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-a2
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_a:
+        ipv4_address: ${LAB_NET_LAN_A:-172.31.0}.21
+  node_b:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-b
+    init: true
+    devices: ["/dev/net/tun"]
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_b:
+        ipv4_address: ${LAB_NET_LAN_B:-172.32.0}.20
+  node_b2:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-b2
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_b:
+        ipv4_address: ${LAB_NET_LAN_B:-172.32.0}.21
+  node_c:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-c
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_c:
+        ipv4_address: ${LAB_NET_LAN_C:-172.33.0}.20
+  node_c2:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-c2
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_c:
+        ipv4_address: ${LAB_NET_LAN_C:-172.33.0}.21
+
+  node_d:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-d
+    init: true
+    devices: ["/dev/net/tun"]
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_d:
+        ipv4_address: ${LAB_NET_LAN_D:-172.34.0}.20
+  node_wan:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-wan
+    init: true
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.20
+      wan6:
+        ipv6_address: ${LAB_NET6_WAN:-fd00:40}::20
+
+  node_standby:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-standby
+    init: true
+    command: ["sleep", "infinity"]
+    volumes:
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.21
+
+  node_e:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-e
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_e:
+        ipv4_address: ${LAB_NET_LAN_E:-172.35.0}.20
+
+  node_f:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-f
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_f:
+        ipv4_address: ${LAB_NET_LAN_F:-172.36.0}.20
+
+
+  proxy:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-proxy
+    init: true
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.30
+
+  router_g:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-g
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.16
+      lan_g:
+        ipv4_address: ${LAB_NET_LAN_G:-172.37.0}.10
+
+  node_g:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-g
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_g:
+        ipv4_address: ${LAB_NET_LAN_G:-172.37.0}.20
+
+  router_h:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-h
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.17
+      lan_h:
+        ipv4_address: ${LAB_NET_LAN_H:-172.38.0}.10
+
+  node_h:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-h
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_h:
+        ipv4_address: ${LAB_NET_LAN_H:-172.38.0}.20
+
+  router_v6:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-v6
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv6.conf.all.forwarding: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan6:
+        ipv6_address: ${LAB_NET6_WAN:-fd00:40}::10
+      lan_v6:
+        ipv6_address: ${LAB_NET6_LAN_V6:-fd00:41}::10
+
+  node_v6:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-v6
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_v6:
+        ipv6_address: ${LAB_NET6_LAN_V6:-fd00:41}::20
+
+  router_ds:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-ds
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv6.conf.all.forwarding: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan6:
+        ipv6_address: ${LAB_NET6_WAN:-fd00:40}::11
+      lan_ds:
+        ipv4_address: ${LAB_NET_LAN_DS:-172.41.0}.10
+        ipv6_address: ${LAB_NET6_LAN_DS:-fd00:42}::10
+
+  node_ds:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-ds
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_ds:
+        ipv4_address: ${LAB_NET_LAN_DS:-172.41.0}.20
+        ipv6_address: ${LAB_NET6_LAN_DS:-fd00:42}::20
+
+  router_i:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-i
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.18
+      lan_i:
+        ipv4_address: ${LAB_NET_LAN_I:-172.42.0}.10
+
+  node_ll:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-ll
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_i:
+        ipv4_address: ${LAB_NET_LAN_I:-172.42.0}.20
+
+  router_j:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-j
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.50
+      lan_j:
+        ipv4_address: ${LAB_NET_LAN_J:-172.43.0}.10
+
+  node_j:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-j
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_j:
+        ipv4_address: ${LAB_NET_LAN_J:-172.43.0}.20
+
+  router_k:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-k
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.51
+      lan_k:
+        ipv4_address: ${LAB_NET_LAN_K:-172.44.0}.10
+
+  node_k:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-k
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_k:
+        ipv4_address: ${LAB_NET_LAN_K:-172.44.0}.20
+
+  router_l:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-l
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.52
+      lan_l:
+        ipv4_address: ${LAB_NET_LAN_L:-172.45.0}.10
+
+  node_l:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-l
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_l:
+        ipv4_address: ${LAB_NET_LAN_L:-172.45.0}.20
+
+  router_m:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-m
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.53
+      lan_m:
+        ipv4_address: ${LAB_NET_LAN_M:-172.46.0}.10
+
+  node_m:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-m
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_m:
+        ipv4_address: ${LAB_NET_LAN_M:-172.46.0}.20
+
+  router_p:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-p
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.54
+      lan_p:
+        ipv4_address: ${LAB_NET_LAN_P:-172.51.0}.10
+
+  node_p:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-p
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_p:
+        ipv4_address: ${LAB_NET_LAN_P:-172.51.0}.20
+
+  node_p2:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-p2
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_p:
+        ipv4_address: ${LAB_NET_LAN_P:-172.51.0}.21
+
+  router_n:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-n
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.55
+      mid_n:
+        ipv4_address: ${LAB_NET_MID_N:-172.48.0}.10
+
+  router_ni:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-ni
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      mid_n:
+        ipv4_address: ${LAB_NET_MID_N:-172.48.0}.11
+      lan_n:
+        ipv4_address: ${LAB_NET_LAN_N:-172.47.0}.10
+
+  node_n:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-n
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_n:
+        ipv4_address: ${LAB_NET_LAN_N:-172.47.0}.20
+
+  router_o:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-o
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.56
+      mid_o:
+        ipv4_address: ${LAB_NET_MID_O:-172.50.0}.10
+
+  router_oi:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-oi
+    init: true
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    command: ["sleep", "infinity"]
+    networks:
+      mid_o:
+        ipv4_address: ${LAB_NET_MID_O:-172.50.0}.11
+      lan_o:
+        ipv4_address: ${LAB_NET_LAN_O:-172.49.0}.10
+
+  node_o:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-o
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_o:
+        ipv4_address: ${LAB_NET_LAN_O:-172.49.0}.20
+
+  node_roam:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-roam
+    init: true
+    cap_add: [NET_ADMIN]
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+    networks:
+      lan_l:
+        ipv4_address: ${LAB_NET_LAN_L:-172.45.0}.30
+
+  # The only privileged container in the lab, and only privileged: (1) systemd
+  # has to be PID 1 with its own cgroup and mount namespaces to run units and
+  # systemd-resolved for real; (2) the daemon unit creates a TUN device and
+  # resolvectl configures it per link, which needs CAP_NET_ADMIN plus access
+  # to /sys/fs/cgroup and /proc/sys. docker compose has no `privileged: true`
+  # equivalent through cap_add alone, so this service runs with it and runs
+  # nothing else.
+  systemd:
+    environment: *node-env
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-systemd
+    # systemd has to be PID 1 here, so no init process in front of it.
+    privileged: true
+    command: ["/lab/systemd-init"]
+    stop_grace_period: 5s
+    devices: ["/dev/net/tun"]
+    volumes:
+      - ./helpers:/lab:ro
+      - ../target/${LAB_WORK_SUBDIR:-lab-work}/lab:/lab-secrets
+      - ../target:/latchet-target:ro
+      - ../packaging:/latchet-packaging:ro
+    networks:
+      wan:
+        ipv4_address: ${LAB_NET_WAN:-172.30.0}.40
+networks:
+  wan:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_WAN:-172.30.0}.0/24
+  lan_a:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_A:-172.31.0}.0/24
+  lan_b:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_B:-172.32.0}.0/24
+  lan_c:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_C:-172.33.0}.0/24
+  lan_d:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_D:-172.34.0}.0/24
+  lan_e:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_E:-172.35.0}.0/24
+  lan_f:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_F:-172.36.0}.0/24
+  wan6:
+    enable_ipv4: false
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: ${LAB_NET6_WAN:-fd00:40}::/64
+  lan_g:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_G:-172.37.0}.0/24
+  lan_h:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_H:-172.38.0}.0/24
+  lan_v6:
+    enable_ipv4: false
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: ${LAB_NET6_LAN_V6:-fd00:41}::/64
+  lan_ds:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_DS:-172.41.0}.0/24
+        - subnet: ${LAB_NET6_LAN_DS:-fd00:42}::/64
+  lan_i:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_I:-172.42.0}.0/24
+  lan_j:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_J:-172.43.0}.0/24
+  lan_k:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_K:-172.44.0}.0/24
+  lan_l:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_L:-172.45.0}.0/24
+  lan_m:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_M:-172.46.0}.0/24
+  lan_n:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_N:-172.47.0}.0/24
+  mid_n:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_MID_N:-172.48.0}.0/24
+  lan_o:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_O:-172.49.0}.0/24
+  mid_o:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_MID_O:-172.50.0}.0/24
+  lan_p:
+    ipam:
+      config:
+        - subnet: ${LAB_NET_LAN_P:-172.51.0}.0/24

@@ -1,0 +1,75 @@
+# Isolated topology for the long-running load test.
+#
+# Compose project: latchet-lab-soak
+# Image:           latchet-lab:local (the same test image as the lab)
+# Host ports:      none
+# Data directory:  none (the server state lives in the container)
+#
+# The two soak nodes are on separate networks with no route between them, so the
+# only way one can reach the other is through the relay and the only way to the
+# control plane is its own network. That keeps the fixture independent of the
+# shared lab topology (without NAT routers, NET_ADMIN, or TUN) and forces the
+# relayed path for every byte of traffic.
+name: latchet-lab-soak
+
+services:
+  server:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: latchet-lab-soak-server
+    command: ["sleep", "infinity"]
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../helpers:/lab:ro
+    networks:
+      side_a:
+        ipv4_address: 10.90.1.10
+      side_b:
+        ipv4_address: 10.90.2.10
+
+  relay:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: latchet-lab-soak-relay
+    command: ["sleep", "infinity"]
+    volumes:
+      - ../../target:/latchet-target:ro
+    networks:
+      side_a:
+        ipv4_address: 10.90.1.11
+      side_b:
+        ipv4_address: 10.90.2.11
+
+  listener:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: latchet-lab-soak-listener
+    command: ["sleep", "infinity"]
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../helpers:/lab:ro
+      - ../../target/lab-work/soak:/soak-secrets
+    networks:
+      side_a:
+        ipv4_address: 10.90.1.20
+
+  dialer:
+    image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
+    container_name: latchet-lab-soak-dialer
+    command: ["sleep", "infinity"]
+    volumes:
+      - ../../target:/latchet-target:ro
+      - ../helpers:/lab:ro
+      - ../../target/lab-work/soak:/soak-secrets
+    networks:
+      side_b:
+        ipv4_address: 10.90.2.20
+
+networks:
+  side_a:
+    name: latchet-lab-soak-a
+    ipam:
+      config:
+        - subnet: 10.90.1.0/24
+  side_b:
+    name: latchet-lab-soak-b
+    ipam:
+      config:
+        - subnet: 10.90.2.0/24
