@@ -131,19 +131,21 @@ fn namespaces(domains: &Domains) -> Vec<String> {
     out
 }
 
-/// The first lines of every script: stop at the first error, report it on
-/// standard error with a failing exit code, and load the DnsClient module from
-/// System32 by its full path.
-fn preamble() -> String {
+/// Joins the steps into the one line PowerShell is given.
+///
+/// PowerShell reads standard input one line at a time and runs each line on its
+/// own: an error does not stop the lines after it, and a block that spans lines
+/// is not run at all. So the script is a single line, a `try` around all steps
+/// that stops at the first error, reports it on standard error and exits with a
+/// failing code. The DnsClient module is loaded from System32 by its full path
+/// first.
+fn script_line(steps: &[String]) -> String {
     format!(
-        "$ErrorActionPreference = 'Stop'\ntry {{\nImport-Module -Name {}\n",
-        quote(&module_path())
+        "try {{ $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Import-Module -Name {}; {} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}; exit 0\n",
+        quote(&module_path()),
+        steps.join("; ")
     )
 }
-
-/// The last lines of every script.
-const POSTAMBLE: &str =
-    "} catch {\n[Console]::Error.WriteLine($_.Exception.Message)\nexit 1\n}\nexit 0\n";
 
 /// The DnsClient module in the system directory.
 fn module_path() -> String {
@@ -155,7 +157,7 @@ fn module_path() -> String {
 
 fn remove_rules() -> String {
     format!(
-        "Get-DnsClientNrptRule | Where-Object Comment -eq {} | Remove-DnsClientNrptRule -Force\n",
+        "Get-DnsClientNrptRule | Where-Object Comment -eq {} | Remove-DnsClientNrptRule -Force",
         quote(RULE_COMMENT)
     )
 }
@@ -165,13 +167,12 @@ fn remove_rules() -> String {
 /// The adapter does not register its address in DNS: the overlay address means
 /// nothing to the name servers of the other networks.
 pub fn write_script(device: &str, resolver: Ipv4Addr, domains: &Domains) -> String {
-    let mut script = preamble();
-    script.push_str(&remove_rules());
+    let mut steps = vec![remove_rules()];
     let names = namespaces(domains);
     if !names.is_empty() {
         let list: Vec<String> = names.iter().map(|name| quote(name)).collect();
-        script.push_str(&format!(
-            "Add-DnsClientNrptRule -Namespace @({}) -NameServers {} -Comment {}\n",
+        steps.push(format!(
+            "Add-DnsClientNrptRule -Namespace @({}) -NameServers {} -Comment {}",
             list.join(","),
             quote(&resolver.to_string()),
             quote(RULE_COMMENT)
@@ -181,36 +182,33 @@ pub fn write_script(device: &str, resolver: Ipv4Addr, domains: &Domains) -> Stri
         .search
         .iter()
         .find(|domain| crate::tun::valid_host_name(domain));
-    match suffix {
-        Some(suffix) => script.push_str(&format!(
-            "Set-DnsClient -InterfaceAlias {} -ConnectionSpecificSuffix {} -RegisterThisConnectionsAddress $false\n",
+    steps.push(match suffix {
+        Some(suffix) => format!(
+            "Set-DnsClient -InterfaceAlias {} -ConnectionSpecificSuffix {} -RegisterThisConnectionsAddress $false",
             quote(device),
             quote(suffix)
-        )),
-        None => script.push_str(&format!(
-            "Set-DnsClient -InterfaceAlias {} -ResetConnectionSpecificSuffix -RegisterThisConnectionsAddress $false\n",
+        ),
+        None => format!(
+            "Set-DnsClient -InterfaceAlias {} -ResetConnectionSpecificSuffix -RegisterThisConnectionsAddress $false",
             quote(device)
-        )),
-    }
-    script.push_str("Clear-DnsClientCache\n");
-    script.push_str(POSTAMBLE);
-    script
+        ),
+    });
+    steps.push(String::from("Clear-DnsClientCache"));
+    script_line(&steps)
 }
 
 /// The script that removes the rules and, for a running adapter, its suffix.
 pub fn remove_script(device: Option<&str>) -> String {
-    let mut script = preamble();
-    script.push_str(&remove_rules());
+    let mut steps = vec![remove_rules()];
     if let Some(device) = device {
         // The adapter may already be gone, and with it the suffix.
-        script.push_str(&format!(
-            "Set-DnsClient -InterfaceAlias {} -ResetConnectionSpecificSuffix -ErrorAction SilentlyContinue\n",
+        steps.push(format!(
+            "Set-DnsClient -InterfaceAlias {} -ResetConnectionSpecificSuffix -ErrorAction SilentlyContinue",
             quote(device)
         ));
     }
-    script.push_str("Clear-DnsClientCache\n");
-    script.push_str(POSTAMBLE);
-    script
+    steps.push(String::from("Clear-DnsClientCache"));
+    script_line(&steps)
 }
 
 /// The PowerShell arguments that read the script from standard input.
@@ -388,6 +386,17 @@ mod tests {
         assert_eq!(name, "PSModulePath");
         assert!(value.ends_with(r"WindowsPowerShell\v1.0\Modules"));
         assert!(!value.contains(';'));
+    }
+
+    #[test]
+    fn every_script_is_one_line_because_powershell_runs_standard_input_line_by_line() {
+        let write = write_script("latchet0", Ipv4Addr::new(100, 127, 255, 53), &domains());
+        let remove = remove_script(Some("latchet0"));
+        for script in [write, remove, remove_script(None)] {
+            assert_eq!(script.matches('\n').count(), 1, "{script}");
+            assert!(script.ends_with("exit 0\n"));
+            assert!(script.starts_with("try { $ErrorActionPreference = 'Stop';"));
+        }
     }
 
     #[test]
