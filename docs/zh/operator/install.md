@@ -1,4 +1,4 @@
-<!-- source-sha256: 5ac6b6327acd326aad7e7f8e448360532641108d6eac97522dc323c9255d2911 -->
+<!-- source-sha256: 173373c38fc094b9e5c07eff8671c6dbed25a7bfc0ba36dbccb08f48892b089b -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -70,7 +70,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 ## Windows
 
-在 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名。Windows 会弹出一次管理员授权，选「是」即可，安装会在新窗口里继续，按回车后窗口才关闭。不带密钥的话，和 Linux 上一样，脚本会打印一个链接和一个验证码，等你在浏览器里确认：
+在 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名。Windows 会弹出一次管理员授权，选「是」，安装会在新窗口里继续，按回车后窗口才关闭。不带密钥的话，和 Linux 上一样，脚本会打印一个链接和一个验证码，等你在浏览器里确认：
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
@@ -81,6 +81,8 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
 ```
+
+安装脚本需要向 Windows 申请管理员权限时，会把加入密钥放在新建文件夹 `%TEMP%\latchet-<随机串>` 里一个名为 `key` 的文件中，交给管理员窗口；只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时整个文件夹也会删除。如果安装脚本在中途被强行结束，这个文件夹可能残留，里面还有密钥；请手动删除，账户有其他人共用的话，再撤销这把密钥。
 
 安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。`latchet status`、`latchet expose`、`latchet ping`、`latchet down --logout` 都要在管理员 PowerShell 里运行。
 

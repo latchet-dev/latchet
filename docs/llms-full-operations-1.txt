@@ -1454,8 +1454,9 @@ Programs that use the SDK need none of these.
 
 In PowerShell 5.1 or later; add `-Name NAME` to set the node name. Windows
 shows one administrator prompt; choose Yes, and the installer continues in a
-new window that stays open until you press Enter. Without a key the installer prints a link and a code, as on Linux, and
-waits until you confirm in the browser:
+new window that stays open until you press Enter. Without a key the installer
+prints a link and a code, as on Linux, and waits until you confirm in the
+browser:
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
@@ -1466,6 +1467,14 @@ For an unattended install, pass a join key:
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
 ```
+
+When the installer has to ask Windows for administrator rights, it hands a join
+key to the administrator window through a file named `key` in a new folder
+`%TEMP%\latchet-<random>`, readable only by you and by administrators. The
+window deletes the file as soon as it has read it, and the folder is removed
+when the installer ends. If the installer is killed in between, that folder can
+stay behind with the key in it; delete it, and revoke the key if others share
+the account.
 
 The installer places files under `%ProgramFiles%\Latchet` and registers a
 `Latchet` scheduled task running as SYSTEM at boot. Run `latchet status`,

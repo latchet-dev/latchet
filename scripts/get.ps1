@@ -69,6 +69,13 @@ function Start-LatchetElevated {
     Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Verb RunAs -Wait -PassThru
 }
 
+# A value as a single-quoted PowerShell literal. The language's own escaping
+# also covers the curly quotes, which PowerShell reads as quotes too.
+function ConvertTo-LatchetLiteral {
+    param([string]$Value)
+    "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
+}
+
 # Runs this installer again in a window with administrator rights and returns
 # its exit code. The administrator copy is this very text, not a new download:
 # a second download could be a different release or come from another server,
@@ -104,9 +111,18 @@ function Invoke-LatchetElevated {
             if ($name -eq 'Key') { continue }
             $value = $Bound[$name]
             if ($value -is [Management.Automation.SwitchParameter]) { if ($value.IsPresent) { "'$name'=`$true" } }
-            else { "'$name'='" + ([string]$value).Replace("'", "''") + "'" }
+            else { "'$name'=" + (ConvertTo-LatchetLiteral ([string]$value)) }
         }
         $table = '@{' + (@($pairs) -join ';') + '}'
+        # The window does not get this session's environment either. These are
+        # the settings the installer reads from it besides the key.
+        $settings = foreach ($name in 'LATCHET_VERSION', 'LATCHET_DOWNLOAD_BASE', 'LATCHET_LOGIN_SERVER') {
+            $value = [Environment]::GetEnvironmentVariable($name)
+            if ($value) { '    $env:' + $name + ' = ' + (ConvertTo-LatchetLiteral $value) }
+        }
+        $settingLines = @($settings) -join "`n"
+        $fileLiteral = ConvertTo-LatchetLiteral $file
+        $keyLiteral = ConvertTo-LatchetLiteral $keyFile
         # The window checks the file against the hash it was started with, then
         # runs the text it just checked, so a change to the file in between does
         # not run. It reads the key file and deletes it at once, and hands the
@@ -116,16 +132,17 @@ function Invoke-LatchetElevated {
 `$ErrorActionPreference = 'Stop'
 `$exit = 1
 try {
-    `$bytes = [IO.File]::ReadAllBytes('$($file.Replace("'", "''"))')
+    `$bytes = [IO.File]::ReadAllBytes($fileLiteral)
     if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash(`$bytes)).Replace('-', '') -ne '$hash') {
         throw 'The installer file changed before it could run. Nothing was installed.'
     }
     `$global:LatchetFailed = `$false
     `$global:LatchetElevated = `$true
+$settingLines
     `$options = $table
-    if (Test-Path -LiteralPath '$($keyFile.Replace("'", "''"))') {
-        `$options['Key'] = [IO.File]::ReadAllText('$($keyFile.Replace("'", "''"))')
-        Remove-Item -LiteralPath '$($keyFile.Replace("'", "''"))' -Force
+    if (Test-Path -LiteralPath $keyLiteral) {
+        `$options['Key'] = [IO.File]::ReadAllText($keyLiteral)
+        Remove-Item -LiteralPath $keyLiteral -Force
     }
     & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(`$bytes))) @options
     `$exit = if (`$global:LatchetFailed) { 1 } else { 0 }
