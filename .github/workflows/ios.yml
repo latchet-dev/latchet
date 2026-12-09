@@ -1,13 +1,11 @@
-# Apple platforms on the self-hosted Mac: the iOS cross-builds, the XCFramework,
+# Apple platforms: the iOS cross-builds, the XCFramework,
 # and the Swift tests on macOS and in the iOS simulator against a real control
-# plane, relay and Rust echo node running on this Mac's loopback.
+# plane, relay and Rust echo node running on the runner's loopback.
 #
-# Everything a job installs or builds stays under the runner directory (see
+# The jobs run on GitHub-hosted Apple silicon runners (macos-15, arm64). What a
+# job installs or builds stays under the runner's tool cache (see
 # scripts/apple-toolchain.sh); the simulator device a job creates is deleted at
 # its end, also when it fails.
-# The jobs run on a self-hosted Mac. A public repository must not let a pull
-# request run code there, so this workflow only starts by hand and every job
-# waits for approval in the self-hosted-mac environment.
 name: iOS
 
 on:
@@ -37,8 +35,7 @@ jobs:
   cross-build:
     name: iOS device and simulator builds
     if: ${{ !inputs.lifecycle }}
-    runs-on: [self-hosted, latchet-mac]
-    environment: self-hosted-mac
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain and the Apple targets
@@ -56,8 +53,7 @@ jobs:
 
   xcframework:
     name: XCFramework (device, simulator, macOS)
-    runs-on: [self-hosted, latchet-mac]
-    environment: self-hosted-mac
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain and the Apple targets
@@ -81,8 +77,7 @@ jobs:
     name: Swift tests on macOS
     needs: xcframework
     if: ${{ !inputs.lifecycle }}
-    runs-on: [self-hosted, latchet-mac]
-    environment: self-hosted-mac
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain and the Apple targets
@@ -113,8 +108,7 @@ jobs:
     name: Swift tests in the iOS simulator
     needs: xcframework
     if: ${{ !inputs.lifecycle }}
-    runs-on: [self-hosted, latchet-mac]
-    environment: self-hosted-mac
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain and the Apple targets
@@ -144,7 +138,7 @@ jobs:
         run: scripts/apple-network.sh start "$RUNNER_TEMP/network"
       - name: Tests in the simulator
         working-directory: bindings/swift
-        # The simulator shares the Mac's loopback; xcodebuild hands the
+        # The simulator shares the runner's loopback; xcodebuild hands the
         # TEST_RUNNER_ variables to the test process without the prefix.
         run: |
           for name in LATCHET_LAB LATCHET_JOIN LATCHET_ECHO_TARGET LATCHET_ECHO_PORT LATCHET_HTTP_PORT \
@@ -169,8 +163,7 @@ jobs:
     name: iOS simulator power, recovery, and UIKit lifecycle
     needs: xcframework
     if: ${{ inputs.lifecycle }}
-    runs-on: [self-hosted, latchet-mac]
-    environment: self-hosted-mac
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
