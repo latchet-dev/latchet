@@ -1,4 +1,4 @@
-<!-- source-sha256: 42eac060f55501f588a4371fdca28aaf44f604bd12704ae6103c38bf8d1151c5 -->
+<!-- source-sha256: 77614527743ce2e546946634a3e5f4ca0844dd2ec9de1b7d81ead46c574763f8 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
