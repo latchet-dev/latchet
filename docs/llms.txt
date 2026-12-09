@@ -10,7 +10,7 @@ Measured SDK footprint on `v0.1.0` (minimal host integration delta): Rust adds 6
 
 - [Add Latchet to a project](AGENT.md): The short page for a coding agent without skill support: the rules, the five commands that matter and an index of the reference pages.
 - [Latchet agent skill](skill/SKILL.md): The integration workflow as an Agent Skill, with references and tools.
-- [Run a private network on one machine](quickstart.md): Start a local control server, join two nodes and reach a published service.
+- [Quick start](quickstart.md): Join two Python processes to a hosted network and reach one from the other; the self-hosted server walkthrough follows.
 
 ## Reference
 
