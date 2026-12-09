@@ -99,6 +99,24 @@ if ($IsWindows -eq $false) {
     $stillFails = Get-LatchetSignatureResult -SshKeygen $readable -Signers 'id namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAA' -Sums $sums -Signature $sig -Folder $sigDir
     if ($stillFails -eq 'mismatch') { Write-Output 'PASS the words "unknown key type" in the output do not skip the check' } else { Write-Output "FAIL output decides: $stillFails"; $failures++ }
 }
+# The startup script keeps daemon.log under a size limit and waits longer
+# between starts while the node keeps failing fast.
+$launcherStart = $text.IndexOf('# Keeps daemon.log under 1 MiB')
+$launcherEnd = $text.IndexOf("Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue`nswitch")
+if ($launcherStart -lt 0 -or $launcherEnd -le $launcherStart) { throw 'get.ps1 no longer has the startup script functions this test reads.' }
+. ([scriptblock]::Create($text.Substring($launcherStart, $launcherEnd - $launcherStart)))
+$delay = 2
+$steps = foreach ($i in 1..8) { $delay = Get-LatchetRestartDelay -Previous $delay -RanSeconds 1; $delay }
+if (($steps -join ',') -eq '4,8,16,32,60,60,60,60') { Write-Output 'PASS the wait doubles up to 60 seconds' } else { Write-Output "FAIL backoff steps: $($steps -join ',')"; $failures++ }
+if ((Get-LatchetRestartDelay -Previous 60 -RanSeconds 61) -eq 2) { Write-Output 'PASS the wait resets after a stable run' } else { Write-Output 'FAIL no reset after a stable run'; $failures++ }
+$daemonLog = Join-Path $root 'daemon.log'
+[IO.File]::WriteAllText($daemonLog, 'x' * 1000)
+Limit-LatchetLog $daemonLog
+if ((Test-Path -LiteralPath $daemonLog) -and -not (Test-Path -LiteralPath "$daemonLog.1")) { Write-Output 'PASS a small log is kept' } else { Write-Output 'FAIL a small log was rotated'; $failures++ }
+[IO.File]::WriteAllText($daemonLog, 'big' * 400000)
+Limit-LatchetLog $daemonLog
+if (-not (Test-Path -LiteralPath $daemonLog) -and (Get-Item -LiteralPath "$daemonLog.1").Length -gt 1MB) { Write-Output 'PASS a log over 1 MiB moves to daemon.log.1' } else { Write-Output 'FAIL the big log was not rotated'; $failures++ }
+if ($text -match '2>&1 \| ForEach-Object \{\s+Add-Content -LiteralPath \$logFile') { Write-Output 'PASS stderr goes to the log, appended' } else { Write-Output 'FAIL the startup script does not append stderr to the log'; $failures++ }
 # Under `irm | iex` the installer cannot read its own text; it says so instead
 # of copying the person's command line into the administrator window.
 $assertStart = $text.IndexOf('function Assert-LatchetSelfText')
