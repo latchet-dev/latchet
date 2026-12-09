@@ -468,6 +468,7 @@ $exe = Join-Path $PSScriptRoot 'latchet.exe'
 $state = Join-Path $PSScriptRoot 'state'
 $joinFile = Join-Path $PSScriptRoot 'join.env'
 $logFile = Join-Path $PSScriptRoot 'daemon.log'
+$firstStartFile = Join-Path $PSScriptRoot 'first-start'
 # Keeps daemon.log under 1 MiB by moving the full file to daemon.log.1.
 function Limit-LatchetLog {
     param([string]$Path)
@@ -489,10 +490,13 @@ switch ($Operation) {
         # Scheduler's own restart setting only covers a task that could not be
         # launched. The wait starts at 2 seconds and doubles while it keeps
         # failing fast, up to 60 seconds. 0 is a stop, 78 a failure that starting
-        # again cannot fix, and a failure within ten seconds of the first start
-        # is reported, not retried.
+        # again cannot fix. The installer leaves the first-start file before it
+        # starts the task; with it, a failure within ten seconds is reported, not
+        # retried. A start at boot has no such file and retries, because the
+        # network may not be up yet.
         $delay = 2
-        $first = $true
+        $first = Test-Path -LiteralPath $firstStartFile -PathType Leaf
+        Remove-Item -LiteralPath $firstStartFile -ErrorAction SilentlyContinue
         while ($true) {
             $ErrorActionPreference = 'Stop'
             # --json puts errors on stdout. Both streams are appended to
@@ -762,6 +766,7 @@ try {
             [IO.File]::WriteAllText($joinFile, $join)
         }
         Remove-Item -LiteralPath (Join-Path $installDir 'daemon.log'), (Join-Path $installDir 'daemon.log.1') -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText((Join-Path $installDir 'first-start'), '')
         Start-ScheduledTask -TaskName $taskName -TaskPath '\'
         $status = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Status -ResultPath $resultPath
         if (-not $status.configured) {

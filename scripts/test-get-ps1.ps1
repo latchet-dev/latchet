@@ -117,6 +117,8 @@ if ((Test-Path -LiteralPath $daemonLog) -and -not (Test-Path -LiteralPath "$daem
 Limit-LatchetLog $daemonLog
 if (-not (Test-Path -LiteralPath $daemonLog) -and (Get-Item -LiteralPath "$daemonLog.1").Length -gt 1MB) { Write-Output 'PASS a log over 1 MiB moves to daemon.log.1' } else { Write-Output 'FAIL the big log was not rotated'; $failures++ }
 if ($text -match '2>&1 \| ForEach-Object \{\s+Add-Content -LiteralPath \$logFile') { Write-Output 'PASS stderr goes to the log, appended' } else { Write-Output 'FAIL the startup script does not append stderr to the log'; $failures++ }
+# Only a start the installer asked for fails fast; a start at boot retries.
+if ($text -match 'Test-Path -LiteralPath \$firstStartFile' -and $text -match "WriteAllText\(\(Join-Path .installDir 'first-start'\)" -and $text -notmatch '\$first = \$true') { Write-Output 'PASS only a start with the first-start file fails fast' } else { Write-Output 'FAIL the fast failure is not tied to the first-start file'; $failures++ }
 # The installer's own text comes from the root of the syntax tree, so it is
 # whole under a file, a script block and `irm | iex`.
 $selfStart = $text.IndexOf('function Get-LatchetSelfText')
