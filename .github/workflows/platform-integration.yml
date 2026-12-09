@@ -224,3 +224,108 @@ jobs:
       - name: Fail when the unit tests failed
         if: always() && steps.tests.outcome == 'failure'
         run: exit 1
+
+  macos-tun:
+    name: macOS TUN mode, single-label node names
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Build the CLI and the control server
+        run: cargo build --locked -p latchet-cli -p latchet-server
+
+      # The hosted runner has passwordless sudo, which TUN mode needs. One node
+      # (db) publishes a web service; the other runs with --tun --dns and
+      # reaches it by the bare name db. After the daemon stops, neither the
+      # resolver file nor any search domain may remain.
+      - name: A bare node name resolves, connects and is cleaned up
+        run: |
+          set -euo pipefail
+          BIN="$PWD/target/debug"
+          D="$RUNNER_TEMP/tun"
+          mkdir -p "$D"
+          dump() {
+            for f in "$D"/*.log; do echo "== $f"; tail -n 80 "$f" || true; done
+            ls -l /etc/resolver 2>&1 || true
+            scutil --dns | head -60 || true
+          }
+          trap 'status=$?; [ $status -eq 0 ] || dump; sudo pkill -f "$BIN/latchet" || true; exit $status' EXIT
+
+          "$BIN/latchet-server" --json --data "$D/server" init \
+              --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
+              > "$D/network.json"
+          LATCHET_JOIN="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_token"])' "$D/network.json")"
+          export LATCHET_JOIN
+          "$BIN/latchet-server" --data "$D/server" run > "$D/server.log" 2>&1 &
+
+          "$BIN/latchet" up --state-dir "$D/db" --name db > "$D/db.log" 2>&1 &
+          sudo -E "$BIN/latchet" up --tun --dns --state-dir "$D/client" --name client > "$D/client.log" 2>&1 &
+          for node in db client; do
+            ok=0
+            for _ in $(seq 1 120); do
+              if sudo "$BIN/latchet" status --json --state-dir "$D/$node" 2>/dev/null | grep -q '"registered"'; then
+                ok=1; break
+              fi
+              sleep 0.5
+            done
+            [ "$ok" = 1 ] || { echo "::error::$node did not register within 60 s"; exit 1; }
+          done
+
+          echo 'hello from db' > "$D/index.html"
+          (cd "$D" && python3 -m http.server 18080 --bind 127.0.0.1 > "$D/web.log" 2>&1 &)
+          for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18080/ >/dev/null 2>&1 && break; sleep 0.2; done
+          "$BIN/latchet" expose add 18080 --target 127.0.0.1:18080 --state-dir "$D/db"
+
+          # The resolver file appears once the daemon has its map.
+          FILE=""
+          for _ in $(seq 1 60); do
+            FILE="$(grep -l '^# latchet:' /etc/resolver/* 2>/dev/null | head -n 1 || true)"
+            [ -n "$FILE" ] && break
+            sleep 0.5
+          done
+          [ -n "$FILE" ] || { echo "::error::no resolver file was written"; exit 1; }
+          SUFFIX="$(basename "$FILE")"
+          cat "$FILE"
+          grep -q "^search $SUFFIX\$" "$FILE" || { echo "::error::the resolver file has no search line"; exit 1; }
+
+          # Bare name and full name through the system resolver.
+          ADDR=""
+          for _ in $(seq 1 30); do
+            dscacheutil -flushcache || true
+            ADDR="$(dscacheutil -q host -a name db | awk '/^ip_address:/ {print $2; exit}')"
+            [ -n "$ADDR" ] && break
+            sleep 1
+          done
+          [ -n "$ADDR" ] || { echo "::error::db did not resolve"; exit 1; }
+          FULL="$(dscacheutil -q host -a name "db.$SUFFIX" | awk '/^ip_address:/ {print $2; exit}')"
+          [ "$ADDR" = "$FULL" ] || { echo "::error::db gave $ADDR but db.$SUFFIX gave $FULL"; exit 1; }
+          echo "db -> $ADDR"
+          ping -c 2 -t 5 db
+          reply="$(curl -fsS --max-time 20 http://db:18080/)"
+          [ "$reply" = "hello from db" ] || { echo "::error::unexpected reply: $reply"; exit 1; }
+          echo "reply through the bare name: $reply"
+
+          # Stopping removes everything.
+          sudo "$BIN/latchet" down --state-dir "$D/client"
+          "$BIN/latchet" down --state-dir "$D/db"
+          for _ in $(seq 1 30); do
+            [ -e "$FILE" ] || break
+            sleep 0.5
+          done
+          if grep -ls '^# latchet:' /etc/resolver/* 2>/dev/null; then
+            echo "::error::a resolver file is left"; exit 1
+          fi
+          dscacheutil -flushcache || true
+          if scutil --dns | grep -q "$SUFFIX"; then
+            scutil --dns | grep -n "$SUFFIX"
+            echo "::error::the suffix is still in the resolver configuration"; exit 1
+          fi
+          if dscacheutil -q host -a name db | grep -q '^ip_address:'; then
+            echo "::error::db still resolves after the daemon stopped"; exit 1
+          fi
+          echo "resolver configuration is clean"
