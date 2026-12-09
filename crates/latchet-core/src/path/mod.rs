@@ -2084,6 +2084,12 @@ impl PathLayer {
     fn collect_candidates(&self) -> (Vec<Endpoint>, Vec<EndpointAddr>, HashSet<Ipv6Addr>) {
         let port = self.udp.local_addr().map(|addr| addr.port()).unwrap_or(0);
         let v6_flags = crate::sys::ipv6_address_flags();
+        let overlay = self
+            .netmap
+            .read()
+            .expect("netmap")
+            .as_ref()
+            .map(|map| (map.self_node.ip, map.self_node.ip6));
         let host_ips: Vec<IpAddr> = if_addrs::get_if_addrs()
             .map(|interfaces| {
                 interfaces
@@ -2092,6 +2098,7 @@ impl PathLayer {
                         if_addrs::IfAddr::V4(v4) => IpAddr::V4(v4.ip),
                         if_addrs::IfAddr::V6(v6) => IpAddr::V6(v6.ip),
                     })
+                    .filter(|ip| !is_own_overlay(*ip, overlay))
                     .collect()
             })
             .unwrap_or_default();
@@ -2438,6 +2445,19 @@ fn udp_error(error: latchet_sys::UdpError) -> io::Error {
     }
 }
 
+/// True for this node's own overlay address (the TUN adapter's).
+///
+/// A probe sent to it by a peer would enter that peer's own adapter and travel
+/// the overlay as an application datagram instead of reaching the path socket,
+/// so it can never be a direct path and only shows up as a refused UDP stream.
+fn is_own_overlay(ip: IpAddr, overlay: Option<(Ipv4Addr, Option<Ipv6Addr>)>) -> bool {
+    match (ip, overlay) {
+        (IpAddr::V4(v4), Some((own, _))) => v4 == own,
+        (IpAddr::V6(v6), Some((_, Some(own)))) => v6 == own,
+        _ => false,
+    }
+}
+
 fn build_local_candidates(
     host_ips: impl IntoIterator<Item = IpAddr>,
     port: u16,
@@ -2701,6 +2721,26 @@ mod tests {
     use std::collections::VecDeque;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
+
+    #[test]
+    fn own_overlay_addresses_are_not_host_candidates() {
+        let own_v4: Ipv4Addr = "100.114.240.2".parse().unwrap();
+        let own_v6: std::net::Ipv6Addr = "fdaa:b2e9:7684:358e::1".parse().unwrap();
+        let overlay = Some((own_v4, Some(own_v6)));
+        let lan: IpAddr = "172.18.0.7".parse().unwrap();
+        let other_overlay: IpAddr = "100.114.240.3".parse().unwrap();
+        assert!(super::is_own_overlay(IpAddr::V4(own_v4), overlay));
+        assert!(super::is_own_overlay(IpAddr::V6(own_v6), overlay));
+        assert!(!super::is_own_overlay(lan, overlay));
+        assert!(!super::is_own_overlay(other_overlay, overlay));
+        // Without a map every address stays a candidate.
+        assert!(!super::is_own_overlay(IpAddr::V4(own_v4), None));
+        // A node without an IPv6 overlay address keeps its IPv6 hosts.
+        assert!(!super::is_own_overlay(
+            IpAddr::V6(own_v6),
+            Some((own_v4, None))
+        ));
+    }
 
     use crate::server_key::ServerKeyTrust;
     use crate::tls::Identity;
