@@ -91,7 +91,7 @@ jobs:
           # Cargo prints the native library list only when it compiles the crate, and the
           # previous step already did; clean it so this compile is not skipped as fresh.
           cargo clean --release --target x86_64-pc-windows-msvc -p latchet-ffi
-          $output = cargo rustc --release --target x86_64-pc-windows-msvc -p latchet-ffi -- --print native-static-libs 2>&1
+          $output = cargo rustc --release --lib --target x86_64-pc-windows-msvc -p latchet-ffi -- --print native-static-libs 2>&1
           $line = $output | Select-String "native-static-libs:" | Select-Object -First 1
           if (-not $line) { $output | Out-String | Write-Host; throw 'cargo did not report native-static-libs' }
           $line.ToString() | Out-File -Encoding ascii native-libs.txt
