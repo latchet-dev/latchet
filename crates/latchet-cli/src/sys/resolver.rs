@@ -700,9 +700,14 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("corp.example")).expect("file");
         assert_eq!(
             text,
+            format!("{RESOLVER_FILE_MARK}\nnameserver 100.127.255.53\nsearch corp.example\n")
+        );
+        // Only the search domain carries a `search` line.
+        let other = std::fs::read_to_string(dir.join("db.example.org")).expect("file");
+        assert_eq!(
+            other,
             format!("{RESOLVER_FILE_MARK}\nnameserver 100.127.255.53\n")
         );
-        assert!(dir.join("db.example.org").is_file());
         assert!(!files
             .write(answerer, &routed(&["corp.example", "db.example.org"]))
             .expect("rewrite"));
