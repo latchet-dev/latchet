@@ -311,7 +311,7 @@ function Invoke-LatchetSshKeygen {
 
 # Checks SHA256SUMS against its signature: 'verified', 'mismatch', or
 # 'unsupported' when this ssh-keygen cannot read the release keys. OpenSSH
-# older than 8.2 (the one in Windows 10 is 8.1) does not know ED25519-SK keys.
+# older than 8.2 (a fresh Windows 10 has 8.1) does not know ED25519-SK keys.
 # Whether it can is decided only from the keys this installer carries and the
 # local tool, never from the downloaded signature, which an attacker controls:
 # a forged one could otherwise name an unknown key type and ask for the check
