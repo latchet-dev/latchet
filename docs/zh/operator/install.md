@@ -1,4 +1,4 @@
-<!-- source-sha256: 5ac6b6327acd326aad7e7f8e448360532641108d6eac97522dc323c9255d2911 -->
+<!-- source-sha256: c006c912f3f658b4d744b0a19685f0380f38568411424c5beedf6f0bfb3c7ffc -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -70,7 +70,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 ## Windows
 
-在管理员权限的 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名。不带密钥的话，和 Linux 上一样，脚本会打印一个链接和一个验证码，等你在浏览器里确认：
+在 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名。Windows 会弹出一次管理员授权，选「是」，安装会在新窗口里继续，按回车后窗口才关闭。不带密钥的话，和 Linux 上一样，脚本会打印一个链接和一个验证码，等你在浏览器里确认：
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
@@ -82,13 +82,15 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
 ```
 
+安装脚本需要向 Windows 申请管理员权限时，会把加入密钥放在新建文件夹 `%TEMP%\latchet-<随机串>` 里一个名为 `key` 的文件中，交给管理员窗口；只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时整个文件夹也会删除。如果安装脚本在中途被强行结束，这个文件夹可能残留，里面还有密钥；请手动删除，账户有其他人共用的话，再撤销这把密钥。
+
 安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。`latchet status`、`latchet expose`、`latchet ping`、`latchet down --logout` 都要在管理员 PowerShell 里运行。
 
 加 `-User` 可以不要管理员权限，装到 `%LOCALAPPDATA%\Latchet`；加 `-Ephemeral` 启动只留在内存里的临时节点。CI 里可以设置 `LATCHET_JOIN`，不写 `-Key`。
 
 加 `-LocalProxy` 会同时打开本机的 HTTP 代理。装完后运行 `latchet local-proxy --env | Invoke-Expression`，当前 PowerShell 就会走这个代理。安装脚本最后会打印带状态目录的完整命令。
 
-加 `-Tun` 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping NAME`。TUN 需要管理员权限，所以 `-Tun` 不能和 `-User`、`-Ephemeral` 一起用。安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
+加 `-Tun` 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping NAME`。TUN 需要管理员权限，所以 `-Tun` 安装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。授权时选「否」就什么都不装；想不装网卡，改用 `-User -LocalProxy`。安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
 
 ## Docker
 
@@ -145,7 +147,7 @@ docker run -d --name latchet-tun -e LATCHET_JOIN \
 
 ## 校验下载包
 
-安装脚本解压前会校验 SHA-256。`PATH` 里有 `ssh-keygen`（OpenSSH 8.2 或更新）的话，还会用内置的发布公钥验 `SHA256SUMS.sig`；没有的话，安装脚本会明说，只校验 SHA-256。手动校验见[校验发布包](../verify.md)。
+安装脚本解压前会校验 SHA-256。`PATH` 里有 `ssh-keygen`（OpenSSH 8.2 或更新）的话，还会用内置的发布公钥验 `SHA256SUMS.sig`；没有，或者 OpenSSH 太旧、读不了发布公钥（Windows 10 自带的是 8.1），安装脚本会明说，只校验 SHA-256。签名对不上仍会中止安装。手动校验见[校验发布包](../verify.md)。
 
 ## 卸载
 
@@ -200,7 +202,7 @@ rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 
 ### Windows
 
-系统安装（管理员 PowerShell）：
+系统安装（在提权的 PowerShell 里）：
 
 ```powershell
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
