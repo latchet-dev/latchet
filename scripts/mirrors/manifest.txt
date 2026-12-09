@@ -1,0 +1,61 @@
+# What scripts/sync-mirrors.sh copies into each mirror repository.
+# Each line is: mirror<TAB>source[<TAB>destination]
+#   a source ending in / takes every tracked file below that directory;
+#   a source starting with - leaves that file out of a directory entry;
+#   without a destination the file keeps its path.
+# Every mirror also gets CONTRIBUTING.md, .gitignore, Makefile and its CI
+# workflow from scripts/mirrors/.
+
+latchet-go	LICENSE-APACHE
+latchet-go	NOTICE
+latchet-go	SECURITY.md
+latchet-go	scripts/lint-public.py
+latchet-go	scripts/lint-public.sh
+latchet-go	scripts/test-lint-public.py
+latchet-docs	LICENSE-APACHE
+latchet-docs	NOTICE
+latchet-docs	SECURITY.md
+latchet-docs	scripts/lint-public.py
+latchet-docs	scripts/lint-public.sh
+latchet-docs	scripts/test-lint-public.py
+latchet-skills	LICENSE-APACHE
+latchet-skills	NOTICE
+latchet-skills	SECURITY.md
+latchet-skills	scripts/lint-public.py
+latchet-skills	scripts/lint-public.sh
+latchet-skills	scripts/test-lint-public.py
+latchet-docs	NAMING.md
+latchet-docs	scripts/mirrors/latchet-docs/README.md.in	README.md
+latchet-docs	docs/
+latchet-docs	site/
+latchet-docs	scripts/test-site.py
+latchet-docs	scripts/site-sync.py
+latchet-docs	scripts/site-postbuild.py
+latchet-docs	scripts/site.sh
+latchet-docs	scripts/check-site-urls.py
+latchet-docs	scripts/check-site-licenses.py
+latchet-skills	scripts/mirrors/latchet-skills/README.md.in	README.md
+latchet-skills	agent-kit/
+latchet-go	bindings/go/	./
+latchet-go	-bindings/go/build.sh
+latchet-go	Cargo.lock	native/Cargo.lock
+latchet-go	Cargo.toml	native/Cargo.toml
+latchet-go	deny.toml	native/deny.toml
+latchet-go	rust-toolchain.toml	native/rust-toolchain.toml
+latchet-go	rustfmt.toml	native/rustfmt.toml
+latchet-go	docs/c-abi.md	native/docs/c-abi.md
+latchet-go	crates/latchet/	native/crates/latchet/
+latchet-go	crates/latchet-audit/	native/crates/latchet-audit/
+latchet-go	crates/latchet-cli/	native/crates/latchet-cli/
+latchet-go	crates/latchet-control/	native/crates/latchet-control/
+latchet-go	crates/latchet-core/	native/crates/latchet-core/
+latchet-go	crates/latchet-ffi/	native/crates/latchet-ffi/
+latchet-go	crates/latchet-policy/	native/crates/latchet-policy/
+latchet-go	crates/latchet-proto/	native/crates/latchet-proto/
+latchet-go	crates/latchet-sys/	native/crates/latchet-sys/
+latchet-go	crates/latchet-tun/	native/crates/latchet-tun/
+latchet-go	-crates/latchet-control/src/netmap/buffers.rs
+latchet-go	-crates/latchet-control/src/netmap/shared.rs
+latchet-go	third_party/	native/third_party/
+latchet-go	crates/latchet-ffi/include/latchet.h	include/latchet.h
+latchet-go	crates/latchet-ffi/include/latchet_packet.h	include/latchet_packet.h

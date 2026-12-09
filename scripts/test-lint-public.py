@@ -122,7 +122,7 @@ class ProseLintTests(unittest.TestCase):
             "name: ci\non:\n  workflow_dispatch:\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
             "    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n"
         )
-        errs_comment = self._run_on_file("scripts/public-workflows/latchet-ci.yml", no_comment)
+        errs_comment = self._run_on_file("scripts/mirrors/latchet-go/ci.yml", no_comment)
         self.assertTrue(any("version comment" in e for e in errs_comment), errs_comment)
 
         pinned = (
