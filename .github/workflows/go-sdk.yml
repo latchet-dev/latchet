@@ -11,20 +11,20 @@ permissions:
 
 jobs:
   linux:
-    name: Linux amd64 and arm64
+    name: Linux amd64, arm64 and riscv64
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
         with:
           components: clippy
-          targets: aarch64-unknown-linux-gnu
+          targets: aarch64-unknown-linux-gnu,riscv64gc-unknown-linux-gnu
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.24"
           cache: false
-      - name: Cross toolchain for the arm64 archive
-        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Cross toolchains for the arm64 and riscv64 archives
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu
       - name: Header is current
         run: scripts/gen-ffi-header.sh --check
       - name: Rust tests and clippy for the ABI
@@ -32,7 +32,7 @@ jobs:
           cargo test -p latchet-ffi
           cargo clippy -p latchet-ffi --all-targets -- -D warnings
       - name: Build the archives
-        run: bindings/go/build.sh --targets "linux/amd64 linux/arm64"
+        run: bindings/go/build.sh --targets "linux/amd64 linux/arm64 linux/riscv64"
       - name: Go vet, staticcheck and the unit tests
         run: |
           cd bindings/go

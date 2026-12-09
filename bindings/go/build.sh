@@ -7,7 +7,7 @@
 #   --packet           builds the packet variant (liblatchet_ffi_packet.a),
 #                      which a Go build selects with -tags latchet_packet
 #   --debug            builds without optimisation (slow; for debugging only)
-#   --targets "linux/amd64 linux/arm64"
+#   --targets "linux/amd64 linux/arm64 linux/riscv64"
 #                      builds the listed platforms; each needs its Rust target
 #                      installed and, for a foreign architecture, a cross C
 #                      compiler
@@ -33,6 +33,7 @@ platform_for_triple() {
     case "$1" in
         x86_64-unknown-linux-gnu) echo "linux/amd64" ;;
         aarch64-unknown-linux-gnu) echo "linux/arm64" ;;
+        riscv64gc-unknown-linux-gnu) echo "linux/riscv64" ;;
         x86_64-apple-darwin) echo "darwin/amd64" ;;
         aarch64-apple-darwin) echo "darwin/arm64" ;;
         *) echo "" ;;
@@ -43,6 +44,7 @@ triple_for_platform() {
     case "$1" in
         linux/amd64) echo "x86_64-unknown-linux-gnu" ;;
         linux/arm64) echo "aarch64-unknown-linux-gnu" ;;
+        linux/riscv64) echo "riscv64gc-unknown-linux-gnu" ;;
         darwin/amd64) echo "x86_64-apple-darwin" ;;
         darwin/arm64) echo "aarch64-apple-darwin" ;;
         *) echo "" ;;
@@ -59,6 +61,7 @@ host_platform() {
     case "$(uname -m)" in
         x86_64|amd64) arch=amd64 ;;
         aarch64|arm64) arch=arm64 ;;
+        riscv64) arch=riscv64 ;;
         *) arch=$(uname -m) ;;
     esac
     echo "$os/$arch"
@@ -80,7 +83,7 @@ while [ $# -gt 0 ]; do
             PLATFORMS+=("${listed[@]}")
             ;;
         --all)
-            PLATFORMS=(linux/amd64 linux/arm64 darwin/amd64 darwin/arm64)
+            PLATFORMS=(linux/amd64 linux/arm64 linux/riscv64 darwin/amd64 darwin/arm64)
             ;;
         *)
             echo "build.sh: unknown argument $1" >&2
@@ -102,6 +105,13 @@ cross_compiler() {
                 export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
                 export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
                 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+            fi
+            ;;
+        riscv64gc-unknown-linux-gnu)
+            if command -v riscv64-linux-gnu-gcc >/dev/null 2>&1; then
+                export CC_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-gcc
+                export AR_riscv64gc_unknown_linux_gnu=riscv64-linux-gnu-ar
+                export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER=riscv64-linux-gnu-gcc
             fi
             ;;
         x86_64-unknown-linux-gnu)
@@ -160,6 +170,7 @@ for platform in "${PLATFORMS[@]}"; do
     # prefixed ones; a missing tool leaves the archive as cargo produced it.
     case "$triple" in
         aarch64-*) prefix="aarch64-linux-gnu-" ;;
+        riscv64gc-*) prefix="riscv64-linux-gnu-" ;;
         *) prefix="" ;;
     esac
     if command -v "${prefix}objcopy" >/dev/null 2>&1; then

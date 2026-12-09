@@ -59,7 +59,7 @@ the new library.
 
 ## Platforms
 
-Linux amd64 and arm64 and macOS are supported; all use the same socket pair and
+Linux amd64, arm64 and riscv64 and macOS are supported; all use the same socket pair and
 the same build script. Windows is not supported in this version: the data
 plane hands out a descriptor from a local socket pair, which needs a Unix
 socket, so only the C ABI builds there.
