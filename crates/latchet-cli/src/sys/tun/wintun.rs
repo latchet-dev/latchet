@@ -12,8 +12,8 @@ use std::io;
 
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ALREADY_EXISTS,
-    ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, HANDLE, HMODULE, WAIT_OBJECT_0,
+    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW,
+    ERROR_NO_MORE_ITEMS, HANDLE, HMODULE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToAlias, ConvertInterfaceLuidToIndex,
@@ -28,7 +28,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Threading::{
     AddSIDToBoundaryDescriptor, CreateBoundaryDescriptorW, CreateEventW, CreateMutexW,
-    CreatePrivateNamespaceW, DeleteBoundaryDescriptor, OpenPrivateNamespaceW, SetEvent, WaitForMultipleObjects, INFINITE,
+    CreatePrivateNamespaceW, DeleteBoundaryDescriptor, OpenPrivateNamespaceW, SetEvent,
+    WaitForMultipleObjects, INFINITE,
 };
 
 type RawFunction = unsafe extern "system" fn() -> isize;
@@ -137,13 +138,13 @@ fn namespace_from(
 ) -> io::Result<()> {
     // SAFETY: the name is NUL-terminated; a null reserved argument is the
     // documented value.
-    let boundary = unsafe { CreateBoundaryDescriptorW(boundary_name.as_ptr(), 0) };
+    let mut boundary = unsafe { CreateBoundaryDescriptorW(boundary_name.as_ptr(), 0) };
     if boundary.is_null() {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `boundary` is the live descriptor from above and `sid` a valid
     // SID that outlives the call; the SID is copied into the descriptor.
-    let added = unsafe { AddSIDToBoundaryDescriptor(&boundary as *const HANDLE as *mut HANDLE, sid) };
+    let added = unsafe { AddSIDToBoundaryDescriptor(&mut boundary, sid) };
     let result = if added == 0 {
         Err(io::Error::last_os_error())
     } else {
