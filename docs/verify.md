@@ -14,7 +14,9 @@ release@latchet.dev namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAA
 ```
 
 3. **`ssh-keygen`** from OpenSSH 8.2 or newer. It is already installed on
-   macOS, current Linux systems and Windows 10 and 11.
+   macOS and current Linux systems. Windows 11 includes OpenSSH 8.6 or newer
+   as an optional feature. A fresh Windows 10 includes OpenSSH 8.1, which is
+   too old; Windows Update brings it to a newer version.
 
 ## Check the signature
 

@@ -29,7 +29,6 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 # The text of this installer, as the person ran it, for the administrator
 # copy of it. It is read here, where $MyInvocation is the script's own.
-$selfText = if ($MyInvocation.MyCommand.ScriptBlock) { $MyInvocation.MyCommand.ScriptBlock.ToString() } else { '' }
 # Show a failure as the plain sentences it carries, as the shell installer
 # does, not as a PowerShell error record. Exit only when run as a file: run
 # from irm, exit would close the person's PowerShell window.
@@ -78,14 +77,15 @@ function ConvertTo-LatchetLiteral {
     "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
 }
 
-# The administrator window needs the whole text of this installer. Under
-# `irm ... | iex` PowerShell hands over the text of the person's command line
-# (or of the script that called iex) instead, so that case stops here.
-function Assert-LatchetSelfText {
-    param([string]$Text)
-    if ($Text -notlike '*function Invoke-LatchetElevated*') {
-        throw 'This installer cannot run through iex. Run & ([scriptblock]::Create((irm @LATCHET_DOWNLOAD_BASE@/windows))) with the same options.'
-    }
+# The whole text of this installer, for the administrator copy. It is read
+# from the root of the syntax tree of a function defined here, so it is the
+# same under a saved file, `& ([scriptblock]::Create(...))` and `irm ... | iex`.
+function Get-LatchetSelfText {
+    $command = Get-Command Invoke-LatchetElevated -CommandType Function -ErrorAction SilentlyContinue
+    if (-not $command -or -not $command.ScriptBlock) { return '' }
+    $node = $command.ScriptBlock.Ast
+    while ($node.Parent) { $node = $node.Parent }
+    $node.Extent.Text
 }
 
 # Runs this installer again in a window with administrator rights and returns
@@ -186,7 +186,7 @@ if (-not $User) {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         if ($global:LatchetElevated) { throw 'The window did not get administrator rights. Run the installer with -User, or sign in as an administrator.' }
-        Assert-LatchetSelfText $selfText
+        $selfText = Get-LatchetSelfText
         Write-Output 'Latchet needs administrator rights. Windows will ask once; choose Yes.'
         $code = Invoke-LatchetElevated -ScriptText $selfText -Bound $PSBoundParameters -JoinKey $Key
         if ($code -eq 0) {
@@ -311,7 +311,7 @@ function Invoke-LatchetSshKeygen {
 
 # Checks SHA256SUMS against its signature: 'verified', 'mismatch', or
 # 'unsupported' when this ssh-keygen cannot read the release keys. OpenSSH
-# older than 8.2 (the one in Windows 10 is 8.1) does not know ED25519-SK keys.
+# older than 8.2 (a fresh Windows 10 has 8.1) does not know ED25519-SK keys.
 # Whether it can is decided only from the keys this installer carries and the
 # local tool, never from the downloaded signature, which an attacker controls:
 # a forged one could otherwise name an unknown key type and ask for the check
@@ -468,11 +468,27 @@ $exe = Join-Path $PSScriptRoot 'latchet.exe'
 $state = Join-Path $PSScriptRoot 'state'
 $joinFile = Join-Path $PSScriptRoot 'join.env'
 $logFile = Join-Path $PSScriptRoot 'daemon.log'
-# Keeps daemon.log under 1 MiB by moving the full file to daemon.log.1.
-function Limit-LatchetLog {
+$firstStartFile = Join-Path $PSScriptRoot 'first-start'
+# The log stays open for appending, with every line flushed, so the installer
+# can read it while the node runs.
+function Open-LatchetLog {
     param([string]$Path)
+    $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    $writer = New-Object IO.StreamWriter($stream, (New-Object Text.UTF8Encoding($false)))
+    $writer.AutoFlush = $true
+    $writer
+}
+# Keeps daemon.log under 1 MiB: closes the log, moves the full file to
+# daemon.log.1 and opens a new one. Returns the writer to use from then on.
+function Limit-LatchetLog {
+    param([string]$Path, $Writer)
     $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
-    if ($item -and $item.Length -gt 1MB) { Move-Item -LiteralPath $Path -Destination "$Path.1" -Force }
+    if ($item -and $item.Length -gt 1MB) {
+        if ($Writer) { $Writer.Dispose() }
+        Move-Item -LiteralPath $Path -Destination "$Path.1" -Force
+        return (Open-LatchetLog $Path)
+    }
+    $Writer
 }
 # How long to wait before the next start: twice the last wait while the node
 # keeps failing fast, at most 60 seconds, and back to 2 once it ran for a minute.
@@ -489,10 +505,13 @@ switch ($Operation) {
         # Scheduler's own restart setting only covers a task that could not be
         # launched. The wait starts at 2 seconds and doubles while it keeps
         # failing fast, up to 60 seconds. 0 is a stop, 78 a failure that starting
-        # again cannot fix, and a failure within ten seconds of the first start
-        # is reported, not retried.
+        # again cannot fix. The installer leaves the first-start file before it
+        # starts the task; with it, a failure within ten seconds is reported, not
+        # retried. A start at boot has no such file and retries, because the
+        # network may not be up yet.
         $delay = 2
-        $first = $true
+        $first = Test-Path -LiteralPath $firstStartFile -PathType Leaf
+        Remove-Item -LiteralPath $firstStartFile -ErrorAction SilentlyContinue
         while ($true) {
             $ErrorActionPreference = 'Stop'
             # --json puts errors on stdout. Both streams are appended to
@@ -505,14 +524,16 @@ switch ($Operation) {
                 if ($join.name) { $arguments += @('--name', $join.name) }
             }
             $ErrorActionPreference = 'Continue'
-            Limit-LatchetLog $logFile
+            $writer = Limit-LatchetLog $logFile $null
+            if (-not $writer) { $writer = Open-LatchetLog $logFile }
             $ran = [Diagnostics.Stopwatch]::StartNew()
             $lines = 0
             & $exe @arguments 2>&1 | ForEach-Object {
-                Add-Content -LiteralPath $logFile -Value ([string]$_)
-                if (++$lines % 100 -eq 0) { Limit-LatchetLog $logFile }
+                $writer.WriteLine([string]$_)
+                if (++$lines % 100 -eq 0) { $writer = Limit-LatchetLog $logFile $writer }
             }
             $code = $LASTEXITCODE
+            $writer.Dispose()
             Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
             if ($code -eq 0 -or $code -eq 78 -or ($first -and $ran.Elapsed.TotalSeconds -lt 10)) { exit $code }
             $first = $false
@@ -585,13 +606,19 @@ try {
     Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS" -OutFile $sums -UseBasicParsing
     # ssh-keygen 8.2 or newer can check the release signature; older ones do
     # not know `-Y verify` and answer with an option error.
-    $sshKeygen = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    # The copy that runs as administrator takes the one Windows ships before
+    # anything a user's PATH names.
+    $sshKeygen = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
+    if (-not (Test-Path -LiteralPath $sshKeygen -PathType Leaf)) {
+        $found = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $sshKeygen = if ($found) { $found.Source } else { $null }
+    }
     $canVerify = $false
     if ($sshKeygen) {
         $nullFile = Join-Path $download 'empty'
         [IO.File]::WriteAllBytes($nullFile, [byte[]]@())
         $probeErr = Join-Path $download 'probe.err'
-        $probe = Start-Process -FilePath $sshKeygen.Source -ArgumentList @('-Y', 'verify', '-f', ('"' + $nullFile + '"'), '-I', 'probe', '-n', 'probe', '-s', ('"' + $nullFile + '"')) `
+        $probe = Start-Process -FilePath $sshKeygen -ArgumentList @('-Y', 'verify', '-f', ('"' + $nullFile + '"'), '-I', 'probe', '-n', 'probe', '-s', ('"' + $nullFile + '"')) `
             -RedirectStandardInput $nullFile -RedirectStandardOutput (Join-Path $download 'probe.out') -RedirectStandardError $probeErr -NoNewWindow -Wait -PassThru
         $canVerify = -not ((Get-Content -Raw -LiteralPath $probeErr) -match 'unknown option|invalid option|illegal option')
     }
@@ -599,7 +626,7 @@ try {
         if ($releaseSigners.StartsWith('@')) { throw 'The installer has no release verification keys. Use a signed release with a configured installer.' }
         $signature = Join-Path $download 'SHA256SUMS.sig'
         Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS.sig" -OutFile $signature -UseBasicParsing
-        switch (Get-LatchetSignatureResult -SshKeygen $sshKeygen.Source -Signers $releaseSigners -Sums $sums -Signature $signature -Folder $download) {
+        switch (Get-LatchetSignatureResult -SshKeygen $sshKeygen -Signers $releaseSigners -Sums $sums -Signature $signature -Folder $download) {
             'mismatch' { throw 'The release signature did not verify. Download the installer again from the Latchet download site.' }
             'unsupported' { $canVerify = $false }
         }
@@ -756,6 +783,7 @@ try {
             [IO.File]::WriteAllText($joinFile, $join)
         }
         Remove-Item -LiteralPath (Join-Path $installDir 'daemon.log'), (Join-Path $installDir 'daemon.log.1') -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText((Join-Path $installDir 'first-start'), '')
         Start-ScheduledTask -TaskName $taskName -TaskPath '\'
         $status = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Status -ResultPath $resultPath
         if (-not $status.configured) {
