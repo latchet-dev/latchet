@@ -399,10 +399,12 @@ when split DNS is unavailable.
 macOS reads one file per domain from `/etc/resolver`. The daemon writes
 `/etc/resolver/<domain>` for the network suffix and every other private domain,
 each naming the answerer as its only name server, and deletes the files on exit.
+The network suffix's file also lists the suffix as a search domain, so a bare
+node name such as `db` resolves to `db.<suffix>`, as it does on Linux.
 Every other name keeps using your normal resolver. The files start with a
 `# latchet:` line; a file without it belongs to another program and is left
 alone, and files a killed daemon left behind are removed at the next start.
-Check with `scutil --dns` or `dscacheutil -q host -a name <node>.<suffix>`.
+Check with `scutil --dns` or `dscacheutil -q host -a name <node>`.
 
 Browsers configured to use their own DNS-over-HTTPS server bypass the system
 resolver and will not see private DNS names unless disabled for those domains.

@@ -1,4 +1,4 @@
-<!-- source-sha256: 0de9bc86fbeaf38bee9c7abcbd7fbfcf4fc1f3d2e3962014decb00e5720948e2 -->
+<!-- source-sha256: 12724f6144f01497cb7c58b0cb62070e45692f37fa191a14b0330bdf07941cc6 -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。
@@ -66,20 +66,12 @@ cargo add latchet
 <!-- /sdk-footprint:go -->
 
 ```sh
-go get latchet.dev/latchet@v0.1.1
+go get latchet.dev/latchet@v0.1.2
 ```
 
-这个模块要用 cgo（`CGO_ENABLED=1`，并装有 C 编译器）。它链接的 Rust 静态库不在模块下载包里，所以要用 Rust 工具链，从模块的仓库（[`latchet-dev/latchet-go`](https://github.com/latchet-dev/latchet-go)）克隆一份，自己编译一次，再让 `go.mod` 指向这份克隆（见 [Go SDK 速查](api-go.md)）：
+从 0.1.2 起，这一条命令就够了：模块里自带 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64）的预编译静态库，所以 `go build` 有 cgo（`CGO_ENABLED=1` 和 C 编译器）就行，不用 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写着它是从哪个提交编译的。不支持 Windows。`latchet_packet` 构建标签要用 packet 版的库，模块里没有，需要在源码检出里运行 `bindings/go/build.sh --packet` 自己编译。
 
-```sh
-git clone --branch v0.1.1 https://github.com/latchet-dev/latchet-go
-make -C latchet-go build
-```
-
-```go
-require latchet.dev/latchet v0.1.1
-replace latchet.dev/latchet => ./latchet-go
-```
+0.1.1 的模块里没有这个库：克隆 [`latchet-dev/latchet-go`](https://github.com/latchet-dev/latchet-go) 的 `v0.1.1`，运行 `make -C latchet-go build`，再在 `go.mod` 里加上 `replace latchet.dev/latchet => ./latchet-go`。
 
 ## Kotlin
 
@@ -135,4 +127,4 @@ pip install "./latchet-${{VERSION}}-cp39-abi3-manylinux_2_31_x86_64.whl"
 npm install "./latchet-${{VERSION}}.tgz"
 ```
 
-Rust 源码包（`latchet-rust-${{VERSION}}.tar.gz`）解压后，在 `Cargo.toml` 里用 `path` 依赖指向里面的 `crates/latchet`；Go 源码包（`latchet-go-${{VERSION}}.tar.gz`）的构建和使用方式和上面克隆的仓库一样。
+Rust 源码包（`latchet-rust-${{VERSION}}.tar.gz`）解压后，在 `Cargo.toml` 里用 `path` 依赖指向里面的 `crates/latchet`；Go 源码包（`latchet-go-${{VERSION}}.tar.gz`）解压后在里面运行 `make build`，再用 `go.mod` 里的 `replace` 指向它。
