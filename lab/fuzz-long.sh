@@ -31,7 +31,7 @@
 # Exits non-zero if any target crashed, timed out, hit an OOM/leak, left an
 # artifact file, or produced no usable output. Artifacts are never deleted;
 # interrupting the run leaves the rows collected so far in the summary.
-# Parallel workers share fuzz/Cargo.lock; cargo-fuzz serializes the builds on
+# Parallel workers share each fuzz Cargo.lock; cargo-fuzz serializes the builds on
 # it, so each worker waits for the others' build and the fuzz windows
 # themselves run in parallel.
 
@@ -85,14 +85,31 @@ if ! docker_run_bash "test -f $CONTAINER_WORKDIR/fuzz/Cargo.toml"; then
   exit 1
 fi
 
-# Targets come from fuzz/Cargo.toml so a newly registered [[bin]] is picked up
-# without editing this script.
-[ -f "$ROOT/fuzz/Cargo.toml" ] || { echo "fuzz-long: fuzz/Cargo.toml not found" >&2; exit 1; }
-ALL_TARGETS="$(awk '
-  /^\[\[bin\]\]$/ {f=1; next}
-  f && /^[[:space:]]*name[[:space:]]*=/ {sub(/^.*=[[:space:]]*"/, ""); sub(/".*$/, ""); print; f=0}
-' "$ROOT/fuzz/Cargo.toml" | sort)"
-[ -n "$ALL_TARGETS" ] || { echo "fuzz-long: no [[bin]] targets found in fuzz/Cargo.toml" >&2; exit 1; }
+# Targets come from the fuzz manifests so a newly registered [[bin]] is picked
+# up without editing this script. fuzz/ links only the Apache-2.0 crates; the
+# server's own targets sit next to the AGPL-3.0 server.
+FUZZ_DIRS=(fuzz crates/latchet-server/fuzz)
+list_targets() {
+  awk '
+    /^\[\[bin\]\]$/ {f=1; next}
+    f && /^[[:space:]]*name[[:space:]]*=/ {sub(/^.*=[[:space:]]*"/, ""); sub(/".*$/, ""); print; f=0}
+  ' "$ROOT/$1/Cargo.toml"
+}
+# fuzz_dir <target> -> the directory whose manifest registers it
+fuzz_dir() {
+  local dir
+  for dir in "${FUZZ_DIRS[@]}"; do
+    if list_targets "$dir" | grep -qx -- "$1"; then echo "$dir"; return 0; fi
+  done
+  return 1
+}
+ALL_TARGETS=""
+for dir in "${FUZZ_DIRS[@]}"; do
+  [ -f "$ROOT/$dir/Cargo.toml" ] || { echo "fuzz-long: $dir/Cargo.toml not found" >&2; exit 1; }
+  ALL_TARGETS+="$(list_targets "$dir")"$'\n'
+done
+ALL_TARGETS="$(sed '/^$/d' <<<"$ALL_TARGETS" | sort)"
+[ -n "$ALL_TARGETS" ] || { echo "fuzz-long: no [[bin]] targets found in ${FUZZ_DIRS[*]}" >&2; exit 1; }
 if ! SELECTED="$(grep -E -- "${FUZZ_TARGETS:-.*}" <<<"$ALL_TARGETS")" || [ -z "$SELECTED" ]; then
   echo "fuzz-long: no fuzz target matches FUZZ_TARGETS='$FUZZ_TARGETS'" >&2
   exit 1
@@ -133,7 +150,9 @@ run_one() {
   # libFuzzer prints its stats lines to stderr, so 2>&1 is what makes the
   # log hold them; rc comes from the marker because the pipeline's exit
   # status would otherwise be the redirect's.
-  output=$(docker_run_bash "cd $CONTAINER_WORKDIR/fuzz && \
+  local dir
+  dir="$(fuzz_dir "$target")" || dir=fuzz
+  output=$(docker_run_bash "cd $CONTAINER_WORKDIR/$dir && \
     cargo +nightly fuzz run '$target' -- -max_total_time=$FUZZ_SECONDS -timeout=$FUZZ_TIMEOUT 2>&1; \
     rc=\$?; echo FULLSTOP_RC=\$rc") || rc=$?
   printf '%s\n' "$output" >"$log"
