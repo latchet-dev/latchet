@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the mirror repositories from a commit of this repository.
 
-Usage: scripts/sync-mirrors.sh [--rev REV] [--commit] OUT
+Usage: scripts/sync-mirrors.sh [--rev REV] [--libs DIR] [--commit] OUT
 
 Writes latchet-go, latchet-docs and latchet-skills under OUT, as listed in
 scripts/mirrors/manifest.txt. OUT/<mirror> is either missing (a new repository
@@ -10,9 +10,18 @@ included). The files come from REV (default HEAD), not from the working tree.
 Every mirror is linted like this repository before anything is written to Git.
 With --commit each changed mirror gets one signed commit made with $MIRROR_GIT
 (default git). Nothing is pushed.
+
+With --libs DIR the latchet-go mirror also gets the prebuilt static libraries
+DIR/<goos>_<goarch>/liblatchet_ffi.a in lib/, with lib/SHA256SUMS and lib/SOURCE
+(the revision they were built from), so that `go get` followed by `go build`
+needs no Rust toolchain. They are about 50 MiB per release, so they belong in the
+commit a release tag points at, not on main: sync main without --libs, check
+out the mirror detached, run this again with --libs --commit, and tag that
+commit. A sync without --libs leaves no lib/ behind.
 """
 
 import argparse
+import hashlib
 import importlib.util
 import io
 import os
@@ -127,6 +136,36 @@ def select_workspace(native):
     lock.write_text("\n[[package]]".join([prologue, *blocks]))
 
 
+# The platforms the Go binding has link settings for (bindings/go/link_base.go).
+GO_PLATFORMS = ("linux_amd64", "linux_arm64", "linux_riscv64", "darwin_amd64", "darwin_arm64")
+ARCHIVE = "liblatchet_ffi.a"
+
+
+def add_libs(checkout, libs, rev):
+    """Copy the prebuilt archives into checkout/lib and record what they are."""
+    found = {}
+    for entry in sorted(libs.iterdir()) if libs.is_dir() else ():
+        archive = entry / ARCHIVE
+        if entry.name not in GO_PLATFORMS and archive.exists():
+            raise ValueError(f"{archive}: {entry.name} is not a platform of the Go binding")
+        if entry.name in GO_PLATFORMS and archive.is_file():
+            found[entry.name] = archive
+    if not found:
+        raise ValueError(f"{libs}: no <goos>_<goarch>/{ARCHIVE} found")
+    sums = []
+    for platform, archive in found.items():
+        data = archive.read_bytes()
+        if not data.startswith(b"!<arch>\n"):
+            raise ValueError(f"{archive}: not a static library")
+        destination = checkout / "lib" / platform / ARCHIVE
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+        sums.append(f"{hashlib.sha256(data).hexdigest()}  lib/{platform}/{ARCHIVE}\n")
+    (checkout / "lib" / "SHA256SUMS").write_text("".join(sums))
+    (checkout / "lib" / "SOURCE").write_text(f"latchet-dev/latchet@{rev}\n")
+    return sorted(found)
+
+
 def write(checkout, source_root, files, modes):
     if (checkout / ".git").is_dir():
         for entry in checkout.iterdir():
@@ -151,6 +190,7 @@ def write(checkout, source_root, files, modes):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rev", default="HEAD", help="commit to mirror (default HEAD)")
+    parser.add_argument("--libs", type=Path, help="directory of prebuilt Go archives, <goos>_<goarch>/liblatchet_ffi.a")
     parser.add_argument("--commit", action="store_true", help="commit each changed mirror with $MIRROR_GIT")
     parser.add_argument("out", type=Path, help="directory holding one directory per mirror")
     args = parser.parse_args()
@@ -167,8 +207,11 @@ def main():
             for mirror, files in mirrors.items():
                 checkout = args.out.resolve() / mirror
                 write(checkout, source_root, files, modes)
+                libs = []
                 if mirror == "latchet-go":
                     select_workspace(checkout / "native")
+                    if args.libs:
+                        libs = add_libs(checkout, args.libs.resolve(), rev)
                 errors = list(lint.content_errors(checkout, files))
                 errors += list(lint.link_errors(checkout, {name: name for name in files}, generated=()))
                 if errors:
@@ -178,11 +221,15 @@ def main():
                     continue
                 mirror_git = os.environ.get("MIRROR_GIT", "git").split()
                 subprocess.run([*mirror_git, "-C", str(checkout), "add", "--all"], check=True)
+                if libs:
+                    subprocess.run([*mirror_git, "-C", str(checkout), "add", "--force", "lib"], check=True)
                 if subprocess.run(["git", "-C", str(checkout), "diff", "--cached", "--quiet"]).returncode == 0:
                     print(f"{mirror}: no change")
                     continue
                 subject = git("log", "-1", "--format=%s", rev, cwd=root, capture_output=True, text=True).stdout.strip()
                 message = f"Sync with latchet-dev/latchet@{rev[:12]}\n\nUp to: {subject}\n"
+                if libs:
+                    message += f"Prebuilt libraries: {', '.join(libs)}\n"
                 subprocess.run([*mirror_git, "-C", str(checkout), "commit", "--quiet", "-S", "-m", message], check=True)
                 print(f"{mirror}: committed; push it with git -C {checkout} push origin main")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

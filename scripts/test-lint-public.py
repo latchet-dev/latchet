@@ -169,5 +169,32 @@ class ProseLintTests(unittest.TestCase):
             self.assertTrue(any("docs/zh/sample.md: translation is behind English source" in e for e in errs_stale), errs_stale)
 
 
+class PrebuiltLibraryTests(unittest.TestCase):
+    NAME = "lib/linux_amd64/liblatchet_ffi.a"
+
+    def _check(self, content, listed_digest, source=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lib" / "linux_amd64").mkdir(parents=True)
+            (root / self.NAME).write_bytes(content)
+            (root / "lib" / "SHA256SUMS").write_text(f"{listed_digest}  {self.NAME}\n")
+            names = {self.NAME, "lib/SHA256SUMS"} | ({"lib/SOURCE"} if source else set())
+            return list(lint.prebuilt_errors(root, names))
+
+    def test_a_listed_library_passes(self):
+        data = b"!<arch>\n\0binary"
+        self.assertEqual(self._check(data, hashlib.sha256(data).hexdigest()), [])
+
+    def test_a_changed_library_is_reported(self):
+        data = b"!<arch>\n\0binary"
+        errs = self._check(data + b"x", hashlib.sha256(data).hexdigest())
+        self.assertTrue(any("does not match" in e for e in errs), errs)
+
+    def test_the_source_revision_is_required(self):
+        data = b"!<arch>\n\0binary"
+        errs = self._check(data, hashlib.sha256(data).hexdigest(), source=False)
+        self.assertTrue(any("lib/SOURCE" in e for e in errs), errs)
+
+
 if __name__ == "__main__":
     unittest.main()

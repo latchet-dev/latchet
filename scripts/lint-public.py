@@ -725,6 +725,32 @@ def link_errors(root, files, generated=("Makefile",)):
                     yield f"{name}:{n}: missing heading {url}"
 
 
+# Prebuilt Go libraries are the only binary files a repository may track (in the
+# commit a release tag of latchet-go points at). They are checked against
+# lib/SHA256SUMS instead of being read as text.
+PREBUILT = re.compile(r"lib/[a-z0-9]+_[a-z0-9]+/liblatchet_ffi\.a")
+
+
+def prebuilt_errors(root, names):
+    listed = {}
+    sums = root / "lib" / "SHA256SUMS"
+    if "lib/SHA256SUMS" in names and sums.is_file():
+        for line in sums.read_text().splitlines():
+            digest, _, name = line.partition("  ")
+            listed[name] = digest
+    for name in sorted(names):
+        if not PREBUILT.fullmatch(name):
+            continue
+        if name not in listed:
+            yield f"{name}: not listed in lib/SHA256SUMS"
+        elif hashlib.sha256((root / name).read_bytes()).hexdigest() != listed[name]:
+            yield f"{name}: does not match lib/SHA256SUMS"
+    for name in sorted(set(listed) - set(names)):
+        yield f"lib/SHA256SUMS: {name} is listed but not tracked"
+    if listed and "lib/SOURCE" not in names:
+        yield "lib/SOURCE: missing next to lib/SHA256SUMS"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--static", action="store_true", help="used by the shell wrapper to skip external tools")
@@ -732,7 +758,9 @@ def main():
     root = Path.cwd()
     try:
         public = tracked(root)
-        errors = list(content_errors(root, public)) + site_errors(root)
+        text = {name: mode for name, mode in public.items() if not PREBUILT.fullmatch(name)}
+        errors = list(content_errors(root, text)) + site_errors(root)
+        errors += list(prebuilt_errors(root, set(public)))
         errors += list(link_errors(root, {name: name for name in public}, generated=()))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
