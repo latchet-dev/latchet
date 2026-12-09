@@ -277,6 +277,10 @@ jobs:
             go_platform: darwin/arm64
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
@@ -293,6 +297,15 @@ jobs:
           set -euo pipefail
           dir="bindings/go/lib/$(echo "${{ matrix.go_platform }}" | tr / _)"
           echo "${{ matrix.go_platform }} $(wc -c < "$dir/liblatchet_ffi.a") bytes, gzip -9 $(gzip -9 -c "$dir/liblatchet_ffi.a" | wc -c) bytes"
+          # The commit this job built; the module assembly refuses a library
+          # built from any other commit than the one it mirrors.
+          echo "latchet-dev/latchet@$GITHUB_SHA" > "$dir/SOURCE"
+      # Release runs only: a dry run produces no attestation.
+      - name: Attest the build provenance of the library
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && !inputs.dry_run)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: bindings/go/lib/*/liblatchet_ffi.a
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: go-lib-${{ matrix.target }}
@@ -330,6 +343,34 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  # A manual publish uploads what the workflow built from the current commit, so
+  # that commit has to be the one the release tag points at: a registry upload
+  # cannot be taken back, and main moves on after the tag.
+  check-publish-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_missing
+        with:
+          fetch-depth: 0
+      - name: The commit is the one the release tag points at
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_missing
+        run: |
+          set -euo pipefail
+          workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          [ -n "$workspace" ] || { echo "cannot read the workspace version from Cargo.toml"; exit 1; }
+          tag="v$workspace"
+          tagged="$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}" || true)"
+          if [ -z "$tagged" ]; then
+            echo "tag $tag does not exist, so this commit is not a release: publish_missing only uploads a tagged release. Tag the release first, then run this workflow from the tagged commit."
+            exit 1
+          fi
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "this run is at $GITHUB_SHA but tag $tag points at $tagged: publish_missing would upload code that is not the release. Run it again from the commit that $tag points at."
+            exit 1
+          fi
+          echo "$tag points at this commit ($tagged)"
+
   publish-testpypi:
     needs: [audit-crates, build-python, build-python-sdist]
     if: github.event_name == 'workflow_dispatch' && inputs.publish_test_registries == true
@@ -359,7 +400,7 @@ jobs:
           packages-dir: dist/python
 
   publish-crates:
-    needs: [audit-crates]
+    needs: [audit-crates, check-publish-source]
     if: >-
       (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
@@ -379,7 +420,7 @@ jobs:
           bash scripts/publish-crates.sh
 
   publish-pypi:
-    needs: [audit-crates, build-python, build-python-sdist]
+    needs: [audit-crates, build-python, build-python-sdist, check-publish-source]
     if: >-
       (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
@@ -507,7 +548,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      # The Dockerfiles come from the same tag as the binaries they carry.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.images_from_tag || github.sha }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: linux-bin-*
@@ -568,6 +612,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -591,6 +637,7 @@ jobs:
         run: printf '%s' "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
       # One tag per architecture, then the version and latest tags list all three.
       - name: Push the images
+        id: push
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -607,4 +654,28 @@ jobs:
             done
             docker buildx imagetools create -t "$remote:$VERSION" -t "$remote:latest" "${refs[@]}"
             docker buildx imagetools inspect "$remote:$VERSION"
+            # The digest of the multi-architecture index is what users pull by.
+            digest="$(docker buildx imagetools inspect "$remote:$VERSION" --format '{{json .Manifest}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
+            case "$digest" in sha256:[0-9a-f][0-9a-f]*) ;; *) echo "no digest for $remote:$VERSION"; exit 1 ;; esac
+            echo "${pair%%:*}=$digest" >> "$GITHUB_OUTPUT"
           done
+      # Build provenance for what was just pushed, stored beside each image in
+      # ghcr.io. Only this job attests: it runs after approval, never in a dry run.
+      - name: Attest the build provenance of the CLI image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/latchet-dev/latchet
+          subject-digest: ${{ steps.push.outputs.latchet-cli }}
+          push-to-registry: true
+      - name: Attest the build provenance of the server image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/latchet-dev/latchet-server
+          subject-digest: ${{ steps.push.outputs.latchet-server }}
+          push-to-registry: true
+      - name: Attest the build provenance of the relay image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/latchet-dev/latchet-relay
+          subject-digest: ${{ steps.push.outputs.latchet-relay }}
+          push-to-registry: true
