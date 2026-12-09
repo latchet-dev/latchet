@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Userspace TCP/UDP proxy for Mac runner network isolation and fault injection.
+"""Userspace TCP/UDP proxy for CI-runner network isolation and fault injection.
 
 Forwards client control TCP and relay UDP/TCP traffic to a loopback IPv6
 backend while excluding the companion rustecho process (identified via lsof)
