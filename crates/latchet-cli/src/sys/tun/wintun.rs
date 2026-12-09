@@ -12,8 +12,8 @@ use std::io;
 
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW,
-    ERROR_NO_MORE_ITEMS, HANDLE, HMODULE, WAIT_OBJECT_0,
+    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, HANDLE, HMODULE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToAlias, ConvertInterfaceLuidToIndex,
@@ -67,26 +67,65 @@ pub fn lock_instance() -> io::Result<()> {
     }
     open_private_namespace()?;
     let name = wide("latchet-tun-ns\\lock");
-    // SAFETY: `name` is NUL-terminated and outlives the call; null security
-    // attributes give the default descriptor, and the namespace already limits
-    // who can reach the name. The handle is deliberately never closed: the
-    // lock lasts until the process exits.
-    let handle = unsafe { CreateMutexW(std::ptr::null(), BOOL::from(false), name.as_ptr()) };
+    let descriptor = security_descriptor()?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `name` is NUL-terminated and `attributes` points at a live
+    // descriptor; both outlive the call. The handle is deliberately never
+    // closed: the lock lasts until the process exits.
+    let handle = unsafe { CreateMutexW(&attributes, BOOL::from(false), name.as_ptr()) };
     // SAFETY: reads the calling thread's last error, right after the call.
     let error = unsafe { GetLastError() };
+    // SAFETY: the block came from `security_descriptor`, is freed once and the
+    // mutex keeps no pointer into it.
+    unsafe { LocalFree(descriptor) };
+    // Only Administrators and SYSTEM reach this namespace, so a mutex that
+    // exists and cannot be opened belongs to the other of the two, which is
+    // still a running instance.
+    if handle.is_null() && error == ERROR_ACCESS_DENIED {
+        return Err(already_running());
+    }
     if handle.is_null() {
         return Err(io::Error::from_raw_os_error(error as i32));
     }
     if error == ERROR_ALREADY_EXISTS {
         // SAFETY: closes the handle opened just above and not used again.
         unsafe { CloseHandle(handle) };
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "another latchet TUN instance is already running on this machine",
-        ));
+        return Err(already_running());
     }
     HELD.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
+}
+
+fn already_running() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "another latchet TUN instance is already running on this machine",
+    )
+}
+
+/// Administrators and SYSTEM only: the descriptor of the namespace and of the
+/// mutex in it. The caller frees the block with `LocalFree`.
+fn security_descriptor() -> io::Result<PSECURITY_DESCRIPTOR> {
+    let text = wide("D:(A;;GA;;;BA)(A;;GA;;;SY)");
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: the string is NUL-terminated; on success `descriptor` is a
+    // LocalAlloc block owned by the caller. The size output is not wanted.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    if converted == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(descriptor)
 }
 
 /// Creates the private namespace `latchet-tun-ns`, or opens it when another
@@ -95,7 +134,6 @@ fn open_private_namespace() -> io::Result<()> {
     let boundary_name = wide("latchet-tun-boundary");
     let prefix = wide("latchet-tun-ns");
     let admins = wide("S-1-5-32-544");
-    let descriptor_text = wide("D:(A;;GA;;;BA)(A;;GA;;;SY)");
 
     let mut sid: PSID = std::ptr::null_mut();
     // SAFETY: the string is NUL-terminated; on success `sid` is a LocalAlloc
@@ -103,29 +141,20 @@ fn open_private_namespace() -> io::Result<()> {
     if unsafe { ConvertStringSidToSidW(admins.as_ptr(), &mut sid) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: the string is NUL-terminated; on success `descriptor` is a
-    // LocalAlloc block that is freed below. The size output is not wanted.
-    let converted = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            descriptor_text.as_ptr(),
-            1,
-            &mut descriptor,
-            std::ptr::null_mut(),
-        )
+    let descriptor = match security_descriptor() {
+        Ok(descriptor) => descriptor,
+        Err(error) => {
+            // SAFETY: `sid` came from the conversion above and is freed once.
+            unsafe { LocalFree(sid) };
+            return Err(error);
+        }
     };
-    let result = if converted == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        namespace_from(&boundary_name, &prefix, sid, descriptor)
-    };
+    let result = namespace_from(&boundary_name, &prefix, sid, descriptor);
     // SAFETY: both blocks came from the conversion calls above, are freed once
     // and are not used afterwards; the namespace keeps no pointer into them.
     unsafe {
         LocalFree(sid);
-        if !descriptor.is_null() {
-            LocalFree(descriptor);
-        }
+        LocalFree(descriptor);
     }
     result
 }
@@ -153,24 +182,40 @@ fn namespace_from(
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        // SAFETY: `attributes` and the boundary descriptor outlive the call and
-        // `prefix` is NUL-terminated. The namespace handle is deliberately never
-        // closed: the namespace has to stay open as long as the lock is held.
-        let mut namespace =
-            unsafe { CreatePrivateNamespaceW(&attributes, boundary, prefix.as_ptr()) };
-        if namespace.is_null() {
+        // The creator can exit between the two calls, so a failed open is
+        // retried as a create.
+        let mut outcome = Err(io::Error::from(io::ErrorKind::NotFound));
+        for _ in 0..3 {
+            // SAFETY: `attributes` and the boundary descriptor outlive the call
+            // and `prefix` is NUL-terminated. The namespace handle is
+            // deliberately never closed: the namespace has to stay open as long
+            // as the lock is held.
+            let created =
+                unsafe { CreatePrivateNamespaceW(&attributes, boundary, prefix.as_ptr()) };
+            if !created.is_null() {
+                outcome = Ok(());
+                break;
+            }
             // SAFETY: reads the calling thread's last error, right after the call.
             let error = unsafe { GetLastError() };
-            if error == ERROR_ALREADY_EXISTS {
-                // SAFETY: same live descriptor and NUL-terminated prefix as above.
-                namespace = unsafe { OpenPrivateNamespaceW(boundary, prefix.as_ptr()) };
+            if error != ERROR_ALREADY_EXISTS {
+                outcome = Err(io::Error::from_raw_os_error(error as i32));
+                break;
+            }
+            // SAFETY: same live descriptor and NUL-terminated prefix as above.
+            let opened = unsafe { OpenPrivateNamespaceW(boundary, prefix.as_ptr()) };
+            if !opened.is_null() {
+                outcome = Ok(());
+                break;
+            }
+            let failure = io::Error::last_os_error();
+            let gone = failure.kind() == io::ErrorKind::NotFound;
+            outcome = Err(failure);
+            if !gone {
+                break;
             }
         }
-        if namespace.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        outcome
     };
     // SAFETY: closes the descriptor created above, once; the namespace does not
     // refer to it after creation.
