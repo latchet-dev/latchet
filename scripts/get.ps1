@@ -78,6 +78,16 @@ function ConvertTo-LatchetLiteral {
     "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
 }
 
+# The administrator window needs the whole text of this installer. Under
+# `irm ... | iex` PowerShell hands over the text of the person's command line
+# (or of the script that called iex) instead, so that case stops here.
+function Assert-LatchetSelfText {
+    param([string]$Text)
+    if ($Text -notlike '*function Invoke-LatchetElevated*') {
+        throw 'This installer was started with iex, which gives it no copy of itself for the administrator window. Run & ([scriptblock]::Create((irm @LATCHET_DOWNLOAD_BASE@/windows))) instead, with the same options.'
+    }
+}
+
 # Runs this installer again in a window with administrator rights and returns
 # its exit code. The administrator copy is this very text, not a new download:
 # a second download could be a different release or come from another server,
@@ -171,6 +181,7 @@ if (-not $User) {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         if ($global:LatchetElevated) { throw 'The window did not get administrator rights. Run the installer with -User, or sign in as an administrator.' }
+        Assert-LatchetSelfText $selfText
         Write-Output 'Latchet needs administrator rights. Windows will ask once; choose Yes.'
         $code = Invoke-LatchetElevated -ScriptText $selfText -Bound $PSBoundParameters -JoinKey $Key
         if ($code -eq 0) {
