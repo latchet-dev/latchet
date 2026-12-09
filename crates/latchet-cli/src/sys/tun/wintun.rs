@@ -12,8 +12,8 @@ use std::io;
 
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, HANDLE,
-    HMODULE, WAIT_OBJECT_0,
+    CloseHandle, FreeLibrary, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, HANDLE, HMODULE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToAlias, ConvertInterfaceLuidToIndex,
@@ -23,7 +23,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
+    CreateEventW, CreateMutexW, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 
 type RawFunction = unsafe extern "system" fn() -> isize;
@@ -41,6 +41,47 @@ type ReleaseReceivePacketFn = unsafe extern "system" fn(Session, *const u8);
 type AllocateSendPacketFn = unsafe extern "system" fn(Session, u32) -> *mut u8;
 type SendPacketFn = unsafe extern "system" fn(Session, *const u8);
 type GetRunningDriverVersionFn = unsafe extern "system" fn() -> u32;
+
+/// Takes the machine-wide lock of TUN mode, for the rest of the process.
+///
+/// The adapter has one fixed GUID and the resolver rules one fixed comment, so
+/// a second TUN daemon could only fail to create its adapter, after it had
+/// removed the rules of the first. A named mutex that this process never
+/// closes makes the second one stop before it touches anything. Access denied
+/// means the owner runs as another account, which is also another instance.
+pub fn lock_instance() -> io::Result<()> {
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if HELD.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    let name: Vec<u16> = "Global\\latchet-tun\0".encode_utf16().collect();
+    // SAFETY: `name` is NUL-terminated and outlives the call; null security
+    // attributes give the default descriptor. The handle is deliberately never
+    // closed: the lock lasts until the process exits.
+    let handle = unsafe { CreateMutexW(std::ptr::null(), BOOL::from(false), name.as_ptr()) };
+    // SAFETY: reads the calling thread's last error, right after the call.
+    let error = unsafe { GetLastError() };
+    let taken = if handle.is_null() {
+        error == ERROR_ACCESS_DENIED
+    } else if error == ERROR_ALREADY_EXISTS {
+        // SAFETY: closes the handle opened just above and not used again.
+        unsafe { CloseHandle(handle) };
+        true
+    } else {
+        false
+    };
+    if taken {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "another latchet TUN instance is already running on this machine",
+        ));
+    }
+    if handle.is_null() {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    HELD.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
 
 /// The file name of the library, looked up next to the executable.
 pub const LIBRARY: &str = "wintun.dll";

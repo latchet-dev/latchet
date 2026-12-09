@@ -3685,9 +3685,14 @@ impl Server {
     ///
     /// Events are advisory and never affect access, so the state file is not
     /// flushed on every batch; they are written out with the next state change
-    /// and on shutdown. The server does not check that the reporter can see the
-    /// peer it reports about: the aggregate only feeds the suggestion tool,
-    /// which drops nodes that no longer exist and still needs a human approval.
+    /// and on shutdown. An outbound event may name any peer: the aggregate only
+    /// feeds the suggestion tool, which drops nodes that no longer exist and
+    /// still needs a human approval. An inbound event makes the peer the
+    /// source of the summary, so it is kept only when that peer is a node of
+    /// this network other than the reporter; otherwise a node could write
+    /// records that look as if another node had connected to it.
+    /// Each report adds one to the count, so a connection that both ends
+    /// report counts twice.
     pub fn report_events(
         &self,
         key: [u8; 32],
@@ -3705,6 +3710,12 @@ impl Server {
                 {
                     // Out of the retention window: dropped silently, as the
                     // specification requires.
+                    continue;
+                }
+                if event.dir == EventDirection::Inbound
+                    && (event.peer == source
+                        || !state.nodes.iter().any(|node| node.id == event.peer))
+                {
                     continue;
                 }
                 note_event(&mut state.events, source, event, now);
@@ -6348,6 +6359,25 @@ mod tests {
             .expect("report");
         assert_eq!(server.event_summaries().len(), 1);
         assert_eq!(server.event_summaries()[0].count, 3);
+        // An inbound report naming a node that is not in the network, or the
+        // reporter itself, is dropped instead of becoming a record about it.
+        for peer in [NodeId::from_bytes(key(99)), NodeId::from_bytes(key(21))] {
+            let forged = ConnectionEvent {
+                peer,
+                dir: EventDirection::Inbound,
+                port: 6000,
+                ..event.clone()
+            };
+            server
+                .report_events(
+                    key(21),
+                    ReportEventsParams {
+                        events: vec![forged],
+                    },
+                )
+                .expect("report");
+        }
+        assert_eq!(server.event_summaries().len(), 1);
         // Events outside the retention window are dropped silently.
         let stale = ConnectionEvent { ts: 1, ..event };
         server
