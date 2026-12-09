@@ -100,3 +100,127 @@ jobs:
           cl /nologo /W4 /I crates\latchet-ffi\include /Fo:abi_smoke.obj /c bindings\go\lab\c\abi_smoke.c
           cl /nologo /Fe:abi_smoke.exe abi_smoke.obj target\x86_64-pc-windows-msvc\release\latchet_ffi.lib %NATIVE_LIBS%
           abi_smoke.exe
+
+  # A user installs the module with go get and go build and has no Rust. The
+  # module therefore carries the prebuilt libraries; these jobs build two of
+  # them, assemble the module the way the release does and install it on a
+  # machine that has only Go and a C compiler.
+  libs:
+    name: Prebuilt library, ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux_amd64
+            os: ubuntu-latest
+          - platform: darwin_arm64
+            os: macos-14
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - name: Build the archive
+        run: bindings/go/build.sh
+      - name: Sizes of the base and the packet archive
+        run: |
+          set -euo pipefail
+          lib=bindings/go/lib/${{ matrix.platform }}
+          bindings/go/build.sh --packet
+          for a in liblatchet_ffi.a liblatchet_ffi_packet.a; do
+            echo "${{ matrix.platform }} $a $(wc -c < "$lib/$a") bytes, gzip -9 $(gzip -9 -c "$lib/$a" | wc -c) bytes"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-lib-${{ matrix.platform }}
+          path: |
+            bindings/go/lib/
+            !bindings/go/lib/**/liblatchet_ffi_packet.a
+          if-no-files-found: error
+          retention-days: 3
+
+  # The archive is the same on a second machine built from the same commit, so
+  # a reader can rebuild it and compare the checksum.
+  reproduce:
+    name: The Linux amd64 archive rebuilds to the same bytes
+    needs: libs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: go-lib-linux_amd64
+          path: first
+      - name: Rebuild and compare
+        run: |
+          set -euo pipefail
+          bindings/go/build.sh
+          sha256sum first/linux_amd64/liblatchet_ffi.a bindings/go/lib/linux_amd64/liblatchet_ffi.a
+          cmp first/linux_amd64/liblatchet_ffi.a bindings/go/lib/linux_amd64/liblatchet_ffi.a
+
+  module:
+    name: Assemble the module with its libraries
+    needs: libs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: go-lib-*
+          path: dist/go-libs
+          merge-multiple: true
+      - name: Generate the mirror and a proxy that serves it
+        run: |
+          set -euo pipefail
+          scripts/sync-mirrors.sh --libs dist/go-libs dist/mirrors
+          python3 scripts/go-module-proxy.py dist/mirrors/latchet-go v0.0.0-ci dist/proxy
+          ls -l dist/proxy/latchet.dev/latchet/@v
+          cat dist/mirrors/latchet-go/lib/SHA256SUMS dist/mirrors/latchet-go/lib/SOURCE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-proxy
+          path: dist/proxy
+          if-no-files-found: error
+          retention-days: 3
+
+  install-linux:
+    name: go get and go build on Linux amd64 without Rust
+    needs: module
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: go-proxy
+          path: dist/proxy
+      # The Go image has gcc and no Rust, whatever the runner image carries.
+      - name: Install and run in a clean container
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" golang:1.24 \
+            /repo/scripts/go-install-check.sh /repo/dist/proxy v0.0.0-ci
+
+  install-macos:
+    name: go get and go build on macOS arm64 without Rust
+    needs: module
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: go-proxy
+          path: dist/proxy
+      # The runner image ships Rust; a PATH without it is the machine of a Go user.
+      - name: Install and run without Rust on the PATH
+        run: |
+          set -euo pipefail
+          PATH="$(dirname "$(command -v go)"):/usr/bin:/bin:/usr/sbin:/sbin"
+          export PATH
+          scripts/go-install-check.sh dist/proxy v0.0.0-ci
