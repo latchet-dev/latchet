@@ -1022,12 +1022,32 @@ pub enum EventResult {
     NotPublished,
 }
 
+/// Which side of the connection a node reports from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventDirection {
+    /// The reporting node opened the connection.
+    #[default]
+    Outbound,
+    /// The peer opened the connection to the reporting node.
+    Inbound,
+}
+
+impl EventDirection {
+    fn is_outbound(&self) -> bool {
+        *self == EventDirection::Outbound
+    }
+}
+
 /// One connection event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectionEvent {
     /// The other node.
     pub peer: NodeId,
+    /// Who opened the connection. Absent means the reporting node did.
+    #[serde(default, skip_serializing_if = "EventDirection::is_outbound")]
+    pub dir: EventDirection,
     /// Transport protocol.
     pub proto: Proto,
     /// Port.
@@ -1854,6 +1874,7 @@ mod tests {
         assert_eq!(empty.validate().unwrap_err().code, ErrorCode::InvalidParams);
         let event = ConnectionEvent {
             peer: key(),
+            dir: EventDirection::Outbound,
             proto: Proto::Tcp,
             port: 5432,
             result: EventResult::Allowed,
@@ -1874,6 +1895,27 @@ mod tests {
                 "ts": 1_760_000_000u64
             })
         );
+        // The direction travels only when the peer opened the connection, so
+        // a server that predates it still reads every outbound event.
+        let inbound = ConnectionEvent {
+            dir: EventDirection::Inbound,
+            ..event.clone()
+        };
+        let json = serde_json::to_value(&inbound).unwrap();
+        assert_eq!(json["dir"], "inbound");
+        assert_eq!(
+            serde_json::from_value::<ConnectionEvent>(json).unwrap(),
+            inbound
+        );
+        let without: ConnectionEvent = serde_json::from_value(serde_json::json!({
+            "peer": KEY_HEX, "proto": "tcp", "port": 5432, "result": "allowed", "ts": 1
+        }))
+        .unwrap();
+        assert_eq!(without.dir, EventDirection::Outbound);
+        assert!(serde_json::from_value::<ConnectionEvent>(serde_json::json!({
+            "peer": KEY_HEX, "dir": "sideways", "proto": "tcp", "port": 1, "result": "allowed", "ts": 1
+        }))
+        .is_err());
     }
 
     #[test]

@@ -20,7 +20,9 @@ param(
     [switch]$Ephemeral,
     [switch]$Router,
     [switch]$LocalProxy,
-    [switch]$Tun
+    [switch]$Tun,
+    [ValidateSet('server')]
+    [string]$Kind
 )
 
 $ErrorActionPreference = 'Stop'
@@ -325,6 +327,8 @@ function Write-LatchetProxyHint {
     if ($tunOn) {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'
         Write-LatchetCommand 'ping NAME'
+        Write-LatchetParagraph 'Publish a port so others can reach it:'
+        Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
     }
 }
 
@@ -589,6 +593,7 @@ try {
         $loginFile = Join-Path $download 'login.env'
         $loginArguments = @('login', '--state-dir', $state, '--env-file', $loginFile)
         if ($Name) { $loginArguments += @('--name', $Name) }
+        if ($Kind) { $loginArguments += @('--kind', $Kind) }
         $ErrorActionPreference = 'Continue'
         # The sign-in prints its own paragraph: the link, the code, the wait.
         Write-LatchetGap

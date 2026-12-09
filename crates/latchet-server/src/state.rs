@@ -21,8 +21,8 @@ use std::{fs, io};
 
 use latchet_core::sys::write_atomic_private;
 use latchet_proto::control::{
-    ConnectionEvent, EventResult, MintChildKeyParams, MintChildKeyResult, RegisterParams,
-    RegisterResult, ReportEventsParams, SetEndpointsParams, SetServicesParams,
+    ConnectionEvent, EventDirection, EventResult, MintChildKeyParams, MintChildKeyResult,
+    RegisterParams, RegisterResult, ReportEventsParams, SetEndpointsParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NetworkId, NodeId, NodeName, Tag};
@@ -5721,9 +5721,15 @@ fn note_event(
     event: &ConnectionEvent,
     now: u64,
 ) {
+    // Both ends of a connection report it; the summary reads from the node
+    // that opened it, so an inbound report swaps the two.
+    let (source, destination) = match event.dir {
+        EventDirection::Outbound => (source, event.peer),
+        EventDirection::Inbound => (event.peer, source),
+    };
     let probe = EventSummary {
         source,
-        destination: event.peer,
+        destination,
         proto: event.proto,
         port: event.port,
         result: event.result,
@@ -5739,7 +5745,7 @@ fn note_event(
         Err(index) => {
             let entry = EventSummary {
                 source,
-                destination: event.peer,
+                destination,
                 proto: event.proto,
                 port: event.port,
                 result: event.result,
@@ -6309,6 +6315,7 @@ mod tests {
             .expect("join");
         let event = ConnectionEvent {
             peer: NodeId::from_bytes(key(21)),
+            dir: Default::default(),
             proto: latchet_proto::policy::Proto::Tcp,
             port: 5432,
             result: EventResult::Allowed,
@@ -6325,6 +6332,22 @@ mod tests {
         let events = server.event_summaries();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].count, 2);
+        // The other end reports the same connection as inbound: one summary.
+        let mirrored = ConnectionEvent {
+            peer: NodeId::from_bytes(key(20)),
+            dir: EventDirection::Inbound,
+            ..event.clone()
+        };
+        server
+            .report_events(
+                key(21),
+                ReportEventsParams {
+                    events: vec![mirrored],
+                },
+            )
+            .expect("report");
+        assert_eq!(server.event_summaries().len(), 1);
+        assert_eq!(server.event_summaries()[0].count, 3);
         // Events outside the retention window are dropped silently.
         let stale = ConnectionEvent { ts: 1, ..event };
         server
@@ -6353,7 +6376,7 @@ mod tests {
         ] {
             assert!(value.get(field).is_some(), "missing field {field}");
         }
-        assert_eq!(value["count"].as_u64(), Some(2));
+        assert_eq!(value["count"].as_u64(), Some(3));
         let _ = fs::remove_dir_all(&directory);
     }
 

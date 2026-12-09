@@ -1,6 +1,6 @@
 #!/bin/sh
 # Download, verify and install the Latchet node for Linux or macOS.
-# Usage: curl -fsSL @LATCHET_DOWNLOAD_BASE@ | sh -s -- [KEY] [--name NAME] [--version VERSION] [--ephemeral] [--user] [--tun] [--local-proxy] [--router] [--gateway]
+# Usage: curl -fsSL @LATCHET_DOWNLOAD_BASE@ | sh -s -- [KEY] [--name NAME] [--version VERSION] [--ephemeral] [--user] [--tun] [--local-proxy] [--router] [--gateway] [--kind server]
 # Running it again on a machine that already has Latchet keeps the previous --router and, when
 # none of --tun, --local-proxy and --gateway is given, those three as well.
 # For unattended installs, pass the join key in LATCHET_JOIN instead of KEY.
@@ -47,6 +47,7 @@ ephemeral=false
 router=false
 gateway=false
 node_name=
+node_kind=
 version=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -61,11 +62,16 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || fail 'Pass a node name after --name.'
             node_name=$2
             shift 2 ;;
+        --kind)
+            [ "$#" -ge 2 ] || fail 'Pass server after --kind.'
+            [ "$2" = server ] || fail 'The only kind is server. Use --kind server.'
+            node_kind=$2
+            shift 2 ;;
         --version)
             [ "$#" -ge 2 ] || fail 'Pass a version after --version.'
             version=$2
             shift 2 ;;
-        -*) fail 'Unknown option. Use --name, --version, --ephemeral, --user, --tun, --local-proxy, --router, or --gateway.' ;;
+        -*) fail 'Unknown option. Use --name, --version, --ephemeral, --user, --tun, --local-proxy, --router, --gateway, or --kind.' ;;
         *)
             [ -z "$join_key" ] || fail 'Pass only one join key.'
             join_key=$1
@@ -328,6 +334,7 @@ if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; 
     # The key goes to a private file in the work directory, never to the output.
     set -- "$work/latchet" login --state-dir "$state_dir" --env-file "$work/login.env"
     if [ -n "$node_name" ]; then set -- "$@" --name "$node_name"; fi
+    if [ -n "$node_kind" ]; then set -- "$@" --kind "$node_kind"; fi
     # The sign-in prints its own paragraph: the link, the code, the wait.
     gap
     "$@" || fail 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.'
@@ -781,6 +788,8 @@ fi
 if [ "$tun" = true ]; then
     para 'Reach other nodes by name, for example:'
     indented 'ping NAME'
+    para 'Publish a port so others can reach it:'
+    indented "$latchet_cmd expose add PORT"
 else
     para 'Reach a port on another node, then open http://localhost:8080:'
     indented "$latchet_cmd forward add 8080 NODE:8080"
