@@ -1,4 +1,107 @@
-# Run a private network on one machine
+# Quick start
+
+Join two Python processes to a private network on the hosted service and
+reach an HTTP service from one to the other. To run the control server
+yourself, see [Run the server yourself](#run-the-server-yourself).
+
+You need Python 3.9 or newer and an email address.
+
+## 1. Create a network
+
+1. Open <https://app.latchet.dev> and sign in with your email address.
+2. Create an organization and a network. A new network allows every node to
+   reach every other node; [policy rules](reference/policy-guide.md) narrow
+   that later.
+
+## 2. Create two join keys
+
+A join key lets one process join the network. Create one for each process.
+
+1. Open the network and select **Join keys**, then **New key**.
+2. Enter a name, leave **Uses** at **One node (single use)**, and select
+   **Create key**.
+3. Copy the key. The panel shows it once.
+4. Repeat for the second key.
+
+Export the keys in two terminals, one key per terminal. Keep them out of
+files and shell history.
+
+```sh
+read -rs LATCHET_JOIN && export LATCHET_JOIN
+```
+
+## 3. Install the SDK
+
+```sh
+pip install latchet
+```
+
+## 4. Serve a service
+
+`server.py` starts an HTTP server on `127.0.0.1:8080` and publishes it on the
+network as port 8000 of the node `web`.
+
+```python
+import asyncio, threading
+from http.server import HTTPServer, SimpleHTTPRequestHandler
+import latchet
+
+threading.Thread(target=HTTPServer(("127.0.0.1", 8080), SimpleHTTPRequestHandler).serve_forever, daemon=True).start()
+
+async def main():
+    node = await latchet.up(name="web", ephemeral=True)  # reads LATCHET_JOIN
+    handle = await node.expose(8000, "127.0.0.1:8080")
+    print("web is up", flush=True)
+    await asyncio.sleep(3600)
+
+asyncio.run(main())
+```
+
+Run it in the first terminal:
+
+```sh
+python server.py
+```
+
+```text
+web is up
+```
+
+## 5. Reach it from another process
+
+`client.py` joins as `client` and requests `web:8000`.
+
+```python
+import asyncio
+import latchet
+
+async def main():
+    node = await latchet.up(name="client", ephemeral=True)  # reads LATCHET_JOIN
+    conn = await node.dial("web", 8000)
+    await conn.write(b"GET / HTTP/1.0\r\n\r\n")
+    print((await conn.read(200)).decode().splitlines()[0])
+    await conn.close()
+    await node.shutdown()
+
+asyncio.run(main())
+```
+
+Run it in the second terminal, with the second key in `LATCHET_JOIN`:
+
+```sh
+python client.py
+```
+
+```text
+HTTP/1.0 200 OK
+```
+
+The first terminal logs the request. Stop `server.py` with Ctrl+C. The node
+`web` is ephemeral and leaves the network when the process ends. The SDK calls
+are in the [Python reference](reference/api-python.md); the other languages
+are in [Installing an SDK](reference/install-sdk.md).
+
+## Run the server yourself
 
 Create a local network, join two nodes, and reach a service published by one
 from the other.
@@ -12,8 +115,6 @@ container image, or `cargo build --release -p latchet-server` in
 [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet); see
 [Operating the control server](operator/server.md#run-a-server)), with Python 3
 and `curl` on `PATH`.
-
-## Quick start
 
 ### 1. Prepare a temporary workspace
 

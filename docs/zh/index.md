@@ -1,12 +1,12 @@
-<!-- source-sha256: 64e29072a62ff1f5cea98a2df8136ed1f7cd2348ed9bbd01075d0e866f812afb -->
+<!-- source-sha256: 29e9c48ce9452040f95973a2b192e4eeb78a43d9f1a6353886bad56bcd48cffc -->
 # Latchet
 
 Latchet 是给程序用的私有网络。程序引入 Latchet 的库，就能加入你的网络，访问其他机器上允许访问的服务。它以普通用户身份运行，不在公网开端口。流量端到端加密，密钥交换用抗量子的混合算法（X25519 加 ML-KEM-768），策略没允许的访问一律不通。
 
 ## 开始
 
-- [在一台机器上试用](quickstart.md)：在自己电脑上跑一个控制服务器和两个节点。
-- [在程序里用 SDK](reference/install-sdk.md)：用 pip、npm、cargo 或 go get 安装；Kotlin 和 Swift 从源码构建。
+- [快速开始](quickstart.md)：把两个 Python 进程接入托管网络，并从一个访问另一个。
+- [在程序里用 SDK](reference/install-sdk.md)：用 pip、npm、cargo 或 go get 安装；Android 用 Kotlin 绑定、iOS 用 Swift 绑定，需要从源码构建。
 - [把一台机器接入你的网络](operator/install.md)：一条命令，再在浏览器里确认。Linux、macOS、Windows。
 - [运行自己的服务端](operator/server.md#run-a-server)：为你的网络运行控制服务器和中继。
 - 用 coding agent 接入？[把这份说明交给它](AGENT.md)。

@@ -114,8 +114,8 @@ REFERENCES = [
 # Documentation pages that live outside the agent kit. Each entry is
 # (source path, page path, title, description, index section).
 EXTRA_PAGES = [
-    ("docs/quickstart.md", "quickstart.md", "Run a private network on one machine",
-     "Start a local control server, join two nodes and reach a published service.",
+    ("docs/quickstart.md", "quickstart.md", "Quick start",
+     "Join two Python processes to a hosted network and reach one from the other; the self-hosted server walkthrough follows.",
      "Start here"),
     ("docs/audit.md", "audit.md", "Verify an approval log",
      "How an auditor verifies a policy approval log offline: the export, the log key, the checkpoint and the append-only consistency check.",

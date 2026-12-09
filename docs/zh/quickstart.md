@@ -1,11 +1,102 @@
-<!-- source-sha256: feb145b73266526b1145580b462b971c58ae0baf9946dc5e5c1791c22469262e -->
-# 在一台机器上试用 Latchet
+<!-- source-sha256: 8a528bf61af187c7b36f14d2e6427395e6c6de2185677ff8e30881073b8a47d8 -->
+# 快速开始
+
+把两个 Python 进程接入托管服务上的私有网络，并让一个进程访问另一个进程提供的 HTTP 服务。想自己运行控制服务器，看[自己运行服务端](#自己运行服务端)。
+
+需要 Python 3.9 或更新版本，以及一个邮箱地址。
+
+## 1. 创建网络
+
+1. 打开 <https://app.latchet.dev>，用邮箱地址登录。
+2. 创建一个组织和一个网络。新网络允许所有节点互相访问；之后可以用[策略规则](reference/policy-guide.md)收窄。
+
+## 2. 创建两把加入密钥
+
+加入密钥让一个进程加入网络。每个进程各创建一把。
+
+1. 打开这个网络，选择**加入密钥**，再选择**新建密钥**。
+2. 输入名称，**使用次数**保持为**一个节点（单次使用）**，选择**创建密钥**。
+3. 复制密钥。面板只显示一次。
+4. 重复一次，创建第二把。
+
+在两个终端里各设置一把密钥。不要把密钥写进文件或 shell 历史。
+
+```sh
+read -rs LATCHET_JOIN && export LATCHET_JOIN
+```
+
+## 3. 安装 SDK
+
+```sh
+pip install latchet
+```
+
+## 4. 提供一个服务
+
+`server.py` 在 `127.0.0.1:8080` 启动一个 HTTP 服务，并把它作为节点 `web` 的 8000 端口发布到网络里。
+
+```python
+import asyncio, threading
+from http.server import HTTPServer, SimpleHTTPRequestHandler
+import latchet
+
+threading.Thread(target=HTTPServer(("127.0.0.1", 8080), SimpleHTTPRequestHandler).serve_forever, daemon=True).start()
+
+async def main():
+    node = await latchet.up(name="web", ephemeral=True)  # reads LATCHET_JOIN
+    handle = await node.expose(8000, "127.0.0.1:8080")
+    print("web is up", flush=True)
+    await asyncio.sleep(3600)
+
+asyncio.run(main())
+```
+
+在第一个终端里运行：
+
+```sh
+python server.py
+```
+
+```text
+web is up
+```
+
+## 5. 从另一个进程访问
+
+`client.py` 以 `client` 的身份加入网络，请求 `web:8000`。
+
+```python
+import asyncio
+import latchet
+
+async def main():
+    node = await latchet.up(name="client", ephemeral=True)  # reads LATCHET_JOIN
+    conn = await node.dial("web", 8000)
+    await conn.write(b"GET / HTTP/1.0\r\n\r\n")
+    print((await conn.read(200)).decode().splitlines()[0])
+    await conn.close()
+    await node.shutdown()
+
+asyncio.run(main())
+```
+
+在第二个终端里，把第二把密钥设为 `LATCHET_JOIN`，然后运行：
+
+```sh
+python client.py
+```
+
+```text
+HTTP/1.0 200 OK
+```
+
+第一个终端会记录这次请求。用 Ctrl+C 停掉 `server.py`。节点 `web` 是临时节点，进程结束后自动离开网络。SDK 的调用见 [Python 参考](reference/api-python.md)，其他语言见[安装 SDK](reference/install-sdk.md)。
+
+## 自己运行服务端
 
 在本机建一个网络，接入两个节点，再从一个节点访问另一个节点发布的服务。
 
 这个演示会在你本机起一个自己的控制服务器，所以用的是这台服务器给出的加入密钥。要把真实机器接入托管服务，看[安装 Latchet 节点](operator/install.md)，在浏览器里登录确认就行，不需要密钥。下面的步骤要在同一个 Bash 会话里做完。开始前先装好 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）和 `latchet-server`（用容器镜像，或者在 [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) 里运行 `cargo build --release -p latchet-server`，见[运行控制服务器](operator/server.md#run-a-server)），并确认 `PATH` 里有 Python 3 和 `curl`。
-
-## 快速开始
 
 ### 1. 准备临时工作目录
 
