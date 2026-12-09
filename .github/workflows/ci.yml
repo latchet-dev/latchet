@@ -180,7 +180,8 @@ jobs:
               }
               [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = $text }
             }
-            $workflowErrorPattern = 'signature|verification keys|verified SHA-256 only|checksum|download|archive|could not start'
+            # The fixed texts of get.ps1 for every stage before the join.
+            $workflowErrorPattern = 'release signature did not verify|verification keys|Verified SHA-256 only|SHA-256 checksum|checksum list|has no Windows|archive is missing|could not start on this computer|stop it before|folder points to another'
 
             # Control: a damaged signature must stop the installer before it installs
             # anything. This is what proves the signature check really runs.

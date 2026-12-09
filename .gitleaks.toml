@@ -26,3 +26,10 @@ condition = "AND"
 paths = ['^reports/transport-data/lab-results\.jsonl$']
 regexTarget = "secret"
 regexes = ['^60ceba142bd218ac4ff1469dd81acf9d2cbd053214b4453295e8cf1152980b30$']
+
+[[rules.allowlists]]
+description = "The installer smoke test joins with the published example key of a domain that does not resolve."
+condition = "AND"
+paths = ['^\.github/workflows/ci\.yml$']
+regexTarget = "secret"
+regexes = ['^latchet1_aebagbafaydqqcikbmga2dqpca\.lropxugvofkmpwcqqufmu5pmde\.join\.invalid$']
