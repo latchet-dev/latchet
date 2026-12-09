@@ -22,8 +22,8 @@ cross-org = ["latchet-proto/cross-org"]
 transport-probe = []
 
 [dependencies]
-latchet-proto = { version = "0.1.1", path = "../latchet-proto" }
-latchet-sys = { version = "0.1.1", path = "../latchet-sys" }
+latchet-proto = { version = "0.1.2", path = "../latchet-proto" }
+latchet-sys = { version = "0.1.2", path = "../latchet-sys" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 getrandom = { workspace = true }

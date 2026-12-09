@@ -2,9 +2,9 @@
 # builds from scripts/build-images.sh).
 #
 # Compose project: latchet-package
-# Images:          ghcr.io/latchet-dev/latchet-server:0.1.1,
-#                  ghcr.io/latchet-dev/latchet-relay:0.1.1,
-#                  ghcr.io/latchet-dev/latchet:0.1.1 (optional tun profile)
+# Images:          ghcr.io/latchet-dev/latchet-server:0.1.2,
+#                  ghcr.io/latchet-dev/latchet-relay:0.1.2,
+#                  ghcr.io/latchet-dev/latchet:0.1.2 (optional tun profile)
 # Host ports:      7300/tcp (control plane), 7301/udp+tcp (relay via host network)
 # Exec CLI port:   7302/tcp (optional tun profile daemon)
 # Data directory:  named volumes latchet-server-data and latchet-relay-data
@@ -18,7 +18,7 @@ name: latchet-package
 
 services:
   server:
-    image: ghcr.io/latchet-dev/latchet-server:0.1.1
+    image: ghcr.io/latchet-dev/latchet-server:0.1.2
     container_name: latchet-package-server
     restart: unless-stopped
     command: ["--data", "/data", "run"]
@@ -28,7 +28,7 @@ services:
       - latchet-server-data:/data
 
   relay:
-    image: ghcr.io/latchet-dev/latchet-relay:0.1.1
+    image: ghcr.io/latchet-dev/latchet-relay:0.1.2
     container_name: latchet-package-relay
     restart: unless-stopped
     # Host networking avoids per-packet NAT and conntrack table overhead on UDP.
@@ -50,7 +50,7 @@ services:
   # The daemon with TUN mode is optional and needs the host TUN device. The
   # daemon socket is published only inside the compose network.
   cli-tun:
-    image: ghcr.io/latchet-dev/latchet:0.1.1
+    image: ghcr.io/latchet-dev/latchet:0.1.2
     container_name: latchet-package-cli
     profiles: ["tun"]
     cap_add: [NET_ADMIN]

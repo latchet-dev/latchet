@@ -15,8 +15,8 @@ categories = ["network-programming", "asynchronous"]
 include = ["Cargo.toml", "README.md", "src/**"]
 
 [dependencies]
-latchet-core = { version = "0.1.1", path = "../latchet-core" }
-latchet-proto = { version = "0.1.1", path = "../latchet-proto" }
+latchet-core = { version = "0.1.2", path = "../latchet-core" }
+latchet-proto = { version = "0.1.2", path = "../latchet-proto" }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 

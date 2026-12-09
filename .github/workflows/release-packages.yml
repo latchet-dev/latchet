@@ -15,7 +15,7 @@ on:
         type: boolean
         default: false
       images_from_tag:
-        description: Rebuild and push the container images of this release tag (for example v0.1.1) from its source; needs dry_run off
+        description: Rebuild and push the container images of this release tag (for example v0.1.2) from its source; needs dry_run off
         type: string
         default: ""
       publish_missing:

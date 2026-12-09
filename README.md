@@ -43,7 +43,7 @@ latchet-server --data /var/lib/latchet run
 ```
 
 The container images are `ghcr.io/latchet-dev/latchet-server` and
-`ghcr.io/latchet-dev/latchet-relay`, for amd64;
+`ghcr.io/latchet-dev/latchet-relay`, for amd64, arm64 and riscv64;
 `packaging/docker/compose.yml` runs both. The ports to open and the
 administration commands are in [Operating the control server](docs/operator/server.md)
 and [Operating a relay](docs/operator/relay.md).

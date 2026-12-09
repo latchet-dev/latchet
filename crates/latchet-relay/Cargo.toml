@@ -11,9 +11,9 @@ name = "latchet-relay"
 path = "src/main.rs"
 
 [dependencies]
-latchet-core = { version = "0.1.1", path = "../latchet-core" }
-latchet-proto = { version = "0.1.1", path = "../latchet-proto" }
-latchet-sys = { version = "0.1.1", path = "../latchet-sys" }
+latchet-core = { version = "0.1.2", path = "../latchet-core" }
+latchet-proto = { version = "0.1.2", path = "../latchet-proto" }
+latchet-sys = { version = "0.1.2", path = "../latchet-sys" }
 clap = { workspace = true }
 hex = { workspace = true }
 ring = { workspace = true }

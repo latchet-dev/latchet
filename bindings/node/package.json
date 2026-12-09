@@ -1,6 +1,6 @@
 {
   "name": "latchet",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Node.js SDK for Latchet: join a private, end-to-end encrypted network from a Node.js process.",
   "license": "Apache-2.0",
   "author": "Latchet contributors",

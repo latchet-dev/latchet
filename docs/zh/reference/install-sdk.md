@@ -1,4 +1,4 @@
-<!-- source-sha256: 12724f6144f01497cb7c58b0cb62070e45692f37fa191a14b0330bdf07941cc6 -->
+<!-- source-sha256: d3cdd1dcf5ae4aec9d0c9292ad0ebfe114433573235f55264fbda9bcf9530f9a -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。
@@ -13,7 +13,7 @@ Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Ko
 pip install latchet
 ```
 
-需要 Python 3.9 或更新。预编译的 wheel 覆盖 Linux x86_64 和 aarch64（glibc 2.31 或更新）、macOS x86_64 和 arm64、Windows x64 和 arm64。其他平台用源码包自行编译。
+需要 Python 3.9 或更新。预编译的 wheel 覆盖 Linux x86_64、aarch64 和 riscv64（glibc 2.31 或更新；riscv64 从 0.1.2 起有）、macOS x86_64 和 arm64、Windows x64 和 arm64。其他平台用源码包自行编译。
 
 ## Node.js
 
@@ -25,7 +25,7 @@ pip install latchet
 npm install latchet
 ```
 
-需要 Node.js 22 或更新。npm 会按你的平台选对应的原生扩展：macOS x64 和 arm64、Linux x64（glibc 和 musl）、Linux arm64（glibc）、Windows arm64 各是一个独立的平台包，Windows x64 的扩展直接在主包里。其他平台从源码构建。
+需要 Node.js 22 或更新。npm 会按你的平台选对应的原生扩展：macOS x64 和 arm64、Linux x64（glibc 和 musl）、Linux arm64 和 riscv64（glibc；riscv64 从 0.1.2 起有）、Windows arm64 各是一个独立的平台包，Windows x64 的扩展直接在主包里。其他平台从源码构建。
 
 ## Rust
 

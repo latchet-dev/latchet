@@ -1489,8 +1489,8 @@ to `latchet.exe`. See [Windows](operator/node-networking.md#windows).
 ## Docker
 
 Set `LATCHET_JOIN` on first start using the official image
-`ghcr.io/latchet-dev/latchet:latest` (or pin a release tag such as `0.1.1`). The
-image is built for amd64 only. Keep the
+`ghcr.io/latchet-dev/latchet:latest` (or pin a release tag such as `0.1.2`). The
+image is built for amd64, arm64 and riscv64. Keep the
 `/var/lib/latchet` volume across container replacements to preserve node
 identity.
 
