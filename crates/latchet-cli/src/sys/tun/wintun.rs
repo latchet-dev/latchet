@@ -12,18 +12,23 @@ use std::io;
 
 use windows_sys::core::{BOOL, GUID};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    CloseHandle, FreeLibrary, GetLastError, LocalFree, ERROR_ALREADY_EXISTS,
     ERROR_BUFFER_OVERFLOW, ERROR_NO_MORE_ITEMS, HANDLE, HMODULE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToAlias, ConvertInterfaceLuidToIndex,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
+};
+use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, SetEvent, WaitForMultipleObjects, INFINITE,
+    AddSIDToBoundaryDescriptor, CreateBoundaryDescriptorW, CreateEventW, CreateMutexW,
+    CreatePrivateNamespaceW, DeleteBoundaryDescriptor, OpenPrivateNamespaceW, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 
 type RawFunction = unsafe extern "system" fn() -> isize;
@@ -46,41 +51,130 @@ type GetRunningDriverVersionFn = unsafe extern "system" fn() -> u32;
 ///
 /// The adapter has one fixed GUID and the resolver rules one fixed comment, so
 /// a second TUN daemon could only fail to create its adapter, after it had
-/// removed the rules of the first. A named mutex that this process never
-/// closes makes a second instance exit before it touches anything. Access denied
-/// means the owner runs as another account, which is also another instance.
+/// removed the rules of the first. A mutex that this process never closes
+/// makes a second instance exit before it touches anything.
+///
+/// The mutex lives in a private namespace whose boundary is the
+/// Administrators group and whose security descriptor admits only
+/// Administrators and SYSTEM. A name in the global namespace would let any
+/// local user create the mutex first, with a descriptor that denies the
+/// daemon, and keep TUN mode off for good.
 pub fn lock_instance() -> io::Result<()> {
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if HELD.load(std::sync::atomic::Ordering::Acquire) {
         return Ok(());
     }
-    let name: Vec<u16> = "Global\\latchet-tun\0".encode_utf16().collect();
+    open_private_namespace()?;
+    let name = wide("latchet-tun-ns\\lock");
     // SAFETY: `name` is NUL-terminated and outlives the call; null security
-    // attributes give the default descriptor. The handle is deliberately never
-    // closed: the lock lasts until the process exits.
+    // attributes give the default descriptor, and the namespace already limits
+    // who can reach the name. The handle is deliberately never closed: the
+    // lock lasts until the process exits.
     let handle = unsafe { CreateMutexW(std::ptr::null(), BOOL::from(false), name.as_ptr()) };
     // SAFETY: reads the calling thread's last error, right after the call.
     let error = unsafe { GetLastError() };
-    let taken = if handle.is_null() {
-        error == ERROR_ACCESS_DENIED
-    } else if error == ERROR_ALREADY_EXISTS {
+    if handle.is_null() {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    if error == ERROR_ALREADY_EXISTS {
         // SAFETY: closes the handle opened just above and not used again.
         unsafe { CloseHandle(handle) };
-        true
-    } else {
-        false
-    };
-    if taken {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "another latchet TUN instance is already running on this machine",
         ));
     }
-    if handle.is_null() {
-        return Err(io::Error::from_raw_os_error(error as i32));
-    }
     HELD.store(true, std::sync::atomic::Ordering::Release);
     Ok(())
+}
+
+/// Creates the private namespace `latchet-tun-ns`, or opens it when another
+/// process created it, and keeps it open for the rest of the process.
+fn open_private_namespace() -> io::Result<()> {
+    let boundary_name = wide("latchet-tun-boundary");
+    let prefix = wide("latchet-tun-ns");
+    let admins = wide("S-1-5-32-544");
+    let descriptor_text = wide("D:(A;;GA;;;BA)(A;;GA;;;SY)");
+
+    let mut sid: PSID = std::ptr::null_mut();
+    // SAFETY: the string is NUL-terminated; on success `sid` is a LocalAlloc
+    // block that is freed below.
+    if unsafe { ConvertStringSidToSidW(admins.as_ptr(), &mut sid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: the string is NUL-terminated; on success `descriptor` is a
+    // LocalAlloc block that is freed below. The size output is not wanted.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            descriptor_text.as_ptr(),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    };
+    let result = if converted == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        namespace_from(&boundary_name, &prefix, sid, descriptor)
+    };
+    // SAFETY: both blocks came from the conversion calls above, are freed once
+    // and are not used afterwards; the namespace keeps no pointer into them.
+    unsafe {
+        LocalFree(sid);
+        if !descriptor.is_null() {
+            LocalFree(descriptor);
+        }
+    }
+    result
+}
+
+fn namespace_from(
+    boundary_name: &[u16],
+    prefix: &[u16],
+    sid: PSID,
+    descriptor: PSECURITY_DESCRIPTOR,
+) -> io::Result<()> {
+    // SAFETY: the name is NUL-terminated; a null reserved argument is the
+    // documented value.
+    let boundary = unsafe { CreateBoundaryDescriptorW(boundary_name.as_ptr(), 0) };
+    if boundary.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `boundary` is the live descriptor from above and `sid` a valid
+    // SID that outlives the call; the SID is copied into the descriptor.
+    let added = unsafe { AddSIDToBoundaryDescriptor(&boundary as *const HANDLE as *mut HANDLE, sid) };
+    let result = if added == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        // SAFETY: `attributes` and the boundary descriptor outlive the call and
+        // `prefix` is NUL-terminated. The namespace handle is deliberately never
+        // closed: the namespace has to stay open as long as the lock is held.
+        let mut namespace =
+            unsafe { CreatePrivateNamespaceW(&attributes, boundary, prefix.as_ptr()) };
+        if namespace.is_null() {
+            // SAFETY: reads the calling thread's last error, right after the call.
+            let error = unsafe { GetLastError() };
+            if error == ERROR_ALREADY_EXISTS {
+                // SAFETY: same live descriptor and NUL-terminated prefix as above.
+                namespace = unsafe { OpenPrivateNamespaceW(boundary, prefix.as_ptr()) };
+            }
+        }
+        if namespace.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    // SAFETY: closes the descriptor created above, once; the namespace does not
+    // refer to it after creation.
+    unsafe { DeleteBoundaryDescriptor(boundary) };
+    result
 }
 
 /// The file name of the library, looked up next to the executable.
