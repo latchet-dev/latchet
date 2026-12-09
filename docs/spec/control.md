@@ -277,6 +277,9 @@ shows who connected to whom reads an `inbound` event with the two nodes swapped,
 so the same connection reported by both ends with the same result is one
 record. Different results stay separate: the opener may see `allowed` where the
 receiver saw `not_published`. A node sends `dir` only when it is `inbound`.
+The `count` of a record is the number of reports merged into it, so a
+connection that both ends report once counts 2. The server drops an `inbound`
+event whose `peer` is not another node of the network.
 
 Events older than 7 days or more than 60 seconds in the future are dropped
 silently without failing the batch. Result: `{}`. Rate limit: 1 per 5 seconds.
