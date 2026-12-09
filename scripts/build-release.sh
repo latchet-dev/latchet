@@ -48,7 +48,9 @@ sign_sums() {
 BUILD_IMAGE="${BUILD_IMAGE:-latchet-release-build:debian11}"
 MIN_GLIBC=2.31
 BUILD_IMAGE_RISCV64="${BUILD_IMAGE_RISCV64:-latchet-rv-build:bookworm}"
-MIN_GLIBC_RISCV64=2.36
+# The RISC-V binary is linked on Debian 12 (2.36) but references nothing newer than
+# glibc 2.34; stage_installer checks that, so the installer's floor stays true.
+MIN_GLIBC_RISCV64=2.34
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="${DIST:-$ROOT/dist/release}"
@@ -182,6 +184,21 @@ stage_installer() (
         )
         binary="${CARGO_TARGET_DIR:-target}/$target/release/$exe"
         if [[ "$binary" != /* ]]; then binary="$ROOT/$binary"; fi
+    fi
+    if [ "$os" = linux ] && [ -z "$libc" ]; then
+        local floor="$MIN_GLIBC"
+        [ "$arch" = riscv64 ] && floor="$MIN_GLIBC_RISCV64"
+        python3 - "$binary" "$floor" <<'PY'
+import re, sys
+
+# The installer promises this glibc floor; a binary that references a newer
+# symbol version would fail to start on the machines it accepts.
+data = open(sys.argv[1], "rb").read()
+floor = tuple(int(part) for part in sys.argv[2].split("."))
+newest = max((tuple(int(part) for part in m.group(1).split(b".")) for m in re.finditer(rb"GLIBC_(\d+\.\d+)(?![\d.])", data)), default=(0, 0))
+if newest > floor:
+    sys.exit("%s needs glibc %d.%d, newer than the installer floor %s" % (sys.argv[1], *newest, sys.argv[2]))
+PY
     fi
     mkdir -p "$INSTALLER_DIST"
     local archive

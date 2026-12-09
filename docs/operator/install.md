@@ -1,6 +1,6 @@
 # Install a Latchet node
 
-Connect a Linux, macOS, or Windows host (x64 or ARM64) with a join key. Run the
+Connect a Linux, macOS, or Windows host (x64 or ARM64; Linux also RISC-V 64-bit) with a join key. Run the
 same command again to upgrade; the node keeps its identity and settings (see
 [Running the installer again](#running-the-installer-again)).
 
@@ -19,6 +19,9 @@ sudo latchet status
 ```
 
 Without systemd on Linux, the daemon runs in the background.
+
+On RISC-V (riscv64) Linux the installer needs glibc 2.34 or newer, which
+means Ubuntu 22.04, Debian 12 and anything newer.
 
 Pass `--user` to install without root under `~/.local/bin`, with state in
 `~/.latchet`. The node starts when you log in: a systemd user service on Linux,
