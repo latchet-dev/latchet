@@ -25,7 +25,7 @@ to be interpreted as described in RFC 2119.
 |---|---|---|
 | 1 | The protocol version becomes 2; version-1 nodes are refused | The protocol has one version and no capability negotiation, and nothing is kept for compatibility before release. |
 | 2 | `ports` is a snapshot of the published ports at creation, with a one-step sync | A service published later must not become reachable by another network without the sharer seeing it. |
-| 3 | A node cut off from the control plane for 3600 seconds drops its `shared` peers | Short outages do not break shares, and revocation still has a fixed upper bound. |
+| 3 | Each share has an offline limit set by the sharer: 1 hour (default), 1 day or none; a node cut off from the control plane longer than that drops the peer | The machine is the sharer's and so is the risk that a revocation goes unheard; the default keeps a fixed bound while surviving short outages, and "none" is an explicit choice that trades the bound away. |
 | 4 | The sharer sees receiving nodes as `<node>-<label>` | The sharer needs to recognize who connects to its machine in logs and the PROXY header. |
 | 5 | The control plane rewrites or removes `shared:` selectors on rename and end | No rule can point at a share that is gone, and a later share with the same name inherits nothing. |
 | 6 | Only the shared node's ticket carries `xn` | Receiving nodes' tickets do not change, and a receiving network is not limited to 8 sharers. |
@@ -67,6 +67,7 @@ Owned by the sharer network.
 | `ports` | port list | `1..64` canonical port specifications ([Policy](policy.md) section 2.2, `icmp` excluded) |
 | `created_at` | UNIX seconds | |
 | `expires_at` | UNIX seconds or null | Optional end of the share, in the future when set |
+| `offline_limit` | integer or null | `3600` (default), `86400`, or null for no limit: how long a node involved in this share keeps using it while cut off from the control plane (section 8.1) |
 | `offer_hash` | 32 bytes or null | `SHA-256` of the offer secret; set to null when the share is accepted or ends |
 | `offer_expires_at` | UNIX seconds | `created_at + 604800` (7 days) |
 | `state` | string | `offered`, `accepted` or `ended` |
@@ -103,6 +104,7 @@ Owned by the receiver network. A share has at most one acceptance.
 | Accept | | yes | no | no |
 | Narrow or widen `ports` | yes | no | no | no |
 | Set or change `expires_at` | yes | no | no | no |
+| Set or change `offline_limit` | yes | no (sees it) | no | no |
 | Revoke | yes | | no | no |
 | Rename `S` in `Y` | no | yes | no | no |
 | Write rules for `S` in `Y` | no | yes (`shared:` selector) | no | no |
@@ -137,6 +139,8 @@ offered --accept--> accepted --revoke | remove | expire | node removed--> ended
   under the deadlines of section 8. Widening needs no new consent from the
   receiver, because the receiver only gains reach into a machine it does not
   own.
+* **Change the offline limit.** The sharer sets `offline_limit` at creation
+  or later. The new value reaches nodes in the next map (section 8.1).
 * **Revoke.** The sharer ends the share in any state.
 * **Remove.** The receiver administrator ends an accepted share.
 * **Expire.** At `expires_at` the control plane ends the share as if revoked.
@@ -282,6 +286,7 @@ node of `X` other than `S` ever sees `R`.
 | `allow_in`, `allow_out` | section 4.1 |
 | `offers` | absent |
 | `shared` | `true` |
+| `offline_limit` | the share's `offline_limit` in seconds; absent when it is null (section 8.1) |
 
 ### 4.3 `R` in the map of `S`
 
@@ -298,6 +303,11 @@ node of `X` other than `S` ever sees `R`.
 | `allow_in`, `allow_out` | section 4.1 |
 | `offers` | absent |
 | `shared` | `true` |
+| `offline_limit` | the share's `offline_limit` in seconds; absent when it is null (section 8.1) |
+
+When two shares relate the same pair (`S` shared into `Y` and `R` shared into
+`X`), both entries carry the smaller finite `offline_limit` of the two, and
+omit it only when both are null.
 
 A foreign node has at most one name and one address in a given network. If
 `R` is also shared into `X`, its shared-in name and address are the ones used
@@ -380,7 +390,10 @@ The relay ticket of `S` gains an optional claim:
 | `xn` | `1..8` network ids, sorted ascending by their text, unique, none equal to `net`: the receiver networks where `S` is accepted |
 
 Only the shared node's ticket carries `xn`. Tickets of receiver nodes do not
-change. The control plane MUST issue a new ticket in the next map whenever the
+change. The lifetime (`exp` minus issue time) of a ticket that carries `xn`
+MUST NOT exceed the smallest non-null `offline_limit` among the shares it
+lists, so a node cut off from the control plane cannot keep cross-network
+relay forwarding beyond that limit. The control plane MUST issue a new ticket in the next map whenever the
 set of receiver networks of `S` changes. A node that applies a ticket whose
 `xn` lost an entry MUST authenticate again to every relay it holds a session
 with, within 5 seconds, so that the relay stops forwarding for the removed
@@ -447,18 +460,39 @@ removal, expiry or narrowing. Either side enforces on its own: the sharer's
 own node `S` stops accepting `R`, so revocation does not depend on the
 receiver's nodes cooperating.
 
-A node whose control channel has been down for 3600 seconds MUST treat every
-`shared` peer as removed (applying the rules above) until it applies a map
-from a new control connection. Native peers are not affected. The value
-balances two needs: a short control plane outage must not cut users off from
-the machines shared with them, and a revoked share must still stop within a
-known time on a node that cannot hear about the revocation. With it, a revoke
-takes effect within 3605 seconds in the worst case, the same order as the
-lifetime of a relay ticket.
-
 A relay may keep forwarding packets for a node that ignores section 7.1 until
-its old ticket expires (at most the ticket lifetime, 3600 seconds by default).
-Those packets cannot open a session, because both nodes enforce their maps.
+its old ticket expires (section 7.1 bounds that lifetime). Those packets cannot
+open a session, because both nodes enforce their maps.
+
+### 8.1 Offline limit
+
+The deadlines above need the node to hear from the control plane. The
+`offline_limit` of a share bounds how long a node that cannot hear keeps using
+it. It balances availability against the revocation deadline: a short control
+plane outage should not cut users off from machines shared with them, and a
+revoke should still take effect within a known time.
+
+* **Delivery.** The control plane copies the share's `offline_limit` into the
+  peer entry on both sides (`peers[].offline_limit`, sections 4.2 and 4.3) and
+  pushes new maps when the sharer changes it. Each node learns the value only
+  from its applied map.
+* **Enforcement.** A node measures, on a monotonic clock, the time since it
+  last received a frame on an authenticated control connection. When that time
+  reaches a peer's `offline_limit`, the node MUST treat that peer as removed
+  (section 8) until it applies a map received on a new control connection.
+  Native peers and `shared` peers without `offline_limit` are not affected.
+* **Tickets.** The lifetime of a ticket that carries `xn` is bounded by the
+  smallest non-null `offline_limit` (section 7.1), so relay forwarding stops on
+  the same schedule.
+* **Worst case.** With a limit of `L` seconds, a revoke, removal, expiry or
+  narrowing takes effect within `L + 5` seconds even on a node that is cut off
+  from the control plane: 3605 seconds with the default, 86405 with one day.
+* **No limit.** When `offline_limit` is null, the 6.5-second deadline holds
+  only for nodes connected to the control plane. A node that is cut off keeps
+  the share working, with every port it had, until it reconnects, however
+  long that takes; a direct path between two such nodes needs no relay, so
+  ticket expiry does not stop it either. The sharer accepts that cost when it
+  chooses no limit.
 
 ## 9. Limits and rate limits
 
@@ -537,7 +571,7 @@ change the name before the share becomes reachable.
 
 | Learner | Learns | Does not learn |
 |---|---|---|
-| Receiver network, about `S` | NodeId; name in `X` and `X`'s label (inside the default name); scoped services and their availability; online and paused state; endpoints (public addresses, needed for direct paths); home relay | `S`'s tags, its address in `X`, other published ports, any other node or the policy of `X` |
+| Receiver network, about `S` | NodeId; name in `X` and `X`'s label (inside the default name); scoped services and their availability; the share's offline limit; online and paused state; endpoints (public addresses, needed for direct paths); home relay | `S`'s tags, its address in `X`, other published ports, any other node or the policy of `X` |
 | Sharer network, about `Y` | `Y`'s label and the network that accepted; for each `R` that `S` can reach or that can reach `S`: NodeId, name, online state, endpoints, home relay and the services `S` may reach | `Y`'s policy, tags, other nodes, the name and address `S` has in `Y` |
 
 The NodeId of `S` is the same in every network it is shared into, so receivers
@@ -567,20 +601,21 @@ below stay as they are.
 | [Policy](policy.md) | 2.1 | Add `shared:<name>`; `*`, `tag:` and `node:` match native nodes only (section 3.1). |
 | [Policy](policy.md) | 2, 3, 6, 7 | Positions where `shared:` is allowed and the new `invalid_policy` cases (section 3.2). |
 | [Policy](policy.md) | 5 | Compilation of cross-network pairs (section 3.3); ingress implicit permissions never involve shared or projected nodes. |
-| [Network map](netmap.md) | 1.2 | New optional member `shared` (bool, only `true`, absent means `false`). |
+| [Network map](netmap.md) | 1.2 | New optional members `shared` (bool, only `true`, absent means `false`) and `offline_limit` (integer `3600` or `86400`, only on `shared` peers). |
 | [Network map](netmap.md) | 1.1, 1.5, 1.6 | `routes_out[].via`, `routes_in[].src`, `endpoints[].target` and `names[].targets` MUST NOT name a `shared` peer. |
 | [Network map](netmap.md) | 1.4 | Ticket payload may carry `xn` ([Relay](relay.md) section 6). |
 | [Network map](netmap.md) | 2 | Visibility and permissions of shared and projected peers (section 4.1). |
 | [Network map](netmap.md) | 4 | Nodes MUST NOT use multihop toward a `shared` peer. |
-| [Network map](netmap.md) | 6 | New checks: the restrictions of section 4.4; `xn`, when present, is `1..8` sorted unique network ids none equal to `network.id`. |
+| [Network map](netmap.md) | 6 | New checks: the restrictions of section 4.4; `offline_limit` only on `shared` peers and only `3600` or `86400`; `xn`, when present, is `1..8` sorted unique network ids none equal to `network.id`. |
 | [Relay](relay.md) | 6 | Optional claim `xn` (section 7.1); payload limit stays 512 bytes. |
+| [Network map](netmap.md) | 1.4 | A ticket carrying `xn` has a lifetime no longer than the smallest non-null `offline_limit` of its shares (section 7.1). |
 | [Relay](relay.md) | 7 | Replace "Cross-network forwarding is strictly forbidden" with the rule of section 7.3, including the `PEER_GONE` equivalence and the 16-sessions-per-NodeId bound. |
 | [Relay](relay.md) | 2.2 | State that `TRANSIT` never crosses networks. |
 | [Path layer](path.md) | 6 | Nodes re-authenticate within 5 seconds when their ticket's `xn` shrinks (section 7.1). |
 | [Identity and credentials](identity.md) | 3 | Shared-in names occupy the receiving namespace and may be renamed; projected names occupy the sharer namespace (section 5). |
 | [Identity and credentials](identity.md) | 5.1 | Shared-in and projected addresses come from the network's range and count toward its capacity and growth (section 6). |
 | [Identity and credentials](identity.md) | 5.2 | `ip6` of a shared or projected peer is derived from the viewing network's id; collisions refuse acceptance or projection. |
-| [Peer sessions (QUIC)](session.md) | 8 | Add the 3600-second rule for `shared` peers (section 8). |
+| [Peer sessions (QUIC)](session.md) | 8 | Add the offline limit rule for `shared` peers (section 8.1). |
 | [PROXY protocol version 2 header](local-services.md) | 2 | A `shared` peer has no `0xE1` TLVs; `0xE0` carries its name in the receiving node's network. |
 | [Network lock (experimental)](lock.md) | 6 | Server refuses shares in locked networks and refuses to enable lock while shares exist. |
 | [Approval log](approvals.md) | 2 | Policy changes made by the control plane for a share are recorded as policy applications (section 3.5). |
@@ -616,6 +651,13 @@ visible to people.
   one action, "Sync with published ports", that replaces `ports` with the ports
   the machine publishes now. The interface shows which ports it adds and
   removes before applying it.
+* **Offline limit.** The default (1 hour) applies without any action and is
+  shown on the share. It can be changed only under the share's advanced
+  settings, as one line with the choices 1 hour, 1 day and no limit, labelled
+  "Stops working after being offline for" (Chinese: 断开多久后自动失效).
+  Choosing no limit shows one sentence on its cost: a machine that is offline
+  keeps the share working until it reconnects, even after a revoke. The
+  receiver sees the value but cannot change it.
 * **Accepting.** Opening the link shows who shares which machine and which
   ports. One action accepts it. Before confirming, the interface shows the
   name the machine will get (editable) and the rule that will be added, as a
