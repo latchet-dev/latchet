@@ -192,6 +192,8 @@ function Write-LatchetProxyHint {
     if ($tunOn) {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'
         Write-LatchetCommand 'ping NAME'
+        Write-LatchetParagraph 'Publish a port so others can reach it:'
+        Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
     }
 }
 

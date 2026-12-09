@@ -761,6 +761,8 @@ fi
 if [ "$tun" = true ]; then
     para 'Reach other nodes by name, for example:'
     indented 'ping NAME'
+    para 'Publish a port so others can reach it:'
+    indented "$latchet_cmd expose add PORT"
 else
     para 'Reach a port on another node, then open http://localhost:8080:'
     indented "$latchet_cmd forward add 8080 NODE:8080"

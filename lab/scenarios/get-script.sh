@@ -690,6 +690,7 @@ lab_compose exec -T systemd sh -c 'systemctl mask --now systemd-resolved >/dev/n
 output=$(printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" --tun 2>&1)
 # With TUN the next step is plain names, not forward.
 check_block "$output" 'Reach other nodes by name, for example:' 'ping NAME'
+check_block "$output" 'Publish a port so others can reach it:' 'latchet expose add PORT'
 record 'Debian with systemd, --tun' "$output"
 not grep -Fq 'latchet forward' <<<"$output"
 lab_compose exec -T systemd grep -Fxq 'ReadWritePaths=/etc' "$tun_unit"
