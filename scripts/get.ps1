@@ -27,8 +27,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-# The text of this installer, as the person ran it, for the administrator
-# copy of it. It is read here, where $MyInvocation is the script's own.
 # Show a failure as the plain sentences it carries, as the shell installer
 # does, not as a PowerShell error record. Exit only when run as a file: run
 # from irm, exit would close the person's PowerShell window.
@@ -80,11 +78,24 @@ function ConvertTo-LatchetLiteral {
 # The whole text of this installer, for the administrator copy. It is read
 # from the root of the syntax tree of a function defined here, so it is the
 # same under a saved file, `& ([scriptblock]::Create(...))` and `irm ... | iex`.
+# The root is accepted only when it is this installer itself: a script block
+# with a param block that defines the function as a top-level statement. Inside
+# a wrapper such as `iex "& { $(irm ...) } -Key x; other"` the root is the
+# caller's text, which must not be run as administrator.
 function Get-LatchetSelfText {
     $command = Get-Command Invoke-LatchetElevated -CommandType Function -ErrorAction SilentlyContinue
-    if (-not $command -or -not $command.ScriptBlock) { return '' }
-    $node = $command.ScriptBlock.Ast
+    $wrapped = 'This installer cannot run inside another script block. Run & ([scriptblock]::Create((irm @LATCHET_DOWNLOAD_BASE@/windows))) with the same options.'
+    if (-not $command -or -not $command.ScriptBlock) { throw $wrapped }
+    $function = $command.ScriptBlock.Ast
+    $node = $function
     while ($node.Parent) { $node = $node.Parent }
+    $top = $false
+    if ($node -is [Management.Automation.Language.ScriptBlockAst] -and $node.ParamBlock -and $node.EndBlock) {
+        foreach ($statement in $node.EndBlock.Statements) {
+            if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -eq 'Invoke-LatchetElevated') { $top = $true }
+        }
+    }
+    if (-not $top) { throw $wrapped }
     $node.Extent.Text
 }
 
@@ -311,7 +322,7 @@ function Invoke-LatchetSshKeygen {
 
 # Checks SHA256SUMS against its signature: 'verified', 'mismatch', or
 # 'unsupported' when this ssh-keygen cannot read the release keys. OpenSSH
-# older than 8.2 (a fresh Windows 10 has 8.1) does not know ED25519-SK keys.
+# older than 8.2 (Windows 10 ships 8.1) does not know ED25519-SK keys.
 # Whether it can is decided only from the keys this installer carries and the
 # local tool, never from the downloaded signature, which an attacker controls:
 # a forged one could otherwise name an unknown key type and ask for the check
@@ -608,7 +619,10 @@ try {
     # not know `-Y verify` and answer with an option error.
     # The copy that runs as administrator takes the one Windows ships before
     # anything a user's PATH names.
-    $sshKeygen = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
+    # A 32-bit PowerShell on 64-bit Windows sees System32 redirected to
+    # SysWOW64, which has no OpenSSH; Sysnative reaches the real folder.
+    $systemFolder = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
+    $sshKeygen = Join-Path $env:SystemRoot "$systemFolder\OpenSSH\ssh-keygen.exe"
     if (-not (Test-Path -LiteralPath $sshKeygen -PathType Leaf)) {
         $found = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         $sshKeygen = if ($found) { $found.Source } else { $null }
@@ -783,8 +797,14 @@ try {
             [IO.File]::WriteAllText($joinFile, $join)
         }
         Remove-Item -LiteralPath (Join-Path $installDir 'daemon.log'), (Join-Path $installDir 'daemon.log.1') -ErrorAction SilentlyContinue
-        [IO.File]::WriteAllText((Join-Path $installDir 'first-start'), '')
-        Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+        $firstStart = Join-Path $installDir 'first-start'
+        [IO.File]::WriteAllText($firstStart, '')
+        try {
+            Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+        } catch {
+            Remove-Item -LiteralPath $firstStart -Force -ErrorAction SilentlyContinue
+            throw
+        }
         $status = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Status -ResultPath $resultPath
         if (-not $status.configured) {
             Write-LatchetParagraph "Installed $exe." 'Set LATCHET_JOIN and run the installer again to join.'
