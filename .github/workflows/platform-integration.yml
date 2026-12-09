@@ -281,15 +281,15 @@ jobs:
           for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18080/ >/dev/null 2>&1 && break; sleep 0.2; done
           "$BIN/latchet" expose add 18080 --target 127.0.0.1:18080 --state-dir "$D/db"
 
-          # The resolver file appears once the daemon has its map.
-          FILE=""
+          # The resolver file of the network suffix appears once the daemon has
+          # its map; the suffix is the default one.
+          SUFFIX=latchet.internal
+          FILE="/etc/resolver/$SUFFIX"
           for _ in $(seq 1 60); do
-            FILE="$(grep -l '^# latchet:' /etc/resolver/* 2>/dev/null | head -n 1 || true)"
-            [ -n "$FILE" ] && break
+            [ -f "$FILE" ] && break
             sleep 0.5
           done
-          [ -n "$FILE" ] || { echo "::error::no resolver file was written"; exit 1; }
-          SUFFIX="$(basename "$FILE")"
+          [ -f "$FILE" ] || { echo "::error::no resolver file was written"; exit 1; }
           cat "$FILE"
           grep -q "^search $SUFFIX\$" "$FILE" || { echo "::error::the resolver file has no search line"; exit 1; }
 
