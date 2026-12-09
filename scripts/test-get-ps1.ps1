@@ -99,6 +99,18 @@ if ($IsWindows -eq $false) {
     $stillFails = Get-LatchetSignatureResult -SshKeygen $readable -Signers 'id namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAA' -Sums $sums -Signature $sig -Folder $sigDir
     if ($stillFails -eq 'mismatch') { Write-Output 'PASS the words "unknown key type" in the output do not skip the check' } else { Write-Output "FAIL output decides: $stillFails"; $failures++ }
 }
+# Under `irm | iex` the installer cannot read its own text; it says so instead
+# of copying the person's command line into the administrator window.
+$assertStart = $text.IndexOf('function Assert-LatchetSelfText')
+$assertEnd = $text.IndexOf("`n}`n", $assertStart) + 3
+if ($assertStart -lt 0 -or $assertEnd -le $assertStart) { throw 'get.ps1 no longer has Assert-LatchetSelfText.' }
+. ([scriptblock]::Create($text.Substring($assertStart, $assertEnd - $assertStart)))
+$iexMessage = ''
+try { Assert-LatchetSelfText 'irm https://example.test/windows | iex' } catch { $iexMessage = $_.Exception.Message }
+if ($iexMessage.Contains('started with iex') -and $iexMessage.Contains('& ([scriptblock]::Create((irm ') -and $iexMessage -notmatch '\?') { Write-Output 'PASS a partial copy of the installer is refused with the scriptblock form' } else { Write-Output "FAIL iex message: $iexMessage"; $failures++ }
+$whole = $null
+try { Assert-LatchetSelfText $text; $whole = 'accepted' } catch { $whole = $_.Exception.Message }
+if ($whole -eq 'accepted') { Write-Output 'PASS the whole installer text is accepted' } else { Write-Output "FAIL whole text refused: $whole"; $failures++ }
 # The error in the daemon's last output is surfaced in its own words.
 $functionStart = $text.IndexOf('function Get-LatchetDaemonError')
 $functionEnd = $text.IndexOf('$script:printed = $false')
