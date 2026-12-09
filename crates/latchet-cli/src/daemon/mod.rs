@@ -351,7 +351,7 @@ async fn run_session(
     };
     let (phase_tx, phase_rx) = watch::channel(initial_phase);
     let handler: Arc<dyn Handler> = Arc::new(SwitchableHandler { phase: phase_rx });
-    let mut serve = tokio::spawn(server::serve(listener, handler, shutdown_rx.clone()));
+    let serve = tokio::spawn(server::serve(listener, handler, shutdown_rx.clone()));
 
     let join_token = match immediate_token {
         Some(token) => token,
@@ -614,14 +614,13 @@ async fn run_session(
     });
 
     let waiting = wait_shutdown(shutdown_rx);
-    tokio::pin!(waiting);
-    tokio::select! {
-        _ = crate::sys::signal::shutdown() => {}
-        _ = &mut waiting => {}
-        _ = &mut serve => {}
-    }
-    let _ = shutdown_tx.send(true);
-    let _ = serve.await;
+    let stop = async {
+        tokio::select! {
+            _ = crate::sys::signal::shutdown() => {}
+            _ = waiting => {}
+        }
+    };
+    until_stopped(stop, serve, &shutdown_tx).await;
     saved_forwards.abort();
     if let Some(task) = config_watcher {
         task.abort();
@@ -648,6 +647,28 @@ async fn run_session(
         Some(previous) => SessionEnd::Restart(previous),
         None => SessionEnd::Stopped,
     })
+}
+
+/// Waits for a stop request or for the control socket task to end, then stops
+/// the socket task and waits for it.
+///
+/// A `latchet down` makes both ready at once; the task must not be awaited
+/// again after the select already saw it finish, or the daemon panics before it
+/// removes the TUN device's routes and resolver settings.
+async fn until_stopped(
+    stop: impl Future<Output = ()>,
+    mut serve: JoinHandle<()>,
+    shutdown_tx: &watch::Sender<bool>,
+) {
+    tokio::pin!(stop);
+    let finished = tokio::select! {
+        _ = &mut stop => false,
+        _ = &mut serve => true,
+    };
+    let _ = shutdown_tx.send(true);
+    if !finished {
+        let _ = serve.await;
+    }
 }
 
 async fn stop_before_ready(
@@ -2612,6 +2633,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop request and a finished control socket task at the same moment,
+    /// as `latchet down` produces them, must not panic whichever one the
+    /// select picks.
+    #[tokio::test]
+    async fn a_stop_that_meets_a_finished_socket_task_does_not_panic() {
+        for _ in 0..64 {
+            let serve = tokio::spawn(async {});
+            while !serve.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            until_stopped(std::future::ready(()), serve, &shutdown_tx).await;
+            assert!(*shutdown_rx.borrow());
+        }
+    }
 
     #[test]
     fn a_forward_request_asks_for_exactly_one_local_endpoint() {
