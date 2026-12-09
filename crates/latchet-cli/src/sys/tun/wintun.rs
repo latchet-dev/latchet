@@ -2,9 +2,9 @@
 //! project.
 //!
 //! wintun.dll is loaded at run time from the directory of the executable only,
-//! never from the current directory or `PATH`, so a TUN daemon running as
-//! Administrator cannot be made to load a planted copy from a folder a user
-//! can write. The library exports a small C API (`wintun.h`); this module
+//! never from the current directory or `PATH`, and only when its SHA-256 is
+//! that of the pinned Wintun build (`super::pin`), so a TUN daemon running as
+//! Administrator cannot be made to load a planted copy. The library exports a small C API (`wintun.h`); this module
 //! wraps the eleven functions TUN mode needs and nothing else.
 
 use std::ffi::c_void;
@@ -20,8 +20,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
-    LOAD_LIBRARY_SEARCH_SYSTEM32,
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE,
@@ -71,15 +70,36 @@ fn wide(text: &str) -> Vec<u16> {
 
 impl Library {
     fn load() -> io::Result<Self> {
-        let name = wide(LIBRARY);
+        let path = std::env::current_exe()?
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "latchet.exe has no folder"))?
+            .join(LIBRARY);
+        // The file is read, checked and then loaded by the same full path. The
+        // installer puts it in a folder only Administrators can write for a
+        // system install; for a per-user install the folder belongs to the user
+        // whose rights the daemon has anyway.
+        let expected = super::pin::expected().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TUN mode has no pinned wintun.dll for this architecture",
+            )
+        })?;
+        let bytes = std::fs::read(&path).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{LIBRARY} could not be read from the folder of latchet.exe ({error})"),
+            )
+        })?;
+        super::pin::verify(&bytes, expected)?;
+        let name = wide(&path.display().to_string());
         // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the
-        // call; the flags restrict the search to the executable's directory
-        // and, for the library's own imports, System32.
+        // call; the flags restrict the library's own imports to its folder and
+        // System32.
         let module = unsafe {
             LoadLibraryExW(
                 name.as_ptr(),
                 std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
             )
         };
         if module.is_null() {

@@ -309,6 +309,19 @@ impl<'de> Deserialize<'de> for NetworkId {
     }
 }
 
+/// Labels no node or service may take. Windows asks for `wpad` (proxy
+/// auto-discovery) and `isatap` (IPv6 transition) under every DNS suffix it
+/// knows; a peer that owned either name could answer those queries and steer a
+/// machine's proxy settings.
+pub const RESERVED_LABELS: [&str; 2] = ["wpad", "isatap"];
+
+/// Whether `label` is one of [`RESERVED_LABELS`].
+pub fn is_reserved_label(label: &str) -> bool {
+    RESERVED_LABELS
+        .iter()
+        .any(|reserved| label.eq_ignore_ascii_case(reserved))
+}
+
 /// A node name: one DNS label, unique inside a network.
 ///
 /// Lowercase letters, digits and hyphens only. A name may not start or end with

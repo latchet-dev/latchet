@@ -62,19 +62,22 @@ const READ_QUEUE: usize = 256;
 
 /// The hosts file whose managed block names the peers.
 pub fn default_hosts_path() -> PathBuf {
-    super::system_root().join(r"System32\drivers\etc\hosts")
+    super::system_directory().join(r"drivers\etc\hosts")
 }
 
 /// The error for a device that could not be created for another reason than
 /// permission.
 pub fn open_failure(error: &io::Error) -> ErrorObject {
-    if error.kind() == io::ErrorKind::NotFound {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    ) {
         return ErrorObject::new(
             ErrorCode::IoError,
             format!("The TUN adapter could not be created: {error}."),
         )
         .with_hint(
-            "Run the installer again with -Tun, which puts wintun.dll next to latchet.exe, or copy wintun.dll for this computer's architecture from the Wintun download into that folder.",
+            "Run the installer again with -Tun. It puts a checked wintun.dll next to latchet.exe.",
         );
     }
     ErrorObject::new(
@@ -121,6 +124,12 @@ impl TunDevice {
     /// Needs Administrator rights. A missing wintun.dll is reported as
     /// `NotFound`, a refused adapter as `PermissionDenied`.
     pub fn open(config: &TunConfig) -> io::Result<Self> {
+        // A run that was killed leaves its resolver rule behind (the adapter,
+        // its routes and its suffix went with the process). Remove it before
+        // anything else, so a start that fails below still cleans up.
+        if let Err(error) = crate::sys::nrpt::remove_stale(&SystemRunner, &super::powershell()) {
+            warn!(%error, "a resolver rule of an earlier run could not be removed");
+        }
         let device =
             wintun::Device::create(&config.name, TUNNEL_TYPE, &ADAPTER_GUID, RING_CAPACITY)?;
         info!(
@@ -130,12 +139,6 @@ impl TunDevice {
             "Wintun adapter created"
         );
         configure(&SystemRunner, device.index(), config)?;
-        // A run that was killed leaves its resolver rule behind (the adapter,
-        // its routes and its suffix went with the process); remove it before
-        // this run decides whether it wants one.
-        if let Err(error) = crate::sys::nrpt::remove_stale(&SystemRunner, &super::powershell()) {
-            warn!(%error, "a resolver rule of an earlier run could not be removed");
-        }
         let device = Arc::new(device);
         let (sender, packets) = mpsc::channel(READ_QUEUE);
         let reading = Arc::clone(&device);
@@ -294,10 +297,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_missing_or_refused_library_points_to_the_installer() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::InvalidData] {
+            let error = open_failure(&io::Error::new(kind, "wintun.dll"));
+            assert!(error.hint.contains("Run the installer again"));
+            assert!(!error.hint.contains("copy"));
+        }
+    }
+
+    #[test]
     fn the_hosts_file_is_under_the_windows_directory() {
         let path = default_hosts_path();
-        assert!(path.starts_with(super::super::system_root()));
-        assert!(path.ends_with(r"System32\drivers\etc\hosts"));
+        assert!(path.starts_with(super::super::system_directory()));
+        assert!(path.ends_with(r"drivers\etc\hosts"));
     }
 
     #[test]

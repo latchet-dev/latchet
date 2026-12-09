@@ -285,9 +285,24 @@ rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 System install (in an elevated PowerShell):
 
 ```powershell
+$exe = "$env:ProgramFiles\Latchet\latchet.exe"
+if (Test-Path $exe) {
+    & $exe down --logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
+}
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue
 Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# TUN mode leaves a DNS rule and a block in the hosts file if the daemon was
+# killed; remove them if they are still there.
+Get-DnsClientNrptRule | Where-Object Comment -like 'latchet:*' | Remove-DnsClientNrptRule -Force
+$hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
+$skip = $false
+$lines = @(Get-Content -LiteralPath $hosts | ForEach-Object {
+    if ($_.Trim() -eq '# latchet: managed host names below, do not edit') { $skip = $true }
+    if (-not $skip) { $_ }
+    if ($_.Trim() -eq '# latchet: end of managed host names') { $skip = $false }
+})
+[IO.File]::WriteAllLines($hosts, [string[]]$lines)
 Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
@@ -306,7 +321,8 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorActio
 ### What is deleted and what is kept
 
 * **Deleted:** the `latchet` binary, systemd unit / launchd plist / LaunchAgent /
-  Windows scheduled task, local state directory (`node.key`, `state.json`, daemon
+  Windows scheduled task, the DNS rule and the hosts file block that Windows TUN mode
+  leaves behind, local state directory (`node.key`, `state.json`, daemon
   socket, logs), and `/etc/latchet`.
 * **Kept:** application code and data, other services, and the node record on
   the control plane (remove it with `latchet-server admin node remove NAME`).
