@@ -200,6 +200,11 @@ if newest > floor:
     sys.exit("%s needs glibc %d.%d, newer than the installer floor %s" % (sys.argv[1], *newest, sys.argv[2]))
 PY
     fi
+    # The Windows binaries are in no release directory, so the installer stage
+    # is where their size meets the budget.
+    if [ "$os" = windows ]; then
+        python3 "$ROOT/scripts/check-size-budgets.py" --budgets "$ROOT/scripts/size-budgets.json" --binary "$target=$binary"
+    fi
     mkdir -p "$INSTALLER_DIST"
     local archive
     scratch="$(mktemp -d "$INSTALLER_DIST/.stage.XXXXXXXX")"

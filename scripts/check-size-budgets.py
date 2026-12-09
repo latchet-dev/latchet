@@ -447,6 +447,21 @@ def check_release_dir(release_dir: pathlib.Path, budgets: dict, strict: bool = F
     return problems
 
 
+def check_binary(spec: str, budgets: dict) -> list[str]:
+    """Check one built CLI binary given as TRIPLE=PATH against cli_binary_bytes."""
+    triple, _, raw = spec.partition("=")
+    path = pathlib.Path(raw)
+    limit = budgets.get("release_artifacts", {}).get("cli_binary_bytes", {}).get(triple)
+    if not triple or not raw or not path.is_file():
+        return [f"binary {spec!r}: expected TRIPLE=PATH of an existing file"]
+    if not _positive_int(limit):
+        return [f"binary cli[{triple}]: missing budget entry"]
+    size = path.stat().st_size
+    if size > limit:
+        return [f"binary {triple} {path.name} size={size} exceeds budget {limit} (release_artifacts.cli_binary_bytes in scripts/size-budgets.json)"]
+    return []
+
+
 def check_installer_dir(installer_dir: pathlib.Path, budgets: dict, strict: bool = False) -> list[str]:
     problems: list[str] = []
     arc_budgets = budgets.get("release_artifacts", {}).get("installer_archive_bytes", {})
@@ -723,6 +738,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--size-json", type=pathlib.Path)
     parser.add_argument("--release-dir", type=pathlib.Path)
     parser.add_argument("--installer-dir", type=pathlib.Path)
+    parser.add_argument("--binary", action="append", default=[], metavar="TRIPLE=PATH",
+                        help="a built CLI binary to check against cli_binary_bytes (repeatable)")
     parser.add_argument("--sdk-dir", type=pathlib.Path)
     parser.add_argument("--memory-json", type=pathlib.Path)
     parser.add_argument("--resource-json", type=pathlib.Path)
@@ -739,6 +756,7 @@ def main(argv: list[str]) -> int:
             args.size_json,
             args.release_dir,
             args.installer_dir,
+            args.binary,
             args.sdk_dir,
             args.memory_json,
             args.resource_json,
@@ -747,7 +765,7 @@ def main(argv: list[str]) -> int:
     ):
         parser.error(
             "pass at least one target (--size-json, --release-dir, --installer-dir, --sdk-dir, "
-            "--memory-json, --resource-json, --validate-budgets) or --self-test"
+            "--binary, --memory-json, --resource-json, --validate-budgets) or --self-test"
         )
 
     budgets = json.loads(args.budgets.read_text(encoding="utf-8"))
@@ -762,6 +780,8 @@ def main(argv: list[str]) -> int:
         problems.extend(check_release_dir(args.release_dir, budgets, strict=args.strict))
     if args.installer_dir:
         problems.extend(check_installer_dir(args.installer_dir, budgets, strict=args.strict))
+    for spec in args.binary:
+        problems.extend(check_binary(spec, budgets))
     if args.sdk_dir:
         problems.extend(check_sdk_dir(args.sdk_dir, budgets, strict=args.strict))
     if args.memory_json:
