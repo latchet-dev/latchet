@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# A real Latchet network on this Mac for the Apple SDK tests: the control plane
-# with its embedded relay and the Rust echo node, built from this checkout and
-# run on loopback. The macOS test run and the iOS simulator (which shares the
-# Mac's loopback) join it with the printed join key file.
+# A real Latchet network on the CI machine for the Apple and Android SDK tests:
+# the control plane with its embedded relay and the Rust echo node, built from
+# this checkout and run on loopback. The macOS test run and the iOS simulator
+# (which shares the host's loopback) join it with the printed join key file.
 #
 # Usage: scripts/apple-network.sh start DIR   builds, starts, waits until ready
 #        scripts/apple-network.sh stop DIR    stops what start launched
 #
 # DIR holds the server data, logs, pid files and DIR/join.token (mode 0600; the
 # token is never printed). Set LATCHET_NETWORK_LAN=1 to listen on all
-# interfaces and advertise the Mac's LAN address instead of loopback, so an
-# Android emulator (whose 127.0.0.1 is the guest) can reach it through its NAT.
+# interfaces and advertise the host's address instead of loopback, so an
+# Android emulator (whose 127.0.0.1 is the guest) can reach it through its NAT;
+# the emulator's alias for the host, 10.0.2.2, is advertised as well.
 # Set LATCHET_NETWORK_PROXY=1 to put a fault-injecting, packet-counting proxy
 # in front of the control plane and relay (excluding rustecho by PID) and
 # advertise primary/secondary control endpoints on port 17300.
@@ -25,12 +26,16 @@ DIR="${2:-}"
 mkdir -p "$DIR"
 DIR=$(cd "$DIR" && pwd)
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
-LAN_IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || ifconfig | awk '/inet / && $2 != "127.0.0.1" {print $2; exit}' || true)
+if [ "$(uname -s)" = Darwin ]; then
+    LAN_IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || ifconfig | awk '/inet / && $2 != "127.0.0.1" {print $2; exit}' || true)
+else
+    LAN_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") {print $(i + 1); exit}}' || true)
+fi
 CONTROL=127.0.0.1:17300
 RELAY=127.0.0.1:17301
 ADVERTISE=127.0.0.1
 if [ "${LATCHET_NETWORK_LAN:-}" = 1 ]; then
-    [ -n "$LAN_IP" ] || { echo "apple-network: no LAN address on en0 or en1" >&2; exit 1; }
+    [ -n "$LAN_IP" ] || { echo "apple-network: no LAN address found" >&2; exit 1; }
     ADVERTISE="$LAN_IP"
     CONTROL=0.0.0.0:17300
     RELAY=0.0.0.0:17301
@@ -121,7 +126,9 @@ start)
         sleep 1
         curl -fsS "$PROXY_ADMIN/reset" >/dev/null
     else
-        init=$("$server" --json --data "$DIR/server" init --listen "$CONTROL" --relay "$RELAY" --advertise "$ADVERTISE")
+        extra_advertise=()
+        [ "${LATCHET_NETWORK_LAN:-}" = 1 ] && extra_advertise=(--advertise 10.0.2.2)
+        init=$("$server" --json --data "$DIR/server" init --listen "$CONTROL" --relay "$RELAY" --advertise "$ADVERTISE" ${extra_advertise[@]+"${extra_advertise[@]}"})
         ( umask 077; printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"], end="")' > "$DIR/join.token" )
         [ -s "$DIR/join.token" ] || { echo "apple-network: server init gave no join key" >&2; exit 1; }
 
