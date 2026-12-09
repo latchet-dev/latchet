@@ -1452,9 +1452,11 @@ Programs that use the SDK need none of these.
 
 ## Windows
 
-In an Administrator PowerShell (5.1 or later); add `-Name NAME` to set the node
-name. Without a key the installer prints a link and a code, as on Linux, and
-waits until you confirm in the browser:
+In PowerShell 5.1 or later; add `-Name NAME` to set the node name. Windows
+shows one administrator prompt; choose Yes, and the installer continues in a
+new window that stays open until you press Enter. Without a key the installer
+prints a link and a code, as on Linux, and waits until you confirm in the
+browser:
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
@@ -1465,6 +1467,14 @@ For an unattended install, pass a join key:
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
 ```
+
+When the installer has to ask Windows for administrator rights, it hands a join
+key to the administrator window through a file named `key` in a new folder
+`%TEMP%\latchet-<random>`, readable only by you and by administrators. The
+window deletes the file as soon as it has read it, and the folder is removed
+when the installer ends. If the installer is killed in between, that folder can
+stay behind with the key in it; delete it, and revoke the key if others share
+the account.
 
 The installer places files under `%ProgramFiles%\Latchet` and registers a
 `Latchet` scheduled task running as SYSTEM at boot. Run `latchet status`,
@@ -1480,8 +1490,10 @@ Pass `-LocalProxy` to also turn on the local HTTP proxy. Afterwards, run
 at it; the installer prints the exact command, with the state folder.
 
 Pass `-Tun` to turn on TUN, so every program reaches other nodes by name, for
-example `ping NAME`. TUN needs Administrator rights, so `-Tun` cannot be
-combined with `-User` or `-Ephemeral`. The installer also downloads Wintun, the
+example `ping NAME`. TUN needs Administrator rights, so `-Tun` installs for the
+whole computer and cannot be combined with `-User` or `-Ephemeral`. If you
+choose No at the prompt, nothing is installed; run the installer with
+`-User -LocalProxy` to use Latchet without a network adapter. The installer also downloads Wintun, the
 network adapter driver of the WireGuard project, from `www.wintun.net`, checks
 its SHA-256 checksum and its WireGuard LLC signature, and puts `wintun.dll` next
 to `latchet.exe`. See [Windows](operator/node-networking.md#windows).
@@ -1550,7 +1562,9 @@ See [Run a Latchet node in Kubernetes](operator/kubernetes.md).
 
 The installer verifies SHA-256 before unpacking. If `ssh-keygen` (OpenSSH 8.2
 or newer) is on `PATH`, it also verifies `SHA256SUMS.sig` with the embedded
-release keys. Without it, the installer says so and checks SHA-256 only. For
+release keys. Without it, or with an older OpenSSH that cannot read the release key (the one
+in Windows 10 is 8.1), the installer says so and checks SHA-256 only. A
+signature that does not match still stops the install. For
 manual checks, see [Verify a release](verify.md).
 
 ## Uninstall
@@ -1606,7 +1620,7 @@ rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 
 ### Windows
 
-System install (Administrator PowerShell):
+System install (in an elevated PowerShell):
 
 ```powershell
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
