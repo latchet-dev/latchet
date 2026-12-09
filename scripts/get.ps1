@@ -585,13 +585,19 @@ try {
     Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS" -OutFile $sums -UseBasicParsing
     # ssh-keygen 8.2 or newer can check the release signature; older ones do
     # not know `-Y verify` and answer with an option error.
-    $sshKeygen = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    # The copy that runs as administrator takes the one Windows ships before
+    # anything a user's PATH names.
+    $sshKeygen = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
+    if (-not (Test-Path -LiteralPath $sshKeygen -PathType Leaf)) {
+        $found = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $sshKeygen = if ($found) { $found.Source } else { $null }
+    }
     $canVerify = $false
     if ($sshKeygen) {
         $nullFile = Join-Path $download 'empty'
         [IO.File]::WriteAllBytes($nullFile, [byte[]]@())
         $probeErr = Join-Path $download 'probe.err'
-        $probe = Start-Process -FilePath $sshKeygen.Source -ArgumentList @('-Y', 'verify', '-f', ('"' + $nullFile + '"'), '-I', 'probe', '-n', 'probe', '-s', ('"' + $nullFile + '"')) `
+        $probe = Start-Process -FilePath $sshKeygen -ArgumentList @('-Y', 'verify', '-f', ('"' + $nullFile + '"'), '-I', 'probe', '-n', 'probe', '-s', ('"' + $nullFile + '"')) `
             -RedirectStandardInput $nullFile -RedirectStandardOutput (Join-Path $download 'probe.out') -RedirectStandardError $probeErr -NoNewWindow -Wait -PassThru
         $canVerify = -not ((Get-Content -Raw -LiteralPath $probeErr) -match 'unknown option|invalid option|illegal option')
     }
@@ -599,7 +605,7 @@ try {
         if ($releaseSigners.StartsWith('@')) { throw 'The installer has no release verification keys. Use a signed release with a configured installer.' }
         $signature = Join-Path $download 'SHA256SUMS.sig'
         Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS.sig" -OutFile $signature -UseBasicParsing
-        switch (Get-LatchetSignatureResult -SshKeygen $sshKeygen.Source -Signers $releaseSigners -Sums $sums -Signature $signature -Folder $download) {
+        switch (Get-LatchetSignatureResult -SshKeygen $sshKeygen -Signers $releaseSigners -Sums $sums -Signature $signature -Folder $download) {
             'mismatch' { throw 'The release signature did not verify. Download the installer again from the Latchet download site.' }
             'unsupported' { $canVerify = $false }
         }

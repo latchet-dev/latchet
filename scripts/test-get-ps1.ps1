@@ -132,6 +132,7 @@ $viaIex = $probeText | Invoke-Expression
 $viaIexOk = ($viaIex -join "`n").Trim() -eq $probeText.Trim()
 if ($viaBlockOk -and $viaFileOk -and $viaIexOk) { Write-Output 'PASS the installer reads its whole text under a script block, a file and iex' } else { Write-Output "FAIL self text: block=$viaBlockOk file=$viaFileOk iex=$viaIexOk"; $failures++ }
 if ($text -notmatch 'Assert-LatchetSelfText' -and $text -notmatch 'cannot run through iex') { Write-Output 'PASS iex is not refused' } else { Write-Output 'FAIL iex is still refused'; $failures++ }
+if ($text -match "Join-Path .env:SystemRoot 'System32.OpenSSH.ssh-keygen.exe'") { Write-Output 'PASS ssh-keygen from System32 is preferred over PATH' } else { Write-Output 'FAIL ssh-keygen is looked up on PATH first'; $failures++ }
 # The error in the daemon's last output is surfaced in its own words.
 $functionStart = $text.IndexOf('function Get-LatchetDaemonError')
 $functionEnd = $text.IndexOf('$script:printed = $false')
