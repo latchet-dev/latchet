@@ -19,6 +19,19 @@ no vendor subjects, and the two mechanisms do not interact (section 10).
 The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
 to be interpreted as described in RFC 2119.
 
+## Decisions
+
+| # | Decision | Reason |
+|---|---|---|
+| 1 | The protocol version becomes 2; version-1 nodes are refused | The protocol has one version and no capability negotiation, and nothing is kept for compatibility before release. |
+| 2 | `ports` is a snapshot of the published ports at creation, with a one-step sync | A service published later must not become reachable by another network without the sharer seeing it. |
+| 3 | A node cut off from the control plane for 3600 seconds drops its `shared` peers | Short outages do not break shares, and revocation still has a fixed upper bound. |
+| 4 | The sharer sees receiving nodes as `<node>-<label>` | The sharer needs to recognize who connects to its machine in logs and the PROXY header. |
+| 5 | The control plane rewrites or removes `shared:` selectors on rename and end | No rule can point at a share that is gone, and a later share with the same name inherits nothing. |
+| 6 | Only the shared node's ticket carries `xn` | Receiving nodes' tickets do not change, and a receiving network is not limited to 8 sharers. |
+| 7 | Projected nodes use the sharer's address range; when it is full the pair is hidden on both sides and the share shows as limited | It keeps one address space per network and fails closed instead of half-working. |
+| 8 | No new approval log leaf | Acceptance, rename and end already change policy and are logged as policy applications. |
+
 ## 1. Terms
 
 | Term | Meaning |
@@ -434,11 +447,14 @@ removal, expiry or narrowing. Either side enforces on its own: the sharer's
 own node `S` stops accepting `R`, so revocation does not depend on the
 receiver's nodes cooperating.
 
-A node whose control channel has been down for 600 seconds MUST treat every
+A node whose control channel has been down for 3600 seconds MUST treat every
 `shared` peer as removed (applying the rules above) until it applies a map
-from a new control connection. This bounds how long a revoked share keeps
-working on a node that cannot hear about the revocation. Native peers are not
-affected.
+from a new control connection. Native peers are not affected. The value
+balances two needs: a short control plane outage must not cut users off from
+the machines shared with them, and a revoked share must still stop within a
+known time on a node that cannot hear about the revocation. With it, a revoke
+takes effect within 3605 seconds in the worst case, the same order as the
+lifetime of a relay ticket.
 
 A relay may keep forwarding packets for a node that ignores section 7.1 until
 its old ticket expires (at most the ticket lifetime, 3600 seconds by default).
@@ -564,7 +580,7 @@ below stay as they are.
 | [Identity and credentials](identity.md) | 3 | Shared-in names occupy the receiving namespace and may be renamed; projected names occupy the sharer namespace (section 5). |
 | [Identity and credentials](identity.md) | 5.1 | Shared-in and projected addresses come from the network's range and count toward its capacity and growth (section 6). |
 | [Identity and credentials](identity.md) | 5.2 | `ip6` of a shared or projected peer is derived from the viewing network's id; collisions refuse acceptance or projection. |
-| [Peer sessions (QUIC)](session.md) | 8 | Add the 600-second rule for `shared` peers (section 8). |
+| [Peer sessions (QUIC)](session.md) | 8 | Add the 3600-second rule for `shared` peers (section 8). |
 | [PROXY protocol version 2 header](local-services.md) | 2 | A `shared` peer has no `0xE1` TLVs; `0xE0` carries its name in the receiving node's network. |
 | [Network lock (experimental)](lock.md) | 6 | Server refuses shares in locked networks and refuses to enable lock while shares exist. |
 | [Approval log](approvals.md) | 2 | Policy changes made by the control plane for a share are recorded as policy applications (section 3.5). |
@@ -594,7 +610,12 @@ visible to people.
 * **Sharing.** One action on a machine: the interface shows the ports that will
   be shared (the machine's currently published ports), lets the sharer narrow
   them and set an end date, and produces the link. The list of shares shows
-  each one's state, the receiving network once accepted, and a revoke action.
+  each one's state, the shared ports, the receiving network once accepted,
+  and a revoke action.
+* **Keeping ports current.** Because `ports` is a snapshot, each share offers
+  one action, "Sync with published ports", that replaces `ports` with the ports
+  the machine publishes now. The interface shows which ports it adds and
+  removes before applying it.
 * **Accepting.** Opening the link shows who shares which machine and which
   ports. One action accepts it. Before confirming, the interface shows the
   name the machine will get (editable) and the rule that will be added, as a
@@ -604,4 +625,8 @@ visible to people.
   shared by the sharer. Rules show `*` as "nodes in this network". Renames
   and removal show the policy diff; ended shares show why they ended.
 * **Limits.** A share that cannot be fully projected (section 6.2) is shown as
-  limited, with the reason.
+  limited, in one sentence that says what happened and what to do. Suggested
+  text for the sharer: "Some devices in <receiver> can't reach <machine>
+  because your network has no free addresses left. Remove unused devices to
+  make room." For the receiver: "Some devices in this network can't reach
+  <name> because <sharer>'s network is full. Ask <sharer> to make room."
