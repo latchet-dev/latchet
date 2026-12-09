@@ -114,8 +114,9 @@ Programs that use the SDK need none of these.
 
 ## Windows
 
-In an Administrator PowerShell (5.1 or later); add `-Name NAME` to set the node
-name. Without a key the installer prints a link and a code, as on Linux, and
+In PowerShell 5.1 or later; add `-Name NAME` to set the node name. Windows
+shows one administrator prompt; choose Yes, and the installer continues in a
+new window that stays open until you press Enter. Without a key the installer prints a link and a code, as on Linux, and
 waits until you confirm in the browser:
 
 ```powershell
@@ -142,8 +143,10 @@ Pass `-LocalProxy` to also turn on the local HTTP proxy. Afterwards, run
 at it; the installer prints the exact command, with the state folder.
 
 Pass `-Tun` to turn on TUN, so every program reaches other nodes by name, for
-example `ping NAME`. TUN needs Administrator rights, so `-Tun` cannot be
-combined with `-User` or `-Ephemeral`. The installer also downloads Wintun, the
+example `ping NAME`. TUN needs Administrator rights, so `-Tun` installs for the
+whole computer and cannot be combined with `-User` or `-Ephemeral`. If you
+choose No at the prompt, nothing is installed; run the installer with
+`-User -LocalProxy` to use Latchet without a network adapter. The installer also downloads Wintun, the
 network adapter driver of the WireGuard project, from `www.wintun.net`, checks
 its SHA-256 checksum and its WireGuard LLC signature, and puts `wintun.dll` next
 to `latchet.exe`. See [Windows](node-networking.md#windows).
@@ -268,7 +271,7 @@ rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 
 ### Windows
 
-System install (Administrator PowerShell):
+System install (in an elevated PowerShell):
 
 ```powershell
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue

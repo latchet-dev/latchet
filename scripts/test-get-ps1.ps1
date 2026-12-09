@@ -128,6 +128,47 @@ Layout 'upgrade says nothing about the name' @(
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+# Without administrator rights the installer starts an administrator copy of itself:
+# a private file, the options passed on, the key kept off the command line, and
+# the file removed afterwards. Windows only: it uses file ACLs.
+if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    $elevStart = $text.IndexOf('# Starts the administrator copy of the installer.')
+    $elevEnd = $text.IndexOf('if (-not $User) {', $elevStart)
+    if ($elevStart -lt 0 -or $elevEnd -le $elevStart) { throw 'get.ps1 no longer has the elevation block this test reads.' }
+    . ([scriptblock]::Create($text.Substring($elevStart, $elevEnd - $elevStart)))
+    $script:seen = $null
+    function Start-LatchetElevated {
+        param([string]$FilePath, [string[]]$ArgumentList)
+        $encoded = $ArgumentList[$ArgumentList.IndexOf('-EncodedCommand') + 1]
+        $command = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
+        $file = [regex]::Match($command, "ReadAllBytes\('([^']+)'\)").Groups[1].Value
+        $script:seen = @{
+            Arguments = ($ArgumentList -join ' '); Command = $command; File = $file
+            FileExisted = (Test-Path -LiteralPath $file); Join = $env:LATCHET_JOIN; Marker = $env:LATCHET_ELEVATED
+        }
+        [pscustomobject]@{ ExitCode = 7 }
+    }
+    $secret = 'latchet1.SECRETVALUE'
+    $oldJoinEnv = $env:LATCHET_JOIN
+    Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
+    $bound = @{ Key = $secret; Name = "o'hara"; Version = '0.1.0-rc.1'; Tun = [switch]$true; Router = [switch]$false }
+    $code = Invoke-LatchetElevated -ScriptText 'Write-Output hi' -Bound $bound -JoinKey $secret
+    $ok = $code -eq 7 -and $script:seen.FileExisted -and $script:seen.Join -eq $secret -and $script:seen.Marker -eq '1'
+    if ($ok) { Write-Output 'PASS the administrator copy gets a file, the key in the environment, and its exit code comes back' } else { Write-Output 'FAIL administrator copy start'; $failures++ }
+    if ($script:seen.Arguments -notlike "*$secret*" -and $script:seen.Command -notlike "*$secret*") { Write-Output 'PASS the key is not on the command line' } else { Write-Output 'FAIL the key is on the command line'; $failures++ }
+    if ($script:seen.Command -like "*'Name'='o''hara'*" -and $script:seen.Command -like "*'Version'='0.1.0-rc.1'*" -and $script:seen.Command -like "*'Tun'=`$true*" -and $script:seen.Command -notlike "*Router*" -and $script:seen.Command -notlike "*'Key'*") {
+        Write-Output 'PASS the options are passed on as given'
+    } else { Write-Output 'FAIL the options were not passed on'; $failures++ }
+    if ($script:seen.Arguments -like '*-Verb*' -or $script:seen.Command -notlike "*-ne '$([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('Write-Output hi'))).Replace('-', ''))'*") { Write-Output 'FAIL the file hash is not in the command'; $failures++ } else { Write-Output 'PASS the command checks the file hash' }
+    if (-not (Test-Path -LiteralPath (Split-Path $script:seen.File)) -and $null -eq $env:LATCHET_JOIN -and $null -eq $env:LATCHET_ELEVATED) { Write-Output 'PASS the file and the environment are cleaned up' } else { Write-Output 'FAIL leftovers after the administrator copy'; $failures++ }
+    function Start-LatchetElevated { throw (New-Object ComponentModel.Win32Exception(1223)) }
+    $message = ''
+    try { [void](Invoke-LatchetElevated -ScriptText 'x' -Bound @{ Tun = [switch]$true } -JoinKey '') } catch { $message = $_.Exception.Message }
+    if ($message -like '*declined*-User -LocalProxy*') { Write-Output 'PASS a declined prompt names the install without an adapter' } else { Write-Output "FAIL declined message: $message"; $failures++ }
+    if ($oldJoinEnv) { $env:LATCHET_JOIN = $oldJoinEnv }
+} else {
+    Write-Output 'SKIP the administrator copy needs Windows'
+}
 Remove-Item -LiteralPath $root -Recurse -Force
 if ($failures) { exit 1 }
 Write-Output 'get.ps1 tests passed'
