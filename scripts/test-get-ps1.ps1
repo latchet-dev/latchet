@@ -111,6 +111,8 @@ Layout 'TUN install' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '',
     'Reach other nodes by name, for example:', '',
     '    ping NAME', '',
+    'Publish a port so others can reach it:', '',
+    '    & "C:\Program Files\Latchet\latchet.exe" expose add PORT --state-dir "C:\Program Files\Latchet\state"', '',
     'The node starts at boot. To stop it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
     Write-LatchetResult $status
