@@ -13,22 +13,30 @@ The [guardrails](guardrails.md) apply to every step.
    [Install a Latchet node](<DOCS_URL>/operator/install.md). Do not vendor the
    binary into the project or commit it.
 2. `LATCHET_JOIN` must hold a join key that starts with `latchet1.` or `latchet1_`. If it does
-   not, stop and ask the human; never invent one or copy one from a file. Use
-   this wording:
+   not, stop and ask the human; never invent one or copy one from a file. Do not
+   continue with a join key that looks truncated, and do not repeat a join key
+   the human pasted into the conversation.
+
+   On the hosted service (`https://app.latchet.dev`) use this wording:
+
+   > I need a Latchet join key for this project. In the panel, open the
+   > network, select **Join keys**, then **New key**, and put the key it shows
+   > in my environment as `LATCHET_JOIN` (or tell me where to read it). Do not
+   > paste it into the project.
+
+   For a daemon on a machine the human is sitting at, `latchet login` prints a
+   link and a code to confirm in the browser. The SDK still reads
+   `LATCHET_JOIN`.
+
+   On a self-hosted server use this wording instead:
 
    > I need a Latchet join key for this project. On the machine that
    > administers the network, run `latchet-server admin key create --tags <tags>`
    > and put the join key it prints in my environment as `LATCHET_JOIN` (or tell me
    > where to read it). Do not paste it into the project.
 
-   On the hosted service (`https://app.latchet.dev`) there is a second way for
-   a daemon on this machine: run `latchet login`, which prints a link and a
-   code for the human to confirm in the browser. The SDK still reads
-   `LATCHET_JOIN`.
-
-   The join key printed by `latchet-server init` also works for a first test on one
-   machine. Do not continue with a join key that looks truncated, and do not repeat
-   a join key the human pasted into the conversation.
+   The join key printed by `latchet-server init` also works for a first test on
+   one machine.
 3. Read the project's own entry point and dependency files before editing.
 4. Establish what was asked for. "Add Latchet to this project" means: join,
    publish what the project serves, dial what it uses, draft a policy. Routing, a
@@ -109,7 +117,15 @@ the project root. Minimum for an acceptable draft:
 - `endpoints: []` unless the human explicitly asked for a public ingress;
 - no `{"src": ["*"], "dst": ["*"], "ports": ["*"]}` as the final policy.
 
-You cannot check a draft against the network yourself. Ask the human to run
+### Check the draft
+
+You cannot check a draft against the network yourself.
+
+On the hosted service, the human reviews the draft in the panel when you
+submit it as a proposal (see section 5). The review shows the added and removed
+reachability and whether the change widens access.
+
+On a self-hosted server, ask the human to run
 `latchet-server admin policy check latchet-policy.json` on the administration
 machine. It prints one line per test with the number of registered node pairs it
 checked, the reachability changes and the `widening` flag. A test that matched no
@@ -141,8 +157,28 @@ Read [Recipe: mint an identity for a sub-agent](recipe-delegation.md) and
 
 ## 5. Hand the draft to the human
 
-You do not propose or apply policy. Give the operator these commands for the
-administration machine:
+You do not apply policy. A person approves it.
+
+### Hosted service
+
+Submit the draft as a proposal with an API token that has the `propose` scope.
+The human creates the token under **API tokens** in the panel. A token cannot
+approve a proposal.
+
+```sh
+curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+  -H 'content-type: application/json' \
+  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/proposals \
+  -d '{"kind":"policy","title":"<title>","document":<contents of latchet-policy.json>}'
+```
+
+Tell the human to open the network in the panel, review the proposal and select
+**Approve and apply**. Approval creates the new policy version; rejection leaves
+the current one in place.
+
+### Self-hosted server
+
+Give the operator these commands for the administration machine:
 
 ```sh
 latchet-server admin policy check latchet-policy.json
@@ -184,7 +220,7 @@ permissive starting policy; the draft and its deny test do.
 Give the human:
 
 - the files you changed and the dependency you added, and how to run the project;
-- the draft policy and the exact commands to check, propose and apply it;
+- the draft policy and, for the hosted service, the proposal you submitted or, for a self-hosted server, the exact commands to check, propose and apply it;
 - the checks you ran with their output, and what you could not verify;
 - the draft's `widening` status as far as you could determine it, never a claim
   that a policy is applied;
@@ -197,7 +233,7 @@ Give the human:
 - Missing join key: ask the human (see Before you start).
 - An access is denied and the draft cannot fix it: run
   `latchet doctor --json --connect NODE:PORT`, report the failing check, and give
-  the human the access you need in words and as a test case. The operator can run
+  the human the access you need in words and as a test case. On a self-hosted server the operator can run
   `latchet-server admin policy explain SRC DST tcp:PORT`. Do not widen anything.
 - A routed target is denied: `latchet routes --json` shows no route that covers
   it, the source is outside the route's `src`, or the connector has its router
