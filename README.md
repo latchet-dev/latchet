@@ -3,15 +3,18 @@
 English | [Simplified Chinese](README.zh.md)
 
 Latchet gives applications and AI agents a private network. A process joins
-through an SDK or the local daemon; traffic is encrypted end to end, with a
-post-quantum hybrid key exchange (X25519 plus ML-KEM-768). A port is
+through an SDK or the local daemon; traffic is encrypted end to end. A port is
 reachable only when the destination publishes it and policy allows it. Neither
 the SDK nor loopback mode needs root, a virtual network adapter, or a public
 port.
 
-SDKs are available for Rust, Python, Node.js, Go, Kotlin, and Swift. The CLI
-publishes existing services without code changes. The control server and relay,
-which you run to have a network of your own, are in this repository too.
+SDKs are available for Rust, Python, Node.js, and Go from their package
+managers. For Android and iOS there are Kotlin and Swift bindings, which you
+build from source. The CLI publishes existing services without code changes.
+The control server and relay, which you run to have a network of your own, are
+in this repository too.
+
+The SDK and CLI use Apache-2.0. The server and relay use AGPL-3.0.
 
 ## Install
 
