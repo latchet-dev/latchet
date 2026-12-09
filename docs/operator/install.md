@@ -175,7 +175,7 @@ variables (`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`) or a mounted
 config file (`LATCHET_CONFIG`):
 
 ~~~sh
-docker run -d --name latchet \
+docker run -d --name latchet --restart unless-stopped \
     --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     -e LATCHET_JOIN \
     -e LATCHET_NAME=web \
@@ -200,6 +200,7 @@ services:
       LATCHET_EXPOSE: "8080 --target 127.0.0.1:80"
     volumes:
       - latchet-state:/var/lib/latchet
+    restart: unless-stopped
 
   app:
     image: nginx:1.30.7-alpine
@@ -207,12 +208,13 @@ services:
     depends_on:
       latchet:
         condition: service_healthy
+    restart: unless-stopped
 ~~~
 
 For TUN mode, pass `/dev/net/tun`, `NET_ADMIN`, and `--tun`:
 
 ~~~sh
-docker run -d --name latchet-tun -e LATCHET_JOIN \
+docker run -d --name latchet-tun --restart unless-stopped -e LATCHET_JOIN \
     --user 0 --device /dev/net/tun --cap-add NET_ADMIN \
     -v latchet-tun-state:/var/lib/latchet ghcr.io/latchet-dev/latchet:latest \
     up --state-dir /var/lib/latchet --tun

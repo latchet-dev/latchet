@@ -16,6 +16,8 @@ pub mod publications;
 pub mod saved;
 pub mod server;
 pub mod settings;
+#[cfg(feature = "test-panic")]
+mod test_panic;
 pub mod view;
 
 use std::collections::VecDeque;
@@ -295,6 +297,8 @@ async fn run_session(
     if protocol::Client::connect(&state_dir).await.is_ok() {
         return Err(ErrorObject::from_code(ErrorCode::AlreadyRunning));
     }
+    #[cfg(feature = "test-panic")]
+    tokio::spawn(test_panic::watch(state_dir.clone()));
     // Before any socket exists: a daemon that cannot mark must not start, or its
     // traffic would loop into the tunnel the operator is about to build.
     // An exit node needs the mark too: it is what keeps the daemon's own

@@ -18,6 +18,11 @@ include = ["Cargo.toml", "src/**"]
 name = "latchet"
 path = "src/main.rs"
 
+[features]
+# Test builds only: the daemon panics when a file named test-panic appears in
+# its state directory (src/daemon/test_panic.rs). Release builds never enable it.
+test-panic = []
+
 [dependencies]
 latchet = { version = "0.1.2", path = "../latchet" }
 latchet-audit = { version = "0.1.2", path = "../latchet-audit" }

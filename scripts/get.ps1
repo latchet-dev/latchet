@@ -425,18 +425,31 @@ $joinFile = Join-Path $PSScriptRoot 'join.env'
 Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
 switch ($Operation) {
     'Start' {
-        # --json puts errors on stdout, which is what daemon.log keeps.
-        $arguments = @('--json', 'up', '--state-dir', $state)
-        if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json'))) {
-            if (-not (Test-Path -LiteralPath $joinFile -PathType Leaf)) { exit 0 }
-            $join = Get-Content -LiteralPath $joinFile -Raw | ConvertFrom-Json
-            $env:LATCHET_JOIN = $join.key
-            if ($join.name) { $arguments += @('--name', $join.name) }
+        # A node that ran for a while and then failed (a crash ends the process)
+        # is started again after two seconds, as systemd and launchd do on the
+        # other systems: Task Scheduler's own restart setting only covers a task
+        # that could not be launched. 0 is a stop, 78 a failure that starting
+        # again cannot fix, and a failure within ten seconds of the start is
+        # reported, not retried.
+        while ($true) {
+            $ErrorActionPreference = 'Stop'
+            # --json puts errors on stdout, which is what daemon.log keeps.
+            $arguments = @('--json', 'up', '--state-dir', $state)
+            if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json'))) {
+                if (-not (Test-Path -LiteralPath $joinFile -PathType Leaf)) { exit 0 }
+                $join = Get-Content -LiteralPath $joinFile -Raw | ConvertFrom-Json
+                $env:LATCHET_JOIN = $join.key
+                if ($join.name) { $arguments += @('--name', $join.name) }
+            }
+            $ErrorActionPreference = 'Continue'
+            $ran = [Diagnostics.Stopwatch]::StartNew()
+            # The last lines it printed, kept for the installer to read when it exits at once.
+            & $exe @arguments 2>$null | Select-Object -Last 20 | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'daemon.log')
+            $code = $LASTEXITCODE
+            Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
+            if ($code -eq 0 -or $code -eq 78 -or $ran.Elapsed.TotalSeconds -lt 10) { exit $code }
+            Start-Sleep -Seconds 2
         }
-        $ErrorActionPreference = 'Continue'
-        # The last lines it printed, kept for the installer to read when it exits at once.
-        & $exe @arguments 2>$null | Select-Object -Last 20 | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'daemon.log')
-        exit $LASTEXITCODE
     }
     'Stop' {
         $ErrorActionPreference = 'Continue'
