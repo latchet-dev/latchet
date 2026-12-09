@@ -1,0 +1,14 @@
+[Unit]
+Description=Latchet alternating UDP vs TCP transport quality probe
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/latchet/transport-probe.env
+ExecStart=%h/.local/bin/latchet-transport-run-hourly.sh %h/.config/latchet/transport-probe.env
+Nice=5
+TimeoutStartSec=600
+
+[Install]
+WantedBy=default.target
