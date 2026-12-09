@@ -248,6 +248,84 @@ jobs:
           name: node-platform-${{ matrix.pkg_suffix }}
           path: dist/tarballs/*.tgz
 
+  # The Go module carries its static libraries, so go get and go build need no
+  # Rust. The assembled module is an artifact; publishing it to latchet-go is a
+  # separate, approved step (see scripts/sync-mirrors.sh --libs).
+  build-go-libs:
+    name: Go library, ${{ matrix.go_platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            go_platform: linux/amd64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            go_platform: linux/arm64
+            target: aarch64-unknown-linux-gnu
+          - os: ubuntu-latest
+            go_platform: linux/riscv64
+            target: riscv64gc-unknown-linux-gnu
+          - os: macos-15
+            go_platform: darwin/amd64
+            target: x86_64-apple-darwin
+          - os: macos-15
+            go_platform: darwin/arm64
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          targets: ${{ matrix.target }}
+      - name: Cross C toolchain for riscv64
+        if: matrix.go_platform == 'linux/riscv64'
+        run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu
+      - name: Build the archive
+        run: bindings/go/build.sh --targets "${{ matrix.go_platform }}"
+      - name: Size
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="bindings/go/lib/$(echo "${{ matrix.go_platform }}" | tr / _)"
+          echo "${{ matrix.go_platform }} $(wc -c < "$dir/liblatchet_ffi.a") bytes, gzip -9 $(gzip -9 -c "$dir/liblatchet_ffi.a" | wc -c) bytes"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-lib-${{ matrix.target }}
+          path: bindings/go/lib/
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble-go-module:
+    needs: build-go-libs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: go-lib-*
+          path: dist/go-libs
+          merge-multiple: true
+      # The module is all five platforms or nothing: a missing one fails the
+      # link of every user on it.
+      - name: Check the complete set and assemble the module
+        run: |
+          set -euo pipefail
+          for platform in linux_amd64 linux_arm64 linux_riscv64 darwin_amd64 darwin_arm64; do
+            test -s "dist/go-libs/$platform/liblatchet_ffi.a" || { echo "missing library: $platform"; exit 1; }
+          done
+          scripts/sync-mirrors.sh --libs dist/go-libs dist/mirrors
+          cat dist/mirrors/latchet-go/lib/SHA256SUMS dist/mirrors/latchet-go/lib/SOURCE
+          python3 scripts/go-module-proxy.py dist/mirrors/latchet-go v0.0.0-ci dist/proxy
+          ls -l dist/proxy/latchet.dev/latchet/@v
+          tar -C dist/mirrors -czf latchet-go-module.tar.gz latchet-go
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: go-module
+          path: latchet-go-module.tar.gz
+          compression-level: 0
+          retention-days: 7
+
   publish-testpypi:
     needs: [audit-crates, build-python, build-python-sdist]
     if: github.event_name == 'workflow_dispatch' && inputs.publish_test_registries == true
