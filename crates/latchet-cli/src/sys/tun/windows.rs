@@ -68,7 +68,10 @@ pub fn default_hosts_path() -> PathBuf {
 /// The error for a device that could not be created for another reason than
 /// permission.
 pub fn open_failure(error: &io::Error) -> ErrorObject {
-    if error.kind() == io::ErrorKind::NotFound {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    ) {
         return ErrorObject::new(
             ErrorCode::IoError,
             format!("The TUN adapter could not be created: {error}."),
@@ -292,6 +295,15 @@ impl latchet_tun::IpPacketIo for TunDevice {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_or_refused_library_points_to_the_installer() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::InvalidData] {
+            let error = open_failure(&io::Error::new(kind, "wintun.dll"));
+            assert!(error.hint.contains("Run the installer again"));
+            assert!(!error.hint.contains("copy"));
+        }
+    }
 
     #[test]
     fn the_hosts_file_is_under_the_windows_directory() {
