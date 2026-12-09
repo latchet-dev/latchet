@@ -250,7 +250,7 @@ if want go; then
 import importlib.util, shutil, subprocess, sys
 from pathlib import Path
 root, dst, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-exp_spec = importlib.util.spec_from_file_location("export_public", root / "scripts/export-public.py")
+exp_spec = importlib.util.spec_from_file_location("sync_mirrors", root / "scripts/sync-mirrors.py")
 exp = importlib.util.module_from_spec(exp_spec)
 exp_spec.loader.exec_module(exp)
 
@@ -262,7 +262,7 @@ def copy_file(src_rel, dst_rel, executable=False):
 
 copy_file("LICENSE-APACHE", "LICENSE-APACHE")
 copy_file("NOTICE", "NOTICE")
-copy_file("scripts/public-check.mk", "Makefile")
+copy_file("scripts/mirrors/Makefile", "Makefile")
 copy_file("crates/latchet-ffi/include/latchet.h", "include/latchet.h")
 copy_file("crates/latchet-ffi/include/latchet_packet.h", "include/latchet_packet.h")
 
@@ -323,7 +323,7 @@ if want rust; then
 import importlib.util, shutil, subprocess, sys
 from pathlib import Path
 root, dst, commit = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-exp_spec = importlib.util.spec_from_file_location("export_public", root / "scripts/export-public.py")
+exp_spec = importlib.util.spec_from_file_location("sync_mirrors", root / "scripts/sync-mirrors.py")
 exp = importlib.util.module_from_spec(exp_spec)
 exp_spec.loader.exec_module(exp)
 sdk_crates = ("crates/latchet/", "crates/latchet-core/", "crates/latchet-proto/", "crates/latchet-sys/")
