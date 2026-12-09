@@ -70,7 +70,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 ## Windows
 
-在管理员权限的 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名。不带密钥的话，和 Linux 上一样，脚本会打印一个链接和一个验证码，等你在浏览器里确认：
+在 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名。Windows 会弹出一次管理员授权，选「是」即可，安装会在新窗口里继续，按回车后窗口才关闭。不带密钥的话，和 Linux 上一样，脚本会打印一个链接和一个验证码，等你在浏览器里确认：
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
@@ -88,7 +88,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 加 `-LocalProxy` 会同时打开本机的 HTTP 代理。装完后运行 `latchet local-proxy --env | Invoke-Expression`，当前 PowerShell 就会走这个代理。安装脚本最后会打印带状态目录的完整命令。
 
-加 `-Tun` 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping NAME`。TUN 需要管理员权限，所以 `-Tun` 不能和 `-User`、`-Ephemeral` 一起用。安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
+加 `-Tun` 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping NAME`。TUN 需要管理员权限，所以 `-Tun` 安装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。授权时选「否」就什么都不装；想不装网卡，改用 `-User -LocalProxy`。安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
 
 ## Docker
 
@@ -200,7 +200,7 @@ rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 
 ### Windows
 
-系统安装（管理员 PowerShell）：
+系统安装（在提权的 PowerShell 里）：
 
 ```powershell
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue

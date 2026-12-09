@@ -3,6 +3,8 @@
 #        Supply the key through LATCHET_JOIN, for example from a CI secret.
 #        Without a key the installer runs "latchet login": it prints a link and a code,
 #        waits until you confirm this machine in the browser, then installs as usual.
+#        A system install needs administrator rights; from a normal PowerShell the installer opens an
+#        administrator window and Windows asks once.
 #        Use -Version to select a version, -User to install without admin rights, -Ephemeral for a temporary node,
 #        -Tun to reach other nodes by name from every program, -LocalProxy to serve the local HTTP and SOCKS5 proxy,
 #        or -Router to enable routing.
@@ -23,6 +25,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+# The text of this installer, as the person ran it, for the administrator
+# copy of it. It is read here, where $MyInvocation is the script's own.
+$selfText = if ($MyInvocation.MyCommand.ScriptBlock) { $MyInvocation.MyCommand.ScriptBlock.ToString() } else { '' }
 # Show a failure as the plain sentences it carries, as the shell installer
 # does, not as a PowerShell error record. Exit only when run as a file: run
 # from irm, exit would close the person's PowerShell window.
@@ -31,6 +36,7 @@ trap {
     if ($script:printed) { $Host.UI.WriteErrorLine('') }
     $Host.UI.WriteErrorLine($_.Exception.Message)
     $global:LASTEXITCODE = 1
+    $global:LatchetFailed = $true
     if ($runAsFile) { exit 1 }
     return
 }
@@ -50,15 +56,108 @@ $arch = switch ($architecture) {
     default { throw 'Latchet for Windows requires an x64 or ARM64 computer.' }
 }
 if ($Tun -and $Ephemeral) { throw 'An ephemeral node does not support -Tun. Drop -Ephemeral or -Tun.' }
-if ($Tun -and $User) { throw 'TUN needs Administrator rights, so -Tun installs for the whole computer. Drop -User, and run the installer from a PowerShell opened as Administrator.' }
+if ($Tun -and $User) { throw 'TUN needs Administrator rights, so -Tun installs for the whole computer. Drop -User.' }
 if ($Ephemeral) {
     if (-not $Key) { throw 'Set LATCHET_JOIN or pass -Key to join as a temporary node.' }
     $User = $true
 }
+
+# Starts the administrator copy of the installer. This is the one place that
+# shows the Windows permission prompt.
+function Start-LatchetElevated {
+    param([string]$FilePath, [string[]]$ArgumentList)
+    Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Verb RunAs -Wait -PassThru
+}
+
+# Runs this installer again in a window with administrator rights and returns
+# its exit code. The administrator copy is this very text, not a new download:
+# a second download could be a different release or come from another server,
+# and the text already holds the release verification keys and the download
+# address this run was given. The copy checks the downloaded release exactly as
+# this run would.
+function Invoke-LatchetElevated {
+    param([string]$ScriptText, [hashtable]$Bound, [string]$JoinKey)
+    if (-not $ScriptText) { throw 'The installer could not read its own text to start an administrator copy. Save it to a file and run that file, or use -User.' }
+    # A private folder with a random name; only this user and administrators
+    # can read it, and the key never goes into it.
+    $folder = Join-Path ([IO.Path]::GetTempPath()) ('latchet-' + [Guid]::NewGuid().ToString('N'))
+    $oldJoin = $env:LATCHET_JOIN
+    $oldMarker = $env:LATCHET_ELEVATED
+    try {
+        $info = [IO.Directory]::CreateDirectory($folder)
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+        $sids = @([Security.Principal.WindowsIdentity]::GetCurrent().User, [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+        foreach ($sid in $sids) {
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inherit, 'None', 'Allow')))
+        }
+        $info.SetAccessControl($acl)
+        $file = Join-Path $folder 'install.ps1'
+        $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($ScriptText)
+        [IO.File]::WriteAllBytes($file, $bytes)
+        $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '')
+        # The original options, as a splat table. -Key is not among them.
+        $pairs = foreach ($name in $Bound.Keys) {
+            if ($name -eq 'Key') { continue }
+            $value = $Bound[$name]
+            if ($value -is [Management.Automation.SwitchParameter]) { if ($value.IsPresent) { "'$name'=`$true" } }
+            else { "'$name'='" + ([string]$value).Replace("'", "''") + "'" }
+        }
+        $table = '@{' + (@($pairs) -join ';') + '}'
+        # The window checks the file against the hash it was started with, then
+        # runs the text it just checked, so a change to the file in between does
+        # not run. It stays open until Enter so the result can be read.
+        $command = @"
+`$ErrorActionPreference = 'Stop'
+`$exit = 1
+try {
+    `$bytes = [IO.File]::ReadAllBytes('$($file.Replace("'", "''"))')
+    if ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash(`$bytes)).Replace('-', '') -ne '$hash') {
+        throw 'The installer file changed before it could run. Nothing was installed.'
+    }
+    `$global:LatchetFailed = `$false
+    `$options = $table
+    & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(`$bytes))) @options
+    `$exit = if (`$global:LatchetFailed) { 1 } else { 0 }
+} catch { [Console]::Error.WriteLine(`$_.Exception.Message) }
+Read-Host 'Press Enter to close this window' | Out-Null
+exit `$exit
+"@
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $shell = (Get-Process -Id $PID).Path
+        # The key travels in the environment of the new process, not on its command line.
+        if ($JoinKey) { $env:LATCHET_JOIN = $JoinKey }
+        $env:LATCHET_ELEVATED = '1'
+        try {
+            $process = Start-LatchetElevated -FilePath $shell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
+        } catch {
+            $declined = $_.Exception -is [ComponentModel.Win32Exception] -and $_.Exception.NativeErrorCode -eq 1223
+            if ($declined) { throw 'Administrator approval was declined, so nothing was installed. To install without a network adapter, run the installer with -User -LocalProxy.' }
+            throw ('Latchet could not open a window with administrator rights: {0} To install without a network adapter, run the installer with -User -LocalProxy.' -f $_.Exception.Message)
+        }
+        return [int]$process.ExitCode
+    } finally {
+        $env:LATCHET_JOIN = $oldJoin
+        $env:LATCHET_ELEVATED = $oldMarker
+        Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if (-not $User) {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'Open PowerShell as Administrator, or run the installer with -User.'
+        if ($env:LATCHET_ELEVATED) { throw 'The window did not get administrator rights. Run the installer with -User, or sign in as an administrator.' }
+        Write-Output 'Latchet needs administrator rights. Windows will ask once; choose Yes.'
+        $code = Invoke-LatchetElevated -ScriptText $selfText -Bound $PSBoundParameters -JoinKey $Key
+        if ($code -eq 0) {
+            Write-Output 'The installer finished in the administrator window.'
+        } else {
+            $Host.UI.WriteErrorLine(('The installer failed in the administrator window (exit code {0}). Its messages were shown there.' -f $code))
+        }
+        $global:LASTEXITCODE = $code
+        if ($runAsFile) { exit $code }
+        return
     }
 }
 
