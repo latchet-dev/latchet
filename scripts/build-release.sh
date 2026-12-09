@@ -116,9 +116,12 @@ append_target_remap_flags() {
     export "$cflags_var=${cflags_cur:+$cflags_cur }${c_remap}"
 }
 
-# The CLI is built with panic=abort: a panic ends the daemon and its service
-# manager starts it again, and the binary carries no unwinding code (on Windows
-# that is about a third of it). The SDK libraries keep unwinding, because
+# The CLI is built with panic=abort, so the binary carries no unwinding code
+# (on Windows that is about a third of it). The two work together with the
+# panic hook in crates/latchet-cli/src/cli.rs: the hook prints the panic and
+# exits with status 101 before the abort is reached, so a panic leaves no core
+# file or Windows Error Reporting dump with keys from memory, and the service
+# manager starts the daemon again. The SDK libraries keep unwinding, because
 # latchet-ffi turns a panic into an error with catch_unwind, so the setting goes
 # to the CLI's own cargo invocations instead of [profile.release]. The server
 # and the relay keep unwinding as well.

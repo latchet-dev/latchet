@@ -40,6 +40,9 @@ if [[ cross-org == *"$filter"* || cross-org-adversarial == *"$filter"* || cross-
         lab_dev_run /work bash examples/customer-connector/connector/build.sh --lab || exit 1
     fi
 fi
+if [[ systemd == *"$filter"* ]]; then
+    bash "$LAB_DIR/build-binaries.sh" panic-test || exit 1
+fi
 if [[ subagent-delegation == *"$filter"* ]]; then
     bash "$ROOT_DIR/examples/agent-subagents/build.sh" || exit 1
 fi

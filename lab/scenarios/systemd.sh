@@ -10,10 +10,11 @@
 #   daemon       latchet.service joins the lab network with --tun --dns, the
 #                per-link resolver configuration points the latchet0 link at
 #                the reserved answerer, /etc/resolv.conf keeps pointing at the
-#                resolved stub, a daemon killed with SIGABRT (what a panic
-#                ends in) or SIGKILL is restarted by systemd and comes back
-#                with its link configuration, and systemctl stop removes the
-#                per-link configuration again
+#                resolved stub, a panic (test-panic build) exits with 101 and
+#                leaves no core, a panic or a SIGABRT or SIGKILL is followed by
+#                a systemd restart that comes back with its link
+#                configuration, and systemctl stop removes the per-link
+#                configuration again
 #   hardening    inside the daemon's own mount namespace /etc is not writable
 #                and the state directory is, with the unit's default
 #                ReadWritePaths; the packaged drop-in is what grants /etc
@@ -274,54 +275,149 @@ else
     fail_step "daemon.stub-answers-suffix" "answer=$peer_answer for $name.$SUFFIX via stub"
 fi
 
-# 3f. a daemon that dies without cleaning up is started again by systemd. The
-# release CLI is built with panic=abort, so a panic ends the process with
-# SIGABRT; SIGKILL is the other way to die without running any cleanup. After
-# each, systemd starts a new process, which registers again and puts the
-# per-link resolver configuration back on a fresh latchet0.
+# 3f. a daemon that dies is started again by systemd, and a panic leaves no
+# core file. The release CLI is built with panic=abort, and its panic hook
+# exits with status 101 before the abort, so a panic must look like an ordinary
+# failed exit; SIGABRT (what an abort without the hook would be) and SIGKILL are
+# the ways to die without any cleanup. After each, systemd starts a new process,
+# which registers again and puts the per-link resolver configuration back on a
+# fresh latchet0. A drop-in lifts the core size limit for these checks, so an
+# abort would leave a core where core_pattern points; the SIGABRT kill is the
+# control that shows such a core is found.
+SYS_CR="$(printf '\r')"
+sysd() { lab_compose exec -T systemd "$@" | tr -d "$SYS_CR"; }
+core_pattern="$(sysd cat /proc/sys/kernel/core_pattern)"
+case "$core_pattern" in
+    '|'*) core_dir="" ;;
+    /*) core_dir="$(dirname "$core_pattern")" ;;
+    *) core_dir=/var/lib/latchet ;;  # relative to the daemon's working directory
+esac
+core_count() { sysd sh -c "ls -1 '$core_dir' 2>/dev/null | grep -c '^core' || true"; }
+clear_cores() { sysd sh -c "rm -f '$core_dir'/core*" >/dev/null 2>&1 || true; }
+exits_101() { sysd sh -c "journalctl -u latchet.service -o cat --no-pager | grep -c 'code=exited, status=101' || true"; }
+restarts() { sysd systemctl show -p NRestarts --value latchet.service; }
+
+# Waits until the daemon is registered and latchet0 points at the answerer.
+wait_recovered() {
+    for _ in $(seq 1 60); do
+        out="$(sysd "$LATCHET" --json --state-dir /var/lib/latchet status 2>/dev/null || true)"
+        state="$(sysd resolvectl status latchet0 2>/dev/null || true)"
+        if printf '%s' "$out" | grep -q '"state": *"registered"' && printf '%s' "$state" | grep -q "$RESOLVER"; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+# Waits for a MainPID other than $1; prints it, or nothing after 30 s.
+wait_new_pid() {
+    local pid
+    for _ in $(seq 1 60); do
+        pid="$(main_pid_of)"
+        if [ -n "$pid" ] && [ "$pid" != 0 ] && [ "$pid" != "$1" ]; then
+            printf '%s' "$pid"
+            return
+        fi
+        sleep 0.5
+    done
+}
+
+# Checks the restarted daemon: registered, one latchet0, names answer.
+check_recovered() { # STEP
+    local relinked=true links answer
+    wait_recovered || relinked=false
+    links="$(sysd sh -c 'ip -o link show | grep -c "latchet0"')"
+    answer="$(sysd sh -c "dig +short +time=3 +tries=2 @127.0.0.53 '$name.$SUFFIX' 2>/dev/null" | head -1)"
+    if [ "$relinked" = true ] && [ "$links" = 1 ] && [ -n "$answer" ]; then
+        pass_step "$1.recovered"
+    else
+        fail_step "$1.recovered" "registered+link-dns=$relinked latchet0-links=$links answer=$answer"
+    fi
+}
+
+# Swaps the daemon binary and restarts the unit on it.
+run_binary() { # PATH
+    lab_compose exec -T systemd sh -c "install -m 0755 '$1' /usr/local/bin/latchet && systemctl restart latchet.service" &&
+        wait_recovered
+}
+
 crash_restart() { # SIGNAL
-    local signal="$1" old_pid new_pid restarts_before restarts_after relinked=false
+    local signal="$1" old_pid new_pid before after cores
     old_pid="$(main_pid_of)"
-    restarts_before="$(lab_compose exec -T systemd systemctl show -p NRestarts --value latchet.service | tr -d "$(printf '\\r')")"
+    before="$(restarts)"
+    clear_cores
     if [ -z "$old_pid" ] || [ "$old_pid" = 0 ]; then
         fail_step "crash.$signal" "latchet.service reports no MainPID"
         return
     fi
     lab_compose exec -T systemd kill -s "$signal" "$old_pid"
-    new_pid=""
-    for _ in $(seq 1 60); do
-        new_pid="$(main_pid_of)"
-        if [ -n "$new_pid" ] && [ "$new_pid" != 0 ] && [ "$new_pid" != "$old_pid" ]; then
-            break
-        fi
-        new_pid=""
-        sleep 0.5
-    done
-    restarts_after="$(lab_compose exec -T systemd systemctl show -p NRestarts --value latchet.service | tr -d "$(printf '\\r')")"
-    if [ -z "$new_pid" ] || [ "$restarts_after" != "$((restarts_before + 1))" ]; then
-        fail_step "crash.$signal.restarted" "pid $old_pid -> ${new_pid:-none}, NRestarts $restarts_before -> $restarts_after"
+    new_pid="$(wait_new_pid "$old_pid")"
+    after="$(restarts)"
+    if [ -z "$new_pid" ] || [ "$after" != "$((before + 1))" ]; then
+        fail_step "crash.$signal.restarted" "pid $old_pid -> ${new_pid:-none}, NRestarts $before -> $after"
         return
     fi
     pass_step "crash.$signal.restarted"
-    for _ in $(seq 1 60); do
-        out="$(lab_compose exec -T systemd "$LATCHET" --json --state-dir /var/lib/latchet status 2>/dev/null || true)"
-        state="$(lab_compose exec -T systemd resolvectl status latchet0 2>/dev/null | tr -d "$(printf '\\r')")"
-        if printf '%s' "$out" | grep -q '"state": *"registered"' && printf '%s' "$state" | grep -q "$RESOLVER"; then
-            relinked=true
-            break
+    if [ "$signal" = ABRT ]; then
+        cores="$(core_count)"
+        if [ -n "$core_dir" ] && [ "${cores:-0}" -ge 1 ]; then
+            pass_step "crash.ABRT.core-control"
+        else
+            fail_step "crash.ABRT.core-control" "an abort left no core in '${core_dir:-?}' (core_pattern $core_pattern), so the panic check cannot see one either"
         fi
-        sleep 0.5
-    done
-    links="$(lab_compose exec -T systemd sh -c 'ip -o link show | grep -c "latchet0"' | tr -d "$(printf '\\r')")"
-    answer="$(lab_compose exec -T systemd sh -c "dig +short +time=3 +tries=2 @127.0.0.53 '$name.$SUFFIX' 2>/dev/null" | tr -d "$(printf '\\r')" | head -1)"
-    if [ "$relinked" = true ] && [ "$links" = 1 ] && [ -n "$answer" ]; then
-        pass_step "crash.$signal.recovered"
+        clear_cores
+    fi
+    check_recovered "crash.$signal"
+}
+
+panic_restart() {
+    local test_build=/latchet-target/panic-test/x86_64-unknown-linux-gnu/release/latchet
+    local old_pid new_pid before after exits_before exits_after cores
+    if ! sysd test -x "$test_build"; then
+        fail_step "panic" "no test-panic build; run lab/build-binaries.sh panic-test"
+        return
+    fi
+    if ! run_binary "$test_build"; then
+        fail_step "panic.start" "the test-panic build did not come up"
+        return
+    fi
+    old_pid="$(main_pid_of)"
+    before="$(restarts)"
+    exits_before="$(exits_101)"
+    clear_cores
+    sysd touch /var/lib/latchet/test-panic
+    new_pid="$(wait_new_pid "$old_pid")"
+    after="$(restarts)"
+    exits_after="$(exits_101)"
+    cores="$(core_count)"
+    if [ "$exits_after" = "$((exits_before + 1))" ]; then
+        pass_step "panic.exit-101"
     else
-        fail_step "crash.$signal.recovered" "registered+link-dns=$relinked latchet0-links=$links answer=$answer"
+        fail_step "panic.exit-101" "$(sysd sh -c 'journalctl -u latchet.service -o cat --no-pager | grep "Main process exited" | tail -1')"
+    fi
+    if [ -n "$core_dir" ] && [ "${cores:-0}" = 0 ]; then
+        pass_step "panic.no-core"
+    else
+        fail_step "panic.no-core" "cores=$cores in '${core_dir:-?}' (core_pattern $core_pattern)"
+    fi
+    if [ -n "$new_pid" ] && [ "$after" = "$((before + 1))" ]; then
+        pass_step "panic.restarted"
+        check_recovered "panic"
+    else
+        fail_step "panic.restarted" "pid $old_pid -> ${new_pid:-none}, NRestarts $before -> $after"
     fi
 }
+
+lab_compose exec -T systemd sh -c "mkdir -p $UNIT_DIR/latchet.service.d && printf '[Service]\nLimitCORE=infinity\n' > $UNIT_DIR/latchet.service.d/core.conf && systemctl daemon-reload"
+panic_restart
+if ! run_binary /latchet-target/x86_64-unknown-linux-gnu/release/latchet; then
+    fail_step "crash.start" "the release build did not come back up"
+fi
 crash_restart ABRT
 crash_restart KILL
+clear_cores
+lab_compose exec -T systemd sh -c "rm -f $UNIT_DIR/latchet.service.d/core.conf && systemctl daemon-reload"
 
 # 3g. stopping the unit removes the per-link setting again.
 if lab_compose exec -T systemd sh -c 'systemctl stop latchet.service'; then
