@@ -1,0 +1,146 @@
+# AGENTS.md
+
+Rules for anyone changing this repository, people and coding agents alike.
+[README.md](README.md) explains the layout, [CONTRIBUTING.md](CONTRIBUTING.md)
+how to send a change, [docs/spec/](docs/spec/README.md) the protocol and
+[docs/threat-model.md](docs/threat-model.md) what the design defends against.
+
+## Priorities
+
+When goals conflict, decide in this order:
+
+1. Security and the smallest attack surface.
+2. Thinness: lines of code, dependencies, resident memory and CPU, binary size.
+   The size of what an application gains by linking the SDK matters most.
+3. Performance.
+4. Number of features.
+
+So leave out a feature, dependency, listening port or setting that is not
+needed. Everything is denied by default: a port that no policy allows and no
+node has published stays unreachable. A change that makes the default behavior
+wider needs a maintainer's decision before any code is written; open an issue
+first.
+
+## Security rules
+
+- Do not write cryptography. Do not implement or combine ciphers, key
+  exchanges or key derivation. Sessions use QUIC and TLS 1.3 (`quinn`,
+  `rustls`), the control channel and the TCP relay channel TLS 1.3
+  (`tokio-rustls`), identities and signatures Ed25519, relay cookies
+  HMAC-SHA256, all through `ring`; the post-quantum hybrid key exchange comes
+  from its TLS provider. Random numbers come from the operating system. TLS
+  peers are pinned to their expected public key: no WebPKI, no TLS 1.2 and no
+  0-RTT.
+- Applying policy, creating ingress endpoints and join keys, and removing
+  nodes exist only on the server's local admin socket. Do not add an
+  equivalent to the SDKs, the node side of the CLI or the control channel.
+- The relay and the control server never see plaintext. The relay keeps no
+  per-client state before authentication and never answers with more bytes
+  than it received.
+- Every parser of network input has a length limit and a fuzz target (`fuzz/`
+  for the Apache-2.0 crates, `crates/latchet-server/fuzz/` for the server).
+  Every resource allocated per peer has a cap.
+- Logs, error messages and test output never contain private keys, join keys
+  or tickets.
+- `latchet-proto`, `latchet-policy`, `latchet-audit`, `latchet-control`,
+  `latchet-tun`, `latchet`, `latchet-server` and `latchet-relay` keep
+  `#![forbid(unsafe_code)]`. Elsewhere every `unsafe` block has a `SAFETY:`
+  comment that states why it is sound, and the pull request lists each new or
+  changed block so it can be reviewed.
+- Platform-specific code goes in a `sys` module (`crates/latchet-core/src/sys/`,
+  `crates/latchet-cli/src/sys/`, `crates/latchet-ffi/src/sys/`) or in
+  `latchet-sys`. Keep `cfg(unix)` and `cfg(windows)` out of the rest.
+
+## Licenses and dependencies
+
+- The license follows the directory. `crates/latchet-server/`,
+  `crates/latchet-relay/` and `lab/evil-server/` are AGPL-3.0-only and every
+  Rust file in them starts with `// SPDX-License-Identifier: AGPL-3.0-only`.
+  Everything else is Apache-2.0.
+- An Apache-2.0 crate never depends on an AGPL-3.0 crate, not even as a
+  dev-dependency. Tests that need the server belong in `lab/` or next to the
+  server. `scripts/check-licenses.py` enforces this in `make check`.
+- Every crate's `Cargo.toml` states its license.
+- Dependencies must pass `cargo deny check` ([deny.toml](deny.toml)). A new
+  dependency needs a reason in the pull request: what it does, its license,
+  and why the standard library or an existing dependency does not do. The
+  dependency tree of `latchet-core` never contains an HTTP framework, a
+  database or `openssl`.
+- Do not copy code from other projects unless its license allows it and the
+  pull request says where it came from. `third_party/quinn-proto` is the
+  crates.io release plus the patches in `third_party/patches/`;
+  `scripts/vendor-quinn-proto.sh --check` verifies that.
+
+## Tests
+
+- A feature is done when it works on a real path: a lab scenario, the CLI or
+  an SDK. A library function with unit tests alone is not.
+- Every bug fix comes with a test that fails without the fix. Network behavior
+  is tested in `lab/scenarios/` with real nodes, relays and a control server;
+  do not mock what they do.
+- Fix the code when a test fails: keep its assertions as they are and do not
+  mark it `#[ignore]`. Stubs and hard-coded values do not count as a feature.
+- Measure performance only on release builds on Linux, and report the
+  environment and a plain TCP baseline measured on the same machine.
+- When you report results, list the checks you ran and the ones you did not.
+  A failing test is reported as failing, a missed target with its measured
+  value.
+
+## Documentation and text
+
+- Documents describe the current state. When something changes, rewrite or
+  delete the old text; do not append dated updates or change logs. History
+  lives in Git.
+- Each fact lives in one place: names, domains and URLs in
+  [NAMING.md](NAMING.md) and `crates/latchet-proto/src/naming.rs`, the
+  protocol in `docs/spec/`. Link to it instead of copying it. Write the
+  documentation URL as `<DOCS_URL>`.
+- `docs/` and `agent-kit/` share their pages: edit the agent kit and run
+  `python3 scripts/gen-docs.py`. Chinese pages under `docs/zh/` carry the
+  hash of their English source and must be updated with it.
+- Paths and commands in documents must exist and run. When you rename or
+  delete a file, fix every reference.
+- User-facing text is plain English, one idea per sentence. Error messages say
+  what happened, then what to do; every error code has a hint. Every CLI
+  command supports `--json` with a stable shape.
+- Code comments are English and explain why, not what. No ticket numbers or
+  dates in comments.
+- `scripts/lint-public.sh` checks every tracked file for leaked secrets,
+  internal names, marketing phrases and broken links.
+- The product never calls a language model.
+
+## Layout
+
+- Scripts live in `scripts/` or `lab/` and start with a comment that says what
+  they do and how to run them. Do not commit one-off scripts, backups,
+  commented-out code or generated output (`target/`, wheels, npm packages,
+  images, packet captures). A generated file that is committed must be
+  reproducible by a script.
+- Lab scripts only create, change and remove the containers and networks of
+  the lab itself.
+- Do not publish packages, images or releases yourself. The release workflow
+  builds them, and maintainers approve each publishing step.
+
+## Build and check
+
+Toolchain: Rust 1.89.0 (pinned in `rust-toolchain.toml`) with `rustfmt` and
+`clippy`. `make check` also needs `cargo-deny`, `cargo-xwin`, Node.js 22,
+Python 3.11 or newer, `shellcheck` and `gitleaks`;
+`scripts/check.Dockerfile` builds an image that has all of them.
+
+| Command | What it does |
+|---|---|
+| `make all` | build every crate and run every test |
+| `make check` | the gate a pull request must pass (see the `Makefile`) |
+| `make fmt`, `make clippy`, `make test`, `make deny` | single steps |
+| `make windows` | clippy and build for Windows x64 and ARM64 with `cargo-xwin` |
+| `make lint-public` | content lint, shellcheck and the secret scan |
+| `make licenses` | the license split |
+| `lab/build-image.sh`, `lab/up.sh`, `lab/down.sh` | build, start and remove the container lab |
+| `lab/run-all.sh [filter]` | run the lab scenarios; results go to `target/lab-work/lab.json` |
+| `bindings/python/build.sh`, `bindings/node/build.sh`, `bindings/go/build.sh` | build a language binding |
+
+Run the checks that cover your change before you push, and say in the pull
+request which checks you could not run (for example Windows, a TUN device or
+an iOS simulator). On Windows only the SDKs, the CLI and the daemon are
+supported; the server, the relay and TUN mode are not.

@@ -1,37 +1,64 @@
 # Contributing
 
-Contributions to Latchet are welcome across the `latchet-dev` repositories
-(`latchet`, `latchet-server`, `latchet-go`, `latchet-docs`, and
-`latchet-skills`).
+Latchet is developed in this repository: the SDKs, the CLI, the protocol, the
+control server and relay, the network lab, the documentation and the agent kit.
+`latchet-go`, `latchet-docs` and `latchet-skills` are mirrors generated from it,
+so send issues and pull requests here.
+
+Read [AGENTS.md](AGENTS.md) first. It has the rules a change must follow, for
+people and coding agents alike.
 
 ## Before you open a pull request
 
-1. Keep each pull request focused on one change.
-2. Run `make check` from the repository root and fix any formatting, lint,
-   license, build, or test failures before pushing.
-3. Keep code comments focused on *why* a choice was made rather than restating
-   the implementation. Public documentation and CLI messages must stay direct,
-   accurate, and free of secrets.
-4. Do not introduce GPL, AGPL, or LGPL dependencies into the Apache-2.0 crates
-   (`latchet`, `latchet-core`, `latchet-proto`, `latchet-ffi`, `latchet-cli`,
-   `latchet-tun`, or language bindings).
-5. In `latchet-server`, changes that affect control, relay, or data-path
-   networking must also be verified with the container lab (`lab/run-all.sh`
-   from a clean state, then `lab/down.sh`).
+1. Keep each pull request to one change, and say why it is needed.
+2. Run `make check` from the repository root and fix what it reports. It needs
+   the tools listed in [AGENTS.md](AGENTS.md#build-and-check); without them,
+   run it in the check image:
 
-## Sign your commits (DCO)
+   ```sh
+   docker build -t latchet-check -f scripts/check.Dockerfile scripts
+   docker run --rm -v "$PWD:/src" -w /src latchet-check make check
+   ```
 
-Every commit in a pull request needs a `Signed-off-by` line. It states that you
-wrote the change, or otherwise have the right to submit it, under the
-repository's license, as described in the
+3. If the change touches the control channel, the relay or the data path, run
+   the container lab too (`lab/build-image.sh`, then `lab/run-all.sh`, then
+   `lab/down.sh`) and add a scenario under `lab/scenarios/` for a bug fix.
+4. List in the pull request the checks you ran and the ones you could not run.
+
+The CI runs the same `make check`, the binding tests and the Windows and macOS
+integration tests on every pull request.
+
+## Sign off and sign your commits
+
+Every commit needs a `Signed-off-by` line. It certifies that you wrote the
+change, or otherwise have the right to submit it, under the license of the
+directory it touches, as described in the
 [Developer Certificate of Origin](https://developercertificate.org/).
-`git commit -s` adds the line for you.
+`git commit -s` adds the line.
 
-## latchet-server
+Every commit must also carry a verified signature (GPG, SSH or S/MIME). To sign
+with an SSH key you already use for GitHub:
 
-`latchet-server` (the control server and relay, AGPL-3.0) takes bug reports
-and feature requests as issues, but does not merge outside pull requests yet.
-If you have a fix, describe it in an issue and we will make the change.
+```sh
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/id_ed25519.pub
+git config commit.gpgsign true
+```
+
+Then add the same key to your GitHub account as a signing key. A pull request
+with an unsigned or unverified commit is not merged; rewrite the branch with
+`git rebase --exec 'git commit --amend --no-edit -s -S' main` and push it again.
+
+## Licenses
+
+The control server and relay (`crates/latchet-server/`, `crates/latchet-relay/`)
+are AGPL-3.0-only; everything else is Apache-2.0. A contribution is made under
+the license of the directory it changes. Apache-2.0 code must not depend on the
+AGPL-3.0 crates; `make check` enforces it.
+
+The server and relay take bug reports and feature requests as issues, but do
+not merge outside pull requests yet. If you have a fix for them, describe it in
+an issue and a maintainer will make the change.
 
 ## Security reports
 

@@ -10,15 +10,11 @@
 ## Reporting a vulnerability
 
 Report vulnerabilities only through GitHub Private Vulnerability Reporting on
-the affected repository under `https://github.com/latchet-dev`:
+<https://github.com/latchet-dev/latchet/security/advisories/new>. That covers
+every part of Latchet: the SDKs (Go included), the CLI, the protocol, the
+control server and relay, the documentation and the agent skill.
 
-- Core, CLI, SDKs, and protocol: <https://github.com/latchet-dev/latchet/security/advisories/new>
-- Control server and relay: <https://github.com/latchet-dev/latchet-server/security/advisories/new>
-- Go SDK: <https://github.com/latchet-dev/latchet-go/security/advisories/new>
-- Documentation: <https://github.com/latchet-dev/latchet-docs/security/advisories/new>
-- Agent skill: <https://github.com/latchet-dev/latchet-skills/security/advisories/new>
-
-Open the repository's **Security** tab on GitHub and select **Report a
+Open the **Security** tab of `latchet-dev/latchet` on GitHub and select **Report a
 vulnerability**. No security email address is monitored, and public issues or
 pull requests must not be opened for unpatched vulnerabilities.
 
