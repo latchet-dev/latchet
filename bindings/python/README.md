@@ -13,7 +13,7 @@ pip install latchet
 ```
 
 Requires Python 3.9 or newer. Prebuilt `abi3` wheels cover Linux (`x86_64`,
-`aarch64`), macOS (`x86_64`, `arm64`), and Windows (`x86_64`, `arm64`).
+`aarch64`, `riscv64`), macOS (`x86_64`, `arm64`), and Windows (`x86_64`, `arm64`).
 
 ## Quick start
 

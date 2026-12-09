@@ -71,6 +71,7 @@ done
 supported=(
   x86_64-unknown-linux-gnu
   aarch64-unknown-linux-gnu
+  riscv64gc-unknown-linux-gnu
   x86_64-apple-darwin
   aarch64-apple-darwin
   x86_64-pc-windows-msvc
@@ -155,7 +156,7 @@ build_for() {
     args+=(--target "$target")
   fi
   case "$target" in
-    x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu)
+    x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | riscv64gc-unknown-linux-gnu)
       # zig on PATH, or the ziglang Python package maturin also understands.
       if command -v zig >/dev/null 2>&1 || python3 -c 'import ziglang' >/dev/null 2>&1; then
         args+=(--zig)

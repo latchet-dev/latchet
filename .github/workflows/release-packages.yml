@@ -62,6 +62,9 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             manylinux: manylinux_2_31
+          - os: ubuntu-latest
+            target: riscv64gc-unknown-linux-gnu
+            manylinux: manylinux_2_31
           - os: macos-15
             target: x86_64-apple-darwin
             manylinux: off
@@ -86,10 +89,16 @@ jobs:
       - name: Install maturin
         run: pip install "maturin>=1.16,<2"
       # zig links against an older glibc than the runner's, so the wheel needs
-      # the same glibc 2.31 as the CLI instead of the runner's newer one.
+      # the same glibc 2.31 as the CLI instead of the runner's newer one. The
+      # riscv64 link needs zig 0.14, whose glibc headers include riscv64.
       - name: Install zig for the manylinux link
         if: runner.os == 'Linux'
-        run: pip install "ziglang==0.13.0"
+        run: |
+          if [ "${{ matrix.target }}" = riscv64gc-unknown-linux-gnu ]; then
+            pip install "ziglang==0.14.1"
+          else
+            pip install "ziglang==0.13.0"
+          fi
       - name: Build abi3 wheel with remapped paths
         shell: bash
         # Use the toolchain installed above as is: the repository's toolchain
@@ -242,13 +251,13 @@ jobs:
           pattern: python-*
           path: dist/python
           merge-multiple: true
-      # A release is all six wheels and the source archive, or nothing: PyPI
+      # A release is all seven wheels and the source archive, or nothing: PyPI
       # files cannot be replaced once uploaded.
       - name: Check the complete set is present
         run: |
           set -euo pipefail
           ls -1 dist/python
-          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
+          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 manylinux_2_31_riscv64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
             ls dist/python | grep -Eq -- "-cp39-abi3-${tag}\.whl$" || { echo "missing wheel: $tag"; exit 1; }
           done
           ls dist/python | grep -Eq '^latchet-[0-9][^/]*\.tar\.gz$' || { echo "missing source archive"; exit 1; }
@@ -293,13 +302,13 @@ jobs:
           pattern: python-*
           path: dist/python
           merge-multiple: true
-      # A release is all six wheels and the source archive, or nothing: PyPI
+      # A release is all seven wheels and the source archive, or nothing: PyPI
       # files cannot be replaced once uploaded.
       - name: Check the complete set is present
         run: |
           set -euo pipefail
           ls -1 dist/python
-          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
+          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 manylinux_2_31_riscv64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
             ls dist/python | grep -Eq -- "-cp39-abi3-${tag}\.whl$" || { echo "missing wheel: $tag"; exit 1; }
           done
           ls dist/python | grep -Eq '^latchet-[0-9][^/]*\.tar\.gz$' || { echo "missing source archive"; exit 1; }
