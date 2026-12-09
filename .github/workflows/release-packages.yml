@@ -14,6 +14,10 @@ on:
         description: Publish pre-release packages to TestPyPI (never production registries)
         type: boolean
         default: false
+      images_from_tag:
+        description: Rebuild and push the container images of this release tag (for example v0.1.1) from its source; needs dry_run off
+        type: string
+        default: ""
       publish_missing:
         description: Upload to PyPI and crates.io what the current version is missing there (needs dry_run off; what is already published is skipped)
         type: boolean
@@ -396,7 +400,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
+      # A manual run can rebuild the images of an earlier release: the binaries
+      # then come from that tag's source, never from main.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.images_from_tag || github.sha }}
       - name: Build the CLI, the control server and the relay
         run: |
           set -euo pipefail
@@ -465,7 +473,10 @@ jobs:
   # release-images environment.
   publish-images:
     needs: [audit-crates, build-images]
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+       inputs.images_from_tag != '' && !inputs.dry_run)
     runs-on: ubuntu-latest
     environment: release-images
     permissions:
@@ -473,13 +484,17 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.images_from_tag || github.sha }}
       - name: The tag names the workspace version
         id: version
+        env:
+          TAG: ${{ inputs.images_from_tag || github.ref_name }}
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
-          [ "$version" = "$workspace" ] || { echo "tag $GITHUB_REF_NAME is not the workspace version $workspace"; exit 1; }
+          [ "$version" = "$workspace" ] || { echo "tag $TAG is not the workspace version $workspace"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
