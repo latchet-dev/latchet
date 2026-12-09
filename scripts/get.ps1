@@ -18,7 +18,9 @@ param(
     [switch]$Ephemeral,
     [switch]$Router,
     [switch]$LocalProxy,
-    [switch]$Tun
+    [switch]$Tun,
+    [ValidateSet('server')]
+    [string]$Kind
 )
 
 $ErrorActionPreference = 'Stop'
@@ -453,6 +455,7 @@ try {
         $loginFile = Join-Path $download 'login.env'
         $loginArguments = @('login', '--state-dir', $state, '--env-file', $loginFile)
         if ($Name) { $loginArguments += @('--name', $Name) }
+        if ($Kind) { $loginArguments += @('--kind', $Kind) }
         $ErrorActionPreference = 'Continue'
         # The sign-in prints its own paragraph: the link, the code, the wait.
         Write-LatchetGap

@@ -1393,6 +1393,8 @@ with `latchet set local-proxy on`.
 Use `--name NAME` to set the node name, `--router` to let this node forward traffic for routes the policy allows,
 `--gateway` when serving public ingress on ports below 1024, or `--ephemeral`
 with an ephemeral join key to keep the identity in memory.
+When you sign in with the browser, `--kind server` records the node as a server
+in your account instead of a computer.
 
 ## Unattended installs with a join key
 
