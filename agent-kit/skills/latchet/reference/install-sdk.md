@@ -3,8 +3,10 @@
 Download language SDK packages from `https://get.latchet.dev/sdk/` and verify
 files against `https://get.latchet.dev/sdk/SHA256SUMS` before installing. The
 download site has the Python wheel and the Node.js package for Linux x86_64, and
-source archives for Rust, Go and Swift. On other platforms, and for Kotlin, build
-the SDK from source (see [Building from source](#building-from-source)).
+source archives for Rust, Go and Swift. On Linux riscv64, `pip install latchet` and
+`npm install latchet` fetch the prebuilt packages from PyPI and npm. On other
+platforms, and for Kotlin, build the SDK from source (see
+[Building from source](#building-from-source)).
 
 Fetch the current release version once for the commands below:
 
