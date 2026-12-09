@@ -7,6 +7,7 @@
 # cross target instead; the Rust target must be installed already.
 #   x86_64-unknown-linux-gnu    cargo build --target ...            (Linux x64)
 #   aarch64-unknown-linux-gnu   cargo build --target ...            (Linux arm64)
+#   riscv64gc-unknown-linux-gnu cargo zigbuild --target ...         (Linux riscv64; cargo build on a riscv64 host)
 #   x86_64-unknown-linux-musl   cargo build --target ...            (Alpine)
 #   x86_64-pc-windows-msvc      scripts/xwin.sh build --target ...  (Windows x64)
 #   aarch64-pc-windows-msvc     scripts/xwin.sh build --target ...  (Windows arm64)
@@ -101,6 +102,15 @@ if [[ "$target" == *-pc-windows-msvc ]] && [ "$(uname -s)" = Linux ]; then
     else
         build=(cargo xwin build --target "$target" ${features[@]+"${features[@]}"})
     fi
+elif [ "$target" = riscv64gc-unknown-linux-gnu ] && [ "$(uname -m)" != riscv64 ]; then
+    # No riscv64 runner exists, so the addon is cross-linked with zig against
+    # glibc 2.31, the same floor as the other Linux packages. The system
+    # binutils of older distributions cannot link riscv64 Rust code at all.
+    if ! cargo zigbuild --help >/dev/null 2>&1; then
+        echo "cargo-zigbuild and zig are required to cross-build $target (pip install ziglang==0.14.1 cargo-zigbuild)" >&2
+        exit 1
+    fi
+    build=(cargo zigbuild --target "$target.2.31" ${features[@]+"${features[@]}"})
 else
     build=(cargo build --target "$target" ${features[@]+"${features[@]}"})
 fi
@@ -139,6 +149,7 @@ artifact_dir="$artifacts/$profile"
 case "$target" in
     x86_64-unknown-linux-gnu) tag=linux-x64-gnu; library=liblatchet_node.so ;;
     aarch64-unknown-linux-gnu) tag=linux-arm64-gnu; library=liblatchet_node.so ;;
+    riscv64gc-unknown-linux-gnu) tag=linux-riscv64-gnu; library=liblatchet_node.so ;;
     x86_64-unknown-linux-musl) tag=linux-x64-musl; library=liblatchet_node.so ;;
     aarch64-unknown-linux-musl) tag=linux-arm64-musl; library=liblatchet_node.so ;;
     x86_64-apple-darwin) tag=darwin-x64; library=liblatchet_node.dylib ;;

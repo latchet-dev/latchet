@@ -11,7 +11,7 @@ const { existsSync, readFileSync } = require('node:fs')
 const { join } = require('node:path')
 
 const SUPPORTED = {
-  linux: ['x64', 'arm64'],
+  linux: ['x64', 'arm64', 'riscv64'],
   darwin: ['x64', 'arm64'],
   win32: ['x64', 'arm64'],
 }
@@ -48,7 +48,7 @@ function targetTag() {
   const architectures = SUPPORTED[platform]
   if (!architectures || !architectures.includes(arch)) {
     throw new Error(
-      `Latchet does not ship a Node.js addon for ${platform}-${arch}. Supported platforms are Linux x64/arm64, macOS x64/arm64 and Windows x64/arm64.`,
+      `Latchet does not ship a Node.js addon for ${platform}-${arch}. Supported platforms are Linux x64/arm64/riscv64, macOS x64/arm64 and Windows x64/arm64.`,
     )
   }
   if (platform === 'linux') {

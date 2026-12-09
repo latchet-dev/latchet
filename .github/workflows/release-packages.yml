@@ -153,6 +153,12 @@ jobs:
             npm_cpu: arm64
             npm_libc: glibc
           - os: ubuntu-latest
+            target: riscv64gc-unknown-linux-gnu
+            pkg_suffix: linux-riscv64-gnu
+            npm_os: linux
+            npm_cpu: riscv64
+            npm_libc: glibc
+          - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             pkg_suffix: linux-x64-musl
             npm_os: linux
@@ -191,6 +197,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+      - name: Install zig for the riscv64 link
+        if: matrix.target == 'riscv64gc-unknown-linux-gnu'
+        # No riscv64 runner exists: the addon is cross-linked against glibc
+        # 2.31 like the Python wheel. zig 0.13 lacks the riscv64 glibc headers.
+        run: pip install "ziglang==0.14.1" "cargo-zigbuild==0.24.1"
       - name: Build platform native addon
         shell: bash
         run: |
@@ -368,6 +379,7 @@ jobs:
               "latchet-linux-x64-gnu": v,
               "latchet-linux-arm64-gnu": v,
               "latchet-linux-x64-musl": v,
+              "latchet-linux-riscv64-gnu": v,
               "latchet-darwin-x64": v,
               "latchet-darwin-arm64": v,
               "latchet-win32-arm64-msvc": v
