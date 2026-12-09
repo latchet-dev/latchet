@@ -275,17 +275,46 @@ function Expand-LatchetWintun {
     }
 }
 
-# Reads the result of ssh-keygen -Y verify: 'verified', 'mismatch', or
-# 'unsupported' when this OpenSSH is older than 8.2 and does not know the
-# ED25519-SK release key. A mismatch and an unknown key type both exit with -1,
-# so the output tells them apart:
-#   unknown key type: "Couldn't parse signature blob: unknown or unsupported key type"
-#                     "Could not verify signature."
+# Runs ssh-keygen with its output discarded and returns the exit code.
+function Invoke-LatchetSshKeygen {
+    param([string]$Path, [string[]]$Arguments, [string]$InputFile)
+    $quoted = foreach ($argument in $Arguments) { '"' + $argument + '"' }
+    $sink = [IO.Path]::GetTempFileName()
+    $empty = [IO.Path]::GetTempFileName()
+    try {
+        $parameters = @{
+            FilePath = $Path; ArgumentList = @($quoted); NoNewWindow = $true; Wait = $true; PassThru = $true
+            RedirectStandardOutput = $sink; RedirectStandardError = "$sink.err"
+        }
+        $parameters['RedirectStandardInput'] = if ($InputFile) { $InputFile } else { $empty }
+        (Start-Process @parameters).ExitCode
+    } finally {
+        Remove-Item -LiteralPath $sink, "$sink.err", $empty -ErrorAction SilentlyContinue
+    }
+}
+
+# Checks SHA256SUMS against its signature: 'verified', 'mismatch', or
+# 'unsupported' when this ssh-keygen cannot read the release keys. OpenSSH
+# older than 8.2 (the one in Windows 10 is 8.1) does not know ED25519-SK keys.
+# Whether it can is decided only from the keys this installer carries and the
+# local tool, never from the downloaded signature, which an attacker controls:
+# a forged one could otherwise name an unknown key type and ask for the check
+# to be skipped.
 function Get-LatchetSignatureResult {
-    param([int]$ExitCode, [string]$Text)
-    if ($ExitCode -eq 0) { return 'verified' }
-    if ($Text -match 'unknown or unsupported key type') { return 'unsupported' }
-    'mismatch'
+    param([string]$SshKeygen, [string]$Signers, [string]$Sums, [string]$Signature, [string]$Folder)
+    $lines = @($Signers -split '~' | Where-Object { $_ })
+    $keyFile = Join-Path $Folder 'release_key.pub'
+    foreach ($line in $lines) {
+        $fields = $line -split ' '
+        # Each line ends with the key type and the key; no comment follows.
+        [IO.File]::WriteAllText($keyFile, ($fields[-2] + ' ' + $fields[-1] + "`n"), (New-Object Text.UTF8Encoding($false)))
+        if ((Invoke-LatchetSshKeygen -Path $SshKeygen -Arguments @('-l', '-f', $keyFile)) -ne 0) { return 'unsupported' }
+    }
+    $signersFile = Join-Path $Folder 'allowed_signers'
+    [IO.File]::WriteAllText($signersFile, ($lines -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+    $identity = ($lines[0] -split ' ')[0]
+    $exit = Invoke-LatchetSshKeygen -Path $SshKeygen -Arguments @('-Y', 'verify', '-f', $signersFile, '-I', $identity, '-n', 'latchet-release', '-s', $Signature) -InputFile $Sums
+    if ($exit -eq 0) { 'verified' } else { 'mismatch' }
 }
 
 # The message and hint of the error the daemon printed last, or $null.
@@ -530,13 +559,7 @@ try {
         if ($releaseSigners.StartsWith('@')) { throw 'The installer has no release verification keys. Use a signed release with a configured installer.' }
         $signature = Join-Path $download 'SHA256SUMS.sig'
         Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS.sig" -OutFile $signature -UseBasicParsing
-        $signersFile = Join-Path $download 'allowed_signers'
-        [IO.File]::WriteAllText($signersFile, (($releaseSigners -split '~') -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
-        $identity = ($releaseSigners -split ' ')[0]
-        $check = Start-Process -FilePath $sshKeygen.Source -ArgumentList @('-Y', 'verify', '-f', ('"' + $signersFile + '"'), '-I', $identity, '-n', 'latchet-release', '-s', ('"' + $signature + '"')) `
-            -RedirectStandardInput $sums -RedirectStandardOutput (Join-Path $download 'verify.out') -RedirectStandardError (Join-Path $download 'verify.err') -NoNewWindow -Wait -PassThru
-        $verifyText = (Get-Content -Raw -LiteralPath (Join-Path $download 'verify.err')) + (Get-Content -Raw -LiteralPath (Join-Path $download 'verify.out'))
-        switch (Get-LatchetSignatureResult -ExitCode $check.ExitCode -Text $verifyText) {
+        switch (Get-LatchetSignatureResult -SshKeygen $sshKeygen.Source -Signers $releaseSigners -Sums $sums -Signature $signature -Folder $download) {
             'mismatch' { throw 'The release signature did not verify. Download the installer again from the Latchet download site.' }
             'unsupported' { $canVerify = $false }
         }

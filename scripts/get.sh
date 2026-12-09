@@ -269,24 +269,25 @@ can_verify_signature() {
     return 0
 }
 # Checks SHA256SUMS against its signature. Returns 0 when it verifies, 1 when
-# the signature does not match, 2 when this ssh-keygen cannot read the release
-# key type. OpenSSH older than 8.2 (Windows 10 and older distributions ship
-# 8.1 and earlier) does not know ED25519-SK keys; a mismatch and an unknown key
-# type both exit with 255, so the output tells them apart:
-#   unknown key type:  "Couldn't parse signature blob: unknown or unsupported key type"
-#                      "Could not verify signature."
+# it does not, 2 when this ssh-keygen cannot read the release keys. OpenSSH
+# older than 8.2 (Windows 10 and older distributions ship 8.1 and earlier) does
+# not know ED25519-SK keys. Whether it can is decided only from the keys this
+# installer carries and the local tool, never from the downloaded signature,
+# which an attacker controls: a forged one could otherwise name an unknown key
+# type and ask for the check to be skipped.
 verify_release_signature() {
     release_signers='@LATCHET_ALLOWED_SIGNERS@'
     [ "$release_signers" != '@'LATCHET_ALLOWED_SIGNERS@ ] ||
         fail 'The installer is missing the release signing keys. Download a signed installer.'
-    curl -fsSL "$download_base/SHA256SUMS.sig" -o "$work/SHA256SUMS.sig"
     printf '%s\n' "$release_signers" | tr '~' '\n' > "$work/allowed_signers"
-    if verify_output=$(ssh-keygen -Y verify -f "$work/allowed_signers" -I "${release_signers%% *}" -n latchet-release \
-        -s "$work/SHA256SUMS.sig" < "$work/SHA256SUMS" 2>&1); then
-        return 0
-    fi
-    case $verify_output in *'unknown or unsupported key type'*) return 2 ;; esac
-    return 1
+    # Each line ends with the key type and the key; no comment follows.
+    awk '{print $(NF - 1), $NF}' "$work/allowed_signers" | while read -r key_line; do
+        printf '%s\n' "$key_line" > "$work/release_key.pub"
+        ssh-keygen -l -f "$work/release_key.pub" >/dev/null 2>&1 || exit 1
+    done || return 2
+    curl -fsSL "$download_base/SHA256SUMS.sig" -o "$work/SHA256SUMS.sig"
+    ssh-keygen -Y verify -f "$work/allowed_signers" -I "${release_signers%% *}" -n latchet-release \
+        -s "$work/SHA256SUMS.sig" < "$work/SHA256SUMS" >/dev/null 2>&1 || return 1
 }
 signature_checked=false
 if can_verify_signature; then
