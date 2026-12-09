@@ -1,7 +1,7 @@
-<!-- source-sha256: 899bd7419be9424450094324f65aad611bdd80398a196977fde59f2a231b5466 -->
+<!-- source-sha256: 7b6f4f6ff3c202f32a2c215b52d4ba113587707fb4d52bc6d4ec62654de35d5e -->
 # 安装 Latchet 节点
 
-使用加入密钥把 Linux、macOS 或 Windows 主机（x64 或 ARM64）接入网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
+使用加入密钥把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
 
 ## Linux 和 macOS
 
@@ -16,6 +16,8 @@ sudo latchet status
 ```
 
 没有 systemd 的 Linux 主机上，守护进程在后台运行。
+
+RISC-V（riscv64）Linux 上，安装脚本要求 glibc 2.34 或更新，也就是 Ubuntu 22.04、Debian 12 及以后的版本。
 
 加 `--user` 可以不用 root，装到 `~/.local/bin`，状态放在 `~/.latchet`。节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。
 
