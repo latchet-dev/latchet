@@ -164,7 +164,8 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     if ($script:seen.Arguments -like '*-Verb*' -or $script:seen.Command -notlike "*-ne '$([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('Write-Output hi'))).Replace('-', ''))'*") { Write-Output 'FAIL the file hash is not in the command'; $failures++ } else { Write-Output 'PASS the command checks the file hash' }
     if (-not (Test-Path -LiteralPath (Split-Path $script:seen.File)) -and $null -eq $env:LATCHET_JOIN) { Write-Output 'PASS the folder with the key file is removed afterwards' } else { Write-Output 'FAIL leftovers after the administrator copy'; $failures++ }
     if ($script:seen.Command -like '*Remove-Item -LiteralPath*key*' -and $script:seen.Command.IndexOf('ReadAllText') -lt $script:seen.Command.IndexOf('Remove-Item')) { Write-Output 'PASS the window deletes the key file right after reading it' } else { Write-Output 'FAIL the window does not delete the key file'; $failures++ }
-    function Start-LatchetElevated { throw (New-Object ComponentModel.Win32Exception(1223)) }
+    # Windows PowerShell reports a declined prompt as a plain InvalidOperationException with a translated sentence.
+    function Start-LatchetElevated { throw (New-Object InvalidOperationException('The operation was canceled by the user.')) }
     $message = ''
     try { [void](Invoke-LatchetElevated -ScriptText 'x' -Bound @{ Tun = [switch]$true } -JoinKey '') } catch { $message = $_.Exception.Message }
     if ($message -like '*declined*-User -LocalProxy*') { Write-Output 'PASS a declined prompt names the install without an adapter' } else { Write-Output "FAIL declined message: $message"; $failures++ }

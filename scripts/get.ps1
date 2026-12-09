@@ -138,9 +138,9 @@ exit `$exit
         try {
             $process = Start-LatchetElevated -FilePath $shell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
         } catch {
-            $declined = $_.Exception -is [ComponentModel.Win32Exception] -and $_.Exception.NativeErrorCode -eq 1223
-            if ($declined) { throw 'Administrator approval was declined, so nothing was installed. To install without a network adapter, run the installer with -User -LocalProxy.' }
-            throw ('Latchet could not open a window with administrator rights: {0} To install without a network adapter, run the installer with -User -LocalProxy.' -f $_.Exception.Message)
+            # Windows PowerShell gives no error code for a refusal, only a
+            # translated sentence, so a refusal and a block look the same here.
+            throw 'Administrator approval was declined or blocked, so nothing was installed. To install without a network adapter, run the installer with -User -LocalProxy.'
         }
         return [int]$process.ExitCode
     } finally {
