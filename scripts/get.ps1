@@ -273,6 +273,19 @@ function Expand-LatchetWintun {
     }
 }
 
+# Reads the result of ssh-keygen -Y verify: 'verified', 'mismatch', or
+# 'unsupported' when this OpenSSH is older than 8.2 and does not know the
+# ED25519-SK release key. A mismatch and an unknown key type both exit with -1,
+# so the output tells them apart:
+#   unknown key type: "Couldn't parse signature blob: unknown or unsupported key type"
+#                     "Could not verify signature."
+function Get-LatchetSignatureResult {
+    param([int]$ExitCode, [string]$Text)
+    if ($ExitCode -eq 0) { return 'verified' }
+    if ($Text -match 'unknown or unsupported key type') { return 'unsupported' }
+    'mismatch'
+}
+
 # The message and hint of the error the daemon printed last, or $null.
 function Get-LatchetDaemonError {
     param([string]$LogPath)
@@ -505,8 +518,13 @@ try {
         $identity = ($releaseSigners -split ' ')[0]
         $check = Start-Process -FilePath $sshKeygen.Source -ArgumentList @('-Y', 'verify', '-f', ('"' + $signersFile + '"'), '-I', $identity, '-n', 'latchet-release', '-s', ('"' + $signature + '"')) `
             -RedirectStandardInput $sums -RedirectStandardOutput (Join-Path $download 'verify.out') -RedirectStandardError (Join-Path $download 'verify.err') -NoNewWindow -Wait -PassThru
-        if ($check.ExitCode -ne 0) { throw 'The release signature did not verify. Download the installer again from the Latchet download site.' }
-    } else {
+        $verifyText = (Get-Content -Raw -LiteralPath (Join-Path $download 'verify.err')) + (Get-Content -Raw -LiteralPath (Join-Path $download 'verify.out'))
+        switch (Get-LatchetSignatureResult -ExitCode $check.ExitCode -Text $verifyText) {
+            'mismatch' { throw 'The release signature did not verify. Download the installer again from the Latchet download site.' }
+            'unsupported' { $canVerify = $false }
+        }
+    }
+    if (-not $canVerify) {
         Write-LatchetParagraph 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify the release signature.'
     }
     $pattern = '\A([0-9a-fA-F]{64}) [ *]' + [Regex]::Escape($archive) + '\z'

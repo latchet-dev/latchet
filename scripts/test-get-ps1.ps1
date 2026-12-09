@@ -55,6 +55,13 @@ $fakeDll = Join-Path $root 'wintun.dll'
 $refused = $false
 try { Expand-LatchetWintun -Zip $fakeZip -Architecture 'amd64' -Destination $fakeDll } catch { $refused = $_.Exception.Message -like '*SHA-256*' }
 if ($refused -and -not (Test-Path -LiteralPath $fakeDll)) { Write-Output 'PASS a Wintun archive with another checksum is refused' } else { Write-Output 'FAIL a Wintun archive with another checksum was accepted'; $failures++ }
+# A signature this ssh-keygen cannot read (OpenSSH before 8.2 and the ED25519-SK
+# release key) falls back to the checksum alone; a real mismatch still fails.
+$unknownKey = "Couldn't parse signature blob: unknown or unsupported key type`nCould not verify signature."
+$badSignature = "Signature verification failed: incorrect signature`nCould not verify signature."
+if ((Get-LatchetSignatureResult -ExitCode 0 -Text '') -eq 'verified') { Write-Output 'PASS a matching signature verifies' } else { Write-Output 'FAIL matching signature'; $failures++ }
+if ((Get-LatchetSignatureResult -ExitCode -1 -Text $unknownKey) -eq 'unsupported') { Write-Output 'PASS an unknown key type falls back to the checksum' } else { Write-Output 'FAIL unknown key type'; $failures++ }
+if ((Get-LatchetSignatureResult -ExitCode -1 -Text $badSignature) -eq 'mismatch') { Write-Output 'PASS a signature mismatch fails' } else { Write-Output 'FAIL signature mismatch'; $failures++ }
 # The error in the daemon's last output is surfaced in its own words.
 $functionStart = $text.IndexOf('function Get-LatchetDaemonError')
 $functionEnd = $text.IndexOf('$script:printed = $false')
