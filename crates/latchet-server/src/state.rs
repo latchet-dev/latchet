@@ -2586,6 +2586,9 @@ impl Server {
         };
         let name = match &lock_data {
             Some((verified, _)) => {
+                if latchet_proto::identity::is_reserved_label(verified.name.as_str()) {
+                    return Err(reserved_name());
+                }
                 // The signed name is the whole identity: the request may
                 // repeat it, but a different one would be a rename attempt.
                 if params
@@ -3465,6 +3468,9 @@ impl Server {
                 ));
             }
             if let Some(label) = name.strip_suffix(&format!(".{suffix}")) {
+                if latchet_proto::identity::is_reserved_label(label) {
+                    return Err(reserved_name());
+                }
                 if !label.contains('.')
                     && state.nodes.iter().any(|node| node.name.as_str() == label)
                 {
@@ -5587,18 +5593,31 @@ fn service_labels(names: &[NameDef], suffix: &str) -> Vec<String> {
         .collect()
 }
 
+/// The error for a name that clients ask the network about on their own.
+fn reserved_name() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidName,
+        "This name is reserved: Windows looks it up by itself to find a proxy or a tunnel.",
+    )
+    .with_hint("Choose another name; wpad and isatap cannot be used.")
+}
+
 /// Chooses the node name, appending a numeric suffix on a conflict.
 fn assign_name(
     requested: Option<&NodeName>,
     hostname: &str,
     used: &BTreeSet<String>,
 ) -> Result<NodeName, ErrorObject> {
+    if requested.is_some_and(|name| latchet_proto::identity::is_reserved_label(name.as_str())) {
+        return Err(reserved_name());
+    }
     let base = match requested {
         Some(name) => name.as_str().to_owned(),
         None => sanitize_name(hostname),
     };
     let base = truncate_label(&base);
-    if !used.contains(&base) {
+    // A host called like a reserved label is numbered, as for any taken name.
+    if !used.contains(&base) && !latchet_proto::identity::is_reserved_label(&base) {
         return NodeName::parse(&base).map_err(|_| ErrorObject::from_code(ErrorCode::NameTaken));
     }
     for suffix in 2..=99u32 {
@@ -7662,6 +7681,53 @@ mod tests {
         assert_eq!(snapshot.nodes.len(), 1);
         assert_eq!(snapshot.nodes[0].name.as_str(), "db");
         cleanup_locked(&directory, &key_file);
+    }
+
+    #[test]
+    fn proxy_discovery_names_cannot_be_registered() {
+        let used = BTreeSet::new();
+        for name in ["wpad", "isatap"] {
+            let requested = NodeName::parse(name).expect("name");
+            let error = assign_name(Some(&requested), "host", &used)
+                .expect_err("a reserved name is refused");
+            assert_eq!(error.code, ErrorCode::InvalidName);
+            assert!(!error.hint.is_empty());
+        }
+        // A machine that happens to be called wpad gets another name.
+        let assigned = assign_name(None, "WPAD.corp.example", &used).expect("numbered");
+        assert_eq!(assigned.as_str(), "wpad-2");
+    }
+
+    #[test]
+    fn a_service_named_wpad_is_refused_and_a_host_named_wpad_is_numbered() {
+        let (directory, report) = initialized("reserved-wpad");
+        let server = Server::open(&directory).expect("open");
+        let secret = secret_from_token(&report.token);
+        let addr = || "127.0.0.1:1000".parse().expect("address");
+        let refused = server
+            .register(
+                key(2),
+                registration(Some("isatap"), Some(secret.as_str()), "host"),
+                addr(),
+            )
+            .expect_err("an explicit reserved name is refused");
+        assert_eq!(refused.code, ErrorCode::InvalidName);
+        assert!(!refused.hint.is_empty());
+        let node = server
+            .register(
+                key(1),
+                registration(None, Some(secret.as_str()), "WPAD.corp"),
+                addr(),
+            )
+            .expect("a host called wpad still joins");
+        assert_eq!(node.name.as_str(), "wpad-2");
+        let suffix = server.snapshot().network.suffix.clone();
+        let service = format!("wpad.{suffix}");
+        let error = server
+            .name_add(&service, std::slice::from_ref(&node.name), &[])
+            .expect_err("a reserved service name is refused");
+        assert_eq!(error.code, ErrorCode::InvalidName);
+        assert!(!error.hint.is_empty());
     }
 
     #[test]

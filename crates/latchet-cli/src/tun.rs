@@ -226,6 +226,20 @@ pub trait CommandRunner: Send + Sync {
             "this command runner cannot write to standard input",
         ))
     }
+    /// Like [`run_with_input`](Self::run_with_input), with the environment of
+    /// the child set to `env` on top of a copy of this process's.
+    fn run_with_input_env(
+        &self,
+        program: &str,
+        args: &[String],
+        input: &str,
+        env: &[(&str, String)],
+    ) -> io::Result<CommandOutput> {
+        let _ = (program, args, input, env);
+        Err(io::Error::other(
+            "this command runner cannot set the environment of a command",
+        ))
+    }
 }
 
 /// Runs commands through the operating system.
@@ -248,9 +262,20 @@ impl CommandRunner for SystemRunner {
         args: &[String],
         input: &str,
     ) -> io::Result<CommandOutput> {
+        self.run_with_input_env(program, args, input, &[])
+    }
+
+    fn run_with_input_env(
+        &self,
+        program: &str,
+        args: &[String],
+        input: &str,
+        env: &[(&str, String)],
+    ) -> io::Result<CommandOutput> {
         use std::io::Write as _;
         let mut child = std::process::Command::new(program)
             .args(args)
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1254,9 +1279,16 @@ impl TunBridge {
             }
         }
         if let Some(resolv) = self.resolv.as_ref() {
-            resolv
-                .write(DNS_OVERLAY_ADDR, domains)
-                .map_err(|error| permission_failure("update the system resolver", &error))?;
+            resolv.write(DNS_OVERLAY_ADDR, domains).map_err(|error| {
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    permission_failure("update the system resolver", &error)
+                } else {
+                    io_failure(format!(
+                        "The system resolver could not be updated: {error}."
+                    ))
+                    .with_hint("Fix the problem named above, then start the daemon again.")
+                }
+            })?;
         }
         Ok(())
     }
@@ -1528,6 +1560,11 @@ pub fn hosts_entries(netmap: &Netmap) -> Vec<(IpAddr, String)> {
             }
         }
     }
+    // Windows looks these labels up by itself; a hosts line for one would
+    // answer for the whole machine.
+    entries.retain(|(_, name)| {
+        !latchet_proto::identity::is_reserved_label(name.split('.').next().unwrap_or(""))
+    });
     entries
 }
 
@@ -3353,6 +3390,15 @@ mod tests {
             ]),
             multihop_offers: None,
         }
+    }
+
+    #[test]
+    fn the_hosts_block_never_names_proxy_discovery_labels() {
+        let mut map = hosts_map();
+        map.peers[0].name = latchet_proto::identity::NodeName::parse("wpad").expect("name");
+        let entries = hosts_entries(&map);
+        assert!(!entries.iter().any(|(_, name)| name.starts_with("wpad")));
+        assert!(entries.iter().any(|(_, name)| name == "me"));
     }
 
     /// Without a resolver the hosts file has to carry everything it can: the

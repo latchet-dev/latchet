@@ -1,4 +1,4 @@
-<!-- source-sha256: c006c912f3f658b4d744b0a19685f0380f38568411424c5beedf6f0bfb3c7ffc -->
+<!-- source-sha256: a8540181a822b2bf43c2aa49220b0723e8994a67b5786130f486c18493d499c3 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -205,9 +205,24 @@ rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 系统安装（在提权的 PowerShell 里）：
 
 ```powershell
+$exe = "$env:ProgramFiles\Latchet\latchet.exe"
+if (Test-Path $exe) {
+    & $exe down --logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
+}
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue
 Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# 守护进程被强杀时，TUN 模式会留下一条 DNS 规则和 hosts 文件里的一段内容；
+# 还在的话在这里清掉。
+Get-DnsClientNrptRule | Where-Object Comment -like 'latchet:*' | Remove-DnsClientNrptRule -Force
+$hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
+$skip = $false
+$lines = @(Get-Content -LiteralPath $hosts | ForEach-Object {
+    if ($_.Trim() -eq '# latchet: managed host names below, do not edit') { $skip = $true }
+    if (-not $skip) { $_ }
+    if ($_.Trim() -eq '# latchet: end of managed host names') { $skip = $false }
+})
+[IO.File]::WriteAllLines($hosts, [string[]]$lines)
 Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
@@ -225,5 +240,5 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorActio
 
 ### 删除内容与保留内容
 
-* **会删**：`latchet` 二进制；systemd unit、launchd plist、LaunchAgent、Windows 计划任务；本地状态目录（`node.key`、`state.json`、守护进程 socket、日志）；`/etc/latchet`。
+* **会删**：`latchet` 二进制；systemd unit、launchd plist、LaunchAgent、Windows 计划任务；Windows TUN 模式留下的 DNS 规则和 hosts 文件里的标记块；本地状态目录（`node.key`、`state.json`、守护进程 socket、日志）；`/etc/latchet`。
 * **不动**：应用代码和数据、其他服务，以及控制面上的节点记录（用 `latchet-server admin node remove NAME` 删除）。

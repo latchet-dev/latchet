@@ -339,7 +339,9 @@ gateway, a name server, the control server or a relay. `latchet status` and
 On Windows the device is a [Wintun](https://www.wintun.net) adapter, the
 driver WireGuard uses. TUN mode needs `wintun.dll` in the folder of
 `latchet.exe`; the installer's `-Tun` option puts it there (see
-[Install](operator/install.md#windows)). Latchet loads it from that folder only. Start
+[Install](operator/install.md#windows)). Latchet loads it from that folder only, and only
+if it is the exact file of the Wintun release the installer downloads; run the
+installer again if it reports another file. Start
 the daemon from a PowerShell opened as Administrator, or let the installer's
 scheduled task run it.
 

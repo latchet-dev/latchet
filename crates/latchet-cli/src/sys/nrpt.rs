@@ -12,14 +12,18 @@
 //! adapter and goes away with it.
 //!
 //! The settings are changed with the DnsClient cmdlets of Windows PowerShell,
-//! which also tell the DNS client service about the change; the script is
-//! passed encoded, so no name is ever parsed by a command line.
+//! which also tell the DNS client service about the change. The script goes in
+//! through standard input, so no name is ever parsed by a command line and the
+//! number of names does not run into the command line length limit. The
+//! PowerShell process gets a module path of the system directory only and
+//! imports the DnsClient module from its full path: this program usually runs
+//! as Administrator, and the environment of the user who started it is not
+//! trusted.
 
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
 use latchet_tun::dns::Domains;
 
 use crate::tun::CommandRunner;
@@ -127,9 +131,33 @@ fn namespaces(domains: &Domains) -> Vec<String> {
     out
 }
 
+/// Joins the steps into the one line PowerShell is given.
+///
+/// PowerShell reads standard input one line at a time and runs each line on its
+/// own: an error does not stop the lines after it, and a block that spans lines
+/// is not run at all. So the script is a single line, a `try` around all steps
+/// that stops at the first error, reports it on standard error and exits with a
+/// failing code. The DnsClient module is loaded from System32 by its full path
+/// first.
+fn script_line(steps: &[String]) -> String {
+    format!(
+        "try {{ $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Import-Module -Name {}; {} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}; exit 0\n",
+        quote(&module_path()),
+        steps.join("; ")
+    )
+}
+
+/// The DnsClient module in the system directory.
+fn module_path() -> String {
+    crate::sys::tun::system_directory()
+        .join(r"WindowsPowerShell\v1.0\Modules\DnsClient\DnsClient.psd1")
+        .display()
+        .to_string()
+}
+
 fn remove_rules() -> String {
     format!(
-        "Get-DnsClientNrptRule | Where-Object Comment -eq {} | Remove-DnsClientNrptRule -Force\n",
+        "Get-DnsClientNrptRule | Where-Object Comment -eq {} | Remove-DnsClientNrptRule -Force",
         quote(RULE_COMMENT)
     )
 }
@@ -139,13 +167,12 @@ fn remove_rules() -> String {
 /// The adapter does not register its address in DNS: the overlay address means
 /// nothing to the name servers of the other networks.
 pub fn write_script(device: &str, resolver: Ipv4Addr, domains: &Domains) -> String {
-    let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
-    script.push_str(&remove_rules());
+    let mut steps = vec![remove_rules()];
     let names = namespaces(domains);
     if !names.is_empty() {
         let list: Vec<String> = names.iter().map(|name| quote(name)).collect();
-        script.push_str(&format!(
-            "Add-DnsClientNrptRule -Namespace @({}) -NameServers {} -Comment {}\n",
+        steps.push(format!(
+            "Add-DnsClientNrptRule -Namespace @({}) -NameServers {} -Comment {}",
             list.join(","),
             quote(&resolver.to_string()),
             quote(RULE_COMMENT)
@@ -155,53 +182,58 @@ pub fn write_script(device: &str, resolver: Ipv4Addr, domains: &Domains) -> Stri
         .search
         .iter()
         .find(|domain| crate::tun::valid_host_name(domain));
-    match suffix {
-        Some(suffix) => script.push_str(&format!(
-            "Set-DnsClient -InterfaceAlias {} -ConnectionSpecificSuffix {} -RegisterThisConnectionsAddress $false\n",
+    steps.push(match suffix {
+        Some(suffix) => format!(
+            "Set-DnsClient -InterfaceAlias {} -ConnectionSpecificSuffix {} -RegisterThisConnectionsAddress $false",
             quote(device),
             quote(suffix)
-        )),
-        None => script.push_str(&format!(
-            "Set-DnsClient -InterfaceAlias {} -ResetConnectionSpecificSuffix -RegisterThisConnectionsAddress $false\n",
+        ),
+        None => format!(
+            "Set-DnsClient -InterfaceAlias {} -ResetConnectionSpecificSuffix -RegisterThisConnectionsAddress $false",
             quote(device)
-        )),
-    }
-    script.push_str("Clear-DnsClientCache\n");
-    script
+        ),
+    });
+    steps.push(String::from("Clear-DnsClientCache"));
+    script_line(&steps)
 }
 
 /// The script that removes the rules and, for a running adapter, its suffix.
 pub fn remove_script(device: Option<&str>) -> String {
-    let mut script = String::from("$ErrorActionPreference = 'Stop'\n");
-    script.push_str(&remove_rules());
+    let mut steps = vec![remove_rules()];
     if let Some(device) = device {
         // The adapter may already be gone, and with it the suffix.
-        script.push_str(&format!(
-            "Set-DnsClient -InterfaceAlias {} -ResetConnectionSpecificSuffix -ErrorAction SilentlyContinue\n",
+        steps.push(format!(
+            "Set-DnsClient -InterfaceAlias {} -ResetConnectionSpecificSuffix -ErrorAction SilentlyContinue",
             quote(device)
         ));
     }
-    script.push_str("Clear-DnsClientCache\n");
-    script
+    steps.push(String::from("Clear-DnsClientCache"));
+    script_line(&steps)
 }
 
-/// The PowerShell arguments that run `script`.
-pub fn arguments(script: &str) -> Vec<String> {
-    let utf16: Vec<u8> = script
-        .encode_utf16()
-        .flat_map(|unit| unit.to_le_bytes())
-        .collect();
-    vec![
-        String::from("-NoLogo"),
-        String::from("-NoProfile"),
-        String::from("-NonInteractive"),
-        String::from("-EncodedCommand"),
-        base64::engine::general_purpose::STANDARD.encode(utf16),
-    ]
+/// The PowerShell arguments that read the script from standard input.
+pub fn arguments() -> Vec<String> {
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+
+/// The environment of the PowerShell process: a module path that holds the
+/// system modules only, so nothing the user can write is searched for a
+/// module.
+fn environment() -> [(&'static str, String); 1] {
+    [(
+        "PSModulePath",
+        crate::sys::tun::system_directory()
+            .join(r"WindowsPowerShell\v1.0\Modules")
+            .display()
+            .to_string(),
+    )]
 }
 
 fn run(runner: &dyn CommandRunner, program: &str, script: &str) -> io::Result<()> {
-    let output = runner.run(program, &arguments(script))?;
+    let output = runner.run_with_input_env(program, &arguments(), script, &environment())?;
     if output.success {
         return Ok(());
     }
@@ -210,9 +242,18 @@ fn run(runner: &dyn CommandRunner, program: &str, script: &str) -> io::Result<()
     } else {
         output.stderr.trim()
     };
-    Err(io::Error::other(format!(
-        "the resolver policy could not be changed: {detail}"
-    )))
+    let kind = if detail.contains("Access is denied")
+        || detail.contains("UnauthorizedAccess")
+        || detail.contains("PermissionDenied")
+    {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::Other
+    };
+    Err(io::Error::new(
+        kind,
+        format!("the resolver policy could not be changed: {detail}"),
+    ))
 }
 
 #[cfg(test)]
@@ -220,35 +261,39 @@ mod tests {
     use super::*;
     use crate::tun::CommandOutput;
 
+    type Call = (String, Vec<String>, String, Vec<(String, String)>);
+
     #[derive(Default)]
     struct Recorder {
-        calls: Mutex<Vec<(String, Vec<String>)>>,
+        calls: Mutex<Vec<Call>>,
     }
 
     impl CommandRunner for Recorder {
-        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
-            self.calls
-                .lock()
-                .expect("lock")
-                .push((program.to_owned(), args.to_vec()));
+        fn run(&self, _program: &str, _args: &[String]) -> io::Result<CommandOutput> {
+            panic!("the script must go through standard input");
+        }
+
+        fn run_with_input_env(
+            &self,
+            program: &str,
+            args: &[String],
+            input: &str,
+            env: &[(&str, String)],
+        ) -> io::Result<CommandOutput> {
+            self.calls.lock().expect("lock").push((
+                program.to_owned(),
+                args.to_vec(),
+                input.to_owned(),
+                env.iter()
+                    .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                    .collect(),
+            ));
             Ok(CommandOutput {
                 success: true,
                 stdout: String::new(),
                 stderr: String::new(),
             })
         }
-    }
-
-    fn decode(args: &[String]) -> String {
-        let encoded = args.last().expect("script");
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .expect("base64");
-        let units: Vec<u16> = bytes
-            .chunks(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        String::from_utf16(&units).expect("utf-16")
     }
 
     fn domains() -> Domains {
@@ -308,8 +353,8 @@ mod tests {
         rules.revert().expect("revert");
         let calls = recorder.calls.lock().expect("lock");
         assert_eq!(calls.len(), 2);
-        assert!(decode(&calls[0].1).contains("Add-DnsClientNrptRule"));
-        let reverted = decode(&calls[1].1);
+        assert!(calls[0].2.contains("Add-DnsClientNrptRule"));
+        let reverted = calls[1].2.clone();
         assert!(reverted.contains("Remove-DnsClientNrptRule"));
         assert!(!reverted.contains("Add-DnsClientNrptRule"));
     }
@@ -319,8 +364,66 @@ mod tests {
         let recorder = Recorder::default();
         remove_stale(&recorder, "powershell.exe").expect("remove");
         let calls = recorder.calls.lock().expect("lock");
-        let script = decode(&calls[0].1);
+        let script = calls[0].2.clone();
         assert!(script.contains(&format!("Where-Object Comment -eq '{RULE_COMMENT}'")));
         assert!(!script.contains("Set-DnsClient"));
+    }
+
+    #[test]
+    fn the_script_goes_in_through_standard_input_with_a_system_only_module_path() {
+        let recorder = Recorder::default();
+        remove_stale(&recorder, "powershell.exe").expect("remove");
+        let calls = recorder.calls.lock().expect("lock");
+        let (_, args, script, env) = &calls[0];
+        assert_eq!(args.last().map(String::as_str), Some("-"));
+        assert!(args.contains(&String::from("-Command")));
+        assert!(!args.iter().any(|arg| arg == "-EncodedCommand"));
+        // The module comes from System32 by its full path, before any cmdlet.
+        let import = script.find("Import-Module -Name '").expect("import");
+        assert!(script.contains(r"WindowsPowerShell\v1.0\Modules\DnsClient\DnsClient.psd1"));
+        assert!(import < script.find("Get-DnsClientNrptRule").expect("cmdlet"));
+        let (name, value) = &env[0];
+        assert_eq!(name, "PSModulePath");
+        assert!(value.ends_with(r"WindowsPowerShell\v1.0\Modules"));
+        assert!(!value.contains(';'));
+    }
+
+    #[test]
+    fn every_script_is_one_line_because_powershell_runs_standard_input_line_by_line() {
+        let write = write_script("latchet0", Ipv4Addr::new(100, 127, 255, 53), &domains());
+        let remove = remove_script(Some("latchet0"));
+        for script in [write, remove, remove_script(None)] {
+            assert_eq!(script.matches('\n').count(), 1, "{script}");
+            assert!(script.ends_with("exit 0\n"));
+            assert!(script.starts_with("try { $ErrorActionPreference = 'Stop';"));
+        }
+    }
+
+    #[test]
+    fn a_thousand_long_domains_do_not_grow_the_command_line() {
+        let route: Vec<String> = (0..1024)
+            .map(|index| {
+                let label = format!("{index:04}{}", "a".repeat(59));
+                format!("{label}.{label}.{}.example", "b".repeat(55))
+            })
+            .collect();
+        assert!(route.iter().all(|name| crate::tun::valid_host_name(name)));
+        let big = Domains {
+            search: vec![String::from("latchet.internal")],
+            route,
+        };
+        let recorder = Arc::new(Recorder::default());
+        let rules = NrptRules::new("latchet0", "powershell.exe", recorder.clone());
+        assert!(rules
+            .write(Ipv4Addr::new(100, 127, 255, 53), &big)
+            .expect("write"));
+        let calls = recorder.calls.lock().expect("lock");
+        let (program, args, script, _) = &calls[0];
+        // CreateProcess takes 32767 characters, cmd.exe 8191.
+        let line: usize = program.len() + args.iter().map(|arg| arg.len() + 1).sum::<usize>();
+        assert!(line < 1024, "command line of {line} characters");
+        // The names themselves are in the script, up to the cap.
+        assert!(script.len() > 32767);
+        assert!(script.contains(&"b".repeat(55)));
     }
 }
