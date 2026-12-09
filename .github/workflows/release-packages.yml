@@ -92,6 +92,11 @@ jobs:
         run: pip install "ziglang==0.13.0"
       - name: Build abi3 wheel with remapped paths
         shell: bash
+        # Use the toolchain installed above as is: the repository's toolchain
+        # file also asks for clippy and rustfmt, and adding them on the Arm
+        # Linux runner collides with its preinstalled cargo-clippy.
+        env:
+          RUSTUP_TOOLCHAIN: "1.89.0"
         run: |
           extra=()
           if [ "${{ matrix.manylinux }}" != "off" ]; then
