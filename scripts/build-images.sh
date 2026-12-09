@@ -14,12 +14,17 @@
 # support for it. Nothing is pushed: to publish one multi-architecture tag, push
 # the per-architecture tags and join them with
 # "docker buildx imagetools create -t name:TAG name:TAG-amd64 name:TAG-riscv64".
+# IMAGE_SOURCE, when set, is recorded as the org.opencontainers.image.source label.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST="${DIST:-$ROOT/dist/release}"
 TAG="${TAG:-local}"
 ARCHES="${ARCHES:-}"
+labels=()
+if [ -n "${IMAGE_SOURCE:-}" ]; then
+    labels=(--label "org.opencontainers.image.source=$IMAGE_SOURCE")
+fi
 
 triple_for() {
     case "$1" in
@@ -44,7 +49,7 @@ build() {
     local binary="$1" dockerfile="$2" image="$3" arch source
     if [ -z "$ARCHES" ]; then
         cp "$DIST/bin/$binary" "$tmp/$binary"
-        docker build -q -t "$image" -f "$ROOT/packaging/docker/$dockerfile" "$tmp"
+        docker build -q ${labels[@]+"${labels[@]}"} -t "$image" -f "$ROOT/packaging/docker/$dockerfile" "$tmp"
         rm -f "$tmp/$binary"
         echo "built $image"
         return
@@ -53,7 +58,7 @@ build() {
         source="$DIST/targets/$(triple_for "$arch")/$binary"
         [ -f "$source" ] || { echo "missing $source; run scripts/build-release.sh first" >&2; return 1; }
         cp "$source" "$tmp/$binary"
-        docker buildx build -q --load --platform "linux/$arch" -t "$image-$arch" \
+        docker buildx build -q --load --platform "linux/$arch" ${labels[@]+"${labels[@]}"} -t "$image-$arch" \
             -f "$ROOT/packaging/docker/$dockerfile" "$tmp"
         rm -f "$tmp/$binary"
         echo "built $image-$arch"
