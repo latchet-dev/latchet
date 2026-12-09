@@ -481,16 +481,18 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, ErrorObject> {
         if size == 0 {
             break;
         }
+        // The limit comes first: a chunk size near usize::MAX would wrap the
+        // `size + 2` below and pass the length check.
+        if size > MAX_RESPONSE_BYTES - out.len() {
+            return Err(ErrorObject::new(
+                ErrorCode::ResourceLimit,
+                format!("Kubernetes API response exceeded {MAX_RESPONSE_BYTES} bytes."),
+            ));
+        }
         if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
             return Err(ErrorObject::new(
                 ErrorCode::IoError,
                 "Kubernetes API returned a malformed chunk body.",
-            ));
-        }
-        if out.len() + size > MAX_RESPONSE_BYTES {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                format!("Kubernetes API response exceeded {MAX_RESPONSE_BYTES} bytes."),
             ));
         }
         out.extend_from_slice(&input[..size]);
@@ -690,6 +692,17 @@ mod tests {
     use std::sync::Mutex;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn a_chunk_size_near_the_address_limit_is_refused_without_a_panic() {
+        for size in ["ffffffffffffffff", "fffffffffffffffe", "100001"] {
+            let body = format!("{size}\r\nab\r\n0\r\n\r\n");
+            let error = decode_chunked(body.as_bytes()).expect_err("oversized chunk");
+            assert_eq!(error.code, ErrorCode::ResourceLimit, "{size}");
+        }
+        let body = b"2\r\nab\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(body).expect("decode"), b"ab");
+    }
 
     fn test_tls_server() -> (String, TlsAcceptor) {
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])

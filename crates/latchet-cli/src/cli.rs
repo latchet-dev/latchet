@@ -578,6 +578,7 @@ fn version_json() -> Value {
 
 /// Runs the command line tool and returns its exit code.
 pub fn main() -> ExitCode {
+    exit_on_panic();
     let args: Vec<String> = std::env::args_os()
         .map(|value| value.to_string_lossy().into_owned())
         .collect();
@@ -628,6 +629,25 @@ pub fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Exit status after a panic, the one an unwinding Rust program reports.
+pub const EXIT_PANIC: i32 = 101;
+
+/// Ends the process with [EXIT_PANIC] once the default hook has printed the
+/// panic, from whichever thread or task it happened on.
+///
+/// The release build aborts on a panic, and an abort is a crash: Windows Error
+/// Reporting collects it and Linux or macOS may write a core file, and either
+/// holds the node key and the session keys that were in memory. An ordinary
+/// exit leaves neither. The status is neither 0 nor 78, so the service manager
+/// starts the node again.
+fn exit_on_panic() {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        print(info);
+        std::process::exit(EXIT_PANIC);
+    }));
 }
 
 /// Exit status of `latchet up` when starting again cannot help (`EX_CONFIG`).
