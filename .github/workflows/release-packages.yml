@@ -509,10 +509,14 @@ jobs:
           pattern: linux-bin-*
           path: dist/release/targets
           merge-multiple: true
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64,riscv64
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Emulators for the foreign architectures, registered with the kernel's
+      # binfmt_misc; the runner's Docker already ships buildx. Plain commands
+      # instead of third-party actions keep the allowed-actions list short.
+      - name: Register the arm64 and riscv64 emulators
+        run: |
+          set -euo pipefail
+          docker run --privileged --rm tonistiigi/binfmt:qemu-v9.2.2@sha256:1b804311fe87047a4c96d38b4b3ef6f62fca8cd125265917a9e3dc3c996c39e6 --install arm64,riscv64
+          docker buildx create --use --name latchet-images >/dev/null
       # Artifacts do not keep file modes.
       - name: Build the images for amd64, arm64 and riscv64
         env:
@@ -577,11 +581,10 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: container-images
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sign in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
       # One tag per architecture, then the version and latest tags list all three.
       - name: Push the images
         env:
