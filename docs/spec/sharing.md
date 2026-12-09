@@ -31,6 +31,18 @@ to be interpreted as described in RFC 2119.
 | 6 | Only the shared node's ticket carries `xn` | Receiving nodes' tickets do not change, and a receiving network is not limited to 8 sharers. |
 | 7 | Projected nodes take addresses from a separate block of at most 254 addresses at the top of the sharer's reserved range, never from the pool of its own nodes | A receiving network can never exhaust the sharer's addresses or block its own registrations, and the sharer's map stays bounded. |
 | 8 | No new approval log leaf | Acceptance and rename are policy applications by the receiver administrator and are logged as such; ending a share changes no policy. |
+| 9 | Sharing is offered by the hosted service only; the open-source `latchet-server` stays single-network | Sharing needs a control plane that serves many networks, and keeping the open-source server to one network keeps it small; the node and relay parts stay open source and tested in the open. |
+
+## Scope
+
+* Sharing needs a control plane that serves more than one network. The
+  open-source `latchet-server` serves exactly one network and does not
+  implement sharing.
+* The node and relay parts of this document (sections 4.5, 7 and 8, and the
+  map and ticket members they read) are implemented in the open-source node
+  and relay, tested in the open, and covered by `lab/` scenarios.
+* The full flow, from creating a share to revoking it across two networks, is
+  covered by the hosted service's end-to-end tests.
 
 ## 1. Terms
 
