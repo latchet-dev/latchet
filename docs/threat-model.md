@@ -409,6 +409,35 @@ reverse zones of the overlay and mapped ranges.
   sees every query of the machine, and a daemon that dies leaves every lookup
   waiting for it first.
 
+- **On Windows**, the daemon adds one rule to the Name Resolution Policy Table
+  (NRPT) with the DnsClient PowerShell cmdlets, and sets a connection-specific
+  suffix on its adapter. The rule lives in the registry, not in the process, and
+  it carries the comment `latchet: managed rule, removed when latchet stops`.
+  If the daemon is killed or the machine loses power, the rule stays and keeps
+  sending the network's names to an address nobody answers, until the daemon
+  starts again (it removes old rules first) or the rule is removed by hand; the
+  [uninstall steps](operator/install.md#uninstall) do that. The adapter, its
+  address and its suffix go away with the process. A rule from Group Policy
+  wins over this one for the same domain: if a domain admin sets a rule for a
+  name the network also owns, that name goes where the policy says. The daemon
+  runs PowerShell with the system modules only and reads the script from its
+  standard input, so no name is parsed by a command line.
+- **On macOS**, the file the daemon writes for the network suffix in
+  `/etc/resolver` has a `search` line. The system then also tries every
+  one-label name the machine looks up, such as `intranet`, as that name under
+  the suffix, and the query goes to the answerer. Windows does the same through
+  the adapter's suffix. A name nobody owns is answered with "no such name", and
+  the system goes on to its other search domains.
+
+**`wintun.dll`** is the adapter driver of the WireGuard project, loaded into the
+daemon, which runs with administrator rights. The installer downloads it from
+`www.wintun.net`, checks the archive's SHA-256 and the WireGuard LLC signature,
+and puts it next to `latchet.exe`. The daemon loads that exact path and refuses
+the file unless its SHA-256 is that of the pinned release for the machine's
+architecture. A copy someone else put there is not loaded. For a per-user
+install the folder is writable by that user only, and that user's rights are what
+the daemon has anyway.
+
 In all cases, queries for the names the answerer owns are sent in plaintext to
 the answerer inside the node over the TUN path, so the host can read them like any
 other plaintext of an application that uses the TUN interface (section 7). A name
