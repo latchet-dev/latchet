@@ -144,8 +144,10 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         $file = [regex]::Match($command, "ReadAllBytes\('([^']+)'\)").Groups[1].Value
         $script:seen = @{
             Arguments = ($ArgumentList -join ' '); Command = $command; File = $file
-            FileExisted = (Test-Path -LiteralPath $file); Join = $env:LATCHET_JOIN; Marker = $env:LATCHET_ELEVATED
+            FileExisted = (Test-Path -LiteralPath $file); Join = $env:LATCHET_JOIN
+            KeyFile = (Join-Path (Split-Path $file) 'key')
         }
+        $script:seen.KeyText = if (Test-Path -LiteralPath $script:seen.KeyFile) { [IO.File]::ReadAllText($script:seen.KeyFile) } else { '' }
         [pscustomobject]@{ ExitCode = 7 }
     }
     $secret = 'latchet1.SECRETVALUE'
@@ -153,14 +155,15 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
     $bound = @{ Key = $secret; Name = "o'hara"; Version = '0.1.0-rc.1'; Tun = [switch]$true; Router = [switch]$false }
     $code = Invoke-LatchetElevated -ScriptText 'Write-Output hi' -Bound $bound -JoinKey $secret
-    $ok = $code -eq 7 -and $script:seen.FileExisted -and $script:seen.Join -eq $secret -and $script:seen.Marker -eq '1'
-    if ($ok) { Write-Output 'PASS the administrator copy gets a file, the key in the environment, and its exit code comes back' } else { Write-Output 'FAIL administrator copy start'; $failures++ }
+    $ok = $code -eq 7 -and $script:seen.FileExisted -and $script:seen.KeyText -eq $secret -and $null -eq $script:seen.Join
+    if ($ok) { Write-Output 'PASS the administrator copy gets a file, the key in a private key file, and its exit code comes back' } else { Write-Output 'FAIL administrator copy start'; $failures++ }
     if ($script:seen.Arguments -notlike "*$secret*" -and $script:seen.Command -notlike "*$secret*") { Write-Output 'PASS the key is not on the command line' } else { Write-Output 'FAIL the key is on the command line'; $failures++ }
-    if ($script:seen.Command -like "*'Name'='o''hara'*" -and $script:seen.Command -like "*'Version'='0.1.0-rc.1'*" -and $script:seen.Command -like "*'Tun'=`$true*" -and $script:seen.Command -notlike "*Router*" -and $script:seen.Command -notlike "*'Key'*") {
+    if ($script:seen.Command -like "*'Name'='o''hara'*" -and $script:seen.Command -like "*'Version'='0.1.0-rc.1'*" -and $script:seen.Command -like "*'Tun'=`$true*" -and $script:seen.Command -notlike "*Router*" -and $script:seen.Command -notlike "*'Key'=*") {
         Write-Output 'PASS the options are passed on as given'
     } else { Write-Output 'FAIL the options were not passed on'; $failures++ }
     if ($script:seen.Arguments -like '*-Verb*' -or $script:seen.Command -notlike "*-ne '$([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('Write-Output hi'))).Replace('-', ''))'*") { Write-Output 'FAIL the file hash is not in the command'; $failures++ } else { Write-Output 'PASS the command checks the file hash' }
-    if (-not (Test-Path -LiteralPath (Split-Path $script:seen.File)) -and $null -eq $env:LATCHET_JOIN -and $null -eq $env:LATCHET_ELEVATED) { Write-Output 'PASS the file and the environment are cleaned up' } else { Write-Output 'FAIL leftovers after the administrator copy'; $failures++ }
+    if (-not (Test-Path -LiteralPath (Split-Path $script:seen.File)) -and $null -eq $env:LATCHET_JOIN) { Write-Output 'PASS the folder with the key file is removed afterwards' } else { Write-Output 'FAIL leftovers after the administrator copy'; $failures++ }
+    if ($script:seen.Command -like '*Remove-Item -LiteralPath*key*' -and $script:seen.Command.IndexOf('ReadAllText') -lt $script:seen.Command.IndexOf('Remove-Item')) { Write-Output 'PASS the window deletes the key file right after reading it' } else { Write-Output 'FAIL the window does not delete the key file'; $failures++ }
     function Start-LatchetElevated { throw (New-Object ComponentModel.Win32Exception(1223)) }
     $message = ''
     try { [void](Invoke-LatchetElevated -ScriptText 'x' -Bound @{ Tun = [switch]$true } -JoinKey '') } catch { $message = $_.Exception.Message }

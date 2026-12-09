@@ -79,10 +79,10 @@ function Invoke-LatchetElevated {
     param([string]$ScriptText, [hashtable]$Bound, [string]$JoinKey)
     if (-not $ScriptText) { throw 'The installer could not read its own text to start an administrator copy. Save it to a file and run that file, or use -User.' }
     # A private folder with a random name; only this user and administrators
-    # can read it, and the key never goes into it.
+    # can read it. The window that Windows starts gets its environment from the
+    # registry, not from this process, so the key travels in a file here and
+    # the loop guard in the command itself.
     $folder = Join-Path ([IO.Path]::GetTempPath()) ('latchet-' + [Guid]::NewGuid().ToString('N'))
-    $oldJoin = $env:LATCHET_JOIN
-    $oldMarker = $env:LATCHET_ELEVATED
     try {
         $info = [IO.Directory]::CreateDirectory($folder)
         $acl = New-Object Security.AccessControl.DirectorySecurity
@@ -96,6 +96,8 @@ function Invoke-LatchetElevated {
         $file = Join-Path $folder 'install.ps1'
         $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($ScriptText)
         [IO.File]::WriteAllBytes($file, $bytes)
+        $keyFile = Join-Path $folder 'key'
+        if ($JoinKey) { [IO.File]::WriteAllText($keyFile, $JoinKey, (New-Object Text.UTF8Encoding($false))) }
         $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '')
         # The original options, as a splat table. -Key is not among them.
         $pairs = foreach ($name in $Bound.Keys) {
@@ -107,7 +109,9 @@ function Invoke-LatchetElevated {
         $table = '@{' + (@($pairs) -join ';') + '}'
         # The window checks the file against the hash it was started with, then
         # runs the text it just checked, so a change to the file in between does
-        # not run. It stays open until Enter so the result can be read.
+        # not run. It reads the key file and deletes it at once, and hands the
+        # key to the installer as a parameter, not on any command line. It stays
+        # open until Enter so the result can be read.
         $command = @"
 `$ErrorActionPreference = 'Stop'
 `$exit = 1
@@ -117,7 +121,12 @@ try {
         throw 'The installer file changed before it could run. Nothing was installed.'
     }
     `$global:LatchetFailed = `$false
+    `$global:LatchetElevated = `$true
     `$options = $table
+    if (Test-Path -LiteralPath '$($keyFile.Replace("'", "''"))') {
+        `$options['Key'] = [IO.File]::ReadAllText('$($keyFile.Replace("'", "''"))')
+        Remove-Item -LiteralPath '$($keyFile.Replace("'", "''"))' -Force
+    }
     & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString(`$bytes))) @options
     `$exit = if (`$global:LatchetFailed) { 1 } else { 0 }
 } catch { [Console]::Error.WriteLine(`$_.Exception.Message) }
@@ -126,9 +135,6 @@ exit `$exit
 "@
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
         $shell = (Get-Process -Id $PID).Path
-        # The key travels in the environment of the new process, not on its command line.
-        if ($JoinKey) { $env:LATCHET_JOIN = $JoinKey }
-        $env:LATCHET_ELEVATED = '1'
         try {
             $process = Start-LatchetElevated -FilePath $shell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
         } catch {
@@ -138,8 +144,6 @@ exit `$exit
         }
         return [int]$process.ExitCode
     } finally {
-        $env:LATCHET_JOIN = $oldJoin
-        $env:LATCHET_ELEVATED = $oldMarker
         Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
@@ -147,7 +151,7 @@ exit `$exit
 if (-not $User) {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        if ($env:LATCHET_ELEVATED) { throw 'The window did not get administrator rights. Run the installer with -User, or sign in as an administrator.' }
+        if ($global:LatchetElevated) { throw 'The window did not get administrator rights. Run the installer with -User, or sign in as an administrator.' }
         Write-Output 'Latchet needs administrator rights. Windows will ask once; choose Yes.'
         $code = Invoke-LatchetElevated -ScriptText $selfText -Bound $PSBoundParameters -JoinKey $Key
         if ($code -eq 0) {
