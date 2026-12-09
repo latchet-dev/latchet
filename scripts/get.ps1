@@ -467,18 +467,36 @@ $ErrorActionPreference = 'Stop'
 $exe = Join-Path $PSScriptRoot 'latchet.exe'
 $state = Join-Path $PSScriptRoot 'state'
 $joinFile = Join-Path $PSScriptRoot 'join.env'
+$logFile = Join-Path $PSScriptRoot 'daemon.log'
+# Keeps daemon.log under 1 MiB by moving the full file to daemon.log.1.
+function Limit-LatchetLog {
+    param([string]$Path)
+    $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($item -and $item.Length -gt 1MB) { Move-Item -LiteralPath $Path -Destination "$Path.1" -Force }
+}
+# How long to wait before the next start: twice the last wait while the node
+# keeps failing fast, at most 60 seconds, and back to 2 once it ran for a minute.
+function Get-LatchetRestartDelay {
+    param([int]$Previous, [double]$RanSeconds)
+    if ($RanSeconds -ge 60) { return 2 }
+    [Math]::Min($Previous * 2, 60)
+}
 Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
 switch ($Operation) {
     'Start' {
         # A node that ran for a while and then failed (a crash ends the process)
-        # is started again after two seconds, as systemd and launchd do on the
-        # other systems: Task Scheduler's own restart setting only covers a task
-        # that could not be launched. 0 is a stop, 78 a failure that starting
-        # again cannot fix, and a failure within ten seconds of the start is
-        # reported, not retried.
+        # is started again, as systemd and launchd do on the other systems: Task
+        # Scheduler's own restart setting only covers a task that could not be
+        # launched. The wait starts at 2 seconds and doubles while it keeps
+        # failing fast, up to 60 seconds. 0 is a stop, 78 a failure that starting
+        # again cannot fix, and a failure within ten seconds of the first start
+        # is reported, not retried.
+        $delay = 2
+        $first = $true
         while ($true) {
             $ErrorActionPreference = 'Stop'
-            # --json puts errors on stdout, which is what daemon.log keeps.
+            # --json puts errors on stdout. Both streams are appended to
+            # daemon.log, which the installer reads when the node exits at once.
             $arguments = @('--json', 'up', '--state-dir', $state)
             if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json'))) {
                 if (-not (Test-Path -LiteralPath $joinFile -PathType Leaf)) { exit 0 }
@@ -487,13 +505,19 @@ switch ($Operation) {
                 if ($join.name) { $arguments += @('--name', $join.name) }
             }
             $ErrorActionPreference = 'Continue'
+            Limit-LatchetLog $logFile
             $ran = [Diagnostics.Stopwatch]::StartNew()
-            # The last lines it printed, kept for the installer to read when it exits at once.
-            & $exe @arguments 2>$null | Select-Object -Last 20 | Set-Content -LiteralPath (Join-Path $PSScriptRoot 'daemon.log')
+            $lines = 0
+            & $exe @arguments 2>&1 | ForEach-Object {
+                Add-Content -LiteralPath $logFile -Value ([string]$_)
+                if (++$lines % 100 -eq 0) { Limit-LatchetLog $logFile }
+            }
             $code = $LASTEXITCODE
             Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
-            if ($code -eq 0 -or $code -eq 78 -or $ran.Elapsed.TotalSeconds -lt 10) { exit $code }
-            Start-Sleep -Seconds 2
+            if ($code -eq 0 -or $code -eq 78 -or ($first -and $ran.Elapsed.TotalSeconds -lt 10)) { exit $code }
+            $first = $false
+            Start-Sleep -Seconds $delay
+            $delay = Get-LatchetRestartDelay -Previous $delay -RanSeconds $ran.Elapsed.TotalSeconds
         }
     }
     'Stop' {
@@ -731,7 +755,7 @@ try {
             $join = @{ key = $Key; name = $nodeName } | ConvertTo-Json -Compress
             [IO.File]::WriteAllText($joinFile, $join)
         }
-        Remove-Item -LiteralPath (Join-Path $installDir 'daemon.log') -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Join-Path $installDir 'daemon.log'), (Join-Path $installDir 'daemon.log.1') -ErrorAction SilentlyContinue
         Start-ScheduledTask -TaskName $taskName -TaskPath '\'
         $status = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Status -ResultPath $resultPath
         if (-not $status.configured) {
