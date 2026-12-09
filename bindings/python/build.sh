@@ -150,13 +150,14 @@ PY
 
 build_for() {
   local target="$1"
-  local -a args=("${profile[@]}" --out "$out_dir")
+  local -a args=(${profile[@]+"${profile[@]}"} --out "$out_dir")
   if [[ -n "$target" ]]; then
     args+=(--target "$target")
   fi
   case "$target" in
     x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu)
-      if command -v zig >/dev/null 2>&1; then
+      # zig on PATH, or the ziglang Python package maturin also understands.
+      if command -v zig >/dev/null 2>&1 || python3 -c 'import ziglang' >/dev/null 2>&1; then
         args+=(--zig)
       fi
       ;;
@@ -174,14 +175,17 @@ build_for() {
     # Bundle the static C runtime so Windows wheels do not depend on VCRUNTIME140.
     extra_target_flags=" -C target-feature=+crt-static"
   fi
+  local status=0
   (
     export "$var_name=${cur_flags:+$cur_flags }${remap_flags}${extra_target_flags}"
     if [[ "$eff_target" == *-pc-windows-msvc ]] && [[ "$(uname -s)" == Linux ]] && [[ -x "$REPO_ROOT/scripts/xwin.sh" ]]; then
-      "$REPO_ROOT/scripts/xwin.sh" --run maturin build "${args[@]}" "${extra[@]}"
+      "$REPO_ROOT/scripts/xwin.sh" --run maturin build "${args[@]}" ${extra[@]+"${extra[@]}"}
     else
-      maturin build "${args[@]}" "${extra[@]}"
+      maturin build "${args[@]}" ${extra[@]+"${extra[@]}"}
     fi
-  )
+  ) || status=$?
+  # A failed build must fail the caller even when an older wheel is present.
+  ((status == 0)) || return "$status"
   for whl in "$out_dir"/latchet-*.whl; do
     [[ -f "$whl" ]] || continue
     sanitize_wheel_sbom "$whl"

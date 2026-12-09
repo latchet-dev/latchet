@@ -14,6 +14,10 @@ on:
         description: Publish pre-release packages to TestPyPI (never production registries)
         type: boolean
         default: false
+      publish_missing_pypi_files:
+        description: Upload to PyPI the files the current version is missing (needs dry_run off; existing files are skipped)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -54,10 +58,10 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            manylinux: auto
+            manylinux: manylinux_2_31
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            manylinux: auto
+            manylinux: manylinux_2_31
           - os: macos-15
             target: x86_64-apple-darwin
             manylinux: off
@@ -81,6 +85,11 @@ jobs:
           python-version: "3.12"
       - name: Install maturin
         run: pip install "maturin>=1.16,<2"
+      # zig links against an older glibc than the runner's, so the wheel needs
+      # the same glibc 2.31 as the CLI instead of the runner's newer one.
+      - name: Install zig for the manylinux link
+        if: runner.os == 'Linux'
+        run: pip install "ziglang==0.13.0"
       - name: Build abi3 wheel with remapped paths
         shell: bash
         run: |
@@ -93,6 +102,7 @@ jobs:
         with:
           name: python-wheels-${{ matrix.target }}
           path: bindings/python/dist/python/*.whl
+          if-no-files-found: error
 
   build-python-sdist:
     runs-on: ubuntu-latest
@@ -104,11 +114,12 @@ jobs:
       - run: pip install "maturin>=1.16,<2"
       - name: Build source distribution
         run: |
-          bindings/python/sdist.sh --out-dir bindings/python/dist/sdist
+          bindings/python/sdist.sh --out-dir dist/sdist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: python-sdist
           path: bindings/python/dist/sdist/*.tar.gz
+          if-no-files-found: error
 
   build-node:
     strategy:
@@ -226,6 +237,16 @@ jobs:
           pattern: python-*
           path: dist/python
           merge-multiple: true
+      # A release is all six wheels and the source archive, or nothing: PyPI
+      # files cannot be replaced once uploaded.
+      - name: Check the complete set is present
+        run: |
+          set -euo pipefail
+          ls -1 dist/python
+          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
+            ls dist/python | grep -Eq -- "-cp39-abi3-${tag}\.whl$" || { echo "missing wheel: $tag"; exit 1; }
+          done
+          ls dist/python | grep -Eq '^latchet-[0-9][^/]*\.tar\.gz$' || { echo "missing source archive"; exit 1; }
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
@@ -253,7 +274,10 @@ jobs:
 
   publish-pypi:
     needs: [audit-crates, build-python, build-python-sdist]
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
+    if: >-
+      (startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+       inputs.publish_missing_pypi_files && !inputs.dry_run)
     runs-on: ubuntu-latest
     environment: release-pypi
     permissions:
@@ -264,9 +288,20 @@ jobs:
           pattern: python-*
           path: dist/python
           merge-multiple: true
+      # A release is all six wheels and the source archive, or nothing: PyPI
+      # files cannot be replaced once uploaded.
+      - name: Check the complete set is present
+        run: |
+          set -euo pipefail
+          ls -1 dist/python
+          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
+            ls dist/python | grep -Eq -- "-cp39-abi3-${tag}\.whl$" || { echo "missing wheel: $tag"; exit 1; }
+          done
+          ls dist/python | grep -Eq '^latchet-[0-9][^/]*\.tar\.gz$' || { echo "missing source archive"; exit 1; }
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/python
+          skip-existing: ${{ github.event_name == 'workflow_dispatch' }}
 
   publish-npm:
     needs: [audit-crates, build-node]
