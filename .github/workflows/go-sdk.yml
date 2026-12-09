@@ -95,6 +95,12 @@ jobs:
           $line = $output | Select-String "native-static-libs:" | Select-Object -First 1
           if (-not $line) { $output | Out-String | Write-Host; throw 'cargo did not report native-static-libs' }
           $line.ToString() | Out-File -Encoding ascii native-libs.txt
+          # Some listed libraries (windows.0.52.0.lib) ship inside a crate, and rustc
+          # finds them through a search path the list does not carry; hand the linker
+          # the folders that hold them.
+          $dirs = Get-ChildItem -Path (Join-Path $env:CARGO_HOME 'registry\src') -Recurse -Filter 'windows*.lib' -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'windows_x86_64_msvc' } | ForEach-Object { $_.DirectoryName } | Sort-Object -Unique
+          ($dirs -join ';') | Out-File -Encoding ascii link-dirs.txt
       - name: Compile and run the smoke program with MSVC
         shell: cmd
         run: |
@@ -102,6 +108,8 @@ jobs:
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSROOT=%%i
           if not defined VSROOT exit /b 1
           call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
+          set /p LINK_DIRS=<link-dirs.txt
+          set "LIB=%LIB%;%LINK_DIRS%"
           set /p NATIVE_LIBS=<native-libs.txt
           set NATIVE_LIBS=%NATIVE_LIBS:*native-static-libs: =%
           cl /nologo /W4 /I crates\latchet-ffi\include /Fo:abi_smoke.obj /c bindings\go\lab\c\abi_smoke.c
