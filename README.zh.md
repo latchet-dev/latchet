@@ -8,7 +8,15 @@ SDK 支持 Rust、Python、Node.js、Go、Kotlin 和 Swift；也可以直接用 
 
 ## 安装
 
-用[节点安装脚本](docs/operator/install.md)和加入密钥把 Linux、macOS 或 Windows（x64、ARM64）主机接入网络；Docker 和 Kubernetes 用环境变量、Helm chart 和 `ConfigMap` 声明节点配置。
+一条命令把 Linux、macOS 或 Windows（x64、ARM64）主机接入托管服务 [app.latchet.dev](https://app.latchet.dev)：
+
+```sh
+curl -fsSL https://get.latchet.dev | sh
+```
+
+脚本会打印一个链接，在浏览器里确认这台机器可以加入就行。加入密钥只用在无人值守的场合（CI、容器、Kubernetes、批量部署），见[节点安装脚本](docs/operator/install.md)；Docker 和 Kubernetes 用环境变量、Helm chart 和 `ConfigMap` 声明节点配置。
+
+应用里用 SDK 的话，从包管理器安装：`pip install latchet`、`npm install latchet`、`cargo add latchet` 或 `go get latchet.dev/latchet`（见[安装 SDK](docs/reference/install-sdk.md)）。
 
 也可以直接下载发行包：先[校验发行包](docs/verify.md)，再解压，把 `bin/latchet`（Windows 上为 `latchet.exe`）加入 `PATH`。
 
@@ -20,7 +28,7 @@ latchet-server --data /var/lib/latchet init --advertise net.example.com
 latchet-server --data /var/lib/latchet run
 ```
 
-容器镜像是 `ghcr.io/latchet-dev/latchet-server` 和 `ghcr.io/latchet-dev/latchet-relay`，有 amd64、arm64 和 riscv64 三种架构；`packaging/docker/compose.yml` 同时启动这两个。要开放哪些端口、怎么管理，见[运行控制服务器](docs/operator/server.md)和[运行中继](docs/operator/relay.md)（英文）。
+容器镜像是 `ghcr.io/latchet-dev/latchet-server` 和 `ghcr.io/latchet-dev/latchet-relay`，目前只有 amd64；`packaging/docker/compose.yml` 同时启动这两个。要开放哪些端口、怎么管理，见[运行控制服务器](docs/operator/server.md)和[运行中继](docs/operator/relay.md)（英文）。
 
 ## 文档
 

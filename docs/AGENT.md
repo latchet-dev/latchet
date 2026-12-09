@@ -21,6 +21,7 @@ nodes publish; no root and no public port.
 
 ```sh
 latchet up --name api                          # join and run the daemon (reads LATCHET_JOIN)
+latchet login                                  # hosted service: the human confirms this machine in the browser
 latchet status --json                          # is this node registered, who are its peers
 latchet expose add 8000 --target 127.0.0.1:8000 --json   # publish a local service
 latchet forward add 15432 db:5432 --json           # reach a peer port on 127.0.0.1:15432
@@ -42,7 +43,7 @@ Read only the file the task needs.
 | Write or review a policy, explain a denial | [Policy guide](reference/policy-guide.md) |
 | Policy for a well-known service | [Service profiles](reference/profiles.md) |
 | Use an SDK | [Python SDK quick reference](reference/api-python.md), [Node.js SDK quick reference](reference/api-node.md), [Rust SDK quick reference](reference/api-rust.md), [Go SDK quick reference](reference/api-go.md), [Kotlin SDK quick reference](reference/api-kotlin.md), [Swift SDK quick reference](reference/api-swift.md) |
-| Build and install the SDKs | [Installing an SDK](reference/install-sdk.md) |
+| Install the SDKs | [Installing an SDK](reference/install-sdk.md) |
 | Integration recipes (web services, MCP, models, databases, containers, CI) | [Add Latchet to a project](reference/workflow.md#2-choose-the-integration) |
 | Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md) |
 | Sub-agent identities | [Recipe: mint an identity for a sub-agent](reference/recipe-delegation.md) |

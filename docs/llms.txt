@@ -14,7 +14,7 @@ Measured SDK footprint on `v0.1.0` (minimal host integration delta): Rust adds 6
 
 ## Reference
 
-- [Installing an SDK](reference/install-sdk.md): Installing the SDKs from the download site or a source build.
+- [Installing an SDK](reference/install-sdk.md): Installing the SDKs from PyPI, npm, crates.io and the Go module, or from a source build.
 - [Rust SDK quick reference](reference/api-rust.md): Rust SDK: join, serve, expose, forward, proxy, routes, delegation, UDP, events and errors.
 - [Python SDK quick reference](reference/api-python.md): Python SDK: asyncio and blocking calls, ASGI middleware, httpx adapter, UDP, routes, delegation.
 - [Node.js SDK quick reference](reference/api-node.md): Node.js SDK: join, publish, dial, forward, proxy, routes, delegation, UDP and events.
@@ -54,7 +54,7 @@ Measured SDK footprint on `v0.1.0` (minimal host integration delta): Rust adds 6
 
 ## Operate
 
-- [Install a Latchet node](operator/install.md): Join a Linux, macOS or Windows host to a network with a join key and the installer.
+- [Install a Latchet node](operator/install.md): Join a Linux, macOS or Windows host to a network with the installer: sign in from the browser, or use a join key for unattended installs.
 - [Run a Latchet node in Kubernetes](operator/kubernetes.md): One manifest runs one node in a cluster.
 - [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
 - [Operate a Latchet relay](operator/relay.md): Deploying relays, rotating relay keys, Docker host networking, limits and statistics.

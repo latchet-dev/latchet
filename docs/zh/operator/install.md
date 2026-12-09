@@ -1,13 +1,17 @@
-<!-- source-sha256: 7b6f4f6ff3c202f32a2c215b52d4ba113587707fb4d52bc6d4ec62654de35d5e -->
+<!-- source-sha256: 0ec64707627caf96c386399af32563ca755204c9163c000664a338d4569fc8a3 -->
 # 安装 Latchet 节点
 
-使用加入密钥把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
+把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
+
+用托管服务 `https://app.latchet.dev` 的话，在浏览器里登录确认就行，不需要密钥。CI、容器、Kubernetes、批量部署和没人守着的机器，才用加入密钥（见[用加入密钥无人值守安装](#用加入密钥无人值守安装)）。
 
 ## Linux 和 macOS
 
 ```sh
-curl -fsSL https://get.latchet.dev | sh -s -- 'JOIN_KEY'
+curl -fsSL https://get.latchet.dev | sh
 ```
+
+安装脚本会打印一个链接和一个验证码；会话里有浏览器的话，它会直接帮你打开链接。在浏览器里确认这台机器可以加入，脚本就会自己接着装完。这一步跑的是 `latchet login`，见 [CLI 参考](../reference/cli.md#daemon)。自己部署的服务器没有登录页面，要按下面的写法传加入密钥。
 
 安装脚本把 `latchet` 放到 `/usr/local/bin`，状态存在 `/var/lib/latchet`，并注册开机自启服务（Linux 用 systemd，macOS 用 launchd）。用 `root` 或 `sudo` 看状态：
 
@@ -25,9 +29,18 @@ RISC-V（riscv64）Linux 上，安装脚本要求 glibc 2.34 或更新，也就�
 
 加 `--local-proxy` 会同时打开本机的 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。它能和其他选项一起用，包括 `--user` 和 `--ephemeral`。装完后运行 `eval "$(latchet local-proxy --env)"`，当前终端就会走这个代理。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
 
-`--name NAME` 设置节点名；`--router` 允许这个节点替其他节点转发流量（子网或出口路由，策略允许的才转发）；`--gateway` 用来在 1024 以下的端口提供公网入口；`--ephemeral` 配合临时加入密钥使用，节点身份只留在内存里。把密钥放进 `LATCHET_JOIN` 环境变量、命令行里不写密钥，密钥就不会留在 shell 参数和历史记录里：
+`--name NAME` 设置节点名；`--router` 允许这个节点替其他节点转发流量（子网或出口路由，策略允许的才转发）；`--gateway` 用来在 1024 以下的端口提供公网入口；`--ephemeral` 配合临时加入密钥使用，节点身份只留在内存里。
+
+## 用加入密钥无人值守安装
+
+加入密钥让机器不用人在浏览器前也能加入。可以把密钥作为参数传进去，也可以设置 `LATCHET_JOIN` 环境变量、命令行里不写密钥，这样密钥不会留在 shell 参数和历史记录里：
 
 ```sh
+curl -fsSL https://get.latchet.dev | sh -s -- 'JOIN_KEY'
+```
+
+```sh
+export LATCHET_JOIN='JOIN_KEY'   # 实际使用时从你的密钥管理里读出来
 curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 ```
 
@@ -57,7 +70,13 @@ Windows 上，`-Router` 和 `-LocalProxy` 打开的是同样的设置。
 
 ## Windows
 
-在管理员权限的 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名：
+在管理员权限的 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名。不带密钥的话，和 Linux 上一样，脚本会打印一个链接和一个验证码，等你在浏览器里确认：
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
+```
+
+无人值守安装时传加入密钥：
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
@@ -71,7 +90,7 @@ Windows 上，`-Router` 和 `-LocalProxy` 打开的是同样的设置。
 
 ## Docker
 
-用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签），首次启动时设置 `LATCHET_JOIN`。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
+用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.1.1`），首次启动时设置 `LATCHET_JOIN`。镜像目前只有 amd64。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
 
 发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明：
 

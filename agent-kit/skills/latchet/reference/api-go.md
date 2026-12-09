@@ -168,4 +168,5 @@ if errors.As(err, &e) && e.CodeIs("policy_denied") {
 
 ## Platforms
 
-Linux (`amd64`, `arm64` and `riscv64`) and macOS are supported. Windows is not supported.
+Linux (`amd64` and `arm64`) and macOS are supported. Linux `riscv64` builds from the
+repository; the published `v0.1.1` module does not include it. Windows is not supported.

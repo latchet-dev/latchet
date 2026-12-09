@@ -360,9 +360,9 @@ The failure codes are the same ones the CLI and the Rust SDK use; see
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Node.js SDK quick reference
 
-Package: `latchet` (Apache-2.0), Node.js 22 or newer. The package on the
-download site carries the native addon for Linux x64; on other platforms build
-it from source.
+Package: `latchet` (Apache-2.0), Node.js 22 or newer. `npm install latchet`
+picks the native addon for macOS, Linux x64 and arm64, and Windows; on other
+platforms build it from source.
 
 Install per [Installing an SDK](reference/install-sdk.md).
 
@@ -683,7 +683,8 @@ if errors.As(err, &e) && e.CodeIs("policy_denied") {
 
 ## Platforms
 
-Linux (`amd64`, `arm64` and `riscv64`) and macOS are supported. Windows is not supported.
+Linux (`amd64` and `arm64`) and macOS are supported. Linux `riscv64` builds from the
+repository; the published `v0.1.1` module does not include it. Windows is not supported.
 
 
 <!-- source: https://docs.latchet.dev/reference/api-kotlin.md -->

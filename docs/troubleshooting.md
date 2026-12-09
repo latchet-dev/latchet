@@ -254,8 +254,9 @@ or the server expects the join key that this attempt did not send.
 **How to confirm.** Run `latchet doctor --json`; the token check fails with this
 code when no join key is available.
 
-**What to do.** Put the join key in `LATCHET_JOIN` (or pass `--join`) and start
-the node again.
+**What to do.** On the hosted service, run `latchet login` and confirm in the
+browser. Otherwise put the join key in `LATCHET_JOIN` (or pass `--join`) and
+start the node again.
 
 ### `join_secret_invalid`, `invalid_join_token`
 

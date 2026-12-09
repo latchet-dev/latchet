@@ -21,6 +21,11 @@ The [guardrails](guardrails.md) apply to every step.
    > and put the join key it prints in my environment as `LATCHET_JOIN` (or tell me
    > where to read it). Do not paste it into the project.
 
+   On the hosted service (`https://app.latchet.dev`) there is a second way for
+   a daemon on this machine: run `latchet login`, which prints a link and a
+   code for the human to confirm in the browser. The SDK still reads
+   `LATCHET_JOIN`.
+
    The join key printed by `latchet-server init` also works for a first test on one
    machine. Do not continue with a join key that looks truncated, and do not repeat
    a join key the human pasted into the conversation.

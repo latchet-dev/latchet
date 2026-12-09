@@ -1,9 +1,9 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Node.js SDK quick reference
 
-Package: `latchet` (Apache-2.0), Node.js 22 or newer. The package on the
-download site carries the native addon for Linux x64; on other platforms build
-it from source.
+Package: `latchet` (Apache-2.0), Node.js 22 or newer. `npm install latchet`
+picks the native addon for macOS, Linux x64 and arm64, and Windows; on other
+platforms build it from source.
 
 Install per [Installing an SDK](install-sdk.md).
 

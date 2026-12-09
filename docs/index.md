@@ -9,8 +9,8 @@ Traffic is end-to-end encrypted with a post-quantum hybrid key exchange
 ## Get started
 
 - [Try it on one machine](quickstart.md): a control server and two nodes on your computer.
-- [Add the SDK to a program](reference/install-sdk.md): Rust, Go, Python, Node, Kotlin and Swift.
-- [Install a node on a server](operator/install.md): Linux, macOS and Windows.
+- [Add the SDK to a program](reference/install-sdk.md): install from pip, npm, cargo or go get; Kotlin and Swift build from source.
+- [Add a machine to your network](operator/install.md): one command, then confirm in the browser. Linux, macOS and Windows.
 - [Run your own server](operator/server.md#run-a-server): the control server and relay for your network.
 - Working with a coding agent? [Give it this guide](AGENT.md).
 

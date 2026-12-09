@@ -1,18 +1,10 @@
 # Installing an SDK
 
-Download language SDK packages from `https://get.latchet.dev/sdk/` and verify
-files against `https://get.latchet.dev/sdk/SHA256SUMS` before installing. The
-download site has the Python wheel and the Node.js package for Linux x86_64, and
-source archives for Rust, Go and Swift. On Linux riscv64, `pip install latchet` and
-`npm install latchet` fetch the prebuilt packages from PyPI and npm. On other
-platforms, and for Kotlin, build the SDK from source (see
-[Building from source](#building-from-source)).
-
-Fetch the current release version once for the commands below:
-
-```sh
-VERSION="$(curl -fsSL https://get.latchet.dev/latest)"
-```
+Install the Python, Node.js, Rust and Go SDKs from their package managers.
+Kotlin and Swift are built from source (see
+[Building from source](#building-from-source)). The download site
+`https://get.latchet.dev/sdk/` also has the packages and source archives for
+offline or mirrored environments (see [Offline and mirrored installs](#offline-and-mirrored-installs)).
 
 ## Python
 
@@ -20,11 +12,13 @@ VERSION="$(curl -fsSL https://get.latchet.dev/latest)"
 Measured footprint on Linux x86_64 (`v0.1.0`): **5.0 MiB** native extension (**2.4 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:python -->
 
-Install the wheel (Linux x86_64 with glibc 2.31 or newer, Python 3.9 or newer):
-
 ```sh
-pip install "https://get.latchet.dev/sdk/latchet-${VERSION}-cp39-abi3-manylinux_2_31_x86_64.whl"
+pip install latchet
 ```
+
+Python 3.9 or newer. The wheels cover Linux x86_64 and aarch64 (glibc 2.31 or
+newer), macOS x86_64 and arm64, and Windows x64 and arm64. Other platforms
+build from the source package.
 
 ## Node.js
 
@@ -32,11 +26,14 @@ pip install "https://get.latchet.dev/sdk/latchet-${VERSION}-cp39-abi3-manylinux_
 Measured footprint on Linux x64 (`v0.1.0`): **5.0 MiB** native `.node` addon (**2.3 MiB** `.tgz` tarball; 4.2 MiB addon on macOS arm64) and **16.9 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:node -->
 
-Install the npm tarball (Linux x64, Node.js 22 or newer):
-
 ```sh
-npm install "https://get.latchet.dev/sdk/latchet-${VERSION}.tgz"
+npm install latchet
 ```
+
+Node.js 22 or newer. npm picks the native addon for your platform: macOS x64
+and arm64, Linux x64 (glibc and musl), Linux arm64 (glibc) and Windows arm64
+come as separate platform packages, and the Windows x64 addon is in the main
+package. Other platforms build from source.
 
 ## Rust
 
@@ -66,16 +63,8 @@ opt-level = 3
 ```
 <!-- /sdk-footprint:rust -->
 
-Download and extract the Rust SDK archive, then reference it in `Cargo.toml`:
-
 ```sh
-curl -fsSLO "https://get.latchet.dev/sdk/latchet-rust-${VERSION}.tar.gz"
-tar -xzf "latchet-rust-${VERSION}.tar.gz"
-```
-
-```toml
-[dependencies]
-latchet = { path = "./latchet-rust-<version>/crates/latchet" }
+cargo add latchet
 ```
 
 ## Go
@@ -84,18 +73,24 @@ latchet = { path = "./latchet-rust-<version>/crates/latchet" }
 Measured footprint on Linux amd64 (`v0.1.0`): **6.6 MiB** binary increment by default (**6.0 MiB** with `go build -ldflags="-s -w"`; 7.4 MiB / 4.9 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:go -->
 
-Download the Go SDK archive, build the static C archive, and add a `replace`
-directive in `go.mod` (see [Go SDK quick reference](api-go.md)):
+```sh
+go get latchet.dev/latchet@v0.1.1
+```
+
+The module needs cgo (`CGO_ENABLED=1` and a C compiler). It links a static
+Rust library that is not part of the module download, so build it once with a
+Rust toolchain from a checkout of the module
+([`latchet-dev/latchet-go`](https://github.com/latchet-dev/latchet-go)) and
+point `go.mod` at that checkout (see [Go SDK quick reference](api-go.md)):
 
 ```sh
-curl -fsSLO "https://get.latchet.dev/sdk/latchet-go-${VERSION}.tar.gz"
-tar -xzf "latchet-go-${VERSION}.tar.gz"
-make -C "latchet-go-${VERSION}" build
+git clone --branch v0.1.1 https://github.com/latchet-dev/latchet-go
+make -C latchet-go build
 ```
 
 ```go
-require latchet.dev/latchet v0.0.0
-replace latchet.dev/latchet => ./latchet-go-<version>
+require latchet.dev/latchet v0.1.1
+replace latchet.dev/latchet => ./latchet-go
 ```
 
 ## Kotlin
@@ -122,7 +117,7 @@ dependencies {
 Measured footprint (`v0.1.0`): **3.4 MiB** static app increment on `ios-arm64` (3.9 MiB on `macos-arm64`, 4.6 MiB on Linux x86_64) and **1.2 MiB** idle `phys_footprint` increment in iOS simulator (6.9 MiB `VmRSS` on Linux; [size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:swift -->
 
-The Swift source archive holds `Package.swift` and the Swift sources. The native
+The Swift source archive from the download site holds `Package.swift` and the Swift sources. The native
 library it links (`Latchet.xcframework` for iOS, iOS Simulator and macOS) is built
 from a clone with `bindings/swift/build-xcframework.sh` on macOS and placed next to
 `Package.swift`; then add the
@@ -130,6 +125,7 @@ package as a local SwiftPM dependency in `Package.swift` or Xcode (see
 [Swift SDK quick reference](api-swift.md)):
 
 ```sh
+VERSION="$(curl -fsSL https://get.latchet.dev/latest)"
 curl -fsSLO "https://get.latchet.dev/sdk/latchet-swift-${VERSION}-src.tar.gz"
 tar -xzf "latchet-swift-${VERSION}-src.tar.gz"
 ```
@@ -147,3 +143,23 @@ To build any SDK from a clone of
 | Go | `bindings/go/build.sh` then point `go.mod` `replace` at `bindings/go` |
 | Kotlin (JVM / Android) | `bindings/kotlin/build.sh --jvm` (or `--android` with `ANDROID_NDK_HOME`), then Gradle `:jvm:jar` or `:android:assembleRelease` |
 | Swift | `bindings/swift/build.sh` (or `bindings/swift/build-xcframework.sh` on macOS) |
+
+## Offline and mirrored installs
+
+For a machine that cannot reach PyPI, npm, crates.io or the Go proxy, take the
+files from `https://get.latchet.dev/sdk/` and check them against
+`https://get.latchet.dev/sdk/SHA256SUMS` before installing. The site has the
+Python wheel and the Node.js package for Linux x86_64, and source archives for
+Rust, Go and Swift:
+
+```sh
+VERSION="$(curl -fsSL https://get.latchet.dev/latest)"
+curl -fsSLO "https://get.latchet.dev/sdk/latchet-${VERSION}-cp39-abi3-manylinux_2_31_x86_64.whl"
+curl -fsSLO "https://get.latchet.dev/sdk/latchet-${VERSION}.tgz"
+pip install "./latchet-${VERSION}-cp39-abi3-manylinux_2_31_x86_64.whl"
+npm install "./latchet-${VERSION}.tgz"
+```
+
+The Rust archive (`latchet-rust-${VERSION}.tar.gz`) is used with a `path`
+dependency on `crates/latchet` inside it; the Go archive
+(`latchet-go-${VERSION}.tar.gz`) is built and used like the checkout above.

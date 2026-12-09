@@ -1,9 +1,9 @@
-<!-- source-sha256: 8a48682f921db44422486fd24c00f00af2475daa7d9b604702aa0eef677f0747 -->
+<!-- source-sha256: feb145b73266526b1145580b462b971c58ae0baf9946dc5e5c1791c22469262e -->
 # 在一台机器上试用 Latchet
 
 在本机建一个网络，接入两个节点，再从一个节点访问另一个节点发布的服务。
 
-已经拿到加入密钥、要接入真实机器的话，直接看[安装 Latchet 节点](operator/install.md)。下面的步骤要在同一个 Bash 会话里做完。开始前先装好 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）和 `latchet-server`（来自 [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet)），并确认 `PATH` 里有 Python 3 和 `curl`。
+这个演示会在你本机起一个自己的控制服务器，所以用的是这台服务器给出的加入密钥。要把真实机器接入托管服务，看[安装 Latchet 节点](operator/install.md)，在浏览器里登录确认就行，不需要密钥。下面的步骤要在同一个 Bash 会话里做完。开始前先装好 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）和 `latchet-server`（用容器镜像，或者在 [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) 里运行 `cargo build --release -p latchet-server`，见[运行控制服务器](operator/server.md#run-a-server)），并确认 `PATH` 里有 Python 3 和 `curl`。
 
 ## 快速开始
 

@@ -3,12 +3,15 @@
 Create a local network, join two nodes, and reach a service published by one
 from the other.
 
-Already have a join key for real hosts? See
-[Install a Latchet node](operator/install.md). To run this local walkthrough in
-one Bash shell, install the `latchet` CLI (see [Install a Latchet node](operator/install.md))
-and `latchet-server` (from
-[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet)),
-with Python 3 and `curl` on `PATH`.
+This walkthrough runs its own control server on your machine, so it uses a join
+key from that server. To put real hosts on the hosted service instead, see
+[Install a Latchet node](operator/install.md); you sign in from the browser and
+need no key. To run the walkthrough in one Bash shell, install the `latchet` CLI
+(see [Install a Latchet node](operator/install.md)) and `latchet-server` (a
+container image, or `cargo build --release -p latchet-server` in
+[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet); see
+[Operating the control server](operator/server.md#run-a-server)), with Python 3
+and `curl` on `PATH`.
 
 ## Quick start
 

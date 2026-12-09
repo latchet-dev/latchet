@@ -75,7 +75,7 @@ DOCS = "docs"
 
 # Reference page, short description for the index.
 REFERENCES = [
-    ("install-sdk.md", "Installing the SDKs from the download site or a source build."),
+    ("install-sdk.md", "Installing the SDKs from PyPI, npm, crates.io and the Go module, or from a source build."),
     ("api-rust.md", "Rust SDK: join, serve, expose, forward, proxy, routes, delegation, UDP, events and errors."),
     ("api-python.md", "Python SDK: asyncio and blocking calls, ASGI middleware, httpx adapter, UDP, routes, delegation."),
     ("api-node.md", "Node.js SDK: join, publish, dial, forward, proxy, routes, delegation, UDP and events."),
@@ -133,7 +133,7 @@ EXTRA_PAGES = [
      "Which SDK, C ABI and CLI interfaces are stable, which are experimental and what the promise means.",
      "Background"),
     ("docs/operator/install.md", "operator/install.md", "Install a Latchet node",
-     "Join a Linux, macOS or Windows host to a network with a join key and the installer.",
+     "Join a Linux, macOS or Windows host to a network with the installer: sign in from the browser, or use a join key for unattended installs.",
      "Operate"),
     ("docs/operator/kubernetes.md", "operator/kubernetes.md", "Run a Latchet node in Kubernetes",
      "One manifest runs one node in a cluster.",

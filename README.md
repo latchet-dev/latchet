@@ -15,8 +15,20 @@ which you run to have a network of your own, are in this repository too.
 
 ## Install
 
-Run the [node installer](docs/operator/install.md) with a join key to add a
-Linux, macOS, or Windows host.
+Add a Linux, macOS, or Windows host to the hosted service at
+[app.latchet.dev](https://app.latchet.dev) with one command:
+
+```sh
+curl -fsSL https://get.latchet.dev | sh
+```
+
+The installer prints a link; confirm in the browser that this machine may join.
+A join key is only for unattended installs (CI, containers, Kubernetes, bulk
+rollouts); see the [node installer](docs/operator/install.md).
+
+For an application, install the SDK from its package manager: `pip install
+latchet`, `npm install latchet`, `cargo add latchet`, or `go get
+latchet.dev/latchet` (see [SDK install](docs/reference/install-sdk.md)).
 
 From a release archive, [verify the download](docs/verify.md) before unpacking,
 then put `latchet` (or `latchet.exe` on Windows) on `PATH`. Service units for
@@ -31,7 +43,7 @@ latchet-server --data /var/lib/latchet run
 ```
 
 The container images are `ghcr.io/latchet-dev/latchet-server` and
-`ghcr.io/latchet-dev/latchet-relay`, for amd64, arm64 and riscv64;
+`ghcr.io/latchet-dev/latchet-relay`, for amd64;
 `packaging/docker/compose.yml` runs both. The ports to open and the
 administration commands are in [Operating the control server](docs/operator/server.md)
 and [Operating a relay](docs/operator/relay.md).

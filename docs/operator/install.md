@@ -1,14 +1,26 @@
 # Install a Latchet node
 
-Connect a Linux, macOS, or Windows host (x64 or ARM64; Linux also RISC-V 64-bit) with a join key. Run the
-same command again to upgrade; the node keeps its identity and settings (see
+Connect a Linux, macOS, or Windows host (x64 or ARM64; Linux also RISC-V 64-bit)
+to your network. Run the same command again to upgrade; the node keeps its
+identity and settings (see
 [Running the installer again](#running-the-installer-again)).
+
+With the hosted service at `https://app.latchet.dev` you sign in from the
+browser and need no key. For CI, containers, Kubernetes, bulk rollouts and
+machines nobody sits at, use a join key instead (see
+[Unattended installs with a join key](#unattended-installs-with-a-join-key)).
 
 ## Linux and macOS
 
 ```sh
-curl -fsSL https://get.latchet.dev | sh -s -- 'JOIN_KEY'
+curl -fsSL https://get.latchet.dev | sh
 ```
+
+The installer prints a link and a short code, and opens the link when the
+session has a browser. Confirm in the browser that this machine may join, and
+the installer carries on by itself. This runs `latchet login`; see
+[Command line reference](../reference/cli.md#daemon). A self-hosted server has
+no sign-in page: pass its join key as shown below.
 
 The installer puts `latchet` in `/usr/local/bin`, stores state in
 `/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
@@ -42,10 +54,20 @@ with `latchet set local-proxy on`.
 
 Use `--name NAME` to set the node name, `--router` to let this node forward traffic for routes the policy allows,
 `--gateway` when serving public ingress on ports below 1024, or `--ephemeral`
-with an ephemeral join key to keep the identity in memory. Set `LATCHET_JOIN`
-and omit the key argument to keep the key out of shell arguments and history:
+with an ephemeral join key to keep the identity in memory.
+
+## Unattended installs with a join key
+
+A join key lets a machine join without anyone at a browser. Pass it as the
+argument, or set `LATCHET_JOIN` and omit the argument to keep the key out of
+shell arguments and history:
 
 ```sh
+curl -fsSL https://get.latchet.dev | sh -s -- 'JOIN_KEY'
+```
+
+```sh
+export LATCHET_JOIN='JOIN_KEY'   # in practice, read from your secret store
 curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 ```
 
@@ -93,7 +115,14 @@ Programs that use the SDK need none of these.
 ## Windows
 
 In an Administrator PowerShell (5.1 or later); add `-Name NAME` to set the node
-name:
+name. Without a key the installer prints a link and a code, as on Linux, and
+waits until you confirm in the browser:
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
+```
+
+For an unattended install, pass a join key:
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
@@ -115,7 +144,8 @@ at it; the installer prints the exact command, with the state folder.
 ## Docker
 
 Set `LATCHET_JOIN` on first start using the official image
-`ghcr.io/latchet-dev/latchet:latest` (or pin a release tag). Keep the
+`ghcr.io/latchet-dev/latchet:latest` (or pin a release tag such as `0.1.1`). The
+image is built for amd64 only. Keep the
 `/var/lib/latchet` volume across container replacements to preserve node
 identity.
 

@@ -19,6 +19,7 @@ nodes publish; no root and no public port.
 
 ```sh
 latchet up --name api                          # join and run the daemon (reads LATCHET_JOIN)
+latchet login                                  # hosted service: the human confirms this machine in the browser
 latchet status --json                          # is this node registered, who are its peers
 latchet expose add 8000 --target 127.0.0.1:8000 --json   # publish a local service
 latchet forward add 15432 db:5432 --json           # reach a peer port on 127.0.0.1:15432
@@ -37,7 +38,7 @@ Write the policy draft to `latchet-policy.json` (rules, tests with at least one
 | Write or review a policy, explain a denial | [Policy guide](reference/policy-guide.md) |
 | Policy for a well-known service (Postgres, Redis, ...) | [Service profiles](reference/profiles.md) |
 | Use an SDK | [Python SDK quick reference](reference/api-python.md), [Node.js SDK quick reference](reference/api-node.md), [Rust SDK quick reference](reference/api-rust.md), [Go SDK quick reference](reference/api-go.md), [Kotlin SDK quick reference](reference/api-kotlin.md), [Swift SDK quick reference](reference/api-swift.md) |
-| Build and install the SDKs | [Installing an SDK](reference/install-sdk.md) |
+| Install the SDKs | [Installing an SDK](reference/install-sdk.md) |
 | FastAPI, Express or Go service | [Recipe: a FastAPI or ASGI service on the network](reference/recipe-fastapi.md), [Recipe: an Express or Node.js HTTP service on the network](reference/recipe-express.md), [Recipe: a Go service on the network](reference/recipe-go.md) |
 | Publish or call an MCP server over the network | [Recipe: publish an MCP server inside the network](reference/recipe-mcp-server.md), [Recipe: reach an in-network MCP server from an MCP client](reference/recipe-mcp-client.md) |
 | Model endpoint, agent framework, database | [Recipe: call an OpenAI-compatible endpoint through the network](reference/recipe-openai-proxy.md), [Recipe: agent frameworks behind the loopback proxy](reference/recipe-agent-framework.md), [Recipe: reach a database through the network](reference/recipe-database.md) |

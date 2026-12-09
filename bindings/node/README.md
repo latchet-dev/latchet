@@ -4,14 +4,22 @@ The Node.js SDK for Latchet: import one package and the process joins a private,
 end-to-end encrypted network without a virtual network device, root privileges,
 or open public ports.
 
-## Build and install locally
+## Install
 
-The package ships a native addon. Build a local tarball from the checkout root,
-then install that tarball into your application:
+```sh
+npm install latchet
+```
+
+The package ships a native addon, and npm picks the one for your platform.
+
+## Build from source
+
+For a platform without a prebuilt addon, or to try a change, build a local
+tarball from the checkout root and install it into your application:
 
 ```sh
 bindings/node/build.sh --pack
-npm install --no-audit --no-fund --offline /path/to/latchet/bindings/node/dist/latchet-0.1.0.tgz
+npm install --no-audit --no-fund --offline /path/to/latchet/bindings/node/dist/latchet-*.tgz
 ```
 
 Cross builds use `--target`; Linux cross-builds for Windows use `scripts/xwin.sh`
@@ -153,7 +161,7 @@ Every failure is a `LatchetError` with a stable `code` and a `hint`.
 
 ## Platforms
 
-Linux x64/arm64/riscv64, macOS x64/arm64 and Windows x64/arm64; Node.js 22 or newer. TUN mode
+Prebuilt addons for Linux x64 (glibc and musl) and arm64 (glibc), macOS x64/arm64 and Windows x64/arm64; Node.js 22 or newer. TUN mode
 is not part of the Node.js SDK.
 
 ## Limits

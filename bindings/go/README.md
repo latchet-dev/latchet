@@ -3,6 +3,9 @@
 A Go process joins a private network by importing this package. The package is a
 thin layer over the project's C ABI and uses only the Go standard library.
 
+Install the module with `go get latchet.dev/latchet@v0.1.1` (cgo is required; see
+[Building](#building) for the native library).
+
 ```go
 node, err := latchet.Up(ctx, latchet.Options{StateDir: "./latchet-state"})
 if err != nil {
@@ -59,7 +62,8 @@ the new library.
 
 ## Platforms
 
-Linux amd64, arm64 and riscv64 and macOS are supported; all use the same socket pair and
+Linux amd64 and arm64 and macOS are supported, and Linux riscv64 builds from this
+repository (the published `v0.1.1` module has no riscv64 link settings); all use the same socket pair and
 the same build script. Windows is not supported in this version: the data
 plane hands out a descriptor from a local socket pair, which needs a Unix
 socket, so only the C ABI builds there.

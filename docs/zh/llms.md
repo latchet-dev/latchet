@@ -1,4 +1,4 @@
-<!-- source-sha256: 8c8fa339d8bca3bfe11f9a2c01f0458f6405a1b16a619489fb0f32b094dc2cdb -->
+<!-- source-sha256: 4d38e0aa403d1c7060d845c13ac5aecbc97c7703298ddd84d81fab0dd4e41362 -->
 # Latchet
 
 > Latchet 给应用和 AI agent 提供私有网络。进程引入库就能加入一个端到端加密、默认拒绝的网络：端口要由服务方发布，并且策略允许，才能访问。不需要 root、虚拟网卡或公网端口。
@@ -13,7 +13,7 @@
 
 ## 运维
 
-- [安装 Latchet 节点](operator/install.md)：用加入密钥和安装脚本，把 Linux、macOS 或 Windows 主机接入网络。
+- [安装 Latchet 节点](operator/install.md)：用安装脚本，在浏览器里确认后把 Linux、macOS 或 Windows 主机接入网络；无人值守时用加入密钥。
 - [在 Kubernetes 里运行节点](operator/kubernetes.md)：用 Helm 或一份清单在集群里跑一个节点。
 - [运维 Latchet 控制服务器](operator/server.md)：运行服务端，数据目录、备份、文件描述符上限和事件导出。
 - [运维 Latchet 中继](operator/relay.md)：部署中继、轮换中继密钥、Docker 的 host 网络模式、限流和统计。
