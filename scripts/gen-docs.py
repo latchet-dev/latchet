@@ -44,7 +44,10 @@ scripts/measure-sdk-impact.sh writes) replaces "size_impact", so a release
 reruns those measurements and then this script. The "mobile" member takes the
 lines the Android and Swift memory tests print on the CI runners
 (.github/workflows/android-memory.yml and ios-memory.yml), saved as
-target/lab-work/mobile/android-arm64-v8a.txt and ios-simulator.txt, and
+target/lab-work/mobile/android-arm64-v8a.txt and ios-simulator.txt. The Android
+workflow runs an x86_64 emulator, so its output is not an arm64-v8a reading and
+this script refuses it under that name; the arm64-v8a file has to come from an
+arm64 device or emulator. The memory-first bench is
 target/lab-work/perf-memory-first.json, the perf-gnu.json of lab/bench.sh run
 with the memory-first build
 (LAB_NODE_BIN_DIR=/latchet-target/memory-first/x86_64-unknown-linux-gnu/release
@@ -1310,7 +1313,13 @@ def adopt_mobile_results():
     for name, relative in MOBILE_LOGS.items():
         if not os.path.isfile(os.path.join(ROOT, relative)):
             continue
-        moments = parse_memory_lines(read(relative))
+        text = read(relative)
+        abi = re.search(r"^abi=(\S+)", text, re.M)
+        wanted = name.replace("android-", "") if name.startswith("android-") else None
+        if wanted and abi and abi.group(1) != wanted:
+            raise SystemExit(relative + " was measured on " + abi.group(1) + ", not " + wanted
+                             + "; an emulator of another architecture is not a reading for this key")
+        moments = parse_memory_lines(text)
         if not all(moment in moments for moment in PHONE_MOMENTS):
             raise SystemExit(relative + " lacks a moment; it needs " + ", ".join(PHONE_MOMENTS))
         mobile[name] = moments
