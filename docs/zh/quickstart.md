@@ -1,9 +1,9 @@
-<!-- source-sha256: 55a5e8ea7aec6ebd95efcac6eaaffebbf27732a2e64adf36c2f7c52aad752ce8 -->
+<!-- source-sha256: 8a48682f921db44422486fd24c00f00af2475daa7d9b604702aa0eef677f0747 -->
 # 在一台机器上试用 Latchet
 
 在本机建一个网络，接入两个节点，再从一个节点访问另一个节点发布的服务。
 
-已经拿到加入密钥、要接入真实机器的话，直接看[安装 Latchet 节点](operator/install.md)。下面的步骤要在同一个 Bash 会话里做完。开始前先装好 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）和 `latchet-server`（来自 [`latchet-dev/latchet-server`](https://github.com/latchet-dev/latchet-server)），并确认 `PATH` 里有 Python 3 和 `curl`。
+已经拿到加入密钥、要接入真实机器的话，直接看[安装 Latchet 节点](operator/install.md)。下面的步骤要在同一个 Bash 会话里做完。开始前先装好 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）和 `latchet-server`（来自 [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet)），并确认 `PATH` 里有 Python 3 和 `curl`。
 
 ## 快速开始
 

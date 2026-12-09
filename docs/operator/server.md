@@ -5,8 +5,8 @@
 The control server is `latchet-server`; the relay that carries traffic when
 two nodes cannot reach each other directly is built into it, or runs on its own
 as `latchet-relay`. Both are in the
-[`latchet-dev/latchet-server`](https://github.com/latchet-dev/latchet-server)
-repository. Use the container images `ghcr.io/latchet-dev/latchet-server` and
+[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) repository, in
+`crates/latchet-server` and `crates/latchet-relay`. Use the container images `ghcr.io/latchet-dev/latchet-server` and
 `ghcr.io/latchet-dev/latchet-relay` (tagged with the release), or build them
 from that repository:
 

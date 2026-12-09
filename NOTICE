@@ -5,12 +5,12 @@ Licensed under the Apache License, Version 2.0 (the "License"); you may not use
 the files of this project except in compliance with the licenses listed below.
 
 Unless stated otherwise in the file header:
-  crates/latchet-proto, crates/latchet-core, crates/latchet, crates/latchet-cli,
-  bindings/, fuzz/, examples/, agent-kit/
-    are licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
-  crates/latchet-relay, crates/latchet-server
+  crates/latchet-relay, crates/latchet-server and lab/evil-server
     are licensed under the GNU Affero General Public License version 3 (see
-    LICENSE-AGPL).
+    LICENSE-AGPL);
+  everything else, including the crates in crates/, bindings/, docs/, site/,
+  agent-kit/, lab/, fuzz/, examples/, packaging/ and scripts/,
+    is licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
 
 Third-party dependencies keep their own licenses; see Cargo.lock and
 THIRD-PARTY-LICENSES.md for the complete list.

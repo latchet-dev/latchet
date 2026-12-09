@@ -75,15 +75,17 @@ pub const PYTHON_PACKAGE: &str = "latchet";
 pub const NODE_PACKAGE: &str = "latchet";
 /// GitHub organization hosting the public repositories.
 pub const GITHUB_ORG: &str = "latchet-dev";
-/// Public Apache-2.0 repository URL.
+/// The repository Latchet is developed in: SDKs, CLI, protocol, control
+/// server and relay, lab, documentation and agent kit.
 pub const REPO_LATCHET: &str = "https://github.com/latchet-dev/latchet";
-/// Public AGPL-3.0 control server and relay repository URL.
+/// Archived repository of the control server and relay; they are developed
+/// in [`REPO_LATCHET`].
 pub const REPO_SERVER: &str = "https://github.com/latchet-dev/latchet-server";
-/// Public Go SDK module repository URL.
+/// Go SDK module repository, a mirror generated from [`REPO_LATCHET`].
 pub const REPO_GO: &str = "https://github.com/latchet-dev/latchet-go";
-/// Public documentation repository URL.
+/// Documentation repository, a mirror generated from [`REPO_LATCHET`].
 pub const REPO_DOCS: &str = "https://github.com/latchet-dev/latchet-docs";
-/// Public agent-kit skill repository URL.
+/// Agent kit repository, a mirror generated from [`REPO_LATCHET`].
 pub const REPO_SKILLS: &str = "https://github.com/latchet-dev/latchet-skills";
 /// Official container image name.
 pub const CONTAINER_IMAGE: &str = "ghcr.io/latchet-dev/latchet";

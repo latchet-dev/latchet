@@ -10,8 +10,8 @@ the SDK nor loopback mode needs root, a virtual network adapter, or a public
 port.
 
 SDKs are available for Rust, Python, Node.js, Go, Kotlin, and Swift. The CLI
-publishes existing services without code changes. The control server and relay
-live in [`latchet-dev/latchet-server`](https://github.com/latchet-dev/latchet-server).
+publishes existing services without code changes. The control server and relay,
+which you run to have a network of your own, are in this repository too.
 
 ## Install
 
@@ -22,6 +22,20 @@ From a release archive, [verify the download](docs/verify.md) before unpacking,
 then put `latchet` (or `latchet.exe` on Windows) on `PATH`. Service units for
 systemd and launchd are included in the archive.
 
+## Run your own server
+
+```sh
+cargo build --release -p latchet-server -p latchet-relay
+latchet-server --data /var/lib/latchet init --advertise net.example.com
+latchet-server --data /var/lib/latchet run
+```
+
+The container images are `ghcr.io/latchet-dev/latchet-server` and
+`ghcr.io/latchet-dev/latchet-relay`, for amd64, arm64 and riscv64;
+`packaging/docker/compose.yml` runs both. The ports to open and the
+administration commands are in [Operating the control server](docs/operator/server.md)
+and [Operating a relay](docs/operator/relay.md).
+
 ## Documentation
 
 - [Quick start](docs/quickstart.md): run a local two-node network and reach a published service.
@@ -30,7 +44,33 @@ systemd and launchd are included in the archive.
 - [Verify a release](docs/verify.md), [Troubleshooting](docs/troubleshooting.md), and [Threat model](docs/threat-model.md).
 - [SDK memory use](docs/resource-usage.md): measured footprint across network sizes.
 
-## License
+## What is where
 
-SDK, CLI, protocol, and language bindings: Apache-2.0. Control server and relay:
-AGPL-3.0. See [NOTICE](NOTICE).
+| Path | What it holds | License |
+|---|---|---|
+| `crates/` | The Rust crates: protocol, node runtime, SDK, C ABI, CLI and daemon | Apache-2.0 |
+| `crates/latchet-server/`, `crates/latchet-relay/` | The control server and the relay | AGPL-3.0-only |
+| `bindings/` | Python, Node.js, Go, Kotlin and Swift SDKs on top of the C ABI | Apache-2.0 |
+| `docs/`, `site/` | Guides, references, the protocol spec and the documentation site | Apache-2.0 |
+| `agent-kit/` | The guide and skill for coding agents | Apache-2.0 |
+| `lab/` | Container network lab with real nodes, relays and servers, plus benchmarks | Apache-2.0; `lab/evil-server/` AGPL-3.0-only |
+| `fuzz/` | Fuzz targets for every parser of network input | Apache-2.0 |
+| `examples/` | Small programs that use the SDK | Apache-2.0 |
+| `packaging/` | Docker, Helm, Kubernetes, systemd and launchd files | Apache-2.0 |
+| `scripts/` | Build, release, check and mirror scripts | Apache-2.0 |
+| `third_party/` | `quinn-proto` from crates.io with our patches | MIT or Apache-2.0 |
+
+The Apache-2.0 crates never depend on the AGPL-3.0 ones; `make check` checks
+that. The license texts are [LICENSE-APACHE](LICENSE-APACHE) and
+[LICENSE-AGPL](LICENSE-AGPL); see also [NOTICE](NOTICE).
+
+[`latchet-go`](https://github.com/latchet-dev/latchet-go) (the Go module
+`latchet.dev/latchet`), [`latchet-docs`](https://github.com/latchet-dev/latchet-docs)
+and [`latchet-skills`](https://github.com/latchet-dev/latchet-skills) are mirrors
+generated from this repository by `scripts/sync-mirrors.sh`.
+
+## Contributing
+
+Run `make check` before you send a change. [CONTRIBUTING.md](CONTRIBUTING.md)
+explains the process, and [AGENTS.md](AGENTS.md) the rules for people and
+coding agents.

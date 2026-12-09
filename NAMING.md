@@ -17,11 +17,11 @@ PyPI and npm ship alongside `v0.1.0`.
 | `PYTHON_PACKAGE` | latchet | Python distribution and import name |
 | `NODE_PACKAGE` | latchet | npm package name |
 | `GITHUB_ORG` | latchet-dev | GitHub organization hosting the public repositories |
-| `REPO_LATCHET` | https://github.com/latchet-dev/latchet | Public Apache-2.0 repository (SDKs, CLI, protocol, agent kit) |
-| `REPO_SERVER` | https://github.com/latchet-dev/latchet-server | Public AGPL-3.0 control server, relay, and lab repository |
-| `REPO_GO` | https://github.com/latchet-dev/latchet-go | Public Go SDK repository |
-| `REPO_DOCS` | https://github.com/latchet-dev/latchet-docs | Public documentation repository |
-| `REPO_SKILLS` | https://github.com/latchet-dev/latchet-skills | Public agent-kit skills repository |
+| `REPO_LATCHET` | https://github.com/latchet-dev/latchet | Where Latchet is developed: SDKs, CLI, protocol, control server and relay, lab, docs, agent kit |
+| `REPO_SERVER` | https://github.com/latchet-dev/latchet-server | Archived; the control server, relay and lab are developed in `REPO_LATCHET` |
+| `REPO_GO` | https://github.com/latchet-dev/latchet-go | Go SDK module, a mirror generated from `REPO_LATCHET` |
+| `REPO_DOCS` | https://github.com/latchet-dev/latchet-docs | Documentation, a mirror generated from `REPO_LATCHET` |
+| `REPO_SKILLS` | https://github.com/latchet-dev/latchet-skills | Agent kit, a mirror generated from `REPO_LATCHET` |
 | `CONTAINER_IMAGE` | ghcr.io/latchet-dev/latchet | Official container image |
 | `SERVER_IMAGE` | ghcr.io/latchet-dev/latchet-server | Control server container image |
 | `RELAY_IMAGE` | ghcr.io/latchet-dev/latchet-relay | Standalone relay container image |

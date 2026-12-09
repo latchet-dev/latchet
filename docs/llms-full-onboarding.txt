@@ -551,7 +551,7 @@ Already have a join key for real hosts? See
 [Install a Latchet node](operator/install.md). To run this local walkthrough in
 one Bash shell, install the `latchet` CLI (see [Install a Latchet node](operator/install.md))
 and `latchet-server` (from
-[`latchet-dev/latchet-server`](https://github.com/latchet-dev/latchet-server)),
+[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet)),
 with Python 3 and `curl` on `PATH`.
 
 ## Quick start

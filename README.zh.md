@@ -4,13 +4,23 @@
 
 Latchet 给应用和 AI agent 提供私有网络。在进程里引入 SDK 或运行本机守护进程，就能加入网络，节点之间端到端加密，密钥交换用抗量子的混合算法（X25519 加 ML-KEM-768）。端口要由目标节点发布，并且策略允许，才能访问。SDK 和守护进程的回环模式都不需要 root、虚拟网卡或公网端口。
 
-SDK 支持 Rust、Python、Node.js、Go、Kotlin 和 Swift；也可以直接用 CLI 发布现有服务，不用改应用代码。控制服务器和中继在单独的 [`latchet-dev/latchet-server`](https://github.com/latchet-dev/latchet-server) 仓库。
+SDK 支持 Rust、Python、Node.js、Go、Kotlin 和 Swift；也可以直接用 CLI 发布现有服务，不用改应用代码。想自己运行网络的话，控制服务器和中继也在这个仓库里。
 
 ## 安装
 
 用[节点安装脚本](docs/operator/install.md)和加入密钥把 Linux、macOS 或 Windows（x64、ARM64）主机接入网络；Docker 和 Kubernetes 用环境变量、Helm chart 和 `ConfigMap` 声明节点配置。
 
 也可以直接下载发行包：先[校验发行包](docs/verify.md)，再解压，把 `bin/latchet`（Windows 上为 `latchet.exe`）加入 `PATH`。
+
+## 自己运行服务器
+
+```sh
+cargo build --release -p latchet-server -p latchet-relay
+latchet-server --data /var/lib/latchet init --advertise net.example.com
+latchet-server --data /var/lib/latchet run
+```
+
+容器镜像是 `ghcr.io/latchet-dev/latchet-server` 和 `ghcr.io/latchet-dev/latchet-relay`，有 amd64、arm64 和 riscv64 三种架构；`packaging/docker/compose.yml` 同时启动这两个。要开放哪些端口、怎么管理，见[运行控制服务器](docs/operator/server.md)和[运行中继](docs/operator/relay.md)（英文）。
 
 ## 文档
 
@@ -22,6 +32,26 @@ SDK 支持 Rust、Python、Node.js、Go、Kotlin 和 Swift；也可以直接用 
 - [校验发行包](docs/verify.md)、[校验审批日志](docs/audit.md)、[排查连接问题](docs/troubleshooting.md)与[威胁模型](docs/threat-model.md)。
 - [各 SDK 内存占用](docs/resource-usage.md)（英文）。
 
-## 许可证
+## 目录与许可证
 
-SDK、CLI、协议和语言绑定采用 Apache-2.0；控制服务器和中继采用 AGPL-3.0。见 [NOTICE](NOTICE)。
+| 路径 | 内容 | 许可证 |
+|---|---|---|
+| `crates/` | Rust crate：协议、节点运行时、SDK、C ABI、CLI 和守护进程 | Apache-2.0 |
+| `crates/latchet-server/`、`crates/latchet-relay/` | 控制服务器和中继 | AGPL-3.0-only |
+| `bindings/` | 基于 C ABI 的 Python、Node.js、Go、Kotlin、Swift SDK | Apache-2.0 |
+| `docs/`、`site/` | 指南、参考、协议规格和文档站 | Apache-2.0 |
+| `agent-kit/` | 给 coding agent 的指南和 skill | Apache-2.0 |
+| `lab/` | 用真实节点、中继和服务器搭的容器网络实验环境，以及基准测试 | Apache-2.0；`lab/evil-server/` 为 AGPL-3.0-only |
+| `fuzz/` | 所有网络输入解析器的模糊测试 | Apache-2.0 |
+| `examples/` | 使用 SDK 的小程序 | Apache-2.0 |
+| `packaging/` | Docker、Helm、Kubernetes、systemd 和 launchd 文件 | Apache-2.0 |
+| `scripts/` | 构建、发布、检查和镜像同步脚本 | Apache-2.0 |
+| `third_party/` | 来自 crates.io 的 `quinn-proto` 加我们的补丁 | MIT 或 Apache-2.0 |
+
+Apache-2.0 的 crate 不依赖 AGPL-3.0 的 crate，`make check` 会检查这一点。许可证全文见 [LICENSE-APACHE](LICENSE-APACHE) 和 [LICENSE-AGPL](LICENSE-AGPL)，另见 [NOTICE](NOTICE)。
+
+[`latchet-go`](https://github.com/latchet-dev/latchet-go)（Go 模块 `latchet.dev/latchet`）、[`latchet-docs`](https://github.com/latchet-dev/latchet-docs) 和 [`latchet-skills`](https://github.com/latchet-dev/latchet-skills) 是由 `scripts/sync-mirrors.sh` 从本仓库生成的镜像。
+
+## 参与开发
+
+提交改动前先跑 `make check`。流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，人和 coding agent 都要遵守的规则见 [AGENTS.md](AGENTS.md)（英文）。
