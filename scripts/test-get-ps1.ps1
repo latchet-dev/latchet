@@ -117,18 +117,21 @@ if ((Test-Path -LiteralPath $daemonLog) -and -not (Test-Path -LiteralPath "$daem
 Limit-LatchetLog $daemonLog
 if (-not (Test-Path -LiteralPath $daemonLog) -and (Get-Item -LiteralPath "$daemonLog.1").Length -gt 1MB) { Write-Output 'PASS a log over 1 MiB moves to daemon.log.1' } else { Write-Output 'FAIL the big log was not rotated'; $failures++ }
 if ($text -match '2>&1 \| ForEach-Object \{\s+Add-Content -LiteralPath \$logFile') { Write-Output 'PASS stderr goes to the log, appended' } else { Write-Output 'FAIL the startup script does not append stderr to the log'; $failures++ }
-# Under `irm | iex` the installer cannot read its own text; it says so instead
-# of copying the person's command line into the administrator window.
-$assertStart = $text.IndexOf('function Assert-LatchetSelfText')
-$assertEnd = $text.IndexOf("`n}`n", $assertStart) + 3
-if ($assertStart -lt 0 -or $assertEnd -le $assertStart) { throw 'get.ps1 no longer has Assert-LatchetSelfText.' }
-. ([scriptblock]::Create($text.Substring($assertStart, $assertEnd - $assertStart)))
-$iexMessage = ''
-try { Assert-LatchetSelfText 'irm https://example.test/windows | iex' } catch { $iexMessage = $_.Exception.Message }
-if ($iexMessage.Contains('through iex') -and $iexMessage.Contains('& ([scriptblock]::Create((irm ') -and $iexMessage -notmatch '\?') { Write-Output 'PASS a partial copy of the installer is refused with the scriptblock form' } else { Write-Output "FAIL iex message: $iexMessage"; $failures++ }
-$whole = $null
-try { Assert-LatchetSelfText $text; $whole = 'accepted' } catch { $whole = $_.Exception.Message }
-if ($whole -eq 'accepted') { Write-Output 'PASS the whole installer text is accepted' } else { Write-Output "FAIL whole text refused: $whole"; $failures++ }
+# The installer's own text comes from the root of the syntax tree, so it is
+# whole under a file, a script block and `irm | iex`.
+$selfStart = $text.IndexOf('function Get-LatchetSelfText')
+$selfEnd = $text.IndexOf("`n}`n", $selfStart) + 3
+if ($selfStart -lt 0 -or $selfEnd -le $selfStart) { throw 'get.ps1 no longer has Get-LatchetSelfText.' }
+$probeText = $text.Substring($selfStart, $selfEnd - $selfStart) + "`nfunction Invoke-LatchetElevated { }`nGet-LatchetSelfText`n"
+$viaBlock = & ([scriptblock]::Create($probeText))
+$viaBlockOk = ($viaBlock -join "`n").Trim() -eq $probeText.Trim()
+Set-Content -LiteralPath (Join-Path $root 'probe.ps1') -Value $probeText -NoNewline
+$viaFile = & (Join-Path $root 'probe.ps1')
+$viaFileOk = ($viaFile -join "`n").Trim() -eq $probeText.Trim()
+$viaIex = $probeText | Invoke-Expression
+$viaIexOk = ($viaIex -join "`n").Trim() -eq $probeText.Trim()
+if ($viaBlockOk -and $viaFileOk -and $viaIexOk) { Write-Output 'PASS the installer reads its whole text under a script block, a file and iex' } else { Write-Output "FAIL self text: block=$viaBlockOk file=$viaFileOk iex=$viaIexOk"; $failures++ }
+if ($text -notmatch 'Assert-LatchetSelfText' -and $text -notmatch 'cannot run through iex') { Write-Output 'PASS iex is not refused' } else { Write-Output 'FAIL iex is still refused'; $failures++ }
 # The error in the daemon's last output is surfaced in its own words.
 $functionStart = $text.IndexOf('function Get-LatchetDaemonError')
 $functionEnd = $text.IndexOf('$script:printed = $false')

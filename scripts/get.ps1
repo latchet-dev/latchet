@@ -29,7 +29,6 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 # The text of this installer, as the person ran it, for the administrator
 # copy of it. It is read here, where $MyInvocation is the script's own.
-$selfText = if ($MyInvocation.MyCommand.ScriptBlock) { $MyInvocation.MyCommand.ScriptBlock.ToString() } else { '' }
 # Show a failure as the plain sentences it carries, as the shell installer
 # does, not as a PowerShell error record. Exit only when run as a file: run
 # from irm, exit would close the person's PowerShell window.
@@ -78,14 +77,15 @@ function ConvertTo-LatchetLiteral {
     "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
 }
 
-# The administrator window needs the whole text of this installer. Under
-# `irm ... | iex` PowerShell hands over the text of the person's command line
-# (or of the script that called iex) instead, so that case stops here.
-function Assert-LatchetSelfText {
-    param([string]$Text)
-    if ($Text -notlike '*function Invoke-LatchetElevated*') {
-        throw 'This installer cannot run through iex. Run & ([scriptblock]::Create((irm @LATCHET_DOWNLOAD_BASE@/windows))) with the same options.'
-    }
+# The whole text of this installer, for the administrator copy. It is read
+# from the root of the syntax tree of a function defined here, so it is the
+# same under a saved file, `& ([scriptblock]::Create(...))` and `irm ... | iex`.
+function Get-LatchetSelfText {
+    $command = Get-Command Invoke-LatchetElevated -CommandType Function -ErrorAction SilentlyContinue
+    if (-not $command -or -not $command.ScriptBlock) { return '' }
+    $node = $command.ScriptBlock.Ast
+    while ($node.Parent) { $node = $node.Parent }
+    $node.Extent.Text
 }
 
 # Runs this installer again in a window with administrator rights and returns
@@ -186,7 +186,7 @@ if (-not $User) {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         if ($global:LatchetElevated) { throw 'The window did not get administrator rights. Run the installer with -User, or sign in as an administrator.' }
-        Assert-LatchetSelfText $selfText
+        $selfText = Get-LatchetSelfText
         Write-Output 'Latchet needs administrator rights. Windows will ask once; choose Yes.'
         $code = Invoke-LatchetElevated -ScriptText $selfText -Bound $PSBoundParameters -JoinKey $Key
         if ($code -eq 0) {
