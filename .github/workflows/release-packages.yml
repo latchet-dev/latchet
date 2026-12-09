@@ -300,9 +300,10 @@ jobs:
           # The commit this job built; the module assembly refuses a library
           # built from any other commit than the one it mirrors.
           echo "latchet-dev/latchet@$GITHUB_SHA" > "$dir/SOURCE"
-      # Release runs only: a dry run produces no attestation.
+      # Release tags only. This job has no approval environment, so a manual
+      # run from any branch must not leave a signed provenance record behind.
       - name: Attest the build provenance of the library
-        if: github.event_name == 'push' || !inputs.dry_run
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: bindings/go/lib/*/liblatchet_ffi.a
@@ -661,19 +662,25 @@ jobs:
           done
       # Build provenance for what was just pushed, stored beside each image in
       # ghcr.io. Only this job attests: it runs after approval, never in a dry run.
+      # Not when the images were rebuilt from an older tag: the attestation
+      # states the commit of this workflow run (main), not the tag the binaries
+      # were built from, and the action has no input to say otherwise.
       - name: Attest the build provenance of the CLI image
+        if: inputs.images_from_tag == ''
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/latchet-dev/latchet
           subject-digest: ${{ steps.push.outputs.latchet-cli }}
           push-to-registry: true
       - name: Attest the build provenance of the server image
+        if: inputs.images_from_tag == ''
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/latchet-dev/latchet-server
           subject-digest: ${{ steps.push.outputs.latchet-server }}
           push-to-registry: true
       - name: Attest the build provenance of the relay image
+        if: inputs.images_from_tag == ''
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/latchet-dev/latchet-relay
