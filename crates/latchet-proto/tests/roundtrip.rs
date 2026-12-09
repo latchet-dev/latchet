@@ -598,6 +598,7 @@ proptest! {
         let events = ReportEventsParams {
             events: vec![ConnectionEvent {
                 peer: NodeId::from_bytes([0x22; 32]),
+                dir: Default::default(),
                 proto: if proto { Proto::Tcp } else { Proto::Udp },
                 port,
                 result: EventResult::Allowed,

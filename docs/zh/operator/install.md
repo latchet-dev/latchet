@@ -1,4 +1,4 @@
-<!-- source-sha256: a8540181a822b2bf43c2aa49220b0723e8994a67b5786130f486c18493d499c3 -->
+<!-- source-sha256: 646845dd25c64a7a04b108b6c1b179e202c7120899e401afa24531c1daebd0ff -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -30,6 +30,7 @@ RISC-V（riscv64）Linux 上，安装脚本要求 glibc 2.34 或更新，也就�
 加 `--local-proxy` 会同时打开本机的 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。它能和其他选项一起用，包括 `--user` 和 `--ephemeral`。装完后运行 `eval "$(latchet local-proxy --env)"`，当前终端就会走这个代理。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
 
 `--name NAME` 设置节点名；`--router` 允许这个节点替其他节点转发流量（子网或出口路由，策略允许的才转发）；`--gateway` 用来在 1024 以下的端口提供公网入口；`--ephemeral` 配合临时加入密钥使用，节点身份只留在内存里。
+用浏览器登录时，`--kind server` 让账号把这个节点记为服务器，而不是电脑。
 
 ## 用加入密钥无人值守安装
 

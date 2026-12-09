@@ -41,6 +41,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use latchet_proto::control::EventDirection;
 use latchet_proto::errors::ErrorCode;
 use latchet_proto::identity::{NodeId, NodeName, Tag};
 use latchet_proto::limits::MAX_UDP_PAYLOAD;
@@ -534,6 +535,8 @@ pub enum ConnectionEventKind {
 pub struct ConnectionEvent {
     /// The peer the decision was about.
     pub peer: NodeKey,
+    /// Which side opened the stream.
+    pub dir: EventDirection,
     /// The protocol of the stream.
     pub proto: Proto,
     /// The port the stream was aimed at.
@@ -2372,10 +2375,27 @@ impl Inner {
         }
     }
 
-    /// Record one access decision for the control client's report.
+    /// Record one access decision on a connection this node opened.
     fn record(&self, peer: &NodeKey, proto: Proto, port: u16, kind: ConnectionEventKind) {
+        self.record_dir(peer, proto, port, kind, EventDirection::Outbound);
+    }
+
+    /// Record one access decision on a connection the peer opened to this node.
+    fn record_inbound(&self, peer: &NodeKey, proto: Proto, port: u16, kind: ConnectionEventKind) {
+        self.record_dir(peer, proto, port, kind, EventDirection::Inbound);
+    }
+
+    fn record_dir(
+        &self,
+        peer: &NodeKey,
+        proto: Proto,
+        port: u16,
+        kind: ConnectionEventKind,
+        dir: EventDirection,
+    ) {
         self.events.emit(ConnectionEvent {
             peer: *peer,
+            dir,
             proto,
             port,
             kind,
@@ -3757,7 +3777,7 @@ impl Inner {
         };
         let peer = *peer_entry.key.as_bytes();
         if !peer_entry.allow_in.allows(Proto::Tcp, port) {
-            self.record(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
+            self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
             answer_status(&mut send, StreamStatus::PolicyDenied).await;
             return;
         }
@@ -3765,7 +3785,7 @@ impl Inner {
             .get(&port)
             .map(|slot| slot.tx.clone());
         let Some(tx) = slot else {
-            self.record(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
+            self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
             answer_status(&mut send, StreamStatus::PortNotPublished).await;
             return;
         };
@@ -3774,7 +3794,7 @@ impl Inner {
         let permit = match tx.try_reserve() {
             Ok(permit) => permit,
             Err(TrySendError::Full(_)) => {
-                self.record(
+                self.record_inbound(
                     &peer,
                     Proto::Tcp,
                     port,
@@ -3784,7 +3804,7 @@ impl Inner {
                 return;
             }
             Err(TrySendError::Closed(_)) => {
-                self.record(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
+                self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
                 answer_status(&mut send, StreamStatus::PortNotPublished).await;
                 return;
             }
@@ -3792,7 +3812,7 @@ impl Inner {
         if !answer_status(&mut send, StreamStatus::Success).await {
             return;
         }
-        self.record(&peer, Proto::Tcp, port, ConnectionEventKind::Allowed);
+        self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Allowed);
         let shared = self.streams.register(
             *peer_entry.key.as_bytes(),
             Proto::Tcp,
@@ -3826,7 +3846,7 @@ impl Inner {
         }
         let peer = *peer_entry.key.as_bytes();
         if !peer_entry.allow_in.allows(Proto::Udp, port) {
-            self.record(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
+            self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
             answer_status(&mut send, StreamStatus::PolicyDenied).await;
             return;
         }
@@ -3834,14 +3854,14 @@ impl Inner {
             .get(&port)
             .map(|slot| slot.tx.clone());
         let Some(tx) = slot else {
-            self.record(&peer, Proto::Udp, port, ConnectionEventKind::NotPublished);
+            self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::NotPublished);
             answer_status(&mut send, StreamStatus::PortNotPublished).await;
             return;
         };
         let permit = match tx.try_reserve() {
             Ok(permit) => permit,
             Err(TrySendError::Full(_)) => {
-                self.record(
+                self.record_inbound(
                     &peer,
                     Proto::Udp,
                     port,
@@ -3851,7 +3871,7 @@ impl Inner {
                 return;
             }
             Err(TrySendError::Closed(_)) => {
-                self.record(&peer, Proto::Udp, port, ConnectionEventKind::NotPublished);
+                self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::NotPublished);
                 answer_status(&mut send, StreamStatus::PortNotPublished).await;
                 return;
             }
@@ -3939,7 +3959,7 @@ impl Inner {
         // Cross-organization authorizations cover only TCP services.
         #[cfg(feature = "cross-org")]
         if proto == Proto::Udp && gate.is_some() {
-            self.record(&peer, proto, port, ConnectionEventKind::Denied);
+            self.record_inbound(&peer, proto, port, ConnectionEventKind::Denied);
             answer_status(&mut send, StreamStatus::PolicyDenied).await;
             return;
         }
@@ -3948,7 +3968,7 @@ impl Inner {
             return;
         }
         let Some(permit) = self.router_limiter.try_acquire(peer_id) else {
-            self.record(&peer, proto, port, ConnectionEventKind::Denied);
+            self.record_inbound(&peer, proto, port, ConnectionEventKind::Denied);
             debug!(peer = %ShortPeer(&peer), port, "a routed request exceeded the per-source limit");
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
@@ -3964,7 +3984,7 @@ impl Inner {
                     cross_org_grant = Some((authorization_id, gate_target));
                 }
                 crate::cross_org::Decision::Deny(reason) => {
-                    self.record(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
+                    self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
                     debug!(
                         peer = %ShortPeer(&peer),
                         target = %target,
@@ -3987,7 +4007,7 @@ impl Inner {
         let plan = match router::decide(&routes, peer_id, Proto::Tcp, port, &target) {
             Ok(plan) => plan,
             Err(reason) => {
-                self.record(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
+                self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
                 debug!(
                     peer = %ShortPeer(&peer),
                     target = %target,
@@ -4005,13 +4025,13 @@ impl Inner {
         {
             Ok(addresses) if !addresses.is_empty() => addresses,
             _ => {
-                self.record(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
+                self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
                 answer_status(&mut send, StreamStatus::PolicyDenied).await;
                 return;
             }
         };
         let Some(stream) = router::connect_any(&addresses).await else {
-            self.record(
+            self.record_inbound(
                 &peer,
                 Proto::Tcp,
                 port,
@@ -4177,7 +4197,7 @@ impl Inner {
         let plan = match router::decide(&routes, peer_id, Proto::Udp, port, &target) {
             Ok(plan) => plan,
             Err(reason) => {
-                self.record(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
+                self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
                 debug!(
                     peer = %ShortPeer(&peer),
                     target = %target,
@@ -4195,7 +4215,7 @@ impl Inner {
         {
             Ok(addresses) if !addresses.is_empty() => addresses,
             _ => {
-                self.record(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
+                self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
                 answer_status(&mut send, StreamStatus::PolicyDenied).await;
                 return;
             }
@@ -5269,6 +5289,7 @@ mod tests {
     fn event(port: u16) -> ConnectionEvent {
         ConnectionEvent {
             peer: [0x11; 32],
+            dir: EventDirection::Outbound,
             proto: Proto::Tcp,
             port,
             kind: ConnectionEventKind::Denied,
