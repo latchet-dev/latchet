@@ -89,7 +89,7 @@ next run after `latchet set` turned the setting off. `latchet set tun on` on a n
 service lacks the permission fails, says so, and the node keeps running as it
 was; run the installer again with `--tun` instead.
 
-On Windows, `-Router` and `-LocalProxy` turn on the same settings.
+On Windows, `-Tun`, `-Router` and `-LocalProxy` turn on the same settings.
 
 ## Ports and forwards after a restart
 
@@ -108,7 +108,7 @@ A node gives the programs on its machine access to the network in one of three w
 
 - **HTTP proxy** (`--local-proxy`): no root and no change to system settings. Programs that use proxy settings, such as browsers, `curl` and `git`, reach private DNS names through `127.0.0.1:7378`; all other traffic goes out directly. See [Use private DNS names from a browser, curl and git](local-proxy.md).
 - **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
-- **TUN** (`--tun`): needs root. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included. Linux and macOS. See [TUN DNS integration](node-networking.md#tun-dns-integration).
+- **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](node-networking.md#tun-dns-integration).
 
 Programs that use the SDK need none of these.
 
@@ -140,6 +140,13 @@ rights, or `-Ephemeral` for a temporary in-memory node. In CI, set
 Pass `-LocalProxy` to also turn on the local HTTP proxy. Afterwards, run
 `latchet local-proxy --env | Invoke-Expression` to point the current PowerShell
 at it; the installer prints the exact command, with the state folder.
+
+Pass `-Tun` to turn on TUN, so every program reaches other nodes by name, for
+example `ping NAME`. TUN needs Administrator rights, so `-Tun` cannot be
+combined with `-User` or `-Ephemeral`. The installer also downloads Wintun, the
+network adapter driver of the WireGuard project, from `www.wintun.net`, checks
+its SHA-256 checksum and its WireGuard LLC signature, and puts `wintun.dll` next
+to `latchet.exe`. See [Windows](node-networking.md#windows).
 
 ## Docker
 

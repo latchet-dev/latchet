@@ -1,5 +1,6 @@
-# Windows build and test. TUN mode, the server and the relay are not part of the
-# Windows support range; the SDK, the CLI and the daemon are.
+# Windows build and test. The server and the relay are not part of the Windows
+# support range; the SDK, the CLI, the daemon and TUN mode are (TUN mode on a
+# real adapter is tested in windows-tun.yml).
 name: windows
 
 on:

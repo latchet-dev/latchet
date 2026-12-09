@@ -1,5 +1,6 @@
-# Check get.ps1: it parses, the local proxy hint follows the saved setting, daemon
-# errors are surfaced, and the output keeps its layout.
+# Check get.ps1: it parses, the local proxy and TUN hints follow the saved
+# settings, the Wintun download is checked, daemon errors are surfaced, and the
+# output keeps its layout.
 # Usage: pwsh -NoProfile -File scripts/test-get-ps1.ps1
 # Needs PowerShell 7 on any platform; no Windows features are used. The
 # blocks under test are cut out of get.ps1 itself, so the test follows the script.
@@ -10,14 +11,14 @@ $errors = $null
 if ($errors) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
 
 $text = Get-Content -LiteralPath $script -Raw
-$start = $text.IndexOf('# Whether the node serves the local proxy after this run')
-$end = $text.IndexOf('# Saves what -Router and -LocalProxy turn on')
+$start = $text.IndexOf('# Whether the node serves the local proxy and runs TUN after this run')
+$end = $text.IndexOf('# Saves what -Tun, -Router and -LocalProxy turn on')
 if ($start -lt 0 -or $end -le $start) { throw 'get.ps1 no longer has the local proxy hint decision this test reads.' }
 $block = $text.Substring($start, $end - $start)
 $wrapper = [scriptblock]::Create(@"
-param([switch]`$LocalProxy, [switch]`$Ephemeral, `$state)
+param([switch]`$LocalProxy, [switch]`$Tun, [switch]`$Ephemeral, [switch]`$User, `$state)
 $block
-`$proxyHint
+"`$proxyHint `$tunOn"
 "@)
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ('get-ps1-test-' + [Guid]::NewGuid().ToString('N'))
@@ -32,10 +33,28 @@ function Case($label, $saved, $arguments, $expected) {
     if ($result -eq $expected) { Write-Output "PASS $label" } else { Write-Output "FAIL $label : $result"; $script:failures++ }
 }
 # The proxy hint follows the setting in force after this run, not the options alone.
-Case 'no setting, no option' $null @{} $false
-Case 'this run turns the proxy on' $null @{ LocalProxy = $true } $true
-Case 'an earlier latchet set turned it on' '{"router":false,"local_proxy":"127.0.0.1:7378"}' @{} $true
-Case 'an ephemeral node reads no saved setting' '{"local_proxy":"127.0.0.1:7378"}' @{ Ephemeral = $true } $false
+Case 'no setting, no option' $null @{} 'False False'
+Case 'this run turns the proxy on' $null @{ LocalProxy = $true } 'True False'
+Case 'an earlier latchet set turned it on' '{"router":false,"local_proxy":"127.0.0.1:7378"}' @{} 'True False'
+Case 'an ephemeral node reads no saved setting' '{"local_proxy":"127.0.0.1:7378","tun":true}' @{ Ephemeral = $true; User = $true } 'False False'
+Case 'this run turns TUN on' $null @{ Tun = $true } 'False True'
+Case 'an earlier latchet set turned TUN on' '{"tun":true}' @{} 'False True'
+Case 'a user install never runs TUN' '{"tun":true}' @{ User = $true } 'False False'
+# The Wintun archive is accepted only with its pinned checksum.
+$wintunStart = $text.IndexOf('$wintunUri = ')
+$wintunEnd = $text.IndexOf('# The message and hint of the error the daemon printed last')
+if ($wintunStart -lt 0 -or $wintunEnd -le $wintunStart) { throw 'get.ps1 no longer has the Wintun check this test reads.' }
+. ([scriptblock]::Create($text.Substring($wintunStart, $wintunEnd - $wintunStart)))
+$fakeZip = Join-Path $root 'wintun.zip'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$fakeSource = Join-Path $root 'wintun-source'
+[void][IO.Directory]::CreateDirectory((Join-Path $fakeSource 'wintun/bin/amd64'))
+Set-Content -LiteralPath (Join-Path $fakeSource 'wintun/bin/amd64/wintun.dll') -Value 'not the real library'
+[IO.Compression.ZipFile]::CreateFromDirectory($fakeSource, $fakeZip)
+$fakeDll = Join-Path $root 'wintun.dll'
+$refused = $false
+try { Expand-LatchetWintun -Zip $fakeZip -Architecture 'amd64' -Destination $fakeDll } catch { $refused = $_.Exception.Message -like '*SHA-256*' }
+if ($refused -and -not (Test-Path -LiteralPath $fakeDll)) { Write-Output 'PASS a Wintun archive with another checksum is refused' } else { Write-Output 'FAIL a Wintun archive with another checksum was accepted'; $failures++ }
 # The error in the daemon's last output is surfaced in its own words.
 $functionStart = $text.IndexOf('function Get-LatchetDaemonError')
 $functionEnd = $text.IndexOf('$script:printed = $false')
@@ -66,7 +85,7 @@ function Layout($label, $expected, [scriptblock]$run) {
     $lines | ForEach-Object { Write-Output "| $_" }
     Write-Output '--------------'
 }
-$registered = $false; $proxyHint = $false; $networkName = ''; $nodeName = ''; $oldVersion = ''; $newVersion = '0.1.0'
+$registered = $false; $proxyHint = $false; $tunOn = $false; $networkName = ''; $nodeName = ''; $oldVersion = ''; $newVersion = '0.1.0'
 $status = [pscustomobject]@{ name = 'laptop'; ip = '100.64.0.7' }
 Layout 'key install, system service' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '', 'The node starts at boot. To stop it:', '',
@@ -87,6 +106,18 @@ Layout 'account login, name taken, local proxy' @(
     Write-LatchetParagraph 'The node runs in the background. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+$proxyHint = $false; $tunOn = $true; $networkName = ''; $nodeName = ''; $oldVersion = ''; $newVersion = '0.1.0'
+Layout 'TUN install' @(
+    'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '',
+    'Reach other nodes by name, for example:', '',
+    '    ping NAME', '',
+    'The node starts at boot. To stop it:', '',
+    '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
+    Write-LatchetResult $status
+    Write-LatchetParagraph 'The node starts at boot. To stop it:'
+    Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
+}
+$tunOn = $false
 $oldVersion = '0.1.0'; $newVersion = '0.1.0'
 $registered = $true; $networkName = ''; $proxyHint = $false
 Layout 'upgrade says nothing about the name' @(

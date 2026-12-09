@@ -183,6 +183,8 @@ impl ExitRules {
         match tool {
             RouteTool::Ip => rules.remove_policy(runner),
             RouteTool::Bsd => rules.remove_recorded(runner),
+            // The daemon refuses --exit-node where there is no exit routing.
+            RouteTool::Netsh => {}
         }
         rules
     }
@@ -197,6 +199,7 @@ impl ExitRules {
                 match self.tool {
                     RouteTool::Ip => self.remove_policy(runner),
                     RouteTool::Bsd => self.remove_split(runner),
+                    RouteTool::Netsh => {}
                 }
                 self.installed = false;
                 info!("the exit node no longer carries this machine's traffic");
@@ -216,6 +219,7 @@ impl ExitRules {
                     self.install_split(transport, runner);
                 }
             }
+            RouteTool::Netsh => {}
         }
     }
 

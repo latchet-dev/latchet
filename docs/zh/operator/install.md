@@ -1,4 +1,4 @@
-<!-- source-sha256: 0ec64707627caf96c386399af32563ca755204c9163c000664a338d4569fc8a3 -->
+<!-- source-sha256: 2a2dd17bcc86fb87a1ab758d461f5aa3c3534413fad9f14ce850aea58e2e254b -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -52,7 +52,7 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 
 TUN 和公网入口还需要服务有相应的权限：建网卡要网络管理权限，公网入口要能监听 1024 以下的端口。设置打开时安装脚本会给这个权限；用 `latchet set` 关掉之后，下次重跑安装就会收回。服务没有这个权限时运行 `latchet set tun on` 会失败并说明原因，节点照常运行；这时改为带 `--tun` 重跑安装。
 
-Windows 上，`-Router` 和 `-LocalProxy` 打开的是同样的设置。
+Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置。
 
 ## 重启后的端口和转发
 
@@ -64,7 +64,7 @@ Windows 上，`-Router` 和 `-LocalProxy` 打开的是同样的设置。
 
 - **HTTP 代理**（`--local-proxy`）：不需要 root，不改系统设置。浏览器、`curl`、`git` 这类支持代理设置的程序，经 `127.0.0.1:7378` 用私有域名访问；其他流量照常直连。见[在浏览器、curl 和 git 里使用私有域名](local-proxy.md)。
 - **端口转发**：不需要 root，不改系统设置。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。
-- **TUN**（`--tun`）：需要 root。节点会添加网卡、路由和 DNS 设置，所有程序都能直接用节点名访问其他节点，包括 `ping` 和 `ssh`。支持 Linux 和 macOS。见 [TUN DNS 集成](node-networking.md#tun-dns-integration)。
+- **TUN**（`--tun`）：需要 root，Windows 上需要管理员权限。节点会添加网卡、路由和 DNS 设置，所有程序都能直接用节点名访问其他节点，包括 `ping` 和 `ssh`，不读代理设置的程序也一样。支持 Linux、macOS 和 Windows。见 [TUN DNS 集成](node-networking.md#tun-dns-integration)。
 
 用 SDK 的程序不需要以上任何一种。
 
@@ -87,6 +87,8 @@ Windows 上，`-Router` 和 `-LocalProxy` 打开的是同样的设置。
 加 `-User` 可以不要管理员权限，装到 `%LOCALAPPDATA%\Latchet`；加 `-Ephemeral` 启动只留在内存里的临时节点。CI 里可以设置 `LATCHET_JOIN`，不写 `-Key`。
 
 加 `-LocalProxy` 会同时打开本机的 HTTP 代理。装完后运行 `latchet local-proxy --env | Invoke-Expression`，当前 PowerShell 就会走这个代理。安装脚本最后会打印带状态目录的完整命令。
+
+加 `-Tun` 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping NAME`。TUN 需要管理员权限，所以 `-Tun` 不能和 `-User`、`-Ephemeral` 一起用。安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
 
 ## Docker
 

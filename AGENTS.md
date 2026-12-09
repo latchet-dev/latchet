@@ -142,5 +142,5 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 
 Run the checks that cover your change before you push, and say in the pull
 request which checks you could not run (for example Windows, a TUN device or
-an iOS simulator). On Windows only the SDKs, the CLI and the daemon are
-supported; the server, the relay and TUN mode are not.
+an iOS simulator). On Windows the SDKs, the CLI, the daemon and TUN mode are
+supported; the server and the relay are not.
