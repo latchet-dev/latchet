@@ -166,6 +166,13 @@ impl ResolvedLink {
 /// Picks the first connection the machine offers, in the fixed order.
 pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<crate::tun::Resolver> {
     use crate::tun::Resolver;
+    if cfg!(windows) {
+        return Some(Resolver::Nrpt(crate::sys::nrpt::NrptRules::new(
+            device,
+            crate::sys::tun::powershell(),
+            runner,
+        )));
+    }
     if cfg!(target_os = "macos") {
         return Some(Resolver::Directory(ResolverDir::new(MACOS_RESOLVER_DIR)));
     }
@@ -666,12 +673,20 @@ fn find_in_path(program: &str, path: Option<std::ffi::OsString>) -> Option<PathB
 }
 
 /// True when the path is a regular file any user may execute.
+#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::metadata(path)
         .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
+}
+
+/// True when the path is a regular file. Windows has no execute bit, and the
+/// tools looked up here exist only on Linux.
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 #[cfg(test)]
@@ -815,6 +830,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn temporary(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "latchet-resolved-{name}-{}-{}",
@@ -832,6 +848,8 @@ mod tests {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
+    // Execute bits exist on Unix only, where these tools live.
+    #[cfg(unix)]
     #[test]
     fn detection_needs_both_the_run_directory_and_the_command() {
         let dir = temporary("detect");
@@ -870,6 +888,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Execute bits exist on Unix only, where these tools live.
+    #[cfg(unix)]
     #[test]
     fn a_path_lookup_finds_an_executable_and_skips_the_rest() {
         let dir = temporary("path");
@@ -1084,6 +1104,8 @@ mod tests {
         );
     }
 
+    // Execute bits exist on Unix only, where these tools live.
+    #[cfg(unix)]
     #[test]
     fn openwrt_dnsmasq_forwards_the_domains_and_cleans_up_after_itself() {
         use std::os::unix::fs::PermissionsExt;

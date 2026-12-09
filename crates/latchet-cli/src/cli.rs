@@ -730,13 +730,6 @@ fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         .with_hint("Start the daemon with --tun --exit-node."));
     }
     let dns_listen = *dns_listen;
-    if tun && !sys::tun_bridge::available() {
-        return Err(ErrorObject::new(
-            ErrorCode::Unsupported,
-            "TUN mode is not available on this platform.",
-        )
-        .with_hint("Start the daemon without --tun, or run TUN mode on Linux or macOS."));
-    }
     if (dns.is_some() || dns_listen.is_some()) && !tun {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -750,6 +743,20 @@ fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
             "--dns-listen needs --dns: it serves the same answerer on one more address.",
         )
         .with_hint("Start the daemon with --tun --dns --dns-listen ADDRESS:PORT."));
+    }
+    if *dns == Some(DnsMode::ResolvConf) && !sys::tun::RESOLVER_FILE {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            "--dns=resolv-conf is not available on this system: it has no resolver file.",
+        )
+        .with_hint("Use --dns, which sends only the network's names to the answerer."));
+    }
+    if dns_listen.is_some() && !sys::tun_bridge::system_stack_available() {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            "--dns-listen is not available on this system: it needs the system-stack mode.",
+        )
+        .with_hint("Start the daemon with --tun --dns and without --dns-listen."));
     }
     if dns_listen.is_some() && tun_userspace {
         return Err(ErrorObject::new(

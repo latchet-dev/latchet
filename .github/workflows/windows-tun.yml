@@ -1,0 +1,280 @@
+# Windows TUN mode on hosted runners, which run as Administrator.
+#
+# device: on x64 and ARM64, the Wintun adapter carries a TCP connection through
+#   the userspace stack (the unit test that needs a real device), with the
+#   wintun.dll the installer would fetch and check.
+# nodes: a local control server under WSL 1 (as in platform-integration), a node
+#   that publishes a web service and a node with --tun --dns. ping, curl and
+#   Resolve-DnsName reach the service by its bare node name; a killed daemon's
+#   leftovers are removed by the next start; after a clean stop no adapter,
+#   route, resolver rule or hosts block is left. Then get.ps1 -Tun installs a
+#   locally served release with wintun.dll, and its scheduled task reaches the
+#   service by name too.
+name: windows-tun
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  device:
+    name: Wintun device (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build the CLI and its tests
+        run: cargo test --locked -p latchet-cli --no-run
+      - name: Fetch wintun.dll the way the installer does
+        shell: pwsh
+        run: |
+          $text = Get-Content -Raw scripts/get.ps1
+          $start = $text.IndexOf('$wintunUri = ')
+          $end = $text.IndexOf('# The message and hint of the error the daemon printed last')
+          . ([scriptblock]::Create($text.Substring($start, $end - $start)))
+          $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'amd64' }
+          Invoke-WebRequest -Uri $wintunUri -OutFile "$env:RUNNER_TEMP\wintun.zip" -UseBasicParsing
+          Expand-LatchetWintun -Zip "$env:RUNNER_TEMP\wintun.zip" -Architecture $arch -Destination target\debug\wintun.dll
+          Copy-Item target\debug\wintun.dll target\debug\deps\wintun.dll
+      - name: A TCP connection through the Wintun adapter
+        shell: pwsh
+        run: |
+          $output = cargo test --locked -p latchet-cli --lib a_real_tun_device_carries_a_tcp_connection -- --nocapture 2>&1 | Out-String
+          Write-Output $output
+          if ($LASTEXITCODE -ne 0) { throw 'the device test failed' }
+          if ($output -match 'skipping the TUN bridge probe') { throw 'the device test did not get a Wintun adapter' }
+          if (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) { throw 'the adapter is left after the test' }
+      - name: Unit tests of the CLI
+        run: cargo test --locked -p latchet-cli
+
+  server-linux:
+    name: Static Linux control server for WSL
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p latchet-server
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: latchet-server-musl-tun
+          path: target/x86_64-unknown-linux-musl/release/latchet-server
+          retention-days: 1
+
+  nodes:
+    name: TUN node reaches a node by its bare name
+    needs: server-linux
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: latchet-server-musl-tun
+          path: ${{ runner.temp }}/server
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Alpine-3.22
+          wsl-version: 1
+
+      - name: Build the CLI
+        run: cargo build --locked -p latchet-cli
+      - name: Fetch wintun.dll the way the installer does
+        shell: pwsh
+        run: |
+          $text = Get-Content -Raw scripts/get.ps1
+          $start = $text.IndexOf('$wintunUri = ')
+          $end = $text.IndexOf('# The message and hint of the error the daemon printed last')
+          . ([scriptblock]::Create($text.Substring($start, $end - $start)))
+          Invoke-WebRequest -Uri $wintunUri -OutFile "$env:RUNNER_TEMP\wintun.zip" -UseBasicParsing
+          Expand-LatchetWintun -Zip "$env:RUNNER_TEMP\wintun.zip" -Architecture amd64 -Destination target\debug\wintun.dll
+
+      - name: ping, curl and Resolve-DnsName by node name, then a clean stop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $latchet = (Resolve-Path target\debug\latchet.exe).Path
+          $D = Join-Path $env:RUNNER_TEMP 'tun'
+          New-Item -ItemType Directory -Force -Path $D | Out-Null
+          $suffix = 'latchet.internal'
+          $comment = 'latchet: managed rule, removed when latchet stops'
+          $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+
+          function Wait-Until([string]$What, [scriptblock]$Check, [int]$Seconds = 60) {
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($timer.Elapsed.TotalSeconds -lt $Seconds) {
+              if (& $Check) { return }
+              Start-Sleep -Milliseconds 500
+            }
+            throw "timed out waiting for: $What"
+          }
+          function Status([string]$Node) {
+            $json = & $latchet status --json --state-dir (Join-Path $D $Node) 2>$null
+            if ($LASTEXITCODE -ne 0) { return $null }
+            return ($json | Out-String | ConvertFrom-Json)
+          }
+          function Start-Node([string]$Node, [string[]]$Extra) {
+            $arguments = @('up', '--state-dir', (Join-Path $D $Node), '--name', $Node) + $Extra
+            $process = Start-Process -FilePath $latchet -ArgumentList $arguments -PassThru -NoNewWindow `
+              -RedirectStandardOutput (Join-Path $D "$Node.log") -RedirectStandardError (Join-Path $D "$Node.err")
+            Wait-Until "$Node to register" { $s = Status $Node; $s -and $s.control.state -eq 'registered' }
+            return $process
+          }
+          function Our-Rules { @(Get-DnsClientNrptRule | Where-Object Comment -eq $comment) }
+          function Hosts-Blocks { @(Select-String -LiteralPath $hosts -SimpleMatch '# latchet: managed host names below').Count }
+          function Dump {
+            Get-ChildItem $D -File | Where-Object Name -match '\.(log|err)$' | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 80 }
+            Get-NetAdapter | Format-Table -AutoSize | Out-String
+            Get-DnsClientNrptRule | Format-List | Out-String
+            Get-Content $hosts
+          }
+
+          try {
+            $server = "/mnt/" + $env:RUNNER_TEMP.Substring(0, 1).ToLower() + ($env:RUNNER_TEMP.Substring(2) -replace '\\', '/') + "/server/latchet-server"
+            wsl.exe -- install -m 0755 $server /usr/local/bin/latchet-server
+            $network = wsl.exe -- /usr/local/bin/latchet-server --json --data /root/latchet-server init --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1
+            $env:LATCHET_JOIN = ($network | Out-String | ConvertFrom-Json).join_token
+            Start-Process -FilePath wsl.exe -ArgumentList '--', '/usr/local/bin/latchet-server', '--data', '/root/latchet-server', 'run' `
+              -NoNewWindow -RedirectStandardOutput (Join-Path $D 'server.log') -RedirectStandardError (Join-Path $D 'server.err') | Out-Null
+
+            Set-Content -LiteralPath (Join-Path $D 'index.html') -Value 'hello from db' -NoNewline
+            Start-Process -FilePath python -ArgumentList '-m', 'http.server', '18080', '--bind', '127.0.0.1', '--directory', $D -NoNewWindow `
+              -RedirectStandardOutput (Join-Path $D 'web.log') -RedirectStandardError (Join-Path $D 'web.err') | Out-Null
+
+            $db = Start-Node 'db' @()
+            & $latchet expose add 18080 --target 127.0.0.1:18080 --state-dir (Join-Path $D 'db')
+            if ($LASTEXITCODE -ne 0) { throw 'expose failed' }
+            $dbIp = (Status 'db').ip
+            Write-Output "db is $dbIp"
+
+            $client = Start-Node 'client' @('--tun', '--dns')
+            Wait-Until 'the resolver rule' { (Our-Rules).Count -eq 1 }
+            Wait-Until 'the route to db' { Get-NetRoute -DestinationPrefix "$dbIp/32" -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue }
+            (Status 'client').tun | ConvertTo-Json -Depth 5
+            Get-NetIPAddress -InterfaceAlias 'latchet0' | Format-Table -AutoSize | Out-String
+            Our-Rules | Format-List | Out-String
+
+            # The full name through the resolver rule, the bare name through the
+            # adapter suffix (both without the hosts file), and the bare name the
+            # way programs see it.
+            $full = Resolve-DnsName "db.$suffix" -Type A -NoHostsFile -DnsOnly
+            $full | Format-Table -AutoSize | Out-String
+            if ($full.IPAddress -notcontains $dbIp) { throw "db.$suffix did not resolve to $dbIp" }
+            $bare = Resolve-DnsName 'db' -Type A -NoHostsFile
+            $bare | Format-Table -AutoSize | Out-String
+            if ($bare.IPAddress -notcontains $dbIp) { throw "db did not resolve to $dbIp through the suffix" }
+            $plain = Resolve-DnsName 'db' -Type A
+            if ($plain.IPAddress -notcontains $dbIp) { throw "db did not resolve to $dbIp" }
+
+            ping.exe -n 2 db
+            if ($LASTEXITCODE -ne 0) { throw 'ping db failed' }
+            $reply = curl.exe -fsS --max-time 20 http://db:18080/
+            if ($LASTEXITCODE -ne 0 -or $reply -ne 'hello from db') { throw "unexpected reply: $reply" }
+            Write-Output "reply through the bare name: $reply"
+
+            # A killed daemon leaves its resolver rule and hosts block; the next
+            # start removes them before it writes its own.
+            Stop-Process -Id $client.Id -Force
+            $client.WaitForExit()
+            Start-Sleep -Seconds 2
+            Write-Output "after the kill: adapter present = $([bool](Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue)), rules = $((Our-Rules).Count), hosts blocks = $(Hosts-Blocks)"
+            if ((Our-Rules).Count -ne 1) { throw 'the killed daemon was expected to leave its rule' }
+            $client = Start-Node 'client' @('--tun', '--dns')
+            Wait-Until 'the resolver rule after the restart' { (Our-Rules).Count -ge 1 }
+            Start-Sleep -Seconds 2
+            if ((Our-Rules).Count -ne 1) { throw "expected one resolver rule after the restart, found $((Our-Rules).Count)" }
+            if ((Hosts-Blocks) -ne 1) { throw "expected one hosts block after the restart, found $(Hosts-Blocks)" }
+            $again = curl.exe -fsS --max-time 20 http://db:18080/
+            if ($again -ne 'hello from db') { throw "unexpected reply after the restart: $again" }
+
+            # A clean stop removes everything.
+            & $latchet down --state-dir (Join-Path $D 'client')
+            if ($LASTEXITCODE -ne 0) { throw 'latchet down failed' }
+            Wait-Until 'the client to exit' { $client.HasExited } 30
+            Wait-Until 'the adapter to go' { -not (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) } 30
+            $routes = @(Get-NetRoute -DestinationPrefix "$dbIp/32" -ErrorAction SilentlyContinue)
+            if ($routes.Count -ne 0) { $routes | Format-Table | Out-String; throw 'a route to db is left' }
+            if ((Our-Rules).Count -ne 0) { throw 'a resolver rule is left' }
+            if ((Hosts-Blocks) -ne 0 -or (Select-String -LiteralPath $hosts -SimpleMatch '# latchet:')) { throw 'the hosts block is left' }
+            Clear-DnsClientCache
+            if (Resolve-DnsName "db.$suffix" -Type A -NoHostsFile -DnsOnly -ErrorAction SilentlyContinue) { throw "db.$suffix still resolves" }
+            Write-Output 'adapter, routes, resolver rule and hosts block are gone'
+
+            # The installer with -Tun: a release archive served from this
+            # machine, signed with a throwaway key as the release is; Wintun
+            # comes from its own site. The scheduled task starts the node with
+            # TUN, and the bare name works through it.
+            $release = Join-Path $env:RUNNER_TEMP 'release'
+            New-Item -ItemType Directory -Force -Path $release | Out-Null
+            $archive = Join-Path $release 'latchet-windows-amd64.zip'
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [IO.Compression.ZipFile]::Open($archive, 'Create')
+            try { [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $latchet, 'latchet.exe') | Out-Null } finally { $zip.Dispose() }
+            $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+            [IO.File]::WriteAllText((Join-Path $release 'SHA256SUMS'), "$hash  latchet-windows-amd64.zip`n")
+            $signKey = Join-Path $env:RUNNER_TEMP 'smoke_key'
+            ssh-keygen -q -t ed25519 -N '' -C smoke -f $signKey
+            if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen could not create the key' }
+            $pub = (Get-Content -LiteralPath "$signKey.pub" -Raw).Trim() -split ' '
+            ssh-keygen -q -Y sign -f $signKey -n latchet-release (Join-Path $release 'SHA256SUMS')
+            if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen could not sign SHA256SUMS' }
+            $installer = Join-Path $env:RUNNER_TEMP 'get.ps1'
+            $template = [IO.File]::ReadAllText((Resolve-Path scripts\get.ps1).Path)
+            [IO.File]::WriteAllText($installer, $template.Replace('@LATCHET_ALLOWED_SIGNERS@', "smoke namespaces=`"latchet-release`" $($pub[0]) $($pub[1])"), (New-Object Text.UTF8Encoding($false)))
+            $web = Start-Process -FilePath python -ArgumentList '-m', 'http.server', '18090', '--bind', '127.0.0.1', '--directory', $release -NoNewWindow -PassThru `
+              -RedirectStandardOutput (Join-Path $D 'release.log') -RedirectStandardError (Join-Path $D 'release.err')
+            Wait-Until 'the release server' { try { Invoke-WebRequest -Uri 'http://127.0.0.1:18090/SHA256SUMS' -UseBasicParsing | Out-Null; $true } catch { $false } } 20
+            $env:LATCHET_DOWNLOAD_BASE = 'http://127.0.0.1:18090'
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Tun -Name laptop
+            if ($LASTEXITCODE -ne 0) { throw 'the installer failed' }
+            $installed = Join-Path $env:ProgramFiles 'Latchet'
+            if (-not (Test-Path -LiteralPath (Join-Path $installed 'wintun.dll'))) { throw 'the installer did not put wintun.dll next to latchet.exe' }
+            $installedExe = Join-Path $installed 'latchet.exe'
+            $installedState = Join-Path $installed 'state'
+            $view = & $installedExe status --json --state-dir $installedState | Out-String | ConvertFrom-Json
+            if (-not $view.settings.tun) { throw 'the installed node does not have TUN on' }
+            Wait-Until 'the installed node to run TUN' { Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue }
+            Wait-Until 'the installed node to reach db by name' { (curl.exe -fsS --max-time 10 http://db:18080/) -eq 'hello from db' }
+            Write-Output 'the installed node reaches db by its bare name'
+            & $installedExe down --state-dir $installedState
+            if ($LASTEXITCODE -ne 0) { throw 'latchet down failed for the installed node' }
+            Unregister-ScheduledTask -TaskName Latchet -Confirm:$false
+            Wait-Until 'the installed node to clean up' { -not (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) -and (Our-Rules).Count -eq 0 } 30
+            Stop-Process -Id $web.Id -Force
+
+            & $latchet down --state-dir (Join-Path $D 'db')
+          } catch {
+            Dump
+            throw
+          } finally {
+            Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            wsl.exe -- pkill latchet-server 2>$null
+          }

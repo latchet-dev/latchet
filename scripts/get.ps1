@@ -3,8 +3,10 @@
 #        Supply the key through LATCHET_JOIN, for example from a CI secret.
 #        Without a key the installer runs "latchet login": it prints a link and a code,
 #        waits until you confirm this machine in the browser, then installs as usual.
-#        Use -Version to select a version, -User to install without admin rights, -Ephemeral for a temporary node, -LocalProxy to serve the local HTTP and SOCKS5 proxy, or -Router to enable routing.
-#        -Router and -LocalProxy turn on settings of the node, which stay until "latchet set" turns them off;
+#        Use -Version to select a version, -User to install without admin rights, -Ephemeral for a temporary node,
+#        -Tun to reach other nodes by name from every program, -LocalProxy to serve the local HTTP and SOCKS5 proxy,
+#        or -Router to enable routing.
+#        -Tun, -Router and -LocalProxy turn on settings of the node, which stay until "latchet set" turns them off;
 #        running the installer again only upgrades.
 [CmdletBinding()]
 param(
@@ -15,7 +17,8 @@ param(
     [switch]$User,
     [switch]$Ephemeral,
     [switch]$Router,
-    [switch]$LocalProxy
+    [switch]$LocalProxy,
+    [switch]$Tun
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,6 +49,8 @@ $arch = switch ($architecture) {
     12 { 'arm64' }
     default { throw 'Latchet for Windows requires an x64 or ARM64 computer.' }
 }
+if ($Tun -and $Ephemeral) { throw 'An ephemeral node does not support -Tun. Drop -Ephemeral or -Tun.' }
+if ($Tun -and $User) { throw 'TUN needs Administrator rights, so -Tun installs for the whole computer. Drop -User, and run the installer from a PowerShell opened as Administrator.' }
 if ($Ephemeral) {
     if (-not $Key) { throw 'Set LATCHET_JOIN or pass -Key to join as a temporary node.' }
     $User = $true
@@ -80,32 +85,71 @@ if ($registered) {
         throw "This machine is already a node.`n`nTo rejoin with a new key, run this first:`n`n    $logout"
     }
 }
-# Whether the node serves the local proxy after this run, for the hint at the
-# end: this run turns it on, or an earlier latchet set did.
+# Whether the node serves the local proxy and runs TUN after this run, for the
+# hint at the end and for wintun.dll: this run turns it on, or an earlier
+# latchet set did.
 $proxyHint = [bool]$LocalProxy
-if (-not $proxyHint -and -not $Ephemeral) {
+$tunOn = [bool]$Tun
+if (-not $Ephemeral) {
     try {
         $saved = Get-Content -LiteralPath (Join-Path $state 'node-config.json') -Raw -ErrorAction Stop | ConvertFrom-Json
-        $proxyHint = [bool]$saved.local_proxy
+        $proxyHint = $proxyHint -or [bool]$saved.local_proxy
+        $tunOn = $tunOn -or [bool]$saved.tun
     } catch { }
 }
+# A node installed with -User cannot run TUN.
+if ($User) { $tunOn = $false }
 # A registered node keeps its name; assigning to the validated -Name parameter
 # would re-run its validation and reject the empty value.
 $nodeName = if ($registered) { '' } else { $Name }
 
-# Saves what -Router and -LocalProxy turn on with latchet set, while the node is
-# stopped; the node reads it at every start. An ephemeral node saves nothing.
+# Saves what -Tun, -Router and -LocalProxy turn on with latchet set, while the
+# node is stopped; the node reads it at every start. An ephemeral node saves nothing.
 function Set-LatchetSettings {
     if ($Ephemeral) { return }
     $settings = @()
     if ($Router) { $settings += 'router' }
     if ($LocalProxy) { $settings += 'local-proxy' }
+    if ($Tun) { $settings += 'tun' }
     foreach ($setting in $settings) {
         $ErrorActionPreference = 'Continue'
         $output = & $exe set $setting on --state-dir $state 2>&1 | Out-String
         $setExit = $LASTEXITCODE
         $ErrorActionPreference = 'Stop'
         if ($setExit -ne 0) { throw ("Latchet could not turn on {0}:{1}{2}" -f $setting, [Environment]::NewLine, $output.Trim()) }
+    }
+}
+
+# TUN mode on Windows needs wintun.dll, the adapter driver of the WireGuard
+# project, next to latchet.exe. Its license allows passing it on with programs
+# that use it through its published interface; it is fetched from its own site
+# and accepted only with this exact checksum and a valid signature of
+# WireGuard LLC.
+$wintunUri = 'https://www.wintun.net/builds/wintun-0.14.1.zip'
+$wintunSha256 = '07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51'
+
+# Checks the downloaded Wintun archive and writes the DLL for this computer's
+# architecture to the destination file.
+function Expand-LatchetWintun {
+    param([string]$Zip, [string]$Architecture, [string]$Destination)
+    if ((Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash -ne $wintunSha256) {
+        throw 'The Wintun download did not match its SHA-256 checksum. Run the installer again.'
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $package = [IO.Compression.ZipFile]::OpenRead($Zip)
+    try {
+        $entry = $package.GetEntry("wintun/bin/$Architecture/wintun.dll")
+        if (-not $entry) { throw "The Wintun download has no wintun.dll for $Architecture." }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $Destination, $true)
+    } finally {
+        $package.Dispose()
+    }
+    if (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $Destination
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )O=WireGuard LLC(,|$)') {
+            Remove-Item -LiteralPath $Destination -Force
+            throw 'wintun.dll is not signed by WireGuard LLC. Run the installer again.'
+        }
     }
 }
 
@@ -144,6 +188,10 @@ function Write-LatchetProxyHint {
     if ($proxyHint) {
         Write-LatchetParagraph 'Point this PowerShell at the local proxy:'
         Write-LatchetCommand ('& "{0}" local-proxy --env --state-dir "{1}" | Invoke-Expression' -f $exe, $state)
+    }
+    if ($tunOn) {
+        Write-LatchetParagraph 'Reach other nodes by name, for example:'
+        Write-LatchetCommand 'ping NAME'
     }
 }
 
@@ -372,6 +420,13 @@ try {
         throw ('latchet.exe could not start on this computer (exit code 0x{0:x8}). Install the latest Windows updates, then run the installer again.' -f $probe.ExitCode)
     }
 
+    $verifiedWintun = Join-Path $download 'wintun.dll'
+    if ($tunOn) {
+        $wintunZip = Join-Path $download 'wintun.zip'
+        Invoke-WebRequest -Uri $wintunUri -OutFile $wintunZip -UseBasicParsing
+        Expand-LatchetWintun -Zip $wintunZip -Architecture $arch -Destination $verifiedWintun
+    }
+
     # The versions, for the result: the one installed now and the one this replaces.
     $versionPattern = '\A\S+ (\S+)'
     $newOutput = "$(& $verifiedExe --version 2>$null)"
@@ -469,6 +524,7 @@ try {
         }
     }
     Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
+    if ($tunOn) { Copy-Item -LiteralPath $verifiedWintun -Destination (Join-Path $installDir 'wintun.dll') -Force }
     Set-LatchetSettings
     [IO.File]::WriteAllText($launcher, $launcherSource)
     $taskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $launcher

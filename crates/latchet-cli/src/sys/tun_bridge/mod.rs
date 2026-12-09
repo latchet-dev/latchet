@@ -2,41 +2,27 @@
 //!
 //! The packet stack and the device layer are platform code; this module is the
 //! small surface the daemon uses, so the rest of the crate neither creates a
-//! device nor knows that TUN mode exists on only some platforms. TUN mode is
-//! not available on Windows; asking for it there is refused instead of being
-//! silently ignored.
+//! device nor knows how TUN mode differs between platforms.
 //!
 //! Two termination modes share this surface: the userspace packet stack and the
 //! system-stack rewrite, where the local kernel terminates TCP. Both are started
-//! through [start]; the daemon only ever holds the returned [Bridge].
+//! through [start]; the daemon only ever holds the returned [Bridge]. A platform
+//! without the system-stack mode runs the userspace stack for both.
 
-#[cfg(unix)]
 pub mod exit;
-#[cfg(unix)]
 mod system;
-#[cfg(unix)]
-mod unix;
-#[cfg(windows)]
-mod windows;
+mod userspace;
 
-#[cfg(unix)]
 pub use system::SystemBridge;
-#[cfg(unix)]
-pub use unix::Bridge as UserspaceBridge;
-#[cfg(windows)]
-pub use windows::Bridge;
+pub use userspace::Bridge as UserspaceBridge;
 
 use std::net::Ipv4Addr;
 
-#[cfg(unix)]
 use crate::daemon::view::TunView;
-#[cfg(any(unix, windows))]
 use latchet_core::node::Node;
-#[cfg(any(unix, windows))]
 use latchet_proto::errors::ErrorObject;
 
 /// A running TUN bridge of either termination mode.
-#[cfg(unix)]
 pub enum Bridge {
     /// The userspace packet stack terminates every connection.
     Userspace(Box<UserspaceBridge>),
@@ -44,7 +30,6 @@ pub enum Bridge {
     System(Box<SystemBridge>),
 }
 
-#[cfg(unix)]
 impl Bridge {
     /// What the status output shows about the bridge.
     pub fn view(&self) -> &TunView {
@@ -102,13 +87,19 @@ pub struct DnsSettings {
     pub local_proxy: Option<std::net::SocketAddrV4>,
 }
 
+/// True when this platform offers the system-stack mode; elsewhere TUN mode
+/// always runs the userspace stack.
+pub fn system_stack_available() -> bool {
+    crate::sys::tun::SYSTEM_STACK
+}
+
 /// Starts the bridge with the requested termination mode.
 ///
 /// `system_stack` selects the rewrite mode and needs the platform's own TCP
-/// stack to terminate the connections; `dns` starts the reserved answerer in
-/// either mode. `exit_mark` is the socket mark of the daemon when the traffic
-/// no other route claims should go through an exit node.
-#[cfg(unix)]
+/// stack to terminate the connections; without it the userspace stack runs.
+/// `dns` starts the reserved answerer in either mode. `exit_mark` is the socket
+/// mark of the daemon when the traffic no other route claims should go through
+/// an exit node.
 pub async fn start(
     node: Node,
     address: Ipv4Addr,
@@ -117,46 +108,13 @@ pub async fn start(
     control_host: Option<String>,
     exit_mark: Option<u32>,
 ) -> Result<Bridge, ErrorObject> {
-    if system_stack {
+    if system_stack && system_stack_available() {
         system::start_system(node, address, dns, control_host, exit_mark)
             .await
             .map(|bridge| Bridge::System(Box::new(bridge)))
     } else {
-        unix::start(node, address, dns, control_host, exit_mark)
+        userspace::start(node, address, dns, control_host, exit_mark)
             .await
             .map(|bridge| Bridge::Userspace(Box::new(bridge)))
-    }
-}
-
-/// Starts the bridge with the requested termination mode.
-#[cfg(windows)]
-pub async fn start(
-    node: Node,
-    address: Ipv4Addr,
-    dns: DnsSettings,
-    system_stack: bool,
-    control_host: Option<String>,
-    exit_mark: Option<u32>,
-) -> Result<Bridge, ErrorObject> {
-    let _ = (control_host, exit_mark);
-    if system_stack {
-        return Err(ErrorObject::new(
-            latchet_proto::errors::ErrorCode::Unsupported,
-            "TUN mode is not available on Windows.",
-        )
-        .with_hint("Start the daemon without --tun, or run TUN mode on Linux or macOS."));
-    }
-    windows::start(node, address, dns).await
-}
-
-/// True when this build can create a TUN device.
-pub fn available() -> bool {
-    #[cfg(unix)]
-    {
-        true
-    }
-    #[cfg(windows)]
-    {
-        false
     }
 }

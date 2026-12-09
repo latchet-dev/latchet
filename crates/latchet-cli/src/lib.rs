@@ -4,11 +4,6 @@
 //! `cfg(unix)` / `cfg(windows)`.
 #![deny(unsafe_code)]
 
-#[cfg(unix)]
-pub mod tun;
-#[cfg(unix)]
-pub mod tun_guard;
-
 pub mod audit;
 pub mod cli;
 pub mod config;
@@ -21,4 +16,6 @@ pub mod local_proxy;
 pub mod login;
 pub mod policy;
 pub mod sys;
+pub mod tun;
 pub mod tun_check;
+pub mod tun_guard;

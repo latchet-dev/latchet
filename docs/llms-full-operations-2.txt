@@ -315,23 +315,39 @@ information and what to do about it.
 
 ## TUN routes
 
-With `--tun`, the device (`latchet0` on Linux, the next free `utun` on macOS)
-gets this node's Latchet IP as a host address (`/32`), and each peer's Latchet
+With `--tun`, the device (`latchet0` on Linux and Windows, the next free `utun`
+on macOS) gets this node's Latchet IP as a host address (`/32`), and each peer's Latchet
 IP gets its own host route through the device. Peers that join or leave add or
 remove their route. No range is routed for the overlay, so the rest of
 `100.64.0.0/10` (or of the range your network uses) keeps the path it had. The only ranges Latchet routes into
 the device by itself are its reserved ones in `100.127.0.0/16` (below). IPv6
 uses the network's own derived `/48`.
 
-Routes for approved route targets are added the same way. On Linux every route
-Latchet adds has metric 1024, so a route the host already has for exactly the
-same destination keeps priority; macOS routes have no metric, so there the
-check below is what keeps it. Latchet does not add a route that would change
-the path of something the host already uses: a peer address the host already
-has a host route or address for, a route target that overlaps a local network
-or route, or any route that holds the default gateway, a name server, the
-control server or a relay. `latchet status` and `latchet doctor` list these as
-skipped.
+Routes for approved route targets are added the same way. On Linux and Windows
+every route Latchet adds has metric 1024, so a route the host already has for
+exactly the same destination keeps priority; macOS routes have no metric, so
+there the check below is what keeps it. On Linux and macOS, Latchet does not
+add a route that would change the path of something the host already uses: a
+peer address the host already has a host route or address for, a route target
+that overlaps a local network or route, or any route that holds the default
+gateway, a name server, the control server or a relay. `latchet status` and
+`latchet doctor` list these as skipped. Windows does not run this check, and
+`latchet doctor` says so.
+
+### Windows
+
+On Windows the device is a [Wintun](https://www.wintun.net) adapter, the
+driver WireGuard uses. TUN mode needs `wintun.dll` in the folder of
+`latchet.exe`; the installer's `-Tun` option puts it there (see
+[Install](operator/install.md#windows)). Latchet loads it from that folder only. Start
+the daemon from a PowerShell opened as Administrator, or let the installer's
+scheduled task run it.
+
+The adapter, its address and its routes exist only while the daemon runs: the
+address and routes are set for the running system only, and Windows removes
+the adapter when the daemon exits, even when it is killed. Windows TUN mode
+always uses the userspace packet stack; `--dns-listen`, `--dns=resolv-conf` and
+`--exit-node` are not available.
 
 To send all other traffic through an exit node, see
 [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).
@@ -408,6 +424,19 @@ Check with `scutil --dns` or `dscacheutil -q host -a name <node>`.
 
 Browsers configured to use their own DNS-over-HTTPS server bypass the system
 resolver and will not see private DNS names unless disabled for those domains.
+
+### Windows resolver integration
+
+The daemon adds one rule to the Windows Name Resolution Policy Table (NRPT)
+that sends the network suffix and every other private domain to the answerer,
+and sets the network suffix as the DNS suffix of the TUN adapter, so Windows
+completes a bare node name such as `db` to `db.<suffix>`. Every other name
+keeps using your normal resolver. The adapter does not register its address in
+DNS. On exit the daemon removes the rule; the suffix goes with the adapter. The
+rule's comment starts with `latchet:`, and a rule a killed daemon left behind
+is removed at the next TUN start. Check with `Get-DnsClientNrptRule` or
+`Resolve-DnsName <node>`. A rule set by Group Policy takes precedence over local
+rules; on such a machine the managed hosts block still names the nodes.
 
 ### Containers on the same host
 

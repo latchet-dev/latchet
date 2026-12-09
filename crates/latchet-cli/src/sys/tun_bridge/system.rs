@@ -7,7 +7,7 @@
 //! ICMP are handled by the engine directly.
 //!
 //! The device and the route table need root, exactly like the userspace TUN
-//! bridge. This module is compiled only on Unix and is not reachable on Windows.
+//! bridge. Windows does not start this mode (see `sys::tun::SYSTEM_STACK`).
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

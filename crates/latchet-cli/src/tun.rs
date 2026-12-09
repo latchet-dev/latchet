@@ -8,9 +8,9 @@
 //!
 //! The daemon creates a bridge only with --tun. Creating and configuring a TUN
 //! device, changing the routing table and writing the hosts file need root
-//! (CAP_NET_ADMIN on Linux), and nothing in this module runs before
-//! `TunBridge::start` is called, so a daemon started without --tun never
-//! touches any of it.
+//! (CAP_NET_ADMIN on Linux, Administrator on Windows), and nothing in this
+//! module runs before `TunBridge::start` is called, so a daemon started without
+//! --tun never touches any of it.
 //!
 //! The overlay subnet is not part of the network map, because it is a server
 //! setting rather than protocol state, and a network may use any private range.
@@ -71,9 +71,7 @@ fn permission_failure(action: &str, error: &io::Error) -> ErrorObject {
         ErrorCode::PermissionDenied,
         format!("Starting TUN mode needs permission to {action}: {error}."),
     )
-    .with_hint(
-        "Run the command as root, or start the daemon without --tun to use the library API instead.",
-    )
+    .with_hint(crate::sys::tun::PERMISSION_HINT)
 }
 
 fn stack_failure(error: latchet_tun::ConfigError) -> ErrorObject {
@@ -387,6 +385,8 @@ impl RoutePlan {
     /// `ip` replaces the route and carries [ROUTE_METRIC]. The BSD tool has no
     /// metric and no replace: a single address becomes a host route and
     /// anything wider a network route, both bound to the device by name.
+    /// `netsh` adds the route for the running system only, so a route never
+    /// outlives a restart, and carries [ROUTE_METRIC] like `ip`.
     pub fn command_for(&self, tool: RouteTool, add: bool) -> (String, Vec<String>) {
         match tool {
             RouteTool::Ip => {
@@ -428,6 +428,25 @@ impl RoutePlan {
                 args.push(self.device.clone());
                 (String::from("route"), args)
             }
+            RouteTool::Netsh => {
+                let mut args = vec![
+                    String::from("interface"),
+                    String::from(if self.network.is_ipv6() {
+                        "ipv6"
+                    } else {
+                        "ipv4"
+                    }),
+                    String::from(if add { "add" } else { "delete" }),
+                    String::from("route"),
+                    format!("prefix={}", self.cidr()),
+                    format!("interface={}", self.device),
+                ];
+                if add {
+                    args.push(format!("metric={ROUTE_METRIC}"));
+                }
+                args.push(String::from("store=active"));
+                (crate::sys::tun::netsh(), args)
+            }
         }
     }
 
@@ -459,6 +478,8 @@ pub enum RouteTool {
     Ip,
     /// The BSD `route` and `ifconfig` (macOS).
     Bsd,
+    /// `netsh` (Windows).
+    Netsh,
 }
 
 /// Makes the installed routes equal to `desired`: removes the ones no longer
@@ -542,6 +563,18 @@ pub fn ipv6_address_command(
                 String::from("inet6"),
                 format!("{address}/{prefix_len}"),
                 String::from("alias"),
+            ],
+        ),
+        RouteTool::Netsh => (
+            crate::sys::tun::netsh(),
+            vec![
+                String::from("interface"),
+                String::from("ipv6"),
+                String::from("add"),
+                String::from("address"),
+                format!("interface={device}"),
+                format!("address={address}/{prefix_len}"),
+                String::from("store=active"),
             ],
         ),
     }
@@ -837,6 +870,8 @@ pub enum Resolver {
     Dnsmasq(crate::sys::resolver::DnsmasqLink),
     /// Per-domain resolver files (macOS).
     Directory(crate::sys::resolver::ResolverDir),
+    /// Name Resolution Policy Table rules (Windows).
+    Nrpt(crate::sys::nrpt::NrptRules),
 }
 
 impl Resolver {
@@ -872,6 +907,7 @@ impl Resolver {
             Resolver::Openresolv(_) => "openresolv",
             Resolver::Dnsmasq(_) => "dnsmasq",
             Resolver::Directory(_) => "resolver files",
+            Resolver::Nrpt(_) => "NRPT",
         }
     }
 
@@ -884,6 +920,7 @@ impl Resolver {
             Resolver::Openresolv(link) => link.write(resolver, domains),
             Resolver::Dnsmasq(link) => link.write(resolver, domains),
             Resolver::Directory(files) => files.write(resolver, domains),
+            Resolver::Nrpt(rules) => rules.write(resolver, domains),
         }
     }
 
@@ -896,6 +933,7 @@ impl Resolver {
             Resolver::Openresolv(link) => link.revert(),
             Resolver::Dnsmasq(link) => link.revert(),
             Resolver::Directory(files) => files.revert(),
+            Resolver::Nrpt(rules) => rules.revert(),
         }
     }
 }
@@ -1058,7 +1096,7 @@ impl TunOptions {
             // addresses and routes to a TUN interface; TCP streams and fragmented
             // UDP datagrams run over smaller QUIC initial MTUs without issue.
             mtu: 1280,
-            hosts_path: PathBuf::from("/etc/hosts"),
+            hosts_path: crate::sys::tun::default_hosts_path(),
             resolv_path: PathBuf::from("/etc/resolv.conf"),
             dns: false,
             dns_resolv_conf: false,
@@ -1115,9 +1153,7 @@ impl TunBridge {
         })
         .map_err(|error| match error.kind() {
             io::ErrorKind::PermissionDenied => permission_failure("create the TUN device", &error),
-            _ => io_failure(format!("The TUN device could not be created: {error}.")).with_hint(
-                "Check that the system provides /dev/net/tun and that TUN support is enabled in the kernel.",
-            ),
+            _ => crate::sys::tun::open_failure(&error),
         })?;
         let name = device.name().to_owned();
         info!(device = %name, "TUN device created");
@@ -2469,6 +2505,46 @@ mod tests {
         assert_eq!(left, ["10.235.0.3/32", "10.235.0.4/32"]);
     }
 
+    /// netsh routes exist for the running system only, carry the metric on
+    /// the add, and the delete names the same prefix and interface.
+    #[test]
+    fn netsh_route_plans_are_for_the_running_system_only() {
+        let plan = RoutePlan::new(Ipv4Addr::new(100, 64, 0, 9), 32, "latchet0").expect("plan");
+        let (program, add) = plan.command_for(RouteTool::Netsh, true);
+        assert!(program.ends_with("netsh.exe"));
+        assert_eq!(
+            add,
+            strings(&[
+                "interface",
+                "ipv4",
+                "add",
+                "route",
+                "prefix=100.64.0.9/32",
+                "interface=latchet0",
+                "metric=1024",
+                "store=active",
+            ])
+        );
+        let (_, delete) = plan.command_for(RouteTool::Netsh, false);
+        assert_eq!(
+            delete,
+            strings(&[
+                "interface",
+                "ipv4",
+                "delete",
+                "route",
+                "prefix=100.64.0.9/32",
+                "interface=latchet0",
+                "store=active",
+            ])
+        );
+        let v6 = RoutePlan::new_v6("fd81:a0f3:8d5a:1::".parse().expect("v6"), 64, "latchet0")
+            .expect("plan");
+        let (_, add6) = v6.command_for(RouteTool::Netsh, true);
+        assert_eq!(add6[1], "ipv6");
+        assert_eq!(add6[4], "prefix=fd81:a0f3:8d5a:1::/64");
+    }
+
     /// macOS has no metric and no replace: a peer is a host route and a range
     /// a network route, both bound to the utun device, and the delete names
     /// the same route as the add.
@@ -3111,7 +3187,7 @@ mod tests {
         let options = TunOptions::new(LOCAL_APP, Ipv4Addr::new(100, 64, 0, 0), 10);
         assert_eq!(options.device_name, "latchet0");
         assert_eq!(options.mtu, 1280);
-        assert_eq!(options.hosts_path, PathBuf::from("/etc/hosts"));
+        assert_eq!(options.hosts_path, crate::sys::tun::default_hosts_path());
     }
 
     /// The whole bridge over a real TUN device: the kernel routes overlay
@@ -3154,6 +3230,11 @@ mod tests {
                 }
             };
             eprintln!("TUN bridge probe using interface {}", bridge.device_name());
+            // The peer gets its host route, as the daemon gives every peer one;
+            // the device itself only has a host address.
+            bridge
+                .update_routes(&[(REMOTE_IP, 32)])
+                .expect("peer route");
             bridge
                 .update_hosts(&[(IpAddr::V4(LOCAL_APP), String::from("self.latchet.internal"))])
                 .expect("hosts block");

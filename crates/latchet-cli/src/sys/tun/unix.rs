@@ -1,18 +1,18 @@
-//! TUN device adapter for the device independent packet stack.
+//! The Unix TUN device: `/dev/net/tun` on Linux, `utun` on macOS.
 //!
-//! This is the only place that talks to a TUN device. It creates the device
-//! with this node's overlay address as a host address, and exposes it as
-//! a stream of whole IP packets for the platform independent stack in the
-//! tun crate. Managed hosts files and route teardown belong to the daemon
-//! lifecycle, not to this adapter.
+//! Managed hosts files and route teardown belong to the daemon lifecycle, not
+//! to this adapter.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tun::Tun;
+
+use latchet_proto::errors::{ErrorCode, ErrorObject};
 
 use crate::tun::RouteTool;
 
@@ -22,6 +22,34 @@ pub const ROUTE_TOOL: RouteTool = RouteTool::Bsd;
 /// The route tool of this host.
 #[cfg(not(target_os = "macos"))]
 pub const ROUTE_TOOL: RouteTool = RouteTool::Ip;
+
+/// The hosts file whose managed block names the peers.
+pub fn default_hosts_path() -> PathBuf {
+    PathBuf::from("/etc/hosts")
+}
+
+/// The resolver file `--dns=resolv-conf` edits exists here.
+pub const RESOLVER_FILE: bool = true;
+
+/// What to do when an action of TUN mode was refused for lack of permission.
+pub const PERMISSION_HINT: &str =
+    "Run the command as root, or start the daemon without --tun to use the library API instead.";
+
+/// True when the local kernel can terminate the TCP flows of the device
+/// (the system-stack mode).
+pub const SYSTEM_STACK: bool = true;
+
+/// The error for a device that could not be created for another reason than
+/// permission.
+pub fn open_failure(error: &io::Error) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::IoError,
+        format!("The TUN device could not be created: {error}."),
+    )
+    .with_hint(
+        "Check that the system provides /dev/net/tun and that TUN support is enabled in the kernel.",
+    )
+}
 
 /// The name to ask the kernel for.
 ///
@@ -127,6 +155,14 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use crate::tun::ResolvBlock;
+
+    #[test]
+    fn the_hosts_file_is_the_system_one() {
+        assert_eq!(
+            super::default_hosts_path(),
+            std::path::PathBuf::from("/etc/hosts")
+        );
+    }
 
     /// systemd-resolved owns /etc/resolv.conf through a symlink; managing the
     /// block must write through the link and leave it a link, or the machine

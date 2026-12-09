@@ -1132,10 +1132,11 @@ Use `--gateway` to serve assigned public ingress entries, or `--ephemeral` to
 keep the node key in memory.
 
 `up` runs in the foreground (run it under systemd, launchd, or a process
-manager). Non-TUN mode needs no root; `--tun` requires root (Linux and macOS
-only). Pass `--dns` with `--tun` to answer private DNS names (`--dns=resolv-conf`
-where split DNS is unavailable, `--dns-listen ADDRESS:PORT` for containers on
-the host), `--tun-userspace` for the userspace packet stack, and
+manager). Non-TUN mode needs no root; `--tun` requires root on Linux and macOS
+and an Administrator PowerShell on Windows. Pass `--dns` with `--tun` to answer
+private DNS names (`--dns=resolv-conf` where split DNS is unavailable,
+`--dns-listen ADDRESS:PORT` for containers on the host; neither on Windows),
+`--tun-userspace` for the userspace packet stack (always used on Windows), and
 `--exit-node` (Linux and macOS) to send the traffic no more specific route claims
 through an approved exit route (see
 [TUN, DNS and declarative node config](operator/node-networking.md) and

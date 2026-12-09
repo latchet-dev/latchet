@@ -40,16 +40,29 @@ ring = { workspace = true }
 base64 = { workspace = true }
 webpki-roots = { workspace = true }
 
-# TUN mode is Unix only: Windows cross builds must not pull the device crate in.
-[target.'cfg(unix)'.dependencies]
+# The packet stack of TUN mode, on every platform that has a device layer.
 latchet-tun = { version = "0.1.1", path = "../latchet-tun" }
+
+# The Unix TUN device. Windows uses Wintun through its own small binding.
+[target.'cfg(unix)'.dependencies]
 tokio-tun = { workspace = true }
 
-# The TUN bridge unit tests build IPv4 packets with the same wire types the
-# stack uses. Unix only, like TUN mode itself, so Windows never builds it.
-[target.'cfg(unix)'.dev-dependencies]
-smoltcp = { workspace = true }
+# The Wintun binding loads wintun.dll and waits on its events, and reads the
+# interface index and alias of the adapter. windows-sys is already in the tree
+# through latchet-core and tokio.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
+# The TUN bridge unit tests build IPv4 packets with the same wire types the
+# stack uses.
+smoltcp = { workspace = true }
 # Used by the Kubernetes Secret store unit tests to stand up an in-process TLS mock API server.
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }

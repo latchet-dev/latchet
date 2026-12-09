@@ -1,4 +1,4 @@
-//! The Unix TUN bridge: device, route, hosts block and the flow pump.
+//! The userspace TUN bridge: device, route, hosts block and the flow pump.
 //!
 //! The bridge owns the device and the cleanup. This adapter only connects it to
 //! the node: it answers TCP and UDP flows with ordinary peer sessions, through a

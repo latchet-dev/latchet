@@ -770,8 +770,8 @@ pub fn doctor_snapshot(
     }
 }
 
-/// What TUN mode would find on this host. Only Unix hosts can be inspected.
-#[cfg(unix)]
+/// What TUN mode would find on this host; a host that cannot be inspected
+/// reports the check as not made.
 fn host_tun_check(node: &Node, state_dir: &Path) -> Option<TunChecks> {
     use latchet_tun::mapping::{FLOW_IDENTITY_CIDR, HOST_MAPPING_CIDR};
 
@@ -783,11 +783,6 @@ fn host_tun_check(node: &Node, state_dir: &Path) -> Option<TunChecks> {
             (String::from("flow identity range"), FLOW_IDENTITY_CIDR),
         ],
     ))
-}
-
-#[cfg(not(unix))]
-fn host_tun_check(_node: &Node, _state_dir: &Path) -> Option<TunChecks> {
-    None
 }
 
 /// The control plane host this state directory registered with.
