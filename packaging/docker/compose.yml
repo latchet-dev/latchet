@@ -53,6 +53,7 @@ services:
     image: ghcr.io/latchet-dev/latchet:0.1.2
     container_name: latchet-package-cli
     profiles: ["tun"]
+    restart: unless-stopped
     cap_add: [NET_ADMIN]
     devices: ["/dev/net/tun"]
     command: ["--state-dir", "/var/lib/latchet", "up", "--tun"]
