@@ -125,7 +125,7 @@ if ($assertStart -lt 0 -or $assertEnd -le $assertStart) { throw 'get.ps1 no long
 . ([scriptblock]::Create($text.Substring($assertStart, $assertEnd - $assertStart)))
 $iexMessage = ''
 try { Assert-LatchetSelfText 'irm https://example.test/windows | iex' } catch { $iexMessage = $_.Exception.Message }
-if ($iexMessage.Contains('started with iex') -and $iexMessage.Contains('& ([scriptblock]::Create((irm ') -and $iexMessage -notmatch '\?') { Write-Output 'PASS a partial copy of the installer is refused with the scriptblock form' } else { Write-Output "FAIL iex message: $iexMessage"; $failures++ }
+if ($iexMessage.Contains('through iex') -and $iexMessage.Contains('& ([scriptblock]::Create((irm ') -and $iexMessage -notmatch '\?') { Write-Output 'PASS a partial copy of the installer is refused with the scriptblock form' } else { Write-Output "FAIL iex message: $iexMessage"; $failures++ }
 $whole = $null
 try { Assert-LatchetSelfText $text; $whole = 'accepted' } catch { $whole = $_.Exception.Message }
 if ($whole -eq 'accepted') { Write-Output 'PASS the whole installer text is accepted' } else { Write-Output "FAIL whole text refused: $whole"; $failures++ }

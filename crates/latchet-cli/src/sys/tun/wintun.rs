@@ -47,7 +47,7 @@ type GetRunningDriverVersionFn = unsafe extern "system" fn() -> u32;
 /// The adapter has one fixed GUID and the resolver rules one fixed comment, so
 /// a second TUN daemon could only fail to create its adapter, after it had
 /// removed the rules of the first. A named mutex that this process never
-/// closes makes the second one stop before it touches anything. Access denied
+/// closes makes a second instance exit before it touches anything. Access denied
 /// means the owner runs as another account, which is also another instance.
 pub fn lock_instance() -> io::Result<()> {
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
