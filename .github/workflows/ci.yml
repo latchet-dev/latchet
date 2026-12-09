@@ -162,14 +162,64 @@ jobs:
             }
             $port = (Get-Content -LiteralPath $portFile -Raw).Trim()
             $env:LATCHET_DOWNLOAD_BASE = "http://127.0.0.1:$port"
-            & $installer -User
+            # Windows has no latchet-server, so this smoke test verifies the installer
+            # up to the point where it joins a network; the complete join is covered by
+            # the Linux and macOS integration jobs. With a well-formed key whose
+            # discovery domain does not resolve, the right behaviour is: verify the
+            # signature and the checksum, unpack, install and start the binary, then
+            # fail with exactly one error, the discovery one.
+            $expectedCode = 'discovery_unreachable'
+            $fakeKey = 'latchet1_aebagbafaydqqcikbmga2dqpca.lropxugvofkmpwcqqufmu5pmde.join.invalid'
             $installedExe = Join-Path $installDir 'latchet.exe'
+            function Invoke-Installer {
+              $env:LATCHET_JOIN = $fakeKey
+              try {
+                $text = (& pwsh -NoProfile -ExecutionPolicy Bypass -File $installer -User 2>&1 | Out-String)
+              } finally {
+                Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
+              }
+              [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = $text }
+            }
+            $workflowErrorPattern = 'signature|verification keys|verified SHA-256 only|checksum|download|archive|could not start'
+
+            # Control: a damaged signature must stop the installer before it installs
+            # anything. This is what proves the signature check really runs.
+            $sigFile = Join-Path $staging 'SHA256SUMS.sig'
+            $goodSig = [IO.File]::ReadAllBytes($sigFile)
+            [IO.File]::WriteAllText($sigFile, "-----BEGIN SSH SIGNATURE-----`nAAAA`n-----END SSH SIGNATURE-----`n")
+            $damaged = Invoke-Installer
+            [IO.File]::WriteAllBytes($sigFile, $goodSig)
+            if ($damaged.ExitCode -eq 0 -or $damaged.Text -notmatch 'The release signature did not verify') {
+              throw "A damaged signature was not rejected (exit $($damaged.ExitCode)): $($damaged.Text)"
+            }
+            if (Test-Path -LiteralPath $installedExe) { throw 'The installer installed a binary whose signature did not verify.' }
+
+            # The real run.
+            $run = Invoke-Installer
+            Write-Output $run.Text
+            if ($run.ExitCode -eq 0) { throw 'The installer reported success with no server to join.' }
+            if ($run.Text -match $workflowErrorPattern) { throw 'The installer failed in the verify, download, unpack or start stage.' }
+            $daemonLog = Join-Path $installDir 'daemon.log'
+            $entry = $null
+            foreach ($line in (Get-Content -LiteralPath $daemonLog)) {
+              try { $candidate = $line | ConvertFrom-Json } catch { continue }
+              if ($candidate.code) { $entry = $candidate }
+            }
+            if (-not $entry -or $entry.code -ne $expectedCode) { throw "Expected the daemon to fail with $expectedCode, got: $($entry.code)" }
+            # Every non-blank output line must come from that one error.
+            $allowed = @($entry.message, $entry.hint) | Where-Object { $_ } | ForEach-Object { $_.Trim() }
+            $stray = @($run.Text -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and ($allowed -notcontains $_) })
+            if ($stray.Count -ne 0) { throw "Unexpected installer output besides the join error: $($stray -join ' | ')" }
+            if ($allowed.Count -eq 0 -or -not ($run.Text.Contains($allowed[0]))) { throw 'The join error did not reach the installer output.' }
+
             if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
               throw "Expected installed binary at $installedExe"
             }
             $reported = ((& $installedExe --version | Out-String).Trim())
-            if ($LASTEXITCODE -ne 0 -or $reported -notmatch '^latchet \d+\.\d+\.\d+ \([^)]+\)') {
-              throw "Unexpected latchet.exe --version output: $reported"
+            $built = ((& 'target\aarch64-pc-windows-msvc\release\latchet.exe' --version | Out-String).Trim())
+            $workspaceVersion = [regex]::Match((Get-Content -Raw Cargo.toml), '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"').Groups[1].Value
+            if ($reported -ne $built -or $reported -notmatch ('^latchet ' + [regex]::Escape($workspaceVersion) + ' \([^)]+\)')) {
+              throw "Installed version '$reported' does not match this build '$built' (workspace $workspaceVersion)"
             }
             Write-Output "Verified installed binary: $reported"
           } finally {
