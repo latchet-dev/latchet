@@ -469,11 +469,26 @@ $state = Join-Path $PSScriptRoot 'state'
 $joinFile = Join-Path $PSScriptRoot 'join.env'
 $logFile = Join-Path $PSScriptRoot 'daemon.log'
 $firstStartFile = Join-Path $PSScriptRoot 'first-start'
-# Keeps daemon.log under 1 MiB by moving the full file to daemon.log.1.
-function Limit-LatchetLog {
+# The log stays open for appending, with every line flushed, so the installer
+# can read it while the node runs.
+function Open-LatchetLog {
     param([string]$Path)
+    $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+    $writer = New-Object IO.StreamWriter($stream, (New-Object Text.UTF8Encoding($false)))
+    $writer.AutoFlush = $true
+    $writer
+}
+# Keeps daemon.log under 1 MiB: closes the log, moves the full file to
+# daemon.log.1 and opens a new one. Returns the writer to use from then on.
+function Limit-LatchetLog {
+    param([string]$Path, $Writer)
     $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
-    if ($item -and $item.Length -gt 1MB) { Move-Item -LiteralPath $Path -Destination "$Path.1" -Force }
+    if ($item -and $item.Length -gt 1MB) {
+        if ($Writer) { $Writer.Dispose() }
+        Move-Item -LiteralPath $Path -Destination "$Path.1" -Force
+        return (Open-LatchetLog $Path)
+    }
+    $Writer
 }
 # How long to wait before the next start: twice the last wait while the node
 # keeps failing fast, at most 60 seconds, and back to 2 once it ran for a minute.
@@ -509,14 +524,16 @@ switch ($Operation) {
                 if ($join.name) { $arguments += @('--name', $join.name) }
             }
             $ErrorActionPreference = 'Continue'
-            Limit-LatchetLog $logFile
+            $writer = Limit-LatchetLog $logFile $null
+            if (-not $writer) { $writer = Open-LatchetLog $logFile }
             $ran = [Diagnostics.Stopwatch]::StartNew()
             $lines = 0
             & $exe @arguments 2>&1 | ForEach-Object {
-                Add-Content -LiteralPath $logFile -Value ([string]$_)
-                if (++$lines % 100 -eq 0) { Limit-LatchetLog $logFile }
+                $writer.WriteLine([string]$_)
+                if (++$lines % 100 -eq 0) { $writer = Limit-LatchetLog $logFile $writer }
             }
             $code = $LASTEXITCODE
+            $writer.Dispose()
             Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
             if ($code -eq 0 -or $code -eq 78 -or ($first -and $ran.Elapsed.TotalSeconds -lt 10)) { exit $code }
             $first = $false
