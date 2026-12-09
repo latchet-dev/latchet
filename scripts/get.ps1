@@ -84,7 +84,7 @@ function ConvertTo-LatchetLiteral {
 function Assert-LatchetSelfText {
     param([string]$Text)
     if ($Text -notlike '*function Invoke-LatchetElevated*') {
-        throw 'This installer was started with iex, which gives it no copy of itself for the administrator window. Run & ([scriptblock]::Create((irm @LATCHET_DOWNLOAD_BASE@/windows))) instead, with the same options.'
+        throw 'This installer cannot run through iex. Run & ([scriptblock]::Create((irm @LATCHET_DOWNLOAD_BASE@/windows))) with the same options.'
     }
 }
 
