@@ -1,4 +1,6 @@
-# Public CI for the Apache-2.0 repository: full check gate plus Python, Node.js, and Go bindings.
+# The gate every push and pull request must pass: make check (license split,
+# public-content lint and secret scan, docs site, formatting, clippy, dependency
+# policy, tests, Windows cross-build) plus the Python, Node.js and Go bindings.
 name: ci
 
 on:

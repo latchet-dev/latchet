@@ -1,0 +1,139 @@
+# The Kotlin SDK's memory on an arm64 Android emulator, read the way Android
+# counts it (dumpsys meminfo PSS and the process RSS), against a real control
+# plane, relay and Rust echo node on the self-hosted Apple Silicon Mac. The
+# emulator reaches them through the Mac's LAN address. The numbers go to the log
+# and the job summary.
+#
+# Everything a job installs or builds stays under the runner directory (see
+# scripts/android-toolchain.sh); the emulator and its virtual device are removed
+# at the end of the job, also when it fails.
+# The jobs run on a self-hosted Mac. A public repository must not let a pull
+# request run code there, so this workflow only starts by hand and every job
+# waits for approval in the self-hosted-mac environment.
+name: Android memory
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Which Android emulator suite to run
+        type: choice
+        required: false
+        default: memory
+        options:
+          - memory
+          - lifecycle
+          - all
+      window_seconds:
+        description: Idle power measurement window in seconds for lifecycle
+        type: string
+        required: false
+        default: "600"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ANDROID_ADB_SERVER_PORT: "5038"
+  EMULATOR_PORT: "5570"
+  ANDROID_SERIAL: emulator-5570
+
+jobs:
+  memory:
+    name: Memory in an arm64 Android emulator
+    runs-on: [self-hosted, latchet-mac]
+    environment: self-hosted-mac
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the toolchain and the Android SDK
+        env:
+          LATCHET_ACCEPT_ANDROID_LICENSES: "yes"
+        run: scripts/android-toolchain.sh
+      - name: Build the native libraries
+        run: bindings/kotlin/build.sh --android
+      - name: Build the instrumented test APK
+        working-directory: bindings/kotlin
+        run: gradle --no-daemon --console=plain :android:assembleDebugAndroidTest
+      - name: Start the control plane, relay and Rust echo node
+        env:
+          LATCHET_NETWORK_LAN: "1"
+          LATCHET_NETWORK_PROXY: ${{ (inputs.suite == 'lifecycle' || inputs.suite == 'all') && '1' || '0' }}
+        run: scripts/apple-network.sh start "$RUNNER_TEMP/network"
+      - name: Boot the emulator
+        run: |
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd" ANDROID_EMULATOR_HOME="$RUNNER_TEMP/emu"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_EMULATOR_HOME=$ANDROID_EMULATOR_HOME" >> "$GITHUB_ENV"
+          mkdir -p "$ANDROID_AVD_HOME" "$ANDROID_EMULATOR_HOME"
+          echo no | avdmanager create avd --force -n "latchet-mem-$GITHUB_RUN_ID" \
+            -k "system-images;android-34;default;arm64-v8a" -d pixel_5
+          echo "AVD_NAME=latchet-mem-$GITHUB_RUN_ID" >> "$GITHUB_ENV"
+          nohup emulator -avd "latchet-mem-$GITHUB_RUN_ID" -port "$EMULATOR_PORT" \
+            -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics \
+            -gpu swiftshader_indirect -accel on -memory 2048 -cores 2 -netdelay none -netspeed full \
+            > "$RUNNER_TEMP/emulator.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/emulator.pid"
+          start=$SECONDS
+          while [ $((SECONDS - start)) -lt 900 ]; do
+            kill -0 "$(cat "$RUNNER_TEMP/emulator.pid")" 2>/dev/null || { echo "the emulator stopped"; tail -30 "$RUNNER_TEMP/emulator.log"; exit 1; }
+            [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && { echo "booted after $((SECONDS - start)) s"; exit 0; }
+            sleep 5
+          done
+          echo "the emulator did not finish booting"; tail -30 "$RUNNER_TEMP/emulator.log"; exit 1
+      - name: Install instrumented test APK
+        run: |
+          apk="$(ls bindings/kotlin/android/build/outputs/apk/androidTest/debug/*.apk | head -1)"
+          adb install -r -t "$apk"
+      - name: Measure (memory)
+        if: ${{ inputs.suite == 'memory' || inputs.suite == 'all' }}
+        run: |
+          abi="$(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
+          output="$(adb shell am instrument -w -r -e class dev.latchet.AndroidMemoryTest -e memory 1 \
+            -e joinKey "$LATCHET_JOIN" -e echoTarget "$LATCHET_ECHO_TARGET" -e echoPort "$LATCHET_ECHO_PORT" \
+            dev.latchet.test/androidx.test.runner.AndroidJUnitRunner 2>&1)" || true
+          output="${output//$LATCHET_JOIN/<token>}"
+          printf '%s\n' "$output" | tr -d '\r' | grep -v '^INSTRUMENTATION_STATUS: \(stream\|current\|id\|numtests\|class\|test\)=' || true
+          lines="$(printf '%s\n' "$output" | tr -d '\r' | sed -n 's/^INSTRUMENTATION_STATUS: memory=//p')"
+          {
+            echo "### Android emulator ($abi)"
+            echo '```'
+            echo "abi=$abi"
+            printf '%s\n' "$lines"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "abi=$abi"
+          printf '%s\n' "$lines"
+          printf '%s' "$output" | grep -q 'OK (1 test)'
+      - name: Measure (power modes and network recovery)
+        if: ${{ inputs.suite == 'lifecycle' || inputs.suite == 'all' }}
+        run: |
+          set -o pipefail
+          bindings/kotlin/lab/android-dev-suite.sh "${{ inputs.window_seconds }}" 2>&1 | tee "$RUNNER_TEMP/android-lifecycle.log"
+          {
+            echo "### Android emulator power and recovery"
+            echo '```'
+            grep -hE 'power=|=== |abi|Mobile|Wi-Fi' "$RUNNER_TEMP/android-lifecycle.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Network logs on failure
+        if: failure()
+        run: tail -n 40 "$RUNNER_TEMP"/network/server.log "$RUNNER_TEMP"/network/node.log "$RUNNER_TEMP"/network/proxy.log || true
+      - name: Stop the network
+        if: always()
+        run: scripts/apple-network.sh stop "$RUNNER_TEMP/network"
+      - name: Remove the emulator and its virtual device
+        if: always()
+        run: |
+          adb emu kill 2>/dev/null || true
+          if [ -f "$RUNNER_TEMP/emulator.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/emulator.pid")" 2>/dev/null || true
+          fi
+          sleep 3
+          adb kill-server 2>/dev/null || true
+          [ -z "${AVD_NAME:-}" ] || avdmanager delete avd -n "$AVD_NAME" || true
+          rm -rf "$RUNNER_TEMP/avd" "$RUNNER_TEMP/emu"

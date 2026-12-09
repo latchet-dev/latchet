@@ -355,23 +355,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "latchet-control"
-version = "0.1.1"
-dependencies = [
- "hex",
- "latchet-core",
- "latchet-policy",
- "latchet-proto",
- "rustls",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tracing",
-]
-
-[[package]]
 name = "latchet-core"
 version = "0.1.1"
 dependencies = [
@@ -413,14 +396,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "latchet-policy"
-version = "0.1.1"
-dependencies = [
- "latchet-proto",
- "serde",
-]
-
-[[package]]
 name = "latchet-proto"
 version = "0.1.1"
 dependencies = [
@@ -441,57 +416,12 @@ dependencies = [
  "latchet-core",
  "latchet-ffi",
  "latchet-proto",
- "latchet-server",
  "latchet-tun",
  "libfuzzer-sys",
  "quinn-proto",
  "rustls-pki-types",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "latchet-relay"
-version = "0.1.1"
-dependencies = [
- "clap",
- "hex",
- "latchet-core",
- "latchet-proto",
- "latchet-sys",
- "ring",
- "rustls",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "latchet-server"
-version = "0.1.1"
-dependencies = [
- "clap",
- "hex",
- "latchet-audit",
- "latchet-control",
- "latchet-core",
- "latchet-policy",
- "latchet-proto",
- "latchet-relay",
- "ring",
- "rustls",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]

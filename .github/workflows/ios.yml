@@ -1,0 +1,246 @@
+# Apple platforms on the self-hosted Mac: the iOS cross-builds, the XCFramework,
+# and the Swift tests on macOS and in the iOS simulator against a real control
+# plane, relay and Rust echo node running on this Mac's loopback.
+#
+# Everything a job installs or builds stays under the runner directory (see
+# scripts/apple-toolchain.sh); the simulator device a job creates is deleted at
+# its end, also when it fails.
+# The jobs run on a self-hosted Mac. A public repository must not let a pull
+# request run code there, so this workflow only starts by hand and every job
+# waits for approval in the self-hosted-mac environment.
+name: iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      lifecycle:
+        description: Run mobile power, recovery, and UIKit lifecycle verification
+        type: boolean
+        required: false
+        default: false
+      window_seconds:
+        description: Idle power measurement window in seconds when lifecycle is true
+        type: string
+        required: false
+        default: "600"
+
+permissions:
+  contents: read
+
+# An explicit bash shell runs with pipefail, so a failing build piped into tee
+# fails its step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cross-build:
+    name: iOS device and simulator builds
+    if: ${{ !inputs.lifecycle }}
+    runs-on: [self-hosted, latchet-mac]
+    environment: self-hosted-mac
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain and the Apple targets
+        run: scripts/apple-toolchain.sh
+      - name: Build for the device target
+        run: |
+          cargo build --target aarch64-apple-ios \
+            -p latchet-proto -p latchet-sys -p latchet-core -p latchet-tun -p latchet-ffi \
+            --features latchet-ffi/packet
+      - name: Build for the simulator target
+        run: |
+          cargo build --target aarch64-apple-ios-sim \
+            -p latchet-proto -p latchet-sys -p latchet-core -p latchet-tun -p latchet-ffi \
+            --features latchet-ffi/packet
+
+  xcframework:
+    name: XCFramework (device, simulator, macOS)
+    runs-on: [self-hosted, latchet-mac]
+    environment: self-hosted-mac
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain and the Apple targets
+        run: scripts/apple-toolchain.sh
+      - name: Build the XCFramework and print the slice sizes
+        run: bindings/swift/build-xcframework.sh --sizes | tee "$RUNNER_TEMP/xcframework.log"
+      - name: Package builds against the binary target (macOS and iOS device)
+        working-directory: bindings/swift
+        run: |
+          swift build --scratch-path "$RUNNER_TEMP/spm-binary"
+          xcodebuild build -scheme Latchet -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd-device" CODE_SIGNING_ALLOWED=NO
+      - name: Keep the XCFramework for the test jobs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xcframework
+          path: bindings/swift/Latchet.xcframework
+          retention-days: 3
+
+  macos-tests:
+    name: Swift tests on macOS
+    needs: xcframework
+    if: ${{ !inputs.lifecycle }}
+    runs-on: [self-hosted, latchet-mac]
+    environment: self-hosted-mac
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain and the Apple targets
+        run: scripts/apple-toolchain.sh
+      - name: Unit tests with the system-library path (build.sh, no network)
+        working-directory: bindings/swift
+        run: |
+          ./build.sh --size
+          swift test --scratch-path "$RUNNER_TEMP/spm-system" -Xlinker "-L$PWD/lib/macos-arm64"
+      - name: Fetch the XCFramework
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xcframework
+          path: bindings/swift/Latchet.xcframework
+      - name: Start the control plane, relay and Rust echo node
+        run: scripts/apple-network.sh start "$RUNNER_TEMP/network"
+      - name: Network tests against the binary target
+        working-directory: bindings/swift
+        run: swift test --scratch-path "$RUNNER_TEMP/spm-binary"
+      - name: Stop the network
+        if: always()
+        run: scripts/apple-network.sh stop "$RUNNER_TEMP/network"
+      - name: Network logs on failure
+        if: failure()
+        run: tail -n 40 "$RUNNER_TEMP"/network/server.log "$RUNNER_TEMP"/network/node.log || true
+
+  simulator-tests:
+    name: Swift tests in the iOS simulator
+    needs: xcframework
+    if: ${{ !inputs.lifecycle }}
+    runs-on: [self-hosted, latchet-mac]
+    environment: self-hosted-mac
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain and the Apple targets
+        run: scripts/apple-toolchain.sh
+      - name: Fetch the XCFramework
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xcframework
+          path: bindings/swift/Latchet.xcframework
+      - name: Create a simulator device
+        run: |
+          # The runtime that supports the most devices (an iOS release can ship
+          # a second, single-device runtime next to the regular one), and the
+          # first iPhone it supports.
+          read -r runtime devtype < <(xcrun simctl list runtimes -j | python3 -c '
+          import json, sys
+          runtimes = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and r["platform"] == "iOS"]
+          best = max(runtimes, key=lambda r: (len(r["supportedDeviceTypes"]), [int(x) for x in r["version"].split(".")]))
+          phone = [d for d in best["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][0]
+          print(best["identifier"], phone["identifier"])')
+          udid=$(xcrun simctl create "latchet-ci-$GITHUB_RUN_ID" "$devtype" "$runtime")
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+          echo "runtime $runtime, device type $devtype, device $udid"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+      - name: Start the control plane, relay and Rust echo node
+        run: scripts/apple-network.sh start "$RUNNER_TEMP/network"
+      - name: Tests in the simulator
+        working-directory: bindings/swift
+        # The simulator shares the Mac's loopback; xcodebuild hands the
+        # TEST_RUNNER_ variables to the test process without the prefix.
+        run: |
+          for name in LATCHET_LAB LATCHET_JOIN LATCHET_ECHO_TARGET LATCHET_ECHO_PORT LATCHET_HTTP_PORT \
+              LATCHET_EXPOSE_PORT LATCHET_FORWARD_TARGET_PORT LATCHET_LISTENER_PORT LATCHET_UDP_PORT \
+              LATCHET_LEAK_CYCLES; do
+            export "TEST_RUNNER_$name=${!name}"
+          done
+          set -o pipefail
+          xcodebuild test -scheme Latchet -destination "id=$SIMULATOR_UDID" \
+            -derivedDataPath "$RUNNER_TEMP/dd-sim" CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/sim-test.log"
+      - name: Stop the network
+        if: always()
+        run: scripts/apple-network.sh stop "$RUNNER_TEMP/network"
+      - name: Delete the simulator device
+        if: always()
+        run: |
+          [ -n "${SIMULATOR_UDID:-}" ] || exit 0
+          xcrun simctl shutdown "$SIMULATOR_UDID" || true
+          xcrun simctl delete "$SIMULATOR_UDID"
+
+  simulator-lifecycle:
+    name: iOS simulator power, recovery, and UIKit lifecycle
+    needs: xcframework
+    if: ${{ inputs.lifecycle }}
+    runs-on: [self-hosted, latchet-mac]
+    environment: self-hosted-mac
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain and the Apple targets
+        run: scripts/apple-toolchain.sh
+      - name: Fetch the XCFramework
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xcframework
+          path: bindings/swift/Latchet.xcframework
+      - name: Create a simulator device
+        run: |
+          read -r runtime devtype < <(xcrun simctl list runtimes -j | python3 -c '
+          import json, sys
+          runtimes = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and r["platform"] == "iOS"]
+          best = max(runtimes, key=lambda r: (len(r["supportedDeviceTypes"]), [int(x) for x in r["version"].split(".")]))
+          phone = [d for d in best["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][0]
+          print(best["identifier"], phone["identifier"])')
+          udid=$(xcrun simctl create "latchet-lifecycle-$GITHUB_RUN_ID" "$devtype" "$runtime")
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+          echo "runtime $runtime, device type $devtype, device $udid"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+      - name: Start the proxy, control plane, relay and Rust echo node
+        env:
+          LATCHET_NETWORK_PROXY: "1"
+        run: scripts/apple-network.sh start "$RUNNER_TEMP/network"
+      - name: Power and network recovery tests in the iOS simulator
+        working-directory: bindings/swift
+        env:
+          LATCHET_POWER_RECOVERY_LAB: "1"
+          LATCHET_POWER_WINDOW_SECS: ${{ inputs.window_seconds }}
+        run: |
+          for name in LATCHET_LAB LATCHET_JOIN LATCHET_ECHO_TARGET LATCHET_ECHO_PORT \
+              LATCHET_POWER_RECOVERY_LAB LATCHET_POWER_WINDOW_SECS LATCHET_NET_PROXY_ADMIN \
+              LATCHET_MULTI_ENDPOINT; do
+            export "TEST_RUNNER_$name=${!name}"
+          done
+          set -o pipefail
+          xcodebuild test -scheme Latchet -destination "id=$SIMULATOR_UDID" \
+            -only-testing:LatchetTests/PowerAndRecoveryTests \
+            -derivedDataPath "$RUNNER_TEMP/dd-sim-lifecycle" CODE_SIGNING_ALLOWED=NO 2>&1 \
+            | tee "$RUNNER_TEMP/lifecycle-sim-test.log"
+          {
+            echo "### iOS simulator power and recovery"
+            echo '```'
+            grep -hE 'latchet-(power|recovery):' "$RUNNER_TEMP/lifecycle-sim-test.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: UIKit app background to foreground lifecycle verification
+        env:
+          LATCHET_APP_HOLD_SECS: "15"
+        run: |
+          set -o pipefail
+          bindings/swift/lab/ios-app/run-app-lifecycle.sh 2>&1 | tee "$RUNNER_TEMP/lifecycle-app.log"
+          {
+            echo "### iOS simulator UIKit app lifecycle"
+            echo '```'
+            grep -hE 'ios-app|EVENT:' "$RUNNER_TEMP/lifecycle-app.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Network logs on failure
+        if: failure()
+        run: tail -n 40 "$RUNNER_TEMP"/network/server.log "$RUNNER_TEMP"/network/node.log "$RUNNER_TEMP"/network/proxy.log || true
+      - name: Stop the network
+        if: always()
+        run: scripts/apple-network.sh stop "$RUNNER_TEMP/network"
+      - name: Delete the simulator device
+        if: always()
+        run: |
+          [ -n "${SIMULATOR_UDID:-}" ] || exit 0
+          xcrun simctl shutdown "$SIMULATOR_UDID" || true
+          xcrun simctl delete "$SIMULATOR_UDID"

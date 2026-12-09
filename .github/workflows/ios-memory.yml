@@ -1,0 +1,116 @@
+# The Swift SDK's memory on Apple platforms, read the way the platform counts it
+# (phys_footprint and resident size of the test process), in the iOS simulator
+# and on macOS, against a real control plane, relay and Rust echo node on this
+# Mac's loopback. The numbers go to the log and the job summary.
+#
+# Everything a job installs or builds stays under the runner directory (see
+# scripts/apple-toolchain.sh); the simulator device a job creates is deleted at
+# its end, also when it fails.
+# The jobs run on a self-hosted Mac. A public repository must not let a pull
+# request run code there, so this workflow only starts by hand and every job
+# waits for approval in the self-hosted-mac environment.
+name: iOS memory
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  xcframework:
+    name: XCFramework
+    runs-on: [self-hosted, latchet-mac]
+    environment: self-hosted-mac
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain and the Apple targets
+        run: scripts/apple-toolchain.sh
+      - name: Build the XCFramework
+        run: bindings/swift/build-xcframework.sh --sizes
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xcframework
+          path: bindings/swift/Latchet.xcframework
+          retention-days: 1
+
+  simulator:
+    name: Memory in the iOS simulator
+    needs: xcframework
+    runs-on: [self-hosted, latchet-mac]
+    environment: self-hosted-mac
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain and the Apple targets
+        run: scripts/apple-toolchain.sh
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xcframework
+          path: bindings/swift/Latchet.xcframework
+      - name: Create a simulator device
+        run: |
+          read -r runtime devtype < <(xcrun simctl list runtimes -j | python3 -c '
+          import json, sys
+          runtimes = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and r["platform"] == "iOS"]
+          best = max(runtimes, key=lambda r: (len(r["supportedDeviceTypes"]), [int(x) for x in r["version"].split(".")]))
+          phone = [d for d in best["supportedDeviceTypes"] if d["productFamily"] == "iPhone"][0]
+          print(best["identifier"], phone["identifier"])')
+          udid=$(xcrun simctl create "latchet-mem-$GITHUB_RUN_ID" "$devtype" "$runtime")
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+          echo "runtime $runtime, device type $devtype, device $udid"
+          xcodebuild -version
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+      - name: Start the control plane, relay and Rust echo node
+        run: scripts/apple-network.sh start "$RUNNER_TEMP/network"
+      - name: Measure
+        working-directory: bindings/swift
+        run: |
+          for name in LATCHET_LAB LATCHET_JOIN LATCHET_ECHO_TARGET LATCHET_ECHO_PORT; do
+            export "TEST_RUNNER_$name=${!name}"
+          done
+          export TEST_RUNNER_LATCHET_MEMORY=1
+          xcodebuild test -scheme Latchet -destination "id=$SIMULATOR_UDID" \
+            -only-testing:LatchetTests/MemoryTests \
+            -derivedDataPath "$RUNNER_TEMP/dd-sim" CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/memory.log"
+          { echo "### iOS simulator"; echo '```'; grep -h 'latchet-memory:' "$RUNNER_TEMP/memory.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -h 'latchet-memory:' "$RUNNER_TEMP/memory.log"
+      - name: Stop the network
+        if: always()
+        run: scripts/apple-network.sh stop "$RUNNER_TEMP/network"
+      - name: Delete the simulator device
+        if: always()
+        run: |
+          [ -n "${SIMULATOR_UDID:-}" ] || exit 0
+          xcrun simctl shutdown "$SIMULATOR_UDID" || true
+          xcrun simctl delete "$SIMULATOR_UDID"
+
+  macos:
+    name: Memory on macOS
+    needs: xcframework
+    runs-on: [self-hosted, latchet-mac]
+    environment: self-hosted-mac
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain and the Apple targets
+        run: scripts/apple-toolchain.sh
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: xcframework
+          path: bindings/swift/Latchet.xcframework
+      - name: Start the control plane, relay and Rust echo node
+        run: scripts/apple-network.sh start "$RUNNER_TEMP/network"
+      - name: Measure
+        working-directory: bindings/swift
+        run: |
+          LATCHET_MEMORY=1 swift test --scratch-path "$RUNNER_TEMP/spm-binary" --filter MemoryTests 2>&1 \
+            | tee "$RUNNER_TEMP/memory.log"
+          { echo "### macOS"; echo '```'; grep -h 'latchet-memory:' "$RUNNER_TEMP/memory.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -h 'latchet-memory:' "$RUNNER_TEMP/memory.log"
+      - name: Stop the network
+        if: always()
+        run: scripts/apple-network.sh stop "$RUNNER_TEMP/network"

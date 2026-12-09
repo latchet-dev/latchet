@@ -13,9 +13,6 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urlsplit
 
-TREES = ("latchet", "latchet-server", "latchet-skills", "latchet-docs", "latchet-go")
-PRIVATE_ROOTS = {"AGENTS.md", "planning", "PROGRESS.md", "DECISIONS.md", "QUESTIONS.md",
-                 "HANDOFF.md", "reports", "acceptance", ".scratch", ".git"}
 RULES = {
     "internal infrastructure": re.compile(
         r"(?i)d[s]h[/-]|/op[t]/d[s]h|/User[s]/|docker[.]m[.]daocloud[.]io|"
@@ -38,7 +35,7 @@ RULES = {
     "CJK text": re.compile(r"[\u2e80-\u2fff\u3040-\u30ff\u31f0-\u31ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\U00020000-\U000323af]"),
     "email address": re.compile(r"(?i)[\w.+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b"),
     "private document reference": re.compile(
-        r"(?:^|[\s\x27\x22(\x60/])(?:AGENT[S]|PROGRES[S]|DECISION[S]|QUESTION[S]|HANDOF[F])\.md\b|"
+        r"(?:^|[\s\x27\x22(\x60/])(?:PROGRES[S]|DECISION[S]|QUESTION[S]|HANDOF[F])\.md\b|"
         r"(?:^|[\s\x27\x22(\x60/])(?:plannin[g]|acceptanc[e]|report[s]|[.]scratc[h])/"
     ),
     "banned marketing phrase": re.compile(
@@ -152,8 +149,7 @@ EXCEPTIONS = {
         ("native/crates/latchet-core/src/proxy/tests.rs", "s3cret" "@proxy.example"),
     },
     # The checker defines the nonpublic paths and patterns of its own rules.
-    "private document reference": {("scripts/lint-public.py", "\"AGENTS.md"),
-                                   ("scripts/lint-public.py", "\"PROGRESS.md"),
+    "private document reference": {("scripts/lint-public.py", "\"PROGRESS.md"),
                                    ("scripts/lint-public.py", "\"DECISIONS.md"),
                                    ("scripts/lint-public.py", "\"QUESTIONS.md"),
                                    ("scripts/lint-public.py", "\"HANDOFF.md")},
@@ -186,50 +182,6 @@ def relative_path(path):
     ) or "\\" in path or any(ord(char) < 32 for char in path):
         raise ValueError(f"invalid inventory path: {path!r}")
     return path
-
-
-def inventories(root):
-    manifests = {tree: {} for tree in TREES}
-    private = set()
-    for raw in (root / "scripts/private-manifest.txt").read_text().splitlines():
-        if not raw or raw.startswith("#"):
-            continue
-        name = relative_path(raw)
-        if name in private:
-            raise ValueError(f"duplicate private path: {name}")
-        private.add(name)
-    for raw in (root / "scripts/public-manifest.txt").read_text().splitlines():
-        if not raw or raw.startswith("#"):
-            continue
-        tree, source, *target = raw.split("\t")
-        if tree not in manifests or len(target) > 1:
-            raise ValueError(f"invalid public inventory entry: {raw!r}")
-        source = relative_path(source)
-        destination = relative_path(target[0]) if target else source
-        if source.split("/")[0] in PRIVATE_ROOTS or destination.split("/")[0] in PRIVATE_ROOTS:
-            raise ValueError(f"never-public path: {source} -> {destination}")
-        if destination in manifests[tree]:
-            raise ValueError(f"duplicate {tree} output: {destination}")
-        manifests[tree][destination] = source
-    public = {source for paths in manifests.values() for source in paths.values()}
-    paths = tracked(root)
-    problems = []
-    for label, names in (
-        ("unclassified tracked path", paths.keys() - public - private),
-        ("untracked inventory path", (public | private) - paths.keys()),
-        ("both public and private", public & private),
-    ):
-        problems.extend(f"{label}: {name}" for name in sorted(names))
-    for source in sorted(public & paths.keys()):
-        path = root / source
-        if paths[source] not in {"100644", "100755"} or not path.is_file() or path.is_symlink() or any(
-            parent.is_symlink() for parent in path.parents if parent != root
-        ):
-            problems.append(f"public source is not a regular tracked file: {source}")
-    problems.extend(f"empty public inventory: {tree}" for tree, names in manifests.items() if not names)
-    if problems:
-        raise ValueError("\n".join(problems))
-    return manifests, private, paths
 
 
 def validate_allowlist(allowlist=PROSE_ALLOWLIST):
@@ -425,7 +377,7 @@ def style_errors(name, text, allowlist=PROSE_ALLOWLIST):
                     yield f"{name}: duplicate claim in paragraph: {dup[:80]}"
 
 
-WORKFLOW_PATH_RE = re.compile(r"^(?:\.github/workflows|scripts/public-workflows)/[^/]+\.ya?ml$")
+WORKFLOW_PATH_RE = re.compile(r"^(?:\.github/workflows/[^/]+|scripts/mirrors/[^/]+/ci)\.ya?ml$")
 USES_LINE_RE = re.compile(r"^(\s*)(?:-\s*)?uses:\s*([^\s#]+)(?:\s*(#.*))?$")
 PINNED_ACTION_RE = re.compile(r"^[^/\s]+/[^@\s]+@[0-9a-f]{40}$")
 ACTION_VERSION_COMMENT_RE = re.compile(r"^#\s*v?\d+(?:\.\d+)*\b")
@@ -452,19 +404,6 @@ def workflow_pin_errors(name, text):
                     yield f"{name}:{lineno}: pinned action requires trailing # vX.Y.Z version comment ({target})"
         if re.match(r"^\s*[^#].*:\s*[|>][+-]?\d*\s*(?:#.*)?$", line):
             block_indent = len(line) - len(line.lstrip(" "))
-
-
-def workflow_trigger_errors(root):
-    """The private development tree may run workflows only on demand."""
-    if not (root / "planning").is_dir():
-        return []
-    errors = []
-    for workflow in sorted((root / ".github" / "workflows").glob("*.yml")):
-        text = workflow.read_text()
-        for trigger in ("  push:", "  pull_request:"):
-            if trigger in text.splitlines():
-                errors.append(f"{workflow.relative_to(root)}: private workflow has {trigger.strip()} trigger")
-    return errors
 
 
 def _parse_cli_invocations(line):
@@ -788,27 +727,13 @@ def link_errors(root, files, generated=("Makefile",)):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    args = parser.add_mutually_exclusive_group()
-    args.add_argument("--static", action="store_true", help="used by the shell wrapper to skip external tools")
-    args.add_argument("--inventory", action="store_true", help="show counts without linting content")
-    options = parser.parse_args()
+    parser.add_argument("--static", action="store_true", help="used by the shell wrapper to skip external tools")
+    parser.parse_args()
     root = Path.cwd()
     try:
-        if (root / "scripts/public-manifest.txt").exists():
-            manifests, private, paths = inventories(root)
-            public = {name for manifest in manifests.values() for name in manifest.values()}
-            print(f"{len(paths)} tracked: {len(public)} public, {len(private)} private")
-            for tree, manifest in manifests.items():
-                print(f"  {tree}: {len(manifest)} source paths")
-            if options.inventory:
-                return 0
-            errors = list(content_errors(root, public)) + workflow_trigger_errors(root) + site_errors(root)
-            for tree, manifest in manifests.items():
-                errors += [f"{tree}: {error}" for error in link_errors(root, manifest)]
-        else:
-            public = tracked(root)
-            errors = list(content_errors(root, public)) + workflow_trigger_errors(root) + site_errors(root)
-            errors += list(link_errors(root, {name: name for name in public}, generated=()))
+        public = tracked(root)
+        errors = list(content_errors(root, public)) + site_errors(root)
+        errors += list(link_errors(root, {name: name for name in public}, generated=()))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 1

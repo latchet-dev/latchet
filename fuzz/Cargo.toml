@@ -2,6 +2,7 @@
 name = "latchet-proto-fuzz"
 version = "0.0.0"
 publish = false
+license = "Apache-2.0"
 edition = "2021"
 
 # A separate workspace so fuzz targets never become part of the release build.
@@ -20,7 +21,6 @@ latchet-cli = { path = "../crates/latchet-cli" }
 latchet-core = { path = "../crates/latchet-core", features = ["cross-org"] }
 latchet-ffi = { path = "../crates/latchet-ffi" }
 latchet-proto = { path = "../crates/latchet-proto", features = ["cross-org"] }
-latchet-server = { path = "../crates/latchet-server" }
 latchet-tun = { path = "../crates/latchet-tun" }
 quinn-proto = { version = "0.11", default-features = false }
 
@@ -251,13 +251,6 @@ bench = false
 [[bin]]
 name = "proxy_response"
 path = "fuzz_targets/proxy_response.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "single_port_profile"
-path = "fuzz_targets/single_port_profile.rs"
 test = false
 doc = false
 bench = false

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Latchet contributors
 #![no_main]
 //! First-packet recognition on the single-port listener.
 //!

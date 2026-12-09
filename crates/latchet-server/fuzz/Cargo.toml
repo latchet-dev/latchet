@@ -1,0 +1,30 @@
+# Fuzz targets for the control server. They link the AGPL-3.0 server crate, so
+# they live in its directory and not in fuzz/, which only links the Apache-2.0
+# crates. Run with cargo-fuzz from crates/latchet-server/fuzz.
+[package]
+name = "latchet-server-fuzz"
+version = "0.0.0"
+publish = false
+license = "AGPL-3.0-only"
+edition = "2021"
+
+# A separate workspace so fuzz targets never become part of the release build.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+latchet-server = { path = ".." }
+
+[[bin]]
+name = "single_port_profile"
+path = "fuzz_targets/single_port_profile.rs"
+test = false
+doc = false
+bench = false
+
+# The patched quinn-proto of the root workspace (see scripts/vendor-quinn-proto.sh).
+[patch.crates-io]
+quinn-proto = { path = "../../../third_party/quinn-proto" }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Latchet contributors
 //! Fixture control plane for network lock and relay audience tests.
 //!
 //! This process speaks the real TLS control protocol, presents a key the test

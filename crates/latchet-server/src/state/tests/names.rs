@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Latchet contributors
 use super::*;
 
 use latchet_proto::names::{node_ip6, NameTarget};

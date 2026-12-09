@@ -1,18 +1,39 @@
 /target/
-/native/target/
 /dist/
-/lib/
-**/target/
-**/node_modules/
-**/__pycache__/
+/bindings/*/target/
+/examples/*/target/
+/examples/*/connector/target/
+/fuzz/target/
+/lab/harness/target/
+/lab/helpers/rust-control/target/
+/lab/evil-server/target/
+/lab/transport-probe/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+node_modules/
+__pycache__/
 *.pyc
+*.so
+*.dylib
+*.dll
 *.whl
 .venv/
+# Go binding: the archive and header are produced by bindings/go/build.sh.
+/bindings/go/lib/
+/bindings/go/include/
+.DS_Store
+# Kotlin binding: native libraries and Gradle output are produced by bindings/kotlin/build.sh and Gradle.
 /bindings/kotlin/build/
 /bindings/kotlin/.gradle/
 /bindings/kotlin/.kotlin/
 /bindings/kotlin/*/build/
 /bindings/kotlin/local.properties
+# Swift binding: the archive, the header copy and SwiftPM output are produced by bindings/swift/build.sh and SwiftPM.
+/bindings/swift/lib/
+/bindings/swift/Sources/CLatchet/latchet.h
+/bindings/swift/.build/
+/bindings/swift/Latchet.xcframework/
+/bindings/swift/build/
 /site/src/content/
 /site/src/generated/
 /site/.generated/

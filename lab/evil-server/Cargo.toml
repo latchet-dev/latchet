@@ -5,14 +5,15 @@
 # serves crafted network maps. Its whole purpose is to fail the checks a
 # malicious server would attempt.
 #
-# Build with lab/build-binaries.sh.
+# It links the control server crate, so it carries the server's AGPL-3.0
+# license. Build with lab/build-binaries.sh.
 
 [package]
 name = "latchet-evil-server"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 publish = false
 
 [workspace]
