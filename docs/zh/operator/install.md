@@ -1,4 +1,4 @@
-<!-- source-sha256: 173373c38fc094b9e5c07eff8671c6dbed25a7bfc0ba36dbccb08f48892b089b -->
+<!-- source-sha256: c006c912f3f658b4d744b0a19685f0380f38568411424c5beedf6f0bfb3c7ffc -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -147,7 +147,7 @@ docker run -d --name latchet-tun -e LATCHET_JOIN \
 
 ## 校验下载包
 
-安装脚本解压前会校验 SHA-256。`PATH` 里有 `ssh-keygen`（OpenSSH 8.2 或更新）的话，还会用内置的发布公钥验 `SHA256SUMS.sig`；没有的话，安装脚本会明说，只校验 SHA-256。手动校验见[校验发布包](../verify.md)。
+安装脚本解压前会校验 SHA-256。`PATH` 里有 `ssh-keygen`（OpenSSH 8.2 或更新）的话，还会用内置的发布公钥验 `SHA256SUMS.sig`；没有，或者 OpenSSH 太旧、读不了发布公钥（Windows 10 自带的是 8.1），安装脚本会明说，只校验 SHA-256。签名对不上仍会中止安装。手动校验见[校验发布包](../verify.md)。
 
 ## 卸载
 

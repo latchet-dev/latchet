@@ -262,15 +262,35 @@ can_verify_signature() {
     case $probe in *'unknown option'*|*'invalid option'*|*'illegal option'*) return 1 ;; esac
     return 0
 }
-if can_verify_signature; then
+# Checks SHA256SUMS against its signature. Returns 0 when it verifies, 1 when
+# the signature does not match, 2 when this ssh-keygen cannot read the release
+# key type. OpenSSH older than 8.2 (Windows 10 and older distributions ship
+# 8.1 and earlier) does not know ED25519-SK keys; a mismatch and an unknown key
+# type both exit with 255, so the output tells them apart:
+#   unknown key type:  "Couldn't parse signature blob: unknown or unsupported key type"
+#                      "Could not verify signature."
+verify_release_signature() {
     release_signers='@LATCHET_ALLOWED_SIGNERS@'
     [ "$release_signers" != '@'LATCHET_ALLOWED_SIGNERS@ ] ||
         fail 'The installer is missing the release signing keys. Download a signed installer.'
     curl -fsSL "$download_base/SHA256SUMS.sig" -o "$work/SHA256SUMS.sig"
     printf '%s\n' "$release_signers" | tr '~' '\n' > "$work/allowed_signers"
-    ssh-keygen -Y verify -f "$work/allowed_signers" -I "${release_signers%% *}" -n latchet-release \
-        -s "$work/SHA256SUMS.sig" < "$work/SHA256SUMS" >/dev/null 2>&1 ||
-        fail 'The release signature did not match. Download the installer again.'
+    if verify_output=$(ssh-keygen -Y verify -f "$work/allowed_signers" -I "${release_signers%% *}" -n latchet-release \
+        -s "$work/SHA256SUMS.sig" < "$work/SHA256SUMS" 2>&1); then
+        return 0
+    fi
+    case $verify_output in *'unknown or unsupported key type'*) return 2 ;; esac
+    return 1
+}
+signature_checked=false
+if can_verify_signature; then
+    sig_status=0
+    verify_release_signature || sig_status=$?
+    case $sig_status in
+        0) signature_checked=true ;;
+        2) ;;
+        *) fail 'The release signature did not match. Download the installer again.' ;;
+    esac
 fi
 expected=$(awk -v archive="$archive" '$2 == archive || $2 == "*" archive {print $1}' "$work/SHA256SUMS")
 case "$expected" in *[!0-9a-fA-F]*) fail 'The release checksum is invalid.' ;; esac
@@ -281,7 +301,7 @@ else
     actual=$(shasum -a 256 "$work/$archive")
 fi
 [ "${actual%% *}" = "$expected" ] || fail 'The archive checksum did not match. Download the installer again.'
-if ! can_verify_signature; then
+if [ "$signature_checked" = false ]; then
     para 'Verified SHA-256 only. Install ssh-keygen (OpenSSH 8.2 or newer) to verify release signatures.'
 fi
 tar -xzf "$work/$archive" -C "$work"
