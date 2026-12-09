@@ -130,13 +130,14 @@ if ($rotated -gt 1MB -and $fresh -match 'after rotation' -and $fresh -notmatch '
 if ($text -match '\$writer\.WriteLine\(\[string\]\$_\)') { Write-Output 'PASS stderr goes to the log, appended' } else { Write-Output 'FAIL the startup script does not append stderr to the log'; $failures++ }
 if ($text -notmatch 'Add-Content') { Write-Output 'PASS the startup script does not reopen the log for every line' } else { Write-Output 'FAIL Add-Content is still used'; $failures++ }
 # Only a start the installer asked for fails fast; a start at boot retries.
-if ($text -match 'Test-Path -LiteralPath \$firstStartFile' -and $text -match "WriteAllText\(\(Join-Path .installDir 'first-start'\)" -and $text -notmatch '\$first = \$true') { Write-Output 'PASS only a start with the first-start file fails fast' } else { Write-Output 'FAIL the fast failure is not tied to the first-start file'; $failures++ }
+if ($text -match 'Test-Path -LiteralPath \$firstStartFile' -and $text -match "WriteAllText\(.firstStart, ''\)" -and $text -notmatch '\$first = \$true') { Write-Output 'PASS only a start with the first-start file fails fast' } else { Write-Output 'FAIL the fast failure is not tied to the first-start file'; $failures++ }
 # The installer's own text comes from the root of the syntax tree, so it is
 # whole under a file, a script block and `irm | iex`.
 $selfStart = $text.IndexOf('function Get-LatchetSelfText')
 $selfEnd = $text.IndexOf("`n}`n", $selfStart) + 3
 if ($selfStart -lt 0 -or $selfEnd -le $selfStart) { throw 'get.ps1 no longer has Get-LatchetSelfText.' }
-$probeText = $text.Substring($selfStart, $selfEnd - $selfStart) + "`nfunction Invoke-LatchetElevated { }`nGet-LatchetSelfText`n"
+$selfFunction = $text.Substring($selfStart, $selfEnd - $selfStart)
+$probeText = "[CmdletBinding()]`nparam([string]`$Key)`n" + $selfFunction + "`nfunction Invoke-LatchetElevated { }`nGet-LatchetSelfText`n"
 $viaBlock = & ([scriptblock]::Create($probeText))
 $viaBlockOk = ($viaBlock -join "`n").Trim() -eq $probeText.Trim()
 Set-Content -LiteralPath (Join-Path $root 'probe.ps1') -Value $probeText -NoNewline
@@ -145,8 +146,22 @@ $viaFileOk = ($viaFile -join "`n").Trim() -eq $probeText.Trim()
 $viaIex = $probeText | Invoke-Expression
 $viaIexOk = ($viaIex -join "`n").Trim() -eq $probeText.Trim()
 if ($viaBlockOk -and $viaFileOk -and $viaIexOk) { Write-Output 'PASS the installer reads its whole text under a script block, a file and iex' } else { Write-Output "FAIL self text: block=$viaBlockOk file=$viaFileOk iex=$viaIexOk"; $failures++ }
-if ($text -notmatch 'Assert-LatchetSelfText' -and $text -notmatch 'cannot run through iex') { Write-Output 'PASS iex is not refused' } else { Write-Output 'FAIL iex is still refused'; $failures++ }
-if ($text -match "Join-Path .env:SystemRoot 'System32.OpenSSH.ssh-keygen.exe'") { Write-Output 'PASS ssh-keygen from System32 is preferred over PATH' } else { Write-Output 'FAIL ssh-keygen is looked up on PATH first'; $failures++ }
+# Inside a caller's text the root is not the installer and must be refused.
+$wrapperRefused = 0
+foreach ($wrapper in @("& { $probeText } -Key x; Write-Output other", "Write-Output before; & { $probeText }", "& {`n$probeText`n} -Key x")) {
+    try { $null = $wrapper | Invoke-Expression } catch { if ($_.Exception.Message -match '^This installer cannot run inside another script block\.') { $wrapperRefused++ } }
+    try { $null = & ([scriptblock]::Create($wrapper)) } catch { if ($_.Exception.Message -match '^This installer cannot run inside another script block\.') { $wrapperRefused++ } }
+}
+if ($wrapperRefused -eq 6) { Write-Output 'PASS the installer refuses to run inside a wrapping script' } else { Write-Output "FAIL wrapped forms refused: $wrapperRefused of 6"; $failures++ }
+# The function defined without a param block, as a nested definition, is no installer.
+$noParam = $selfFunction + "`nfunction Invoke-LatchetElevated { }`nGet-LatchetSelfText`n"
+try { $null = $noParam | Invoke-Expression; Write-Output 'FAIL a text without a param block was accepted'; $failures++ } catch { Write-Output 'PASS a text without a param block is refused' }
+$nested = "[CmdletBinding()]`nparam([string]`$Key)`n" + $selfFunction + "`n& { function Invoke-LatchetElevated { }; Get-LatchetSelfText }`n"
+try { $null = $nested | Invoke-Expression; Write-Output 'FAIL a nested definition was accepted'; $failures++ } catch { Write-Output 'PASS a nested definition is refused' }
+if ($text -notmatch 'Assert-LatchetSelfText' -and $text -notmatch 'through iex') { Write-Output 'PASS iex is not refused' } else { Write-Output 'FAIL iex is still refused'; $failures++ }
+if ($text -match 'Join-Path \$env:SystemRoot "\$systemFolder\\OpenSSH\\ssh-keygen\.exe"' -and $text -match "Is64BitOperatingSystem -and -not \[Environment\]::Is64BitProcess\) \{ 'Sysnative' \}") { Write-Output 'PASS ssh-keygen from the system folder (Sysnative for 32-bit) is preferred over PATH' } else { Write-Output 'FAIL ssh-keygen lookup'; $failures++ }
+# A failed task start must not leave the first-start marker behind.
+if ($text -match '(?s)try \{\s+Start-ScheduledTask[^}]*\} catch \{\s+Remove-Item -LiteralPath \$firstStart[^}]*\bthrow\b') { Write-Output 'PASS a failed task start removes the first-start marker' } else { Write-Output 'FAIL the marker stays after a failed start'; $failures++ }
 # The error in the daemon's last output is surfaced in its own words.
 $functionStart = $text.IndexOf('function Get-LatchetDaemonError')
 $functionEnd = $text.IndexOf('$script:printed = $false')
