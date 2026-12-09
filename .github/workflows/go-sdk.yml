@@ -98,7 +98,10 @@ jobs:
       - name: Compile and run the smoke program with MSVC
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          rem The Visual Studio edition and year on the image change; ask vswhere where it is.
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSROOT=%%i
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
           set /p NATIVE_LIBS=<native-libs.txt
           set NATIVE_LIBS=%NATIVE_LIBS:*native-static-libs: =%
           cl /nologo /W4 /I crates\latchet-ffi\include /Fo:abi_smoke.obj /c bindings\go\lab\c\abi_smoke.c
