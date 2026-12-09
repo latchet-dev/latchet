@@ -3,7 +3,8 @@
 #
 # A node reports connection events; the administrator command writes the
 # aggregated summaries as JSON Lines with the fixed fields, filters by --since,
-# and creates the file with mode 0600.
+# and creates the file with mode 0600. A refused dial that both ends report is
+# one summary from the dialer to the listener.
 #
 # Usage: lab/scenarios/events-export.sh
 set -uo pipefail
@@ -68,6 +69,31 @@ case "$validation" in
 ok\ *) pass_step "fields";;
 *) fail_step "fields" "$validation";;
 esac
+
+# The refused dial is reported by both ends. The export must hold one summary,
+# read from the dialer to the listener, and none from the listener to the dialer.
+dialer_id="$(lab_compose exec -T node_b sh -c "sed -n 's/.*\"node_id\":\"\([0-9a-f]*\)\".*/\1/p' /tmp/s42-deny.log | head -1" 2>/dev/null | tr -d '\r\n')"
+listener_id="$(lab_compose exec -T node_wan sh -c "sed -n 's/.*\"node_id\":\"\([0-9a-f]*\)\".*/\1/p' /tmp/node-listen-node_wan.out | head -1" 2>/dev/null | tr -d '\r\n')"
+direction="$(lab_compose exec -T node_wan python3 -c '
+import json, sys
+dialer, listener = sys.argv[1], sys.argv[2]
+if len(dialer) != 64 or len(listener) != 64:
+    print("ids", len(dialer), len(listener))
+    raise SystemExit(0)
+rows = [json.loads(line) for line in open("/tmp/s42-events.jsonl", encoding="utf-8") if line.strip()]
+refused = [r for r in rows if r["port"] == 9999]
+if len(refused) != 1:
+    print("rows", len(refused), refused)
+elif (refused[0]["source"], refused[0]["destination"]) != (dialer, listener):
+    print("direction", refused[0]["source"], refused[0]["destination"])
+elif refused[0]["result"] != "not_published":
+    print("result", refused[0]["result"])
+elif any(r["source"] == listener and r["destination"] == dialer for r in rows):
+    print("reverse row present")
+else:
+    print("ok")
+' "$dialer_id" "$listener_id" 2>&1 | tail -1)"
+if [ "$direction" = "ok" ]; then pass_step "direction"; else fail_step "direction" "$direction"; fi
 
 future="$(lab_compose exec -T node_wan "$SERVER" --json --data "$LATCHET_LAB_DATA" admin events export --since 4102444800 --out /tmp/s42-future.jsonl 2>&1 | python3 -c 'import json,sys; print(json.load(sys.stdin).get("events",-1))' 2>/dev/null | tail -1)"
 if [ "$future" = "0" ]; then pass_step "since-filter"; else fail_step "since-filter" "got=$future"; fi
