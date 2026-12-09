@@ -55,13 +55,50 @@ $fakeDll = Join-Path $root 'wintun.dll'
 $refused = $false
 try { Expand-LatchetWintun -Zip $fakeZip -Architecture 'amd64' -Destination $fakeDll } catch { $refused = $_.Exception.Message -like '*SHA-256*' }
 if ($refused -and -not (Test-Path -LiteralPath $fakeDll)) { Write-Output 'PASS a Wintun archive with another checksum is refused' } else { Write-Output 'FAIL a Wintun archive with another checksum was accepted'; $failures++ }
-# A signature this ssh-keygen cannot read (OpenSSH before 8.2 and the ED25519-SK
-# release key) falls back to the checksum alone; a real mismatch still fails.
-$unknownKey = "Couldn't parse signature blob: unknown or unsupported key type`nCould not verify signature."
-$badSignature = "Signature verification failed: incorrect signature`nCould not verify signature."
-if ((Get-LatchetSignatureResult -ExitCode 0 -Text '') -eq 'verified') { Write-Output 'PASS a matching signature verifies' } else { Write-Output 'FAIL matching signature'; $failures++ }
-if ((Get-LatchetSignatureResult -ExitCode -1 -Text $unknownKey) -eq 'unsupported') { Write-Output 'PASS an unknown key type falls back to the checksum' } else { Write-Output 'FAIL unknown key type'; $failures++ }
-if ((Get-LatchetSignatureResult -ExitCode -1 -Text $badSignature) -eq 'mismatch') { Write-Output 'PASS a signature mismatch fails' } else { Write-Output 'FAIL signature mismatch'; $failures++ }
+# The release signature: keys the local ssh-keygen cannot read (OpenSSH before
+# 8.2 and the ED25519-SK release key) fall back to the checksum alone, but a
+# downloaded signature never decides that. Needs a Unix shell for the stand-in.
+$sigDir = Join-Path $root 'sig'
+[void][IO.Directory]::CreateDirectory($sigDir)
+$sums = Join-Path $sigDir 'SHA256SUMS'
+[IO.File]::WriteAllText($sums, "sums`n")
+$realKeygen = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($realKeygen) {
+    $keyFile = Join-Path $sigDir 'key'
+    & $realKeygen.Source -q -t ed25519 -N '' -f $keyFile | Out-Null
+    $pub = (Get-Content -LiteralPath "$keyFile.pub" -Raw).Trim().Split(' ')
+    $signers = 'id namespaces="latchet-release" ' + $pub[0] + ' ' + $pub[1]
+    $sig = Join-Path $sigDir 'SHA256SUMS.sig'
+    & $realKeygen.Source -Y sign -f $keyFile -n latchet-release $sums | Out-Null
+    # PowerShell on Linux and macOS does not hand a redirected input file to the
+    # program byte for byte, so a matching signature is only checked on Windows.
+    if ($IsWindows -ne $false) {
+        $good = Get-LatchetSignatureResult -SshKeygen $realKeygen.Source -Signers $signers -Sums $sums -Signature "$sums.sig" -Folder $sigDir
+        if ($good -eq 'verified') { Write-Output 'PASS a matching signature verifies' } else { Write-Output "FAIL matching signature: $good"; $failures++ }
+    } else {
+        Write-Output 'SKIP a matching signature is only checked on Windows'
+    }
+    # A signature forged to name an unknown key type (what makes any OpenSSH
+    # print "unknown or unsupported key type") must fail, not skip the check.
+    $body = [Convert]::ToBase64String(([byte[]][Text.Encoding]::ASCII.GetBytes('SSHSIG')) + [byte[]](0, 0, 0, 1) + [byte[]](0, 0, 0, 13, 0, 0, 0, 9) + [Text.Encoding]::ASCII.GetBytes('ssh-bogus') + [byte[]](0, 0, 0, 0))
+    [IO.File]::WriteAllText($sig, "-----BEGIN SSH SIGNATURE-----`n$body`n-----END SSH SIGNATURE-----`n")
+    $forged = Get-LatchetSignatureResult -SshKeygen $realKeygen.Source -Signers $signers -Sums $sums -Signature $sig -Folder $sigDir
+    if ($forged -eq 'mismatch') { Write-Output 'PASS a signature forged with an unknown key type fails' } else { Write-Output "FAIL forged signature: $forged"; $failures++ }
+} else {
+    Write-Output 'SKIP the real ssh-keygen checks need ssh-keygen on PATH'
+}
+if ($IsWindows -eq $false) {
+    $fake = Join-Path $sigDir 'old-keygen'
+    [IO.File]::WriteAllText($fake, "#!/bin/sh`ncase `$1 in -l) echo 'not a public key file.' >&2; exit 255 ;; esac`necho 'Couldn''t parse signature blob: unknown or unsupported key type' >&2; exit 255`n")
+    & chmod +x $fake
+    $old = Get-LatchetSignatureResult -SshKeygen $fake -Signers 'id namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAA' -Sums $sums -Signature $sig -Folder $sigDir
+    if ($old -eq 'unsupported') { Write-Output 'PASS keys this ssh-keygen cannot read fall back to the checksum' } else { Write-Output "FAIL old ssh-keygen: $old"; $failures++ }
+    $readable = Join-Path $sigDir 'readable-keygen'
+    [IO.File]::WriteAllText($readable, "#!/bin/sh`ncase `$1 in -l) exit 0 ;; esac`necho 'Couldn''t parse signature blob: unknown or unsupported key type' >&2; exit 255`n")
+    & chmod +x $readable
+    $stillFails = Get-LatchetSignatureResult -SshKeygen $readable -Signers 'id namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAA' -Sums $sums -Signature $sig -Folder $sigDir
+    if ($stillFails -eq 'mismatch') { Write-Output 'PASS the words "unknown key type" in the output do not skip the check' } else { Write-Output "FAIL output decides: $stillFails"; $failures++ }
+}
 # The error in the daemon's last output is surfaced in its own words.
 $functionStart = $text.IndexOf('function Get-LatchetDaemonError')
 $functionEnd = $text.IndexOf('$script:printed = $false')
