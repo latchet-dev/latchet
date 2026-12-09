@@ -927,6 +927,7 @@ async fn forward_connection_events(
         };
         inner.record_event(ConnectionEvent {
             peer: NodeId::from_bytes(event.peer),
+            dir: event.dir,
             proto: event.proto,
             port: event.port,
             result,

@@ -395,20 +395,26 @@ fn clip(text: &str, limit: usize) -> String {
 }
 
 /// The request body of the authorize call.
-pub fn authorize_body() -> String {
+///
+/// `kind` is sent only when the installer was told one; the account infers the
+/// kind of a node that does not say.
+pub fn authorize_body(kind: Option<&str>) -> String {
     let hostname = clip(&latchet_core::control::hostname(), 100);
-    json!({
+    let mut body = json!({
         "hostname": if hostname.is_empty() { "unknown".to_owned() } else { hostname },
         "os": clip(&latchet_core::control::platform_os(), 32),
         "arch": clip(&latchet_core::control::platform_arch(), 32),
         "version": clip(naming::PRODUCT_VERSION, 64),
-    })
-    .to_string()
+    });
+    if let Some(kind) = kind {
+        body["kind"] = json!(kind);
+    }
+    body.to_string()
 }
 
-async fn authorize(server: &Server) -> Result<Authorization, ErrorObject> {
+async fn authorize(server: &Server, kind: Option<&str>) -> Result<Authorization, ErrorObject> {
     let response = server
-        .post_json(AUTHORIZE_PATH, &authorize_body())
+        .post_json(AUTHORIZE_PATH, &authorize_body(kind))
         .await
         .map_err(|error| connect_error(server, &error))?;
     match response.status {
@@ -467,16 +473,30 @@ pub fn approved_json(grant: &Grant) -> Value {
     })
 }
 
+/// The options of `latchet login` that are about the sign-in itself.
+pub struct LoginOptions<'a> {
+    /// Print the link and code without opening a browser.
+    pub no_browser: bool,
+    /// Where an installer wants the join key saved.
+    pub env_file: Option<PathBuf>,
+    /// The kind of node the installer says this is.
+    pub kind: Option<&'a str>,
+}
+
 /// What `latchet login` does after the options are known.
 pub async fn login_command(
     server: &str,
-    no_browser: bool,
-    env_file: Option<PathBuf>,
+    options: LoginOptions<'_>,
     mut args: UpArgs,
     state_dir: PathBuf,
     join: Option<String>,
     json_output: bool,
 ) -> Result<ExitCode, ErrorObject> {
+    let LoginOptions {
+        no_browser,
+        env_file,
+        kind,
+    } = options;
     if join.is_some() || args.join_file.is_some() {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -496,7 +516,7 @@ pub async fn login_command(
     })?;
     refuse_if_already_a_node(&state_dir, args.ephemeral).await?;
 
-    let authorization = authorize(&server).await?;
+    let authorization = authorize(&server, kind).await?;
     if json_output {
         println!("{}", pending_json(&authorization));
     } else {
@@ -890,11 +910,19 @@ mod tests {
 
     #[test]
     fn the_authorize_body_fits_the_server_limits() {
-        let body: Value = serde_json::from_str(&authorize_body()).expect("json");
+        let body: Value = serde_json::from_str(&authorize_body(None)).expect("json");
         for (name, limit) in [("hostname", 100), ("os", 32), ("arch", 32), ("version", 64)] {
             let text = body[name].as_str().expect(name);
             assert!(!text.is_empty() && text.len() <= limit, "{name}");
         }
+    }
+
+    #[test]
+    fn the_authorize_body_carries_a_kind_only_when_given() {
+        let plain: Value = serde_json::from_str(&authorize_body(None)).expect("json");
+        assert!(plain.get("kind").is_none());
+        let server: Value = serde_json::from_str(&authorize_body(Some("server"))).expect("json");
+        assert_eq!(server["kind"], "server");
     }
 
     #[test]
