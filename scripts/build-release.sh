@@ -83,6 +83,7 @@ in_build_image() {
     # intact and compiled binaries never embed /work or /usr/local/cargo paths.
     local flags=() commit
     [ -n "${RELEASE_RUSTFLAGS:-}" ] && flags=(-e "RELEASE_RUSTFLAGS=$RELEASE_RUSTFLAGS")
+    [ -n "${CARGO_PROFILE_RELEASE_PANIC:-}" ] && flags+=(-e "CARGO_PROFILE_RELEASE_PANIC=$CARGO_PROFILE_RELEASE_PANIC")
     commit="${LATCHET_BUILD_COMMIT:-$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || true)}"
     if [ -n "$commit" ]; then
         flags+=(-e "LATCHET_BUILD_COMMIT=$commit")
@@ -115,9 +116,38 @@ append_target_remap_flags() {
     export "$cflags_var=${cflags_cur:+$cflags_cur }${c_remap}"
 }
 
+# The CLI is built with panic=abort: a panic ends the daemon and its service
+# manager starts it again, and the binary carries no unwinding code (on Windows
+# that is about a third of it). The SDK libraries keep unwinding, because
+# latchet-ffi turns a panic into an error with catch_unwind, so the setting goes
+# to the CLI's own cargo invocations instead of [profile.release]. The server
+# and the relay keep unwinding as well.
+CLI_PANIC=abort
+
 # Build packages for one Linux target. Target directories are separate per
-# target, so the glibc and musl builds never overwrite each other.
+# target, so the glibc and musl builds never overwrite each other. The CLI,
+# when it is among the packages, is built on its own with CLI_PANIC; any
+# other options go to both invocations.
 build_linux() {
+    local target="$1"; shift
+    local cli=false others=false options=() packages=()
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -p|--package)
+                if [ "${2:-}" = latchet-cli ]; then cli=true; else packages+=("$1" "${2:-}"); others=true; fi
+                shift 2 || shift ;;
+            *) options+=("$1"); shift ;;
+        esac
+    done
+    if [ "$cli" = true ]; then
+        CARGO_PROFILE_RELEASE_PANIC="$CLI_PANIC" build_linux_once "$target" -p latchet-cli ${options[@]+"${options[@]}"}
+    fi
+    if [ "$cli" = false ] || [ "$others" = true ]; then
+        build_linux_once "$target" ${packages[@]+"${packages[@]}"} ${options[@]+"${options[@]}"}
+    fi
+}
+
+build_linux_once() {
     local target="$1"; shift
     if [ "${RELEASE_NATIVE:-}" = 1 ]; then
         (
@@ -174,6 +204,7 @@ stage_installer() (
             export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS:-} -C target-feature=+crt-static"
             export CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS="${CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS:-} -C target-feature=+crt-static"
             append_target_remap_flags "$target" "$ROOT"
+            export CARGO_PROFILE_RELEASE_PANIC="$CLI_PANIC"
             if [ "$os" = linux ]; then
                 build_linux "$target" -p latchet-cli
             elif [ "$os" = windows ] && [ "$(uname -s)" = Linux ]; then
