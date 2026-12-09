@@ -631,6 +631,12 @@ impl Responder {
         if query.qclass != CLASS_IN {
             return encode(&query, RCODE_REFUSED, Answer::None);
         }
+        // Windows looks up these labels under every suffix it knows, to find a
+        // proxy or a tunnel; nothing in the network owns them.
+        let first_label = query.name.split('.').next().unwrap_or("");
+        if latchet_proto::identity::is_reserved_label(first_label) {
+            return encode(&query, RCODE_NXDOMAIN, Answer::None);
+        }
         if let Some(address) = self.placeholder {
             return self.answer_placeholder(&query, address);
         }
@@ -1533,5 +1539,31 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert!(records.names.contains_key("db.latchet.internal"));
         assert!(!records.names.contains_key("db"));
+    }
+
+    #[test]
+    fn proxy_discovery_names_never_resolve() {
+        let mut responder = responder();
+        // Even a record that names one of them is not served.
+        responder.set_records(Records::from_parts(
+            "latchet.internal",
+            &[(String::from("wpad"), Ipv4Addr::new(100, 64, 0, 9))],
+            &[],
+        ));
+        for name in [
+            "wpad.latchet.internal",
+            "WPAD.latchet.internal",
+            "isatap.latchet.internal",
+            "wpad",
+            "wpad.example.com",
+        ] {
+            for qtype in [TYPE_A, 28] {
+                let reply = responder
+                    .answer(&query(5, name, qtype), 0)
+                    .expect("an answer");
+                assert_eq!(rcode(&reply), RCODE_NXDOMAIN, "{name}");
+                assert_eq!(answer_count(&reply), 0, "{name}");
+            }
+        }
     }
 }
