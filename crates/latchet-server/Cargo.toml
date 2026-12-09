@@ -14,12 +14,12 @@ path = "src/main.rs"
 lab-counters = ["latchet-control/lab-counters"]
 
 [dependencies]
-latchet-control = { version = "0.1.1", path = "../latchet-control" }
-latchet-audit = { version = "0.1.1", path = "../latchet-audit" }
-latchet-core = { version = "0.1.1", path = "../latchet-core", features = ["cross-org"] }
-latchet-proto = { version = "0.1.1", path = "../latchet-proto", features = ["cross-org"] }
-latchet-policy = { version = "0.1.1", path = "../latchet-policy" }
-latchet-relay = { version = "0.1.1", path = "../latchet-relay" }
+latchet-control = { version = "0.1.2", path = "../latchet-control" }
+latchet-audit = { version = "0.1.2", path = "../latchet-audit" }
+latchet-core = { version = "0.1.2", path = "../latchet-core", features = ["cross-org"] }
+latchet-proto = { version = "0.1.2", path = "../latchet-proto", features = ["cross-org"] }
+latchet-policy = { version = "0.1.2", path = "../latchet-policy" }
+latchet-relay = { version = "0.1.2", path = "../latchet-relay" }
 clap = { workspace = true }
 hex = { workspace = true }
 ring = { workspace = true }

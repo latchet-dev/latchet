@@ -15,14 +15,14 @@ categories = ["api-bindings", "network-programming"]
 include = ["Cargo.toml", "include/**", "src/**"]
 
 [dependencies]
-latchet = { version = "0.1.1", path = "../latchet" }
+latchet = { version = "0.1.2", path = "../latchet" }
 # The worker-thread configuration helper is shared with the daemon and the
 # bindings so every runtime this project creates reads the same variable.
-latchet-core = { version = "0.1.1", path = "../latchet-core" }
+latchet-core = { version = "0.1.2", path = "../latchet-core" }
 # Only the packet feature needs the device independent stack; the base library
 # carries streams and datagrams and no IP stack at all.
-latchet-tun = { version = "0.1.1", path = "../latchet-tun", optional = true }
-latchet-proto = { version = "0.1.1", path = "../latchet-proto" }
+latchet-tun = { version = "0.1.2", path = "../latchet-tun", optional = true }
+latchet-proto = { version = "0.1.2", path = "../latchet-proto" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

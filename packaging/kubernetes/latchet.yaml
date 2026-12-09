@@ -26,7 +26,7 @@ metadata:
   labels:
     app.kubernetes.io/name: latchet
     app.kubernetes.io/instance: latchet
-    app.kubernetes.io/version: "0.1.1"
+    app.kubernetes.io/version: "0.1.2"
 automountServiceAccountToken: false
 ---
 apiVersion: v1
@@ -37,7 +37,7 @@ metadata:
   labels:
     app.kubernetes.io/name: latchet
     app.kubernetes.io/instance: latchet
-    app.kubernetes.io/version: "0.1.1"
+    app.kubernetes.io/version: "0.1.2"
 data:
   node.conf: |
     # Declarative Latchet node configuration.
@@ -51,7 +51,7 @@ metadata:
   labels:
     app.kubernetes.io/name: latchet
     app.kubernetes.io/instance: latchet
-    app.kubernetes.io/version: "0.1.1"
+    app.kubernetes.io/version: "0.1.2"
 spec:
   serviceName: latchet
   replicas: 1
@@ -64,7 +64,7 @@ spec:
         app: latchet
         app.kubernetes.io/name: latchet
         app.kubernetes.io/instance: latchet
-        app.kubernetes.io/version: "0.1.1"
+        app.kubernetes.io/version: "0.1.2"
     spec:
       serviceAccountName: latchet
       automountServiceAccountToken: false
@@ -79,7 +79,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: latchet
-          image: ghcr.io/latchet-dev/latchet:0.1.1
+          image: ghcr.io/latchet-dev/latchet:0.1.2
           imagePullPolicy: IfNotPresent
           args:
             - up

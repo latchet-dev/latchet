@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-audit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "hex",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-control"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hex",
  "latchet-core",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "bytes",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-policy"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "latchet-proto",
  "serde",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "hex",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-relay"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "hex",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "hex",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-sys"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
 ]

@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "latchet"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "latchet-core",
  "latchet-proto",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-audit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "hex",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "clap",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "bytes",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-ffi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "latchet",
  "latchet-core",
@@ -398,7 +398,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64",
  "hex",
@@ -427,14 +427,14 @@ dependencies = [
 
 [[package]]
 name = "latchet-sys"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "latchet-tun"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "latchet-proto",
  "smoltcp",

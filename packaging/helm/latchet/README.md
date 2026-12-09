@@ -7,7 +7,7 @@ privileges, a TUN device, `NET_ADMIN`, or shell commands.
 
 ```sh
 helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
-  --version 0.1.1 --namespace latchet --create-namespace
+  --version 0.1.2 --namespace latchet --create-namespace
 printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join \
   --from-file=LATCHET_JOIN=/dev/stdin
 ```
@@ -26,7 +26,7 @@ config:
 
 ```sh
 helm upgrade --install latchet oci://ghcr.io/latchet-dev/charts/latchet \
-  --version 0.1.1 --namespace latchet --create-namespace -f values.yaml
+  --version 0.1.2 --namespace latchet --create-namespace -f values.yaml
 ```
 
 Changes to the `ConfigMap` (`node.conf`) are picked up by the running pod
@@ -43,7 +43,7 @@ without restarting it.
 
 ```sh
 helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
-  --version 0.1.1 --namespace latchet --create-namespace \
+  --version 0.1.2 --namespace latchet --create-namespace \
   --set state.mode=secret
 ```
 
@@ -52,7 +52,7 @@ helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
 | Value | Default | Description |
 |---|---|---|
 | `image.repository` | `ghcr.io/latchet-dev/latchet` | Container image repository |
-| `image.tag` | `Chart.appVersion` (`0.1.1`) | Container image tag |
+| `image.tag` | `Chart.appVersion` (`0.1.2`) | Container image tag |
 | `nodeName` | `""` | Optional requested node name (`LATCHET_NAME`) |
 | `joinSecret.name` | `latchet-join` | Secret holding the initial join key |
 | `state.mode` | `statefulset` | `statefulset` (PVC, zero RBAC) or `secret` (Deployment + single-Secret Role) |

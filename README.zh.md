@@ -28,7 +28,7 @@ latchet-server --data /var/lib/latchet init --advertise net.example.com
 latchet-server --data /var/lib/latchet run
 ```
 
-容器镜像是 `ghcr.io/latchet-dev/latchet-server` 和 `ghcr.io/latchet-dev/latchet-relay`，目前只有 amd64；`packaging/docker/compose.yml` 同时启动这两个。要开放哪些端口、怎么管理，见[运行控制服务器](docs/operator/server.md)和[运行中继](docs/operator/relay.md)（英文）。
+容器镜像是 `ghcr.io/latchet-dev/latchet-server` 和 `ghcr.io/latchet-dev/latchet-relay`，有 amd64、arm64、riscv64 三种架构；`packaging/docker/compose.yml` 同时启动这两个。要开放哪些端口、怎么管理，见[运行控制服务器](docs/operator/server.md)和[运行中继](docs/operator/relay.md)（英文）。
 
 ## 文档
 
