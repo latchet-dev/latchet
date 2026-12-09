@@ -838,7 +838,9 @@ release@latchet.dev namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAA
 ```
 
 3. **`ssh-keygen`** from OpenSSH 8.2 or newer. It is already installed on
-   macOS, current Linux systems and Windows 10 and 11.
+   macOS and current Linux systems. Windows 11 includes OpenSSH 8.6 or newer
+   as an optional feature. A fresh Windows 10 includes OpenSSH 8.1, which is
+   too old; Windows Update brings it to a newer version.
 
 ## Check the signature
 
@@ -1594,9 +1596,9 @@ See [Run a Latchet node in Kubernetes](operator/kubernetes.md).
 ## Verify the download
 
 The installer verifies SHA-256 before unpacking. If `ssh-keygen` (OpenSSH 8.2
-or newer) is on `PATH`, it also verifies `SHA256SUMS.sig` with the embedded
+or newer) is in `System32\OpenSSH` on Windows or on `PATH`, it also verifies `SHA256SUMS.sig` with the embedded
 release keys. Without it, or when the installed `ssh-keygen` cannot read the
-embedded release keys (the OpenSSH in Windows 10 is 8.1), the installer says so
+embedded release keys (a fresh Windows 10 has OpenSSH 8.1), the installer says so
 and checks SHA-256 only. That choice depends on the tool and the embedded keys,
 never on the downloaded signature. When `ssh-keygen` can read the keys, any
 signature that does not verify stops the install. For
