@@ -163,7 +163,12 @@ Read-Host 'Press Enter to close this window' | Out-Null
 exit `$exit
 "@
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        # Only a PowerShell console host can take -EncodedCommand and report its
+        # exit code; ISE and other hosts run Windows PowerShell instead.
         $shell = (Get-Process -Id $PID).Path
+        if ((Split-Path -Leaf $shell) -notin @('powershell.exe', 'pwsh.exe')) {
+            $shell = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+        }
         try {
             $process = Start-LatchetElevated -FilePath $shell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)
         } catch {
