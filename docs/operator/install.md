@@ -227,9 +227,9 @@ See [Run a Latchet node in Kubernetes](kubernetes.md).
 ## Verify the download
 
 The installer verifies SHA-256 before unpacking. If `ssh-keygen` (OpenSSH 8.2
-or newer) is on `PATH`, it also verifies `SHA256SUMS.sig` with the embedded
+or newer) is in `System32\OpenSSH` on Windows or on `PATH`, it also verifies `SHA256SUMS.sig` with the embedded
 release keys. Without it, or when the installed `ssh-keygen` cannot read the
-embedded release keys (the OpenSSH in Windows 10 is 8.1), the installer says so
+embedded release keys (a fresh Windows 10 has OpenSSH 8.1), the installer says so
 and checks SHA-256 only. That choice depends on the tool and the embedded keys,
 never on the downloaded signature. When `ssh-keygen` can read the keys, any
 signature that does not verify stops the install. For
