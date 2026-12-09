@@ -186,7 +186,8 @@ const RESOLVER_FILE_MARK: &str = "# latchet: managed resolver file, removed when
 /// Most resolver files written; a map with more domains is cut at this many.
 const MAX_RESOLVER_FILES: usize = 256;
 
-/// Per-domain resolver files: `<dir>/<domain>` names the answerer.
+/// Per-domain resolver files: `<dir>/<domain>` names the answerer and, for the
+/// search domains, lists the domain itself as a search domain.
 ///
 /// macOS sends every query under a domain that has a file in `/etc/resolver`
 /// to the name servers in that file, and every other query to the machine's
@@ -219,8 +220,19 @@ impl ResolverDir {
         if !self.dir.is_dir() {
             std::fs::create_dir_all(&self.dir)?;
         }
-        let content = format!("{RESOLVER_FILE_MARK}\nnameserver {resolver}\n");
+        let searched: Vec<String> = valid_domains(&domains.search)
+            .into_iter()
+            .map(|domain| domain.to_ascii_lowercase())
+            .collect();
         for domain in &wanted {
+            // A `search` line makes the system try `<name>.<domain>` for a
+            // single label such as `db`, the same as the Linux resolvers do.
+            // It sits in the file of the domain itself, so the lookup it
+            // causes is routed to the answerer and no other file is needed.
+            let mut content = format!("{RESOLVER_FILE_MARK}\nnameserver {resolver}\n");
+            if searched.contains(domain) {
+                content.push_str(&format!("search {domain}\n"));
+            }
             let path = self.dir.join(domain);
             match std::fs::read_to_string(&path) {
                 Ok(current) if current == content => continue,
