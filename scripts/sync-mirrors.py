@@ -152,6 +152,16 @@ def add_libs(checkout, libs, rev):
             found[entry.name] = archive
     if not found:
         raise ValueError(f"{libs}: no <goos>_<goarch>/{ARCHIVE} found")
+    # Each archive says which commit its build job ran at; a library built from
+    # any other commit than the mirrored one must not be published as its binary.
+    expected = f"latchet-dev/latchet@{rev}"
+    for platform, archive in found.items():
+        marker = archive.parent / "SOURCE"
+        if not marker.is_file():
+            raise ValueError(f"{marker}: missing; the build job records the commit it built")
+        built = marker.read_text().strip()
+        if built != expected:
+            raise ValueError(f"{marker}: {platform} was built from {built}, not {expected}")
     sums = []
     for platform, archive in found.items():
         data = archive.read_bytes()
@@ -162,7 +172,7 @@ def add_libs(checkout, libs, rev):
         destination.write_bytes(data)
         sums.append(f"{hashlib.sha256(data).hexdigest()}  lib/{platform}/{ARCHIVE}\n")
     (checkout / "lib" / "SHA256SUMS").write_text("".join(sums))
-    (checkout / "lib" / "SOURCE").write_text(f"latchet-dev/latchet@{rev}\n")
+    (checkout / "lib" / "SOURCE").write_text(f"{expected}\n")
     return sorted(found)
 
 

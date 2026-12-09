@@ -2,7 +2,7 @@
 # Debian 11's binutils cannot link riscv64 binaries cleanly, so RISC-V builds
 # run on Debian 12 (Bookworm), whose glibc is 2.36.
 ARG REGISTRY_PREFIX
-FROM ${REGISTRY_PREFIX}rust:1.89.0-bookworm
+FROM ${REGISTRY_PREFIX}rust:1.89.0-bookworm@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc-riscv64-linux-gnu libc6-dev-riscv64-cross python3 \

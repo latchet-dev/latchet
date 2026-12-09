@@ -2,7 +2,7 @@
 # library the glibc builds then need at run time. Built locally by
 # scripts/build-release.sh; nothing is published.
 ARG REGISTRY_PREFIX
-FROM ${REGISTRY_PREFIX}rust:1.89.0-bullseye
+FROM ${REGISTRY_PREFIX}rust:1.89.0-bullseye@sha256:8f72d971a31b278cebdb2eb64a44c3900ff27c716a4ef6f4db05946d10c9ae4e
 
 # gcc-aarch64-linux-gnu links the ARM64 glibc build against Debian 11's own
 # ARM64 C library, so the glibc floor is the same on both architectures. clang

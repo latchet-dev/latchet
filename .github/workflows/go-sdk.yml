@@ -144,6 +144,7 @@ jobs:
           for a in liblatchet_ffi.a liblatchet_ffi_packet.a; do
             echo "${{ matrix.platform }} $a $(wc -c < "$lib/$a") bytes, gzip -9 $(gzip -9 -c "$lib/$a" | wc -c) bytes"
           done
+          echo "latchet-dev/latchet@$GITHUB_SHA" > "$lib/SOURCE"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: go-lib-${{ matrix.platform }}

@@ -84,6 +84,9 @@ jobs:
           cargo build --release --locked --target aarch64-pc-windows-msvc -p latchet-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          python scripts/check-size-budgets.py --binary 'aarch64-pc-windows-msvc=target\aarch64-pc-windows-msvc\release\latchet.exe'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           $staging = Join-Path $env:RUNNER_TEMP 'latchet-winarm-smoke'
           $installDir = Join-Path $env:LOCALAPPDATA 'Latchet'
           New-Item -ItemType Directory -Path $staging -Force | Out-Null
