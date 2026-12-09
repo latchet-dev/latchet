@@ -2,7 +2,7 @@
 # Go SDK quick reference
 
 Module: `latchet.dev/latchet` (Apache-2.0), Go 1.21 or newer, cgo enabled.
-Install per [Installing an SDK](install-sdk.md).
+Install per [Installing an SDK](install-sdk.md): from 0.1.2, `go get latchet.dev/latchet@v0.1.2` is enough.
 
 <!-- sdk-footprint:go -->
 Measured footprint on Linux amd64 (`v0.1.0`): **6.6 MiB** binary increment by default (**6.0 MiB** with `go build -ldflags="-s -w"`; 7.4 MiB / 4.9 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
@@ -169,5 +169,6 @@ if errors.As(err, &e) && e.CodeIs("policy_denied") {
 
 ## Platforms
 
-Linux (`amd64` and `arm64`) and macOS are supported. Linux `riscv64` builds from the
-repository; the published `v0.1.1` module does not include it. Windows is not supported.
+Linux (`amd64`, `arm64` and `riscv64`) and macOS (`amd64` and `arm64`) are supported
+from 0.1.2, whose module carries the prebuilt library for each. The `v0.1.1` module
+has no `riscv64` link settings and no library. Windows is not supported.

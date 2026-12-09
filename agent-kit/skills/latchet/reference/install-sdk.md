@@ -74,24 +74,21 @@ Measured footprint on Linux amd64 (`v0.1.0`): **6.6 MiB** binary increment by de
 <!-- /sdk-footprint:go -->
 
 ```sh
-go get latchet.dev/latchet@v0.1.1
+go get latchet.dev/latchet@v0.1.2
 ```
 
-The module needs cgo (`CGO_ENABLED=1` and a C compiler). It links a static
-Rust library that is not part of the module download, so build it once with a
-Rust toolchain from a checkout of the module
-([`latchet-dev/latchet-go`](https://github.com/latchet-dev/latchet-go)) and
-point `go.mod` at that checkout (see [Go SDK quick reference](api-go.md)):
+From 0.1.2 this is all: the module carries the prebuilt static library for
+Linux (amd64, arm64, riscv64) and macOS (amd64, arm64), so `go build` needs only
+cgo (`CGO_ENABLED=1` and a C compiler) and no Rust toolchain. Check the library
+against `lib/SHA256SUMS` in the module; `lib/SOURCE` names the commit it was
+built from. Windows is not supported. The `latchet_packet` build tag needs the
+packet library, which the module does not carry: build it with
+`bindings/go/build.sh --packet` from a checkout.
 
-```sh
-git clone --branch v0.1.1 https://github.com/latchet-dev/latchet-go
-make -C latchet-go build
-```
-
-```go
-require latchet.dev/latchet v0.1.1
-replace latchet.dev/latchet => ./latchet-go
-```
+With 0.1.1 the library is not in the module: clone
+[`latchet-dev/latchet-go`](https://github.com/latchet-dev/latchet-go) at `v0.1.1`,
+run `make -C latchet-go build`, and add `replace latchet.dev/latchet => ./latchet-go`
+to `go.mod`.
 
 ## Kotlin
 
@@ -162,4 +159,5 @@ npm install "./latchet-${VERSION}.tgz"
 
 The Rust archive (`latchet-rust-${VERSION}.tar.gz`) is used with a `path`
 dependency on `crates/latchet` inside it; the Go archive
-(`latchet-go-${VERSION}.tar.gz`) is built and used like the checkout above.
+(`latchet-go-${VERSION}.tar.gz`) is built with `make build` inside it and used
+through a `replace` line in `go.mod`.
