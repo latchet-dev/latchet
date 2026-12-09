@@ -10,8 +10,10 @@
 #   daemon       latchet.service joins the lab network with --tun --dns, the
 #                per-link resolver configuration points the latchet0 link at
 #                the reserved answerer, /etc/resolv.conf keeps pointing at the
-#                resolved stub, and systemctl stop removes the per-link
-#                configuration again
+#                resolved stub, a daemon killed with SIGABRT (what a panic
+#                ends in) or SIGKILL is restarted by systemd and comes back
+#                with its link configuration, and systemctl stop removes the
+#                per-link configuration again
 #   hardening    inside the daemon's own mount namespace /etc is not writable
 #                and the state directory is, with the unit's default
 #                ReadWritePaths; the packaged drop-in is what grants /etc
@@ -272,7 +274,56 @@ else
     fail_step "daemon.stub-answers-suffix" "answer=$peer_answer for $name.$SUFFIX via stub"
 fi
 
-# 3f. stopping the unit removes the per-link setting again.
+# 3f. a daemon that dies without cleaning up is started again by systemd. The
+# release CLI is built with panic=abort, so a panic ends the process with
+# SIGABRT; SIGKILL is the other way to die without running any cleanup. After
+# each, systemd starts a new process, which registers again and puts the
+# per-link resolver configuration back on a fresh latchet0.
+crash_restart() { # SIGNAL
+    local signal="$1" old_pid new_pid restarts_before restarts_after relinked=false
+    old_pid="$(main_pid_of)"
+    restarts_before="$(lab_compose exec -T systemd systemctl show -p NRestarts --value latchet.service | tr -d "$(printf '\\r')")"
+    if [ -z "$old_pid" ] || [ "$old_pid" = 0 ]; then
+        fail_step "crash.$signal" "latchet.service reports no MainPID"
+        return
+    fi
+    lab_compose exec -T systemd kill -s "$signal" "$old_pid"
+    new_pid=""
+    for _ in $(seq 1 60); do
+        new_pid="$(main_pid_of)"
+        if [ -n "$new_pid" ] && [ "$new_pid" != 0 ] && [ "$new_pid" != "$old_pid" ]; then
+            break
+        fi
+        new_pid=""
+        sleep 0.5
+    done
+    restarts_after="$(lab_compose exec -T systemd systemctl show -p NRestarts --value latchet.service | tr -d "$(printf '\\r')")"
+    if [ -z "$new_pid" ] || [ "$restarts_after" != "$((restarts_before + 1))" ]; then
+        fail_step "crash.$signal.restarted" "pid $old_pid -> ${new_pid:-none}, NRestarts $restarts_before -> $restarts_after"
+        return
+    fi
+    pass_step "crash.$signal.restarted"
+    for _ in $(seq 1 60); do
+        out="$(lab_compose exec -T systemd "$LATCHET" --json --state-dir /var/lib/latchet status 2>/dev/null || true)"
+        state="$(lab_compose exec -T systemd resolvectl status latchet0 2>/dev/null | tr -d "$(printf '\\r')")"
+        if printf '%s' "$out" | grep -q '"state": *"registered"' && printf '%s' "$state" | grep -q "$RESOLVER"; then
+            relinked=true
+            break
+        fi
+        sleep 0.5
+    done
+    links="$(lab_compose exec -T systemd sh -c 'ip -o link show | grep -c "latchet0"' | tr -d "$(printf '\\r')")"
+    answer="$(lab_compose exec -T systemd sh -c "dig +short +time=3 +tries=2 @127.0.0.53 '$name.$SUFFIX' 2>/dev/null" | tr -d "$(printf '\\r')" | head -1)"
+    if [ "$relinked" = true ] && [ "$links" = 1 ] && [ -n "$answer" ]; then
+        pass_step "crash.$signal.recovered"
+    else
+        fail_step "crash.$signal.recovered" "registered+link-dns=$relinked latchet0-links=$links answer=$answer"
+    fi
+}
+crash_restart ABRT
+crash_restart KILL
+
+# 3g. stopping the unit removes the per-link setting again.
 if lab_compose exec -T systemd sh -c 'systemctl stop latchet.service'; then
     pass_step "daemon.stop"
 else

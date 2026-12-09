@@ -1,4 +1,4 @@
-<!-- source-sha256: 5ac6b6327acd326aad7e7f8e448360532641108d6eac97522dc323c9255d2911 -->
+<!-- source-sha256: b1d59776099de41d7ba3f07525a5a3697ac5ef92437aa313d9302e056bf8eabd -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -97,7 +97,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明：
 
 ~~~sh
-docker run -d --name latchet \
+docker run -d --name latchet --restart unless-stopped \
     --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     -e LATCHET_JOIN \
     -e LATCHET_NAME=web \
@@ -121,6 +121,7 @@ services:
       LATCHET_EXPOSE: "8080 --target 127.0.0.1:80"
     volumes:
       - latchet-state:/var/lib/latchet
+    restart: unless-stopped
 
   app:
     image: nginx:1.30.7-alpine
@@ -128,12 +129,13 @@ services:
     depends_on:
       latchet:
         condition: service_healthy
+    restart: unless-stopped
 ~~~
 
 要用 TUN 模式，需要传入 `/dev/net/tun`、`NET_ADMIN` 和 `--tun`：
 
 ~~~sh
-docker run -d --name latchet-tun -e LATCHET_JOIN \
+docker run -d --name latchet-tun --restart unless-stopped -e LATCHET_JOIN \
     --user 0 --device /dev/net/tun --cap-add NET_ADMIN \
     -v latchet-tun-state:/var/lib/latchet ghcr.io/latchet-dev/latchet:latest \
     up --state-dir /var/lib/latchet --tun
