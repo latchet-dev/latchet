@@ -98,6 +98,20 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText((Join-Path $staging 'SHA256SUMS'), "$hash  latchet-windows-arm64.zip`n")
 
+          # The installer refuses to run without release verification keys when
+          # ssh-keygen is present, so sign the sums with a throwaway key and
+          # bake its public half into a copy of the installer, as a release does.
+          $signKey = Join-Path $staging 'smoke_key'
+          ssh-keygen -q -t ed25519 -N '' -C smoke -f $signKey
+          if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen could not create the smoke-test key' }
+          $pub = (Get-Content -LiteralPath "$signKey.pub" -Raw).Trim() -split ' '
+          $signers = "smoke namespaces=`"latchet-release`" $($pub[0]) $($pub[1])"
+          ssh-keygen -q -Y sign -f $signKey -n latchet-release (Join-Path $staging 'SHA256SUMS')
+          if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen could not sign SHA256SUMS' }
+          $installer = Join-Path $staging 'get.ps1'
+          $template = [IO.File]::ReadAllText((Join-Path $PWD 'scripts\get.ps1'))
+          [IO.File]::WriteAllText($installer, $template.Replace('@LATCHET_ALLOWED_SIGNERS@', $signers), (New-Object Text.UTF8Encoding($false)))
+
           $portFile = Join-Path $staging 'port.txt'
           $job = Start-Job -ArgumentList $staging, $portFile -ScriptBlock {
             param([string]$Root, [string]$PortFile)
@@ -148,7 +162,7 @@ jobs:
             }
             $port = (Get-Content -LiteralPath $portFile -Raw).Trim()
             $env:LATCHET_DOWNLOAD_BASE = "http://127.0.0.1:$port"
-            & .\scripts\get.ps1 -User
+            & $installer -User
             $installedExe = Join-Path $installDir 'latchet.exe'
             if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf)) {
               throw "Expected installed binary at $installedExe"

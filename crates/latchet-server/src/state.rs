@@ -9322,33 +9322,48 @@ mod tests {
         // on one mutex and a registration burst starved behind them. Builds
         // outside the lock overlap, and the snapshot is taken once for the
         // whole version.
+        //
+        // The test proves the property with locks instead of a wall clock: the
+        // state lock and both snapshot gates are held by this thread for the
+        // whole run, so a build that took any of them could not finish. Four
+        // builder threads rendezvous on a barrier before building, so all of
+        // them are in flight together. A wall-clock speedup ratio could not
+        // tell overlap from scheduler noise on a shared CI machine.
         let (directory, server) = loaded_server("concurrent-maps", 800);
-        // Warm the snapshot cache so the measurement is map builds only.
+        // Warm the snapshot cache so the builds are map builds only.
         server.netmap_for(node_key(1)).expect("warm map");
-        let serial_started = Instant::now();
-        for _ in 0..200 {
-            server.netmap_for(node_key(1)).expect("map");
-        }
-        let serial = serial_started.elapsed();
         let threads = 4;
-        let per_thread = 50;
-        let parallel_started = Instant::now();
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                let server = Arc::clone(&server);
-                scope.spawn(move || {
-                    for _ in 0..per_thread {
-                        server.netmap_for(node_key(1)).expect("map");
-                    }
-                });
-            }
-        });
-        let parallel = parallel_started.elapsed();
-        eprintln!("perf: 800-node map build serial 200 {serial:?}, parallel 4x50 {parallel:?}");
-        assert!(
-            parallel.as_secs_f64() < serial.as_secs_f64() * 0.625,
-            "concurrent map builds did not overlap: serial {serial:?}, parallel {parallel:?}"
-        );
+        let per_thread = 5;
+        let barrier = Arc::new(std::sync::Barrier::new(threads + 1));
+        let (done, finished) = std::sync::mpsc::channel();
+        let state_guard = server.lock();
+        let snapshot_gate = server
+            .snapshot_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let compile_gate = server
+            .compile_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for _ in 0..threads {
+            let server = Arc::clone(&server);
+            let barrier = Arc::clone(&barrier);
+            let done = done.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..per_thread {
+                    server.netmap_for(node_key(1)).expect("map");
+                }
+                let _ = done.send(());
+            });
+        }
+        barrier.wait();
+        for _ in 0..threads {
+            finished
+                .recv_timeout(Duration::from_secs(120))
+                .expect("a map build waited for a lock that serialises builds");
+        }
+        drop((state_guard, snapshot_gate, compile_gate));
         let _ = fs::remove_dir_all(&directory);
     }
 
