@@ -31,6 +31,9 @@ use crate::tun::CommandRunner;
 /// The comment of every rule this program writes.
 pub const RULE_COMMENT: &str = "latchet: managed rule, removed when latchet stops";
 
+/// The line a script prints when every step ran.
+const DONE_MARKER: &str = "latchet-done";
+
 /// Most domains one rule lists; a map with more is cut at this many.
 const MAX_DOMAINS: usize = 256;
 
@@ -137,13 +140,16 @@ fn namespaces(domains: &Domains) -> Vec<String> {
 /// own: an error does not stop the lines after it, and a block that spans lines
 /// is not run at all. So the script is a single line, a `try` around all steps
 /// that stops at the first error, reports it on standard error and exits with a
-/// failing code. The DnsClient module is loaded from System32 by its full path
-/// first.
+/// failing code. Success is also announced by [`DONE_MARKER`] as the last line
+/// of standard output, because the exit code of a script read from standard
+/// input is not something every PowerShell version passes on reliably. The
+/// DnsClient module is loaded from System32 by its full path first.
 fn script_line(steps: &[String]) -> String {
     format!(
-        "try {{ $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Import-Module -Name {}; {} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}; exit 0\n",
+        "try {{ $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Import-Module -Name {}; {}; [Console]::Out.WriteLine({}) }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}; exit 0\n",
         quote(&module_path()),
-        steps.join("; ")
+        steps.join("; "),
+        quote(DONE_MARKER)
     )
 }
 
@@ -234,13 +240,19 @@ fn environment() -> [(&'static str, String); 1] {
 
 fn run(runner: &dyn CommandRunner, program: &str, script: &str) -> io::Result<()> {
     let output = runner.run_with_input_env(program, &arguments(), script, &environment())?;
-    if output.success {
+    // The marker is what counts: it is only printed after the last step.
+    if output.success && output.stdout.lines().any(|line| line.trim() == DONE_MARKER) {
         return Ok(());
     }
     let detail = if output.stderr.trim().is_empty() {
         output.stdout.trim()
     } else {
         output.stderr.trim()
+    };
+    let detail = if detail.is_empty() {
+        "PowerShell did not report that the change was made"
+    } else {
+        detail
     };
     let kind = if detail.contains("Access is denied")
         || detail.contains("UnauthorizedAccess")
@@ -290,7 +302,7 @@ mod tests {
             ));
             Ok(CommandOutput {
                 success: true,
-                stdout: String::new(),
+                stdout: format!("{DONE_MARKER}\n"),
                 stderr: String::new(),
             })
         }
@@ -425,5 +437,37 @@ mod tests {
         // The names themselves are in the script, up to the cap.
         assert!(script.len() > 32767);
         assert!(script.contains(&"b".repeat(55)));
+    }
+
+    #[test]
+    fn a_run_without_the_done_marker_is_a_failure_whatever_the_exit_code() {
+        struct Silent;
+        impl CommandRunner for Silent {
+            fn run(&self, _: &str, _: &[String]) -> io::Result<CommandOutput> {
+                unreachable!()
+            }
+            fn run_with_input_env(
+                &self,
+                _: &str,
+                _: &[String],
+                _: &str,
+                _: &[(&str, String)],
+            ) -> io::Result<CommandOutput> {
+                Ok(CommandOutput {
+                    success: true,
+                    stdout: String::from("some other output\n"),
+                    stderr: String::new(),
+                })
+            }
+        }
+        assert!(remove_stale(&Silent, "powershell.exe").is_err());
+    }
+
+    #[test]
+    fn every_script_prints_the_marker_last_inside_the_try() {
+        let script = remove_script(None);
+        assert!(script.contains(&format!(
+            "; [Console]::Out.WriteLine('{DONE_MARKER}') }} catch"
+        )));
     }
 }

@@ -68,6 +68,13 @@ pub fn default_hosts_path() -> PathBuf {
 /// The error for a device that could not be created for another reason than
 /// permission.
 pub fn open_failure(error: &io::Error) -> ErrorObject {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        return ErrorObject::new(
+            ErrorCode::IoError,
+            format!("The TUN adapter could not be created: {error}."),
+        )
+        .with_hint("Stop the other `latchet up --tun` first (a scheduled task or service may be running it), then start this one again.");
+    }
     if matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::InvalidData
@@ -124,6 +131,9 @@ impl TunDevice {
     /// Needs Administrator rights. A missing wintun.dll is reported as
     /// `NotFound`, a refused adapter as `PermissionDenied`.
     pub fn open(config: &TunConfig) -> io::Result<Self> {
+        // Another TUN daemon owns the adapter and its resolver rule; cleaning
+        // up here would take its name resolution away.
+        wintun::lock_instance()?;
         // A run that was killed leaves its resolver rule behind (the adapter,
         // its routes and its suffix went with the process). Remove it before
         // anything else, so a start that fails below still cleans up.
