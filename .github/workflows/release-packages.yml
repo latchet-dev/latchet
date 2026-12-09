@@ -200,7 +200,11 @@ jobs:
         if: matrix.target == 'riscv64gc-unknown-linux-gnu'
         # No riscv64 runner exists: the addon is cross-linked against glibc
         # 2.31 like the Python wheel. zig 0.13 lacks the riscv64 glibc headers.
-        run: pip install "ziglang==0.14.1" "cargo-zigbuild==0.24.1"
+        run: |
+          pip install "ziglang==0.14.1" "cargo-zigbuild==0.24.1"
+          # pip falls back to a user install here, and cargo finds its
+          # zigbuild subcommand only through PATH.
+          echo "$(python3 -m site --user-base)/bin" >> "$GITHUB_PATH"
       - name: Build platform native addon
         shell: bash
         run: |

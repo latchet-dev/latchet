@@ -106,7 +106,7 @@ elif [ "$target" = riscv64gc-unknown-linux-gnu ] && [ "$(uname -m)" != riscv64 ]
     # No riscv64 runner exists, so the addon is cross-linked with zig against
     # glibc 2.31, the same floor as the other Linux packages. The system
     # binutils of older distributions cannot link riscv64 Rust code at all.
-    if ! cargo zigbuild --help >/dev/null 2>&1; then
+    if ! cargo zigbuild --help >/dev/null; then
         echo "cargo-zigbuild and zig are required to cross-build $target (pip install ziglang==0.14.1 cargo-zigbuild)" >&2
         exit 1
     fi
