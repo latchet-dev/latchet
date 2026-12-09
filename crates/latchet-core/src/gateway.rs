@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
-use latchet_proto::control::{ConnectionEvent, EventResult};
+use latchet_proto::control::{ConnectionEvent, EventDirection, EventResult};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
 use latchet_proto::limits::MAX_INGRESS_PER_GATEWAY;
@@ -185,6 +185,7 @@ impl IngressHost for NodeHost {
         if let Some(result) = connection.result.reported() {
             node.record_connection_event(ConnectionEvent {
                 peer: connection.target,
+                dir: EventDirection::Outbound,
                 proto: Proto::Tcp,
                 port: connection.port,
                 result,

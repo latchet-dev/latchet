@@ -25,7 +25,7 @@ use crate::daemon::view::{
     PeerView, PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
-use crate::login::login_command;
+use crate::login::{login_command, LoginOptions};
 use crate::sys;
 
 /// Default daemon runtime thread count, overridable with `LATCHET_WORKER_THREADS`.
@@ -238,6 +238,9 @@ pub enum Command {
         /// Save the join key to FILE as environment lines and exit, for installers.
         #[arg(long, hide = true, value_name = "FILE")]
         env_file: Option<PathBuf>,
+        /// Record this node as a server in the account; without it the account infers the kind.
+        #[arg(long, value_name = "KIND", value_parser = ["server"])]
+        kind: Option<String>,
         #[command(flatten)]
         args: UpArgs,
     },
@@ -861,10 +864,16 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             server,
             no_browser,
             env_file,
+            kind,
             args,
         } => {
             check_up_args(&args)?;
-            login_command(&server, no_browser, env_file, args, state_dir, join, json).await
+            let options = LoginOptions {
+                no_browser,
+                env_file,
+                kind: kind.as_deref(),
+            };
+            login_command(&server, options, args, state_dir, join, json).await
         }
         Command::Status { live, ready } => {
             let status: StatusView =

@@ -827,10 +827,17 @@ Reports observed connection outcomes (`1..500` entries).
 | Member | Type | Meaning |
 |---|---|---|
 | `peer` | string | Peer NodeId, 64 lowercase hex |
+| `dir` | string | Optional. `outbound` (default) when the reporting node opened the connection, `inbound` when `peer` opened it to the reporting node. |
 | `proto` | string | `tcp` or `udp` |
 | `port` | integer | `1..65535` |
 | `result` | string | `allowed`, `denied`, or `not_published` |
 | `ts` | integer | UNIX seconds of attempt |
+
+Both ends of one connection report it, each from its own side. A consumer that
+shows who connected to whom reads an `inbound` event with the two nodes swapped,
+so the same connection reported by both ends with the same result is one
+record. Different results stay separate: the opener may see `allowed` where the
+receiver saw `not_published`. A node sends `dir` only when it is `inbound`.
 
 Events older than 7 days or more than 60 seconds in the future are dropped
 silently without failing the batch. Result: `{}`. Rate limit: 1 per 5 seconds.
