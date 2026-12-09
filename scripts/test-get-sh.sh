@@ -37,7 +37,7 @@ check() {
     expected=$1
     mode=$2
     got=0
-    PATH="$work/bin:$PATH" FAKE_DL="$work/dl" FAKE_MODE=$mode download_base=http://x work="$work" sh -c ". '$work/fn.sh'; verify_release_signature" || got=$?
+    env PATH="$work/bin:$PATH" FAKE_DL="$work/dl" FAKE_MODE="$mode" download_base=http://x work="$work" sh -c '. "$work/fn.sh"; verify_release_signature' || got=$?
     if [ "$got" = "$expected" ]; then echo "PASS $mode -> $expected"; else echo "FAIL $mode -> $got, expected $expected"; failures=$((failures + 1)); fi
 }
 check 0 ok
