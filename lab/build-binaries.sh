@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the binaries the lab scenarios run inside containers.
-# Usage: lab/build-binaries.sh [gnu|musl|all|memory-first]   (default gnu)
+# Usage: lab/build-binaries.sh [gnu|musl|all|memory-first|panic-test]   (default gnu)
 # gnu builds the glibc release binaries in the pinned Debian 11 build image, so
 # the lab runs what is shipped; musl builds the static ones that small systems
 # and the Alpine scenarios use. Binaries land under
@@ -24,11 +24,19 @@ if [ "${1:-}" = memory-first ]; then
     bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml
     exit
 fi
+# panic-test builds the glibc CLI with the test-panic feature into
+# target/panic-test/x86_64-unknown-linux-gnu/release, for the systemd scenario
+# to check what a panic in the daemon does. Release builds never carry it.
+if [ "${1:-}" = panic-test ]; then
+    export RELEASE_COPY_DIR="target/panic-test/x86_64-unknown-linux-gnu/release"
+    bash "$ROOT_DIR/scripts/build-release.sh" --build-linux x86_64-unknown-linux-gnu -p latchet-cli --features test-panic
+    exit
+fi
 case "${1:-gnu}" in
     gnu) libcs=(gnu) ;;
     musl) libcs=(musl) ;;
     all) libcs=(gnu musl) ;;
-    *) echo "Usage: $0 [gnu|musl|all|memory-first]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [gnu|musl|all|memory-first|panic-test]" >&2; exit 2 ;;
 esac
 for libc in "${libcs[@]}"; do
     triple="x86_64-unknown-linux-$libc"
