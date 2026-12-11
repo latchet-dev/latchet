@@ -437,6 +437,7 @@ name = "latchet-tun"
 version = "0.1.2"
 dependencies = [
  "latchet-proto",
+ "ring",
  "smoltcp",
  "thiserror",
  "tokio",

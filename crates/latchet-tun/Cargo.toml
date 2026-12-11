@@ -19,6 +19,9 @@ include = ["Cargo.toml", "src/**"]
 # crate uses the same parsing and matching code as the node instead of a second
 # copy of it.
 latchet-proto = { version = "0.1.2", path = "../latchet-proto" }
+# SHA-256 spreads peer names over the pinned local addresses. ring is already
+# the one cryptography provider of the protocol crate, so this adds no crate.
+ring = { workspace = true }
 smoltcp = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
