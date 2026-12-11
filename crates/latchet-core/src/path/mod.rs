@@ -2727,7 +2727,7 @@ mod tests {
         let own_v4: Ipv4Addr = "100.114.240.2".parse().unwrap();
         let own_v6: std::net::Ipv6Addr = "fdaa:b2e9:7684:358e::1".parse().unwrap();
         let overlay = Some((own_v4, Some(own_v6)));
-        let lan: IpAddr = "172.18.0.7".parse().unwrap();
+        let lan: IpAddr = "192.0.2.7".parse().unwrap();
         let other_overlay: IpAddr = "100.114.240.3".parse().unwrap();
         assert!(super::is_own_overlay(IpAddr::V4(own_v4), overlay));
         assert!(super::is_own_overlay(IpAddr::V6(own_v6), overlay));
