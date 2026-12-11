@@ -26,7 +26,7 @@ DEFAULT_STATE_KEY = "latchet_peer"
 class PeerMiddleware:
     """Puts the network peer into `scope["state"]["latchet_peer"]`.
 
-    The value is a dictionary with the peer's `key`, `name`, `tags` and `ip`,
+    The value is a dictionary with the peer's `key`, `name`, `tags` and `ip6`,
     or None when the connection did not arrive through the node's exposed service
     (a health check from the local machine, for example). The request is never
     rejected because the identity is unknown.

@@ -514,6 +514,13 @@ func TestExposeAndWhois(t *testing.T) {
 	if name := labName(t, client); peer.Name != name {
 		t.Fatalf("expected %q, got %+v", name, peer)
 	}
+	clientStatus, err := client.Status()
+	if err != nil {
+		t.Fatalf("client status: %v", err)
+	}
+	if peer.IP6 == "" || peer.IP6 != clientStatus.IP6 {
+		t.Fatalf("whois ip6 %q, the peer reports %q", peer.IP6, clientStatus.IP6)
+	}
 	if closer, ok := conn.(interface{ CloseWrite() error }); ok {
 		_ = closer.CloseWrite()
 	}

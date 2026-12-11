@@ -13,7 +13,7 @@ struct PeerJson<'a> {
     key: String,
     name: &'a str,
     tags: &'a [String],
-    ip: String,
+    ip6: String,
 }
 
 impl<'a> PeerJson<'a> {
@@ -22,7 +22,7 @@ impl<'a> PeerJson<'a> {
             key: peer.key.to_hex(),
             name: peer.name.as_str(),
             tags: &peer.tags,
-            ip: peer.ip.to_string(),
+            ip6: peer.ip6.to_string(),
         }
     }
 }
@@ -32,7 +32,7 @@ struct PeerStatusJson<'a> {
     key: String,
     name: &'a str,
     tags: &'a [String],
-    ip: String,
+    ip6: String,
     online: bool,
     paused: bool,
     path: Option<String>,
@@ -47,7 +47,7 @@ impl<'a> PeerStatusJson<'a> {
             key: peer.peer.key.to_hex(),
             name: peer.peer.name.as_str(),
             tags: &peer.peer.tags,
-            ip: peer.peer.ip.to_string(),
+            ip6: peer.peer.ip6.to_string(),
             online: peer.online,
             paused: peer.paused,
             path: peer.path.as_ref().map(|path| path.kind.to_string()),
@@ -87,7 +87,7 @@ impl StatsJson {
 struct StatusJson<'a> {
     status: &'a Status,
     node_id_hex: String,
-    ip_str: Option<String>,
+    ip6_str: Option<String>,
     peers: Vec<PeerStatusJson<'a>>,
     stats: StatsJson,
 }
@@ -121,7 +121,7 @@ impl<'a> Serialize for StatusJson<'a> {
         }
         s.serialize_field("node_id", &self.node_id_hex)?;
         s.serialize_field("name", &self.status.name.as_deref())?;
-        s.serialize_field("ip", &self.ip_str)?;
+        s.serialize_field("ip6", &self.ip6_str)?;
         let network = self.status.network.as_ref().map(|network| NetworkJson {
             id: &network.id,
             suffix: &network.suffix,
@@ -147,7 +147,7 @@ pub(crate) fn status_text(node: &Node) -> String {
     let status = node.status();
     let payload = StatusJson {
         node_id_hex: status.node_id.to_hex(),
-        ip_str: status.ip.map(|ip| ip.to_string()),
+        ip6_str: status.ip6.map(|ip| ip.to_string()),
         peers: status.peers.iter().map(PeerStatusJson::of).collect(),
         stats: StatsJson::of(node.stats()),
         status: &status,

@@ -7,7 +7,7 @@
 //! older SDK. That is why every one of them is `#[non_exhaustive]`.
 
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use latchet_core::gateway as core_gateway;
 use latchet_core::node as core_node;
@@ -219,8 +219,8 @@ pub struct PeerInfo {
     pub name: String,
     /// The tags the network gave the peer.
     pub tags: Vec<String>,
-    /// The peer's overlay address.
-    pub ip: Ipv4Addr,
+    /// The peer's network address.
+    pub ip6: Ipv6Addr,
 }
 
 impl PeerInfo {
@@ -233,7 +233,7 @@ impl PeerInfo {
                 .iter()
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
-            ip: peer.ip,
+            ip6: peer.ip6,
         }
     }
 }
@@ -389,8 +389,8 @@ pub struct Status {
     pub node_id: NodeId,
     /// The name the network assigned, once registered.
     pub name: Option<String>,
-    /// The overlay address the network assigned, once registered.
-    pub ip: Option<Ipv4Addr>,
+    /// This node's network address, once registered.
+    pub ip6: Option<Ipv6Addr>,
     /// The network this node joined, once registered.
     pub network: Option<NetworkInfo>,
     /// Version of the network map in force, zero before the first map.
@@ -408,7 +408,7 @@ impl Status {
             state: ConnectionState::from_core(status.state),
             node_id: NodeId::from_core(status.node_id),
             name: status.name.map(|name| name.as_str().to_owned()),
-            ip: status.ip,
+            ip6: status.ip6,
             network: status.network.map(NetworkInfo::from_core),
             map_version: status.map_version,
             control_kx: status.control_kx,

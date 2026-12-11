@@ -13,7 +13,7 @@ pub struct PeerInfo {
     key: String,
     name: String,
     tags: Vec<String>,
-    ip: String,
+    ip6: String,
 }
 
 impl PeerInfo {
@@ -27,7 +27,7 @@ impl PeerInfo {
                 .iter()
                 .map(|tag| tag.as_str().to_owned())
                 .collect(),
-            ip: peer.ip.to_string(),
+            ip6: peer.ip6.to_string(),
         }
     }
 }
@@ -52,10 +52,10 @@ impl PeerInfo {
         self.tags.clone()
     }
 
-    /// The peer's overlay address, as text.
+    /// The peer's network address (IPv6), as text.
     #[getter]
-    pub fn ip(&self) -> &str {
-        &self.ip
+    pub fn ip6(&self) -> &str {
+        &self.ip6
     }
 
     /// The same fields as a plain dictionary, for JSON and for scope state.
@@ -64,7 +64,7 @@ impl PeerInfo {
         dict.set_item("key", &self.key)?;
         dict.set_item("name", &self.name)?;
         dict.set_item("tags", self.tags.clone())?;
-        dict.set_item("ip", &self.ip)?;
+        dict.set_item("ip6", &self.ip6)?;
         Ok(dict)
     }
 
@@ -157,7 +157,7 @@ pub struct Status {
     state: String,
     node_id: String,
     name: Option<String>,
-    ip: Option<String>,
+    ip6: Option<String>,
     network_id: Option<String>,
     network_suffix: Option<String>,
     map_version: u64,
@@ -171,7 +171,7 @@ impl Status {
             state: state_text(&status.state),
             node_id: status.node_id.to_hex(),
             name: status.name.as_ref().map(|name| name.as_str().to_owned()),
-            ip: status.ip.map(|ip| ip.to_string()),
+            ip6: status.ip6.map(|ip| ip.to_string()),
             network_id: status.network.as_ref().map(|network| network.id.clone()),
             network_suffix: status
                 .network
@@ -214,10 +214,10 @@ impl Status {
         self.name.as_deref()
     }
 
-    /// The assigned overlay address, once the node is registered.
+    /// This node's network address (IPv6), once the node is registered.
     #[getter]
-    pub fn ip(&self) -> Option<&str> {
-        self.ip.as_deref()
+    pub fn ip6(&self) -> Option<&str> {
+        self.ip6.as_deref()
     }
 
     /// The network this node joined, or None before the first map.
