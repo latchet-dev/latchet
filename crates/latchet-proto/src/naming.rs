@@ -32,6 +32,25 @@ pub const RELAY_ROUTE_IPV4_CIDR: &str = "100.127.0.0/24";
 /// for their own fake addresses.
 pub const MAPPED_IPV4_CIDR: &str = "100.127.128.0/17";
 
+/// The /16 blocks TUN mode can hold its local-only IPv4 addresses in, in order
+/// of preference. A node takes the first block that no route, interface
+/// address or firewall rule on the host already uses, and keeps it across
+/// restarts; another VPN or proxy tool on the same host then never has to give
+/// way. The proxy-tool ranges are candidates too: when such a tool runs, its
+/// routes rule them out.
+pub const LOCAL_BLOCK_CANDIDATES: [&str; 4] = [
+    "100.127.0.0/16",
+    "198.19.0.0/16",
+    "198.18.0.0/16",
+    "10.213.0.0/16",
+];
+
+/// Host part of the TUN adapter's own address inside the chosen local block.
+pub const LOCAL_BLOCK_SELF_HOST: [u8; 2] = [1, 1];
+
+/// Unique local IPv6 prefix TUN mode keeps for its own local-only use.
+pub const LOCAL_RESERVED_IPV6_CIDR: &str = "fd81:a0f3:8d5a::/48";
+
 /// True when `address` is in [MAPPED_IPV4_CIDR].
 pub fn is_mapped_range_address(address: Ipv4Addr) -> bool {
     let octets = address.octets();
