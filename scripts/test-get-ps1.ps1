@@ -226,6 +226,14 @@ Layout 'TUN install' @(
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+$tunOn = $false; $proxyHint = $false; $Kind = 'server'
+Layout 'server install without TUN publishes a port' @(
+    'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '',
+    'In a PowerShell window opened as administrator, publish a port so others can reach it:', '',
+    '    & "C:\Program Files\Latchet\latchet.exe" expose add PORT --state-dir "C:\Program Files\Latchet\state"') {
+    Write-LatchetResult $status
+}
+$Kind = ''
 $tunOn = $false; $proxyHint = $true; $User = $true; $oldVersion = ''; $newVersion = '0.1.0'
 Layout 'user install, local proxy needs no administrator window' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '',

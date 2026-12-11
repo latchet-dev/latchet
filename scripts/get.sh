@@ -798,6 +798,9 @@ if [ "$tun" = true ]; then
     indented 'ping NAME'
     para 'Publish a port so others can reach it:'
     indented "$cmd_prefix$latchet_cmd expose add PORT$cmd_state"
+elif [ "$node_kind" = server ]; then
+    para 'Publish a port so others can reach it:'
+    indented "$cmd_prefix$latchet_cmd expose add PORT$cmd_state"
 else
     para 'Reach a port on another node, then open http://localhost:8080:'
     indented "$cmd_prefix$latchet_cmd forward add 8080 NODE:8080$cmd_state"
