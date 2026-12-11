@@ -376,14 +376,17 @@ function Write-LatchetCommand {
 }
 
 function Write-LatchetProxyHint {
+    # The state folder of a system install is readable only by administrators,
+    # so the commands below need an administrator window.
+    $as = if ($User) { '' } else { 'In a PowerShell window opened as administrator, ' }
     if ($proxyHint) {
-        Write-LatchetParagraph 'Point this PowerShell at the local proxy:'
+        Write-LatchetParagraph ($(if ($User) { 'Point this PowerShell at the local proxy:' } else { $as + 'point it at the local proxy:' }))
         Write-LatchetCommand ('& "{0}" local-proxy --env --state-dir "{1}" | Invoke-Expression' -f $exe, $state)
     }
     if ($tunOn) {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'
         Write-LatchetCommand 'ping NAME'
-        Write-LatchetParagraph 'Publish a port so others can reach it:'
+        Write-LatchetParagraph ($(if ($User) { 'Publish a port so others can reach it:' } else { $as + 'publish a port so others can reach it:' }))
         Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
     }
 }

@@ -205,7 +205,7 @@ $oldVersion = '0.1.0-rc.1'; $newVersion = '0.1.0-rc.2'
 $networkName = 'staging'; $nodeName = 'desk'; $proxyHint = $true
 Layout 'account login, name taken, local proxy' @(
     'Upgraded Latchet from 0.1.0-rc.1 to 0.1.0-rc.2.', 'Connected to staging as laptop (100.64.0.7).', 'The name desk was taken, so this node got laptop.', '',
-    'Point this PowerShell at the local proxy:', '',
+    'In a PowerShell window opened as administrator, point it at the local proxy:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --env --state-dir "C:\Program Files\Latchet\state" | Invoke-Expression', '',
     'The node runs in the background. To stop it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
@@ -218,7 +218,7 @@ Layout 'TUN install' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '',
     'Reach other nodes by name, for example:', '',
     '    ping NAME', '',
-    'Publish a port so others can reach it:', '',
+    'In a PowerShell window opened as administrator, publish a port so others can reach it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" expose add PORT --state-dir "C:\Program Files\Latchet\state"', '',
     'The node starts at boot. To stop it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
@@ -226,6 +226,14 @@ Layout 'TUN install' @(
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+$tunOn = $false; $proxyHint = $true; $User = $true; $oldVersion = ''; $newVersion = '0.1.0'
+Layout 'user install, local proxy needs no administrator window' @(
+    'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '',
+    'Point this PowerShell at the local proxy:', '',
+    '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --env --state-dir "C:\Program Files\Latchet\state" | Invoke-Expression') {
+    Write-LatchetResult $status
+}
+$User = $false; $proxyHint = $false
 $tunOn = $false
 $oldVersion = '0.1.0'; $newVersion = '0.1.0'
 $registered = $true; $networkName = ''; $proxyHint = $false

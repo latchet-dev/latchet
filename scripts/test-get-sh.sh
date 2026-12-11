@@ -78,4 +78,28 @@ if printf '%s\n' "$sk" > "$work/sk.pub" && ssh-keygen -l -f "$work/sk.pub" >/dev
 else
     echo 'SKIP release key is not readable by this ssh-keygen'
 fi
+# The closing hints: a system install runs them through sudo, an ephemeral node
+# names its state directory, a user install or root needs neither.
+hs=$(grep -n '^cmd_prefix=$' "$here/get.sh" | cut -d: -f1)
+he=$(grep -n '^sudo_prefix=$' "$here/get.sh" | cut -d: -f1)
+[ -n "$hs" ] && [ -n "$he" ]
+{
+    sed -n '/^gap() {/,/^indented() /p' "$here/get.sh"
+    sed -n "${hs},$((he - 1))p" "$here/get.sh"
+} > "$work/hints.sh"
+hint_check() {
+    label=$1; want=$2; shift 2
+    got=$(env "$@" printed=false sh -c '. "$work/hints.sh"' 2>&1 | tr -s '\n ' ' ') || true
+    case $got in
+        *"$want"*) echo "PASS hints: $label" ;;
+        *) echo "FAIL hints: $label: got: $got"; failures=$((failures + 1)) ;;
+    esac
+}
+hint_check 'system install, local proxy' 'eval "$(sudo latchet local-proxy --env)"' work="$work" user_mode=false root=false ephemeral=false tun=false local_proxy=true latchet_cmd=latchet state_dir=/var/lib/latchet
+hint_check 'system install, expose' 'sudo latchet expose add PORT' work="$work" user_mode=false root=false ephemeral=false tun=true local_proxy=false latchet_cmd=latchet state_dir=/var/lib/latchet
+hint_check 'system install, forward' 'sudo latchet forward add 8080 NODE:8080' work="$work" user_mode=false root=false ephemeral=false tun=false local_proxy=false latchet_cmd=latchet state_dir=/var/lib/latchet
+hint_check 'root install, no sudo' ' latchet forward add 8080 NODE:8080 ' work="$work" user_mode=false root=true ephemeral=false tun=false local_proxy=false latchet_cmd=latchet state_dir=/var/lib/latchet
+hint_check 'user install, no sudo' ' /h/.local/bin/latchet expose add PORT ' work="$work" user_mode=true root=false ephemeral=false tun=true local_proxy=false latchet_cmd=/h/.local/bin/latchet state_dir=/h/.latchet
+hint_check 'ephemeral, state directory' 'latchet forward add 8080 NODE:8080 --state-dir /tmp/latchet-node.abc' work="$work" user_mode=false root=false ephemeral=true tun=false local_proxy=false latchet_cmd=latchet state_dir=/tmp/latchet-node.abc
+hint_check 'ephemeral, local proxy' 'eval "$(latchet local-proxy --env --state-dir /tmp/latchet-node.abc)"' work="$work" user_mode=false root=false ephemeral=true tun=false local_proxy=true latchet_cmd=latchet state_dir=/tmp/latchet-node.abc
 [ "$failures" -eq 0 ] && echo 'get.sh signature tests passed'
