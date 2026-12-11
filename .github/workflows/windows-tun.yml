@@ -173,12 +173,12 @@ jobs:
             $db = Start-Node 'db' @()
             & $latchet expose add 18080 --target 127.0.0.1:18080 --state-dir (Join-Path $D 'db')
             if ($LASTEXITCODE -ne 0) { throw 'expose failed' }
-            $dbIp = (Status 'db').ip
-            Write-Output "db is $dbIp"
-
             $client = Start-Node 'client' @('--tun', '--dns')
             Wait-Until 'the resolver rule' { (Our-Rules).Count -eq 1 }
-            Wait-Until 'the route to db' { Get-NetRoute -DestinationPrefix "$dbIp/32" -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue }
+            Wait-Until 'the tun view' { (Status 'client').tun.overlay }
+            $block = (Status 'client').tun.overlay
+            Write-Output "the local address block is $block"
+            Wait-Until 'the route to the address block' { Get-NetRoute -DestinationPrefix $block -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue }
             (Status 'client').tun | ConvertTo-Json -Depth 5
             Get-NetIPAddress -InterfaceAlias 'latchet0' | Format-Table -AutoSize | Out-String
             Our-Rules | Format-List | Out-String
@@ -188,7 +188,10 @@ jobs:
             # way programs see it.
             $full = Resolve-DnsName "db.$suffix" -Type A -NoHostsFile -DnsOnly
             $full | Format-Table -AutoSize | Out-String
-            if ($full.IPAddress -notcontains $dbIp) { throw "db.$suffix did not resolve to $dbIp" }
+            $dbIp = @($full.IPAddress)[0]
+            Write-Output "db is $dbIp"
+            $blockPrefix = ($block -split '\.')[0..1] -join '.'
+            if (-not $dbIp -or -not $dbIp.StartsWith("$blockPrefix.")) { throw "db.$suffix resolved to '$dbIp', outside $block" }
             $bare = Resolve-DnsName 'db' -Type A -NoHostsFile
             $bare | Format-Table -AutoSize | Out-String
             if ($bare.IPAddress -notcontains $dbIp) { throw "db did not resolve to $dbIp through the suffix" }
@@ -221,8 +224,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'latchet down failed' }
             Wait-Until 'the client to exit' { $client.HasExited } 30
             Wait-Until 'the adapter to go' { -not (Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue) } 30
-            $routes = @(Get-NetRoute -DestinationPrefix "$dbIp/32" -ErrorAction SilentlyContinue)
-            if ($routes.Count -ne 0) { $routes | Format-Table | Out-String; throw 'a route to db is left' }
+            $routes = @(Get-NetRoute -DestinationPrefix $block -ErrorAction SilentlyContinue)
+            if ($routes.Count -ne 0) { $routes | Format-Table | Out-String; throw 'a route to the address block is left' }
             if ((Our-Rules).Count -ne 0) { throw 'a resolver rule is left' }
             if ((Hosts-Blocks) -ne 0 -or (Select-String -LiteralPath $hosts -SimpleMatch '# latchet:')) { throw 'the hosts block is left' }
             Clear-DnsClientCache
