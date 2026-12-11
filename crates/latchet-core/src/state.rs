@@ -33,8 +33,14 @@ use crate::tls::{Identity, TlsError};
 pub use latchet_proto::naming::{
     NODE_CONFIG_FILE, NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE,
 };
-/// Schema version written to [`STATE_FILE`]. Raise it whenever the layout of
-/// [`NodeState`] changes; a unit test fails when the layout changes without it.
+/// Schema version written to [`STATE_FILE`].
+///
+/// From release 0.1.2 on, `state.json`, `node-config.json` and `published.json`
+/// change only in ways an older file still reads: a new member is optional with
+/// a serde default, and a file written before it existed is migrated in place
+/// on the next write. `state_old` is kept only for files written before release
+/// 0.1.0 and is never raised for a newer layout. Raise this version only for a
+/// change that cannot be read in place, and then add a migration first.
 pub const STATE_VERSION: u32 = 1;
 /// Largest `node-config.json` this node accepts.
 const MAX_NODE_CONFIG_BYTES: usize = 512;
