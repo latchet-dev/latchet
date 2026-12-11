@@ -25,6 +25,7 @@
 //! the kernel side of the tunnel, never into this stack.
 #![forbid(unsafe_code)]
 
+pub mod block;
 pub mod dns;
 mod flow;
 pub mod mapping;
@@ -32,6 +33,7 @@ mod packet;
 pub mod rewrite;
 pub mod stack;
 
+pub use block::{choose, Blocked, HostAddress, HostFacts, HostRoute, LocalBlock};
 pub use dns::{DnsError, Query, Records, Responder};
 pub use flow::{TcpFlow, UdpClosed, UdpFlow};
 pub use mapping::{
