@@ -135,8 +135,11 @@ pub const MAX_TRACEROUTE_TTL: u8 = 30;
 /// The Latchet-side path from this client to the exit router serving a routed ICMP target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutedIcmpPath {
-    /// Exit router's overlay IPv4 address (the final Latchet hop before leaving the exit node).
-    pub router_ip: Ipv4Addr,
+    /// The address the exit router answers as in traceroute (the final Latchet
+    /// hop before leaving the exit node), or `None` when this machine has no
+    /// IPv4 address for it; that hop then stays silent, like a router that does
+    /// not answer probes.
+    pub router_ip: Option<Ipv4Addr>,
     /// Relay identifier when the session to the exit router goes through a relay, or `None` when direct.
     pub relay: Option<latchet_proto::netmap::RelayId>,
 }
@@ -1336,10 +1339,13 @@ impl RewriteTerminator {
         // Latchet session RTT via session ping, then answer Time Exceeded from
         // the exit router's overlay address.
         if header.ttl == hops {
+            let Some(router_ip) = routed.router_ip else {
+                return;
+            };
             let Some(ping) = self.host.ping_exit(header.destination) else {
                 return;
             };
-            if let Some(error) = icmp_error(header, payload, routed.router_ip, 11, 0) {
+            if let Some(error) = icmp_error(header, payload, router_ip, 11, 0) {
                 self.start_ping_slot(slot, ping, error);
             }
             return;
@@ -3712,7 +3718,7 @@ mod tests {
     #[test]
     fn routed_icmp_path_computes_remaining_ttl_for_direct_and_relayed() {
         let direct = RoutedIcmpPath {
-            router_ip: Ipv4Addr::new(100, 64, 0, 9),
+            router_ip: Some(Ipv4Addr::new(100, 64, 0, 9)),
             relay: None,
         };
         assert_eq!(direct.latchet_hops(), 1);
@@ -3722,7 +3728,7 @@ mod tests {
         assert_eq!(direct.remaining_ttl(5), Some(4));
 
         let relayed = RoutedIcmpPath {
-            router_ip: Ipv4Addr::new(100, 64, 0, 9),
+            router_ip: Some(Ipv4Addr::new(100, 64, 0, 9)),
             relay: Some(latchet_proto::netmap::RelayId::parse("relay-a").unwrap()),
         };
         assert_eq!(relayed.latchet_hops(), 2);
@@ -3741,7 +3747,7 @@ mod tests {
         let relay = latchet_proto::netmap::RelayId::parse("relay-a").unwrap();
         let host = Arc::new(MockHost {
             routed_path: Some(RoutedIcmpPath {
-                router_ip: exit_ip,
+                router_ip: Some(exit_ip),
                 relay: Some(relay.clone()),
             }),
             exit_ping_ok: true,

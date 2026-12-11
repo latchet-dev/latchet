@@ -1786,10 +1786,9 @@ async fn supervise_flows(
                                 let Some(ping) = network.ping_exit(dest_v4, host.as_deref()) else {
                                     continue;
                                 };
-                                let Some(reply) = latchet_tun::stack::time_exceeded(
-                                    &packet,
-                                    IpAddr::V4(routed.router_ip),
-                                ) else {
+                                let Some(reply) = routed.router_ip.and_then(|router_ip| {
+                                    latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
+                                }) else {
                                     continue;
                                 };
                                 if !pings.admit(destination, ttl) {
@@ -1952,10 +1951,9 @@ async fn supervise_flows(
                             let Some(ping) = network.ping_exit(dest_v4, host.as_deref()) else {
                                 continue;
                             };
-                            let Some(reply) = latchet_tun::stack::time_exceeded(
-                                &packet,
-                                IpAddr::V4(routed.router_ip),
-                            ) else {
+                            let Some(reply) = routed.router_ip.and_then(|router_ip| {
+                                latchet_tun::stack::time_exceeded(&packet, IpAddr::V4(router_ip))
+                            }) else {
                                 continue;
                             };
                             if !pings.admit(destination, ttl) {
