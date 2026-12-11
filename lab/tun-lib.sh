@@ -9,6 +9,7 @@
 # tl_finish.
 
 LATCHET="$(lab_binary latchet)"
+TL_SERVER="$(lab_binary latchet-server)"
 SUFFIX="$(sed -n "s/^pub const DOMAIN_SUFFIX: &str = \"\(.*\)\";/\1/p" "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
 TL_DETAIL=""
 TL_OK=true
@@ -40,11 +41,12 @@ tl_services() { # SERVICE NAME
     lab_exec_detached "$1" sh -c "python3 -u /lab/udp_echo.py 9000 >/tmp/udp-echo-$2.out 2>&1"
 }
 
-# Starts a daemon and waits until it reports that it started.
+# Starts a daemon and waits until it reports that it started. TL_ENV, when
+# set, is put in front of the command (for example RUST_LOG=info).
 tl_up() { # SERVICE NAME STATE [extra up flags...]
     local service="$1" name="$2" state="$3"
     shift 3
-    lab_exec_detached "$service" sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $LATCHET up --name $name --state-dir $state --json $* >/tmp/daemon-$name.out 2>/tmp/daemon-$name.log"
+    lab_exec_detached "$service" sh -c "${TL_ENV:-} LATCHET_JOIN=\$(cat /lab-secrets/join.token) $LATCHET up --name $name --state-dir $state --json $* >/tmp/daemon-$name.out 2>/tmp/daemon-$name.log"
     if ! lab_wait_for_text "$service" "/tmp/daemon-$name.out" '"event":"started"' 60; then
         lab_compose exec -T "$service" tail -5 "/tmp/daemon-$name.log" >&2 2>/dev/null || true
         return 1
@@ -163,4 +165,35 @@ tl_routes() { # SERVICE
 # Writes a fixed address seed into node-config.json before the first start.
 tl_seed() { # SERVICE STATE HEX32
     lab_compose exec -T "$1" sh -c "mkdir -p $2 && printf '{\"local_addr_seed\":\"%s\"}' $3 > $2/node-config.json"
+}
+
+# Runs an admin command on the control plane.
+tl_admin() { # ARGS...
+    lab_compose exec -T node_wan "$TL_SERVER" --json --data "$LATCHET_LAB_DATA" admin "$@"
+}
+
+# Waits until NAME is gone from SERVICE's hosts file, or the time is up.
+tl_wait_gone() { # SERVICE NAME [SECONDS]
+    local deadline=$((SECONDS + ${3:-30}))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        lab_compose exec -T "$1" grep -qE "[[:space:]]$2([[:space:]]|\$)" /etc/hosts 2>/dev/null || return 0
+        sleep 0.5
+    done
+    return 1
+}
+
+# Waits until NAME resolves on SERVICE to an address other than OLD.
+tl_wait_changed() { # SERVICE NAME OLD [SECONDS]
+    local deadline=$((SECONDS + ${4:-30})) address=""
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        address="$(tl_addr "$1" "$2")"
+        [ -n "$address" ] && [ "$address" != "$3" ] && break
+        sleep 0.5
+    done
+    printf '%s' "$address"
+}
+
+# Stops the identity page and the UDP echo tl_services started.
+tl_stop_services() { # SERVICE
+    lab_compose exec -T "$1" sh -c "pkill -9 -f '[i]dentity_http.py' >/dev/null 2>&1; pkill -9 -f '[u]dp_echo.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
 }

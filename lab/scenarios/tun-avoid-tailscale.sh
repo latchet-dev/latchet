@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# tun-avoid-tailscale: TUN mode starts next to Tailscale and keeps out of
+# 100.64.0.0/10, also across restarts.
+#
+# The lab has no tailscaled. A dummy interface called tailscale0 stands in for
+# its device, and a firewall chain called ts-input does what Tailscale's does:
+# it drops every packet from 100.64.0.0/10 that does not come in through
+# tailscale0. A Latchet device inside that range would lose every reply.
+# node_b publishes an identity page (TCP 8000) and a UDP echo (9000).
+#
+# Steps:
+#   starts             `latchet up --tun` starts and creates latchet0
+#   avoids-cgnat       the block is 198.19.0.0/16 and node-config.json keeps it
+#   tcp / udp / ping   TCP, UDP and ICMP echo by name reach node_b
+#   restart-same       after a restart the block is still 198.19.0.0/16
+#   kept-after-gone    with tailscale0 and the chain removed, a restart keeps
+#                      198.19.0.0/16 instead of moving back, and TCP by name
+#                      still works
+#
+# Usage: lab/scenarios/tun-avoid-tailscale.sh
+set -uo pipefail
+source "$(dirname "$0")/../lib.sh"
+SCENARIO="tun-avoid-tailscale"
+source "$(dirname "$0")/../tun-lib.sh"
+
+STATE_A=/tmp/tat-a
+STATE_B=/tmp/tat-b
+WANT=198.19.0.0/16
+
+remove_tailscale() {
+    lab_compose exec -T node_a sh -c "
+        iptables -D INPUT -j ts-input 2>/dev/null
+        iptables -F ts-input 2>/dev/null
+        iptables -X ts-input 2>/dev/null
+        ip link del tailscale0 2>/dev/null
+        true" >/dev/null 2>&1 || true
+}
+
+cleanup() {
+    tl_down node_a "$STATE_A"
+    tl_down node_b "$STATE_B"
+    remove_tailscale
+    lab_stop_helpers node_b
+}
+trap 'cleanup; tl_finish' EXIT
+
+tl_setup
+tl_peer node_b b "$STATE_B" || { fail_step "peer-b" "node_b did not start"; exit 1; }
+
+remove_tailscale
+if ! lab_compose exec -T node_a sh -c "
+    ip link add tailscale0 type dummy && ip addr add 100.99.0.9/32 dev tailscale0 && ip link set tailscale0 up \
+    && iptables -N ts-input && iptables -A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j DROP \
+    && iptables -I INPUT 1 -j ts-input" >/dev/null 2>&1; then
+    fail_step "setup" "the stand-in interface or chain could not be created"
+    exit 1
+fi
+
+lab_compose exec -T node_a sh -c "rm -rf $STATE_A" >/dev/null 2>&1
+if tl_up node_a a "$STATE_A" --tun && lab_compose exec -T node_a ip -o link show latchet0 >/dev/null 2>&1; then
+    pass_step "starts"
+else
+    fail_step "starts" "$(lab_compose exec -T node_a tail -3 /tmp/daemon-a.log 2>/dev/null | tr '\n' ' ')"
+    exit 1
+fi
+
+block="$(tl_block node_a "$STATE_A")"
+saved="$(tl_saved_block node_a "$STATE_A")"
+if [ "$block" = "$WANT" ] && [ "$saved" = "${WANT%/16}" ]; then pass_step "avoids-cgnat"; else
+    fail_step "avoids-cgnat" "block=$block saved=$saved"
+fi
+[ "$(tl_identity node_a "b.$SUFFIX")" = b ] && pass_step "tcp" || fail_step "tcp" "no answer by name"
+tl_udp node_a "b.$SUFFIX" && pass_step "udp" || fail_step "udp" "no echo"
+tl_ping node_a "b.$SUFFIX" && pass_step "ping" || fail_step "ping" "no reply"
+
+tl_down node_a "$STATE_A"
+tl_up node_a a "$STATE_A" --tun || fail_step "restart-same" "the daemon did not start again"
+block="$(tl_block node_a "$STATE_A")"
+[ "$block" = "$WANT" ] && pass_step "restart-same" || fail_step "restart-same" "block=$block"
+
+tl_down node_a "$STATE_A"
+remove_tailscale
+tl_up node_a a "$STATE_A" --tun || fail_step "kept-after-gone" "the daemon did not start again"
+block="$(tl_block node_a "$STATE_A")"
+body="$(tl_identity node_a "b.$SUFFIX")"
+if [ "$block" = "$WANT" ] && [ "$body" = b ]; then pass_step "kept-after-gone"; else
+    fail_step "kept-after-gone" "block=$block body=$body"
+fi

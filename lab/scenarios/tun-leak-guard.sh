@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# tun-leak-guard: a route that takes a pinned address away from the TUN device
+# is reported within one monitor period, without any other change.
+#
+# node_b publishes an identity page (TCP 8000) and a UDP echo (9000). node_a
+# runs TUN mode. Once node_b's pinned address works, a host route for exactly
+# that address is pointed at another interface, as a careless VPN would do.
+# Nothing else changes: no network map update, no restart.
+#
+# Steps:
+#   before          traffic by name works and the egress check is ok
+#   doctor-reports  within one monitor period (60 s, plus margin) the doctor's
+#                   tun-egress check fails and names the other interface
+#   status-reports  status shows the egress state as error with that address
+#
+# Usage: lab/scenarios/tun-leak-guard.sh
+set -uo pipefail
+source "$(dirname "$0")/../lib.sh"
+SCENARIO="tun-leak-guard"
+source "$(dirname "$0")/../tun-lib.sh"
+
+STATE_A=/tmp/tlg-a
+STATE_B=/tmp/tlg-b
+
+cleanup() {
+    tl_down node_a "$STATE_A"
+    tl_down node_b "$STATE_B"
+    lab_compose exec -T node_a sh -c "ip link del leak0 2>/dev/null; true" >/dev/null 2>&1 || true
+    lab_stop_helpers node_b
+}
+trap 'cleanup; tl_finish' EXIT
+
+# The doctor's verdict for the tun-egress check, and its message.
+egress_check() { # FIELD
+    lab_compose exec -T node_a "$LATCHET" doctor --json --state-dir "$STATE_A" 2>/dev/null | tr -d '\r' | python3 -c '
+import json, sys
+text = sys.stdin.read()
+start = text.find("{")
+try:
+    report = json.JSONDecoder().raw_decode(text[start:])[0] if start >= 0 else {}
+except ValueError:
+    report = {}
+for check in report.get("checks", []):
+    if check.get("name") == "tun-egress" or check.get("id") == "tun-egress":
+        print(check.get(sys.argv[1], ""))
+        break' "$1"
+}
+
+egress_status() {
+    lab_compose exec -T node_a "$LATCHET" --json --state-dir "$STATE_A" status 2>/dev/null | tr -d '\r' | python3 -c '
+import json, sys
+try:
+    egress = ((json.load(sys.stdin).get("tun") or {}).get("checks") or {}).get("egress") or {}
+except ValueError:
+    egress = {}
+print(egress.get("state", ""), " ".join(l.get("address", "") + "@" + l.get("device", "") for l in egress.get("leaks", [])))'
+}
+
+tl_setup
+tl_peer node_b b "$STATE_B" || { fail_step "peer-b" "node_b did not start"; exit 1; }
+lab_compose exec -T node_a sh -c "rm -rf $STATE_A; ip link del leak0 2>/dev/null; true" >/dev/null 2>&1
+tl_up node_a a "$STATE_A" --tun || { fail_step "start" "the TUN daemon did not start"; exit 1; }
+
+address="$(tl_wait_addr node_a "b.$SUFFIX")"
+body="$(tl_identity node_a "b.$SUFFIX")"
+state=""
+for _ in $(seq 1 30); do
+    state="$(egress_status | awk '{print $1}')"
+    [ "$state" = ok ] && break
+    sleep 1
+done
+if [ -n "$address" ] && [ "$body" = b ] && [ "$state" = ok ]; then pass_step "before"; else
+    fail_step "before" "address=$address body=$body egress=$state"
+fi
+
+if ! lab_compose exec -T node_a sh -c "ip link add leak0 type dummy && ip link set leak0 up && ip route add $address/32 dev leak0" >/dev/null 2>&1; then
+    fail_step "setup" "the stealing route could not be added"
+    exit 1
+fi
+started=$SECONDS
+verdict=""
+message=""
+while [ $((SECONDS - started)) -lt 80 ]; do
+    verdict="$(egress_check verdict)"
+    if [ "$verdict" = fail ]; then
+        message="$(egress_check message)"
+        break
+    fi
+    sleep 3
+done
+if [ "$verdict" = fail ] && printf '%s' "$message" | grep -q leak0; then
+    pass_step "doctor-reports"
+else
+    fail_step "doctor-reports" "after $((SECONDS - started))s verdict=$verdict message=$message"
+fi
+status="$(egress_status)"
+case "$status" in
+    "error "*"$address@leak0"*) pass_step "status-reports" ;;
+    *) fail_step "status-reports" "$status" ;;
+esac
