@@ -211,9 +211,9 @@ if [ "$ephemeral" = false ] && state_run test -f "$state_dir/state.json"; then
     if [ -n "$join_key" ]; then
         # state.json stores the assigned identity even when the daemon is stopped.
         name=$(state_run sed -nE 's/^  "name": "([^"]*)",?$/\1/p' "$state_dir/state.json")
-        logout='sudo latchet down --logout --state-dir /var/lib/latchet'
+        logout='sudo latchet logout --state-dir /var/lib/latchet'
         if [ "$user_mode" = true ]; then
-            logout="$(quoted "$bin_dir/latchet") down --logout --state-dir $(quoted "$state_dir")"
+            logout="$(quoted "$bin_dir/latchet") logout --state-dir $(quoted "$state_dir")"
         fi
         who='a node'
         if [ -n "$name" ]; then who="the node $name"; fi
