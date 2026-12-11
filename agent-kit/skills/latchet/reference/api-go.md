@@ -54,7 +54,7 @@ http.Serve(listener, handler)        // ordinary net/http
 ```go
 conn, err := listener.Accept()
 if peer, ok := conn.(*latchet.Conn); ok {
-	log.Printf("caller %s (%s)", peer.Peer().Name, peer.Peer().IP)
+	log.Printf("caller %s (%s)", peer.Peer().Name, peer.Peer().IP6)
 }
 ```
 
@@ -140,7 +140,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```go
-status, err := node.Status()   // state, node id, name, ip, peers, map version
+status, err := node.Status()   // state, node id, name, ip6, peers, map version
 peers, err := node.Peers()
 name, err := node.Name()
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
