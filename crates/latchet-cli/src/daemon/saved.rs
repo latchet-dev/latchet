@@ -23,7 +23,6 @@ const MAX_BYTES: u64 = 64 * 1024;
 
 /// What the commands added, as the daemon reports it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SavedPublications {
     /// Ports published by `latchet expose`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -239,7 +238,12 @@ mod tests {
         saved.remove_expose("tcp", 8080);
         saved.store(&dir).expect("store empty");
         assert!(!dir.join(PUBLISHED_FILE).exists());
+        // A newer release's extra member is ignored, so a rollback still starts.
         fs::write(dir.join(PUBLISHED_FILE), b"{\"expose\":[],\"x\":1}").expect("write");
+        assert!(SavedPublications::load(&dir)
+            .expect("newer file")
+            .is_empty());
+        fs::write(dir.join(PUBLISHED_FILE), b"{\"expose\":7}").expect("write");
         assert_eq!(
             SavedPublications::load(&dir).unwrap_err().code,
             ErrorCode::StateCorrupt

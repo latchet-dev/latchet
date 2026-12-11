@@ -132,6 +132,11 @@ pub enum ControlState {
 pub enum ControlEvent {
     /// A connection state change.
     State(ControlState),
+    /// The control endpoint the connection that registered went through.
+    ///
+    /// Sent just before [`ControlEvent::Identity`], so the node can keep the
+    /// endpoint that works first in its saved list.
+    Endpoint(ControlEndpoint),
     /// The identity attributes assigned by the server.
     Identity(RegisterResult),
     /// A complete network map that passed validation and is now applied.
@@ -437,16 +442,19 @@ impl ControlConfig {
 
     /// Builds a configuration for a node that reconnects from saved state.
     ///
-    /// A node that already registered keeps the control endpoint and the server
-    /// key in its state directory, so it can reconnect without the join key.
+    /// A node that already registered keeps the control endpoints and the
+    /// server key in its state directory, so it can reconnect without the join
+    /// key. The first endpoint is the one that answered last; the others are
+    /// tried after it, in order.
     pub fn from_saved(
         endpoint: ControlEndpoint,
+        additional_endpoints: Vec<ControlEndpoint>,
         server_key: NodeId,
         identity: Arc<Identity>,
     ) -> Self {
         Self {
             endpoint,
-            additional_endpoints: Vec::new(),
+            additional_endpoints,
             server_keys: ServerKeyTrust::new(server_key, None),
             identity,
             join_secret: None,
@@ -1144,6 +1152,7 @@ impl ControlClient {
         // From now on the address that answered is the first one tried, so a
         // reconnect does not spend time on the ones that did not answer.
         self.last_good = last_good;
+        outbox.push(ControlEvent::Endpoint(endpoints[index].clone()));
         outbox.push(ControlEvent::Identity(result.clone()));
         outbox.push(ControlEvent::State(ControlState::Registered {
             name: result.name.clone(),
@@ -1854,8 +1863,9 @@ pub async fn logout_saved(
         return Ok(SavedLogout::Nothing);
     };
     let identity = crate::state::load_or_create_identity(location)?;
-    let endpoint = saved.endpoint()?;
-    let config = ControlConfig::from_saved(endpoint, saved.server_key, identity);
+    let mut endpoints = saved.endpoints()?;
+    let endpoint = endpoints.remove(0);
+    let config = ControlConfig::from_saved(endpoint, endpoints, saved.server_key, identity);
     let (sender, mut events) = mpsc::channel(8);
     let handle = ControlClient::new(config).spawn(sender);
     let registered = tokio::time::timeout(Duration::from_secs(20), async {
@@ -2398,6 +2408,10 @@ mod tests {
         /// Negotiate no control ALPN, as a server that does not speak this
         /// protocol would.
         no_alpn: bool,
+        /// A notice the register result carries.
+        register_notice: Option<String>,
+        /// A control endpoint list the register result carries.
+        register_endpoints: Option<Vec<String>>,
         received: Mutex<Vec<Method>>,
         register_ephemeral: Mutex<Option<bool>>,
     }
@@ -2494,8 +2508,8 @@ mod tests {
                             range: "100.64.0.0/24".parse().expect("range"),
                         },
                         expires_at: None,
-                        notice: None,
-                        control_endpoints: None,
+                        notice: behaviour.register_notice.clone(),
+                        control_endpoints: behaviour.register_endpoints.clone(),
                     };
                     respond(
                         &mut write_half,
@@ -2620,6 +2634,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_registered_endpoint_is_reported_before_the_identity_with_the_notice_and_list() {
+        let behaviour = Arc::new(Behaviour {
+            register_notice: Some(String::from("Version 0.1 stops working on 2027-06-01.")),
+            register_endpoints: Some(vec![
+                String::from("a.example:7300"),
+                String::from("b.example:7300"),
+            ]),
+            ..Behaviour::default()
+        });
+        let live = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(8);
+        let (handle, task) = ControlClient::new(test_config(live)).start(events);
+        let task = tokio::spawn(task);
+        let mut endpoint = None;
+        let mut result = None;
+        for _ in 0..8 {
+            match next_event(&mut received).await {
+                ControlEvent::Endpoint(found) => endpoint = Some(found),
+                ControlEvent::Identity(found) => {
+                    result = Some(found);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let result = result.expect("the registration result");
+        assert_eq!(
+            endpoint.expect("the endpoint comes first").to_string(),
+            format!("127.0.0.1:{}", live.port())
+        );
+        assert_eq!(
+            result.display_notice().as_deref(),
+            Some("Version 0.1 stops working on 2027-06-01.")
+        );
+        assert_eq!(result.control_endpoint_list().expect("list").len(), 2);
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
     async fn node_declares_memory_only_identity_and_logs_out_when_requested() {
         use crate::node::{Node, NodeConfig};
         use crate::state::StateLocation;
@@ -2700,7 +2754,9 @@ mod tests {
                 ControlEvent::ServerKeyPinned(key) => {
                     panic!("no rotation announcement was sent, pinned {key}")
                 }
-                ControlEvent::State(_) | ControlEvent::KeyExchange(_) => {}
+                ControlEvent::State(_)
+                | ControlEvent::KeyExchange(_)
+                | ControlEvent::Endpoint(_) => {}
             }
         }
         assert!(identity, "the register result must be reported");
@@ -2761,6 +2817,7 @@ mod tests {
         // one endpoint: the one recorded in the state file.
         let saved = ControlConfig::from_saved(
             ControlEndpoint::parse("control.example.net:7300").expect("endpoint"),
+            Vec::new(),
             server_key(),
             identity,
         );
@@ -2884,7 +2941,9 @@ mod tests {
                     failed = Some(error);
                     break;
                 }
-                ControlEvent::State(_) | ControlEvent::KeyExchange(_) => {}
+                ControlEvent::State(_)
+                | ControlEvent::KeyExchange(_)
+                | ControlEvent::Endpoint(_) => {}
                 other => panic!("unexpected event: {other:?}"),
             }
         }
@@ -2936,7 +2995,9 @@ mod tests {
                     identity = true;
                     break;
                 }
-                ControlEvent::State(_) | ControlEvent::KeyExchange(_) => {}
+                ControlEvent::State(_)
+                | ControlEvent::KeyExchange(_)
+                | ControlEvent::Endpoint(_) => {}
                 other => panic!("unexpected event: {other:?}"),
             }
         }

@@ -622,8 +622,33 @@ impl fmt::Debug for WeakNode {
 /// The endpoint and server key a control connection needs, plus the token that
 /// may be needed for the first registration.
 struct Join {
-    endpoint: ControlEndpoint,
+    /// Every control endpoint of the network, the one that answered last first.
+    endpoints: Mutex<Vec<ControlEndpoint>>,
     token: Option<JoinToken>,
+}
+
+impl Join {
+    /// Replaces the list with the one the control plane sent, in its order.
+    ///
+    /// The endpoint that answered last stays first when the new list still has
+    /// it, so a reconnect does not go back to an address that is not answering.
+    fn replace(&self, list: Vec<ControlEndpoint>) {
+        let mut endpoints = lock(&self.endpoints);
+        let answered = endpoints.first().cloned();
+        let mut list = list;
+        if let Some(position) = answered.and_then(|at| list.iter().position(|e| *e == at)) {
+            list[..=position].rotate_right(1);
+        }
+        *endpoints = list;
+    }
+
+    /// Records the endpoint a registration went through as the first to try.
+    fn promote(&self, endpoint: &ControlEndpoint) {
+        let mut endpoints = lock(&self.endpoints);
+        if let Some(position) = endpoints.iter().position(|known| known == endpoint) {
+            endpoints[..=position].rotate_right(1);
+        }
+    }
 }
 
 struct Inner {
@@ -1155,14 +1180,14 @@ impl Node {
         let (join, pinned_server_key) = match (&config.token, &saved) {
             (Some(token), _) => (
                 Join {
-                    endpoint: token.endpoint().clone(),
+                    endpoints: Mutex::new(token.endpoints()),
                     token: Some(token.without_lock_material()),
                 },
                 token.server_key(),
             ),
             (None, Some(saved)) => (
                 Join {
-                    endpoint: saved.endpoint()?,
+                    endpoints: Mutex::new(saved.endpoints()?),
                     token: None,
                 },
                 saved.server_key,
@@ -2716,6 +2741,7 @@ async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEven
         }
         match event {
             ControlEvent::State(state) => on_control_state(&inner, state),
+            ControlEvent::Endpoint(endpoint) => inner.join.promote(&endpoint),
             ControlEvent::Identity(result) => {
                 if let Err(error) = on_registered(&inner, &result) {
                     if let Some(admission) = &inner.session_admission {
@@ -2793,11 +2819,14 @@ fn on_control_state(inner: &Arc<Inner>, state: ControlState) {
 }
 
 fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
+    if let Some(list) = result.control_endpoint_list() {
+        inner.join.replace(list);
+    }
     let mut state = NodeState::from_registration(
         inner.node_id(),
         inner.server_keys.pinned(),
         result,
-        &inner.join.endpoint,
+        &lock(&inner.join.endpoints),
     );
     state.lock_required = inner.session_admission.is_some();
     if let Err(error) = state::save(&inner.location, &state) {
@@ -2941,12 +2970,24 @@ async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent
                 config.join_secret = None;
                 config
             }
-            (None, _) => ControlConfig::from_saved(
-                inner.join.endpoint.clone(),
-                inner.server_keys.pinned(),
-                inner.identity.clone(),
-            ),
+            (None, _) => {
+                let mut endpoints = lock(&inner.join.endpoints).clone();
+                let first = endpoints.remove(0);
+                ControlConfig::from_saved(
+                    first,
+                    endpoints,
+                    inner.server_keys.pinned(),
+                    inner.identity.clone(),
+                )
+            }
         };
+        {
+            // The endpoint that answered last goes first, whether the node
+            // holds its join key or only its saved state.
+            let mut endpoints = lock(&inner.join.endpoints).clone();
+            config.endpoint = endpoints.remove(0);
+            config.additional_endpoints = endpoints;
+        }
         // The node's trust state is shared with the client: pinning the announced
         // next key must be visible to the path layer at once.
         config = config.with_server_keys(Arc::clone(&inner.server_keys));
@@ -3158,4 +3199,72 @@ pub fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(text: &str) -> ControlEndpoint {
+        ControlEndpoint::parse(text).expect("endpoint")
+    }
+
+    #[test]
+    fn the_endpoint_that_answered_moves_to_the_front_and_the_rest_keep_their_order() {
+        let join = Join {
+            endpoints: Mutex::new(vec![
+                endpoint("a.example:7300"),
+                endpoint("b.example:7300"),
+                endpoint("c.example:7300"),
+            ]),
+            token: None,
+        };
+        let order = |join: &Join| {
+            lock(&join.endpoints)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        join.promote(&endpoint("c.example:7300"));
+        assert_eq!(
+            order(&join),
+            ["c.example:7300", "a.example:7300", "b.example:7300"]
+        );
+        join.promote(&endpoint("c.example:7300"));
+        assert_eq!(
+            order(&join),
+            ["c.example:7300", "a.example:7300", "b.example:7300"]
+        );
+        // An address the list does not know is not added by a registration.
+        join.promote(&endpoint("z.example:7300"));
+        assert_eq!(order(&join).len(), 3);
+    }
+
+    #[test]
+    fn a_list_from_the_server_replaces_the_saved_one_and_keeps_the_answering_endpoint_first() {
+        let join = Join {
+            endpoints: Mutex::new(vec![endpoint("b.example:7300"), endpoint("a.example:7300")]),
+            token: None,
+        };
+        join.replace(vec![
+            endpoint("a.example:7300"),
+            endpoint("b.example:7300"),
+            endpoint("c.example:7300"),
+        ]);
+        let order: Vec<String> = lock(&join.endpoints)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            order,
+            ["b.example:7300", "a.example:7300", "c.example:7300"]
+        );
+        // An endpoint the server dropped is not kept.
+        join.replace(vec![endpoint("c.example:7300")]);
+        let order: Vec<String> = lock(&join.endpoints)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(order, ["c.example:7300"]);
+    }
 }
