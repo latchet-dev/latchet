@@ -93,17 +93,17 @@ int32_t latchet_packet_detach(latchet_packet handle, char ** out_error);
 /*
  * Returns what the host has to configure on its virtual interface as JSON.
  *
- * The object carries the interface address with prefix length 32, the overlay
- * subnet the packet stack assumes, the MTU, the reserved DNS address and the
- * network suffix, the reserved host mapping and flow identity ranges, and the
- * routes the host has to point at the interface: one host route per peer, the
- * DNS address, the mapped ranges and the routed targets. No range is listed
- * for the overlay, so the rest of it stays with the other apps and tunnels of
- * the device. A route's catch-all target is left out on purpose: installing it
- * as the host's default route would capture the control channel too, so an
- * exit route is reached through the proxy. Everything in the object is derived
- * from the node's current network map, so the host should call it again after
- * the map changes; a peer that joins adds a route.
+ * The object carries the interface address with prefix length 32, the MTU,
+ * the resolver address and port, the network suffix, the reserved host mapping
+ * and flow identity ranges, and the routes the host has to point at the
+ * interface: the one local address block, followed by the routed targets. All
+ * local addresses come from that block, which the library picks so that it does
+ * not collide with an address already on the device, and keeps for the node
+ * (in the state directory when there is one). A peer that joins adds no route.
+ * A route's catch-all target is left out on purpose: installing it as the
+ * host's default route would capture the control channel too, so an exit route
+ * is reached through the proxy. The routed targets come from the node's
+ * current network map, so the host should call it again after the map changes.
  *
  * The string is owned by the caller and must be released with
  * latchet_string_free.

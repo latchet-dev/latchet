@@ -489,6 +489,7 @@ dependencies = [
 name = "latchet-ffi"
 version = "0.1.2"
 dependencies = [
+ "if-addrs",
  "latchet",
  "latchet-core",
  "latchet-proto",
