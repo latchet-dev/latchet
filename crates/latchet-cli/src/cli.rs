@@ -330,14 +330,10 @@ pub enum Command {
         /// Peer node name.
         node: String,
     },
-    /// Log out of the network and stop the daemon; the same as down --logout.
+    /// Log out of the network, delete the saved identity and stop the daemon.
     Logout,
-    /// Stop the daemon of this state directory.
-    Down {
-        /// Log out of the network before stopping.
-        #[arg(long)]
-        logout: bool,
-    },
+    /// Stop the daemon of this state directory; the node stays registered.
+    Down,
     /// Read statistics from the local daemon.
     Admin {
         #[command(subcommand)]
@@ -1212,8 +1208,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             print_ping(json, &view);
             Ok(ExitCode::SUCCESS)
         }
-        command @ (Command::Down { .. } | Command::Logout) => {
-            let logout = matches!(command, Command::Logout | Command::Down { logout: true });
+        command @ (Command::Down | Command::Logout) => {
+            let logout = matches!(command, Command::Logout);
             let params = if logout {
                 json!({ "logout": true })
             } else {
@@ -3282,6 +3278,10 @@ mod tests {
         }
         let command = Cli::try_parse_from(["latchet", "logout"]).expect("logout");
         assert!(matches!(command.command, Command::Logout));
+        // `down` only stops the daemon; logging out has the one command above.
+        assert!(Cli::try_parse_from(["latchet", "down", "--logout"]).is_err());
+        let command = Cli::try_parse_from(["latchet", "down"]).expect("down");
+        assert!(matches!(command.command, Command::Down));
     }
 
     #[test]

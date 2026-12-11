@@ -43,7 +43,7 @@ first line has `"login":"pending"`, `verification_uri`,
 `"login":"approved"`, `network` and `node`. It stops with an error when the
 person refuses (`forbidden`), the code runs out (`timeout`; run it again), the
 server is rate limiting (`rate_limited`), or the machine already belongs to a
-network (`down --logout` first). A self-hosted server answers `unsupported`
+network (`latchet logout` first). A self-hosted server answers `unsupported`
 because it uses join keys. `latchet login` takes no `--join`.
 
 From another terminal, use the same state directory to inspect or stop the node:
@@ -213,7 +213,7 @@ latchet forward                    # list the forwards of this node
 `list`) and `latchet forward ls`.
 
 A node started with `--ephemeral` saves nothing: its ports and forwards last
-until the daemon stops. `latchet down --logout` deletes them with the rest of
+until the daemon stops. `latchet logout` deletes them with the rest of
 the node's state. With `--state-secret` only the files of the Secret survive a
 restart, so declare ports there instead.
 
@@ -281,7 +281,7 @@ a proxy app, keep working because the address does not change:
   error that names the port. The address is never moved to another port without
   you knowing; stop the program that holds the port, or delete `proxy.json` to
   get a new address.
-- `down --logout` deletes the file. A node started with `--ephemeral` saves
+- `latchet logout` deletes the file. A node started with `--ephemeral` saves
   nothing: its proxy gets a new address every start.
 
 This is not the `--local-proxy` proxy below. `latchet proxy` needs the token and

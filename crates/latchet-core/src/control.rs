@@ -1852,7 +1852,7 @@ fn removed_on_server(code: ErrorCode) -> bool {
 
 /// Logs out using only the saved identity and state directory.
 ///
-/// This is the fallback for `down --logout` when the daemon is not running. It
+/// This is the fallback for `latchet logout` when the daemon is not running. It
 /// opens a control connection, waits for registration, sends logout, and clears
 /// the local registration only when the server confirms or reports the identity
 /// as already removed. A transport failure leaves the registration untouched.
