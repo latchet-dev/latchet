@@ -8,7 +8,10 @@
  * callback. No TUN device is created and the kernel is not involved.
  *
  * What it proves:
- *   - a name query sent to the reserved DNS address is answered by the node;
+ *   - the configuration document has no overlay range, one /16 route for the
+ *     local address block and no route per peer;
+ *   - a name query sent to the node's resolver is answered with an address
+ *     from that block;
  *   - a TCP handshake and a byte round trip to a peer reach a real Latchet
  *     session and come back as packets;
  *   - a UDP datagram round trip does the same;
@@ -624,6 +627,46 @@ static int json_field(const char *json, const char *key, char *out, size_t out_l
     return 1;
 }
 
+/*
+ * Reads the local block out of the first route of the document. Returns 1 and
+ * the first two octets when the first route is a /16.
+ */
+static int block_of(const char *json, int *first, int *second) {
+    const char *routes = strstr(json, "\"routes\":[\"");
+    if (!routes) {
+        return 0;
+    }
+    int a, b, c, d, prefix;
+    if (sscanf(routes + strlen("\"routes\":[\""), "%d.%d.%d.%d/%d", &a, &b, &c, &d, &prefix) != 5 ||
+        prefix != 16 || c != 0 || d != 0) {
+        return 0;
+    }
+    *first = a;
+    *second = b;
+    return 1;
+}
+
+/* Counts the entries of the routes array that contain `needle`. */
+static int routes_with_prefix(const char *json, const char *needle) {
+    const char *start = strstr(json, "\"routes\":[");
+    const char *end = start ? strchr(start, ']') : NULL;
+    int count = 0;
+    if (!start || !end) {
+        return -1;
+    }
+    for (const char *at = start; (at = strstr(at, needle)) != NULL && at < end; at += strlen(needle)) {
+        count++;
+    }
+    return count;
+}
+
+/* Counts the routes that start inside the block: only the /16 itself may. */
+static int block_route_count(const char *json, int first, int second) {
+    char needle[16];
+    snprintf(needle, sizeof(needle), "\"%d.%d.", first, second);
+    return routes_with_prefix(json, needle);
+}
+
 static void *detach_thread(void *argument) {
     int32_t *status = argument;
     *status = latchet_packet_detach(IFACE, NULL);
@@ -672,6 +715,12 @@ int main(int argc, char **argv) {
         latchet_string_free(config);
         return 1;
     }
+    int block_first = 0;
+    int block_second = 0;
+    report("config-no-overlay", strstr(config, "\"overlay") == NULL);
+    report("config-one-block-route",
+           block_of(config, &block_first, &block_second) &&
+               routes_with_prefix(config, "/16\"") == 1 && block_route_count(config, block_first, block_second) == 1);
     latchet_string_free(config);
     inet_pton(AF_INET, dns_text, &DNS);
 
@@ -697,6 +746,11 @@ int main(int argc, char **argv) {
     uint32_t peer_address = 0;
     int resolved = resolve(peer_fqdn, &peer_address);
     report("dns-peer", resolved);
+    if (resolved) {
+        /* The peer's address was chosen on this device, inside the block. */
+        const uint8_t *octets = (const uint8_t *)&peer_address;
+        report("dns-peer-in-block", octets[0] == block_first && octets[1] == block_second);
+    }
 
     /* 2. TCP handshake and byte round trip to the peer. */
     if (resolved) {
@@ -784,7 +838,9 @@ int main(int argc, char **argv) {
         /* The address must come from the reserved mapping range. */
         uint8_t first = 0;
         memcpy(&first, &routed_address, 1);
-        report("dns-routed-reserved", first == 198 || first == 100);
+        uint8_t second = 0;
+        memcpy(&second, (const uint8_t *)&routed_address + 1, 1);
+        report("dns-routed-reserved", first == block_first && second == block_second);
         struct tcp_connection connection;
         int opened = tcp_open(&connection, routed_address, (uint16_t)routed_port);
         report("route-handshake", opened);

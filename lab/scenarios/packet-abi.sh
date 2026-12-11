@@ -261,7 +261,7 @@ line_state() {
         fail_step "$name" "$(grep "^$name " /tmp/pkt-abi.out 2>/dev/null | tail -1)"
     fi
 }
-for step in attach dns-peer tcp-handshake tcp-roundtrip malformed-accepted oversized-rejected \
+for step in config-no-overlay config-one-block-route attach dns-peer dns-peer-in-block tcp-handshake tcp-roundtrip malformed-accepted oversized-rejected \
     udp-roundtrip dns-routed dns-routed-reserved route-handshake route-http \
     route-ip-handshake route-ip-http; do
     line_state "$step"
