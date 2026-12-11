@@ -6,11 +6,18 @@ machines. It runs as a normal user and opens no port to the internet.
 Traffic is end-to-end encrypted with a post-quantum hybrid key exchange
 (X25519 plus ML-KEM-768), and nothing is reachable until a policy allows it.
 
-## Get started
+## Connect a machine
+
+No join key is needed. Run one command, then confirm in the browser.
+
+- [Add a machine to your network](operator/install.md): Linux, macOS and Windows.
+
+## Use it in a program
+
+A program joins with a join key from the panel.
 
 - [Quick start](quickstart.md): join two Python processes to a hosted network and reach one from the other.
 - [Add the SDK to a program](reference/install-sdk.md): install from pip, npm, cargo or go get. The Kotlin (Android) and Swift (iOS) bindings need to be built from source.
-- [Add a machine to your network](operator/install.md): one command, then confirm in the browser. Linux, macOS and Windows.
 - [Run your own server](operator/server.md#run-a-server): the control server and relay for your network.
 - Working with a coding agent? [Give it this guide](AGENT.md).
 
