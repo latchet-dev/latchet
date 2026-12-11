@@ -103,7 +103,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```kotlin
-val status = node.status()          // state, node id, name, ip, peers with path and rtt
+val status = node.status()          // state, node id, name, ip6, peers with path and rtt
 node.peers()
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
 Latchet.version

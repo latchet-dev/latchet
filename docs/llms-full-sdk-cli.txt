@@ -115,8 +115,8 @@ Payloads above `latchet::MAX_UDP_PAYLOAD` (65,507 bytes) fail with
 node.node_id();               // NodeId
 node.name();                  // Option<String>
 node.network();               // Option<NetworkInfo>
-node.peers();                 // Vec<PeerInfo> { key, name, tags, ip }
-node.status();                // Status { state, node_id, name, ip, network, map_version, peers }
+node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6 }
+node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
 latchet::version();           // product version string
 latchet::commit();            // short build commit
@@ -292,7 +292,7 @@ async with await httpx_client(node) as client:
 ```
 
 `httpx_client` needs the `socks` extra for `httpx`. The peer dictionary is
-`{"key", "name", "tags", "ip"}` or `None` when the request did not come through
+`{"key", "name", "tags", "ip6"}` or `None` when the request did not come through
 the exposed service.
 
 ## UDP
@@ -438,7 +438,7 @@ const proxyUrl = await node.proxy()     // HTTP CONNECT URL with a token
 
 node.whois('127.0.0.1', 53122)           // peer behind an exposed connection
 node.peers()                            // PeerInfo[]
-node.status()                           // { state, nodeId, name, ip, network, mapVersion, peers }
+node.status()                           // { state, nodeId, name, ip6, network, mapVersion, peers }
 for await (const event of node.events()) { /* 'connection', 'path_changed', ... */ }
 // The stream is bounded. An iterator that falls behind loses the oldest events
 // and gets { type: 'lagged', missed } in their place: read node.status() then.
@@ -569,7 +569,7 @@ http.Serve(listener, handler)        // ordinary net/http
 ```go
 conn, err := listener.Accept()
 if peer, ok := conn.(*latchet.Conn); ok {
-	log.Printf("caller %s (%s)", peer.Peer().Name, peer.Peer().IP)
+	log.Printf("caller %s (%s)", peer.Peer().Name, peer.Peer().IP6)
 }
 ```
 
@@ -655,7 +655,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```go
-status, err := node.Status()   // state, node id, name, ip, peers, map version
+status, err := node.Status()   // state, node id, name, ip6, peers, map version
 peers, err := node.Peers()
 name, err := node.Name()
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
@@ -795,7 +795,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```kotlin
-val status = node.status()          // state, node id, name, ip, peers with path and rtt
+val status = node.status()          // state, node id, name, ip6, peers with path and rtt
 node.peers()
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
 Latchet.version
@@ -958,7 +958,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```swift
-let status = try await node.status()   // state, node id, name, ip, peers with path and rtt
+let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
 Latchet.version
