@@ -23,6 +23,9 @@ latchet-core = { version = "0.1.2", path = "../latchet-core" }
 # carries streams and datagrams and no IP stack at all.
 latchet-tun = { version = "0.1.2", path = "../latchet-tun", optional = true }
 latchet-proto = { version = "0.1.2", path = "../latchet-proto" }
+# Reads the phone's interface addresses to pick a local address block that does
+# not collide with them; already part of the node's dependency closure.
+if-addrs = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
@@ -33,7 +36,7 @@ libc = { workspace = true }
 # owns a virtual network interface itself, is a separate artifact built with
 # this feature; its symbols are declared in include/latchet_packet.h.
 default = []
-packet = ["dep:latchet-tun"]
+packet = ["dep:latchet-tun", "dep:if-addrs"]
 # Enables the opt-in global allocation counter for memory lab runs; off in shipped builds.
 track-alloc = ["latchet/track-alloc"]
 
