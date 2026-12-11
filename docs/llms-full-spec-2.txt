@@ -251,8 +251,16 @@ Rules:
 * TLS completes when a client offers no ALPN at all; the server then closes the
   connection without sending a frame, and a client whose server selected no
   ALPN closes it without sending a frame.
-* The ALPN names identify the framing, not the protocol version, so they stay
-  the same in every protocol version.
+* The ALPN of the control channel (`latchet-ctl/1`) identifies the framing, not
+  the protocol version, and stays the same in every protocol version: the
+  version is checked in `register` (section 2).
+* A later major version that changes the wire format of the peer session or of
+  the relay TCP fallback may offer a new ALPN name (`latchet/2`,
+  `latchet-relay/2`) next to the old one, so the two sides settle the format in
+  the TLS handshake. A node that only speaks version 1 keeps offering the
+  version 1 names and is served in version 1. The UDP relay has no ALPN: a
+  change to its format is a new message type number, and a relay drops the types
+  it does not know.
 
 ## 2. Version check
 
@@ -284,8 +292,13 @@ The node's `version` string is repeated only when it is 1 to 64 printable ASCII
 characters (`0x21..0x7E`); otherwise the message says `an unknown Latchet
 release`.
 
+How long a hosted service keeps supporting an older version is on [What is
+stable](stability.md). A node on a version that is about to be dropped learns
+it ahead of time from the `notice` in the `register` result ([Control
+channel](spec/control.md) section 6.1).
+
 The following stay the same in every protocol version, so that two sides of
-different versions always reach this answer: TLS 1.3 with the ALPN of section 1,
+different versions always reach this answer: TLS 1.3 with the control channel's ALPN of section 1,
 the frame format, the request and error response envelopes ([Control
 channel](spec/control.md) sections 2 and 3), the `register` method name, its
 `protocol` and `version` members, and the `version_unsupported` code.
