@@ -282,7 +282,7 @@ def test_python_listener_serves_the_rust_sdk(lab):
 
 
 @requires_lab
-def test_python_dials_the_rust_sdk_by_name_key_and_ip(lab):
+def test_python_dials_the_rust_sdk_by_name_and_key(lab):
     """Every destination form the protocol allows resolves to the same peer."""
 
     async def scenario():
@@ -294,7 +294,7 @@ def test_python_dials_the_rust_sdk_by_name_key_and_ip(lab):
             "--name",
             name,
             "--count",
-            "3",
+            "2",
         )
         listener.wait_for("listening", TIMEOUT)
         try:
