@@ -716,17 +716,17 @@ IPv4-Routentabelle
 ===========================================================================
 Aktive Routen:
      Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik
-          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.50     25
+          0.0.0.0          0.0.0.0      10.20.1.1     10.20.1.50     25
         127.0.0.0        255.0.0.0   Auf Verbindung        127.0.0.1    331
        100.64.0.0      255.192.0.0   Auf Verbindung  100.101.102.103      5
   100.101.102.103  255.255.255.255   Auf Verbindung  100.101.102.103    261
-      192.168.1.0    255.255.255.0   Auf Verbindung     192.168.1.50    281
+      10.20.1.0    255.255.255.0   Auf Verbindung     10.20.1.50    281
       198.19.0.0      255.255.0.0   Auf Verbindung       198.19.1.1      5
         224.0.0.0        240.0.0.0   Auf Verbindung        127.0.0.1    331
 ===========================================================================
 Ständige Routen:
   Netzwerkadresse          Netzmaske  Gatewayadresse  Metrik
-       10.9.0.0      255.255.0.0       192.168.1.1       1
+       10.9.0.0      255.255.0.0       10.20.1.1       1
 ===========================================================================
 ";
         let (interfaces, (routes, gateways)) = parse_route_print(text);
@@ -734,7 +734,7 @@ Ständige Routen:
             .iter()
             .map(|subnet| subnet.device.as_str())
             .collect();
-        assert_eq!(devices, ["192.168.1.50", "100.101.102.103"]);
+        assert_eq!(devices, ["10.20.1.50", "100.101.102.103"]);
         assert_eq!(gateways, [Ipv4Addr::new(192, 168, 1, 1)]);
         let listed: Vec<String> = routes
             .iter()
@@ -753,7 +753,7 @@ Ständige Routen:
                 "127.0.0.0/8 127.0.0.1",
                 "100.64.0.0/10 100.101.102.103",
                 "100.101.102.103/32 100.101.102.103",
-                "192.168.1.0/24 192.168.1.50",
+                "10.20.1.0/24 10.20.1.50",
                 "224.0.0.0/4 127.0.0.1",
             ]
         );
@@ -775,14 +775,14 @@ Ständige Routen:
         // A Chinese Windows 10 prints the gateway word in GBK; lossy decoding
         // turns it into replacement characters, still one column.
         let raw: &[u8] =
-            b"          0.0.0.0          0.0.0.0    192.168.120.1  192.168.120.160     25\r
+            b"          0.0.0.0          0.0.0.0    10.20.120.1  10.20.120.160     25\r
         127.0.0.0        255.0.0.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf         127.0.0.1    331\r
-    192.168.120.0    255.255.255.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf   192.168.120.160    281\r
+    10.20.120.0    255.255.255.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf   10.20.120.160    281\r
 ";
         let (interfaces, (routes, gateways)) = parse_route_print(&String::from_utf8_lossy(raw));
         assert_eq!(gateways, [Ipv4Addr::new(192, 168, 120, 1)]);
         assert_eq!(interfaces.len(), 1);
-        assert_eq!(interfaces[0].device, "192.168.120.160");
+        assert_eq!(interfaces[0].device, "10.20.120.160");
         assert_eq!(routes.len(), 2);
         assert_eq!(
             routes[1].cidr,
