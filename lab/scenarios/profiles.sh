@@ -353,7 +353,7 @@ expose_port() {
     local node="$1" port="$2" target="$3"
     local service out
     service="$(node_service "$node")"
-    out="$(pexec "$service" "$(node_bin "$service")" --state-dir "$NODE_STATE" --json expose "$port" --target "$target" 2>&1)"
+    out="$(pexec "$service" "$(node_bin "$service")" --state-dir "$NODE_STATE" --json expose add "$port" --target "$target" 2>&1)"
     printf '%s' "$out" | python3 -c "import json,sys; data=json.load(sys.stdin); print(data.get('overlay_port',''))" 2>/dev/null
 }
 
@@ -544,7 +544,7 @@ fi
 
 forward_port() {
     local local_port="$1" target="$2"
-    pexec_detached client sh -c "$NODE_BIN --state-dir $NODE_STATE forward $local_port $target >/tmp/forward-$local_port.out 2>/tmp/forward-$local_port.log" >/dev/null 2>&1 || true
+    pexec_detached client sh -c "$NODE_BIN --state-dir $NODE_STATE forward add $local_port $target >/tmp/forward-$local_port.out 2>/tmp/forward-$local_port.log" >/dev/null 2>&1 || true
     local deadline=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$deadline" ]; do
         if pexec client grep -qF "$local_port" "/tmp/forward-$local_port.out" >/dev/null 2>&1; then

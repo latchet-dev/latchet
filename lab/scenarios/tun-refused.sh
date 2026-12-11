@@ -7,6 +7,7 @@ scenario=tun-refused
 LATCHET="$(lab_binary latchet)"
 SERVER="$(lab_binary latchet-server)"
 DATA="$LATCHET_LAB_DATA"
+SUFFIX="$(sed -n "s/^pub const DOMAIN_SUFFIX: &str = \"\(.*\)\";/\1/p" "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
 SECRETS="$LAB_SECRETS_DIR"
 detail=""
 ok=true
@@ -57,7 +58,11 @@ restart_echo() {
     fi
     lab_exec_detached node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/t3-echo.token) $LATCHET up --name b --state-dir /tmp/t3-b --json >/tmp/t3-b.out 2>/tmp/t3-b.log"
     wait_started node_b /tmp/t3-b.out || return 1
-    lab_compose exec -T node_b "$LATCHET" expose add 8000 --target 127.0.0.1:8080 --state-dir /tmp/t3-b >/dev/null 2>&1 || return 1
+    # The state directory keeps the published port across a restart, and a
+    # second `expose add` of the same port is refused.
+    lab_compose exec -T node_b "$LATCHET" expose add 8000 --target 127.0.0.1:8080 --state-dir /tmp/t3-b >/dev/null 2>&1 \
+        || lab_compose exec -T node_b "$LATCHET" --json --state-dir /tmp/t3-b status 2>/dev/null | grep -Eq '"published": ?1,' \
+        || return 1
 }
 
 lab_reset
@@ -95,7 +100,8 @@ run_mode() {
     lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/t3-saas.token) $LATCHET up --name t3-$label --tun $mode_args --state-dir $state_a --json >/tmp/t3-a-$label.out 2>/tmp/t3-a-$label.log"
     if ! wait_started node_a "/tmp/t3-a-$label.out"; then record "$label.daemon" FAIL; return; fi
     local peer_ip
-    peer_ip="$(lab_compose exec -T node_b "$LATCHET" --json --state-dir /tmp/t3-b status 2>/dev/null | json_field ip)"
+    # The local address node_a's hosts block gives the peer.
+    peer_ip="$(lab_compose exec -T node_a getent ahostsv4 "b.$SUFFIX" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}' || true)"
     if [ -z "$peer_ip" ]; then record "$label.peer-ip" FAIL; return; fi
     record "$label.peer-ip" ok
     local ready=false

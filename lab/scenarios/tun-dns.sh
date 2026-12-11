@@ -4,9 +4,9 @@
 #
 # node_b publishes a TCP echo service. node_c is the router connected to the
 # customer network where http.corp.internal lives. node_a runs the daemon with
-# --tun --dns=resolv-conf once per termination mode: the reserved overlay address answers
-# queries for the network suffix as well as for the host names the route covers,
-# which the managed hosts file cannot express.
+# --tun --dns=resolv-conf once per termination mode: the answerer address of the
+# local block answers queries for the network suffix as well as for the host
+# names the route covers, which the managed hosts file cannot express.
 #
 # The first leg runs the build default (the system-stack rewrite once it is the
 # default); the second leg runs the userspace stack when the binary offers its
@@ -14,7 +14,8 @@
 #
 # Steps, per leg (prefix "<leg>."):
 #   resolver-installed   the resolver file and the routes point at the device
-#   answers-suffix       the answerer returns the peer's overlay address
+#   answers-suffix       the answerer returns a pinned address of the block for
+#                        the peer, the same one the hosts file carries
 #   refuses-other-names  a name outside the suffix is refused, not dropped
 #   nxdomain-under-suffix a name under the suffix nobody owns does not exist
 #   app-by-name          an application reaches the peer through the tunnel
@@ -36,8 +37,10 @@ COMPOSE=(docker compose -p latchet-lab-customer-connector -f "$EXAMPLE/compose.y
 CUSTOMER_NET="latchet-lab-customer-connector_customer"
 STATE_B=/tmp/dns-b
 CONNECTOR=/tmp/dns-connector
-RESOLVER_ADDR="$(sed -n "s/^pub const DNS_OVERLAY_ADDR: Ipv4Addr = Ipv4Addr::new(\(.*\));/\1/p" "$ROOT_DIR/crates/latchet-proto/src/naming.rs" | tr -d ' ')"
-RESOLVER="$(printf '%s' "$RESOLVER_ADDR" | awk -F, '{print $1"."$2"."$3"."$4}')"
+# The answerer address and the peer's address depend on the local block the
+# TUN daemon chose; each leg reads them from its own daemon.
+RESOLVER=""
+peer_ip=""
 
 detail=""
 ok=true
@@ -68,7 +71,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ -z "$SUFFIX" ] || [ -z "$RESOLVER" ]; then
+if [ -z "$SUFFIX" ]; then
     lab_result "$SCENARIO" false "naming.rs has no suffix or reserved address"
     exit 1
 fi
@@ -189,7 +192,16 @@ if ! lab_embedded_policy_apply "$SERVER" "$DATA" "$proposal_id" "${lock_args[@]}
     lab_result "$SCENARIO" false "the policy was not applied"
     exit 1
 fi
-peer_ip="$(lab_compose exec -T node_b "$LATCHET" --json --state-dir "$STATE_B" status 2>/dev/null | json_field ip)"
+
+# The local block a TUN daemon runs on, as status shows it (tun.overlay).
+tun_block() { # STATE
+    lab_compose exec -T node_a "$LATCHET" --json --state-dir "$1" status 2>/dev/null | tr -d '\r' \
+        | python3 -c 'import json,sys
+try:
+    print((json.load(sys.stdin).get("tun") or {}).get("overlay", ""))
+except Exception:
+    print("")'
+}
 
 # --- 3. One leg: start the daemon in one mode and run the checks ----------
 run_leg() {
@@ -210,11 +222,15 @@ run_leg() {
         return
     fi
 
+    local block prefix
+    block="$(tun_block "$state")"
+    prefix="${block%%.0.0/16}"
+    RESOLVER="$prefix.255.53"
     local installed=false
     for _ in $(seq 1 40); do
-        if lab_compose exec -T node_a sh -c "grep -q 'nameserver $RESOLVER' /etc/resolv.conf \
+        if [ -n "$block" ] && lab_compose exec -T node_a sh -c "grep -q 'nameserver $RESOLVER' /etc/resolv.conf \
             && ip route get $RESOLVER 2>/dev/null | grep -q latchet0 \
-            && ip route show 2>/dev/null | grep -Eq '^100.127.128.0/(17|18) dev latchet0'"; then
+            && ip route show 2>/dev/null | grep -q '^$block dev latchet0'"; then
             installed=true
             break
         fi
@@ -234,15 +250,21 @@ run_leg() {
         fail_step "$label.fake-ip-range-untouched" "$taken"
     fi
 
-    # Of 100.64.0.0/10 Latchet routes one host route per peer and its own blocks
-    # in 100.127.0.0/16. The rest belongs to the host and its uplink: no route
-    # through the device, the kernel's own included, covers a range there.
+    # Of 100.64.0.0/10 Latchet routes at most its own block 100.127.0.0/16. The
+    # rest belongs to the host and its uplink: no route through the device, the
+    # kernel's own included, covers a range there.
     local wide
     wide="$(lab_compose exec -T node_a sh -c 'ip -4 route show table all dev latchet0' 2>/dev/null | awk '{print $1}' | grep '/' | grep -v '/32$' | grep -E '^100\.(6[4-9]|[7-9][0-9]|10[0-9]|11[0-9]|12[0-6])\.' | tr '\n' ' ')"
     if [ -z "$wide" ]; then pass_step "$label.shared-range-not-captured"; else
         fail_step "$label.shared-range-not-captured" "$wide"
     fi
 
+    # The peer's address is the one the hosts block names it with.
+    peer_ip="$(lab_compose exec -T node_a getent ahostsv4 "b.$SUFFIX" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}')"
+    case "$peer_ip" in
+        "$prefix".6[4-9].*|"$prefix".[7-9][0-9].*|"$prefix".1[01][0-9].*|"$prefix".12[0-7].*) pass_step "$label.pinned-address" ;;
+        *) fail_step "$label.pinned-address" "block=$block b=$peer_ip" ;;
+    esac
     local online
     online="$(lab_compose exec -T node_a ping -c 3 -W 2 "$peer_ip" 2>&1 | tr -d "\r")"
     if printf '%s' "$online" | grep -q '3 received'; then pass_step "$label.ping-online"; else
@@ -258,7 +280,7 @@ run_leg() {
     fi
 
     local unassigned
-    unassigned="$(lab_compose exec -T node_a ping -c 3 -W 2 100.64.255.254 2>&1 | tr -d "\r")"
+    unassigned="$(lab_compose exec -T node_a ping -c 3 -W 2 "$prefix.100.200" 2>&1 | tr -d "\r")"
     if printf '%s' "$unassigned" | grep -q '0 received'; then pass_step "$label.ping-unassigned"; else
         fail_step "$label.ping-unassigned" "$(printf '%s' "$unassigned" | tail -3 | tr '\n' ' ')"
     fi
@@ -377,6 +399,11 @@ run_systemd_leg() {
         lab_compose exec -T node_a tail -20 "$log" >&2 || true
         fail_step "systemd.daemon" "the daemon did not start"
     else
+        # This daemon has its own state, so its own seed and pinned addresses.
+        local block
+        block="$(tun_block "$state")"
+        RESOLVER="${block%%.0.0/16}.255.53"
+        peer_ip="$(lab_compose exec -T node_a getent ahostsv4 "b.$SUFFIX" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}')"
         local installed=false
         for _ in $(seq 1 40); do
             if lab_compose exec -T node_a sh -c "grep -qE '^dns latchet[0-9]+ $RESOLVER$' $calls \
