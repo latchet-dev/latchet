@@ -1038,8 +1038,9 @@ looks for the `tailscale0` interface (when it is up) or the `ts-input` firewall
 chain.
 
 **What to do.** First choice: use the library API or the local proxy instead of
-`--tun`; neither is affected by address conflicts. Second choice: ask the
-administrator to give the network another address range.
+`--tun`; neither is affected by address conflicts. With the daemon already
+running, that is `latchet set tun off` and `latchet set local-proxy on`. Second
+choice: ask the administrator to give the network another address range.
 
 ### tun-routes
 
