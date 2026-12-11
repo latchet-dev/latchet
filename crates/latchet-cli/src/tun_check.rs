@@ -161,9 +161,12 @@ fn overlaps(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
     a.contains(b.network()) || b.contains(a.network())
 }
 
+/// Whether `device` is the device this node created.
+///
+/// The full name is compared: macOS numbers every tunnel `utunN`, so a prefix
+/// match would take another VPN's `utunM` for ours and skip its conflicts.
 fn is_own(device: &str, own_device: &str) -> bool {
-    let base = own_device.trim_end_matches(|c: char| c.is_ascii_digit());
-    !base.is_empty() && device.starts_with(base)
+    !own_device.is_empty() && device == own_device
 }
 
 /// The things on the host that already use address space, minus our own device.
@@ -633,6 +636,24 @@ mod tests {
         });
         let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "latchet0", None);
         assert!(conflicts.is_empty(), "{conflicts:?}");
+    }
+
+    #[test]
+    fn another_tunnel_with_the_same_name_prefix_is_not_our_device() {
+        assert!(is_own("utun5", "utun5"));
+        assert!(!is_own("utun7", "utun5"));
+        assert!(!is_own("utun50", "utun5"));
+        assert!(!is_own("latchet1", "latchet0"));
+        assert!(!is_own("", ""));
+        // Another VPN's utun on macOS holds the mapping range: still a conflict.
+        let mut facts = lan();
+        facts.routes.push(LocalRoute {
+            cidr: cidr("100.127.128.0/18"),
+            device: String::from("utun7"),
+        });
+        let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "utun5", None);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(conflicts[0].with.contains("utun7"), "{conflicts:?}");
     }
 
     #[test]
