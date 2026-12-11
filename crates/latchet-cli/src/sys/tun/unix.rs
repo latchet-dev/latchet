@@ -68,17 +68,16 @@ fn device_name(wanted: &str) -> &str {
 pub struct TunConfig {
     /// Interface name. The kernel appends a number when it is taken.
     pub name: String,
-    /// Address of this node inside the overlay; must be one of its own overlay
-    /// addresses. It is configured as a host address (`/32`), so the kernel
-    /// adds no route for a whole subnet: the bridge routes each peer by itself.
+    /// The adapter address of the local address block. It is configured as a
+    /// host address (`/32`), so the kernel adds no route for a subnet: the
+    /// bridge routes the block by itself.
     pub address: Ipv4Addr,
     /// Interface MTU, which bounds the size of one IP packet.
     pub mtu: usize,
 }
 
 impl TunConfig {
-    /// The configuration of the device for a node with the given overlay
-    /// address.
+    /// The configuration of the device with the given adapter address.
     pub fn new(address: Ipv4Addr, mtu: usize) -> Self {
         Self {
             name: String::from("latchet0"),

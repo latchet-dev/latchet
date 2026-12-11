@@ -12,10 +12,10 @@
 //! module runs before `TunBridge::start` is called, so a daemon started without
 //! --tun never touches any of it.
 //!
-//! The overlay subnet is not part of the network map, because it is a server
-//! setting rather than protocol state, and a network may use any private range.
-//! So the device gets its address as a host address (`/32`) and every peer gets
-//! one host route, kept in step with the network map: nothing else in the range
+//! Every IPv4 address TUN mode hands out is local to this machine and lies in
+//! one local address block, chosen so that nothing else on the host uses it.
+//! The device gets the block's adapter address as a host address (`/32`) and
+//! the whole block is routed into it in one route; nothing outside the block
 //! (another overlay tool, a carrier-grade NAT uplink, the rest of the LAN) is
 //! taken over.
 
@@ -30,22 +30,23 @@ use std::sync::{Arc, Mutex};
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
-use latchet_proto::naming::DNS_OVERLAY_ADDR;
-use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::RouteOut;
-use latchet_tun::dns::{Domains, Records};
+use latchet_tun::dns::{Domains, Responder};
 use latchet_tun::mapping::{
     relay_representative_ipv6, route_for_hostname, MappingTable, HOST_MAPPING_IPV6_NET,
-    HOST_MAPPING_IPV6_PREFIX, MAPPED_RANGES_CIDR,
+    HOST_MAPPING_IPV6_PREFIX,
 };
-use latchet_tun::{Config as StackConfig, Event, IpPacketIo, Stack, StackUpdate, TcpFlow, UdpFlow};
+use latchet_tun::{
+    Config as StackConfig, Event, IpPacketIo, LocalBlock, Stack, StackUpdate, TcpFlow, UdpFlow,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 use crate::sys::tun::{TunConfig, TunDevice};
+use crate::tun_names::{lock_files, NameFiles};
 
 /// Marks the beginning of the block of host names this module manages.
 pub const HOSTS_BEGIN: &str = "# latchet: managed host names below, do not edit";
@@ -371,23 +372,9 @@ impl RoutePlan {
         })
     }
 
-    /// The route for the hop addresses that stand for relays in traceroute
-    /// replies.
-    ///
-    /// Replies come from these addresses, so the host needs a route back to
-    /// them or its reverse-path filter drops the replies. It is the only part of
-    /// the shared `100.64.0.0/10` range Latchet routes by itself: the addresses
-    /// of the peers are reached through the route the kernel adds for the
-    /// device address, and routing the whole range would capture the traffic of
-    /// everything else that lives there (carrier-grade NAT uplinks, other
-    /// overlay tools).
-    pub fn relay_hops(device: impl Into<String>) -> Result<Self, ErrorObject> {
-        let range =
-            latchet_proto::ip::Ipv4Cidr::parse(latchet_proto::naming::RELAY_ROUTE_IPV4_CIDR)
-                .map_err(|error| {
-                    io_failure(format!("The relay hop address range is invalid: {error}."))
-                })?;
-        Self::new(range.network(), range.prefix(), device)
+    /// The route that sends a whole local address block into the device.
+    pub fn block(block: LocalBlock, device: impl Into<String>) -> Result<Self, ErrorObject> {
+        Self::new(block.network(), block.cidr().prefix(), device)
     }
 
     /// The overlay network in CIDR form.
@@ -1085,12 +1072,9 @@ fn strip_resolver_managed(text: &str) -> String {
 pub struct TunOptions {
     /// Interface name; the kernel appends a number when the name is taken.
     pub device_name: String,
-    /// This node's own overlay address.
-    pub address: Ipv4Addr,
-    /// Network address of the overlay subnet.
-    pub overlay: Ipv4Addr,
-    /// Prefix length of the overlay subnet.
-    pub prefix_len: u8,
+    /// The local address block: the device gets its adapter address and the
+    /// whole block is routed into the device.
+    pub block: LocalBlock,
     /// Optional derived IPv6 overlay address of this node.
     pub address_v6: Option<Ipv6Addr>,
     /// Optional IPv6 overlay subnet (network address and prefix length).
@@ -1101,20 +1085,24 @@ pub struct TunOptions {
     pub hosts_path: PathBuf,
     /// The resolver file whose managed block sends suffix queries to the node.
     pub resolv_path: PathBuf,
-    /// Answer DNS queries on the reserved address and map route host names.
+    /// Connect the answerer to the system resolver.
     pub dns: bool,
     /// Write the resolver file instead of looking for a per-domain connection.
     pub dns_resolv_conf: bool,
 }
 
+/// The interface name the bridge asks for.
+pub const DEVICE_NAME: &str = "latchet0";
+
+/// The system resolver file.
+pub const RESOLV_PATH: &str = "/etc/resolv.conf";
+
 impl TunOptions {
-    /// Options for one overlay subnet and this node's address in it.
-    pub fn new(address: Ipv4Addr, overlay: Ipv4Addr, prefix_len: u8) -> Self {
+    /// Options for one local address block.
+    pub fn new(block: LocalBlock) -> Self {
         Self {
-            device_name: String::from("latchet0"),
-            address,
-            overlay,
-            prefix_len,
+            device_name: String::from(DEVICE_NAME),
+            block,
             address_v6: None,
             overlay_v6: None,
             // RFC 8200 and Linux require at least a 1280-byte MTU to attach IPv6
@@ -1122,7 +1110,7 @@ impl TunOptions {
             // UDP datagrams run over smaller QUIC initial MTUs without issue.
             mtu: 1280,
             hosts_path: crate::sys::tun::default_hosts_path(),
-            resolv_path: PathBuf::from("/etc/resolv.conf"),
+            resolv_path: PathBuf::from(RESOLV_PATH),
             dns: false,
             dns_resolv_conf: false,
         }
@@ -1135,17 +1123,17 @@ impl TunOptions {
 /// block; [TunBridge::shutdown] does the same and reports cleanup failures.
 pub struct TunBridge {
     device_name: String,
-    hosts: HostsBlock,
+    block: LocalBlock,
     route: RoutePlan,
     /// Kernel routes for the IP and CIDR targets of the routes this node may
-    /// use, installed in addition to the overlay route.
+    /// use, installed in addition to the block route.
     extra_routes: Mutex<Vec<RoutePlan>>,
-    /// Routes the DNS and mapping configuration always needs.
+    /// Routes the IPv6 mapping configuration always needs.
     fixed_routes: Vec<RoutePlan>,
-    /// The resolver configuration, when DNS answering is enabled.
-    resolv: Option<Resolver>,
-    /// Channel that hands new DNS records to the packet loop.
-    dns_updates: Option<mpsc::Sender<StackUpdate>>,
+    /// The hosts block and the resolver connection.
+    files: Arc<Mutex<NameFiles>>,
+    /// The stack's answerer, shared with the extra DNS listeners.
+    responder: Arc<Mutex<Responder>>,
     runner: Arc<dyn CommandRunner>,
     shutdown: watch::Sender<bool>,
     closed: watch::Receiver<bool>,
@@ -1173,7 +1161,7 @@ impl TunBridge {
     ) -> Result<Self, ErrorObject> {
         let device = TunDevice::open(&TunConfig {
             name: options.device_name.clone(),
-            address: options.address,
+            address: options.block.self_addr(),
             mtu: options.mtu,
         })
         .map_err(|error| match error.kind() {
@@ -1217,23 +1205,7 @@ impl TunBridge {
         }
     }
 
-    /// Replaces the managed hosts block.
-    ///
-    /// The daemon calls this whenever a network map is applied, with the
-    /// entries from [hosts_entries].
-    pub fn update_hosts(&self, entries: &[(IpAddr, String)]) -> Result<(), ErrorObject> {
-        self.hosts
-            .write(entries)
-            .map(|_changed| ())
-            .map_err(|error| {
-                io_failure(format!(
-                    "The managed hosts block could not be updated: {error}."
-                ))
-            })
-    }
-
-    /// Installs the kernel routes for the peers and the route targets this
-    /// node may reach; a peer is passed as its address with prefix 32.
+    /// Installs the kernel routes for the route targets this node may reach.
     ///
     /// Only addresses and CIDRs are installed: a host name target can only be
     /// reached through the proxy, because the kernel route table has no entry to
@@ -1259,48 +1231,24 @@ impl TunBridge {
         Ok(())
     }
 
-    /// Replaces the names the DNS answerer knows and the resolver block.
-    ///
-    /// The daemon calls this whenever a network map is applied and once when the
-    /// bridge starts. The records go to the packet loop through a bounded
-    /// channel; a full channel means the loop has not caught up, and dropping the
-    /// update is safe because the next map replaces it. The resolver block
-    /// points the local resolver at the reserved address and names the suffixes
-    /// the answerer answers for.
-    pub fn update_dns(&self, records: &Records, domains: &Domains) -> Result<(), ErrorObject> {
-        if let Some(updates) = self.dns_updates.as_ref() {
-            match updates.try_send(StackUpdate::DnsRecords(Box::new(records.clone()))) {
-                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(io_failure(String::from(
-                        "The packet loop stopped, so the DNS records cannot be updated.",
-                    )))
-                }
-            }
-        }
-        if let Some(resolv) = self.resolv.as_ref() {
-            resolv.write(DNS_OVERLAY_ADDR, domains).map_err(|error| {
-                if error.kind() == io::ErrorKind::PermissionDenied {
-                    permission_failure("update the system resolver", &error)
-                } else {
-                    io_failure(format!(
-                        "The system resolver could not be updated: {error}."
-                    ))
-                    .with_hint("Fix the problem named above, then start the daemon again.")
-                }
-            })?;
-        }
-        Ok(())
+    /// The hosts block and the resolver connection, for the name task.
+    pub fn name_files(&self) -> Arc<Mutex<NameFiles>> {
+        Arc::clone(&self.files)
+    }
+
+    /// The answerer, for new records and for the extra DNS listeners.
+    pub fn responder(&self) -> Arc<Mutex<Responder>> {
+        Arc::clone(&self.responder)
     }
 
     /// What the DNS answerer is connected to, when it is.
     pub fn dns_connection(&self) -> Option<&'static str> {
-        self.resolv.as_ref().map(Resolver::kind)
+        lock_files(&self.files).resolver_kind()
     }
 
-    /// The address the DNS answerer listens on, when DNS answering is enabled.
-    pub fn dns_address(&self) -> Option<Ipv4Addr> {
-        self.resolv.as_ref().map(|_| DNS_OVERLAY_ADDR)
+    /// The local address block of the bridge.
+    pub fn block(&self) -> LocalBlock {
+        self.block
     }
 
     /// Stops the bridge and removes the route and the managed hosts block.
@@ -1333,17 +1281,10 @@ impl TunBridge {
                     }
                 }
             }
-            if let Some(resolv) = self.resolv.as_ref() {
-                if let Err(error) = resolv.remove() {
-                    if result.is_ok() {
-                        result = Err(error);
-                    }
-                }
-            }
             if let Err(error) = self.route.remove(self.runner.as_ref()) {
                 result = Err(error);
             }
-            if let Err(error) = self.hosts.remove() {
+            if let Err(error) = lock_files(&self.files).close() {
                 if result.is_ok() {
                     result = Err(error);
                 }
@@ -1388,10 +1329,11 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     runner: Arc<dyn CommandRunner>,
     resolver: Option<Resolver>,
 ) -> Result<TunBridge, ErrorObject> {
-    let route = RoutePlan::relay_hops(device_name.clone())?;
+    let block = options.block;
+    let route = RoutePlan::block(block, device_name.clone())?;
     route.add(runner.as_ref()).map_err(|error| {
         io_failure(format!(
-            "The relay hop address route could not be added: {error}."
+            "The local address route could not be added: {error}."
         ))
     })?;
     let hosts = HostsBlock::new(options.hosts_path.clone());
@@ -1405,20 +1347,16 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         Some(resolver) => Some(resolver),
         None => Resolver::for_options(&options, &device_name, Arc::clone(&runner)),
     };
-    // Without a way to hand the answerer the right domains only the hosts file
-    // names the peers; the resolver file is not touched unless asked for.
-    let dns_active = options.dns && resolv.is_some();
     if options.dns && resolv.is_none() {
         warn!(
             "this machine has no per-domain resolver to connect the DNS answerer to; only the hosts file names the peers (use --dns=resolv-conf to rewrite the resolver file)"
         );
     }
-    let mut stack_config = StackConfig::new(options.overlay, options.prefix_len);
+    // The answerer always runs: the hosts block and the pinned addresses need
+    // no resolver, and a container may query it on the extra address.
+    let mut stack_config = StackConfig::for_block(block);
     stack_config.mtu = options.mtu;
     stack_config.overlay_v6 = options.overlay_v6;
-    if dns_active {
-        stack_config.dns = Some(DNS_OVERLAY_ADDR);
-    }
     let stack = match Stack::new(stack_config) {
         Ok(stack) => stack,
         Err(error) => {
@@ -1427,36 +1365,25 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
             return Err(stack_failure(error));
         }
     };
-    // The mapping table is shared by the answerer inside the stack, which hands
-    // addresses out, and the flow tasks, which turn a connection to one of those
-    // addresses back into the host name a route covers.
-    let mapping = stack.mapping();
-    // The answerer and the mapped names live outside the overlay: the host has to
-    // route both into the device, or a local application would send the query and
-    // the connection to its ordinary network.
+    let (Some(responder), mapping) = (stack.responder(), stack.mapping()) else {
+        let _ = hosts.remove();
+        let _ = route.remove(runner.as_ref());
+        return Err(io_failure(String::from(
+            "The TUN packet stack started without its DNS answerer.",
+        )));
+    };
+    let files = Arc::new(Mutex::new(NameFiles::new(Some(hosts), resolv, block.dns())));
+    // The mapped IPv6 names live outside the block; the host has to route them
+    // into the device, or a local application would send the connection to its
+    // ordinary network.
     let mut fixed_routes: Vec<RoutePlan> = Vec::new();
-    if dns_active {
-        for (address, prefix) in [
-            (DNS_OVERLAY_ADDR, 32u8),
-            (MAPPED_RANGES_CIDR.network(), MAPPED_RANGES_CIDR.prefix()),
-        ] {
-            match RoutePlan::new(address, prefix, device_name.clone()) {
-                Ok(plan) => fixed_routes.push(plan),
-                Err(error) => {
-                    let _ = hosts.remove();
-                    let _ = route.remove(runner.as_ref());
-                    return Err(error);
-                }
-            }
-        }
-        if options.overlay_v6.is_some() {
-            if let Ok(plan) = RoutePlan::new_v6(
-                HOST_MAPPING_IPV6_NET,
-                HOST_MAPPING_IPV6_PREFIX,
-                device_name.clone(),
-            ) {
-                fixed_routes.push(plan);
-            }
+    if options.overlay_v6.is_some() {
+        if let Ok(plan) = RoutePlan::new_v6(
+            HOST_MAPPING_IPV6_NET,
+            HOST_MAPPING_IPV6_PREFIX,
+            device_name.clone(),
+        ) {
+            fixed_routes.push(plan);
         }
     }
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
@@ -1482,15 +1409,16 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         closed_tx,
         mapping,
         icmp_updates,
+        block,
     ));
     let bridge = TunBridge {
         device_name,
-        hosts,
+        block,
         route,
         extra_routes: Mutex::new(Vec::new()),
         fixed_routes,
-        resolv,
-        dns_updates: Some(dns_updates),
+        files,
+        responder,
         runner,
         shutdown,
         closed,
@@ -1504,70 +1432,6 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     Ok(bridge)
 }
 
-/// The names this node and its peers answer to, as hosts file entries (IPv4 and IPv6).
-pub fn hosts_entries(netmap: &Netmap) -> Vec<(IpAddr, String)> {
-    let suffix = netmap.network.suffix.as_str();
-    let mut entries = Vec::with_capacity(4 * netmap.peers.len() + 4);
-    // The short name is written next to the full one: without a resolver there
-    // is no search domain, and a hosts file is the only thing that can make
-    // `ssh db` work.
-    entries.push((
-        IpAddr::V4(netmap.self_node.ip),
-        netmap.self_node.name.with_suffix(suffix),
-    ));
-    entries.push((
-        IpAddr::V4(netmap.self_node.ip),
-        netmap.self_node.name.as_str().to_owned(),
-    ));
-    if let Some(ip6) = netmap.self_node.ip6 {
-        entries.push((IpAddr::V6(ip6), netmap.self_node.name.with_suffix(suffix)));
-        entries.push((IpAddr::V6(ip6), netmap.self_node.name.as_str().to_owned()));
-    }
-    for peer in &netmap.peers {
-        entries.push((IpAddr::V4(peer.ip), peer.name.with_suffix(suffix)));
-        entries.push((IpAddr::V4(peer.ip), peer.name.as_str().to_owned()));
-        if let Some(ip6) = peer.ip6 {
-            entries.push((IpAddr::V6(ip6), peer.name.with_suffix(suffix)));
-            entries.push((IpAddr::V6(ip6), peer.name.as_str().to_owned()));
-        }
-    }
-    // An exact custom name points at the first visible target that is online, or
-    // at the first one when none is. A hosts file cannot choose again when a
-    // connection is made, and cannot hold a wildcard; the next map rewrites it.
-    for entry in netmap.names.iter().flatten() {
-        if entry.name.starts_with("*.") {
-            continue;
-        }
-        let chosen = entry
-            .targets
-            .iter()
-            .filter_map(|target| {
-                let key = target.node();
-                if key == netmap.self_node.key {
-                    return Some((true, netmap.self_node.ip, netmap.self_node.ip6));
-                }
-                netmap
-                    .peers
-                    .iter()
-                    .find(|peer| peer.key == key)
-                    .map(|peer| (peer.online, peer.ip, peer.ip6))
-            })
-            .min_by_key(|(online, _, _)| !*online);
-        if let Some((_, ip4, ip6)) = chosen {
-            entries.push((IpAddr::V4(ip4), entry.name.clone()));
-            if let Some(ip6) = ip6 {
-                entries.push((IpAddr::V6(ip6), entry.name.clone()));
-            }
-        }
-    }
-    // Windows looks these labels up by itself; a hosts line for one would
-    // answer for the whole machine.
-    entries.retain(|(_, name)| {
-        !latchet_proto::identity::is_reserved_label(name.split('.').next().unwrap_or(""))
-    });
-    entries
-}
-
 /// The IP and CIDR targets of the routes a node may use, for the kernel routes.
 ///
 /// Host name targets are left out: the kernel cannot route a name, so they stay
@@ -1576,20 +1440,6 @@ pub fn route_targets(routes: &[RouteOut]) -> Vec<(Ipv4Addr, u8)> {
     // The same rule the packet mode uses: an address or a network can become a
     // kernel route, a host name cannot.
     latchet_tun::ipv4_route_targets(routes)
-}
-
-/// The network's overlay range as status shows it.
-///
-/// The server reports the range at registration; before that, the only thing
-/// known for certain is this node's own address.
-pub fn overlay_range_text(
-    reported: Option<latchet_proto::ip::Ipv4Cidr>,
-    address: Ipv4Addr,
-) -> String {
-    match reported {
-        Some(range) => range.to_string(),
-        None => format!("{address}/32"),
-    }
 }
 
 /// The shared ping limits of one TUN bridge.
@@ -1635,9 +1485,9 @@ impl PingSlots {
     }
 }
 
-fn relay_hop_source(destination: IpAddr, relay: &str) -> IpAddr {
+fn relay_hop_source(block: LocalBlock, destination: IpAddr, relay: &str) -> IpAddr {
     match destination {
-        IpAddr::V4(_) => IpAddr::V4(latchet_proto::naming::relay_representative_address(relay)),
+        IpAddr::V4(_) => IpAddr::V4(block.relay_hop(relay)),
         IpAddr::V6(_) => IpAddr::V6(relay_representative_ipv6(relay)),
     }
 }
@@ -1650,6 +1500,7 @@ async fn supervise_flows(
     closed: watch::Sender<bool>,
     mapping: Option<Arc<MappingTable>>,
     updates: mpsc::Sender<StackUpdate>,
+    block: LocalBlock,
 ) {
     let mut flows = JoinSet::new();
     let pings = Arc::new(PingSlots::default());
@@ -1727,7 +1578,7 @@ async fn supervise_flows(
                         let hops = if route.relay.is_some() { 2 } else { 1 };
                         if u16::from(ttl) < hops {
                             if let Some(relay) = route.relay.as_ref() {
-                                let source = relay_hop_source(destination, relay.as_str());
+                                let source = relay_hop_source(block, destination, relay.as_str());
                                 if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
                                     let _ = updates.send(StackUpdate::Packet(error)).await;
                                 }
@@ -1773,7 +1624,7 @@ async fn supervise_flows(
                             let hops = routed.latchet_hops();
                             if ttl < hops {
                                 if let Some(relay) = routed.relay.as_ref() {
-                                    let source = relay_hop_source(destination, relay.as_str());
+                                    let source = relay_hop_source(block, destination, relay.as_str());
                                     if let Some(error) =
                                         latchet_tun::stack::time_exceeded(&packet, source)
                                     {
@@ -1896,7 +1747,7 @@ async fn supervise_flows(
                         let hops = if route.relay.is_some() { 2 } else { 1 };
                         if u16::from(ttl) < hops {
                             if let Some(relay) = route.relay.as_ref() {
-                                let source = relay_hop_source(destination, relay.as_str());
+                                let source = relay_hop_source(block, destination, relay.as_str());
                                 if let Some(error) = latchet_tun::stack::time_exceeded(&packet, source) {
                                     let _ = updates.send(StackUpdate::Packet(error)).await;
                                 }
@@ -1938,7 +1789,7 @@ async fn supervise_flows(
                         let hops = routed.latchet_hops();
                         if ttl < hops {
                             if let Some(relay) = routed.relay.as_ref() {
-                                let source = relay_hop_source(destination, relay.as_str());
+                                let source = relay_hop_source(block, destination, relay.as_str());
                                 if let Some(error) =
                                     latchet_tun::stack::time_exceeded(&packet, source)
                                 {
@@ -2185,10 +2036,16 @@ mod tests {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const LOCAL_APP: Ipv4Addr = Ipv4Addr::new(10, 233, 0, 1);
-    const OVERLAY: Ipv4Addr = Ipv4Addr::new(10, 233, 0, 0);
-    const PREFIX_LEN: u8 = 24;
-    const REMOTE_IP: Ipv4Addr = Ipv4Addr::new(10, 233, 0, 5);
+    /// The adapter address of the first candidate block.
+    const LOCAL_APP: Ipv4Addr = Ipv4Addr::new(100, 127, 1, 1);
+    const OVERLAY: Ipv4Addr = Ipv4Addr::new(100, 127, 0, 0);
+    const PREFIX_LEN: u8 = 16;
+    /// An address in the pinned range of that block.
+    const REMOTE_IP: Ipv4Addr = Ipv4Addr::new(100, 127, 64, 5);
+
+    fn test_block() -> LocalBlock {
+        LocalBlock::candidates()[0]
+    }
     /// A destination outside the overlay that a route's target covers.
     const ROUTED_TARGET: Ipv4Addr = Ipv4Addr::new(10, 20, 0, 6);
     const WINDOW: u16 = 65535;
@@ -2465,18 +2322,20 @@ mod tests {
         assert!(RoutePlan::new(OVERLAY, PREFIX_LEN, "").is_err());
     }
 
-    /// The bridge routes only the relay hop addresses by itself, not the whole
-    /// shared 100.64.0.0/10 range.
+    /// The bridge routes exactly its local block, one route for all of it.
     #[test]
-    fn the_relay_hop_route_stays_inside_the_reserved_block() {
-        let plan = RoutePlan::relay_hops("latchet0").expect("plan");
-        assert_eq!(plan.cidr(), "100.127.0.0/24");
+    fn the_block_route_covers_the_whole_block_and_nothing_else() {
+        for block in LocalBlock::candidates() {
+            let plan = RoutePlan::block(block, "latchet0").expect("plan");
+            assert_eq!(plan.cidr(), block.to_string());
+        }
+        let plan = RoutePlan::block(test_block(), "latchet0").expect("plan");
         assert_eq!(
             plan.command_for(RouteTool::Ip, true).1,
             strings(&[
                 "route",
                 "replace",
-                "100.127.0.0/24",
+                "100.127.0.0/16",
                 "dev",
                 "latchet0",
                 "metric",
@@ -2485,23 +2344,8 @@ mod tests {
         );
     }
 
-    /// Peers come and go with the network map: their host routes follow, and a
-    /// route that stays is not touched again.
-    /// Status names the range the server allocates from; before registration
-    /// it names only this node's address.
-    #[test]
-    fn status_shows_the_reported_overlay_range() {
-        let custom = latchet_proto::ip::Ipv4Cidr::parse("10.235.0.0/24").expect("cidr");
-        assert_eq!(
-            overlay_range_text(Some(custom), Ipv4Addr::new(10, 235, 0, 3)),
-            "10.235.0.0/24"
-        );
-        assert_eq!(
-            overlay_range_text(None, Ipv4Addr::new(10, 235, 0, 3)),
-            "10.235.0.3/32"
-        );
-    }
-
+    /// Route targets come and go with the network map: their routes follow,
+    /// and a route that stays is not touched again.
     #[test]
     fn peer_host_routes_follow_the_map() {
         let runner = FakeRunner::default();
@@ -2598,13 +2442,10 @@ mod tests {
             line(&peer, false),
             "route -n delete -inet -host 10.235.0.2 -interface utun5"
         );
-        let hops = RoutePlan::relay_hops("utun5").expect("plan");
+        let block = RoutePlan::block(test_block(), "utun5").expect("plan");
         assert_eq!(
-            line(&hops, true),
-            format!(
-                "route -n add -inet -net {} -interface utun5",
-                latchet_proto::naming::RELAY_ROUTE_IPV4_CIDR
-            )
+            line(&block, true),
+            "route -n add -inet -net 100.127.0.0/16 -interface utun5"
         );
         let mapped = RoutePlan::new_v6(HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX, "utun5")
             .expect("plan");
@@ -2675,7 +2516,7 @@ mod tests {
             strings(&[
                 "route",
                 "replace",
-                "10.233.0.0/24",
+                "100.127.0.0/16",
                 "dev",
                 "latchet0",
                 "metric",
@@ -2687,7 +2528,7 @@ mod tests {
             strings(&[
                 "route",
                 "del",
-                "10.233.0.0/24",
+                "100.127.0.0/16",
                 "dev",
                 "latchet0",
                 "metric",
@@ -3055,7 +2896,7 @@ mod tests {
         let (io, app) = packet_pair();
         let (network, dials, targets, udp) = fake_network();
         let runner = Arc::new(FakeRunner::default());
-        let mut options = TunOptions::new(LOCAL_APP, OVERLAY, PREFIX_LEN);
+        let mut options = TunOptions::new(test_block());
         options.hosts_path = hosts_path.clone();
         let bridge = start_with_io(
             io,
@@ -3091,7 +2932,7 @@ mod tests {
             let calls = self.runner.calls();
             assert_eq!(calls.len(), 2, "expected the route to be added and removed");
             // The host's own route tool; both forms are checked one by one above.
-            let removal = RoutePlan::relay_hops("test0")
+            let removal = RoutePlan::block(test_block(), "test0")
                 .expect("plan")
                 .remove_command();
             assert_eq!(calls[1], removal);
@@ -3219,7 +3060,7 @@ mod tests {
 
     #[test]
     fn options_default_to_the_overlay_addressing_and_the_system_hosts_file() {
-        let options = TunOptions::new(LOCAL_APP, Ipv4Addr::new(100, 64, 0, 0), 10);
+        let options = TunOptions::new(test_block());
         assert_eq!(options.device_name, "latchet0");
         assert_eq!(options.mtu, 1280);
         assert_eq!(options.hosts_path, crate::sys::tun::default_hosts_path());
@@ -3250,7 +3091,7 @@ mod tests {
                     });
                 }
             });
-            let mut options = TunOptions::new(LOCAL_APP, OVERLAY, PREFIX_LEN);
+            let mut options = TunOptions::new(test_block());
             options.hosts_path = hosts_path.clone();
             let bridge = match TunBridge::start(options, network).await {
                 Ok(bridge) => bridge,
@@ -3265,16 +3106,17 @@ mod tests {
                 }
             };
             eprintln!("TUN bridge probe using interface {}", bridge.device_name());
-            // The peer gets its host route, as the daemon gives every peer one;
-            // the device itself only has a host address.
-            bridge
-                .update_routes(&[(REMOTE_IP, 32)])
-                .expect("peer route");
-            bridge
-                .update_hosts(&[(IpAddr::V4(LOCAL_APP), String::from("self.latchet.internal"))])
+            // The block route already sends the pinned peer address into the
+            // device; the device itself only has a host address.
+            crate::tun_names::lock_files(&bridge.name_files())
+                .write(&crate::tun_names::NameSet {
+                    block: Some(test_block()),
+                    hosts: vec![(IpAddr::V4(LOCAL_APP), String::from("self.latchet.internal"))],
+                    domains: Domains::default(),
+                })
                 .expect("hosts block");
             let hosts = std::fs::read_to_string(&hosts_path).expect("hosts file");
-            assert!(hosts.contains("10.233.0.1\tself.latchet.internal"));
+            assert!(hosts.contains("100.127.1.1\tself.latchet.internal"));
 
             let payload: Vec<u8> = (0..16 * 1024).map(|index| (index % 251) as u8).collect();
             let expected = payload.clone();
@@ -3326,112 +3168,9 @@ mod tests {
         Ok(received)
     }
 
-    fn hosts_map() -> Netmap {
-        use latchet_proto::identity::{NetworkId, NodeName};
-        use latchet_proto::names::{NameEntry, NameTarget};
-        use latchet_proto::netmap::{Network, Peer, RelayTicket, SelfNode};
-        let key = |byte: u8| NodeId::from_bytes([byte; 32]);
-        let peer = |byte: u8, name: &str, ip: [u8; 4], online: bool| Peer {
-            key: key(byte),
-            name: NodeName::parse(name).expect("name"),
-            ip: Ipv4Addr::from(ip),
-            ip6: None,
-            tags: Vec::new(),
-            online,
-            paused: false,
-            endpoints: Vec::new(),
-            home_relay: None,
-            services: Vec::new(),
-            allow_in: latchet_proto::policy::AllowList::empty(),
-            allow_out: latchet_proto::policy::AllowList::empty(),
-            lock: None,
-            offers: Default::default(),
-        };
-        Netmap {
-            version: 1,
-            network: Network {
-                id: NetworkId::from_bytes([7; 16]),
-                suffix: String::from("latchet.internal"),
-            },
-            self_node: SelfNode {
-                key: key(1),
-                name: NodeName::parse("me").expect("name"),
-                ip: Ipv4Addr::new(100, 64, 0, 1),
-                ip6: None,
-                tags: Vec::new(),
-                expires_at: None,
-                routes_out: None,
-                routes_in: None,
-            },
-            peers: vec![
-                peer(2, "db1", [100, 64, 0, 2], false),
-                peer(3, "db2", [100, 64, 0, 3], true),
-            ],
-            relays: Vec::new(),
-            relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
-            endpoints: Vec::new(),
-            server_time: 0,
-            server_key_next: None,
-            lock_policy: None,
-            names: Some(vec![
-                NameEntry {
-                    name: String::from("*.dev.example.com"),
-                    targets: vec![NameTarget::Node { key: key(3) }],
-                },
-                NameEntry {
-                    name: String::from("db.example.com"),
-                    targets: vec![
-                        NameTarget::Node { key: key(2) },
-                        NameTarget::Node { key: key(3) },
-                    ],
-                },
-            ]),
-            multihop_offers: None,
-        }
-    }
-
-    #[test]
-    fn the_hosts_block_never_names_proxy_discovery_labels() {
-        let mut map = hosts_map();
-        map.peers[0].name = latchet_proto::identity::NodeName::parse("wpad").expect("name");
-        let entries = hosts_entries(&map);
-        assert!(!entries.iter().any(|(_, name)| name.starts_with("wpad")));
-        assert!(entries.iter().any(|(_, name)| name == "me"));
-    }
-
-    /// Without a resolver the hosts file has to carry everything it can: the
-    /// short and the full node names, and the exact custom names pointing at an
-    /// online target; a wildcard cannot be written and is left out.
-    #[test]
-    fn the_hosts_block_carries_short_names_and_exact_custom_names() {
-        let mut map = hosts_map();
-        let v6_self: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128".parse().unwrap();
-        let v6_peer: Ipv6Addr = "fd88:833a:6602:ed53:8f7b:d3f9:387f:220e".parse().unwrap();
-        map.self_node.ip6 = Some(v6_self);
-        map.peers[1].ip6 = Some(v6_peer);
-        let entries = hosts_entries(&map);
-        let has = |address: [u8; 4], name: &str| {
-            entries.contains(&(IpAddr::V4(Ipv4Addr::from(address)), name.to_owned()))
-        };
-        assert!(has([100, 64, 0, 1], "me.latchet.internal"));
-        assert!(has([100, 64, 0, 1], "me"));
-        assert!(has([100, 64, 0, 2], "db1.latchet.internal"));
-        assert!(has([100, 64, 0, 3], "db2"));
-        // The first target is offline, so the online one is used.
-        assert!(has([100, 64, 0, 3], "db.example.com"));
-        // IPv6 addresses are written alongside IPv4 for nodes and exact custom names.
-        assert!(entries.contains(&(IpAddr::V6(v6_self), String::from("me.latchet.internal"))));
-        assert!(entries.contains(&(IpAddr::V6(v6_peer), String::from("db2.latchet.internal"))));
-        assert!(entries.contains(&(IpAddr::V6(v6_peer), String::from("db.example.com"))));
-        assert!(!entries.iter().any(|(_, name)| name.contains('*')));
-        assert!(!entries
-            .iter()
-            .any(|(_, name)| name.ends_with("dev.example.com")));
-    }
-
     #[test]
     fn the_resolver_is_touched_only_when_asked_for() {
-        let mut options = TunOptions::new(LOCAL_APP, OVERLAY, PREFIX_LEN);
+        let mut options = TunOptions::new(test_block());
         let runner: Arc<dyn CommandRunner> = Arc::new(FakeRunner::default());
         assert!(
             Resolver::for_options(&options, "test0", Arc::clone(&runner)).is_none(),
@@ -3466,7 +3205,7 @@ options edns0
         let (io, _app) = packet_pair();
         let (network, _dials, _targets, _udp) = fake_network();
         let runner = Arc::new(FakeRunner::default());
-        let mut options = TunOptions::new(LOCAL_APP, OVERLAY, PREFIX_LEN);
+        let mut options = TunOptions::new(test_block());
         options.hosts_path = hosts_path.clone();
         options.resolv_path = resolv_path.clone();
         options.dns = true;
@@ -3485,14 +3224,15 @@ options edns0
         )
         .await
         .expect("bridge");
-        bridge
-            .update_dns(
-                &Records::empty(),
-                &Domains {
+        crate::tun_names::lock_files(&bridge.name_files())
+            .write(&crate::tun_names::NameSet {
+                block: Some(test_block()),
+                hosts: Vec::new(),
+                domains: Domains {
                     search: vec![String::from("latchet.internal")],
                     route: vec![String::from("latchet.internal")],
                 },
-            )
+            })
             .expect("dns update");
         assert_eq!(
             std::fs::read_to_string(&resolv_path).expect("resolver file"),
