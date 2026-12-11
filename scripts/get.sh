@@ -781,19 +781,29 @@ if [ "$user_mode" = true ]; then
             fi ;;
     esac
 fi
+# A system install keeps its state in a directory only root can use, so the
+# commands below run through sudo; an ephemeral node keeps its state in a
+# temporary directory that the commands must name.
+cmd_prefix=
+if [ "$user_mode" = false ] && [ "$root" = false ] && [ "$ephemeral" = false ]; then cmd_prefix='sudo '; fi
+cmd_state=
+if [ "$ephemeral" = true ]; then cmd_state=" --state-dir $(quoted "$state_dir")"; fi
 if [ "$local_proxy" = true ]; then
     para 'Point this shell at the local proxy:'
     # shellcheck disable=SC2016
-    indented "eval \"\$($latchet_cmd local-proxy --env)\""
+    indented "eval \"\$($cmd_prefix$latchet_cmd local-proxy --env$cmd_state)\""
 fi
 if [ "$tun" = true ]; then
     para 'Reach other nodes by name, for example:'
     indented 'ping NAME'
     para 'Publish a port so others can reach it:'
-    indented "$latchet_cmd expose add PORT"
+    indented "$cmd_prefix$latchet_cmd expose add PORT$cmd_state"
+elif [ "$node_kind" = server ]; then
+    para 'Publish a port so others can reach it:'
+    indented "$cmd_prefix$latchet_cmd expose add PORT$cmd_state"
 else
     para 'Reach a port on another node, then open http://localhost:8080:'
-    indented "$latchet_cmd forward add 8080 NODE:8080"
+    indented "$cmd_prefix$latchet_cmd forward add 8080 NODE:8080$cmd_state"
 fi
 sudo_prefix=
 if [ "$root" = false ]; then sudo_prefix='sudo '; fi

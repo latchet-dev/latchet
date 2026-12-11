@@ -1,8 +1,10 @@
 """Python SDK for Latchet.
 
 Join a private network from Python: `node = await latchet.up(state_dir=...)` and the process
-can publish the ports it listens on and reach the ports other nodes publish. The network is end to end encrypted, deny by default, and needs no root, virtual
-network device, or public port.
+can publish the ports it listens on and reach the ports other nodes publish. The network is end to end encrypted and needs no root, virtual
+network device, or public port. A port that is not published is unreachable. Who can reach
+a published port is set by the access rules, and a new network starts with a rule that
+lets every node reach every other node.
 
 The API is asyncio first. `latchet.sync` offers the same calls as blocking
 functions for scripts and frameworks that do not run an event loop, and
