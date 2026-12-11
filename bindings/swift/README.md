@@ -10,7 +10,8 @@ has no dependencies besides the system's Foundation and Dispatch.
 ```swift
 import Latchet
 
-let node = try await Latchet.up(joinKey: joinKey)   // a credential: keep it out of source control
+// joinKey is a credential: keep it out of source control. stateDirectory keeps the node's key.
+let node = try await Latchet.up(joinKey: joinKey, stateDirectory: stateDirectory)
 
 // Reach a service another member published.
 let socket = try await node.dial("api:8000")
@@ -28,10 +29,11 @@ let port = try await node.forward(localPort: 0, to: "db", port: 5432)
 let proxy = try await node.proxy()
 ```
 
-The node keeps its key in the app's Application Support directory (inside a
-`Latchet` folder) unless you pass `stateDirectory:`; on Linux that is
-`$XDG_DATA_HOME/latchet` or `~/.local/share/latchet`. Pass `ephemeral: true` to
-keep the key in memory and get a new identity on every start.
+A node has to be told where its key lives. `stateDirectory:` keeps the key and
+the identity across runs; on iOS use a folder inside the app's Application
+Support directory. `ephemeral: true` keeps the key in memory and gives a new
+identity on every start. Passing neither, or both, fails with
+`invalid_argument`.
 
 The call signatures are in the [Swift reference](../../docs/reference/api-swift.md).
 

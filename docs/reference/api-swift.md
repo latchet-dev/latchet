@@ -16,15 +16,15 @@ Network calls are `async`; connections use `DispatchIO` (`AsyncSequence` reads,
 ```swift
 let node = try await Latchet.up(
     joinKey: joinKey,                    // or nil to read LATCHET_JOIN
-    stateDirectory: nil,                 // nil: Application Support/Latchet (or XDG on Linux)
+    stateDirectory: stateDirectory,      // keeps the key and identity across runs
     name: "phone-app",                   // requested on the first registration
     timeout: 30                          // default deadline for control calls
 )
 ```
 
-`stateDirectory` defaults to `Latchet.defaultStateDirectory()` when omitted.
-Pass `ephemeral: true` to keep the key in memory (cannot be combined with
-`stateDirectory`). Keep the join key out of source control and logs. Call
+A node has to be told where its key lives: pass `stateDirectory`, or pass
+`ephemeral: true` to keep the key in memory. Neither, or both, fails with
+`invalid_argument`. Keep the join key out of source control and logs. Call
 `await node.shutdown()` when stopping.
 
 ## Publish and serve

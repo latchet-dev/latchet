@@ -25,6 +25,19 @@ final class NativeTests: XCTestCase {
         }
     }
 
+    func testNeitherAStateDirectoryNorEphemeralIsRefused() async {
+        do {
+            _ = try await Latchet.up(joinKey: "x", timeout: 5)
+            XCTFail("expected a refusal")
+        } catch let error as LatchetError {
+            XCTAssertEqual(error.code, "invalid_argument")
+            XCTAssertEqual(error.status, 2)
+            XCTAssertEqual(error.hint, "Pass a state directory, or choose ephemeral explicitly.")
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+    }
+
     func testAMalformedJoinTokenIsRefusedBeforeTheNetworkIsTouched() async {
         do {
             _ = try await Latchet.up(joinKey: "not a token", ephemeral: true, timeout: 5)
