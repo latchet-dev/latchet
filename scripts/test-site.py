@@ -146,7 +146,7 @@ class SyncTests(unittest.TestCase):
             self.assertTrue(all(i["slug"].startswith("reference/") or i["slug"] in ("resource-usage", "c-abi", "troubleshooting") for i in group["items"]))
 
     def test_sidebar_labels_use_the_translation_when_there_is_one(self):
-        self.assertEqual(front(os.path.join(self.content, "zh", "quickstart.md"))["sidebar"]["label"], "\u5728\u4e00\u53f0\u673a\u5668\u4e0a\u8bd5\u7528 Latchet")
+        self.assertEqual(front(os.path.join(self.content, "zh", "quickstart.md"))["sidebar"]["label"], "\u5feb\u901f\u5f00\u59cb")
         self.assertEqual(front(os.path.join(self.content, "zh", "troubleshooting.md"))["sidebar"]["label"], "Troubleshooting")
 
     def test_upper_case_page_names_keep_their_case(self):
