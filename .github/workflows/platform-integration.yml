@@ -315,11 +315,15 @@ jobs:
           sudo "$BIN/latchet" down --state-dir "$D/client"
           "$BIN/latchet" down --state-dir "$D/db"
           for _ in $(seq 1 30); do
-            [ -e "$FILE" ] || break
+            { [ -e "$FILE" ] || grep -q '^# latchet:' /etc/hosts; } || break
             sleep 0.5
           done
           if grep -ls '^# latchet:' /etc/resolver/* 2>/dev/null; then
             echo "::error::a resolver file is left"; exit 1
+          fi
+          if grep -q '^# latchet:' /etc/hosts; then
+            grep -n -A12 '^# latchet:' /etc/hosts
+            echo "::error::the hosts block is left"; exit 1
           fi
           dscacheutil -flushcache || true
           if scutil --dns | grep -q "$SUFFIX"; then
@@ -327,6 +331,8 @@ jobs:
             echo "::error::the suffix is still in the resolver configuration"; exit 1
           fi
           if dscacheutil -q host -a name db | grep -q '^ip_address:'; then
+            dscacheutil -q host -a name db
+            grep -n 'db' /etc/hosts || true
             echo "::error::db still resolves after the daemon stopped"; exit 1
           fi
           echo "resolver configuration is clean"
