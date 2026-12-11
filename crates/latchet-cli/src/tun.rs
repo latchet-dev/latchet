@@ -740,8 +740,12 @@ fn block(entries: &[(IpAddr, String)]) -> String {
         .filter(|(address, name)| !address.is_unspecified() && valid_host_name(name))
         .map(|(address, name)| (*address, name.as_str()))
         .collect();
-    lines.sort();
-    lines.dedup();
+    // Grouped by address, but each address keeps the order the entries came
+    // in: a reverse lookup in the hosts file answers with the first name on an
+    // address, which must be the full name, as the answerer's PTR record is.
+    lines.sort_by_key(|(address, _)| *address);
+    let mut seen = std::collections::HashSet::new();
+    lines.retain(|line| seen.insert(*line));
     let mut out = String::new();
     out.push_str(HOSTS_BEGIN);
     out.push('\n');
@@ -2092,6 +2096,27 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).expect("read"), written);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hosts_block_puts_the_full_name_first_on_its_address() {
+        let pinned = Ipv4Addr::new(100, 127, 70, 9);
+        let other = Ipv4Addr::new(100, 127, 64, 1);
+        let text = block(&[
+            entry(pinned, "web1.latchet.internal"),
+            entry(pinned, "web1"),
+            entry(other, "api.latchet.internal"),
+            entry(pinned, "web1.latchet.internal"),
+        ]);
+        let lines: Vec<&str> = text.lines().skip(1).take(3).collect();
+        assert_eq!(
+            lines,
+            [
+                "100.127.64.1\tapi.latchet.internal",
+                "100.127.70.9\tweb1.latchet.internal",
+                "100.127.70.9\tweb1",
+            ]
+        );
     }
 
     #[test]
