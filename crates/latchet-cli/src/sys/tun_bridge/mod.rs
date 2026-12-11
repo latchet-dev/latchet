@@ -17,10 +17,13 @@ pub use system::SystemBridge;
 pub use userspace::Bridge as UserspaceBridge;
 
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use crate::daemon::view::TunView;
 use latchet_core::node::Node;
 use latchet_proto::errors::ErrorObject;
+use latchet_tun::{Blocked, Responder};
 
 /// A running TUN bridge of either termination mode.
 pub enum Bridge {
@@ -87,6 +90,31 @@ pub struct DnsSettings {
     pub local_proxy: Option<std::net::SocketAddrV4>,
 }
 
+/// Why a TUN bridge did not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// Every candidate local address block is in use on this host; each
+    /// candidate comes with the reason.
+    NoFreeBlock(Vec<Blocked>),
+    /// Anything else: no permission, no device, a route or resolver failure.
+    Failed(ErrorObject),
+}
+
+impl From<ErrorObject> for StartError {
+    fn from(error: ErrorObject) -> Self {
+        StartError::Failed(error)
+    }
+}
+
+impl From<StartError> for ErrorObject {
+    fn from(error: StartError) -> Self {
+        match error {
+            StartError::NoFreeBlock(blocked) => crate::tun_check::no_free_block(&blocked),
+            StartError::Failed(error) => error,
+        }
+    }
+}
+
 /// True when this platform offers the system-stack mode; elsewhere TUN mode
 /// always runs the userspace stack.
 pub fn system_stack_available() -> bool {
@@ -97,24 +125,82 @@ pub fn system_stack_available() -> bool {
 ///
 /// `system_stack` selects the rewrite mode and needs the platform's own TCP
 /// stack to terminate the connections; without it the userspace stack runs.
-/// `dns` starts the reserved answerer in either mode. `exit_mark` is the socket
-/// mark of the daemon when the traffic no other route claims should go through
-/// an exit node.
+/// The answerer always runs on the block's DNS address; `dns` connects it to
+/// the system resolver and serves it on the extra addresses. `exit_mark` is
+/// the socket mark of the daemon when the traffic no other route claims should
+/// go through an exit node. `state_dir` keeps the chosen block and the address
+/// seed across restarts; without one both are chosen anew on every start.
+///
+/// The node's own overlay address is no longer used: every address TUN mode
+/// hands out comes from the local block.
 pub async fn start(
     node: Node,
-    address: Ipv4Addr,
+    _address: Ipv4Addr,
     dns: DnsSettings,
     system_stack: bool,
     control_host: Option<String>,
     exit_mark: Option<u32>,
-) -> Result<Bridge, ErrorObject> {
+    state_dir: Option<PathBuf>,
+) -> Result<Bridge, StartError> {
     if system_stack && system_stack_available() {
-        system::start_system(node, address, dns, control_host, exit_mark)
+        system::start_system(node, dns, control_host, exit_mark, state_dir)
             .await
             .map(|bridge| Bridge::System(Box::new(bridge)))
     } else {
-        userspace::start(node, address, dns, control_host, exit_mark)
+        userspace::start(node, dns, control_host, exit_mark, state_dir)
             .await
             .map(|bridge| Bridge::Userspace(Box::new(bridge)))
     }
+}
+
+/// Answers the datagrams that arrive on an extra DNS address.
+///
+/// The input is bounded by the answerer itself: a message larger than the
+/// classic DNS limit is dropped, and the answer is never larger than that limit.
+async fn serve_dns(socket: tokio::net::UdpSocket, responder: Arc<Mutex<Responder>>) {
+    let mut buffer = vec![0u8; latchet_tun::dns::MAX_MESSAGE + 1];
+    loop {
+        let Ok((length, source)) = socket.recv_from(&mut buffer).await else {
+            return;
+        };
+        let reply = latchet_tun::lock_responder(&responder)
+            .answer(&buffer[..length], latchet_tun::now_ms());
+        if let Some(reply) = reply {
+            let _ = socket.send_to(&reply, source).await;
+        }
+    }
+}
+
+/// Serves the answerer on the extra addresses: one for the containers of this
+/// host, which cannot see the host's resolver connection, and the local
+/// proxy's, so a proxy application gets the address of a private name.
+async fn serve_dns_on(
+    settings: &DnsSettings,
+    responder: &Arc<Mutex<Responder>>,
+) -> Result<Vec<tokio::task::JoinHandle<()>>, ErrorObject> {
+    let mut listeners = Vec::new();
+    for listen in [settings.listen, settings.local_proxy]
+        .into_iter()
+        .flatten()
+    {
+        match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
+            Ok(socket) => {
+                tracing::info!(%listen, "the DNS answerer is also served on this address");
+                listeners.push(tokio::spawn(serve_dns(socket, Arc::clone(responder))));
+            }
+            Err(error) => {
+                for listener in &listeners {
+                    listener.abort();
+                }
+                return Err(ErrorObject::new(
+                    latchet_proto::errors::ErrorCode::IoError,
+                    format!("The DNS answerer cannot listen on {listen}: {error}."),
+                )
+                .with_hint(
+                    "Use an address of this host, and check that nothing else listens on the port.",
+                ));
+            }
+        }
+    }
+    Ok(listeners)
 }

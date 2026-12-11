@@ -1,7 +1,7 @@
 //! TUN device adapters for the device independent packet stack.
 //!
-//! Each platform module creates the device with this node's overlay address as
-//! a host address and exposes it as a stream of whole IP packets. It also names
+//! Each platform module creates the device with the adapter address of the
+//! local address block as a host address and exposes it as a stream of whole IP packets. It also names
 //! the route tool, the hosts file and the error hints of its platform, so the
 //! bridge in `crate::tun` reads the same everywhere.
 

@@ -99,15 +99,15 @@ pub fn open_failure(error: &io::Error) -> ErrorObject {
 pub struct TunConfig {
     /// The adapter name Windows shows.
     pub name: String,
-    /// Address of this node inside the overlay, configured as a host address.
+    /// The adapter address of the local address block, configured as a host
+    /// address; the bridge routes the block by itself.
     pub address: Ipv4Addr,
     /// Interface MTU, which bounds the size of one IP packet.
     pub mtu: usize,
 }
 
 impl TunConfig {
-    /// The configuration of the device for a node with the given overlay
-    /// address.
+    /// The configuration of the device with the given adapter address.
     pub fn new(address: Ipv4Addr, mtu: usize) -> Self {
         Self {
             name: String::from("latchet0"),

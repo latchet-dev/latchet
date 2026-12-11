@@ -1,16 +1,14 @@
 //! Address conflict checks for TUN mode.
 //!
-//! TUN mode takes over address ranges on the host: one host route per overlay
-//! address of a peer, the reserved mapping ranges and the targets of routes. Taking over a range that a
-//! local interface or an existing route already uses either breaks that traffic
-//! or sends it into the tunnel, and a control plane or relay address inside a
-//! taken range loops the node's own transport back into the device. This module
-//! holds the pure decisions; reading the host lives in `sys::host_net` and the
-//! wiring in `tun_guard`, so everything here is testable without a kernel.
-//!
-//! The network map carries no overlay range, only addresses, and the network
-//! may use any private range. So no range is routed for the overlay: each peer
-//! address gets its own host route, and only those addresses are judged.
+//! TUN mode takes over address ranges on the host: the local address block and
+//! the targets of routes. Taking over a range that a local interface or an
+//! existing route already uses either breaks that traffic or sends it into the
+//! tunnel, and a control plane or relay address inside a taken range loops the
+//! node's own transport back into the device. The block is therefore chosen
+//! from a list of candidates so that it avoids whatever the host already uses;
+//! this module turns what the host shows into the facts that choice needs and
+//! holds the other pure decisions. Reading the host lives in `sys::host_net` and
+//! the wiring in `tun_guard`, so everything here is testable without a kernel.
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -18,10 +16,13 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 
 use latchet_proto::ip::Ipv4Cidr;
+use latchet_tun::{Blocked, HostAddress, HostRoute, LocalBlock};
 
-/// Most overlay addresses asked about their kernel route in one check.
+use crate::tun_names::Note;
+
+/// Most local addresses asked about their kernel route in one check.
 ///
-/// A policy rule that steals the overlay steals a range, so a bounded sample
+/// A policy rule that steals the block steals a range, so a bounded sample
 /// finds it; the bound keeps a large network from spawning one process per peer.
 pub const MAX_EGRESS_PROBES: usize = 64;
 
@@ -66,14 +67,15 @@ pub struct HostFacts {
     pub control: Vec<Ipv4Addr>,
     /// What shows Tailscale on this Linux host, when it does. Its firewall drops
     /// every packet from 100.64.0.0/10 that does not arrive through its own
-    /// interface, which includes the replies a Latchet device receives.
+    /// interface, which includes the replies a Latchet device receives, so no
+    /// block inside that range is chosen next to it.
     pub tailscale: Option<String>,
 }
 
 /// What TUN mode takes over, as far as the conflict check is concerned.
 #[derive(Debug, Clone)]
 pub struct Takeover {
-    /// Overlay addresses of this node and its peers.
+    /// Local addresses this node itself answers on.
     pub in_use: Vec<Ipv4Addr>,
     /// Reserved mapping ranges, named for the report.
     pub mapping: Vec<(String, Ipv4Cidr)>,
@@ -97,19 +99,9 @@ impl Conflict {
     }
 }
 
-/// Words that mark a conflict as Tailscale, for the hint.
-const TAILSCALE_MARK: &str = "Tailscale";
-
 /// The hint for a set of conflicts.
-pub fn conflict_hint(conflicts: &[Conflict]) -> &'static str {
-    if conflicts
-        .iter()
-        .any(|conflict| conflict.with.contains(TAILSCALE_MARK))
-    {
-        "Tailscale is running on this host, and its firewall rules drop 100.64.0.0/10 traffic that does not come through its own interface, so TUN mode cannot work next to it. Turn TUN mode off with `latchet set tun off` and use the local proxy instead with `latchet set local-proxy on`."
-    } else {
-        "Use the library API or the local proxy instead (start without --tun); they are not affected by address conflicts. Otherwise ask the network admin to give the network a different address range."
-    }
+pub fn conflict_hint(_conflicts: &[Conflict]) -> &'static str {
+    "Remove the route or interface named above, or use the local proxy instead (start without --tun); it is not affected by address conflicts."
 }
 
 /// Where the kernel sends traffic to the overlay.
@@ -165,6 +157,10 @@ pub struct TunChecks {
     /// Notes that are not conflicts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
+    /// What name resolution found on this host, what was done about it and
+    /// what is left for the user.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
     /// The route egress check.
     #[serde(default)]
     pub egress: Egress,
@@ -272,27 +268,6 @@ pub fn check_takeover(
             }
         }
     }
-    if let Some(found) = &facts.tailscale {
-        let shared = Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
-        let hit = takeover
-            .in_use
-            .iter()
-            .find(|address| shared.contains(**address))
-            .map(|address| format!("overlay address {address}"))
-            .or_else(|| {
-                takeover
-                    .mapping
-                    .iter()
-                    .find(|(_, range)| overlaps(*range, shared))
-                    .map(|(name, range)| format!("{name} {}", cidr_text(*range)))
-            });
-        if let Some(range) = hit {
-            conflicts.push(Conflict {
-                range,
-                with: format!("{TAILSCALE_MARK} ({found}), which drops packets from 100.64.0.0/10 that do not arrive through its own interface"),
-            });
-        }
-    }
     for (with, address) in guarded(facts, &takeover.relays, own_resolver) {
         for (range_name, range) in &takeover.mapping {
             if range.contains(address) && !shielded(address, *range, facts, own_device) {
@@ -319,50 +294,6 @@ pub fn check_takeover(
     }
     conflicts.dedup();
     (conflicts, hints)
-}
-
-/// Splits the overlay addresses of the peers into the ones that get a host
-/// route and the ones that keep the path the host already has.
-///
-/// A host route wins over every wider route, so only an identical one (another
-/// interface or route for exactly that address) is left alone and reported, and
-/// so is an address the node's own transport or the system resolver uses, which
-/// would loop into the device.
-pub fn partition_peers(
-    peers: &[Ipv4Addr],
-    relays: &[Ipv4Addr],
-    facts: &HostFacts,
-    own_device: &str,
-    own_resolver: Option<Ipv4Addr>,
-) -> (Vec<Ipv4Addr>, Vec<Conflict>) {
-    let mut allowed = Vec::new();
-    let mut skipped = Vec::new();
-    let guards = guarded(facts, relays, own_resolver);
-    for address in peers {
-        let name = format!("overlay address {address}");
-        let mut found = Vec::new();
-        for (with, cidr) in occupants(facts, own_device) {
-            if cidr.prefix() == 32 && cidr.contains(*address) {
-                found.push(with);
-            }
-        }
-        for (with, guard) in &guards {
-            if guard == address {
-                found.push(format!("{with}, which would loop into the TUN device"));
-            }
-        }
-        if found.is_empty() {
-            allowed.push(*address);
-        } else {
-            for with in found {
-                skipped.push(Conflict {
-                    range: name.clone(),
-                    with,
-                });
-            }
-        }
-    }
-    (allowed, skipped)
 }
 
 /// Splits route targets into the ones that can be installed and the ones that
@@ -405,8 +336,86 @@ pub fn partition_targets(
     (allowed, skipped)
 }
 
-/// Asks where the kernel sends traffic to this node's overlay address and its
-/// peers' addresses.
+/// What the host already uses, in the form the block choice needs.
+///
+/// Interfaces and routes of our own device are left out. A route counts with its
+/// owner as the user would recognise it; an interface also counts with its
+/// address. Tailscale's footprint, or any foreign interface inside
+/// `100.64.0.0/10`, marks that whole range as occupied. Gateways, name servers
+/// other than our own answerers, the control plane and the relays have to keep
+/// their ordinary path. `route_targets` are the non-exit targets of the routes
+/// this node may use.
+pub fn block_facts(
+    facts: &HostFacts,
+    own_device: &str,
+    relays: &[Ipv4Addr],
+    route_targets: &[(Ipv4Addr, u8)],
+) -> latchet_tun::HostFacts {
+    let cgnat = Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+    let mut out = latchet_tun::HostFacts::default();
+    for (owner, cidr) in occupants(facts, own_device) {
+        out.routes.push(HostRoute { cidr, owner });
+    }
+    for subnet in facts
+        .interfaces
+        .iter()
+        .filter(|subnet| !is_own(&subnet.device, own_device))
+    {
+        out.addresses.push(HostAddress {
+            address: subnet.cidr.network(),
+            owner: format!("interface {}", subnet.device),
+        });
+    }
+    out.cgnat_occupied = facts.tailscale.clone().or_else(|| {
+        facts
+            .interfaces
+            .iter()
+            .filter(|subnet| !is_own(&subnet.device, own_device))
+            .find(|subnet| {
+                subnet.cidr.prefix() >= cgnat.prefix() && cgnat.contains(subnet.cidr.network())
+            })
+            .map(|subnet| format!("interface {} ({})", subnet.device, cidr_text(subnet.cidr)))
+    });
+    // A name server that is one of our own answerers was left behind by a run
+    // that ended without cleaning up; it is not something to avoid.
+    let ours: Vec<Ipv4Addr> = LocalBlock::candidates()
+        .iter()
+        .map(LocalBlock::dns)
+        .collect();
+    for (owner, address) in guarded(facts, relays, None) {
+        if ours.contains(&address) {
+            continue;
+        }
+        out.reserved.push(HostAddress { address, owner });
+    }
+    out.route_targets = route_targets
+        .iter()
+        .filter(|(_, prefix)| *prefix != 0)
+        .map(|(address, prefix)| Ipv4Cidr::new(*address, *prefix))
+        .collect();
+    out
+}
+
+/// The error returned when every candidate block is in use on this host.
+pub fn no_free_block(blocked: &[Blocked]) -> latchet_proto::errors::ErrorObject {
+    let reasons: Vec<String> = blocked
+        .iter()
+        .map(|blocked| blocked.reason.clone())
+        .collect();
+    latchet_proto::errors::ErrorObject::new(
+        latchet_proto::errors::ErrorCode::InvalidArgument,
+        format!(
+            "TUN mode found no free local address block on this host: {}.",
+            reasons.join("; ")
+        ),
+    )
+    .with_hint(
+        "Remove one of the routes or interfaces named above, or use the local proxy instead (start without --tun).",
+    )
+}
+
+/// Asks where the kernel sends traffic to this node's local address and the
+/// other probed addresses of the block.
 ///
 /// `route_get` returns the egress interface for one address; `Ok(None)` means
 /// the kernel has no route for it. An `Unsupported` error means this platform
@@ -445,10 +454,11 @@ pub fn check_egress(
             }
         };
         checked += 1;
-        // The local address is answered by the loopback device and cannot be
-        // taken over by a policy rule; the peers must go through our device.
+        // The local address is answered by the loopback device (`lo` on Linux,
+        // `lo0` on macOS) and cannot be taken over by a policy rule; every
+        // other address must go through our device.
         let expected = if address == own {
-            matches!(found.as_deref(), Some("lo")) || found.as_deref() == Some(device)
+            is_loopback(found.as_deref()) || found.as_deref() == Some(device)
         } else {
             found.as_deref() == Some(device)
         };
@@ -469,6 +479,50 @@ pub fn check_egress(
         total,
         leaks,
     }
+}
+
+fn is_loopback(device: Option<&str>) -> bool {
+    matches!(device, Some("lo" | "lo0"))
+}
+
+/// The addresses of the block the egress check asks about, besides the
+/// adapter's own address.
+///
+/// The fixed points of the layout (the DNS address, the first relay hop, the
+/// ends of the mapped and identity ranges) find a rule that steals one part of
+/// the block; a sample of the pinned addresses in use finds one that steals a
+/// peer. The whole list stays within [MAX_EGRESS_PROBES] with the own address.
+pub fn egress_probes(block: LocalBlock, active: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let last = |cidr: Ipv4Cidr| {
+        let size = 1u32 << (32 - u32::from(cidr.prefix()));
+        Ipv4Addr::from(u32::from(cidr.network()) + size - 2)
+    };
+    let first = |cidr: Ipv4Cidr| Ipv4Addr::from(u32::from(cidr.network()) + 1);
+    let mut probes = vec![
+        block.dns(),
+        first(block.relay_hops()),
+        first(block.dynamic()),
+        last(block.dynamic()),
+        first(block.flow_identities()),
+        // The last /24 of the identity range holds the DNS address, so the
+        // last identity ever handed out sits just below it.
+        Ipv4Addr::from((u32::from(block.dns()) & 0xffff_ff00) - 2),
+    ];
+    let mut sample: Vec<Ipv4Addr> = active
+        .iter()
+        .copied()
+        .filter(|address| block.pinned().contains(*address))
+        .collect();
+    sample.sort_unstable();
+    sample.dedup();
+    let room = (MAX_EGRESS_PROBES - 1).saturating_sub(probes.len());
+    if sample.len() > room {
+        // Spread the sample over the whole table instead of its first entries.
+        let step = sample.len().div_ceil(room.max(1));
+        sample = sample.into_iter().step_by(step).take(room).collect();
+    }
+    probes.extend(sample);
+    probes
 }
 
 /// Checks whether IPv6 overlay traffic enters `device` and merges the result
@@ -526,28 +580,10 @@ pub fn check_egress_v6(
     }
 }
 
-/// The refusal returned when the overlay or a mapping range is occupied.
-pub fn refusal(conflicts: &[Conflict]) -> latchet_proto::errors::ErrorObject {
-    let shown: Vec<String> = conflicts.iter().take(3).map(Conflict::text).collect();
-    let more = conflicts.len().saturating_sub(3);
-    let tail = if more > 0 {
-        format!(" (and {more} more)")
-    } else {
-        String::new()
-    };
-    latchet_proto::errors::ErrorObject::new(
-        latchet_proto::errors::ErrorCode::InvalidArgument,
-        format!(
-            "TUN mode was not started because its addresses clash with this host: {}{tail}.",
-            shown.join("; ")
-        ),
-    )
-    .with_hint(conflict_hint(conflicts))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use latchet_tun::LocalBlock;
 
     fn ip(text: &str) -> Ipv4Addr {
         text.parse().expect("address")
@@ -609,9 +645,9 @@ mod tests {
         assert!(hints.is_empty(), "{hints:?}");
     }
 
-    /// The overlay is routed one address at a time, so an interface or a route
-    /// that covers peers with a wider prefix (another overlay tool, a carrier
-    /// grade NAT uplink) keeps working and loses only the peer addresses.
+    /// A wider interface or route around the adapter address (another overlay
+    /// tool, a carrier grade NAT uplink) is not a conflict of the mapping
+    /// ranges by itself; the block choice keeps the block clear of it.
     #[test]
     fn a_wider_local_range_over_a_peer_is_not_a_conflict() {
         let mut facts = lan();
@@ -622,46 +658,6 @@ mod tests {
         });
         let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "latchet0", None);
         assert!(conflicts.is_empty(), "{conflicts:?}");
-        let (allowed, skipped) =
-            partition_peers(&[ip("100.64.0.2")], &[], &facts, "latchet0", None);
-        assert_eq!(allowed, vec![ip("100.64.0.2")]);
-        assert!(skipped.is_empty(), "{skipped:?}");
-    }
-
-    #[test]
-    fn an_identical_host_route_keeps_its_path_and_is_reported() {
-        let mut facts = lan();
-        facts.routes.push(LocalRoute {
-            cidr: cidr("10.235.0.7/32"),
-            device: String::from("wg0"),
-        });
-        let (allowed, skipped) = partition_peers(
-            &[ip("10.235.0.7"), ip("10.235.0.8")],
-            &[],
-            &facts,
-            "latchet0",
-            None,
-        );
-        assert_eq!(allowed, vec![ip("10.235.0.8")]);
-        assert_eq!(skipped.len(), 1, "{skipped:?}");
-        assert!(skipped[0].range.contains("10.235.0.7"));
-        assert!(skipped[0].with.contains("wg0"));
-    }
-
-    #[test]
-    fn a_peer_address_the_transport_uses_is_not_routed() {
-        let mut facts = lan();
-        facts.control = vec![ip("100.80.1.1")];
-        let (allowed, skipped) = partition_peers(
-            &[ip("100.80.1.1"), ip("100.90.0.4"), ip("100.64.0.3")],
-            &[ip("100.90.0.4")],
-            &facts,
-            "latchet0",
-            None,
-        );
-        assert_eq!(allowed, vec![ip("100.64.0.3")]);
-        assert!(skipped.iter().any(|c| c.with.contains("control plane")));
-        assert!(skipped.iter().any(|c| c.with.contains("relay address")));
     }
 
     #[test]
@@ -694,32 +690,134 @@ mod tests {
         assert!(conflicts[0].with.contains("utun7"), "{conflicts:?}");
     }
 
+    /// Tailscale no longer stops TUN mode: its range is avoided instead, and a
+    /// block outside it is chosen.
     #[test]
-    fn tailscale_next_to_a_100_64_overlay_is_a_conflict_with_its_own_hint() {
+    fn tailscale_is_avoided_by_choosing_a_block_outside_its_range() {
         let mut facts = lan();
         facts.tailscale = Some(String::from("the interface tailscale0"));
-        let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "latchet0", None);
-        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
-        assert!(conflicts[0].with.contains("tailscale0"), "{conflicts:?}");
-        let error = refusal(&conflicts);
-        let hint = error.hint.as_str();
-        assert!(hint.contains("latchet set tun off"), "{hint}");
-        assert!(hint.contains("latchet set local-proxy on"), "{hint}");
-        // Without Tailscale the same addresses are fine.
-        let (none, _) = check_takeover(&takeover(&["100.64.0.2"]), &lan(), "latchet0", None);
-        assert!(none.is_empty(), "{none:?}");
-        // An overlay outside 100.64.0.0/10 is not touched by its rule; a
-        // reserved mapping range lies inside it, so that one still counts.
-        let mut outside = takeover(&["10.235.0.2"]);
-        outside.mapping.clear();
-        let (none, _) = check_takeover(&outside, &facts, "latchet0", None);
-        assert!(none.is_empty(), "{none:?}");
-        // An address conflict keeps the generic hint.
-        assert!(!conflict_hint(&[Conflict {
-            range: String::from("x"),
-            with: String::from("interface eth1 (100.64.0.0/10)"),
-        }])
-        .contains("set tun off"));
+        let (conflicts, _) = check_takeover(&takeover(&["100.127.1.1"]), &facts, "latchet0", None);
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        let host = block_facts(&facts, "latchet0", &[], &[]);
+        assert_eq!(
+            host.cgnat_occupied.as_deref(),
+            Some("the interface tailscale0")
+        );
+        let chosen = latchet_tun::choose(&LocalBlock::candidates(), None, &host).expect("a block");
+        assert_eq!(chosen.to_string(), "198.19.0.0/16");
+        // Without Tailscale the first candidate is free.
+        let plain = block_facts(&lan(), "latchet0", &[], &[]);
+        let chosen = latchet_tun::choose(&LocalBlock::candidates(), None, &plain).expect("a block");
+        assert_eq!(chosen.to_string(), "100.127.0.0/16");
+    }
+
+    /// Any foreign interface inside 100.64.0.0/10 counts like Tailscale (the
+    /// macOS and Windows clients show up this way), ours does not.
+    #[test]
+    fn a_foreign_interface_in_the_carrier_range_occupies_it() {
+        let mut facts = lan();
+        facts.interfaces.push(subnet("utun3", "100.101.102.103/32"));
+        let host = block_facts(&facts, "utun5", &[], &[]);
+        assert!(host
+            .cgnat_occupied
+            .as_deref()
+            .is_some_and(|text| text.contains("utun3")));
+        let own = block_facts(&facts, "utun3", &[], &[]);
+        assert!(own.cgnat_occupied.is_none());
+    }
+
+    /// A proxy tool's fake-ip range and a Docker bridge push the choice to the
+    /// next free candidate; the transport addresses and route targets count too.
+    #[test]
+    fn host_routes_and_addresses_push_the_choice_to_the_next_candidate() {
+        let candidates = LocalBlock::candidates();
+        let mut facts = lan();
+        facts.routes.push(LocalRoute {
+            cidr: cidr("198.18.0.0/15"),
+            device: String::from("dummy0"),
+        });
+        let host = block_facts(&facts, "latchet0", &[], &[]);
+        assert_eq!(
+            latchet_tun::choose(&candidates, None, &host)
+                .expect("block")
+                .to_string(),
+            "100.127.0.0/16"
+        );
+        facts.tailscale = Some(String::from("the interface tailscale0"));
+        let host = block_facts(&facts, "latchet0", &[], &[]);
+        assert_eq!(
+            latchet_tun::choose(&candidates, None, &host)
+                .expect("block")
+                .to_string(),
+            "10.213.0.0/16"
+        );
+        let mut docker = lan();
+        docker.interfaces.push(subnet("br-1234", "100.127.0.0/16"));
+        let host = block_facts(&docker, "latchet0", &[], &[]);
+        assert_eq!(
+            latchet_tun::choose(&candidates, None, &host)
+                .expect("block")
+                .to_string(),
+            "198.19.0.0/16"
+        );
+        let host = block_facts(&lan(), "latchet0", &[ip("100.127.3.4")], &[]);
+        assert_eq!(
+            latchet_tun::choose(&candidates, None, &host)
+                .expect("block")
+                .to_string(),
+            "198.19.0.0/16"
+        );
+        let host = block_facts(
+            &lan(),
+            "latchet0",
+            &[],
+            &[(ip("100.127.9.0"), 24), (ip("0.0.0.0"), 0)],
+        );
+        assert_eq!(
+            latchet_tun::choose(&candidates, None, &host)
+                .expect("block")
+                .to_string(),
+            "198.19.0.0/16"
+        );
+    }
+
+    /// A name server that is one of our own answerers, left behind by a run
+    /// that did not clean up, does not push the block away.
+    #[test]
+    fn our_own_stale_answerer_is_not_a_reserved_address() {
+        let mut facts = lan();
+        facts.nameservers.push(ip("100.127.255.53"));
+        let host = block_facts(&facts, "latchet0", &[], &[]);
+        assert!(!host
+            .reserved
+            .iter()
+            .any(|reserved| reserved.address == ip("100.127.255.53")));
+        facts.nameservers.push(ip("100.127.5.5"));
+        let host = block_facts(&facts, "latchet0", &[], &[]);
+        assert!(host
+            .reserved
+            .iter()
+            .any(|reserved| reserved.address == ip("100.127.5.5")));
+    }
+
+    #[test]
+    fn with_every_block_taken_the_error_names_each_reason() {
+        let mut facts = lan();
+        facts.tailscale = Some(String::from("the interface tailscale0"));
+        for (index, text) in ["198.18.0.0/15", "10.213.0.0/16"].iter().enumerate() {
+            facts.routes.push(LocalRoute {
+                cidr: cidr(text),
+                device: format!("dummy{index}"),
+            });
+        }
+        let host = block_facts(&facts, "latchet0", &[], &[]);
+        let blocked =
+            latchet_tun::choose(&LocalBlock::candidates(), None, &host).expect_err("none free");
+        assert_eq!(blocked.len(), 4);
+        let error = no_free_block(&blocked);
+        assert!(error.message.contains("tailscale0"), "{}", error.message);
+        assert!(error.message.contains("dummy1"), "{}", error.message);
+        assert!(error.hint.contains("local proxy"), "{}", error.hint);
     }
 
     #[test]
@@ -866,17 +964,50 @@ mod tests {
         assert_eq!(result.total, 200);
     }
 
+    /// macOS answers its own address from lo0, Linux from lo; both are local.
     #[test]
-    fn the_refusal_says_what_happened_and_what_to_do() {
-        let error = refusal(&[Conflict {
-            range: String::from("overlay address 100.64.0.2"),
-            with: String::from("interface eth1 (100.64.0.0/16)"),
-        }]);
-        assert!(error.message.contains("interface eth1"));
-        let hint = error.hint;
-        let proxy = hint.find("proxy").expect("names proxy mode");
-        let admin = hint.find("admin").expect("names the admin");
-        assert!(proxy < admin, "{hint}");
+    fn the_adapter_address_on_a_loopback_device_is_not_a_leak() {
+        let own = ip("100.127.1.1");
+        for loopback in ["lo", "lo0"] {
+            let result = check_egress("utun5", own, &[ip("100.127.64.9")], &|address| {
+                Ok(Some(if address == own {
+                    String::from(loopback)
+                } else {
+                    String::from("utun5")
+                }))
+            });
+            assert_eq!(result.state, EgressState::Ok, "{loopback}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn egress_probes_cover_the_layout_and_a_bounded_sample_of_pinned_addresses() {
+        let block = LocalBlock::candidates()[1];
+        let active: Vec<Ipv4Addr> = (0..500u32)
+            .map(|index| Ipv4Addr::from(u32::from(block.pinned().network()) + 1 + index))
+            .collect();
+        let probes = egress_probes(block, &active);
+        assert!(probes.len() < MAX_EGRESS_PROBES, "{}", probes.len());
+        assert!(probes.contains(&block.dns()));
+        assert!(probes.iter().all(|address| block.contains(*address)));
+        assert!(!probes.contains(&block.self_addr()));
+        assert!(probes.contains(&ip("198.19.0.1")));
+        assert!(probes.contains(&ip("198.19.128.1")));
+        assert!(probes.contains(&ip("198.19.191.254")));
+        assert!(probes.contains(&ip("198.19.192.1")));
+        assert!(probes.contains(&ip("198.19.254.254")));
+        let pinned = probes
+            .iter()
+            .filter(|address| block.pinned().contains(**address))
+            .count();
+        assert!(pinned > 10, "{pinned}");
+        // The sample spreads over the table rather than taking its start.
+        assert!(probes
+            .iter()
+            .any(|address| u32::from(*address) > u32::from(active[400])));
+        // An address outside the pinned range is never sampled.
+        let few = egress_probes(block, &[ip("10.0.0.1")]);
+        assert_eq!(few.len(), 6);
     }
 
     #[test]
