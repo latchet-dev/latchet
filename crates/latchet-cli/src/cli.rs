@@ -2052,7 +2052,6 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             commit: Some(naming::BUILD_COMMIT.to_owned()),
             node: String::new(),
             name: None,
-            ip: None,
             ip6: None,
             network: None,
             control: ControlView {
@@ -2637,9 +2636,6 @@ fn print_status(json: bool, status: &StatusView) {
     if let Some(network) = &status.network {
         println!("network  {} ({})", network.suffix, network.id);
     }
-    if let Some(ip) = &status.ip {
-        println!("ip       {ip}");
-    }
     if let Some(ip6) = &status.ip6 {
         println!("ip6      {ip6}");
     }
@@ -2734,10 +2730,9 @@ fn print_peers(json: bool, peers: &[PeerView]) {
         .max()
         .unwrap_or(4)
         .max(4);
-    let ip_width = 15;
     println!(
-        "{:<name_width$}  {:<ip_width$}  {:<8}  {:<12}  {:>4}  PORTS",
-        "NAME", "IP", "ONLINE", "PATH", "RTT"
+        "{:<name_width$}  {:<8}  {:<12}  {:>4}  PORTS",
+        "NAME", "ONLINE", "PATH", "RTT"
     );
     for peer in peers {
         let ports = if peer.services.is_empty() {
@@ -2750,9 +2745,8 @@ fn print_peers(json: bool, peers: &[PeerView]) {
                 .join(",")
         };
         println!(
-            "{:<name_width$}  {:<ip_width$}  {:<8}  {:<12}  {:>4}  {}",
+            "{:<name_width$}  {:<8}  {:<12}  {:>4}  {}",
             peer.name,
-            peer.ip,
             if peer.paused {
                 "paused"
             } else if peer.online {

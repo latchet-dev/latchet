@@ -10,6 +10,7 @@ use std::path::Path;
 use latchet_core::node::{ConnectionState, Node};
 pub use latchet_proto::control::EventResult;
 use latchet_proto::errors::ErrorObject;
+use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{PathInfo, Peer};
 use latchet_proto::policy::Proto;
 use serde::{Deserialize, Serialize};
@@ -142,10 +143,7 @@ pub struct StatusView {
     /// Registered node name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Overlay address assigned by the server.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ip: Option<String>,
-    /// Derived IPv6 overlay address, when present in the network map.
+    /// Overlay IPv6 address; absent until the node has registered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip6: Option<String>,
     /// The network.
@@ -223,11 +221,8 @@ pub struct PeerView {
     pub key: String,
     /// Peer name.
     pub name: String,
-    /// Peer overlay address.
-    pub ip: String,
-    /// Peer derived IPv6 overlay address, when present in the network map.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ip6: Option<String>,
+    /// Peer overlay IPv6 address.
+    pub ip6: String,
     /// Tags the network granted the peer.
     pub tags: Vec<String>,
     /// Whether the peer holds a control connection.
@@ -512,11 +507,8 @@ pub struct SelfView {
     pub key: String,
     /// Name.
     pub name: String,
-    /// Overlay address.
-    pub ip: String,
-    /// Derived IPv6 overlay address, when present in the network map.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ip6: Option<String>,
+    /// Overlay IPv6 address.
+    pub ip6: String,
     /// Tags.
     pub tags: Vec<String>,
     /// UNIX seconds when the node expires, or absent.
@@ -591,7 +583,6 @@ pub fn status_view(
         commit: Some(latchet_proto::naming::BUILD_COMMIT.to_owned()),
         node: node.node_id().to_hex(),
         name: status.name.as_ref().map(|name| name.as_str().to_owned()),
-        ip: status.ip.map(|ip| ip.to_string()),
         ip6: status.ip6.map(|ip6| ip6.to_string()),
         network: status.network.as_ref().map(|network| NetworkView {
             id: network.id.to_string(),
@@ -646,8 +637,10 @@ pub fn peer_views(node: &Node) -> Vec<PeerView> {
             PeerView {
                 key: peer.key.to_hex(),
                 name: peer.name.as_str().to_owned(),
-                ip: peer.ip.to_string(),
-                ip6: peer.ip6.map(|ip6| ip6.to_string()),
+                ip6: peer
+                    .ip6
+                    .unwrap_or_else(|| node_ip6(&map.network.id, &peer.key))
+                    .to_string(),
                 tags: peer
                     .tags
                     .iter()
@@ -702,8 +695,11 @@ pub fn doctor_snapshot(
     let self_node = node.netmap().map(|map| SelfView {
         key: map.self_node.key.to_hex(),
         name: map.self_node.name.as_str().to_owned(),
-        ip: map.self_node.ip.to_string(),
-        ip6: map.self_node.ip6.map(|ip6| ip6.to_string()),
+        ip6: map
+            .self_node
+            .ip6
+            .unwrap_or_else(|| node_ip6(&map.network.id, &map.self_node.key))
+            .to_string(),
         tags: map
             .self_node
             .tags

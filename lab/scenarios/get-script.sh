@@ -44,7 +44,7 @@ key() {
 }
 
 identity() {
-    python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["control"]["state"] == "registered"; print(s["node"], s["ip"])'
+    python3 -c 'import json,sys; s=json.load(sys.stdin); assert s["control"]["state"] == "registered"; print(s["node"], s["ip6"])'
 }
 
 wait_identity() {

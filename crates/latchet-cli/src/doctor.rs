@@ -208,14 +208,11 @@ pub struct DiagnosticControl {
     pub tun_mode: Option<String>,
 }
 
-/// Redacted path summary for one visible peer (overlay addresses and path state only).
+/// Redacted path summary for one visible peer (IPv6 address and path state only).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiagnosticPeerPath {
-    /// Peer IPv4 overlay address.
-    pub ip: String,
-    /// Peer IPv6 overlay address, when assigned.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ip6: Option<String>,
+    /// Peer IPv6 overlay address.
+    pub ip6: String,
     /// Whether the peer currently holds a control connection.
     pub online: bool,
     /// Selected path class (`direct` or `relay:<id>`), when established.
@@ -269,7 +266,7 @@ pub struct DiagnosticReport {
     pub ok: bool,
     /// Control-plane connection summary.
     pub control: DiagnosticControl,
-    /// Visible peer path states (overlay addresses and path/RTT only).
+    /// Visible peer path states (IPv6 address and path/RTT only).
     pub paths: Vec<DiagnosticPeerPath>,
     /// Doctor checks after secret/path redaction.
     pub checks: Vec<Check>,
@@ -314,8 +311,7 @@ impl DiagnosticReport {
         }
         for peer in snapshot.peers.iter().take(MAX_DIAGNOSTIC_PEERS) {
             paths.push(DiagnosticPeerPath {
-                ip: redact_sensitive_text(&peer.ip),
-                ip6: peer.ip6.as_deref().map(redact_sensitive_text),
+                ip6: redact_sensitive_text(&peer.ip6),
                 online: peer.online,
                 path: peer.path.as_deref().map(redact_sensitive_text),
                 rtt_ms: peer.rtt_ms,
@@ -877,10 +873,9 @@ fn control_check(snapshot: &DoctorSnapshot) -> Check {
     let control = &snapshot.status.control;
     match control.state.as_str() {
         "registered" => {
-            let who = match (&snapshot.status.name, &snapshot.status.ip) {
-                (Some(name), Some(ip)) => format!("{name} ({ip})"),
-                (Some(name), None) => name.clone(),
-                _ => snapshot.status.node.clone(),
+            let who = match &snapshot.status.name {
+                Some(name) => name.clone(),
+                None => snapshot.status.node.clone(),
             };
             Check::ok(
                 "control",
@@ -1767,7 +1762,7 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
             EgressState::Ok => checks.push(Check::ok(
                 "tun-egress",
                 format!(
-                    "Traffic to {} of {} overlay addresses enters the TUN device as it should.",
+                    "Traffic to {} of {} local addresses enters the TUN device as it should.",
                     egress.checked, egress.total
                 ),
             )),
@@ -1802,15 +1797,15 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
         Some(true) => checks.push(Check::warn(
             "tun-ipv6",
             String::from(
-                "IPv6 is disabled on this host, so IPv6 overlay addresses cannot be routed through the TUN device.",
+                "IPv6 is disabled on this host, so the IPv6 addresses of other nodes cannot be routed through the TUN device.",
             ),
             String::from(
-                "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) to use IPv6 overlay addresses; IPv4 overlay traffic still works.",
+                "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) to reach nodes by their IPv6 address. Names work without it.",
             ),
         )),
         Some(false) => checks.push(Check::ok(
             "tun-ipv6",
-            String::from("IPv6 is enabled on this host for IPv6 overlay addresses."),
+            String::from("IPv6 is enabled on this host for the IPv6 addresses of other nodes."),
         )),
         None => {}
     }
@@ -2079,7 +2074,6 @@ mod tests {
             commit: None,
             node: String::from("ab").repeat(32),
             name: Some(String::from("a")),
-            ip: Some(String::from("100.64.0.5")),
             ip6: None,
             network: Some(NetworkView {
                 id: String::from("x").repeat(22),
@@ -2107,8 +2101,7 @@ mod tests {
         SelfView {
             key: String::from("ab").repeat(32),
             name: String::from("a"),
-            ip: String::from("100.64.0.5"),
-            ip6: None,
+            ip6: String::from("fd88:833a:6602::5"),
             tags: Vec::new(),
             expires_at: None,
         }
@@ -2118,8 +2111,7 @@ mod tests {
         PeerView {
             key: String::from("cd").repeat(32),
             name: name.to_owned(),
-            ip: String::from("100.64.0.6"),
-            ip6: None,
+            ip6: String::from("fd88:833a:6602::6"),
             tags: Vec::new(),
             online: true,
             paused: false,
@@ -2750,8 +2742,7 @@ mod tests {
             vec![PeerView {
                 key: secret_hex.to_owned(),
                 name: String::from("alice-laptop"),
-                ip: String::from("100.64.0.2"),
-                ip6: Some(String::from("fd88:833a:6602::2")),
+                ip6: String::from("fd88:833a:6602::2"),
                 tags: vec![String::from("dev")],
                 online: true,
                 paused: false,
@@ -2846,7 +2837,7 @@ mod tests {
         assert_eq!(parsed.platform.os, std::env::consts::OS);
         assert_eq!(parsed.platform.arch, std::env::consts::ARCH);
         assert_eq!(parsed.paths.len(), 1);
-        assert_eq!(parsed.paths[0].ip, "100.64.0.2");
+        assert_eq!(parsed.paths[0].ip6, "fd88:833a:6602::2");
         assert_eq!(parsed.paths[0].path.as_deref(), Some("relay:r1"));
         assert!(parsed
             .recent_errors
@@ -2871,8 +2862,7 @@ mod tests {
             peers.push(PeerView {
                 key: format!("{i:064x}"),
                 name: format!("peer-{i}"),
-                ip: format!("100.64.{}.{}", (i / 250) + 1, (i % 250) + 1),
-                ip6: None,
+                ip6: format!("fd88:833a:6602::{:x}", i + 1),
                 tags: Vec::new(),
                 online: true,
                 paused: false,
