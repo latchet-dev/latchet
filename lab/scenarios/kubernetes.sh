@@ -11,9 +11,9 @@
 #   configmap-live-reload     editing ConfigMap adds a second port and then removes it
 #                             without restarting the pod (pod UID unchanged, restartCount 0)
 #   statefulset-restart-id    deleting the pod after removing the join key preserves
-#                             node identity and overlay IP
+#                             node identity and IPv6 address
 #   secret-mode-restart-id    installing with state.mode=secret (Deployment + least-privilege
-#                             resourceNames Role) joins and preserves identity and overlay IP
+#                             resourceNames Role) joins and preserves identity and IPv6 address
 #                             across pod deletion and recreation
 #
 # Usage: lab/scenarios/kubernetes.sh
@@ -109,7 +109,7 @@ data = json.load(sys.stdin)
 for p in data.get("peers", []):
     if p.get("name") == want and p.get("online"):
         ports = sorted(s["proto"] + ":" + str(s["port"]) for s in p.get("services", []))
-        print(p["key"], p["ip"], ",".join(ports))
+        print(p["key"], p.get("ip6") or "-", ",".join(ports))
         sys.exit(0)
 sys.exit(1)
 ' "$want"

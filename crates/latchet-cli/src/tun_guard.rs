@@ -11,37 +11,46 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use latchet_core::node::Node;
-use latchet_proto::errors::ErrorObject;
-use latchet_proto::ip::Ipv4Cidr;
-use latchet_proto::naming::DNS_OVERLAY_ADDR;
+use latchet_core::state::StateLocation;
+use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::netmap::Netmap;
+use latchet_tun::{choose, LocalBlock};
 
 use crate::sys::host_net;
+use crate::sys::tun_bridge::StartError;
 use crate::tun_check::{
-    check_egress, check_egress_v6, check_takeover, partition_peers, partition_targets, refusal,
-    Egress, EgressState, HostFacts, Takeover, TunChecks,
+    block_facts, check_egress, check_egress_v6, check_takeover, egress_probes, partition_targets,
+    Conflict, Egress, EgressState, HostFacts, Takeover, TunChecks,
 };
 
 pub use crate::tun_check::SharedChecks;
 
-/// The route targets and peer addresses last judged, and the routes allowed.
-type TargetCache = (Vec<(Ipv4Addr, u8)>, Vec<Ipv4Addr>, Vec<(Ipv4Addr, u8)>);
+/// How often the host is read again when nothing asked for it.
+///
+/// A route or policy rule that steals the block can appear at any time, not
+/// only when the network map changes. One round asks the kernel about a few
+/// dozen addresses, so once a minute keeps the cost negligible.
+const MONITOR_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The route targets last judged and the routes allowed.
+type TargetCache = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv4Addr, u8)>);
 
 /// What one bridge asks the guard to protect.
 pub struct GuardSpec {
-    /// Reserved mapping ranges the bridge routes into the device.
-    pub mapping: Vec<(String, Ipv4Cidr)>,
     /// Interface name the device is created with.
     pub device: String,
     /// The resolver file the bridge manages.
     pub resolv_conf: PathBuf,
     /// Control plane host name or address.
     pub control_host: Option<String>,
-    /// Whether the bridge answers DNS on the reserved overlay address.
+    /// Whether the bridge connects its answerer to the system resolver.
     pub dns: bool,
+    /// The state directory whose `node-config.json` keeps the chosen block and
+    /// the address seed, or `None` for a node that keeps no state.
+    pub state_dir: Option<PathBuf>,
 }
 
 /// The conflict guard of one TUN bridge.
@@ -52,35 +61,84 @@ pub struct TunGuard {
     facts_available: bool,
     wake: Notify,
     targets: Mutex<Option<TargetCache>>,
+    block: LocalBlock,
+    seed: [u8; 16],
+    /// Pinned addresses in use, sampled by the egress check.
+    active: Mutex<Vec<Ipv4Addr>>,
 }
 
 impl TunGuard {
-    /// Checks the host before the device is created.
+    /// Reads the host before the device is created and chooses the local
+    /// address block.
     ///
-    /// Refuses when the overlay or a mapping range is occupied or a control
-    /// plane, relay or resolver address would be routed into the device. A host
-    /// that cannot be inspected is not refused; the report says it was not
-    /// checked.
-    pub async fn preflight(node: &Node, spec: GuardSpec) -> Result<Arc<Self>, ErrorObject> {
+    /// The block kept from an earlier run stays while it is usable; otherwise
+    /// the first candidate nothing on the host uses is taken and kept. Only
+    /// when every candidate is in use does this fail, with the reason for each.
+    /// A host that cannot be inspected is not refused: the first candidate (or
+    /// the kept one) is used and the report says the host was not checked.
+    pub async fn preflight(node: &Node, spec: GuardSpec) -> Result<Arc<Self>, StartError> {
         let facts = read_facts(&spec).await;
-        let device = spec.device.clone();
+        let map = node.netmap();
+        let location = spec
+            .state_dir
+            .as_ref()
+            .map(|directory| StateLocation::directory(directory.clone()));
+        let saved = location.as_ref().and_then(|location| {
+            latchet_core::state::load_preferences(location)
+                .map_err(|error| warn!(error = %error.message, "the node preferences could not be read; choosing the local address block again"))
+                .ok()
+        });
+        let stored = saved
+            .and_then(|saved| saved.local_block)
+            .and_then(LocalBlock::candidate);
+        let relays = map.as_deref().map(relay_addresses).unwrap_or_default();
+        let targets = map.as_deref().map(route_targets).unwrap_or_default();
+        let host = facts
+            .as_ref()
+            .map(|facts| block_facts(facts, &spec.device, &relays, &targets))
+            .unwrap_or_default();
+        let candidates = LocalBlock::candidates();
+        let block = match choose(&candidates, stored, &host) {
+            Ok(block) => block,
+            Err(blocked) => {
+                for candidate in &blocked {
+                    warn!(block = %candidate.block, reason = %candidate.reason, "a local address block is in use on this host");
+                }
+                return Err(StartError::NoFreeBlock(blocked));
+            }
+        };
+        // Say why the block is not the one kept, or not the first candidate.
+        let passed_over = stored
+            .filter(|stored| *stored != block)
+            .or_else(|| candidates.first().copied().filter(|first| *first != block));
+        if let Some(passed) = passed_over {
+            let reason = latchet_tun::block::conflict(passed, &host).unwrap_or_default();
+            info!("Local addresses moved from {passed} to {block} because {reason}.");
+        }
+        let seed = match saved.and_then(|saved| saved.local_addr_seed) {
+            Some(seed) => seed,
+            None => new_seed()?,
+        };
+        if let Some(location) = &location {
+            let unchanged = saved.is_some_and(|saved| {
+                saved.local_block == Some(block.network()) && saved.local_addr_seed == Some(seed)
+            });
+            if !unchanged {
+                remember(location, block, seed);
+            }
+        }
         let mut checks = TunChecks {
             checked: facts.is_some(),
             ipv6_disabled: host_net::ipv6_disabled(None),
             ..TunChecks::default()
         };
-        if let (Some(facts), Some(map)) = (&facts, node.netmap()) {
-            let takeover = takeover_for(&spec, &map);
-            let (conflicts, hints) =
-                check_takeover(&takeover, facts, &spec.device, own_resolver(&spec));
-            if !conflicts.is_empty() {
-                for conflict in &conflicts {
-                    warn!(conflict = %conflict.text(), "TUN mode conflicts with the host");
-                }
-                return Err(refusal(&conflicts));
-            }
+        if let Some(facts) = &facts {
+            let takeover = takeover_for(block, relays);
+            let (_, hints) =
+                check_takeover(&takeover, facts, &spec.device, own_resolver(&spec, block));
             checks.hints = hints;
         }
+        let device = spec.device.clone();
         Ok(Arc::new(Self {
             spec,
             checks: Arc::new(Mutex::new(checks)),
@@ -88,7 +146,27 @@ impl TunGuard {
             facts_available: facts.is_some(),
             wake: Notify::new(),
             targets: Mutex::new(None),
+            block,
+            seed,
+            active: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// The local address block this bridge uses.
+    pub fn block(&self) -> LocalBlock {
+        self.block
+    }
+
+    /// The seed that spreads peer names over the pinned range.
+    pub fn seed(&self) -> [u8; 16] {
+        self.seed
+    }
+
+    /// Records the pinned addresses in use, for the egress check.
+    pub fn set_active(&self, addresses: Vec<Ipv4Addr>) {
+        if let Ok(mut active) = self.active.lock() {
+            *active = addresses;
+        }
     }
 
     /// The shared result for status and doctor.
@@ -103,47 +181,37 @@ impl TunGuard {
         }
     }
 
-    /// The routes to install for the route targets and the peer addresses,
-    /// without the ones that clash with the host; those are recorded.
+    /// The routes to install for the route targets, without the ones that
+    /// clash with the host; those are recorded.
     ///
-    /// Each peer gets a host route (`/32`). The host is read again only when
-    /// the targets or the peers changed.
-    pub fn allow_routes(
-        &self,
-        targets: &[(Ipv4Addr, u8)],
-        peers: &[Ipv4Addr],
-        node: &Node,
-    ) -> Vec<(Ipv4Addr, u8)> {
-        let everything = || {
-            let mut all = targets.to_vec();
-            all.extend(peers.iter().map(|peer| (*peer, 32)));
-            all
-        };
+    /// The host is read again only when the targets changed.
+    pub fn allow_routes(&self, targets: &[(Ipv4Addr, u8)], node: &Node) -> Vec<(Ipv4Addr, u8)> {
         if !self.facts_available {
-            return everything();
+            return targets.to_vec();
         }
         if let Ok(cache) = self.targets.lock() {
-            if let Some((seen, seen_peers, allowed)) = cache.as_ref() {
-                if seen == targets && seen_peers == peers {
+            if let Some((seen, allowed)) = cache.as_ref() {
+                if seen == targets {
                     return allowed.clone();
                 }
             }
         }
         let Ok(facts) = host_net::gather(&self.spec.resolv_conf, self.spec.control_host.as_deref())
         else {
-            return everything();
+            return targets.to_vec();
         };
         let relays = node
             .netmap()
             .map(|map| relay_addresses(&map))
             .unwrap_or_default();
         let own = self.device_name();
-        let (mut allowed, mut skipped) =
-            partition_targets(targets, &relays, &facts, &own, own_resolver(&self.spec));
-        let (peers_allowed, peers_skipped) =
-            partition_peers(peers, &relays, &facts, &own, own_resolver(&self.spec));
-        allowed.extend(peers_allowed.into_iter().map(|peer| (peer, 32)));
-        skipped.extend(peers_skipped);
+        let (allowed, skipped) = partition_targets(
+            targets,
+            &relays,
+            &facts,
+            &own,
+            own_resolver(&self.spec, self.block),
+        );
         for conflict in &skipped {
             warn!(conflict = %conflict.text(), "a route target was skipped because it conflicts with the host");
         }
@@ -151,7 +219,7 @@ impl TunGuard {
             checks.skipped_routes = skipped;
         }
         if let Ok(mut cache) = self.targets.lock() {
-            *cache = Some((targets.to_vec(), peers.to_vec(), allowed.clone()));
+            *cache = Some((targets.to_vec(), allowed.clone()));
         }
         allowed
     }
@@ -190,33 +258,43 @@ impl TunGuard {
             .unwrap_or_default()
     }
 
-    /// Starts the task that re-reads the host after every request.
+    /// Starts the task that re-reads the host after every request, and once a
+    /// [MONITOR_PERIOD] without one.
     ///
-    /// It checks the egress of the local overlay address and the peers, and
-    /// whether the overlay addresses now clash with something that appeared
-    /// after the start.
+    /// It checks that traffic to the block still enters the device, and
+    /// whether something that appeared after the start now uses the block.
     pub fn spawn_monitor(self: &Arc<Self>, node: Node) -> JoinHandle<()> {
         let guard = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                guard.wake.notified().await;
+                tokio::select! {
+                    _ = guard.wake.notified() => {}
+                    _ = tokio::time::sleep(MONITOR_PERIOD) => {}
+                }
                 let Some(map) = node.netmap() else {
                     continue;
                 };
                 let device = guard.device_name();
                 let spec_resolv = guard.spec.resolv_conf.clone();
                 let control = guard.spec.control_host.clone();
-                let own = map.self_node.ip;
-                let peers: Vec<Ipv4Addr> = map.peers.iter().map(|peer| peer.ip).collect();
+                let block = guard.block;
+                let own = block.self_addr();
+                let active = guard
+                    .active
+                    .lock()
+                    .map(|active| active.clone())
+                    .unwrap_or_default();
+                let probes = egress_probes(block, &active);
                 let own6 = map.self_node.ip6;
                 let peers6: Vec<std::net::Ipv6Addr> =
                     map.peers.iter().filter_map(|peer| peer.ip6).collect();
-                let takeover = takeover_for(&guard.spec, &map);
-                let resolver = own_resolver(&guard.spec);
+                let takeover = takeover_for(block, relay_addresses(&map));
+                let resolver = own_resolver(&guard.spec, block);
                 let probe_device = device.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     let ipv6_disabled = host_net::ipv6_disabled(Some(&probe_device));
-                    let mut egress = check_egress(&probe_device, own, &peers, &host_net::route_get);
+                    let mut egress =
+                        check_egress(&probe_device, own, &probes, &host_net::route_get);
                     if ipv6_disabled == Some(false) {
                         if let Some(own6) = own6 {
                             let egress6 = check_egress_v6(
@@ -250,7 +328,7 @@ impl TunGuard {
                         error!(
                             address = %leak.address,
                             device = %leak.device,
-                            "traffic to an overlay address does not enter the TUN device and leaves in the clear through another interface"
+                            "traffic to a local TUN address does not enter the TUN device and leaves in the clear through another interface"
                         );
                     }
                 }
@@ -276,8 +354,9 @@ async fn read_facts(spec: &GuardSpec) -> Option<HostFacts> {
         .flatten()
 }
 
-fn own_resolver(spec: &GuardSpec) -> Option<Ipv4Addr> {
-    spec.dns.then_some(DNS_OVERLAY_ADDR)
+/// The answerer address the system resolver may name, which is ours.
+fn own_resolver(spec: &GuardSpec, block: LocalBlock) -> Option<Ipv4Addr> {
+    spec.dns.then_some(block.dns())
 }
 
 fn relay_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
@@ -288,44 +367,73 @@ fn relay_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// The overlay addresses of the peers, which get one host route each.
-pub fn peer_addresses(map: &Netmap) -> Vec<Ipv4Addr> {
-    let mut peers: Vec<Ipv4Addr> = map
-        .peers
-        .iter()
-        .map(|peer| peer.ip)
-        .filter(|ip| *ip != map.self_node.ip)
-        .collect();
-    peers.sort();
-    peers.dedup();
-    peers
+/// The IP and CIDR targets of the routes this node may use, without the exit
+/// route: the block must stay clear of them, and only they become kernel
+/// routes.
+pub fn route_targets(map: &Netmap) -> Vec<(Ipv4Addr, u8)> {
+    map.self_node
+        .routes_out
+        .as_deref()
+        .map(latchet_tun::mapping::ipv4_route_targets)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, prefix)| *prefix != 0)
+        .collect()
 }
 
-fn takeover_for(spec: &GuardSpec, map: &Netmap) -> Takeover {
-    let mut in_use = vec![map.self_node.ip];
-    in_use.extend(map.peers.iter().map(|peer| peer.ip));
+fn takeover_for(block: LocalBlock, relays: Vec<Ipv4Addr>) -> Takeover {
     Takeover {
-        in_use,
-        mapping: spec.mapping.clone(),
-        relays: relay_addresses(map),
+        in_use: vec![block.self_addr()],
+        mapping: vec![(String::from("local address block"), block.cidr())],
+        relays,
+    }
+}
+
+/// A new random address seed.
+fn new_seed() -> Result<[u8; 16], StartError> {
+    use ring::rand::SecureRandom;
+    let mut seed = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| {
+            StartError::Failed(ErrorObject::new(
+                ErrorCode::Internal,
+                "TUN mode could not get random bytes for its local addresses.",
+            ))
+        })?;
+    Ok(seed)
+}
+
+/// Keeps the chosen block and the seed in `node-config.json`, so a restart
+/// gives every name the same address.
+///
+/// The file is read again right before the write, so a setting the user
+/// changed in the meantime is kept. A failure only costs the addresses their
+/// stability across a restart, so it is logged and TUN mode starts anyway.
+fn remember(location: &StateLocation, block: LocalBlock, seed: [u8; 16]) {
+    let result = latchet_core::state::load_preferences(location).and_then(|mut preferences| {
+        preferences.local_block = Some(block.network());
+        preferences.local_addr_seed = Some(seed);
+        latchet_core::state::save_preferences(location, &preferences)
+    });
+    if let Err(error) = result {
+        warn!(error = %error.message, "the chosen local address block could not be saved; it may change after a restart");
     }
 }
 
 /// The checks the doctor runs when TUN mode is not running: what would happen
 /// if it were enabled now.
+///
+/// The doctor has no say over the block, so the ranges it passes are not used:
+/// every candidate block is judged, and the report says which one would be
+/// taken, or why none could be.
 pub fn preflight_report(
     node: &Node,
     control_host: Option<&str>,
-    mapping: Vec<(String, Ipv4Cidr)>,
+    _mapping: Vec<(String, latchet_proto::ip::Ipv4Cidr)>,
 ) -> TunChecks {
-    let spec = GuardSpec {
-        mapping,
-        device: String::from("latchet0"),
-        resolv_conf: PathBuf::from("/etc/resolv.conf"),
-        control_host: control_host.map(str::to_owned),
-        dns: false,
-    };
-    let Ok(facts) = host_net::gather(&spec.resolv_conf, spec.control_host.as_deref()) else {
+    let device = "latchet0";
+    let Ok(facts) = host_net::gather(std::path::Path::new("/etc/resolv.conf"), control_host) else {
         return TunChecks::default();
     };
     let mut checks = TunChecks {
@@ -337,23 +445,32 @@ pub fn preflight_report(
     let Some(map) = node.netmap() else {
         return checks;
     };
-    let takeover = takeover_for(&spec, &map);
-    let (conflicts, hints) = check_takeover(&takeover, &facts, &spec.device, None);
-    checks.conflicts = conflicts;
-    checks.hints = hints;
-    let targets = map
-        .self_node
-        .routes_out
-        .as_deref()
-        .map(latchet_tun::mapping::ipv4_route_targets)
-        .unwrap_or_default();
-    let targets: Vec<(Ipv4Addr, u8)> = targets
-        .into_iter()
-        .filter(|(_, prefix)| *prefix != 0)
-        .collect();
     let relays = relay_addresses(&map);
-    let mut skipped = partition_targets(&targets, &relays, &facts, &spec.device, None).1;
-    skipped.extend(partition_peers(&peer_addresses(&map), &relays, &facts, &spec.device, None).1);
-    checks.skipped_routes = skipped;
+    let targets = route_targets(&map);
+    let host = block_facts(&facts, device, &relays, &targets);
+    let candidates = LocalBlock::candidates();
+    match choose(&candidates, None, &host) {
+        Ok(block) => {
+            if let Some(first) = candidates.first().filter(|first| **first != block) {
+                let reason = latchet_tun::block::conflict(*first, &host).unwrap_or_default();
+                checks.hints.push(format!(
+                    "TUN mode would use the local addresses {block}, because {reason}."
+                ));
+            }
+            let (_, hints) =
+                check_takeover(&takeover_for(block, relays.clone()), &facts, device, None);
+            checks.hints.extend(hints);
+        }
+        Err(blocked) => {
+            checks.conflicts = blocked
+                .into_iter()
+                .map(|blocked| Conflict {
+                    range: format!("local address block {}", blocked.block),
+                    with: blocked.reason,
+                })
+                .collect();
+        }
+    }
+    checks.skipped_routes = partition_targets(&targets, &relays, &facts, device, None).1;
     checks
 }

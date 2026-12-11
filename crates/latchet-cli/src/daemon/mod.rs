@@ -481,8 +481,10 @@ async fn run_session(
             options
                 .exit_node
                 .then_some(mark.unwrap_or(tun_bridge::EXIT_MARK)),
+            (!options.ephemeral).then(|| state_dir.clone()),
         )
         .await
+        .map_err(ErrorObject::from)
         {
             Ok(bridge) => Some(bridge),
             Err(error) => {

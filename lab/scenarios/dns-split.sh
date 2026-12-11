@@ -37,7 +37,7 @@
 #                       untouched
 #   typo                a name under the suffix that nobody owns is NXDOMAIN and
 #                       the public DNS container never sees it
-#   short, reverse      a single label and an overlay address resolve
+#   short, reverse      a single label and a node's local address resolve
 #   wildcard            *.dev.example.com covers the names below it
 #   corp                a host name behind a route resolves and connects
 #   migrate             a service name moves to another node, no client change
@@ -117,9 +117,10 @@ until_ok() { # TIMEOUT command...
     return 1
 }
 
-is_private() { case "$1" in 100.127.12[89].*|100.127.1[3-9][0-9].*|100.127.2[0-4][0-9].*|100.64.*|100.65.*|100.66.*|100.67.*) return 0 ;; *) return 1 ;; esac; }
+# An address in one of the local blocks TUN mode chooses from.
+is_private() { case "$1" in 100.127.*|198.19.*|198.18.*|10.213.*) return 0 ;; *) return 1 ;; esac; }
 
-# True when the machine resolves the name to a private (overlay or mapped) address.
+# True when the machine resolves the name to a private (pinned or mapped) address.
 resolves_private() { # SERVICE NAME
     is_private "$(addr_of "$1" "$2")"
 }
@@ -376,12 +377,15 @@ if [ -n "$web1_ip" ] && [ "$short" = "$web1_ip" ]; then pass_step "short.single-
     fail_step "short.single-label" "short=$short expected=$web1_ip"
 fi
 reverse="$(on_systemd getent hosts "$web1_ip" 2>/dev/null | awk '{print $2}' | tr -d '\r')"
-if [ "$reverse" = "web1.$SUFFIX" ]; then pass_step "reverse.overlay-address"; else
-    fail_step "reverse.overlay-address" "got=$reverse"
+if [ "$reverse" = "web1.$SUFFIX" ]; then pass_step "reverse.node-address"; else
+    fail_step "reverse.node-address" "got=$reverse"
 fi
-api_mapped="$(addr_of systemd api.example.com)"
-reverse_mapped="$(on_systemd getent hosts "$api_mapped" 2>/dev/null | awk '{print $2}' | tr -d '\r')"
-if [ "$reverse_mapped" = "api.example.com" ]; then pass_step "reverse.mapped-address"; else
+# An exact custom name is in the hosts block with its target's pinned address,
+# which reverses to the node; a name under a wildcard is only ever answered
+# with a mapped address, which reverses to that name.
+wild_mapped="$(addr_of systemd x.dev.example.com)"
+reverse_mapped="$(on_systemd getent hosts "$wild_mapped" 2>/dev/null | awk '{print $2}' | tr -d '\r')"
+if [ "$reverse_mapped" = "x.dev.example.com" ]; then pass_step "reverse.mapped-address"; else
     fail_step "reverse.mapped-address" "got=$reverse_mapped"
 fi
 
@@ -525,7 +529,7 @@ stop_daemon node_a /tmp/ds-guest
 reverted=false
 for _ in $(seq 1 40); do
     link="$(on_systemd resolvectl status latchet0 2>&1 | tr -d '\r')"
-    if ! printf '%s' "$link" | grep -q '100.127.255.53'; then reverted=true; break; fi
+    if ! printf '%s' "$link" | grep -Eq '(100\.127|198\.19|198\.18|10\.213)\.255\.53'; then reverted=true; break; fi
     sleep 0.5
 done
 hosts_after="$(lab_compose exec -T node_a cat /etc/hosts | tr -d '\r')"
