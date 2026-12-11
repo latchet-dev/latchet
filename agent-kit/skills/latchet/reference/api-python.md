@@ -113,7 +113,7 @@ async with await httpx_client(node) as client:
 ```
 
 `httpx_client` needs the `socks` extra for `httpx`. The peer dictionary is
-`{"key", "name", "tags", "ip"}` or `None` when the request did not come through
+`{"key", "name", "tags", "ip6"}` or `None` when the request did not come through
 the exposed service.
 
 ## UDP

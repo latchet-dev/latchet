@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import signal
@@ -281,7 +282,7 @@ def test_python_listener_serves_the_rust_sdk(lab):
 
 
 @requires_lab
-def test_python_dials_the_rust_sdk_by_name_key_and_ip(lab):
+def test_python_dials_the_rust_sdk_by_name_and_key(lab):
     """Every destination form the protocol allows resolves to the same peer."""
 
     async def scenario():
@@ -293,14 +294,14 @@ def test_python_dials_the_rust_sdk_by_name_key_and_ip(lab):
             "--name",
             name,
             "--count",
-            "3",
+            "2",
         )
         listener.wait_for("listening", TIMEOUT)
         try:
             async with joined(unique("pydial")) as node:
                 peer = await wait_for_peer(node, name)
                 suffix = (node.network or {}).get("suffix", "")
-                targets = [peer.key, peer.ip]
+                targets = [peer.key]
                 if suffix:
                     targets.insert(0, f"{peer.name}.{suffix}")
                 for target in targets:
@@ -339,7 +340,10 @@ def test_expose_forward_and_whois(lab):
                             body = await asyncio.wait_for(
                                 http_get(host, int(port)), TIMEOUT
                             )
-                            assert json.loads(body)["peer"]["name"] == client_node.name
+                            seen = json.loads(body)["peer"]
+                            assert seen["name"] == client_node.name
+                            assert seen["ip6"] == client_node.status().ip6
+                            assert "ip" not in seen
                         finally:
                             forward.close()
                 finally:
@@ -444,8 +448,8 @@ def test_status_reports_the_rust_peer(lab):
             async with joined(unique("pystatus")) as node:
                 peer = await wait_for_peer(node, name)
                 assert len(peer.key) == 64
-                first, second = (int(part) for part in peer.ip.split(".")[:2])
-                assert first == 100 and 64 <= second <= 127, peer.ip
+                assert ipaddress.IPv6Address(peer.ip6).version == 6
+                assert not hasattr(peer, "ip")
                 status = node.status()
                 assert status.state == "registered"
                 assert status.node_id == node.node_id

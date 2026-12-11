@@ -110,8 +110,8 @@ Payloads above `latchet::MAX_UDP_PAYLOAD` (65,507 bytes) fail with
 node.node_id();               // NodeId
 node.name();                  // Option<String>
 node.network();               // Option<NetworkInfo>
-node.peers();                 // Vec<PeerInfo> { key, name, tags, ip }
-node.status();                // Status { state, node_id, name, ip, network, map_version, peers }
+node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6 }
+node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
 latchet::version();           // product version string
 latchet::commit();            // short build commit

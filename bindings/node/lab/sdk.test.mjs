@@ -70,6 +70,8 @@ test('joins the network and reports its status', async () => {
   const status = node.status()
   assert.equal(status.state, 'registered')
   assert.equal(status.nodeId, node.nodeId)
+  assert.match(status.ip6, /:/)
+  assert.ok(status.peers.every((entry) => /:/.test(entry.peer.ip6) && !('ip' in entry.peer)))
   const names = status.peers.map((entry) => entry.peer.name)
   assert.ok(names.includes(config.target), `peers: ${names.join(',')}`)
   assert.ok(names.includes(config.rustTarget), `peers: ${names.join(',')}`)
@@ -103,6 +105,9 @@ test('forwards a local port and whois names the requesting node', async () => {
     )
     assert.equal(body.peer.name, node.name)
     assert.equal(body.peer.key, node.nodeId)
+    assert.equal(body.peer.ip6, node.status().ip6)
+    assert.match(body.peer.ip6, /:/)
+    assert.equal(body.peer.has_ip, false)
     assert.equal(body.whois_error, null)
   } finally {
     forward.close()

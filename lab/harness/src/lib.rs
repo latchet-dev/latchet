@@ -211,7 +211,7 @@ pub fn peer_json(peer: &latchet::PeerInfo) -> serde_json::Value {
     json!({
         "key": peer.key.to_hex(),
         "name": peer.name.as_str(),
-        "ip": peer.ip.to_string(),
+        "ip6": peer.ip6.to_string(),
     })
 }
 /// Fills a buffer slice with the payload pattern starting at an absolute offset.

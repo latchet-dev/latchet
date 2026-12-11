@@ -434,7 +434,7 @@ async def wait(latchet, args) -> int:
                         {
                             "name": entry.peer.name,
                             "key": entry.peer.key,
-                            "ip": entry.peer.ip,
+                            "ip6": entry.peer.ip6,
                             "online": entry.online,
                             "path": entry.path,
                             "rtt_ms": entry.rtt_ms,

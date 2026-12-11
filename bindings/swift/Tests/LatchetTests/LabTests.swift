@@ -344,6 +344,9 @@ final class LabTests: XCTestCase {
         }
         let found = try XCTUnwrap(peer, "whois \(address): \(lastError)")
         XCTAssertEqual(found.name.split(separator: ".").first.map(String.init), "swiftcli")
+        let reported = try await client.status().ip6
+        XCTAssertTrue(reported.contains(":"))
+        XCTAssertEqual(found.ip6, reported)
         try socket.shutdownWrite()
         let echoed = try await socket.readToEnd()
         XCTAssertEqual(String(decoding: echoed, as: UTF8.self), "exposed")

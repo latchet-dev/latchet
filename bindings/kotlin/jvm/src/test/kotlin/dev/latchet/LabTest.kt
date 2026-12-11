@@ -418,7 +418,11 @@ class LabTest {
                             null
                         }
                     }
-                    assertEquals("kotlincli", assertNotNull(peer, "whois $address: ${last?.message}").name.substringBefore('.'))
+                    val found = assertNotNull(peer, "whois $address: ${last?.message}")
+                    assertEquals("kotlincli", found.name.substringBefore('.'))
+                    val reported = client.status().ip6
+                    assertTrue(reported.contains(':'), "the peer reports an ip6")
+                    assertEquals(reported, found.ip6)
                     socket.shutdownOutput()
                     assertEquals("exposed", String(socket.inputStream.readBytes()))
                 }

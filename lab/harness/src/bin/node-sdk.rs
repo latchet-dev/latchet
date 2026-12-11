@@ -389,7 +389,7 @@ async fn whois_with_retry(node: &Node, address: std::net::SocketAddr) -> serde_j
                 return json!({
                     "name": peer.name.as_str(),
                     "key": peer.key.to_hex(),
-                    "ip": peer.ip.to_string(),
+                    "ip6": peer.ip6.to_string(),
                 })
             }
             Err(error) => {

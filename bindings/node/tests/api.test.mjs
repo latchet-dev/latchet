@@ -268,7 +268,7 @@ test('UdpSocket.send rejects an oversized datagram', async () => {
 })
 
 test('recvFrom, recv and close follow the datagram lifecycle', async () => {
-  const peer = { key: 'ab'.repeat(32), name: 'db', tags: ['db'], ip: '100.64.0.7' }
+  const peer = { key: 'ab'.repeat(32), name: 'db', tags: ['db'], ip6: 'fd81:a0f3:8d5a::7' }
   const { listener: nativeListener, calls: listenerCalls } = fakeUdpListener({
     recvFrom: async () => ({ data: Buffer.from('ping'), peer }),
   })
