@@ -380,9 +380,12 @@ reverse="$(on_systemd getent hosts "$web1_ip" 2>/dev/null | awk '{print $2}' | t
 if [ "$reverse" = "web1.$SUFFIX" ]; then pass_step "reverse.node-address"; else
     fail_step "reverse.node-address" "got=$reverse"
 fi
-api_mapped="$(addr_of systemd api.example.com)"
-reverse_mapped="$(on_systemd getent hosts "$api_mapped" 2>/dev/null | awk '{print $2}' | tr -d '\r')"
-if [ "$reverse_mapped" = "api.example.com" ]; then pass_step "reverse.mapped-address"; else
+# An exact custom name is in the hosts block with its target's pinned address,
+# which reverses to the node; a name under a wildcard is only ever answered
+# with a mapped address, which reverses to that name.
+wild_mapped="$(addr_of systemd x.dev.example.com)"
+reverse_mapped="$(on_systemd getent hosts "$wild_mapped" 2>/dev/null | awk '{print $2}' | tr -d '\r')"
+if [ "$reverse_mapped" = "x.dev.example.com" ]; then pass_step "reverse.mapped-address"; else
     fail_step "reverse.mapped-address" "got=$reverse_mapped"
 fi
 
@@ -526,7 +529,7 @@ stop_daemon node_a /tmp/ds-guest
 reverted=false
 for _ in $(seq 1 40); do
     link="$(on_systemd resolvectl status latchet0 2>&1 | tr -d '\r')"
-    if ! printf '%s' "$link" | grep -q '100.127.255.53'; then reverted=true; break; fi
+    if ! printf '%s' "$link" | grep -Eq '(100\.127|198\.19|198\.18|10\.213)\.255\.53'; then reverted=true; break; fi
     sleep 0.5
 done
 hosts_after="$(lab_compose exec -T node_a cat /etc/hosts | tr -d '\r')"
