@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
@@ -22,6 +22,7 @@ use latchet_proto::control::{ConnectionEvent, EventResult, NetworkInfo, Register
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
+use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, Peer, RelayId, Service};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, ViaTarget};
@@ -768,16 +769,6 @@ impl Inner {
         let _ = self.dirty_services.try_send(());
     }
 
-    fn peer_info(peer: &Peer) -> PeerInfo {
-        PeerInfo {
-            key: peer.key,
-            name: peer.name.clone(),
-            tags: peer.tags.clone(),
-            ip: peer.ip,
-            ip6: peer.ip6,
-        }
-    }
-
     /// Queues one connection event for the server and the application.
     fn record_event(&self, event: ConnectionEvent) {
         if self.reports.try_send(event.clone()).is_err() {
@@ -838,8 +829,8 @@ impl ServiceHost for ServiceNode {
         }
     }
 
-    fn overlay_ip(&self) -> Option<Ipv4Addr> {
-        self.node().ok()?.status().ip
+    fn overlay_ip6(&self) -> Option<Ipv6Addr> {
+        self.node().ok()?.status().ip6
     }
 
     fn record_udp_drop(&self, reason: UdpDropReason, peer: Option<NodeId>, port: Option<u16>) {
@@ -1343,7 +1334,12 @@ impl Node {
     /// The visible peers, in network map order.
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.netmap()
-            .map(|map| map.peers.iter().map(Inner::peer_info).collect())
+            .map(|map| {
+                map.peers
+                    .iter()
+                    .map(|peer| PeerInfo::from_peer(peer, &map.network.id))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1402,14 +1398,18 @@ impl Node {
         let state = self.inner.connection.borrow().clone();
         let registered = read(&self.inner.registered).clone();
         let map = self.netmap();
-        let ip6 = map.as_ref().and_then(|map| map.self_node.ip6);
+        let ip6 = map.as_ref().map(|map| {
+            map.self_node
+                .ip6
+                .unwrap_or_else(|| node_ip6(&map.network.id, &map.self_node.key))
+        });
         let session = read(&self.inner.network).clone();
         let peers = map
             .map(|map| {
                 map.peers
                     .iter()
                     .map(|peer| PeerStatus {
-                        peer: Inner::peer_info(peer),
+                        peer: PeerInfo::from_peer(peer, &map.network.id),
                         online: peer.online,
                         paused: peer.paused,
                         path: self.path_info(peer.key),

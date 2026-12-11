@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
@@ -65,15 +65,15 @@ pub const PROXY_SIGNATURE: [u8; 12] = [
 ];
 /// Version 2 with the PROXY command: a connection that was forwarded.
 pub const PROXY_COMMAND: u8 = 0x21;
-/// Address family TCP over IPv4 with a stream transport.
-pub const PROXY_TCP_IPV4: u8 = 0x11;
+/// Address family TCP over IPv6 with a stream transport.
+pub const PROXY_TCP_IPV6: u8 = 0x21;
 /// TLV type that carries the name of the peer node, as UTF-8.
 pub const PROXY_TLV_NODE_NAME: u8 = 0xe0;
 /// TLV type that carries one tag of the peer node, as UTF-8.
 pub const PROXY_TLV_TAG: u8 = 0xe1;
 /// Fixed part of a PROXY v2 header: signature, version and command, family,
-/// length, and the IPv4 address and port quadruple.
-const PROXY_FIXED: usize = 16 + 12;
+/// length, and the IPv6 address and port quadruple.
+const PROXY_FIXED: usize = 16 + 36;
 /// Longest value one TLV can carry.
 const PROXY_TLV_VALUE_MAX: usize = 255;
 
@@ -91,13 +91,13 @@ pub trait ServiceHost: fmt::Debug + Send + Sync {
     fn publish(&self, proto: Proto, port: u16);
     /// Stops announcing a published port.
     fn withdraw(&self, proto: Proto, port: u16);
-    /// The overlay address the server assigned to this node.
+    /// This node's overlay IPv6 address.
     ///
     /// A PROXY header names this node as the destination the peer dialled. A
     /// host that has no address yet (not registered, or between registrations)
     /// reports none and the header carries the unspecified address instead, so
     /// the source address the local service needs is still exact.
-    fn overlay_ip(&self) -> Option<Ipv4Addr> {
+    fn overlay_ip6(&self) -> Option<Ipv6Addr> {
         None
     }
 
@@ -764,7 +764,7 @@ impl Drop for ProxyUrl {
 /// The source port is zero: a session stream is not a TCP connection, so the
 /// peer has no source port to report. The destination port is the overlay port
 /// the peer dialled. The node name and every tag follow as TLVs.
-pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv4Addr, local_port: u16) -> Vec<u8> {
+pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv6Addr, local_port: u16) -> Vec<u8> {
     let mut tlvs = Vec::with_capacity(8 + 2 * peer.name.as_str().len());
     push_tlv(
         &mut tlvs,
@@ -774,15 +774,15 @@ pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv4Addr, local_port: u16) -> 
     for tag in &peer.tags {
         push_tlv(&mut tlvs, PROXY_TLV_TAG, tag.as_str().as_bytes());
     }
-    let address_length = 12 + tlvs.len();
+    let address_length = 36 + tlvs.len();
     // The length field is 16 bits and the TLV set is bounded by the node name
     // and tag limits, so this cannot overflow; the cast documents that bound.
     let mut header = Vec::with_capacity(PROXY_FIXED + tlvs.len());
     header.extend_from_slice(&PROXY_SIGNATURE);
     header.push(PROXY_COMMAND);
-    header.push(PROXY_TCP_IPV4);
+    header.push(PROXY_TCP_IPV6);
     header.extend_from_slice(&(address_length as u16).to_be_bytes());
-    header.extend_from_slice(&peer.ip.octets());
+    header.extend_from_slice(&peer.ip6.octets());
     header.extend_from_slice(&local_ip.octets());
     header.extend_from_slice(&0u16.to_be_bytes());
     header.extend_from_slice(&local_port.to_be_bytes());
@@ -947,7 +947,7 @@ async fn forward_to_local(
     // service that does not parse the header reads it as application data,
     // which is why the option is off unless the operator asks for it.
     let header = options.proxy_protocol.then(|| {
-        let destination = services.host.overlay_ip().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let destination = services.host.overlay_ip6().unwrap_or(Ipv6Addr::UNSPECIFIED);
         proxy_v2_header(&peer, destination, port)
     });
     services.remember(source, peer);
@@ -1958,7 +1958,7 @@ mod tests {
         assert!(parse_socks5_request(&bad).is_err());
     }
 
-    fn peer(name: &str, tags: &[&str], ip: [u8; 4]) -> PeerInfo {
+    fn peer(name: &str, tags: &[&str], ip6: Ipv6Addr) -> PeerInfo {
         PeerInfo {
             key: NodeId::from_bytes([7u8; 32]),
             name: NodeName::parse(name).expect("name"),
@@ -1966,46 +1966,96 @@ mod tests {
                 .iter()
                 .map(|tag| Tag::parse(tag).expect("tag"))
                 .collect(),
-            ip: Ipv4Addr::from(ip),
-            ip6: None,
+            ip: Ipv4Addr::new(100, 64, 0, 7),
+            ip6,
         }
     }
 
+    /// What a minimal PROXY v2 reader finds in a header.
+    struct ParsedProxy {
+        family: u8,
+        source: Ipv6Addr,
+        destination: Ipv6Addr,
+        source_port: u16,
+        destination_port: u16,
+        tlvs: Vec<(u8, Vec<u8>)>,
+    }
+
+    /// An independent reader written from the PROXY protocol text, not from
+    /// the builder: it checks the signature, the version and command, the
+    /// length field against the buffer, and walks the TLVs to the end.
+    fn parse_proxy_v2(header: &[u8]) -> ParsedProxy {
+        assert_eq!(&header[..12], b"\r\n\r\n\x00\r\nQUIT\n");
+        assert_eq!(header[12], 0x21, "version 2, PROXY command");
+        let family = header[13];
+        let length = usize::from(u16::from_be_bytes([header[14], header[15]]));
+        assert_eq!(header.len(), 16 + length, "the length covers the rest");
+        assert!(length >= 36);
+        let body = &header[16..];
+        let address = |at: usize| {
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&body[at..at + 16]);
+            Ipv6Addr::from(bytes)
+        };
+        let port = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
+        let mut tlvs = Vec::new();
+        let mut rest = &body[36..];
+        while !rest.is_empty() {
+            let size = usize::from(u16::from_be_bytes([rest[1], rest[2]]));
+            tlvs.push((rest[0], rest[3..3 + size].to_vec()));
+            rest = &rest[3 + size..];
+        }
+        ParsedProxy {
+            family,
+            source: address(0),
+            destination: address(16),
+            source_port: port(32),
+            destination_port: port(34),
+            tlvs,
+        }
+    }
+
+    fn v6(last: u16) -> Ipv6Addr {
+        Ipv6Addr::new(0xfdaa, 0xb2e9, 0x7684, 0x358e, 0, 0, 0, last)
+    }
+
     #[test]
-    fn a_proxy_header_names_the_peer_and_the_destination() {
-        let peer = peer("api", &["db", "prod"], [100, 64, 0, 7]);
-        let header = proxy_v2_header(&peer, Ipv4Addr::new(100, 64, 0, 5), 8000);
-        assert_eq!(&header[..12], &PROXY_SIGNATURE);
-        assert_eq!(header[12], PROXY_COMMAND);
-        assert_eq!(header[13], PROXY_TCP_IPV4);
-        // Addresses, ports and the TLV block follow the length field.
-        let length = u16::from_be_bytes([header[14], header[15]]) as usize;
-        assert_eq!(length + 16, header.len());
-        assert_eq!(&header[16..20], &[100, 64, 0, 7]);
-        assert_eq!(&header[20..24], &[100, 64, 0, 5]);
-        assert_eq!(&header[24..26], &[0, 0]);
-        assert_eq!(&header[26..28], &8000u16.to_be_bytes());
+    fn the_proxy_header_carries_both_ip6_addresses() {
+        let peer = peer("api", &["db", "prod"], v6(7));
+        let header = proxy_v2_header(&peer, v6(5), 8000);
+        let parsed = parse_proxy_v2(&header);
+        assert_eq!(parsed.family, 0x21, "TCP over IPv6");
+        assert_eq!(parsed.source, v6(7));
+        assert_eq!(parsed.destination, v6(5));
+        assert_eq!(parsed.source_port, 0);
+        assert_eq!(parsed.destination_port, 8000);
         assert_eq!(
-            &header[28..],
-            &[
-                0xe0, 0, 3, b'a', b'p', b'i', 0xe1, 0, 2, b'd', b'b', 0xe1, 0, 4, b'p', b'r', b'o',
-                b'd',
+            parsed.tlvs,
+            vec![
+                (0xe0, b"api".to_vec()),
+                (0xe1, b"db".to_vec()),
+                (0xe1, b"prod".to_vec()),
             ]
         );
     }
 
     #[test]
     fn a_peer_without_tags_carries_only_its_name() {
-        let peer = peer("edge", &[], [100, 64, 0, 9]);
-        let header = proxy_v2_header(&peer, Ipv4Addr::new(100, 64, 0, 5), 443);
-        assert_eq!(&header[28..], &[0xe0, 0, 4, b'e', b'd', b'g', b'e']);
+        let peer = peer("edge", &[], v6(9));
+        let header = proxy_v2_header(&peer, v6(5), 443);
+        assert_eq!(
+            &header[header.len() - 7..],
+            &[0xe0, 0, 4, b'e', b'd', b'g', b'e']
+        );
+        assert_eq!(parse_proxy_v2(&header).tlvs.len(), 1);
     }
 
     #[test]
-    fn an_unassigned_overlay_address_is_written_as_unspecified() {
-        let peer = peer("api", &[], [100, 64, 0, 7]);
-        let header = proxy_v2_header(&peer, Ipv4Addr::UNSPECIFIED, 80);
-        assert_eq!(&header[20..24], &[0, 0, 0, 0]);
+    fn an_unregistered_node_is_written_as_the_unspecified_destination() {
+        let peer = peer("api", &[], v6(7));
+        let parsed = parse_proxy_v2(&proxy_v2_header(&peer, Ipv6Addr::UNSPECIFIED, 80));
+        assert_eq!(parsed.destination, Ipv6Addr::UNSPECIFIED);
+        assert_eq!(parsed.source, v6(7));
     }
 
     #[test]

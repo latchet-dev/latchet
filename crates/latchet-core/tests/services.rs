@@ -7,7 +7,7 @@
 //! resolution from the network map in force and records published ports.
 
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +27,7 @@ use latchet_core::transport::udp::{Config, PeerKey, PeerSocket, Sender};
 use latchet_core::udp::{self, UdpListener};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{NetworkId, NodeId, NodeName, Tag};
+use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{Netmap, Network, Peer, RelayTicket, SelfNode, Service};
 use latchet_proto::policy::{AllowList, PortSpec, Proto};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -204,7 +205,6 @@ fn wire(
 
 struct TestNode {
     identity: Arc<Identity>,
-    ip: Ipv4Addr,
     layer: Arc<SessionLayer>,
     netmap: watch::Sender<Arc<Netmap>>,
     _readers: Vec<JoinHandle<()>>,
@@ -253,14 +253,12 @@ async fn start_pair(plan_a: NodePlan, plan_b: NodePlan) -> Pair {
     Pair {
         a: TestNode {
             identity: a_identity,
-            ip: plan_a.ip,
             layer: a_layer,
             netmap: a_tx,
             _readers: vec![a_reader],
         },
         b: TestNode {
             identity: b_identity,
-            ip: plan_b.ip,
             layer: b_layer,
             netmap: b_tx,
             _readers: vec![b_reader],
@@ -272,7 +270,7 @@ async fn start_pair(plan_a: NodePlan, plan_b: NodePlan) -> Pair {
 #[derive(Debug)]
 struct FakeHost {
     layer: Arc<SessionLayer>,
-    ip: Ipv4Addr,
+    ip6: Ipv6Addr,
     netmap: watch::Sender<Arc<Netmap>>,
     published: Mutex<BTreeSet<(Proto, u16)>>,
 }
@@ -281,7 +279,10 @@ impl FakeHost {
     fn new(node: &TestNode) -> Arc<Self> {
         Arc::new(Self {
             layer: node.layer.clone(),
-            ip: node.ip,
+            ip6: node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &node.id(),
+            ),
             netmap: node.netmap.clone(),
             published: Mutex::new(BTreeSet::new()),
         })
@@ -323,8 +324,8 @@ impl ServiceHost for FakeHost {
             .remove(&(proto, port));
     }
 
-    fn overlay_ip(&self) -> Option<Ipv4Addr> {
-        Some(self.ip)
+    fn overlay_ip6(&self) -> Option<Ipv6Addr> {
+        Some(self.ip6)
     }
 
     fn report_service_health(&self, _proto: Proto, _port: u16, _available: bool) {}
@@ -525,6 +526,13 @@ async fn expose_forwards_to_a_local_service_and_whois_names_the_peer() {
     assert_eq!(peer.key, pair.b.id());
     assert_eq!(peer.name.as_str(), "client");
     assert_eq!(peer.ip, Ipv4Addr::new(100, 64, 0, 2));
+    assert_eq!(
+        peer.ip6,
+        node_ip6(
+            &NetworkId::parse(NETWORK_ID).expect("network id"),
+            &pair.b.id()
+        )
+    );
     assert_eq!(handle.port(), 80);
     assert_eq!(handle.local(), LocalTarget::Addr(local));
 }
@@ -587,7 +595,7 @@ async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
 /// The TLVs of one header as (type, text) pairs.
 fn header_tlvs(header: &[u8]) -> Vec<(u8, String)> {
     let mut tlvs = Vec::new();
-    let mut at = 28;
+    let mut at = 52;
     while at + 3 <= header.len() {
         let kind = header[at];
         let size = u16::from_be_bytes([header[at + 1], header[at + 2]]) as usize;
@@ -665,13 +673,14 @@ async fn an_exposed_service_receives_the_proxy_header_before_the_first_byte() {
         .expect("header");
     assert_eq!(&header[..12], b"\r\n\r\n\x00\r\nQUIT\n");
     assert_eq!(header[12], 0x21);
-    assert_eq!(header[13], 0x11);
+    assert_eq!(header[13], 0x21);
     let length = u16::from_be_bytes([header[14], header[15]]) as usize;
     assert_eq!(header.len(), 16 + length);
-    assert_eq!(&header[16..20], &[100, 64, 0, 2]);
-    assert_eq!(&header[20..24], &[100, 64, 0, 1]);
-    assert_eq!(&header[24..26], &[0, 0]);
-    assert_eq!(&header[26..28], &80u16.to_be_bytes());
+    let network = NetworkId::parse(NETWORK_ID).expect("network id");
+    assert_eq!(&header[16..32], &node_ip6(&network, &pair.b.id()).octets());
+    assert_eq!(&header[32..48], &node_ip6(&network, &pair.a.id()).octets());
+    assert_eq!(&header[48..50], &[0, 0]);
+    assert_eq!(&header[50..52], &80u16.to_be_bytes());
     assert_eq!(
         header_tlvs(&header),
         vec![
