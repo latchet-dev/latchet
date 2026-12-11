@@ -31,25 +31,6 @@ let ignoreSigpipeOnce: Void = {
     #endif
 }()
 
-/// Where a node keeps its key when the caller names no directory: the app's
-/// Application Support directory on Apple platforms, the XDG data directory
-/// (`$XDG_DATA_HOME/latchet`, else `~/.local/share/latchet`) elsewhere.
-func platformStateDirectory() throws -> URL {
-    #if canImport(Darwin)
-    let base = try FileManager.default.url(
-        for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
-    )
-    return base.appendingPathComponent("Latchet", isDirectory: true)
-    #else
-    let env = ProcessInfo.processInfo.environment
-    if let data = env["XDG_DATA_HOME"], !data.isEmpty {
-        return URL(fileURLWithPath: data).appendingPathComponent("latchet", isDirectory: true)
-    }
-    let home = env["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
-    return URL(fileURLWithPath: home).appendingPathComponent(".local/share/latchet", isDirectory: true)
-    #endif
-}
-
 extension NSLock {
     /// Runs `body` with the lock held.
     func locked<T>(_ body: () throws -> T) rethrows -> T {

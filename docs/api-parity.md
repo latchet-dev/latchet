@@ -59,11 +59,9 @@ in Rust and C, `join` in Python and Node.js, `JoinToken` in Go, `joinKey` in Kot
 
 **Where the key lives.** Pass a state directory to keep the node's key and
 identity across restarts, or choose ephemeral mode to keep the key in memory.
-The C ABI and the Rust, Python, Node.js, Go, and Kotlin SDKs refuse to start
-with `invalid_argument` when given neither or both. The Swift SDK also refuses
-both, and supplies a default state directory (`Application Support/Latchet` on
-Apple platforms, `$XDG_DATA_HOME/latchet` on Linux) when given neither before
-calling the C ABI.
+The C ABI and every SDK refuse to start with `invalid_argument` when given
+neither or both. The Swift SDK checks both cases itself, before calling the C
+ABI, with the same message and hint.
 
 **Shutdown.** The node runs its own shutdown. If the caller stops waiting (a
 cancelled future in Rust, Python or Node.js, a timeout in C), the shutdown
