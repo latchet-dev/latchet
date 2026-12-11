@@ -50,7 +50,7 @@ pub use rewrite::{
     PeerFuture, PeerRoute, RewriteConfig, RewriteConfigError, RewriteHost, RewriteTarget,
     RewriteTerminator, RoutedIcmpPath, RoutedProbeReply, UdpAssociation, MAX_TRACEROUTE_TTL,
 };
-pub use stack::{run, run_controlled, Event, Stack, StackUpdate};
+pub use stack::{lock_responder, run, run_controlled, Event, Stack, StackUpdate};
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
@@ -125,6 +125,7 @@ pub struct Config {
     pub host_mapping_ttl_ms: u64,
     pub(crate) overlay: Ipv4Addr,
     pub(crate) prefix_len: u8,
+    pub(crate) block: Option<block::LocalBlock>,
     /// Optional IPv6 overlay subnet (network address and prefix length) for
     /// dual-stack TUN termination.
     pub overlay_v6: Option<(Ipv6Addr, u8)>,
@@ -157,8 +158,26 @@ impl Config {
             host_mapping_ttl_ms: mapping::DEFAULT_MAPPING_TTL_MS,
             overlay,
             prefix_len,
+            block: None,
             overlay_v6: None,
         }
+    }
+
+    /// Creates a config for TUN mode on a local block with default limits.
+    ///
+    /// The stack covers the whole block, answers DNS on the block's DNS address
+    /// and maps names into the block's dynamic range; only the pinned addresses
+    /// and the adapter's own address count as nodes.
+    pub fn for_block(block: block::LocalBlock) -> Self {
+        let mut config = Self::new(block.network(), 16);
+        config.block = Some(block);
+        config.dns = Some(block.dns());
+        config
+    }
+
+    /// The local block this stack serves, when it was built for one.
+    pub fn block(&self) -> Option<block::LocalBlock> {
+        self.block
     }
 
     /// Configures an IPv6 overlay subnet alongside the IPv4 one.

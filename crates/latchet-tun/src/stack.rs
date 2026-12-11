@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -96,10 +96,30 @@ struct Connection {
 }
 
 /// The name answerer of one stack and the replies it queued.
+///
+/// The answerer is shared so the daemon can answer the same names on another
+/// socket (a listener the host's resolver can reach without the adapter) from
+/// the very same records and mapping table.
 struct DnsState {
     address: Ipv4Addr,
-    responder: Responder,
+    responder: Arc<Mutex<Responder>>,
     out: VecDeque<Vec<u8>>,
+}
+
+impl DnsState {
+    fn responder(&self) -> MutexGuard<'_, Responder> {
+        lock_responder(&self.responder)
+    }
+}
+
+/// Locks a shared answerer.
+///
+/// Every change under the lock replaces the records or the mapping in one step,
+/// so a panic elsewhere cannot leave it half updated and the poison is ignored.
+pub fn lock_responder(responder: &Mutex<Responder>) -> MutexGuard<'_, Responder> {
+    responder
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// One smoltcp UDP socket: it is bound to the remote overlay endpoint, so the
@@ -197,14 +217,17 @@ impl Stack {
             .collect();
 
         let dns = config.dns.map(|address| {
+            let range = config
+                .block
+                .map_or(crate::mapping::HOST_MAPPING_CIDR, |block| block.dynamic());
             let mapping = Arc::new(MappingTable::new(
-                crate::mapping::HOST_MAPPING_CIDR,
+                range,
                 config.max_host_mappings,
                 config.host_mapping_ttl_ms,
             ));
             DnsState {
                 address,
-                responder: Responder::new(address, mapping),
+                responder: Arc::new(Mutex::new(Responder::new(address, mapping))),
                 out: VecDeque::new(),
             }
         });
@@ -251,7 +274,13 @@ impl Stack {
     pub fn mapping(&self) -> Option<Arc<MappingTable>> {
         self.dns
             .as_ref()
-            .map(|state| Arc::clone(state.responder.mapping()))
+            .map(|state| Arc::clone(state.responder().mapping()))
+    }
+
+    /// The answerer of this stack, for answering the same names on another
+    /// socket. Lock it with [lock_responder].
+    pub fn responder(&self) -> Option<Arc<Mutex<Responder>>> {
+        self.dns.as_ref().map(|state| Arc::clone(&state.responder))
     }
 
     /// Replaces the names the answerer knows.
@@ -260,8 +289,8 @@ impl Stack {
     /// follows names, addresses and routes without the host having to re-resolve
     /// anything.
     pub fn set_dns_records(&mut self, records: Records) {
-        if let Some(state) = self.dns.as_mut() {
-            state.responder.set_records(records);
+        if let Some(state) = self.dns.as_ref() {
+            state.responder().set_records(records);
         }
     }
 
@@ -309,7 +338,7 @@ impl Stack {
             if dst == state.address && ip.next_header() == IpProtocol::Udp {
                 if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
                     if udp.dst_port() == dns::PORT {
-                        let reply = state.responder.answer(udp.payload(), now_ms);
+                        let reply = state.responder().answer(udp.payload(), now_ms);
                         if let Some(reply) = reply {
                             if state.out.len() < self.config.max_queued_packets {
                                 if let Some(packet) = udp_reply(dst, src, udp.src_port(), &reply) {
@@ -402,6 +431,11 @@ impl Stack {
     }
 
     fn in_overlay_v4(&self, address: Ipv4Addr) -> bool {
+        // On a local block only the pinned peer addresses and the adapter's own
+        // address stand for nodes; everything else in it is mapped or reserved.
+        if let Some(block) = self.config.block {
+            return block.pinned().contains(address) || address == block.self_addr();
+        }
         // Mapped addresses sit inside the overlay block but stand for routed
         // targets, so they are not peers.
         if latchet_proto::naming::is_mapped_range_address(address)
@@ -948,7 +982,7 @@ impl Stack {
         }
         self.drop_finished_udp();
         if let Some(state) = self.dns.as_ref() {
-            state.responder.mapping().sweep(now_ms);
+            state.responder().mapping().sweep(now_ms);
         }
     }
 }
@@ -2199,5 +2233,64 @@ mod tests {
         assert_eq!(pu_ip.src_addr(), peer_ip);
         assert_eq!(pu_ip.payload()[0], 1);
         assert_eq!(pu_ip.payload()[1], 4);
+    }
+
+    #[test]
+    fn a_second_socket_can_answer_with_the_stack_responder() {
+        let (block, pinned, map) = dns::block_fixture();
+        let config = Config::for_block(block);
+        assert_eq!(config.block(), Some(block));
+        let mut stack = Stack::new(config).expect("a stack");
+        assert_eq!(stack.dns_address(), Some(block.dns()));
+        stack.set_dns_records(Records::from_block(&map, block, &pinned));
+        let shared = stack.responder().expect("an answerer");
+        // A custom name bound through the other socket first.
+        let query = dns_query("api.example.com");
+        let elsewhere = lock_responder(&shared)
+            .answer(&query, 0)
+            .expect("an answer");
+        stack.ingest(&udp_packet(LOCAL_APP, block.dns(), 5353, &query), 0);
+        let mut out = Vec::new();
+        stack.poll(0, &mut |packet| out.push(packet.to_vec()));
+        assert_eq!(out.len(), 1);
+        let reply = &out[0];
+        assert_eq!(
+            &reply[IPV4_HEADER_LEN + 8..],
+            elsewhere.as_slice(),
+            "both sockets give the same mapped address"
+        );
+        let address = Ipv4Addr::new(
+            elsewhere[elsewhere.len() - 4],
+            elsewhere[elsewhere.len() - 3],
+            elsewhere[elsewhere.len() - 2],
+            elsewhere[elsewhere.len() - 1],
+        );
+        assert!(block.dynamic().contains(address));
+        assert_eq!(
+            stack
+                .mapping()
+                .expect("a table")
+                .lookup(address, 1)
+                .as_deref(),
+            Some("api.example.com")
+        );
+        // Records replaced through the stack are what the other socket sees.
+        stack.set_dns_records(Records::empty());
+        let reply = lock_responder(&shared)
+            .answer(&dns_query("db.latchet.internal"), 0)
+            .expect("an answer");
+        assert_eq!(reply[3] & 0x0f, 5, "no records: refused");
+    }
+
+    #[test]
+    fn on_a_block_only_pinned_addresses_and_the_adapter_are_nodes() {
+        let block = crate::block::LocalBlock::candidates()[2];
+        let stack = Stack::new(Config::for_block(block)).expect("a stack");
+        assert!(stack.in_overlay_v4(block.self_addr()));
+        assert!(stack.in_overlay_v4(Ipv4Addr::from(u32::from(block.pinned().network()) + 7)));
+        assert!(!stack.in_overlay_v4(block.dynamic().network()));
+        assert!(!stack.in_overlay_v4(block.dns()));
+        assert!(!stack.in_overlay_v4(block.relay_hop("relay")));
+        assert!(!stack.in_overlay_v4(Ipv4Addr::new(100, 64, 0, 5)));
     }
 }
