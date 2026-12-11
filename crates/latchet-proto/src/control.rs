@@ -912,6 +912,45 @@ pub struct RegisterResult {
     pub network: NetworkInfo,
     /// UNIX seconds when this node expires, or null.
     pub expires_at: Option<u64>,
+    /// A line for the person running the node, such as a version that will stop
+    /// being supported. Absent when the server has nothing to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// The control endpoints (`host:port`) a node should keep for reconnecting,
+    /// in the order to try them. Absent when the server does not change them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_endpoints: Option<Vec<String>>,
+}
+
+impl RegisterResult {
+    /// The control endpoints the server asks the node to keep.
+    ///
+    /// `None` when the server sent none, or when the list is empty, longer than
+    /// the endpoints a join key can carry, or holds an entry that is not a valid
+    /// `host:port`: a list the node cannot trust whole is not used in part.
+    pub fn control_endpoint_list(&self) -> Option<Vec<crate::identity::ControlEndpoint>> {
+        let list = self.control_endpoints.as_ref()?;
+        if list.is_empty() || list.len() > crate::limits::MAX_JOIN_TOKEN_ENDPOINTS + 1 {
+            return None;
+        }
+        list.iter()
+            .map(|text| crate::identity::ControlEndpoint::parse(text).ok())
+            .collect()
+    }
+
+    /// The notice, when it may be shown.
+    ///
+    /// A notice over [`crate::limits::MAX_NOTICE_LEN`] bytes, or with a control
+    /// character in it (a line break, an escape sequence), is dropped whole: a
+    /// terminal interprets what the server controls, and a cut or cleaned-up
+    /// text would still say something the server did not write.
+    pub fn display_notice(&self) -> Option<String> {
+        let text = self.notice.as_deref()?.trim();
+        let allowed = !text.is_empty()
+            && text.len() <= crate::limits::MAX_NOTICE_LEN
+            && !text.chars().any(char::is_control);
+        allowed.then(|| text.to_owned())
+    }
 }
 
 /// Parameters of the set_endpoints method.
@@ -2194,5 +2233,76 @@ mod tests {
             Request::empty(5, Method::Pause).unwrap().encode().unwrap(),
             br#"{"id":5,"method":"pause","params":{}}"#.to_vec()
         );
+    }
+
+    fn register_result(extra: &str) -> RegisterResult {
+        let text = format!(
+            r#"{{"name":"api","ip":"100.64.0.5","tags":[],"network":{{"id":"u7Ql2mYb9Xe4Tz1pRc3aBw","suffix":"latchet.internal","range":"10.235.0.0/24"}},"expires_at":null{extra}}}"#
+        );
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn a_register_result_without_a_notice_reads_and_writes_as_before() {
+        let result = register_result("");
+        assert_eq!(result.notice, None);
+        assert_eq!(result.display_notice(), None);
+        assert!(!serde_json::to_string(&result).unwrap().contains("notice"));
+        // An older server's unknown members are ignored: results are lenient.
+        assert_eq!(register_result(r#","future":1"#).notice, None);
+    }
+
+    #[test]
+    fn a_notice_that_breaks_the_rules_is_dropped_whole() {
+        let plain = register_result(r#","notice":"Version 0.1 stops working on 2027-06-01.""#);
+        assert_eq!(
+            plain.display_notice().as_deref(),
+            Some("Version 0.1 stops working on 2027-06-01.")
+        );
+        for hostile in [
+            r#"\u001b[2Jupdate"#,
+            r#"update\r\nnow"#,
+            r#"bell\u0007"#,
+            r#"tab\there"#,
+            r#"   "#,
+            "",
+        ] {
+            let result = register_result(&format!(r#","notice":"{hostile}""#));
+            assert_eq!(result.display_notice(), None, "{hostile:?}");
+        }
+        let limit = crate::limits::MAX_NOTICE_LEN;
+        let at_limit = register_result(&format!(r#","notice":"{}""#, "é".repeat(limit / 2)));
+        assert_eq!(
+            at_limit.display_notice().map(|text| text.len()),
+            Some(limit)
+        );
+        let over = register_result(&format!(r#","notice":"{}""#, "a".repeat(limit + 1)));
+        assert_eq!(over.display_notice(), None);
+    }
+
+    #[test]
+    fn a_control_endpoint_list_is_used_whole_or_not_at_all() {
+        let list = |text: &str| register_result(&format!(r#","control_endpoints":{text}"#));
+        let ok = list(r#"["a.example:7300","198.51.100.7:7300"]"#)
+            .control_endpoint_list()
+            .unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].to_string(), "a.example:7300");
+        assert_eq!(register_result("").control_endpoint_list(), None);
+        assert_eq!(list("[]").control_endpoint_list(), None);
+        assert_eq!(
+            list(r#"["a.example:7300","nope"]"#).control_endpoint_list(),
+            None
+        );
+        let many = format!(
+            "[{}]",
+            [r#""a.example:7300""#; crate::limits::MAX_JOIN_TOKEN_ENDPOINTS + 2].join(",")
+        );
+        assert_eq!(list(&many).control_endpoint_list(), None);
+        let most = format!(
+            "[{}]",
+            [r#""a.example:7300""#; crate::limits::MAX_JOIN_TOKEN_ENDPOINTS + 1].join(",")
+        );
+        assert!(list(&most).control_endpoint_list().is_some());
     }
 }

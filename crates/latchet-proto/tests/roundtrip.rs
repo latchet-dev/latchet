@@ -630,6 +630,8 @@ proptest! {
                 range: latchet_proto::ip::Ipv4Cidr::parse("10.235.0.0/24").unwrap(),
             },
             expires_at: None,
+            notice: None,
+            control_endpoints: None,
         };
         let bytes = serde_json::to_vec(&result).unwrap();
         prop_assert_eq!(serde_json::from_slice::<RegisterResult>(&bytes).unwrap(), result);

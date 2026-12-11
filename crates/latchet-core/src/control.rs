@@ -2494,6 +2494,8 @@ mod tests {
                             range: "100.64.0.0/24".parse().expect("range"),
                         },
                         expires_at: None,
+                        notice: None,
+                        control_endpoints: None,
                     };
                     respond(
                         &mut write_half,

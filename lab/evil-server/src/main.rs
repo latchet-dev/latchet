@@ -519,6 +519,8 @@ impl MultihopHub {
                     .map_err(|_| "overlay range".to_owned())?,
             },
             expires_at: None,
+            notice: None,
+            control_endpoints: None,
         })
     }
 
@@ -905,6 +907,8 @@ async fn connection(
                             .map_err(|_| "overlay range".to_owned())?,
                     },
                     expires_at: None,
+                    notice: None,
+                    control_endpoints: None,
                 };
                 let response = Response::ok_with(id, &result).map_err(|error| error.to_string())?;
                 write_response(&mut write_half, response).await?;

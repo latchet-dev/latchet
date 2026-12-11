@@ -111,6 +111,8 @@ impl Handler for TestHandler {
                 range: "100.64.0.0/24".parse().unwrap(),
             },
             expires_at: None,
+            notice: None,
+            control_endpoints: None,
         })
     }
 

@@ -5431,6 +5431,8 @@ fn register_result(state: &ServerState, index: usize) -> Result<RegisterResult, 
             range,
         },
         expires_at: node.expires_at,
+        notice: None,
+        control_endpoints: None,
     })
 }
 

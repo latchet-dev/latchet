@@ -182,6 +182,17 @@ Result:
 | `tags` | array of string | Granted tags, sorted and unique |
 | `network` | object | `{"id": <22 base64url chars>, "suffix": <string>, "range": <string>}`, all required; `range` is the IPv4 range the server allocates overlay addresses from, in CIDR form with no host bits (`"10.235.0.0/24"`). It is informational: a node shows it and routes nothing by it |
 | `expires_at` | integer or null | UNIX seconds of node expiry, or null |
+| `notice` | string | Optional. One line for the person who runs the node, for example that the node's protocol version will stop being supported. A node shows it in `latchet status` (the `notice` member of `--json`). At most 512 bytes of printable characters: a notice that is longer, or contains a control character (a line break, an escape sequence), is dropped whole and shown as nothing. A self-hosted server leaves it out |
+| `control_endpoints` | array of string | Optional. The control endpoints (`host:port`, validated like `u` in [Identity and credentials](identity.md) section 6.1) the node keeps for reconnecting, in the order to try them. `1..5` entries; a list that is empty, too long or has an invalid entry is ignored whole |
+
+Both optional members are ordinary result members: a node that does not know
+them ignores them, and a server that does not send them changes nothing.
+
+A node keeps the control endpoints in its state file, the one that answered
+last first, and tries them in that order when it reconnects. A `control_endpoints`
+list replaces the saved list; the endpoint that just answered stays first when the
+new list contains it. A node that has no list yet (a state file written before
+the list existed) reads its single saved endpoint as a list of one.
 
 Behaviour:
 
