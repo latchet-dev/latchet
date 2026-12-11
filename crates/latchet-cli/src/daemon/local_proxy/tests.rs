@@ -121,9 +121,9 @@ fn private_names_are_private() {
 }
 
 #[test]
-fn private_addresses_are_private() {
+fn routed_addresses_are_private() {
     let map = map();
-    for host in ["100.64.0.2", "100.64.0.3", "10.8.1.2", "192.0.2.7"] {
+    for host in ["10.8.1.2", "192.0.2.7"] {
         assert!(is_private(&map, host), "{host} is private");
     }
 }
@@ -158,12 +158,14 @@ fn everything_else_is_public() {
         "db:80",
         "",
         "100.64.0.2.evil.example",
-        // the shared range outside the peers: other overlay tools and carrier
-        // grade NAT live there, and this node's own address
+        // the shared range: a node's address is never a way in, and other
+        // overlay tools and carrier grade NAT live there
+        "100.64.0.1",
+        "100.64.0.2",
+        "100.64.0.3",
         "100.64.0.9",
         "100.100.100.200",
         "100.127.255.1",
-        "100.64.0.1",
     ] {
         assert!(!is_private(&map, host), "{host} is not private");
     }
@@ -171,12 +173,12 @@ fn everything_else_is_public() {
 }
 
 #[test]
-fn a_map_without_routes_or_names_names_only_nodes_and_their_addresses() {
+fn a_map_without_routes_or_names_names_only_nodes() {
     let mut map = map();
     map.self_node.routes_out = None;
     map.names = None;
     assert!(is_private(&map, "db"));
-    assert!(is_private(&map, "100.64.0.3"));
+    assert!(!is_private(&map, "100.64.0.3"));
     assert!(!is_private(&map, "100.80.1.1"));
     assert!(!is_private(&map, "x.corp.example"));
     assert!(!is_private(&map, "10.8.1.2"));
@@ -192,36 +194,7 @@ fn the_names_are_sorted_and_the_exit_route_is_left_out() {
         ["db", "git.example.org", "intranet.example", "me", "wiki"]
     );
     assert_eq!(names.wildcards, ["apps.example.org", "corp.example"]);
-    assert_eq!(
-        names.cidrs,
-        [
-            "10.8.0.0/16",
-            "100.64.0.2/32",
-            "100.64.0.3/32",
-            "192.0.2.7/32"
-        ]
-    );
-}
-
-/// A network with its own range (here 10.235.0.0/24) lists its peers and not
-/// the product's default range, which the node cannot know the network uses.
-#[test]
-fn the_networks_list_the_peers_of_a_custom_range_and_no_default_range() {
-    let mut map = map();
-    map.self_node.routes_out = None;
-    map.self_node.ip = Ipv4Addr::new(10, 235, 0, 1);
-    map.peers = vec![peer("db", 2), peer("wiki", 3)];
-    for peer in &mut map.peers {
-        let last = peer.ip.octets()[3];
-        peer.ip = Ipv4Addr::new(10, 235, 0, last);
-    }
-    let names = PrivateNames::from_netmap(&map);
-    assert_eq!(names.cidrs, ["10.235.0.2/32", "10.235.0.3/32"]);
-    assert!(is_private(&map, "10.235.0.2"));
-    assert!(!is_private(&map, "10.235.0.9"));
-    assert!(!is_private(&map, "100.64.0.2"));
-    let rules = render("/latchet/rules/clash.yaml", &names, local()).expect("rules");
-    assert!(!rules.contains("100.64.0.0/10"), "{rules}");
+    assert_eq!(names.cidrs, ["10.8.0.0/16", "192.0.2.7/32"]);
 }
 
 fn doc(path: &str) -> String {
@@ -246,7 +219,7 @@ fn every_listed_endpoint_renders_and_an_unknown_path_does_not() {
 fn the_clash_rule_set_is_a_classical_payload() {
     assert_eq!(
         doc("/latchet/rules/clash.yaml"),
-        "payload:\n  - \"DOMAIN-SUFFIX,acme.latchet\"\n  - \"DOMAIN,db\"\n  - \"DOMAIN,git.example.org\"\n  - \"DOMAIN,intranet.example\"\n  - \"DOMAIN,me\"\n  - \"DOMAIN,wiki\"\n  - \"DOMAIN-WILDCARD,*.apps.example.org\"\n  - \"DOMAIN-WILDCARD,*.corp.example\"\n  - \"IP-CIDR,10.8.0.0/16,no-resolve\"\n  - \"IP-CIDR,100.64.0.2/32,no-resolve\"\n  - \"IP-CIDR,100.64.0.3/32,no-resolve\"\n  - \"IP-CIDR,192.0.2.7/32,no-resolve\"\n"
+        "payload:\n  - \"DOMAIN-SUFFIX,acme.latchet\"\n  - \"DOMAIN,db\"\n  - \"DOMAIN,git.example.org\"\n  - \"DOMAIN,intranet.example\"\n  - \"DOMAIN,me\"\n  - \"DOMAIN,wiki\"\n  - \"DOMAIN-WILDCARD,*.apps.example.org\"\n  - \"DOMAIN-WILDCARD,*.corp.example\"\n  - \"IP-CIDR,10.8.0.0/16,no-resolve\"\n  - \"IP-CIDR,192.0.2.7/32,no-resolve\"\n"
     );
     let empty = render(
         "/latchet/rules/clash.yaml",
@@ -295,12 +268,7 @@ fn the_sing_box_rule_set_keeps_names_and_networks_in_separate_rules() {
     );
     assert_eq!(
         rules[1]["ip_cidr"],
-        serde_json::json!([
-            "10.8.0.0/16",
-            "100.64.0.2/32",
-            "100.64.0.3/32",
-            "192.0.2.7/32"
-        ])
+        serde_json::json!(["10.8.0.0/16", "192.0.2.7/32"])
     );
     // the regular expressions match what a wildcard matches
     assert!(rules[0].get("ip_cidr").is_none());
@@ -310,7 +278,7 @@ fn the_sing_box_rule_set_keeps_names_and_networks_in_separate_rules() {
 fn the_surge_list_and_the_plain_list() {
     assert_eq!(
         doc("/latchet/rules/surge.list"),
-        "DOMAIN-SUFFIX,acme.latchet\nDOMAIN,db\nDOMAIN,git.example.org\nDOMAIN,intranet.example\nDOMAIN,me\nDOMAIN,wiki\nDOMAIN-WILDCARD,*.apps.example.org\nDOMAIN-WILDCARD,*.corp.example\nIP-CIDR,10.8.0.0/16,no-resolve\nIP-CIDR,100.64.0.2/32,no-resolve\nIP-CIDR,100.64.0.3/32,no-resolve\nIP-CIDR,192.0.2.7/32,no-resolve\n"
+        "DOMAIN-SUFFIX,acme.latchet\nDOMAIN,db\nDOMAIN,git.example.org\nDOMAIN,intranet.example\nDOMAIN,me\nDOMAIN,wiki\nDOMAIN-WILDCARD,*.apps.example.org\nDOMAIN-WILDCARD,*.corp.example\nIP-CIDR,10.8.0.0/16,no-resolve\nIP-CIDR,192.0.2.7/32,no-resolve\n"
     );
     assert_eq!(
         doc("/latchet/rules/domains.txt"),
@@ -339,9 +307,7 @@ fn the_pac_sends_private_names_to_the_proxy_and_the_rest_direct() {
         "var exact = [\"db\",\"git.example.org\",\"intranet.example\",\"me\",\"wiki\"];"
     ));
     assert!(pac.contains("var below = [\"apps.example.org\",\"corp.example\"];"));
-    assert!(pac.contains(
-        "[\"10.8.0.0/255.255.0.0\",\"100.64.0.2/255.255.255.255\",\"100.64.0.3/255.255.255.255\",\"192.0.2.7/255.255.255.255\"]"
-    ));
+    assert!(pac.contains("[\"10.8.0.0/255.255.0.0\",\"192.0.2.7/255.255.255.255\"]"));
     assert!(pac.contains("return \"DIRECT\";"));
     assert!(pac.contains("function FindProxyForURL(url, host)"));
     // no unfilled placeholder is left behind
