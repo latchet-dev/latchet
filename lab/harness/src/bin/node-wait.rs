@@ -274,7 +274,7 @@ async fn main() -> ExitCode {
                 json!({
                     "name": peer.peer.name.as_str(),
                     "key": peer.peer.key.short(),
-                    "ip": peer.peer.ip.to_string(),
+                    "ip6": peer.peer.ip6.to_string(),
                     "online": peer.online,
                     "paused": peer.paused,
                     "path": peer.path.as_ref().map(|path| path.kind.to_string()),

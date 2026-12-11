@@ -6,8 +6,8 @@ data class Peer(
     val key: String = "",
     val name: String = "",
     val tags: List<String> = emptyList(),
-    /** The overlay address. */
-    val ip: String = "",
+    /** The network address (IPv6). */
+    val ip6: String = "",
 ) {
     internal companion object {
         fun parse(json: ByteArray?): Peer {
@@ -19,7 +19,7 @@ data class Peer(
             key = obj["key"].asText(),
             name = obj["name"].asText(),
             tags = obj["tags"].asList().map { it.asText() },
-            ip = obj["ip"].asText(),
+            ip6 = obj["ip6"].asText(),
         )
     }
 }
@@ -67,8 +67,8 @@ data class Status(
     val nodeId: String,
     /** The name the network assigned, once registered. */
     val name: String,
-    /** The overlay address assigned to this node. */
-    val ip: String,
+    /** This node's network address (IPv6); empty before registration. */
+    val ip6: String,
     val network: Network?,
     val mapVersion: Long,
     val peers: List<PeerStatus>,
@@ -88,7 +88,7 @@ data class Status(
                 state = obj["state"].asText(),
                 nodeId = obj["node_id"].asText(),
                 name = obj["name"].asText(),
-                ip = obj["ip"].asText(),
+                ip6 = obj["ip6"].asText(),
                 network = network,
                 mapVersion = obj["map_version"].asLong(),
                 peers = obj["peers"].asList().map {

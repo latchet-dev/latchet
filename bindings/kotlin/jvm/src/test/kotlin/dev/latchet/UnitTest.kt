@@ -44,12 +44,12 @@ class UnitTest {
 
     @Test
     fun peerAndStatusParse() {
-        val peer = Peer.parse("""{"key":"k","name":"n","tags":["t"],"ip":"10.0.0.2"}""".toByteArray())
-        assertEquals(Peer("k", "n", listOf("t"), "10.0.0.2"), peer)
+        val peer = Peer.parse("""{"key":"k","name":"n","tags":["t"],"ip6":"fd81:a0f3:8d5a::2"}""".toByteArray())
+        assertEquals(Peer("k", "n", listOf("t"), "fd81:a0f3:8d5a::2"), peer)
         assertEquals(Peer(), Peer.parse(null))
         val status = Status.parse(
-            """{"state":"reconnecting","node_id":"id","name":"me","ip":"10.0.0.1","network":{"id":"n1","suffix":"lab"},
-               "map_version":3,"peers":[{"key":"p","name":"q","tags":[],"ip":"10.0.0.3","online":true,"path":"relay","rtt_ms":12},{"key":"p2","name":"r","tags":[],"ip":"10.0.0.4","online":false,"paused":true,"path":null,"rtt_ms":null}],
+            """{"state":"reconnecting","node_id":"id","name":"me","ip6":"fd81:a0f3:8d5a::1","network":{"id":"n1","suffix":"lab"},
+               "map_version":3,"peers":[{"key":"p","name":"q","tags":[],"ip6":"fd81:a0f3:8d5a::3","online":true,"path":"relay","rtt_ms":12},{"key":"p2","name":"r","tags":[],"ip6":"fd81:a0f3:8d5a::4","online":false,"paused":true,"path":null,"rtt_ms":null}],
                "stats":{"udp_send_dropped":2},"attempt":4,"delay_ms":500,"code":"network"}""".toByteArray(),
         )
         assertEquals("reconnecting", status.state)

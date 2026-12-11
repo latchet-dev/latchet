@@ -109,7 +109,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```swift
-let status = try await node.status()   // state, node id, name, ip, peers with path and rtt
+let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
 Latchet.version
