@@ -92,6 +92,7 @@ async fn a_command_from_another_release_gets_a_clear_error() {
     let (_shutdown, serve) = start_server(directory.path()).await;
     for request in [
         json!({ "v": LOCAL_PROTOCOL_VERSION + 1, "id": 1, "method": "down", "params": {} }),
+        json!({ "v": 1, "id": 1, "method": "status", "params": {} }),
         json!({ "id": 1, "method": "down", "params": {} }),
     ] {
         let error = send_raw(directory.path(), &request)

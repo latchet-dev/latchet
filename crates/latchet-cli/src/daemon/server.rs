@@ -188,9 +188,9 @@ mod tests {
         let handler = Arc::new(Counting(AtomicUsize::new(0)));
         for body in [
             // A newer command, with a member this daemon does not know.
-            br#"{"v":2,"id":5,"method":"status","params":{},"deadline_ms":100}"#.as_slice(),
+            br#"{"v":3,"id":5,"method":"status","params":{},"deadline_ms":100}"#.as_slice(),
             // A newer command whose request this daemon could read.
-            br#"{"v":2,"id":5,"method":"down","params":{}}"#.as_slice(),
+            br#"{"v":3,"id":5,"method":"down","params":{}}"#.as_slice(),
             // A command from before the version was stated.
             br#"{"id":5,"method":"down","params":{}}"#.as_slice(),
         ] {
@@ -224,7 +224,7 @@ mod tests {
 
         // A frame that states this version but is not a request is still an
         // invalid request, not a version problem.
-        let response = respond(handler.clone(), br#"{"v":1,"nonsense":true}"#).await;
+        let response = respond(handler.clone(), br#"{"v":2,"nonsense":true}"#).await;
         assert_eq!(
             response.error.expect("refused").code,
             ErrorCode::InvalidRequest

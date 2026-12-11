@@ -38,7 +38,7 @@ use crate::sys::socket;
 /// other side could misread. The two sides have to agree exactly: there is no
 /// negotiation, because both are the same program and the fix for a mismatch
 /// is to restart the daemon with the installed binary.
-pub const LOCAL_PROTOCOL_VERSION: u32 = 1;
+pub const LOCAL_PROTOCOL_VERSION: u32 = 2;
 
 /// Largest frame either side accepts. The daemon refuses a larger frame and
 /// closes the connection instead of allocating what the length claims.
@@ -240,7 +240,7 @@ pub fn version_mismatch(peer: &str, theirs: Option<u32>) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::VersionUnsupported,
         format!(
-            "{peer} speaks {theirs} of the local protocol; this latchet {} speaks version {LOCAL_PROTOCOL_VERSION}.",
+            "{peer} speaks {theirs} of the local protocol, and this latchet {} speaks version {LOCAL_PROTOCOL_VERSION}. The daemon and the command are from different releases.",
             env!("CARGO_PKG_VERSION")
         ),
     )
@@ -501,10 +501,10 @@ mod tests {
     /// and how to fix it.
     #[test]
     fn an_answer_in_another_version_is_reported_as_a_version_mismatch() {
-        let body = br#"{"v":2,"id":1,"result":{"new_shape":true},"extra":1}"#;
+        let body = br#"{"v":3,"id":1,"result":{"new_shape":true},"extra":1}"#;
         let error = decode_response(body).expect_err("another version must be refused");
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
-        assert!(error.message.contains("version 2"), "{}", error.message);
+        assert!(error.message.contains("version 3"), "{}", error.message);
         assert!(
             error
                 .message

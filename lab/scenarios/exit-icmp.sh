@@ -208,7 +208,7 @@ client_policy_explain() {
     client python3 - "$CLIENT_STATE/daemon.sock" "$src" "$dst" "$port" <<'PY' 2>/dev/null || true
 import json, socket, struct, sys
 sock_path, src, dst, port = sys.argv[1:5]
-req = json.dumps({"v": 1, "id": 1, "method": "policy_explain", "params": {"src": src, "dst": dst, "port": port}}).encode()
+req = json.dumps({"v": 2, "id": 1, "method": "policy_explain", "params": {"src": src, "dst": dst, "port": port}}).encode()
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.connect(sock_path)
 s.sendall(struct.pack("!I", len(req)) + req)
