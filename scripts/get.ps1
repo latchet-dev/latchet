@@ -408,9 +408,9 @@ function Write-LatchetResult {
         Write-LatchetParagraph "Upgraded Latchet from $oldVersion to $newVersion."
     }
     if ($networkName) {
-        Write-Output ('Connected to {0} as {1} ({2}).' -f $networkName, $Status.name, $Status.ip)
+        Write-Output ('Connected to {0} as {1}.' -f $networkName, $Status.name)
     } else {
-        Write-Output ('Connected as {0} ({1}).' -f $Status.name, $Status.ip)
+        Write-Output ('Connected as {0}.' -f $Status.name)
     }
     if (-not $registered -and $nodeName -and $nodeName -ne $Status.name) {
         Write-Output ('The name {0} was taken, so this node got {1}.' -f $nodeName, $Status.name)
@@ -578,7 +578,7 @@ switch ($Operation) {
             if ($LASTEXITCODE -eq 0) {
                 $status = $json | ConvertFrom-Json
                 if ($status.control.state -eq 'registered') {
-                    $result = @{ configured = $true; connected = $true; name = $status.name; ip = $status.ip } | ConvertTo-Json -Compress
+                    $result = @{ configured = $true; connected = $true; name = $status.name } | ConvertTo-Json -Compress
                     break
                 }
             }

@@ -193,9 +193,9 @@ function Layout($label, $expected, [scriptblock]$run) {
     Write-Output '--------------'
 }
 $registered = $false; $proxyHint = $false; $tunOn = $false; $networkName = ''; $nodeName = ''; $oldVersion = ''; $newVersion = '0.1.0'
-$status = [pscustomobject]@{ name = 'laptop'; ip = '100.64.0.7' }
+$status = [pscustomobject]@{ name = 'laptop' }
 Layout 'key install, system service' @(
-    'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '', 'The node starts at boot. To stop it:', '',
+    'Installed Latchet 0.1.0.', 'Connected as laptop.', '', 'The node starts at boot. To stop it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
     Write-LatchetResult $status
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
@@ -204,7 +204,7 @@ Layout 'key install, system service' @(
 $oldVersion = '0.1.0-rc.1'; $newVersion = '0.1.0-rc.2'
 $networkName = 'staging'; $nodeName = 'desk'; $proxyHint = $true
 Layout 'account login, name taken, local proxy' @(
-    'Upgraded Latchet from 0.1.0-rc.1 to 0.1.0-rc.2.', 'Connected to staging as laptop (100.64.0.7).', 'The name desk was taken, so this node got laptop.', '',
+    'Upgraded Latchet from 0.1.0-rc.1 to 0.1.0-rc.2.', 'Connected to staging as laptop.', 'The name desk was taken, so this node got laptop.', '',
     'In a PowerShell window opened as administrator, point it at the local proxy:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --env --state-dir "C:\Program Files\Latchet\state" | Invoke-Expression', '',
     'The node runs in the background. To stop it:', '',
@@ -215,7 +215,7 @@ Layout 'account login, name taken, local proxy' @(
 }
 $proxyHint = $false; $tunOn = $true; $networkName = ''; $nodeName = ''; $oldVersion = ''; $newVersion = '0.1.0'
 Layout 'TUN install' @(
-    'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '',
+    'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
     'Reach other nodes by name, for example:', '',
     '    ping NAME', '',
     'In a PowerShell window opened as administrator, publish a port so others can reach it:', '',
@@ -228,7 +228,7 @@ Layout 'TUN install' @(
 }
 $tunOn = $false; $proxyHint = $false; $Kind = 'server'
 Layout 'server install without TUN publishes a port' @(
-    'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '',
+    'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
     'In a PowerShell window opened as administrator, publish a port so others can reach it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" expose add PORT --state-dir "C:\Program Files\Latchet\state"') {
     Write-LatchetResult $status
@@ -236,7 +236,7 @@ Layout 'server install without TUN publishes a port' @(
 $Kind = ''
 $tunOn = $false; $proxyHint = $true; $User = $true; $oldVersion = ''; $newVersion = '0.1.0'
 Layout 'user install, local proxy needs no administrator window' @(
-    'Installed Latchet 0.1.0.', 'Connected as laptop (100.64.0.7).', '',
+    'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
     'Point this PowerShell at the local proxy:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --env --state-dir "C:\Program Files\Latchet\state" | Invoke-Expression') {
     Write-LatchetResult $status
@@ -246,7 +246,7 @@ $tunOn = $false
 $oldVersion = '0.1.0'; $newVersion = '0.1.0'
 $registered = $true; $networkName = ''; $proxyHint = $false
 Layout 'upgrade says nothing about the name' @(
-    'Latchet 0.1.0 is already installed.', 'Connected as laptop (100.64.0.7).', '',
+    'Latchet 0.1.0 is already installed.', 'Connected as laptop.', '',
     'The node starts at boot. To stop it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
     Write-LatchetResult $status

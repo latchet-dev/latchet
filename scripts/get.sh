@@ -745,9 +745,9 @@ else
     gap
 fi
 if [ -n "$network_name" ]; then
-    printf 'Connected to %s as %s (%s).\n' "$network_name" "$actual_name" "$(status_field ip)"
+    printf 'Connected to %s as %s.\n' "$network_name" "$actual_name"
 else
-    printf 'Connected as %s (%s).\n' "$actual_name" "$(status_field ip)"
+    printf 'Connected as %s.\n' "$actual_name"
 fi
 # The name asked for (--name, or the one chosen at sign-in) is what the person
 # expects to see; say so when the network gave another one.
