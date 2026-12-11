@@ -269,13 +269,35 @@ pub fn parse_name(text: &str) -> Result<String, NameError> {
     Ok(canonical.to_owned())
 }
 
-/// Checks a network suffix: a lower case DNS name with at least two labels and
-/// no wildcard.
+/// Checks a network suffix: a lower case DNS name without a wildcard that is
+/// either two or more labels, or one label that contains a hyphen or a digit.
+///
+/// Every ASCII top-level domain is letters only, so a single label with a
+/// hyphen or a digit can never be one, and a suffix like that cannot collide
+/// with a name on the public internet.
 pub fn parse_suffix(text: &str) -> Result<String, NameError> {
     if text.starts_with("*.") {
         return Err(NameError::Syntax);
     }
-    parse_name(text)
+    let canonical = match parse_name(text) {
+        Ok(canonical) => canonical,
+        Err(error) => {
+            let single = !text.contains('.');
+            return match HostPattern::parse(text) {
+                Ok(pattern) if single && is_safe_single_label(pattern.as_str()) => {
+                    Ok(pattern.as_str().to_owned())
+                }
+                _ => Err(error),
+            };
+        }
+    };
+    Ok(canonical)
+}
+
+fn is_safe_single_label(label: &str) -> bool {
+    label
+        .bytes()
+        .any(|byte| byte == b'-' || byte.is_ascii_digit())
 }
 
 /// Validates the list as the netmap carries it.
@@ -396,6 +418,13 @@ mod tests {
         assert!(parse_name(&long).is_err());
         assert!(parse_suffix("int.example.com").is_ok());
         assert!(parse_suffix("internal").is_err());
+        assert!(parse_suffix("com").is_err());
+        assert_eq!(parse_suffix("acme-net").unwrap(), "acme-net");
+        assert_eq!(parse_suffix("net1").unwrap(), "net1");
+        assert_eq!(parse_suffix("Acme-Net").unwrap(), "acme-net");
+        assert!(parse_suffix("-net").is_err());
+        assert!(parse_suffix("*.acme-net").is_err());
+        assert!(parse_suffix("acme_net").is_err());
         assert!(parse_suffix("*.example.com").is_err());
     }
 

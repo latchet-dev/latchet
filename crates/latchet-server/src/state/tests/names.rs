@@ -155,9 +155,12 @@ fn a_service_name_keeps_its_first_label_from_a_new_node() {
 }
 
 #[test]
-fn the_suffix_is_a_network_setting_with_two_labels() {
+fn the_suffix_is_a_network_setting_with_two_labels_or_one_that_no_domain_can_be() {
     let (directory, server, _) = split_server("names-suffix");
     assert!(server.set_suffix("internal").is_err());
+    server
+        .set_suffix("acme-net")
+        .expect("a single label with a hyphen");
     server.set_suffix("int.example.com").expect("set");
     let map = server.netmap_for(node_key(1)).expect("map");
     assert_eq!(map.network.suffix, "int.example.com");
