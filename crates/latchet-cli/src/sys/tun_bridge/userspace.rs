@@ -311,7 +311,7 @@ impl PeerNetwork for NodePeerNetwork {
             candidate.online
                 && match address {
                     IpAddr::V4(v4) => candidate.peer.ip == v4,
-                    IpAddr::V6(v6) => candidate.peer.ip6 == Some(v6),
+                    IpAddr::V6(v6) => candidate.peer.ip6 == v6,
                 }
         })?;
         let path = peer.path.as_ref()?;
@@ -335,7 +335,7 @@ impl PeerNetwork for NodePeerNetwork {
                 candidate.online
                     && match peer {
                         IpAddr::V4(v4) => candidate.peer.ip == v4,
-                        IpAddr::V6(v6) => candidate.peer.ip6 == Some(v6),
+                        IpAddr::V6(v6) => candidate.peer.ip6 == v6,
                     }
             })
             .map(|candidate| candidate.peer.key)?;

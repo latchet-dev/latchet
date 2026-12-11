@@ -20,6 +20,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::EndpointAddr;
+use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathInfo, PathKind, RelayId};
 use latchet_proto::path::{classify, DatagramClass};
 use latchet_proto::relay::RelayMessage;
@@ -2084,12 +2085,11 @@ impl PathLayer {
     fn collect_candidates(&self) -> (Vec<Endpoint>, Vec<EndpointAddr>, HashSet<Ipv6Addr>) {
         let port = self.udp.local_addr().map(|addr| addr.port()).unwrap_or(0);
         let v6_flags = crate::sys::ipv6_address_flags();
-        let overlay = self
-            .netmap
-            .read()
-            .expect("netmap")
-            .as_ref()
-            .map(|map| (map.self_node.ip, map.self_node.ip6));
+        let overlay = self.netmap.read().expect("netmap").as_ref().map(|map| {
+            map.self_node
+                .ip6
+                .unwrap_or_else(|| node_ip6(&map.network.id, &map.self_node.key))
+        });
         let host_ips: Vec<IpAddr> = if_addrs::get_if_addrs()
             .map(|interfaces| {
                 interfaces
@@ -2445,17 +2445,51 @@ fn udp_error(error: latchet_sys::UdpError) -> io::Error {
     }
 }
 
-/// True for this node's own overlay address (the TUN adapter's).
+/// True for an address a peer must never probe: the TUN adapter's own
+/// addresses.
 ///
-/// A probe sent to it by a peer would enter that peer's own adapter and travel
-/// the overlay as an application datagram instead of reaching the path socket,
-/// so it can never be a direct path and only shows up as a refused UDP stream.
-fn is_own_overlay(ip: IpAddr, overlay: Option<(Ipv4Addr, Option<Ipv6Addr>)>) -> bool {
-    match (ip, overlay) {
-        (IpAddr::V4(v4), Some((own, _))) => v4 == own,
-        (IpAddr::V6(v6), Some((_, Some(own)))) => v6 == own,
-        _ => false,
+/// A probe sent to one would enter that peer's own adapter and travel the
+/// overlay as an application datagram instead of reaching the path socket, so
+/// it can never be a direct path and only shows up as a refused UDP stream.
+/// The adapter's IPv4 address is the `.1.1` of whichever candidate block the
+/// node chose, and the choice is not in the network map, so all candidates'
+/// addresses are filtered, whether or not the map has arrived. Only these
+/// single addresses are filtered: a candidate block can be a real LAN.
+fn is_own_overlay(ip: IpAddr, own_ip6: Option<Ipv6Addr>) -> bool {
+    match ip {
+        IpAddr::V4(v4) => local_block_self_addrs().any(|own| own == v4),
+        IpAddr::V6(v6) => own_ip6 == Some(v6) || in_reserved_ipv6(v6),
     }
+}
+
+/// The adapter address inside each candidate block.
+fn local_block_self_addrs() -> impl Iterator<Item = Ipv4Addr> {
+    latchet_proto::naming::LOCAL_BLOCK_CANDIDATES
+        .iter()
+        .filter_map(|cidr| {
+            let base: Ipv4Addr = cidr.split('/').next()?.parse().ok()?;
+            let [a, b, ..] = base.octets();
+            let [c, d] = latchet_proto::naming::LOCAL_BLOCK_SELF_HOST;
+            Some(Ipv4Addr::new(a, b, c, d))
+        })
+}
+
+/// True when `ip` is inside the IPv6 prefix TUN mode keeps for itself.
+fn in_reserved_ipv6(ip: Ipv6Addr) -> bool {
+    let cidr = latchet_proto::naming::LOCAL_RESERVED_IPV6_CIDR;
+    let Some((base, len)) = cidr.split_once('/') else {
+        return false;
+    };
+    let (Ok(base), Ok(len)) = (base.parse::<Ipv6Addr>(), len.parse::<u32>()) else {
+        return false;
+    };
+    let len = len.min(128);
+    let mask = if len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - len)
+    };
+    u128::from(ip) & mask == u128::from(base) & mask
 }
 
 fn build_local_candidates(
@@ -2723,22 +2757,36 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn own_overlay_addresses_are_not_host_candidates() {
-        let own_v4: Ipv4Addr = "100.114.240.2".parse().unwrap();
-        let own_v6: std::net::Ipv6Addr = "fdaa:b2e9:7684:358e::1".parse().unwrap();
-        let overlay = Some((own_v4, Some(own_v6)));
-        let lan: IpAddr = "192.0.2.7".parse().unwrap();
-        let other_overlay: IpAddr = "100.114.240.3".parse().unwrap();
-        assert!(super::is_own_overlay(IpAddr::V4(own_v4), overlay));
-        assert!(super::is_own_overlay(IpAddr::V6(own_v6), overlay));
-        assert!(!super::is_own_overlay(lan, overlay));
-        assert!(!super::is_own_overlay(other_overlay, overlay));
-        // Without a map every address stays a candidate.
-        assert!(!super::is_own_overlay(IpAddr::V4(own_v4), None));
-        // A node without an IPv6 overlay address keeps its IPv6 hosts.
+    fn local_reserved_addresses_are_never_host_candidates() {
+        // Without a map, every block's adapter address and the reserved IPv6
+        // prefix are already filtered.
+        for own in ["100.127.1.1", "198.19.1.1", "198.18.1.1", "10.213.1.1"] {
+            let ip: IpAddr = own.parse().unwrap();
+            assert!(super::is_own_overlay(ip, None), "{own}");
+        }
+        for reserved in ["fd81:a0f3:8d5a::1", "fd81:a0f3:8d5a:ffff::7"] {
+            let ip: IpAddr = reserved.parse().unwrap();
+            assert!(super::is_own_overlay(ip, None), "{reserved}");
+        }
+        // The rest of a candidate block can be a real LAN.
+        for other in [
+            "10.213.4.4",
+            "10.213.1.2",
+            "100.127.1.2",
+            "198.19.0.1",
+            "192.0.2.7",
+            "fd81:a0f3:8d5b::1",
+            "fdaa:b2e9:7684:358e::1",
+        ] {
+            let ip: IpAddr = other.parse().unwrap();
+            assert!(!super::is_own_overlay(ip, None), "{other}");
+        }
+        // Once the map is there, the node's own overlay IPv6 address goes too.
+        let own6: std::net::Ipv6Addr = "fdaa:b2e9:7684:358e::1".parse().unwrap();
+        assert!(super::is_own_overlay(IpAddr::V6(own6), Some(own6)));
         assert!(!super::is_own_overlay(
-            IpAddr::V6(own_v6),
-            Some((own_v4, None))
+            "fdaa:b2e9:7684:358e::2".parse().unwrap(),
+            Some(own6)
         ));
     }
 
