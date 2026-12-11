@@ -19,7 +19,12 @@
  *     mapping range, and a connection to that address reaches the routed
  *     service through the router node;
  *   - malformed and oversized packets are refused without taking the interface
- *     down.
+ *     down;
+ *   - with a state directory (LATCHET_PACKET_STATE_DIR): the address seed is
+ *     random rather than taken from the public node key, and while the
+ *     interface is attached the configuration keeps the attached block even
+ *     after the device gains an address that overlaps it, without rewriting
+ *     node-config.json; after detach a new call chooses again.
  *
  * Usage: packet_abi SUFFIX PEER_NAME ROUTED_NAME [ROUTED_PORT [ROUTED_IP]]
  *   SUFFIX       network suffix, for example latchet.internal
@@ -30,7 +35,10 @@
  *   ROUTED_IP    an address a route covers, for example 10.20.0.6, or "-" to
  *                skip the address leg
  *
- * The join key is read from LATCHET_JOIN. The program prints one "NAME ok" or
+ * The join key is read from LATCHET_JOIN. Without LATCHET_PACKET_STATE_DIR the
+ * node is ephemeral. With it, the program needs to be root: it adds and removes
+ * a dummy interface named pktmove0 to play a phone that moved to a carrier
+ * network. The program prints one "NAME ok" or
  * "NAME FAIL: reason" line per check and exits 0 only when all checks passed.
  */
 #define _GNU_SOURCE
@@ -646,6 +654,33 @@ static int block_of(const char *json, int *first, int *second) {
     return 1;
 }
 
+/* Reads a small file into a new string, or returns NULL. */
+static char *read_file(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        return NULL;
+    }
+    char *text = calloc(1, 65536);
+    size_t got = text ? fread(text, 1, 65535, file) : 0;
+    fclose(file);
+    if (text && got == 0) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+/* The block and address of a fresh configuration, or 0 when the call failed. */
+static int current_block(int *first, int *second, char *address, size_t address_len) {
+    char *config = NULL;
+    if (latchet_packet_config_json(NODE, &config, NULL) != LATCHET_OK || config == NULL) {
+        return 0;
+    }
+    int ok = block_of(config, first, second) && json_field(config, "address", address, address_len);
+    latchet_string_free(config);
+    return ok;
+}
+
 /* Counts the entries of the routes array that contain `needle`. */
 static int routes_with_prefix(const char *json, const char *needle) {
     const char *start = strstr(json, "\"routes\":[");
@@ -689,7 +724,13 @@ int main(int argc, char **argv) {
     char *error = NULL;
     latchet_options options = {0};
     options.size = sizeof(options);
-    options.flags = LATCHET_FLAG_EPHEMERAL;
+    const char *state_dir = getenv("LATCHET_PACKET_STATE_DIR");
+    int stateful = state_dir != NULL && *state_dir != '\0';
+    if (stateful) {
+        options.state_dir = state_dir;
+    } else {
+        options.flags = LATCHET_FLAG_EPHEMERAL;
+    }
     options.name = "pkta";
     int32_t status = latchet_up(&options, &NODE, &error);
     if (status != LATCHET_OK) {
@@ -750,6 +791,47 @@ int main(int argc, char **argv) {
         /* The peer's address was chosen on this device, inside the block. */
         const uint8_t *octets = (const uint8_t *)&peer_address;
         report("dns-peer-in-block", octets[0] == block_first && octets[1] == block_second);
+    }
+
+    /*
+     * 1b. The phone moves to a carrier network: an address in 100.64.0.0/10
+     * appears on the device. The attached interface stays on its block, so
+     * the configuration the host reads now must describe that block and leave
+     * node-config.json alone; otherwise the host would route the block's
+     * traffic around the tunnel.
+     */
+    int moved = 0;
+    if (stateful) {
+        char config_path[512];
+        snprintf(config_path, sizeof(config_path), "%s/node-config.json", state_dir);
+        char *config_before = read_file(config_path);
+        moved = system("ip link add pktmove0 type dummy && ip addr add 100.80.3.9/32 dev pktmove0 && "
+                       "ip link set pktmove0 up") == 0;
+        report("move-to-carrier-network", moved);
+        int stable = 1;
+        for (int call = 0; call < 2; call++) {
+            int first = 0, second = 0;
+            char address[64] = "";
+            stable = stable && current_block(&first, &second, address, sizeof(address)) &&
+                     first == block_first && second == block_second && strcmp(address, address_text) == 0;
+        }
+        report("config-stable-while-attached", moved && stable);
+        char *config_after = read_file(config_path);
+        report("config-file-untouched", config_before != NULL && config_after != NULL &&
+                                            strcmp(config_before, config_after) == 0);
+
+        /* The seed must not be computable from the public node key. */
+        char seed[64] = "";
+        char node_id[80] = "";
+        char *status_json = NULL;
+        int have_seed = config_after != NULL &&
+                        json_field(config_after, "local_addr_seed", seed, sizeof(seed)) && strlen(seed) == 32;
+        int have_id = latchet_status_json(NODE, &status_json, NULL) == LATCHET_OK && status_json != NULL &&
+                      json_field(status_json, "node_id", node_id, sizeof(node_id)) && strlen(node_id) >= 32;
+        report("seed-not-node-key", have_seed && have_id && strncmp(seed, node_id, 32) != 0);
+        latchet_string_free(status_json);
+        free(config_before);
+        free(config_after);
     }
 
     /* 2. TCP handshake and byte round trip to the peer. */
@@ -919,6 +1001,18 @@ int main(int argc, char **argv) {
     /* Detaching again is a no-op that still reports success. */
     report("detach-repeat", latchet_packet_detach(IFACE, NULL) == LATCHET_OK);
     IFACE = 0;
+    if (stateful) {
+        /* Detached, the next configuration is a new choice off the carrier
+         * range; that is how a host moves the tunnel to another block. */
+        int first = 0, second = 0;
+        char address[64] = "";
+        int chosen = current_block(&first, &second, address, sizeof(address));
+        report("config-rechosen-after-detach",
+               moved && chosen && (first != block_first || second != block_second));
+        if (system("ip link del pktmove0") != 0) {
+            fprintf(stderr, "the dummy interface pktmove0 could not be removed\n");
+        }
+    }
     queue_close(&QUEUE);
     latchet_node_free(NODE);
     puts(failures == 0 ? "RESULT ok" : "RESULT FAIL");
