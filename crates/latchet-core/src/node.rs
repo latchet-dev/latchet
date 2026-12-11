@@ -2831,6 +2831,19 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
         result,
         &lock(&inner.join.endpoints),
     );
+    // Only the first registration of a new identity asks for a name, and a
+    // network that is not locked may hand out another one when it is taken.
+    if inner.initial_secret && read(&inner.registered).is_none() {
+        if let Some(requested) = &inner.requested_name {
+            if *requested != result.name {
+                warn!(
+                    requested = %requested,
+                    assigned = %result.name,
+                    "the control plane assigned a different node name than the one requested"
+                );
+            }
+        }
+    }
     state.lock_required = inner.session_admission.is_some();
     if let Err(error) = state::save(&inner.location, &state) {
         if state.lock_required {
