@@ -4,9 +4,10 @@
 //! suffix, for the custom names the map carries and for the reverse zone of the
 //! overlay to one reserved address that is routed into the virtual interface.
 //! The answerer answers four kinds of question: names of nodes in the network
-//! map, which get the node's overlay address; custom names and names that a
-//! route's target list covers, which get an address from the host mapping table
-//! (the connection to that address picks the target when it is made); and the
+//! map, which get the node's overlay address, or on a local block the local
+//! address pinned to the name; custom names and names that a route's target
+//! list covers, which get an address from the host mapping table (the
+//! connection to that address picks the target when it is made); and the
 //! reverse lookup of an overlay or mapped address. A name under the network
 //! suffix that nobody owns is answered with name error, so the system goes on to
 //! the next search domain instead of asking the public DNS. Every other question
@@ -31,7 +32,9 @@ use latchet_proto::names::{lookup_name, network_prefix, NameEntry};
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::{RouteOut, RouteTarget};
 
+use crate::block::LocalBlock;
 use crate::mapping::{self, MappingTable};
+use crate::pinned::PinnedNames;
 
 /// Largest DNS message the answerer accepts or produces.
 ///
@@ -338,8 +341,9 @@ fn format_error(message: &[u8]) -> Option<Vec<u8>> {
 pub struct Records {
     /// Network suffix, lower-cased.
     suffix: String,
-    /// Fully qualified node names and their IPv4 overlay addresses.
-    names: HashMap<String, Ipv4Addr>,
+    /// Fully qualified node names and their IPv4 addresses. A name without an
+    /// IPv4 address still exists: it answers AAAA, and A with no record.
+    names: HashMap<String, Option<Ipv4Addr>>,
     /// Fully qualified node names and their derived IPv6 overlay addresses.
     names_v6: HashMap<String, Ipv6Addr>,
     /// Host patterns of the routes this node may use.
@@ -355,6 +359,9 @@ pub struct Records {
     /// The IPv6 overlay /48 prefix whose reverse lookups and mapped AAAA records
     /// this answerer owns.
     overlay_v6: Option<[u8; 6]>,
+    /// The local block the IPv4 answers come from. When set, the whole block
+    /// is the owned reverse zone and replaces the overlay and mapped ranges.
+    block: Option<LocalBlock>,
 }
 
 /// The domains the system resolver has to send to the answerer.
@@ -427,6 +434,63 @@ impl Records {
         records
     }
 
+    /// Builds the records for TUN mode on a local block.
+    ///
+    /// A peer's name answers A with the address the pinned table holds for it,
+    /// and this node's own name answers with the adapter address. AAAA answers
+    /// with the node's IPv6 address from the map. Custom names and route host
+    /// names are answered from the mapping table as before. The reverse zone is
+    /// the whole block.
+    pub fn from_block(map: &Netmap, block: LocalBlock, pinned: &PinnedNames) -> Self {
+        let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
+        let mut records = Self::from_parts(&map.network.suffix, &[], routes);
+        if records.suffix.is_empty() {
+            return records;
+        }
+        records.block = Some(block);
+        records.overlay = Some(block.cidr());
+        records.custom = map.names.clone().unwrap_or_default();
+        let mut has_v6 = false;
+        let own = (map.self_node.name.as_str(), map.self_node.ip6, true);
+        let peers = map
+            .peers
+            .iter()
+            .map(|peer| (peer.name.as_str(), peer.ip6, false));
+        for (name, ip6, is_self) in std::iter::once(own).chain(peers) {
+            let fqdn = format!("{}.{}", name.to_ascii_lowercase(), records.suffix);
+            // Names are unique in a network; should a peer still carry this
+            // node's name, the node's own records win.
+            if mapping::normalize(&fqdn).is_none() || records.names.contains_key(&fqdn) {
+                continue;
+            }
+            let address = if is_self {
+                Some(block.self_addr())
+            } else {
+                pinned
+                    .address_of(&fqdn)
+                    .filter(|address| block.pinned().contains(*address))
+            };
+            if let Some(address) = address {
+                records.reverse.insert(address, fqdn.clone());
+            }
+            if let Some(ip6) = ip6 {
+                has_v6 = true;
+                records.names_v6.insert(fqdn.clone(), ip6);
+                records.reverse_v6.insert(ip6, fqdn.clone());
+            }
+            records.names.insert(fqdn, address);
+        }
+        if has_v6 {
+            records.overlay_v6 = Some(network_prefix(&map.network.id));
+        }
+        records
+    }
+
+    /// The local block these records answer from, when they were built for one.
+    pub fn block(&self) -> Option<LocalBlock> {
+        self.block
+    }
+
     /// Sets the overlay range whose reverse lookups are answered.
     pub fn with_overlay(mut self, overlay: Ipv4Cidr) -> Self {
         self.overlay = Some(overlay);
@@ -492,8 +556,11 @@ impl Records {
                 add(&mut domains, domain);
             }
         }
-        for domain in reverse_domains(mapping::MAPPED_RANGES_CIDR) {
-            add(&mut domains, domain);
+        // A local block already covers its mapped range.
+        if self.block.is_none() {
+            for domain in reverse_domains(mapping::MAPPED_RANGES_CIDR) {
+                add(&mut domains, domain);
+            }
         }
         if let Some(prefix) = self.overlay_v6 {
             add(&mut domains, reverse_domain_v6_48(prefix));
@@ -520,7 +587,7 @@ impl Records {
         for (name, address) in nodes {
             let fqdn = format!("{}.{suffix}", name.to_ascii_lowercase());
             if mapping::normalize(&fqdn).is_some() {
-                names.insert(fqdn, *address);
+                names.insert(fqdn, Some(*address));
             }
         }
         let mut hosts = Vec::new();
@@ -543,6 +610,7 @@ impl Records {
             reverse_v6: HashMap::new(),
             overlay: None,
             overlay_v6: None,
+            block: None,
         }
     }
 
@@ -583,6 +651,15 @@ impl Responder {
             mapping,
             placeholder: None,
         }
+    }
+
+    /// Builds a responder for TUN mode on a local block: it listens on the
+    /// block's DNS address and maps names into the block's dynamic range.
+    pub fn for_block(block: LocalBlock, capacity: usize, ttl_ms: u64) -> Self {
+        Self::new(
+            block.dns(),
+            Arc::new(MappingTable::new(block.dynamic(), capacity, ttl_ms)),
+        )
     }
 
     /// Builds a responder for a machine without a TUN device.
@@ -647,7 +724,7 @@ impl Responder {
             return self.answer_reverse_v6(&query, now_ms);
         }
         if let Some(address) = self.records.names.get(&query.name) {
-            if query.qtype == TYPE_A {
+            if let (TYPE_A, Some(address)) = (query.qtype, address) {
                 return encode(&query, RCODE_NOERROR, Answer::A(*address, TTL_SECS));
             }
             if query.qtype == TYPE_AAAA {
@@ -727,7 +804,10 @@ impl Responder {
             .records
             .overlay
             .is_some_and(|overlay| overlay.contains(address));
-        let owned_mapped = mapping::MAPPED_RANGES_CIDR.contains(address);
+        let owned_mapped = match self.records.block {
+            Some(_) => self.mapping.range().contains(address),
+            None => mapping::MAPPED_RANGES_CIDR.contains(address),
+        };
         if !owned_overlay && !owned_mapped {
             return encode(query, RCODE_REFUSED, Answer::None);
         }
@@ -940,6 +1020,93 @@ pub fn fixture_records() -> Records {
         .with_overlay_v6(network_prefix(&fixture_network))
         .with_node_v6("node", fixture_ip6);
     records
+}
+
+/// Answers one query against a responder on a local block, built for tests and
+/// fuzz targets.
+///
+/// The records hold this node, two peers with pinned addresses (one with an
+/// IPv6 address), an exact and a wildcard custom name and one route pattern, so
+/// the block-specific forward and reverse branches are reached too.
+pub fn answer_with_block_fixture(message: &[u8], now_ms: u64) -> Option<Vec<u8>> {
+    let (block, pinned, map) = block_fixture();
+    let mut responder = Responder::for_block(block, 8, 60_000);
+    responder.set_records(Records::from_block(&map, block, &pinned));
+    responder.answer(message, now_ms)
+}
+
+/// The block, pinned table and map [answer_with_block_fixture] uses.
+pub fn block_fixture() -> (LocalBlock, PinnedNames, Netmap) {
+    use latchet_proto::identity::{NetworkId, NodeId, NodeName};
+    use latchet_proto::names::NameTarget;
+    use latchet_proto::netmap::{Network, Peer, RelayTicket, SelfNode};
+    let block = LocalBlock::candidates()[1];
+    let network = NetworkId::from_bytes([7; 16]);
+    let key = |byte: u8| NodeId::from_bytes([byte; 32]);
+    let name = |text: &str| NodeName::parse(text).expect("the fixture name is valid");
+    let peer = |byte: u8, text: &str, ip6: bool| Peer {
+        key: key(byte),
+        name: name(text),
+        ip: Ipv4Addr::new(100, 64, 0, byte),
+        ip6: ip6.then(|| latchet_proto::names::node_ip6(&network, &key(byte))),
+        tags: Vec::new(),
+        online: true,
+        paused: false,
+        endpoints: Vec::new(),
+        home_relay: None,
+        services: Vec::new(),
+        allow_in: latchet_proto::policy::AllowList::empty(),
+        allow_out: latchet_proto::policy::AllowList::empty(),
+        lock: None,
+        offers: Default::default(),
+    };
+    let route: RouteOut = latchet_proto::json::from_slice(
+        br#"{
+            "name": "crm",
+            "via": "0000000000000000000000000000000000000000000000000000000000000002",
+            "targets": ["*.corp.internal"],
+            "ports": ["tcp:8080"]
+        }"#,
+    )
+    .expect("the fixture route is valid");
+    let map = Netmap {
+        version: 1,
+        network: Network {
+            id: network,
+            suffix: String::from("latchet.internal"),
+        },
+        self_node: SelfNode {
+            key: key(1),
+            name: name("me"),
+            ip: Ipv4Addr::new(100, 64, 0, 1),
+            ip6: Some(latchet_proto::names::node_ip6(&network, &key(1))),
+            tags: Vec::new(),
+            expires_at: None,
+            routes_out: Some(vec![route]),
+            routes_in: None,
+        },
+        peers: vec![peer(2, "db", true), peer(3, "web", false)],
+        relays: Vec::new(),
+        relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
+        endpoints: Vec::new(),
+        server_time: 0,
+        server_key_next: None,
+        lock_policy: None,
+        names: Some(vec![
+            NameEntry {
+                name: String::from("*.dev.example.com"),
+                targets: vec![NameTarget::Node { key: key(3) }],
+            },
+            NameEntry {
+                name: String::from("api.example.com"),
+                targets: vec![NameTarget::Node { key: key(2) }],
+            },
+        ]),
+        multihop_offers: None,
+    };
+    let mut pinned = PinnedNames::new(block, [3; 16]);
+    pinned.sync(["db.latchet.internal", "web.latchet.internal"]);
+    (block, pinned, map)
 }
 
 #[cfg(test)]
@@ -1564,6 +1731,164 @@ mod tests {
                 assert_eq!(rcode(&reply), RCODE_NXDOMAIN, "{name}");
                 assert_eq!(answer_count(&reply), 0, "{name}");
             }
+        }
+    }
+
+    fn block_responder() -> (Responder, LocalBlock, PinnedNames, Netmap) {
+        let (block, pinned, map) = block_fixture();
+        let mut responder = Responder::for_block(block, 8, 60_000);
+        responder.set_records(Records::from_block(&map, block, &pinned));
+        (responder, block, pinned, map)
+    }
+
+    fn answer_ptr(message: &[u8]) -> Option<String> {
+        if answer_count(message) != 1 {
+            return None;
+        }
+        // The answer follows the question; its data is the encoded name.
+        let question_end = {
+            let (_, next) = read_name(message, HEADER_LEN).ok()?;
+            next + 4
+        };
+        let data = question_end + 2 + 2 + 2 + 4 + 2;
+        let (name, _) = read_name(message, data).ok()?;
+        Some(name)
+    }
+
+    #[test]
+    fn a_node_name_answers_a_with_the_pinned_address_and_aaaa_with_ip6() {
+        let (responder, block, pinned, map) = block_responder();
+        assert_eq!(responder.address(), block.dns());
+        let db = pinned.address_of("db.latchet.internal").expect("pinned");
+        let reply = responder
+            .answer(&query(1, "DB.latchet.internal", TYPE_A), 0)
+            .expect("an answer");
+        assert_eq!(rcode(&reply), RCODE_NOERROR);
+        assert_eq!(answer_address(&reply), Some(db));
+        assert!(block.pinned().contains(db));
+        // The server-assigned address is never used.
+        assert_ne!(Some(map.peers[0].ip), answer_address(&reply));
+        let reply = responder
+            .answer(&query(2, "db.latchet.internal", TYPE_AAAA), 0)
+            .expect("an answer");
+        assert_eq!(answer_address_v6(&reply), map.peers[0].ip6);
+        // A peer without an IPv6 address exists but has no AAAA record.
+        let reply = responder
+            .answer(&query(3, "web.latchet.internal", TYPE_AAAA), 0)
+            .expect("an answer");
+        assert_eq!(rcode(&reply), RCODE_NOERROR);
+        assert_eq!(answer_count(&reply), 0);
+        // This node's own name is the adapter address.
+        let reply = responder
+            .answer(&query(4, "me.latchet.internal", TYPE_A), 0)
+            .expect("an answer");
+        assert_eq!(answer_address(&reply), Some(block.self_addr()));
+        // A peer the pinned table does not hold yet still exists, without an A
+        // record, instead of falling through to "no such name".
+        let mut map = map;
+        map.peers[1].name = latchet_proto::identity::NodeName::parse("new").expect("name");
+        let mut responder = Responder::for_block(block, 8, 60_000);
+        responder.set_records(Records::from_block(&map, block, &pinned));
+        let reply = responder
+            .answer(&query(5, "new.latchet.internal", TYPE_A), 0)
+            .expect("an answer");
+        assert_eq!(rcode(&reply), RCODE_NOERROR);
+        assert_eq!(answer_count(&reply), 0);
+        // A pinned name that left the map is not answered.
+        let reply = responder
+            .answer(&query(6, "web.latchet.internal", TYPE_A), 0)
+            .expect("an answer");
+        assert_eq!(rcode(&reply), RCODE_NXDOMAIN);
+    }
+
+    #[test]
+    fn an_exact_custom_name_still_answers_from_the_dynamic_table() {
+        let (responder, block, pinned, _) = block_responder();
+        assert_eq!(responder.mapping().range(), block.dynamic());
+        for name in ["api.example.com", "x.dev.example.com", "crm.corp.internal"] {
+            let reply = responder
+                .answer(&query(1, name, TYPE_A), 0)
+                .expect("an answer");
+            assert_eq!(rcode(&reply), RCODE_NOERROR, "{name}");
+            let address = answer_address(&reply).expect("an address");
+            assert!(block.dynamic().contains(address), "{name} {address}");
+            assert_eq!(pinned.name_of(address), None);
+            assert_eq!(
+                responder.mapping().lookup(address, 1).as_deref(),
+                Some(name)
+            );
+            // IPv6 is on in this network, so AAAA comes from the paired range.
+            let reply = responder
+                .answer(&query(2, name, TYPE_AAAA), 0)
+                .expect("an answer");
+            let v6 = answer_address_v6(&reply).expect("an ipv6 address");
+            assert!(mapping::is_host_mapping_v6(v6));
+        }
+    }
+
+    #[test]
+    fn the_reverse_zone_covers_the_whole_block_and_ptr_returns_full_names() {
+        let (responder, block, pinned, _) = block_responder();
+        let records = responder.records();
+        let [first, second, _, _] = block.network().octets();
+        let zone = format!("{second}.{first}.in-addr.arpa");
+        let domains = records.domains();
+        assert!(domains.route.contains(&zone), "{:?}", domains.route);
+        let v4_zones: Vec<&String> = domains
+            .route
+            .iter()
+            .filter(|domain| domain.ends_with(".in-addr.arpa"))
+            .collect();
+        assert_eq!(
+            v4_zones,
+            vec![&zone],
+            "one zone for the block and nothing else"
+        );
+        let ptr = |address: Ipv4Addr| {
+            let reply = responder
+                .answer(&query(9, &reverse_name(address), TYPE_PTR), 0)
+                .expect("an answer");
+            (rcode(&reply), answer_ptr(&reply))
+        };
+        let db = pinned.address_of("db.latchet.internal").expect("pinned");
+        assert_eq!(
+            ptr(db),
+            (RCODE_NOERROR, Some(String::from("db.latchet.internal")))
+        );
+        assert_eq!(
+            ptr(block.self_addr()),
+            (RCODE_NOERROR, Some(String::from("me.latchet.internal")))
+        );
+        let mapped = responder
+            .mapping()
+            .bind("api.example.com", 0)
+            .expect("an address");
+        assert_eq!(
+            ptr(mapped),
+            (RCODE_NOERROR, Some(String::from("api.example.com")))
+        );
+        // Any other address in the block does not exist; outside it, not ours.
+        let free = Ipv4Addr::from(u32::from(block.pinned().network()) + 9_999);
+        assert_eq!(pinned.name_of(free), None);
+        assert_eq!(ptr(free), (RCODE_NXDOMAIN, None));
+        assert_eq!(ptr(block.dns()), (RCODE_NXDOMAIN, None));
+        assert_eq!(ptr(Ipv4Addr::new(100, 64, 0, 2)), (RCODE_REFUSED, None));
+        assert_eq!(
+            ptr(latchet_proto::naming::DNS_OVERLAY_ADDR),
+            (RCODE_REFUSED, None)
+        );
+    }
+
+    #[test]
+    fn the_block_fixture_answers_within_the_message_limit() {
+        for (name, qtype) in [
+            ("db.latchet.internal", TYPE_A),
+            ("me.latchet.internal", TYPE_AAAA),
+            ("api.example.com", TYPE_A),
+            ("nobody.latchet.internal", TYPE_A),
+        ] {
+            let reply = answer_with_block_fixture(&query(1, name, qtype), 0).expect("an answer");
+            assert!(reply.len() <= MAX_MESSAGE);
         }
     }
 }
