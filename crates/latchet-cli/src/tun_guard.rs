@@ -28,6 +28,13 @@ use crate::tun_check::{
 
 pub use crate::tun_check::SharedChecks;
 
+/// How often the host is read again when nothing asked for it.
+///
+/// A route or policy rule that steals the block can appear at any time, not
+/// only when the network map changes. One round asks the kernel about a few
+/// dozen addresses, so once a minute keeps the cost negligible.
+const MONITOR_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The route targets last judged and the routes allowed.
 type TargetCache = (Vec<(Ipv4Addr, u8)>, Vec<(Ipv4Addr, u8)>);
 
@@ -251,7 +258,8 @@ impl TunGuard {
             .unwrap_or_default()
     }
 
-    /// Starts the task that re-reads the host after every request.
+    /// Starts the task that re-reads the host after every request, and once a
+    /// [MONITOR_PERIOD] without one.
     ///
     /// It checks that traffic to the block still enters the device, and
     /// whether something that appeared after the start now uses the block.
@@ -259,7 +267,10 @@ impl TunGuard {
         let guard = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                guard.wake.notified().await;
+                tokio::select! {
+                    _ = guard.wake.notified() => {}
+                    _ = tokio::time::sleep(MONITOR_PERIOD) => {}
+                }
                 let Some(map) = node.netmap() else {
                     continue;
                 };
