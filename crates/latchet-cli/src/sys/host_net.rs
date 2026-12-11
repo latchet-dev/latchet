@@ -735,7 +735,7 @@ Ständige Routen:
             .map(|subnet| subnet.device.as_str())
             .collect();
         assert_eq!(devices, ["10.20.1.50", "100.101.102.103"]);
-        assert_eq!(gateways, [Ipv4Addr::new(192, 168, 1, 1)]);
+        assert_eq!(gateways, [Ipv4Addr::new(10, 20, 1, 1)]);
         let listed: Vec<String> = routes
             .iter()
             .map(|route| {
@@ -780,13 +780,13 @@ Ständige Routen:
     10.20.120.0    255.255.255.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf   10.20.120.160    281\r
 ";
         let (interfaces, (routes, gateways)) = parse_route_print(&String::from_utf8_lossy(raw));
-        assert_eq!(gateways, [Ipv4Addr::new(192, 168, 120, 1)]);
+        assert_eq!(gateways, [Ipv4Addr::new(10, 20, 120, 1)]);
         assert_eq!(interfaces.len(), 1);
         assert_eq!(interfaces[0].device, "10.20.120.160");
         assert_eq!(routes.len(), 2);
         assert_eq!(
             routes[1].cidr,
-            Ipv4Cidr::new(Ipv4Addr::new(192, 168, 120, 0), 24)
+            Ipv4Cidr::new(Ipv4Addr::new(10, 20, 120, 0), 24)
         );
     }
 
