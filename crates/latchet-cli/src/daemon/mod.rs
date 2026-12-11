@@ -406,6 +406,15 @@ async fn run_session(
                 ));
             }
         };
+        if let JoinCredential::Token(full) = &credential {
+            // Only a first join is probed; see `probe_first_join`.
+            if matches!(latchet_core::state::load(&config.location), Ok(None)) {
+                if let Err(error) = crate::cli::probe_first_join(&full.endpoints()).await {
+                    stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                    return Err(error);
+                }
+            }
+        }
         config = config.with_join(credential);
     }
     if options.gateway {

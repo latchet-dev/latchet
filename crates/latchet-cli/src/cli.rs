@@ -804,6 +804,58 @@ fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
     Ok(())
 }
 
+/// How long the first-join probe waits for one control endpoint.
+const FIRST_JOIN_PROBE: Duration = Duration::from_secs(3);
+
+/// Opens one TCP connection to the control plane before a node's first join.
+///
+/// A network that blocks the control port otherwise leaves `latchet up` retrying
+/// without a word. The first endpoint that answers ends the probe, so a normal
+/// start adds one connection and no wait. A saved registration skips it: a node
+/// that restarts while the network is still coming up must keep retrying.
+pub(crate) async fn probe_first_join(
+    endpoints: &[latchet_proto::identity::ControlEndpoint],
+) -> Result<(), ErrorObject> {
+    for endpoint in endpoints {
+        if control_reachable_within(&endpoint.to_string(), FIRST_JOIN_PROBE).await {
+            return Ok(());
+        }
+    }
+    Err(unreachable_control_error(endpoints))
+}
+
+/// The error for a control plane that did not accept a connection.
+///
+/// The hint names ports only: the control ports come from the endpoints, and the
+/// relay port is named when the control port is the standard one, the only case
+/// where it is known.
+pub(crate) fn unreachable_control_error(
+    endpoints: &[latchet_proto::identity::ControlEndpoint],
+) -> ErrorObject {
+    let mut control: Vec<u16> = endpoints.iter().map(|endpoint| endpoint.port()).collect();
+    control.sort_unstable();
+    control.dedup();
+    let list = |ports: &[u16]| {
+        ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut allow = format!("TCP {}", list(&control));
+    if control.contains(&latchet_proto::naming::DEFAULT_CONTROL_PORT) {
+        let relay = latchet_proto::naming::DEFAULT_RELAY_PORT;
+        allow.push_str(&format!(", and UDP and TCP {relay}"));
+    }
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "This machine could not open a connection to the network's control plane.",
+    )
+    .with_hint(format!(
+        "Check the network connection. If this network is restricted (an office, a school, a hotel), it may be blocking Latchet's ports: allow outgoing {allow}."
+    ))
+}
+
 /// Starts the daemon and keeps it in the foreground.
 pub(crate) async fn start_up(
     args: UpArgs,
@@ -1956,6 +2008,10 @@ fn classify_start_failure(state: TokenState, used_token: bool, error: &ErrorObje
 /// checked with a direct dial: it would always fail and hide the proxy diagnosis
 /// that the doctor performs afterwards.
 async fn control_reachable(endpoint: &str) -> bool {
+    control_reachable_within(endpoint, DOCTOR_TCP_TIMEOUT).await
+}
+
+async fn control_reachable_within(endpoint: &str, limit: Duration) -> bool {
     let Some((host, port)) = split_endpoint(endpoint) else {
         return false;
     };
@@ -1967,16 +2023,11 @@ async fn control_reachable(endpoint: &str) -> bool {
         .flatten();
     match proxy {
         Some(proxy) if proxy.uses_proxy_for(&target) => matches!(
-            tokio::time::timeout(
-                DOCTOR_TCP_TIMEOUT,
-                proxy.connect(&target, DOCTOR_TCP_TIMEOUT)
-            )
-            .await,
+            tokio::time::timeout(limit, proxy.connect(&target, limit)).await,
             Ok(Ok(_))
         ),
         _ => matches!(
-            tokio::time::timeout(DOCTOR_TCP_TIMEOUT, tokio::net::TcpStream::connect(endpoint))
-                .await,
+            tokio::time::timeout(limit, tokio::net::TcpStream::connect(endpoint)).await,
             Ok(Ok(_))
         ),
     }
@@ -3282,6 +3333,56 @@ mod tests {
         assert!(Cli::try_parse_from(["latchet", "down", "--logout"]).is_err());
         let command = Cli::try_parse_from(["latchet", "down"]).expect("down");
         assert!(matches!(command.command, Command::Down));
+    }
+
+    #[test]
+    fn the_blocked_network_hint_names_ports_from_the_endpoints_and_no_addresses() {
+        let endpoint =
+            |text: &str| latchet_proto::identity::ControlEndpoint::parse(text).expect("endpoint");
+        let standard =
+            unreachable_control_error(&[endpoint("203.0.113.9:7300"), endpoint("a.example:7300")]);
+        assert_eq!(standard.code, ErrorCode::ControlUnavailable);
+        assert!(
+            standard.hint.contains("TCP 7300, and UDP and TCP 7301"),
+            "{}",
+            standard.hint
+        );
+        for text in [&standard.hint, &standard.message] {
+            assert!(
+                !text.contains("203.0.113.9") && !text.contains("a.example"),
+                "{text}"
+            );
+        }
+        let custom =
+            unreachable_control_error(&[endpoint("a.example:9443"), endpoint("b.example:9444")]);
+        assert!(custom.hint.contains("TCP 9443, 9444"), "{}", custom.hint);
+        assert!(!custom.hint.contains("7301"), "{}", custom.hint);
+    }
+
+    #[tokio::test]
+    async fn the_first_join_probe_passes_on_an_open_port_and_fails_on_a_closed_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let open = listener.local_addr().expect("address");
+        let closed = {
+            let free = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            free.local_addr().expect("address")
+        };
+        let endpoint = |address: std::net::SocketAddr| {
+            latchet_proto::identity::ControlEndpoint::parse(&address.to_string()).expect("endpoint")
+        };
+        assert!(probe_first_join(&[endpoint(open)]).await.is_ok());
+        // The second endpoint answers although the first does not.
+        assert!(probe_first_join(&[endpoint(closed), endpoint(open)])
+            .await
+            .is_ok());
+        let error = probe_first_join(&[endpoint(closed)])
+            .await
+            .expect_err("closed");
+        assert_eq!(error.code, ErrorCode::ControlUnavailable);
     }
 
     #[test]
