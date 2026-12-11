@@ -23,8 +23,16 @@ Rules:
 * TLS completes when a client offers no ALPN at all; the server then closes the
   connection without sending a frame, and a client whose server selected no
   ALPN closes it without sending a frame.
-* The ALPN names identify the framing, not the protocol version, so they stay
-  the same in every protocol version.
+* The ALPN of the control channel (`latchet-ctl/1`) identifies the framing, not
+  the protocol version, and stays the same in every protocol version: the
+  version is checked in `register` (section 2).
+* A later major version that changes the wire format of the peer session or of
+  the relay TCP fallback may offer a new ALPN name (`latchet/2`,
+  `latchet-relay/2`) next to the old one, so the two sides settle the format in
+  the TLS handshake. A node that only speaks version 1 keeps offering the
+  version 1 names and is served in version 1. The UDP relay has no ALPN: a
+  change to its format is a new message type number, and a relay drops the types
+  it does not know.
 
 ## 2. Version check
 
