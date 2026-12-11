@@ -43,6 +43,12 @@ pub const MAX_JOIN_TOKEN_PAYLOAD: usize = 2560;
 /// a small constant.
 pub const MAX_TRUSTED_SERVER_KEYS: usize = 4;
 
+/// Longest `notice` text of a register result, in bytes.
+///
+/// The notice is for a person to read in `latchet status`; a node cuts a longer
+/// one at a character boundary instead of refusing the registration.
+pub const MAX_NOTICE_LEN: usize = 512;
+
 /// Largest number of additional control endpoints one join key may carry.
 ///
 /// The token's own address `u` is not counted. Bounded so that a node's

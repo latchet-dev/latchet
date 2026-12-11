@@ -68,6 +68,8 @@ fn registration(name: &str, ip: &str) -> RegisterResult {
         tags: Vec::new(),
         network: network(),
         expires_at: None,
+        notice: None,
+        control_endpoints: None,
     }
 }
 
