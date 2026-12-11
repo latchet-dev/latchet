@@ -24,6 +24,7 @@ use std::sync::Arc;
 use latchet_proto::control::{NetworkInfo, RegisterResult};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NodeId, NodeName};
+use latchet_proto::limits::MAX_JOIN_TOKEN_ENDPOINTS;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -104,7 +105,6 @@ impl fmt::Display for StateLocation {
 /// the join key is never stored, so a copy of the directory is not a
 /// credential.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeState {
     /// Schema version; a file written by another version is rejected.
     pub version: u32,
@@ -112,8 +112,14 @@ pub struct NodeState {
     pub node_id: NodeId,
     /// The node name the server assigned.
     pub name: NodeName,
-    /// The control endpoint as `host:port`.
+    /// The control endpoint as `host:port`: the one that answered last.
     pub control: String,
+    /// The other control endpoints of the network, in the order to try them.
+    ///
+    /// A file written before the list was kept has none, and reads as a single
+    /// endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub control_fallbacks: Vec<String>,
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
     /// Network id and suffix.
@@ -131,13 +137,17 @@ impl NodeState {
         node_id: NodeId,
         server_key: NodeId,
         result: &RegisterResult,
-        endpoint: &ControlEndpoint,
+        endpoints: &[ControlEndpoint],
     ) -> Self {
+        let (first, rest) = endpoints
+            .split_first()
+            .expect("a node registers through at least one control endpoint");
         Self {
             version: STATE_VERSION,
             node_id,
             name: result.name.clone(),
-            control: endpoint.to_string(),
+            control: first.to_string(),
+            control_fallbacks: rest.iter().map(ToString::to_string).collect(),
             server_key,
             network: result.network.clone(),
             ip: result.ip,
@@ -145,14 +155,27 @@ impl NodeState {
         }
     }
 
-    /// The control endpoint recorded in the file.
+    /// The control endpoint that answered last.
     pub fn endpoint(&self) -> Result<ControlEndpoint, ErrorObject> {
-        ControlEndpoint::parse(&self.control).map_err(|_| {
+        self.endpoints().map(|mut all| all.remove(0))
+    }
+
+    /// Every control endpoint recorded in the file: the one that answered last
+    /// first, then the others in the order they were given.
+    pub fn endpoints(&self) -> Result<Vec<ControlEndpoint>, ErrorObject> {
+        let corrupt = || {
             ErrorObject::new(
                 ErrorCode::StateCorrupt,
-                "The saved control endpoint is not a valid host:port pair.",
+                "The saved control endpoints are not valid host:port pairs.",
             )
-        })
+        };
+        if self.control_fallbacks.len() > MAX_JOIN_TOKEN_ENDPOINTS {
+            return Err(corrupt());
+        }
+        std::iter::once(&self.control)
+            .chain(&self.control_fallbacks)
+            .map(|text| ControlEndpoint::parse(text).map_err(|_| corrupt()))
+            .collect()
     }
 
     /// True when this state was written for `identity`'s key.
@@ -244,7 +267,6 @@ pub fn save(location: &StateLocation, state: &NodeState) -> Result<(), ErrorObje
 /// not something the control plane assigned, and it must survive a new
 /// registration of the same node key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodePreferences {
     /// The node offers to forward routed requests.
     #[serde(default)]
@@ -535,6 +557,7 @@ mod tests {
             node_id: key(1),
             name: NodeName::parse("laptop").expect("name"),
             control: "control.example:7000".to_owned(),
+            control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
             server_key: key(2),
             network: NetworkInfo {
                 id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
@@ -561,14 +584,13 @@ mod tests {
         }
     }
 
-    /// The layouts of `state.json`, one per format version. Changing the
-    /// layout of [`NodeState`] (or of what it holds) without raising
-    /// [`STATE_VERSION`] and adding the new layout here fails this test: an
-    /// older release's file would otherwise be reported as damaged instead of
-    /// as written by another release.
+    /// The layout of `state.json` for each format version. A change to
+    /// [`NodeState`] fails this test until the layout is recorded here, so it is
+    /// never a surprise. A new member must be optional and read in place; only
+    /// a change that cannot be read that way raises [`STATE_VERSION`].
     const STATE_LAYOUTS: &[(u32, &str)] = &[(
         1,
-        "control ip lock_required name network network.id network.range network.suffix node_id server_key version",
+        "control control_fallbacks ip lock_required name network network.id network.range network.suffix node_id server_key version",
     )];
 
     #[test]
@@ -586,8 +608,68 @@ mod tests {
             });
         assert_eq!(
             recorded.1, layout,
-            "the layout of state.json changed: raise STATE_VERSION and record the new layout in STATE_LAYOUTS"
+            "the layout of state.json changed: record the new layout in STATE_LAYOUTS (and raise STATE_VERSION only if an old file cannot be read in place)"
         );
+    }
+
+    #[test]
+    fn a_state_file_from_a_newer_release_with_more_members_still_loads() {
+        let path = directory("newer-state");
+        let location = StateLocation::directory(&path);
+        save(&location, &sample_state()).expect("save");
+        let mut newer: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
+        newer["added_later"] = serde_json::json!({"anything": [1, 2]});
+        fs::write(
+            path.join(STATE_FILE),
+            serde_json::to_vec(&newer).expect("encode"),
+        )
+        .expect("write");
+        assert_eq!(load(&location).expect("load"), Some(sample_state()));
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_state_file_with_only_one_control_endpoint_still_loads() {
+        let path = directory("single-control");
+        let location = StateLocation::directory(&path);
+        save(&location, &sample_state()).expect("save");
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
+        old.as_object_mut()
+            .expect("object")
+            .remove("control_fallbacks");
+        fs::write(
+            path.join(STATE_FILE),
+            serde_json::to_vec(&old).expect("encode"),
+        )
+        .expect("write");
+        let loaded = load(&location).expect("load").expect("state");
+        assert!(loaded.control_fallbacks.is_empty());
+        let endpoints = loaded.endpoints().expect("endpoints");
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].to_string(), "control.example:7000");
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_endpoint_list_keeps_its_order_and_its_bound() {
+        let state = sample_state();
+        let all = state.endpoints().expect("endpoints");
+        assert_eq!(
+            all.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["control.example:7000", "198.51.100.7:7000"]
+        );
+        let mut too_many = state.clone();
+        too_many.control_fallbacks =
+            vec!["198.51.100.7:7000".to_owned(); MAX_JOIN_TOKEN_ENDPOINTS + 1];
+        assert_eq!(
+            too_many.endpoints().unwrap_err().code,
+            ErrorCode::StateCorrupt
+        );
+        let mut bad = state;
+        bad.control_fallbacks = vec!["not an endpoint".to_owned()];
+        assert_eq!(bad.endpoints().unwrap_err().code, ErrorCode::StateCorrupt);
     }
 
     #[test]
@@ -679,7 +761,11 @@ mod tests {
         // A new registration of the same key keeps the choice; logging out forgets it.
         clear_registration(&location).expect("logout");
         assert!(!load_preferences(&location).expect("after logout").router);
+        // A member this release does not know came from a newer one: a rollback
+        // still reads the file and ignores it.
         fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":true,\"x\":1}").expect("write");
+        assert!(load_preferences(&location).expect("newer file").router);
+        fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":\"yes\"}").expect("write");
         assert_eq!(
             load_preferences(&location).unwrap_err().code,
             ErrorCode::StateCorrupt

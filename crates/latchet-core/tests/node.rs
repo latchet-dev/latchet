@@ -90,7 +90,7 @@ fn sample_state() -> NodeState {
         node_id(1),
         node_id(7),
         &registration("api", "100.64.0.5"),
-        &endpoint(),
+        &[endpoint()],
     )
 }
 

@@ -7,6 +7,13 @@
 #   failover-second-address
 #                         the first address drops packets, so the node hits its
 #                         dial deadline and registers through the second one
+#   state-keeps-endpoints state.json lists the address that answered first and
+#                         the one that did not after it
+#   restart-uses-saved-order
+#                         the node restarts from its state directory with the
+#                         first address still dropped and registers without the
+#                         dial deadline, because the address that answered is
+#                         tried first
 #   admin-token-carries-m a token printed by admin key create lists the extra
 #                         address too
 #   token-without-m       a single-address network's token has no m member, which
@@ -186,6 +193,38 @@ if wait_online multi-a 60; then
     fi
 else
     fail_step "failover-second-address" "$(lab_compose exec -T node_a tail -3 "$FAILOVER_STATE.log" 2>/dev/null | tr '\n' ' ')"
+fi
+
+saved_order="$(lab_compose exec -T node_a python3 -c "
+import json
+state = json.load(open('$FAILOVER_STATE/state.json'))
+print(state['control'], ','.join(state.get('control_fallbacks', [])))
+" 2>/dev/null | tr -d '\r' | tail -1)"
+if [ "$saved_order" = "$RELAY_ADDRESS:$CONTROL_PORT $FIRST_ADDRESS:$CONTROL_PORT" ]; then
+    pass_step "state-keeps-endpoints"
+else
+    fail_step "state-keeps-endpoints" "state.json lists [$saved_order]"
+fi
+
+# Restart from the state directory alone, the first address still dropped.
+node_down "$FAILOVER_STATE"
+deadline=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$deadline" ] && [ "$(node_online multi-a)" = "yes" ]; do sleep 0.2; done
+restart_ms=$(( $(date +%s%N) / 1000000 ))
+lab_exec_detached node_a sh -c \
+    "$LATCHET up --state-dir $FAILOVER_STATE >$FAILOVER_STATE.out 2>$FAILOVER_STATE.log"
+if wait_online multi-a 60; then
+    elapsed_ms=$(( ($(date +%s%N) / 1000000) - restart_ms ))
+    # The address that answered is tried first, so the dropped one costs
+    # nothing; falling back to the token's order would cost its 5 second deadline.
+    if [ "$elapsed_ms" -le 4000 ]; then
+        pass_step "restart-uses-saved-order"
+        detail="${detail}restart_ms:${elapsed_ms};"
+    else
+        fail_step "restart-uses-saved-order" "registered after ${elapsed_ms}ms"
+    fi
+else
+    fail_step "restart-uses-saved-order" "$(lab_compose exec -T node_a tail -3 "$FAILOVER_STATE.log" 2>/dev/null | tr '\n' ' ')"
 fi
 
 created="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin key create --tags extra --reusable 2>&1)"
