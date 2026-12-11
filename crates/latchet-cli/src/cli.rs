@@ -2016,6 +2016,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
                 error: Some(error.clone()),
             },
             control_kx: None,
+            notice: None,
             ready: false,
             map_version: 0,
             router: false,
@@ -2596,6 +2597,9 @@ fn print_status(json: bool, status: &StatusView) {
         println!("ip6      {ip6}");
     }
     println!("control  {}", control_text(&status.control));
+    if let Some(notice) = &status.notice {
+        println!("notice   {notice}");
+    }
     println!("map      version {}", status.map_version);
     println!("peers    {}", status.peers);
     println!("ports    {} published", status.published);

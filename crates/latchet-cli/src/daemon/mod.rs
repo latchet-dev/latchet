@@ -970,6 +970,7 @@ impl WaitingStatus {
                 error: None,
             },
             control_kx: None,
+            notice: None,
             ready: false,
             map_version: 0,
             peers: 0,

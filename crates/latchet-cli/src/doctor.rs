@@ -2063,6 +2063,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_control_plane_notice_is_a_status_member_only_when_there_is_one() {
+        let mut view = status(registered(), 0);
+        let plain = serde_json::to_value(&view).expect("status json");
+        assert!(plain.get("notice").is_none());
+        view.notice = Some(String::from("Version 0.1 stops working on 2027-06-01."));
+        let with = serde_json::to_value(&view).expect("status json");
+        assert_eq!(with["notice"], "Version 0.1 stops working on 2027-06-01.");
+    }
+
     fn status(control: ControlView, peers: usize) -> StatusView {
         StatusView {
             version: String::from("test"),
@@ -2076,6 +2086,7 @@ mod tests {
                 suffix: String::from("latchet.internal"),
             }),
             control_kx: None,
+            notice: None,
             ready: control.is_registered(),
             control,
             map_version: 3,

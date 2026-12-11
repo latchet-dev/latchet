@@ -152,6 +152,10 @@ JSON shapes:
 connection and of the live session with that peer: `X25519MLKEM768` is the
 post-quantum hybrid, `X25519` is the classical group a node or peer without
 the hybrid falls back to. `kx` is absent while there is no session.
+`notice` is a line from the control plane for the person running the node, for
+example that the node's protocol version will stop being supported; `latchet
+status` prints it as a `notice` line. It is absent when the control plane has
+nothing to say.
 `ready` is `true` once the node is registered and holds a network map, which is
 when it can reach peers; check it instead of the state word (`status --ready`
 exits 0 under the same condition). `routes_waiting` names routes whose router has not enabled the role
