@@ -108,15 +108,14 @@ fi
 # --- Exit node ---------------------------------------------------------------
 # Tailscale with an exit node: rules 5210 to 5270 and a default route in table
 # 52. The lab's own networks are exempted at 5100 (what Tailscale's fwmark rule
-# does for its own traffic), so the control channel and the peers keep working
+# does for its own traffic), (every lab network, but not the Latchet block) so the control channel and the peers keep working
 # while only the Latchet block is exposed to the shadowing.
 tl_down node_a "$STATE_A"
 remove_tailscale
+if [ -n "${LAB_SUBNET_PREFIX:-}" ]; then LAB_EXEMPT="${LAB_SUBNET_PREFIX}.0.0/16"; else LAB_EXEMPT="172.16.0.0/12"; fi
 if ! lab_compose exec -T node_a sh -c "
     ip link add tailscale0 type dummy && ip addr add 100.99.0.9/32 dev tailscale0 && ip link set tailscale0 up || exit 1
-    ip -4 route show table main | grep -v '^default' | awk '{print \$1}' | while read net; do
-        ip rule add to \$net lookup main pref 5100 || exit 1
-    done
+    ip rule add to $LAB_EXEMPT lookup main pref 5100 || exit 1
     ip rule add fwmark 0x80000/0xff0000 lookup main pref 5210 &&
     ip rule add fwmark 0x80000/0xff0000 lookup default pref 5230 &&
     ip rule add fwmark 0x80000/0xff0000 unreachable pref 5250 &&
