@@ -202,7 +202,7 @@ not grep -Fq 'Verified SHA-256 only' <<<"$output"
 not grep -Fq 'is not on your PATH' <<<"$output"
 check_block "$output" 'Reach a port on another node, then open http://localhost:8080:' 'latchet forward add 8080 NODE:8080'
 check_block "$output" 'The node starts at boot. To stop it:' 'systemctl disable --now latchet.service'
-grep -Eq '^Connected as get-debian \([0-9.]+\)\.$' <<<"$output"
+grep -Eq '^Connected as get-debian\.$' <<<"$output"
 record 'Debian with systemd, system service, join key' "$output"
 [ "$(lab_compose exec -T systemd sha256sum /usr/local/bin/latchet | cut -d' ' -f1)" = "$(sha256sum "$work/image/latchet" | cut -d' ' -f1)" ]
 check_secret "$debian_key" "$(lab_compose exec -T systemd ps ax -o args=)"
@@ -243,7 +243,7 @@ lab_compose exec -T systemd sh -c 'printf "#!/bin/sh\necho \"latchet 0.0.1 (stan
 output=$(printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" 2>&1)
 record 'Debian with systemd, upgrade from an older version' "$output"
 grep -Eq '^Upgraded Latchet from 0\.0\.1 to [0-9][^ ]*\.$' <<<"$output"
-grep -Eq '^Connected as get-debian \([0-9.]+\)\.$' <<<"$output"
+grep -Eq '^Connected as get-debian\.$' <<<"$output"
 not grep -Eq '^(Kept|Turned off) ' <<<"$output"
 [ "$(wait_identity "${system_status[@]}")" = "$before" ]
 check_system_router
@@ -364,7 +364,7 @@ check_secret "$login_key" "$(lab_compose exec -T systemd journalctl -u latchet -
 grep -Fxq 'Your code: BCDF-GHJK' <<<"$output"
 grep -Fxq 'Waiting for you to confirm in the browser...' <<<"$output"
 check_block "$output" 'Open this link to sign in:' 'http://127.0.0.1:7400/device?code=BCDF-GHJK'
-grep -Eq '^Connected to .+ as get-login(-[0-9]+)? \([0-9.]+\)\.$' <<<"$output"
+grep -Eq '^Connected to .+ as get-login(-[0-9]+)?\.$' <<<"$output"
 # A name still held by an earlier node is given out with a suffix, and the installer says so.
 if grep -Fq ' as get-login-2 ' <<<"$output"; then
     grep -Fxq 'The name get-login was taken, so this node got get-login-2.' <<<"$output"
@@ -405,7 +405,7 @@ before=$(wait_identity "${alpine_status[@]}")
 step='alpine-upgrade'
 output=$(printf '\n' | docker exec -i "$alpine" sh -c "$install_cmd" sh "$wan_base/real" 2>&1)
 record 'Alpine without systemd, upgrade (run again with no key)' "$output"
-grep -Eq '^Connected as get-alpine \([0-9.]+\)\.$' <<<"$output"
+grep -Eq '^Connected as get-alpine\.$' <<<"$output"
 [ "$(wait_identity "${alpine_status[@]}")" = "$before" ]
 
 step='non-root-user'
@@ -941,7 +941,7 @@ check_secret "$login_key" "$output"
 if [ "$result" -ne 0 ]; then login_diagnostics "$output"; exit 1; fi
 not grep -Fq 'already a node' <<<"$output"
 grep -Fxq 'Your code: BCDF-GHJK' <<<"$output"
-grep -Eq '^Connected to .+ as get-login(-[0-9]+)? \([0-9.]+\)\.$' <<<"$output"
+grep -Eq '^Connected to .+ as get-login(-[0-9]+)?\.$' <<<"$output"
 # A name still held by an earlier node is given out with a suffix, and the installer says so.
 if grep -Fq ' as get-login-2 ' <<<"$output"; then
     grep -Fxq 'The name get-login was taken, so this node got get-login-2.' <<<"$output"
@@ -961,7 +961,7 @@ wait_identity "${system_status[@]}" >/dev/null
 second_key=$(key)
 output=$(printf '%s\n' "$second_key" | docker exec -i -u installer -e HOME=/home/installer "$alpine" sh -c "$install_cmd" sh "$wan_base/real" --user --name get-taken 2>&1)
 check_secret "$second_key" "$output"
-grep -Eq '^Connected as get-taken-2 \([0-9.]+\)\.$' <<<"$output"
+grep -Eq '^Connected as get-taken-2\.$' <<<"$output"
 grep -Fxq 'The name get-taken was taken, so this node got get-taken-2.' <<<"$output"
 record 'Alpine without systemd, --user, join key, the name was taken' "$output"
 docker exec -u installer -e HOME=/home/installer "$alpine" /home/installer/.local/bin/latchet logout --state-dir /home/installer/.latchet >/dev/null 2>&1 || true
@@ -982,7 +982,7 @@ output=$(lab_compose exec -T -u installer -e HOME=/home/installer -e SHELL=/bin/
 check_secret "$login_key" "$output"
 if [ "$result" -ne 0 ]; then login_diagnostics "$output"; exit 1; fi
 check_block "$output" 'Open this link to sign in:' 'http://127.0.0.1:7400/device?code=BCDF-GHJK'
-grep -Eq '^Connected to .+ as get-login(-[0-9]+)? \([0-9.]+\)\.$' <<<"$output"
+grep -Eq '^Connected to .+ as get-login(-[0-9]+)?\.$' <<<"$output"
 # A name still held by an earlier node is given out with a suffix, and the installer says so.
 if grep -Fq ' as get-login-2 ' <<<"$output"; then
     grep -Fxq 'The name get-login was taken, so this node got get-login-2.' <<<"$output"
