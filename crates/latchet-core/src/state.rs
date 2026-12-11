@@ -280,6 +280,40 @@ pub struct NodePreferences {
     /// Loopback address of the daemon's local proxy, when it serves one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_proxy: Option<std::net::SocketAddr>,
+    /// Network address of the local address block TUN mode chose, so the
+    /// choice survives a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_block: Option<std::net::Ipv4Addr>,
+    /// Random seed that spreads node names over the chosen block, so a name
+    /// keeps its address across restarts. Written as 32 hex characters.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "seed_hex")]
+    pub local_addr_seed: Option<[u8; 16]>,
+}
+
+mod seed_hex {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Option<[u8; 16]>, out: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(seed) => out.serialize_str(&hex::encode(seed)),
+            None => out.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<Option<[u8; 16]>, D::Error> {
+        let Some(text) = Option::<String>::deserialize(input)? else {
+            return Ok(None);
+        };
+        let mut seed = [0u8; 16];
+        if text.len() != 32 {
+            return Err(serde::de::Error::custom(
+                "the address seed must be 32 hexadecimal characters",
+            ));
+        }
+        hex::decode_to_slice(&text, &mut seed)
+            .map_err(|_| serde::de::Error::custom("the address seed must be hexadecimal"))?;
+        Ok(Some(seed))
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -755,6 +789,8 @@ mod tests {
             tun: true,
             gateway: true,
             local_proxy: Some("127.0.0.1:7378".parse().expect("addr")),
+            local_block: Some("198.19.0.0".parse().expect("block")),
+            local_addr_seed: Some([0xab; 16]),
         };
         save_preferences(&location, &every).expect("save every setting");
         assert_eq!(load_preferences(&location).expect("load every"), every);
@@ -786,6 +822,53 @@ mod tests {
         )
         .expect("memory save");
         assert!(!load_preferences(&memory).expect("memory load").router);
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn preferences_keep_the_block_and_seed_and_old_files_still_load() {
+        let path = directory("block-seed");
+        let location = StateLocation::directory(&path);
+        let seed: [u8; 16] = std::array::from_fn(|index| index as u8 * 17);
+        let chosen = NodePreferences {
+            local_block: Some("10.213.0.0".parse().expect("block")),
+            local_addr_seed: Some(seed),
+            ..NodePreferences::default()
+        };
+        save_preferences(&location, &chosen).expect("save");
+        assert_eq!(load_preferences(&location).expect("load"), chosen);
+        // The file spells the block in dotted form and the seed as 32 hex digits.
+        let text = fs::read_to_string(path.join(NODE_CONFIG_FILE)).expect("read");
+        assert!(text.contains("\"local_block\":\"10.213.0.0\""), "{text}");
+        assert!(
+            text.contains("\"local_addr_seed\":\"00112233445566778899aabbccddeeff\""),
+            "{text}"
+        );
+        // Unset fields are not written.
+        save_preferences(&location, &NodePreferences::default()).expect("save default");
+        let text = fs::read_to_string(path.join(NODE_CONFIG_FILE)).expect("read");
+        assert!(!text.contains("local_"), "{text}");
+        // A file from before these fields reads with both empty.
+        fs::write(
+            path.join(NODE_CONFIG_FILE),
+            b"{\"router\":true,\"tun\":true,\"local_proxy\":\"127.0.0.1:7378\"}",
+        )
+        .expect("write");
+        let old = load_preferences(&location).expect("old file");
+        assert!(old.router && old.tun);
+        assert_eq!((old.local_block, old.local_addr_seed), (None, None));
+        // A seed of the wrong length or alphabet is damage, not a short seed.
+        for bad in ["\"00ff\"", "\"zz112233445566778899aabbccddeeff\""] {
+            fs::write(
+                path.join(NODE_CONFIG_FILE),
+                format!("{{\"local_addr_seed\":{bad}}}"),
+            )
+            .expect("write");
+            assert_eq!(
+                load_preferences(&location).unwrap_err().code,
+                ErrorCode::StateCorrupt
+            );
+        }
         let _ = fs::remove_dir_all(&path);
     }
 
