@@ -968,7 +968,6 @@ impl WaitingStatus {
             commit: (!naming::BUILD_COMMIT.is_empty()).then(|| naming::BUILD_COMMIT.to_owned()),
             node: String::new(),
             name: None,
-            ip: None,
             ip6: None,
             network: None,
             control: ControlView {
@@ -1100,9 +1099,9 @@ fn print_started(state: &DaemonState, json_output: bool) {
         }
         return;
     }
-    match (&status.name, &status.ip) {
-        (Some(name), Some(ip)) => println!(
-            "{} is running as {name} ({ip}) on {}; state in {}",
+    match &status.name {
+        Some(name) => println!(
+            "{} is running as {name} on {}; state in {}",
             latchet_proto::naming::PRODUCT_NAME,
             status.socket,
             state.inner.state_dir.display()

@@ -326,6 +326,80 @@ else
     fail_step "doctor-checks" "$(printf '%s' "$healthy" | head -c 400 | tr '\n' ' ')"
 fi
 
+# 6b. No command shows a node's IPv4 address, and every peer has its IPv6
+# address. Policy questions about a node take its name, not an address.
+no_ip_keys="$(printf '%s\n%s\n%s\n' "$(as_nobody "'$LATCHET' status --json --state-dir /tmp/state-a" 2>&1)" "$(as_nobody "'$LATCHET' peers --json --state-dir /tmp/state-a" 2>&1)" "$healthy" | python3 -c '
+import json, sys
+def walk(value, path, bad):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "ip":
+                bad.append(path + "/ip")
+            walk(item, path + "/" + key, bad)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            walk(item, path + "[" + str(index) + "]", bad)
+bad, docs, text = [], 0, sys.stdin.read()
+decoder = json.JSONDecoder()
+position = 0
+while True:
+    start = text.find("{", position)
+    if start < 0:
+        break
+    value, position = decoder.raw_decode(text, start)
+    docs += 1
+    walk(value, "doc" + str(docs), bad)
+    peers = value.get("peers")
+    if isinstance(peers, list):
+        for peer in peers:
+            if not peer.get("ip6"):
+                bad.append("peer without ip6")
+print("docs=%d bad=%s" % (docs, ",".join(bad) or "none"))
+' 2>&1)"
+if [ "$no_ip_keys" = "docs=3 bad=none" ]; then
+    pass_step "json-has-no-ip-key-and-peers-have-ip6"
+else
+    fail_step "json-has-no-ip-key-and-peers-have-ip6" "$no_ip_keys"
+fi
+# Sends one raw frame to the daemon of node A and prints the error it answers
+# with as "code | message | hint".
+raw_call() {
+    lab_compose exec -T node_a setpriv --reuid=65534 --regid=65534 --clear-groups python3 - /tmp/state-a/daemon.sock "$1" <<'PY' 2>&1
+import json, socket, struct, sys
+req = sys.argv[2].encode()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(10)
+s.connect(sys.argv[1])
+s.sendall(struct.pack("!I", len(req)) + req)
+def take(n):
+    data = b""
+    while len(data) < n:
+        chunk = s.recv(n - len(data))
+        if not chunk:
+            raise SystemExit("closed")
+        data += chunk
+    return data
+body = take(struct.unpack("!I", take(4))[0])
+error = json.loads(body).get("error") or {}
+print(error.get("code"), "|", error.get("message"), "|", error.get("hint"))
+PY
+}
+explain_ip="$(raw_call '{"v": 2, "id": 1, "method": "policy_explain", "params": {"src": "100.64.0.2", "dst": "b", "port": "tcp:8000"}}')"
+if printf '%s' "$explain_ip" | grep -q "^invalid_argument | .*IPv4.* | .*name"; then
+    pass_step "policy-explain-refuses-an-address"
+else
+    fail_step "policy-explain-refuses-an-address" "$(printf '%s' "$explain_ip" | head -c 240 | tr '\n' ' ')"
+fi
+
+# 6c. A command frame of the previous local protocol version gets the version
+# error, not a parse error.
+old_frame="$(raw_call '{"v": 1, "id": 1, "method": "status", "params": {}}')"
+if printf '%s' "$old_frame" | grep -q "^version_unsupported | .*different releases.* | .*latchet down"; then
+    pass_step "old-protocol-frame-gets-version-error"
+else
+    fail_step "old-protocol-frame-gets-version-error" "$(printf '%s' "$old_frame" | head -c 300 | tr '\n' ' ')"
+fi
+
 # 7. Standalone doctor: no daemon, the token does the work.
 standalone="$(as_nobody "LATCHET_JOIN=\$(cat /tmp/join.token) '$LATCHET' doctor --json --state-dir /tmp/doctor-standalone" 2>/dev/null)"
 standalone_human="$(as_nobody "LATCHET_JOIN=\$(cat /tmp/join.token) '$LATCHET' doctor --state-dir /tmp/doctor-standalone" 2>/dev/null)"
@@ -533,6 +607,7 @@ assert doc["version"]["cli"], doc["version"]
 assert doc["ok"] is True, doc["ok"]
 assert len(doc["checks"]) >= 5, doc["checks"]
 assert len(doc["paths"]) >= 1, doc["paths"]
+assert all("ip" not in path and path.get("ip6") for path in doc["paths"]), doc["paths"]
 ' "$node_a_key" "${expired_token:-}" 2>/dev/null; then
     pass_step "doctor-report-daemon"
 else
