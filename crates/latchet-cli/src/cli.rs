@@ -810,9 +810,9 @@ const FIRST_JOIN_PROBE: Duration = Duration::from_secs(3);
 /// Opens one TCP connection to the control plane before a node's first join.
 ///
 /// A network that blocks the control port otherwise leaves `latchet up` retrying
-/// without a word. The first endpoint that answers ends the probe, so a normal
-/// start adds one connection and no wait. A saved registration skips it: a node
-/// that restarts while the network is still coming up must keep retrying.
+/// without a word, so the caller prints the error and keeps going. The first
+/// endpoint that answers ends the probe, so a normal start adds one connection
+/// and no wait. A saved registration skips it.
 pub(crate) async fn probe_first_join(
     endpoints: &[latchet_proto::identity::ControlEndpoint],
 ) -> Result<(), ErrorObject> {
