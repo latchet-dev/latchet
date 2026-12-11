@@ -256,7 +256,7 @@ output=$(printf '%s\n' "$replacement_key" | lab_compose exec -T systemd sh -c "$
 [ "$result" -ne 0 ]
 check_secret "$replacement_key" "$output"
 grep -Fxq 'This machine is already the node get-debian.' <<<"$output"
-check_block "$output" 'To rejoin with a new key, run this first:' 'sudo latchet down --logout --state-dir /var/lib/latchet'
+check_block "$output" 'To rejoin with a new key, run this first:' 'sudo latchet logout --state-dir /var/lib/latchet'
 record 'Debian with systemd, a key given to a machine that already is a node' "$output"
 [ "$(wait_identity "${system_status[@]}")" = "$before" ]
 [ "$(system_pid)" = "$old_pid" ]
@@ -264,7 +264,7 @@ check_system_router
 lab_compose exec -T systemd test ! -e /etc/latchet/join.env
 
 step='debian-rejoin-after-logout'
-lab_compose exec -T systemd /usr/local/bin/latchet down --logout --state-dir /var/lib/latchet
+lab_compose exec -T systemd /usr/local/bin/latchet logout --state-dir /var/lib/latchet
 for _ in $(seq 1 30); do
     [ "$(system_pid)" != 0 ] || break
     sleep 1
@@ -284,7 +284,7 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 [ "$(system_pid)" = 0 ]
-lab_compose exec -T systemd /usr/local/bin/latchet down --logout --state-dir /var/lib/latchet
+lab_compose exec -T systemd /usr/local/bin/latchet logout --state-dir /var/lib/latchet
 lab_compose exec -T systemd test ! -e /var/lib/latchet/state.json
 lab_compose exec -T systemd test ! -e /var/lib/latchet/node.key
 # A permanent node's record outlives a logout and keeps its name; remove it so
@@ -299,7 +299,7 @@ check_secret "$step_key" "$output"
 step='debian-logout-after-server-removal'
 current=$(wait_identity "${system_status[@]}")
 remove_node get-rejoined
-lab_compose exec -T systemd /usr/local/bin/latchet down --logout --state-dir /var/lib/latchet
+lab_compose exec -T systemd /usr/local/bin/latchet logout --state-dir /var/lib/latchet
 lab_compose exec -T systemd test ! -e /var/lib/latchet/state.json
 lab_compose exec -T systemd test ! -e /var/lib/latchet/node.key
 step_key=$(key)
@@ -315,7 +315,7 @@ sleep 60
 # the machine's name, not "unknown".
 current=$(wait_identity "${system_status[@]}")
 remove_node get-rejoined
-lab_compose exec -T systemd /usr/local/bin/latchet down --logout --state-dir /var/lib/latchet
+lab_compose exec -T systemd /usr/local/bin/latchet logout --state-dir /var/lib/latchet
 step_key=$(key)
 output=$(printf '%s\n' "$step_key" | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" 2>&1)
 check_secret "$step_key" "$output"
@@ -329,7 +329,7 @@ step='debian-login-denied'
 # shellcheck disable=SC2016
 login_cmd='base=$1; server=$2; shift 2; export LATCHET_DOWNLOAD_BASE="$base" LATCHET_LOGIN_SERVER="$server"; curl -fsSL "$base/get.sh" | sh -s -- "$@"'
 current=$(wait_identity "${system_status[@]}")
-lab_compose exec -T systemd /usr/local/bin/latchet down --logout --state-dir /var/lib/latchet
+lab_compose exec -T systemd /usr/local/bin/latchet logout --state-dir /var/lib/latchet
 lab_compose exec -T systemd test ! -e /var/lib/latchet/state.json
 login_key=$(key)
 printf '%s\n' "$login_key" > "$work/login.key"
@@ -715,7 +715,7 @@ step='debian-uninstall'
 # and confirm binary, service, and state are removed while app files stay intact.
 lab_compose exec -T systemd sh -c 'printf "keep-app-data\n" > /var/tmp/latchet-keep-check.txt'
 # shellcheck disable=SC2016
-lab_compose exec -T systemd sh -c 'latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true; if command -v systemctl >/dev/null 2>&1; then systemctl disable --now latchet.service 2>/dev/null || true; fi; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || true; fi'
+lab_compose exec -T systemd sh -c 'latchet logout --state-dir /var/lib/latchet 2>/dev/null || true; if command -v systemctl >/dev/null 2>&1; then systemctl disable --now latchet.service 2>/dev/null || true; fi; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; if command -v systemctl >/dev/null 2>&1; then systemctl daemon-reload 2>/dev/null || true; fi'
 lab_compose exec -T systemd test ! -e /usr/local/bin/latchet
 lab_compose exec -T systemd test ! -e /var/lib/latchet
 lab_compose exec -T systemd test ! -e /etc/latchet
@@ -729,7 +729,7 @@ step='user-uninstall'
 # Run the documented Linux --user uninstall one-liner on the non-root user.
 docker exec -u installer -e HOME=/home/installer "$alpine" sh -c 'printf "keep-user-data\n" > "$HOME/latchet-keep-check.txt"'
 # shellcheck disable=SC2016
-docker exec -u installer -e HOME=/home/installer "$alpine" sh -c '"$HOME/.local/bin/latchet" down --logout --state-dir "$HOME/.latchet" 2>/dev/null || true; rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"'
+docker exec -u installer -e HOME=/home/installer "$alpine" sh -c '"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true; rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"'
 docker exec -u installer -e HOME=/home/installer "$alpine" test ! -e /home/installer/.local/bin/latchet
 docker exec -u installer -e HOME=/home/installer "$alpine" test ! -e /home/installer/.latchet
 [ "$(docker exec -u installer -e HOME=/home/installer "$alpine" cat /home/installer/latchet-keep-check.txt | tr -d '\r')" = "keep-user-data" ]
@@ -774,7 +774,7 @@ printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/rea
 wait_identity "${system_status[@]}" >/dev/null
 [ "$(system_setting local_proxy)" = 127.0.0.1:7378 ]
 reaches_peer lab_compose exec -T systemd
-lab_compose exec -T systemd sh -c 'latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true; systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; systemctl daemon-reload 2>/dev/null || true'
+lab_compose exec -T systemd sh -c 'latchet logout --state-dir /var/lib/latchet 2>/dev/null || true; systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; systemctl daemon-reload 2>/dev/null || true'
 
 step='settings-system'
 # The installer's options turn settings of the node on; a re-run only upgrades.
@@ -858,7 +858,7 @@ printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/rea
 wait_identity "${system_status[@]}" >/dev/null
 [ "$(system_setting local_proxy)" = None ]
 not wait_until listens_7378
-lab_compose exec -T systemd sh -c 'latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true; systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; systemctl daemon-reload 2>/dev/null || true'
+lab_compose exec -T systemd sh -c 'latchet logout --state-dir /var/lib/latchet 2>/dev/null || true; systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; systemctl daemon-reload 2>/dev/null || true'
 remove_node get-modes
 
 step='state-old'
@@ -950,8 +950,8 @@ wait_identity "${system_status[@]}" >/dev/null
 stop_login_mock
 # A half state (a key and no registration) does not block the sign-in either.
 lab_compose exec -T systemd systemctl stop latchet.service
-lab_compose exec -T systemd /usr/local/bin/latchet down --logout --state-dir /var/lib/latchet >/dev/null 2>&1 || true
-lab_compose exec -T systemd sh -c 'rm -rf /var/lib/latchet.moved; latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true; systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; systemctl daemon-reload 2>/dev/null || true'
+lab_compose exec -T systemd /usr/local/bin/latchet logout --state-dir /var/lib/latchet >/dev/null 2>&1 || true
+lab_compose exec -T systemd sh -c 'rm -rf /var/lib/latchet.moved; latchet logout --state-dir /var/lib/latchet 2>/dev/null || true; systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; systemctl daemon-reload 2>/dev/null || true'
 
 step='name-conflict'
 # Two installs ask for the same name: the second is told why its name changed.
@@ -964,9 +964,9 @@ check_secret "$second_key" "$output"
 grep -Eq '^Connected as get-taken-2 \([0-9.]+\)\.$' <<<"$output"
 grep -Fxq 'The name get-taken was taken, so this node got get-taken-2.' <<<"$output"
 record 'Alpine without systemd, --user, join key, the name was taken' "$output"
-docker exec -u installer -e HOME=/home/installer "$alpine" /home/installer/.local/bin/latchet down --logout --state-dir /home/installer/.latchet >/dev/null 2>&1 || true
+docker exec -u installer -e HOME=/home/installer "$alpine" /home/installer/.local/bin/latchet logout --state-dir /home/installer/.latchet >/dev/null 2>&1 || true
 docker exec -u installer "$alpine" rm -rf /home/installer/.local/bin/latchet /home/installer/.latchet
-lab_compose exec -T systemd sh -c 'latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true; systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; systemctl daemon-reload 2>/dev/null || true'
+lab_compose exec -T systemd sh -c 'latchet logout --state-dir /var/lib/latchet 2>/dev/null || true; systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d /usr/local/bin/latchet /var/lib/latchet /etc/latchet; systemctl daemon-reload 2>/dev/null || true'
 
 step='user-login-background'
 # An account login for a plain user without a user service: the node runs in the
@@ -990,7 +990,7 @@ fi
 check_block "$output" 'This node runs in the background and will not start again after a reboot. To stop it:' '/home/installer/.local/bin/latchet --state-dir /home/installer/.latchet down'
 record 'Debian without a user service, --user, account login' "$output"
 stop_login_mock
-lab_compose exec -T -u installer -e HOME=/home/installer systemd /home/installer/.local/bin/latchet down --logout --state-dir /home/installer/.latchet >/dev/null 2>&1 || true
+lab_compose exec -T -u installer -e HOME=/home/installer systemd /home/installer/.local/bin/latchet logout --state-dir /home/installer/.latchet >/dev/null 2>&1 || true
 lab_compose exec -T systemd rm -rf /home/installer/.local/bin/latchet /home/installer/.latchet
 
 step='local-proxy-user'
@@ -1003,7 +1003,7 @@ lp_user_cli=(docker exec -u installer -e HOME=/home/installer "$alpine")
 wait_identity "${lp_user_cli[@]}" /home/installer/.local/bin/latchet status --json >/dev/null
 reaches_peer "${lp_user_cli[@]}"
 "${lp_user_cli[@]}" grep -Fq '"local_proxy":"127.0.0.1:7378"' /home/installer/.latchet/node-config.json
-"${lp_user_cli[@]}" /home/installer/.local/bin/latchet down --logout --state-dir /home/installer/.latchet >/dev/null 2>&1 || true
+"${lp_user_cli[@]}" /home/installer/.local/bin/latchet logout --state-dir /home/installer/.latchet >/dev/null 2>&1 || true
 docker exec -u installer "$alpine" rm -rf /home/installer/.local/bin/latchet /home/installer/.latchet
 
 step='settings-background'
@@ -1045,7 +1045,7 @@ bg_wait_until bg_listens_7378
 [ "$(bg_setting gateway)" = True ]
 [ "$(bg_setting local_proxy)" = 127.0.0.1:7378 ]
 not grep -Fq -- ' --local-proxy' <<<"$(bg_args)"
-"${bg_cli[@]}" "$bg_latchet" down --logout --state-dir /home/installer/.latchet >/dev/null 2>&1 || true
+"${bg_cli[@]}" "$bg_latchet" logout --state-dir /home/installer/.latchet >/dev/null 2>&1 || true
 docker exec -u installer "$alpine" rm -rf /home/installer/.local/bin/latchet /home/installer/.latchet
 remove_node get-modes-bg
 

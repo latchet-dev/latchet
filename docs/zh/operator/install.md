@@ -1,4 +1,4 @@
-<!-- source-sha256: a52438f3326edf9478e61f2e79fea9628d7986006e01c4a7beedaf514c264153 -->
+<!-- source-sha256: d7d010cf60c7a01dc5fa25ed31ed9c4a31aea9c4e2de12bacca07d32436af238 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -85,7 +85,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 安装脚本需要向 Windows 申请管理员权限时，会把加入密钥放在新建文件夹 `%TEMP%\latchet-<随机串>` 里一个名为 `key` 的文件中，交给管理员窗口；只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时整个文件夹也会删除。如果安装脚本在中途被强行结束，这个文件夹可能残留，里面还有密钥；请手动删除，账户有其他人共用的话，再撤销这把密钥。
 
-安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。`latchet status`、`latchet expose`、`latchet ping`、`latchet down --logout` 都要在管理员 PowerShell 里运行。
+安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。`latchet status`、`latchet expose`、`latchet ping`、`latchet logout` 都要在管理员 PowerShell 里运行。
 
 加 `-User` 可以不要管理员权限，装到 `%LOCALAPPDATA%\Latchet`；加 `-Ephemeral` 启动只留在内存里的临时节点。CI 里可以设置 `LATCHET_JOIN`，不写 `-Key`。
 
@@ -161,7 +161,7 @@ docker run -d --name latchet-tun --restart unless-stopped -e LATCHET_JOIN \
 系统安装（已经是 root 就省掉 `sudo`）：
 
 ```sh
-sudo latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true
+sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     sudo systemctl disable --now latchet.service 2>/dev/null || true
 fi
@@ -175,7 +175,7 @@ fi
 用户安装（`--user`）：
 
 ```sh
-"$HOME/.local/bin/latchet" down --logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now latchet.service 2>/dev/null || true
 fi
@@ -189,7 +189,7 @@ rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 
 ```sh
 sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true
-sudo latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true
+sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
 sudo rm -rf /Library/LaunchDaemons/com.latchet.daemon.plist
 sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
 ```
@@ -197,7 +197,7 @@ sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
 用户安装（`--user`）：
 
 ```sh
-"$HOME/.local/bin/latchet" down --logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true
 rm -rf "$HOME/Library/LaunchAgents/com.latchet.agent.plist"
 rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
@@ -210,7 +210,7 @@ rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 ```powershell
 $exe = "$env:ProgramFiles\Latchet\latchet.exe"
 if (Test-Path $exe) {
-    & $exe down --logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
+    & $exe logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
 }
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue
@@ -233,7 +233,7 @@ Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorActio
 
 ```powershell
 if (Test-Path "$env:LOCALAPPDATA\Latchet\latchet.exe") {
-    & "$env:LOCALAPPDATA\Latchet\latchet.exe" down --logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+    & "$env:LOCALAPPDATA\Latchet\latchet.exe" logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
 }
 Get-Process -Name latchet -ErrorAction SilentlyContinue |
     Where-Object Path -EQ "$env:LOCALAPPDATA\Latchet\latchet.exe" |

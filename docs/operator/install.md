@@ -142,7 +142,7 @@ the account.
 
 The installer places files under `%ProgramFiles%\Latchet` and registers a
 `Latchet` scheduled task running as SYSTEM at boot. Run `latchet status`,
-`latchet expose`, `latchet ping`, or `latchet down --logout` from an elevated
+`latchet expose`, `latchet ping`, or `latchet logout` from an elevated
 PowerShell.
 
 Pass `-User` to install under `%LOCALAPPDATA%\Latchet` without Administrator
@@ -245,7 +245,7 @@ Stops the node, removes its service, and deletes the binary and local state.
 System install (omit `sudo` if already root):
 
 ```sh
-sudo latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true
+sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     sudo systemctl disable --now latchet.service 2>/dev/null || true
 fi
@@ -259,7 +259,7 @@ fi
 User install (`--user`):
 
 ```sh
-"$HOME/.local/bin/latchet" down --logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now latchet.service 2>/dev/null || true
 fi
@@ -273,7 +273,7 @@ System install:
 
 ```sh
 sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true
-sudo latchet down --logout --state-dir /var/lib/latchet 2>/dev/null || true
+sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
 sudo rm -rf /Library/LaunchDaemons/com.latchet.daemon.plist
 sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
 ```
@@ -281,7 +281,7 @@ sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
 User install (`--user`):
 
 ```sh
-"$HOME/.local/bin/latchet" down --logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true
 rm -rf "$HOME/Library/LaunchAgents/com.latchet.agent.plist"
 rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
@@ -294,7 +294,7 @@ System install (in an elevated PowerShell):
 ```powershell
 $exe = "$env:ProgramFiles\Latchet\latchet.exe"
 if (Test-Path $exe) {
-    & $exe down --logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
+    & $exe logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
 }
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue
@@ -317,7 +317,7 @@ User install (`-User`):
 
 ```powershell
 if (Test-Path "$env:LOCALAPPDATA\Latchet\latchet.exe") {
-    & "$env:LOCALAPPDATA\Latchet\latchet.exe" down --logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+    & "$env:LOCALAPPDATA\Latchet\latchet.exe" logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
 }
 Get-Process -Name latchet -ErrorAction SilentlyContinue |
     Where-Object Path -EQ "$env:LOCALAPPDATA\Latchet\latchet.exe" |

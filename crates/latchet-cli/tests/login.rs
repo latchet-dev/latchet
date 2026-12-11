@@ -314,7 +314,7 @@ fn a_registered_machine_is_told_so_before_any_request() {
     assert!(error["hint"]
         .as_str()
         .expect("hint")
-        .contains("down --logout"));
+        .contains("latchet logout"));
     assert_eq!(mock.authorizations.load(Ordering::SeqCst), 0);
 }
 

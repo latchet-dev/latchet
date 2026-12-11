@@ -591,9 +591,7 @@ async fn refuse_if_already_a_node(
             ErrorCode::InvalidArgument,
             "This machine is already a node.",
         )
-        .with_hint(
-            "To sign in as a new node, run latchet down --logout first, then latchet login.",
-        ));
+        .with_hint("To sign in as a new node, run latchet logout first, then latchet login."));
     }
     Ok(())
 }

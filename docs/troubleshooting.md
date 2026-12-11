@@ -71,7 +71,7 @@ Run `latchet doctor` and check **`token`**:
   create a new join key in the dashboard or control server.
 * `join_secret_invalid` or `invalid_join_token`: re-copy the full key including
   its `latchet1.` or `latchet1_` prefix, without extra whitespace.
-* To rejoin an already registered host with a new key, run `latchet down --logout`
+* To rejoin an already registered host with a new key, run `latchet logout`
   first (with `sudo` for a system install).
 
 ### How to uninstall Latchet

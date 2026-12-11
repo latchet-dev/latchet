@@ -18,7 +18,7 @@
 #                the port; the address is back once the port is free
 #   ephemeral    an ephemeral node writes no proxy file, and after its restart
 #                the old address does not answer
-#   logout       `down --logout` deletes the file
+#   logout       `logout` deletes the file
 #
 # Usage: lab/scenarios/proxy-persist.sh
 set -euo pipefail
@@ -173,7 +173,7 @@ start_node node_a pp-host "$HOST_STATE" /lab-secrets/join.token
 start_node node_a2 pp-client "$CLIENT_STATE" /lab-secrets/join.token
 lab_exec_detached node_a sh -c 'exec python3 /lab/tcp_echo.py server "$1" >/dev/null 2>&1' sh "$ECHO_PORT"
 sleep 1
-cli node_a "$HOST_STATE" expose "$ECHO_PORT" >/dev/null
+cli node_a "$HOST_STATE" expose add "$ECHO_PORT" >/dev/null
 wait_peer_port node_a2 "$CLIENT_STATE" pp-host "$ECHO_PORT"
 
 step=address
@@ -259,7 +259,7 @@ done
 stop_node node_a2 "$EPH_STATE"
 
 step=logout
-cli node_a2 "$CLIENT_STATE" down --logout >/dev/null
+cli node_a2 "$CLIENT_STATE" logout >/dev/null
 sleep 1
 if lab_compose exec -T node_a2 test -e "$CLIENT_STATE/proxy.json"; then
     echo "logout left the proxy address behind" >&2

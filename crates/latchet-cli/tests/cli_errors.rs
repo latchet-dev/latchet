@@ -152,11 +152,10 @@ fn a_malformed_join_token_is_reported_by_the_doctor() {
 }
 
 #[test]
-fn down_logout_without_saved_registration_outputs_json() {
-    let directory = support::TempDir::new("down-logout-empty");
+fn logout_without_saved_registration_outputs_json() {
+    let directory = support::TempDir::new("logout-empty");
     let (code, stdout, stderr) = run(&[
-        "down",
-        "--logout",
+        "logout",
         "--json",
         "--state-dir",
         directory.path().to_str().expect("path"),
