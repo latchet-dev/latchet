@@ -47,8 +47,12 @@ pub const MAPPED_RANGES_CIDR: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(100, 127, 1
 
 /// True when a flow identity may be handed out at `address`: the block around
 /// the DNS address is kept free.
+///
+/// Identities sit in the top /18 of a local /16 block, whichever block was
+/// chosen, and the DNS address sits in the last /24 of that block, so the check
+/// looks at the third byte only.
 pub fn is_identity_assignable(address: Ipv4Addr) -> bool {
-    !latchet_proto::naming::is_dns_block_address(address)
+    address.octets()[2] != 255
 }
 
 /// Local-only unique local IPv6 /48 prefix derived from `SHA-256("latchet local-ip6 v1")`.
@@ -598,6 +602,25 @@ mod tests {
         assert!(MAX_MAPPING_CAPACITY < usable_addresses(HOST_MAPPING_CIDR));
         assert!(!is_identity_assignable(Ipv4Addr::new(100, 127, 255, 53)));
         assert!(is_identity_assignable(Ipv4Addr::new(100, 127, 254, 255)));
+    }
+
+    /// Whichever block was chosen, the identity allocator never reaches the
+    /// block's DNS address or the /24 around it.
+    #[test]
+    fn no_block_hands_out_its_dns_block_as_an_identity() {
+        for block in crate::block::LocalBlock::candidates() {
+            let identities = block.flow_identities();
+            let base = u32::from(identities.network());
+            for offset in 0..(1u32 << 14) {
+                let address = Ipv4Addr::from(base + offset);
+                assert_eq!(
+                    is_identity_assignable(address),
+                    !block.is_dns_block_address(address),
+                    "{address}"
+                );
+            }
+            assert!(!is_identity_assignable(block.dns()));
+        }
     }
 
     #[test]
