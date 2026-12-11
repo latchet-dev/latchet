@@ -16,21 +16,12 @@ public enum Latchet {
         String(cString: latchet_commit())
     }
 
-    /// The directory a node uses when no state directory is given: the app's
-    /// Application Support directory (`Latchet` inside it) on Apple platforms,
-    /// `$XDG_DATA_HOME/latchet` or `~/.local/share/latchet` elsewhere.
-    public static func defaultStateDirectory() throws -> URL {
-        try platformStateDirectory()
-    }
-
     /// Joins a network and returns the running node.
     ///
-    /// A node has to be told where its key lives. By default it is kept in
-    /// `stateDirectory`, which is `defaultStateDirectory()` when you pass none,
-    /// so the node keeps its name and identity across runs. Pass
-    /// `ephemeral: true` to keep the key in memory instead; combining it with a
-    /// directory fails with `invalid_argument` before anything touches the
-    /// network.
+    /// A node has to be told where its key lives: pass `stateDirectory` to keep
+    /// the key (and with it the node's name and identity) across runs, or
+    /// `ephemeral: true` to keep it in memory. Neither, or both, fails with
+    /// `invalid_argument` before anything touches the network.
     ///
     /// `joinKey` is a credential: keep it out of source code and logs. When it
     /// is nil the library reads the `LATCHET_JOIN` environment variable.
@@ -62,13 +53,18 @@ public enum Latchet {
         }
         if ephemeral && stateDirectory != nil {
             throw LatchetError.invalid(
-                "An ephemeral node has no state directory.",
-                hint: "Pass a state directory, or choose ephemeral, not both."
+                "A node is either ephemeral or keeps a state directory, not both.",
+                hint: "Pass a state directory, or set the ephemeral flag, but not both."
+            )
+        }
+        if !ephemeral && stateDirectory == nil {
+            throw LatchetError.invalid(
+                "The node has no state directory and was not made ephemeral.",
+                hint: "Pass a state directory, or choose ephemeral explicitly."
             )
         }
         var statePath: String?
-        if !ephemeral {
-            let directory = try stateDirectory ?? platformStateDirectory()
+        if let directory = stateDirectory {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
             )

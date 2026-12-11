@@ -68,46 +68,6 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(timeoutMillis(1.5, fallback: 7), 1500)
     }
 
-    func testTheDefaultStateDirectoryIsNamedAfterTheLibrary() throws {
-        let directory = try platformStateDirectory()
-        XCTAssertEqual(directory.lastPathComponent.lowercased(), "latchet")
-    }
-
-    #if canImport(Darwin)
-    func testTheDefaultStateDirectoryIsLatchetInApplicationSupport() throws {
-        let directory = try Latchet.defaultStateDirectory()
-        let support = try FileManager.default.url(
-            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false
-        )
-        XCTAssertEqual(directory.standardizedFileURL.path, support.appendingPathComponent("Latchet").standardizedFileURL.path)
-        XCTAssertTrue(directory.path.contains("Application Support/Latchet"), directory.path)
-    }
-
-    /// Without a state directory the node keeps its key in Application Support,
-    /// private to the user, and finds it again on the next run.
-    func testAnUnnamedStateDirectoryIsCreatedPrivateInApplicationSupport() async throws {
-        try XCTSkipIf(ProcessInfo.processInfo.environment["LATCHET_LAB"] == nil, "needs the lab network")
-        let directory = try Latchet.defaultStateDirectory()
-        let existed = FileManager.default.fileExists(atPath: directory.path)
-        // A run leaves the machine as it found it: only a directory this test
-        // created is removed again.
-        defer { if !existed { try? FileManager.default.removeItem(at: directory) } }
-        try XCTSkipIf(existed, "a Latchet state directory is already there; not touching it")
-        let node = try await Latchet.up(name: "swiftdefault", timeout: 90)
-        let first = try await node.status()
-        node.close()
-        var info = stat()
-        XCTAssertEqual(stat(directory.path, &info), 0)
-        XCTAssertEqual(info.st_mode & 0o777, 0o700, "the state directory is private to the user")
-        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        XCTAssertFalse(files.isEmpty, "the node key is stored there")
-        let again = try await Latchet.up(name: "swiftdefault", timeout: 90)
-        let second = try await again.status()
-        again.close()
-        XCTAssertEqual(first.nodeId, second.nodeId, "the same identity after a restart")
-    }
-    #endif
-
     /// A phone app writes to sockets the other side has dropped all the time.
     /// The write has to fail with an error; a signal here would end the app.
     func testWritingToAClosedPeerFailsInsteadOfRaisingSigpipe() async throws {

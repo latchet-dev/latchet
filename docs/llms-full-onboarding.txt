@@ -15,7 +15,9 @@ nodes publish; no root and no public port.
 
 ## Rules
 
-- Default deny: a connection needs both a policy rule and a published port.
+- A port that is not published is unreachable. Who can reach a published port
+  is set by the policy; a new network starts with a rule that lets every node
+  reach every other node.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 - Keys and join keys never go into code, logs, commits or reports.
@@ -71,7 +73,9 @@ nodes publish; no root and no public port.
 
 ## Rules
 
-- Default deny: a connection needs both a policy rule and a published port.
+- A port that is not published is unreachable. Who can reach a published port
+  is set by the policy; a new network starts with a rule that lets every node
+  reach every other node.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 
@@ -607,12 +611,12 @@ yourself, see [Run the server yourself](quickstart.md#run-the-server-yourself).
 
 You need Python 3.9 or newer and an email address.
 
-## 1. Create a network
+## 1. Open your network
 
 1. Open <https://app.latchet.dev> and sign in with your email address.
-2. Create an organization and a network. A new network allows every node to
-   reach every other node; [policy rules](reference/policy-guide.md) narrow
-   that later.
+2. The panel creates your first network on the first sign-in. Open it. A new
+   network allows every node to reach every other node;
+   [policy rules](reference/policy-guide.md) narrow that later.
 
 ## 2. Create two join keys
 
@@ -650,13 +654,18 @@ import latchet
 threading.Thread(target=HTTPServer(("127.0.0.1", 8080), SimpleHTTPRequestHandler).serve_forever, daemon=True).start()
 
 async def main():
-    node = await latchet.up(name="web", ephemeral=True)  # reads LATCHET_JOIN
+    node = await latchet.up(name="web", state_dir="./web-state")  # reads LATCHET_JOIN
     handle = await node.expose(8000, "127.0.0.1:8080")
     print("web is up", flush=True)
     await asyncio.sleep(3600)
 
 asyncio.run(main())
 ```
+
+The directory `./web-state` keeps the node's key and name, and never goes into
+version control. A single-use key works once; on the next run the node
+reconnects from this directory, so run `server.py` from the same folder every
+time.
 
 Run it in the first terminal:
 
@@ -677,7 +686,7 @@ import asyncio
 import latchet
 
 async def main():
-    node = await latchet.up(name="client", ephemeral=True)  # reads LATCHET_JOIN
+    node = await latchet.up(name="client", state_dir="./client-state")  # reads LATCHET_JOIN
     conn = await node.dial("web", 8000)
     await conn.write(b"GET / HTTP/1.0\r\n\r\n")
     print((await conn.read(200)).decode().splitlines()[0])
@@ -687,7 +696,8 @@ async def main():
 asyncio.run(main())
 ```
 
-Run it in the second terminal, with the second key in `LATCHET_JOIN`:
+Run it in the second terminal, with the second key in `LATCHET_JOIN`. Run it
+from the same folder every time, so that `./client-state` is found again:
 
 ```sh
 python client.py
@@ -698,7 +708,8 @@ HTTP/1.0 200 OK
 ```
 
 The first terminal logs the request. Stop `server.py` with Ctrl+C. The node
-`web` is ephemeral and leaves the network when the process ends. The SDK calls
+`web` keeps its identity in `./web-state` and comes back as `web` the next
+time you start `server.py`. The SDK calls
 are in the [Python reference](reference/api-python.md); the other languages
 are in [Installing an SDK](reference/install-sdk.md).
 
