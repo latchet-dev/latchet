@@ -889,7 +889,7 @@ pub(super) fn routed_icmp_path_for(
         | latchet_proto::netmap::PathKind::RelayTcp(id) => Some(id.clone()),
     });
     Some(latchet_tun::RoutedIcmpPath {
-        router_ip: peer.peer.ip,
+        router_ip: Some(peer.peer.ip),
         relay,
     })
 }
