@@ -304,6 +304,9 @@ pub struct RewriteConfig {
     pub done_grace_ms: u64,
     /// Largest number of packets queued for the device between two polls.
     pub max_queued_packets: usize,
+    /// The local block whose relay hop range traceroute replies come from, or
+    /// `None` for the fixed hop range.
+    pub relay_hop_block: Option<crate::block::LocalBlock>,
 }
 
 impl RewriteConfig {
@@ -324,6 +327,15 @@ impl RewriteConfig {
             udp_idle_ms: 120_000,
             done_grace_ms: 10_000,
             max_queued_packets: 1024,
+            relay_hop_block: None,
+        }
+    }
+
+    /// The address a relay answers traceroute probes from.
+    fn relay_hop(&self, relay: &str) -> Ipv4Addr {
+        match self.relay_hop_block {
+            Some(block) => block.relay_hop(relay),
+            None => latchet_proto::naming::relay_representative_address(relay),
         }
     }
 
@@ -1101,7 +1113,12 @@ impl RewriteTerminator {
             self.host
                 .resolve(IpAddr::V4(header.destination), dst.port(), Proto::Udp)
         else {
+            // Nothing stands behind the address: say so at once, as a host
+            // without a listener would, instead of letting the sender wait.
             self.dropped = self.dropped.saturating_add(1);
+            if let Some(error) = icmp_error(header, payload, header.destination, 3, 3) {
+                self.queue(error);
+            }
             return;
         };
         let (abort, mut abort_rx) = mpsc::channel::<()>(1);
@@ -1327,7 +1344,7 @@ impl RewriteTerminator {
         // Case 1: probe expires at the relay hop before reaching the exit router.
         if header.ttl < hops {
             if let Some(relay) = routed.relay.as_ref() {
-                let source = latchet_proto::naming::relay_representative_address(relay.as_str());
+                let source = self.config.relay_hop(relay.as_str());
                 if let Some(error) = icmp_error(header, payload, source, 11, 0) {
                     self.queue(error);
                 }
@@ -1417,8 +1434,7 @@ impl RewriteTerminator {
                 };
                 if !arrived {
                     if let Some(relay) = route.relay.as_ref() {
-                        let source =
-                            latchet_proto::naming::relay_representative_address(relay.as_str());
+                        let source = self.config.relay_hop(relay.as_str());
                         if let Some(error) = icmp_error(header, payload, source, 11, 0) {
                             self.queue(error);
                         }
@@ -1437,8 +1453,7 @@ impl RewriteTerminator {
             IPPROTO_UDP => {
                 if !arrived {
                     if let Some(relay) = route.relay.as_ref() {
-                        let source =
-                            latchet_proto::naming::relay_representative_address(relay.as_str());
+                        let source = self.config.relay_hop(relay.as_str());
                         if let Some(error) = icmp_error(header, payload, source, 11, 0) {
                             self.queue(error);
                         }
@@ -1455,8 +1470,7 @@ impl RewriteTerminator {
             IPPROTO_TCP => {
                 if !arrived {
                     if let Some(relay) = route.relay.as_ref() {
-                        let source =
-                            latchet_proto::naming::relay_representative_address(relay.as_str());
+                        let source = self.config.relay_hop(relay.as_str());
                         if let Some(error) = icmp_error(header, payload, source, 11, 0) {
                             self.queue(error);
                         }
