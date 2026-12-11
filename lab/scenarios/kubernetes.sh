@@ -109,7 +109,7 @@ data = json.load(sys.stdin)
 for p in data.get("peers", []):
     if p.get("name") == want and p.get("online"):
         ports = sorted(s["proto"] + ":" + str(s["port"]) for s in p.get("services", []))
-        print(p["key"], p.get("ip6") or "-", ",".join(ports))
+        print(p["key"], p["ip6"], ",".join(ports))
         sys.exit(0)
 sys.exit(1)
 ' "$want"

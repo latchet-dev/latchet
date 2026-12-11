@@ -25,12 +25,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-status_of() { # BINARY -> prints "node name ip" when registered
+status_of() { # BINARY -> prints "node name ip6" when registered
     lab_compose_timeout 15 exec -T node_a "$1" --json --state-dir "$STATE" status 2>/dev/null | python3 -c '
 import json, sys
 s = json.load(sys.stdin)
 assert s["control"]["state"] == "registered"
-print(s["node"], s["name"], s["ip"])'
+print(s["node"], s["name"], s["ip6"])'
 }
 
 wait_status() { # BINARY

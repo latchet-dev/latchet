@@ -636,7 +636,7 @@ cp "$SECRETS/policy-exit.json" "$SECRETS/policy-s17.json"
 exit_id="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin policy propose /lab-secrets/policy-s17.json 2>&1 | json_field id)"
 lab_embedded_policy_apply "$SERVER" "$DATA" "$exit_id" "${lock_args[@]}" >/dev/null 2>&1
 wait_route "0.0.0.0/0" || fail_step "exit-route-applied" "the exit route did not come back at the source"
-overlay_ip="$(lab_compose exec -T node_c "$LATCHET" --json --state-dir /tmp/connector1 status 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ip") or "")' 2>/dev/null | tail -1)"
+overlay_ip="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin node list 2>/dev/null | python3 -c 'import json,sys; print(next((n["ip"] for n in json.load(sys.stdin)["nodes"] if n["name"] == "connector1"), ""))' 2>/dev/null | tail -1)"
 
 refuse_forward() {
     local local_port="$1" target="$2" port="$3" label="$4"
