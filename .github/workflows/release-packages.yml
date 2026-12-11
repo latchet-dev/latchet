@@ -26,6 +26,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Every job installs 1.89.0 itself. Naming it here stops rustup from also
+  # installing the rust-toolchain.toml components (rustfmt, clippy) on the first
+  # cargo call, which collides with the ones some runner images ship.
+  RUSTUP_TOOLCHAIN: "1.89.0"
+
 jobs:
   audit-crates:
     runs-on: ubuntu-latest
@@ -311,6 +317,114 @@ jobs:
         with:
           name: go-lib-${{ matrix.target }}
           path: bindings/go/lib/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos-cli:
+    # The two macOS CLI archives and macos-provenance.json, the same files the
+    # release build takes from the Mac builder. The archives are ad-hoc signed
+    # by the linker only; there is no Developer ID signing or notarization.
+    name: macOS CLI archives
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build both archives
+        shell: bash
+        env:
+          LATCHET_DOWNLOAD_URL: https://get.latchet.dev
+          LATCHET_DOCS_URL: https://docs.latchet.dev
+          LATCHET_LOGIN_URL: https://app.latchet.dev
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          LATCHET_BUILD_COMMIT="$(git rev-parse --short=8 HEAD)"
+          export LATCHET_BUILD_COMMIT
+          export INSTALLER_DIST="$PWD/dist/macos"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            bash scripts/build-release.sh --stage-installer "$target"
+          done
+      - name: Check architectures, signature and version stamp
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/macos
+          mkdir verify-arm64 verify-amd64
+          tar -xzf latchet-darwin-arm64.tar.gz -C verify-arm64
+          tar -xzf latchet-darwin-amd64.tar.gz -C verify-amd64
+          [ "$(lipo -archs verify-arm64/latchet)" = arm64 ]
+          [ "$(lipo -archs verify-amd64/latchet)" = x86_64 ]
+          codesign --verify verify-arm64/latchet
+          # macos-15 is Apple silicon, so only the arm64 binary runs here.
+          ver="$(verify-arm64/latchet --version --json)"
+          echo "$ver"
+          python3 - "$ver" "$(git rev-parse --short=8 HEAD)" <<'PY'
+          import json, sys, tomllib
+          data = json.loads(sys.argv[1])
+          want = tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          assert data["version"] == want, f"version mismatch: {data} != {want}"
+          assert data["commit"] == sys.argv[2], f"commit mismatch: {data}"
+          PY
+          rm -rf verify-arm64 verify-amd64
+      - name: Write macos-provenance.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          os_ver="$(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
+          python3 - dist/macos "$GITHUB_REF_NAME" "$(git rev-parse HEAD)" "$os_ver" "$(rustc --version)" <<'PY'
+          import datetime, hashlib, json, pathlib, sys, tomllib
+          out = pathlib.Path(sys.argv[1])
+          ref, commit, os_ver, rustc_ver = sys.argv[2:6]
+          artifacts = []
+          for filename, target in [
+              ("latchet-darwin-arm64.tar.gz", "aarch64-apple-darwin"),
+              ("latchet-darwin-amd64.tar.gz", "x86_64-apple-darwin"),
+          ]:
+              data = (out / filename).read_bytes()
+              artifacts.append({
+                  "filename": filename,
+                  "target": target,
+                  "commit": commit,
+                  "build_host": "github-macos-15",
+                  "os": os_ver,
+                  "rustc": rustc_ver,
+                  "container_image": None,
+                  "container_image_id": None,
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size_bytes": len(data),
+              })
+          manifest = {
+              "schema_version": 1,
+              "ref": ref,
+              "commit": commit,
+              "short_commit": commit[:8],
+              "version": tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"],
+              "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "artifacts": artifacts,
+          }
+          (out / "macos-provenance.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+          ls -l dist/macos
+      - name: Attest the build provenance of the archives
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/macos/latchet-darwin-arm64.tar.gz
+            dist/macos/latchet-darwin-amd64.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-cli
+          path: |
+            dist/macos/latchet-darwin-arm64.tar.gz
+            dist/macos/latchet-darwin-amd64.tar.gz
+            dist/macos/macos-provenance.json
           if-no-files-found: error
           retention-days: 7
 
