@@ -2,8 +2,10 @@
 //!
 //! The route installer in this crate drives the system tools, so the readers do
 //! the same: no netlink or routing socket code of our own. Linux is read with
-//! `ip`; macOS with `ifconfig`, `netstat -rn` and `route -n get`. Elsewhere the
-//! readers say "unsupported" and the callers report the check as not made.
+//! `ip`; macOS with `ifconfig`, `netstat -rn` and `route -n get`; Windows with
+//! `route print`, which gives the interface addresses and routes the block
+//! choice needs but no per-address lookup. Where a reader has no tool it says
+//! "unsupported" and the callers report the check as not made.
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
@@ -25,6 +27,8 @@ pub fn gather(resolv_conf: &Path, control_host: Option<&str>) -> io::Result<Host
         let addresses = run_tool("ifconfig", &[])?;
         let routes = run_tool("netstat", &["-rn", "-f", "inet"])?;
         (parse_ifconfig(&addresses), parse_netstat_routes(&routes))
+    } else if cfg!(windows) {
+        parse_route_print(&run_tool("route", &["print", "-4"])?)
     } else {
         let addresses = run_ip(&["-4", "-o", "addr", "show"])?;
         let routes = run_ip(&["-4", "route", "show", "table", "main"])?;
@@ -304,6 +308,72 @@ pub fn parse_routes(text: &str) -> (Vec<LocalRoute>, Vec<Ipv4Addr>) {
         });
     }
     (routes, gateways)
+}
+
+/// Parses Windows `route print -4` into interface addresses, non-default
+/// routes and the gateways of default routes.
+///
+/// Only the rows of the active route table are read: the destination, the
+/// netmask, the gateway, the interface address and the metric. The headings and the gateway word for directly attached
+/// routes are translated on localised systems, so neither is relied on.
+/// Windows names the interface of a route by its address; that address stands
+/// for the interface here, and every distinct one counts as an interface
+/// address. Rows of our own adapter, whose address is the adapter address of
+/// a candidate block, are left out: the block route through it is not a
+/// conflict with itself.
+pub fn parse_route_print(text: &str) -> (Vec<Subnet>, (Vec<LocalRoute>, Vec<Ipv4Addr>)) {
+    let own: Vec<Ipv4Addr> = latchet_tun::LocalBlock::candidates()
+        .iter()
+        .map(latchet_tun::LocalBlock::self_addr)
+        .collect();
+    let mut interfaces: Vec<Subnet> = Vec::new();
+    let mut routes = Vec::new();
+    let mut gateways = Vec::new();
+    for line in text.lines().take(MAX_LINES) {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        // The gateway word can be several words long once translated, so the
+        // columns are taken from both ends.
+        let [destination, mask, middle @ .., interface, metric] = tokens.as_slice() else {
+            continue;
+        };
+        if middle.is_empty() {
+            // Four columns: the persistent routes, which the active table
+            // already lists when they apply.
+            continue;
+        }
+        let gateway = middle.join(" ");
+        let (Ok(destination), Ok(mask), Ok(interface), Ok(_)) = (
+            destination.parse::<Ipv4Addr>(),
+            mask.parse::<Ipv4Addr>(),
+            interface.parse::<Ipv4Addr>(),
+            metric.parse::<u32>(),
+        ) else {
+            continue;
+        };
+        let mask = u32::from(mask);
+        let prefix = mask.leading_ones();
+        if mask.checked_shl(prefix).unwrap_or(0) != 0 || own.contains(&interface) {
+            continue;
+        }
+        let device = interface.to_string();
+        if !interface.is_loopback() && !interfaces.iter().any(|subnet| subnet.device == device) {
+            interfaces.push(Subnet {
+                device: device.clone(),
+                cidr: Ipv4Cidr::new(interface, 32),
+            });
+        }
+        if prefix == 0 {
+            if let Ok(gateway) = gateway.parse() {
+                gateways.push(gateway);
+            }
+            continue;
+        }
+        routes.push(LocalRoute {
+            cidr: Ipv4Cidr::new(destination, prefix as u8),
+            device,
+        });
+    }
+    (interfaces, (routes, gateways))
 }
 
 /// Parses the name servers of a resolver file.
@@ -630,6 +700,93 @@ mod tests {
         assert_eq!(
             BsdRoute::parse("route: writing to routing socket: not in table\n"),
             None
+        );
+    }
+
+    #[test]
+    fn windows_route_print_lists_interfaces_routes_and_gateways_but_not_our_adapter() {
+        let text = "\
+===========================================================================
+Interface List
+ 12...00 15 5d 01 02 03 ......Microsoft Hyper-V Network Adapter
+  1...........................Software Loopback Interface 1
+===========================================================================
+
+IPv4-Routentabelle
+===========================================================================
+Aktive Routen:
+     Netzwerkziel    Netzwerkmaske          Gateway    Schnittstelle Metrik
+          0.0.0.0          0.0.0.0      192.168.1.1     192.168.1.50     25
+        127.0.0.0        255.0.0.0   Auf Verbindung        127.0.0.1    331
+       100.64.0.0      255.192.0.0   Auf Verbindung  100.101.102.103      5
+  100.101.102.103  255.255.255.255   Auf Verbindung  100.101.102.103    261
+      192.168.1.0    255.255.255.0   Auf Verbindung     192.168.1.50    281
+      198.19.0.0      255.255.0.0   Auf Verbindung       198.19.1.1      5
+        224.0.0.0        240.0.0.0   Auf Verbindung        127.0.0.1    331
+===========================================================================
+Ständige Routen:
+  Netzwerkadresse          Netzmaske  Gatewayadresse  Metrik
+       10.9.0.0      255.255.0.0       192.168.1.1       1
+===========================================================================
+";
+        let (interfaces, (routes, gateways)) = parse_route_print(text);
+        let devices: Vec<&str> = interfaces
+            .iter()
+            .map(|subnet| subnet.device.as_str())
+            .collect();
+        assert_eq!(devices, ["192.168.1.50", "100.101.102.103"]);
+        assert_eq!(gateways, [Ipv4Addr::new(192, 168, 1, 1)]);
+        let listed: Vec<String> = routes
+            .iter()
+            .map(|route| {
+                format!(
+                    "{}/{} {}",
+                    route.cidr.network(),
+                    route.cidr.prefix(),
+                    route.device
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "127.0.0.0/8 127.0.0.1",
+                "100.64.0.0/10 100.101.102.103",
+                "100.101.102.103/32 100.101.102.103",
+                "192.168.1.0/24 192.168.1.50",
+                "224.0.0.0/4 127.0.0.1",
+            ]
+        );
+        // Tailscale's range pushes the choice past the first candidate.
+        let facts = HostFacts {
+            interfaces,
+            routes,
+            gateways,
+            ..HostFacts::default()
+        };
+        let host = crate::tun_check::block_facts(&facts, "latchet0", &[], &[]);
+        let chosen = latchet_tun::choose(&latchet_tun::LocalBlock::candidates(), None, &host)
+            .expect("a free block");
+        assert_eq!(chosen.network(), Ipv4Addr::new(198, 19, 0, 0));
+    }
+
+    #[test]
+    fn windows_route_print_in_a_legacy_code_page_still_parses() {
+        // A Chinese Windows 10 prints the gateway word in GBK; lossy decoding
+        // turns it into replacement characters, still one column.
+        let raw: &[u8] =
+            b"          0.0.0.0          0.0.0.0    192.168.120.1  192.168.120.160     25\r
+        127.0.0.0        255.0.0.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf         127.0.0.1    331\r
+    192.168.120.0    255.255.255.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf   192.168.120.160    281\r
+";
+        let (interfaces, (routes, gateways)) = parse_route_print(&String::from_utf8_lossy(raw));
+        assert_eq!(gateways, [Ipv4Addr::new(192, 168, 120, 1)]);
+        assert_eq!(interfaces.len(), 1);
+        assert_eq!(interfaces[0].device, "192.168.120.160");
+        assert_eq!(routes.len(), 2);
+        assert_eq!(
+            routes[1].cidr,
+            Ipv4Cidr::new(Ipv4Addr::new(192, 168, 120, 0), 24)
         );
     }
 
