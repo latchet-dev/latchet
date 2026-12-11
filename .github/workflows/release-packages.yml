@@ -26,6 +26,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Every job installs 1.89.0 itself. Naming it here stops rustup from also
+  # installing the rust-toolchain.toml components (rustfmt, clippy) on the first
+  # cargo call, which collides with the ones some runner images ship.
+  RUSTUP_TOOLCHAIN: "1.89.0"
+
 jobs:
   audit-crates:
     runs-on: ubuntu-latest
