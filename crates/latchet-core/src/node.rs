@@ -2170,6 +2170,12 @@ impl Node {
             .unwrap_or_default()
     }
 
+    /// The directory this node keeps its state in, or `None` for a node that
+    /// only lives in memory.
+    pub fn state_dir(&self) -> Option<&std::path::Path> {
+        self.inner.location.path()
+    }
+
     /// True when this node serves routed requests.
     pub fn is_router(&self) -> bool {
         self.inner.router.load(Ordering::Acquire)
