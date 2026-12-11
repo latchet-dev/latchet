@@ -49,3 +49,7 @@ branch when you switch on an event kind or an error code.
 ## The network protocol
 
 Wire protocol versioning and compatibility rules are in [Protocol version](spec/compat.md).
+
+The hosted service supports the current and the previous protocol version.
+Before it drops a version, `latchet status` and the panel show a notice for at
+least 6 months.

@@ -64,8 +64,13 @@ The node's `version` string is repeated only when it is 1 to 64 printable ASCII
 characters (`0x21..0x7E`); otherwise the message says `an unknown Latchet
 release`.
 
+How long a hosted service keeps supporting an older version is on [What is
+stable](../stability.md). A node on a version that is about to be dropped learns
+it ahead of time from the `notice` in the `register` result ([Control
+channel](control.md) section 6.1).
+
 The following stay the same in every protocol version, so that two sides of
-different versions always reach this answer: TLS 1.3 with the ALPN of section 1,
+different versions always reach this answer: TLS 1.3 with the control channel's ALPN of section 1,
 the frame format, the request and error response envelopes ([Control
 channel](control.md) sections 2 and 3), the `register` method name, its
 `protocol` and `version` members, and the `version_unsupported` code.

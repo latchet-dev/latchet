@@ -1,0 +1,45 @@
+<!-- source-sha256: 13935b2705314ac5d30eebc6c95b9ca97c54aecd8f3389571f22982034b78c91 -->
+# 哪些接口是稳定的
+
+本页说明哪些部分可以放心依赖，哪些部分还可能变。范围是程序或脚本会用到的接口：各语言 SDK、C ABI、CLI 和错误码。
+
+## 承诺
+
+**稳定**的接口在同一个次版本内升级时保持可用（例如从 `X.Y.0` 升到 `X.Y.4`）。1.0 之前，新的次版本可以改动稳定接口，每一处改动都会在发布说明里列出，并附迁移步骤。1.0 起，稳定接口只在新的主版本里改动。
+
+**实验性**接口在任何一个版本里都可能改动或删除。
+
+新增不算破坏。以后的版本可以新增函数、选项、错误码、事件种类，或 JSON 输出里的字段。写程序时要让新增不会弄坏它：忽略不认识的字段；按事件种类或错误码分支时留一个默认分支。
+
+## 稳定
+
+| 接口 | 涵盖范围 |
+| --- | --- |
+| Rust SDK | `latchet` crate 导出并写入文档的全部内容。它的 struct 和 enum 都是 `#[non_exhaustive]`，所以匹配时要带通配分支。 |
+| Python SDK | `latchet` 包：`up`、节点、连接、UDP、`latchet.sync`、`latchet.asgi`、`latchet.httpx`、`LatchetError`。 |
+| Node.js SDK | `index.d.ts` 声明的全部内容。 |
+| Go SDK | 默认构建下该包导出的 API。 |
+| C ABI | [C ABI](c-abi.md) 列出的基础符号、`latchet_options`、状态码和错误对象。其中任何一项改动时，`LATCHET_ABI_VERSION` 随之改变。 |
+| 错误码 | [错误码表](spec/errors.md)里的错误码。错误码不会改名，也不会被复用。错误信息和提示可能改写措辞。 |
+| CLI | 命令名、参数和 `--json` 输出的字段。面向人的文字可能改写措辞。 |
+| 各 SDK 共有的名称和行为 | [SDK 与 CLI 功能](api-parity.md)描述的内容：密钥存放位置、关闭时的行为、拨号超时和 UDP 大小上限。 |
+
+## 实验性
+
+| 接口 | 范围 |
+| --- | --- |
+| 包模式 | C ABI 里的 packet 符号，以及 Go API 中 `latchet_packet` 构建标签后面的部分。 |
+| 网络锁 | 在[网络锁（实验性）](spec/lock.md)里标为实验性。 |
+| 调优开关 | `LATCHET_DATA_PLANE_THREAD`、`LATCHET_WORKER_THREADS` 这类环境变量。 |
+
+## 不属于公开接口
+
+- 内部库 crate（`latchet-core`、`latchet-proto` 和其他 `latchet-*` crate），以及标了 `#[doc(hidden)]` 的内容。
+- 本地 CLI 与守护进程之间的协议。
+- 状态目录里文件的格式。
+
+## 网络协议
+
+协议版本和兼容规则见[协议版本](spec/compat.md)。
+
+托管服务支持当前和上一个协议版本。停用某个版本之前，`latchet status` 和面板会提前至少 6 个月显示提示。
