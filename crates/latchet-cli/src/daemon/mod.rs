@@ -407,11 +407,14 @@ async fn run_session(
             }
         };
         if let JoinCredential::Token(full) = &credential {
-            // Only a first join is probed; see `probe_first_join`.
+            // Only a first join is probed; see `probe_first_join`. A failed probe
+            // is reported but does not stop the daemon: a control plane started
+            // alongside the node (compose, CI, a reboot) answers a moment later,
+            // and the node's own reconnect loop picks it up.
             if matches!(latchet_core::state::load(&config.location), Ok(None)) {
                 if let Err(error) = crate::cli::probe_first_join(&full.endpoints()).await {
-                    stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-                    return Err(error);
+                    eprintln!("latchet: {} Still trying.", error.message);
+                    eprintln!("latchet: {}", error.hint);
                 }
             }
         }
