@@ -583,7 +583,7 @@ enum SuffixCommand {
     Show,
     /// Change the suffix, for example to int.example.com.
     Set {
-        /// A name with at least two labels.
+        /// A name with at least two labels, or one label with a hyphen or a digit.
         suffix: String,
     },
 }
