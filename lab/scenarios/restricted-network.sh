@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # restricted-network: a first join on a network that blocks the control port
-# says so instead of retrying without a word.
+# says so instead of retrying without a word, and keeps trying.
 #
 # Steps:
-#   blocked-first-join    `latchet up` with a join key stops within a few seconds
-#                         with `control_unavailable`
+#   blocked-first-join    `latchet up` with a join key prints the
+#                         `control_unavailable` message and a hint within a few
+#                         seconds and keeps running
 #   hint-lists-ports      the hint names the control port from the join key, and
 #                         the standard relay port, and no address
 #   open-first-join       with the port open the same command registers
@@ -68,10 +69,12 @@ fi
 a rm -rf "$STATE"
 block || { fail_step "setup" "the drop rule could not be installed"; exit 1; }
 start_s=$SECONDS
-output="$(a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) timeout 60 $LATCHET up --name rn-a --state-dir $STATE 2>&1; echo exit=\$?" | tr -d '\r')"
+output="$(a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) timeout 12 $LATCHET up --name rn-a --state-dir $STATE 2>&1; echo exit=\$?" | tr -d '\r')"
 elapsed=$((SECONDS - start_s))
-if printf '%s' "$output" | grep -q 'control_unavailable\|could not open a connection' \
-    && ! printf '%s' "$output" | grep -q 'exit=0' && [ "$elapsed" -le 15 ]; then
+# timeout ends the daemon with 124: it must still be running when the time is up.
+if printf '%s' "$output" | grep -q 'could not open a connection' \
+    && printf '%s' "$output" | grep -q 'Still trying' \
+    && printf '%s' "$output" | grep -q 'exit=124'; then
     pass_step "blocked-first-join"
     detail="${detail}blocked_s:${elapsed};"
 else
