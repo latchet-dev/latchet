@@ -275,6 +275,8 @@ pub struct Status {
     pub map_version: u64,
     /// Key exchange group of the current control connection.
     pub control_kx: Option<String>,
+    /// A line from the control plane for the person running the node.
+    pub notice: Option<String>,
     /// Visible peers, in network map order.
     pub peers: Vec<PeerStatus>,
 }
@@ -1428,6 +1430,7 @@ impl Node {
             network: registered.as_ref().map(|result| result.network.clone()),
             map_version: self.map_version(),
             control_kx: lock(&self.inner.control_kx).clone(),
+            notice: registered.as_ref().and_then(RegisterResult::display_notice),
             peers,
         }
     }

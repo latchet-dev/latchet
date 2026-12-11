@@ -156,6 +156,10 @@ pub struct StatusView {
     /// Key exchange group of the control connection, such as `X25519MLKEM768`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_kx: Option<String>,
+    /// A line from the control plane, such as a protocol version that will stop
+    /// being supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     /// True when the node is registered and holds a network map, which is
     /// when peers can be reached. The same test as `latchet status --ready`.
     pub ready: bool,
@@ -595,6 +599,7 @@ pub fn status_view(
         }),
         control: ControlView::from_state(&status.state),
         control_kx: status.control_kx.clone(),
+        notice: status.notice.clone(),
         ready: status.state.is_registered() && status.map_version > 0,
         map_version: status.map_version,
         peers: status.peers.len(),
