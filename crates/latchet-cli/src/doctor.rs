@@ -1699,7 +1699,6 @@ fn route_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
 /// doctor says what enabling TUN mode would run into, as a warning because
 /// nothing is broken yet.
 fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
-    const HINT_CONFLICT: &str = "Use the library API or the local proxy instead of TUN mode (they are not affected by address conflicts), or ask the network admin to give the network a different address range.";
     let mut checks = Vec::new();
     let (active, found) = match (&snapshot.status.tun, &snapshot.tun_check) {
         (Some(tun), _) => (true, &tun.checks),
@@ -1723,7 +1722,7 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
                 "tun-addr",
                 ErrorCode::InvalidArgument,
                 format!("The addresses TUN mode uses clash with this host: {text}."),
-                String::from(HINT_CONFLICT),
+                String::from(crate::tun_check::conflict_hint(&found.conflicts)),
             ));
         } else {
             checks.push(Check::warn(
@@ -1731,7 +1730,7 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
                 format!(
                     "TUN mode would be refused because its addresses clash with this host: {text}."
                 ),
-                String::from(HINT_CONFLICT),
+                String::from(crate::tun_check::conflict_hint(&found.conflicts)),
             ));
         }
     } else {

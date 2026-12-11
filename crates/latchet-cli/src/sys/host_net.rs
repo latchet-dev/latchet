@@ -34,6 +34,7 @@ pub fn gather(resolv_conf: &Path, control_host: Option<&str>) -> io::Result<Host
         interfaces,
         ..HostFacts::default()
     };
+    facts.tailscale = tailscale_marker();
     facts.routes = routes;
     facts.gateways = gateways;
     if let Ok(text) = std::fs::read_to_string(resolv_conf) {
@@ -43,6 +44,54 @@ pub fn gather(resolv_conf: &Path, control_host: Option<&str>) -> io::Result<Host
         facts.control = resolve_ipv4(host);
     }
     Ok(facts)
+}
+
+/// Finds Tailscale's footprint on this Linux host: its interface, or the
+/// firewall chain it puts in front of every packet from 100.64.0.0/10.
+///
+/// Returns a short description of what was found. The chain is read with the
+/// firewall tools, which need privilege; without it only the interface can be
+/// seen, and a host that cannot be read this way reports nothing.
+pub fn tailscale_marker() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    if let Ok(link) = run_ip(&["-o", "link", "show", "dev", TAILSCALE_DEVICE]) {
+        if link_is_up(&link) {
+            return Some(format!("the interface {TAILSCALE_DEVICE}"));
+        }
+    }
+    let chain_exists = |program: &str, args: &[&str]| {
+        std::process::Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if chain_exists("iptables", &["-S", TAILSCALE_CHAIN])
+        || chain_exists(
+            "nft",
+            &["list", "chain", "ip", "ts-filter", TAILSCALE_CHAIN],
+        )
+    {
+        return Some(format!("the firewall chain {TAILSCALE_CHAIN}"));
+    }
+    None
+}
+
+/// The interface Tailscale creates on Linux.
+const TAILSCALE_DEVICE: &str = "tailscale0";
+/// The firewall chain Tailscale drops foreign 100.64.0.0/10 sources in.
+const TAILSCALE_CHAIN: &str = "ts-input";
+
+/// Whether `ip -o link show` output describes an interface with the UP flag.
+pub fn link_is_up(text: &str) -> bool {
+    text.lines().take(MAX_LINES).any(|line| {
+        line.split_once('<')
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .is_some_and(|(flags, _)| flags.split(',').any(|flag| flag == "UP"))
+    })
 }
 
 /// Asks the kernel which interface it would send a packet for `address` through.
@@ -463,6 +512,16 @@ mod tests {
         assert_eq!(subnets[1].device, "eth0");
         assert_eq!(subnets[1].cidr, Ipv4Cidr::parse("172.30.0.0/24").unwrap());
         assert_eq!(subnets[2].cidr, Ipv4Cidr::parse("10.9.0.2/32").unwrap());
+    }
+
+    #[test]
+    fn an_interface_counts_only_when_it_is_up() {
+        let up = "5: tailscale0: <POINTOPOINT,MULTICAST,NOARP,UP,LOWER_UP> mtu 1280 qdisc fq_codel state UNKNOWN mode DEFAULT group default qlen 500\\    link/none";
+        let down = "5: tailscale0: <POINTOPOINT,MULTICAST,NOARP> mtu 1280 qdisc noop state DOWN mode DEFAULT group default qlen 500\\    link/none";
+        assert!(link_is_up(up));
+        assert!(!link_is_up(down));
+        assert!(!link_is_up(""));
+        assert!(!link_is_up("Device \"tailscale0\" does not exist."));
     }
 
     #[test]
