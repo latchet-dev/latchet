@@ -126,6 +126,9 @@ pub fn explain(
 ) -> Result<serde_json::Value, ErrorObject> {
     let query_port = parse_explain_port(port)?;
     let map = node.netmap().ok_or_else(no_netmap)?;
+    if src.trim().parse::<std::net::Ipv4Addr>().is_ok() {
+        return Err(address_not_a_node(src));
+    }
     let source = resolve(&map, src);
     let destination = resolve(&map, dst);
     let (allowed, direction, published, reason) = match (&source, &destination) {
@@ -266,6 +269,9 @@ pub fn explain(
                 (_, None) => dst,
                 _ => unreachable!(),
             };
+            if missing.trim().parse::<std::net::Ipv4Addr>().is_ok() {
+                return Err(address_not_a_node(missing));
+            }
             (
                 Some(false),
                 None,
@@ -832,6 +838,14 @@ fn parse_explain_port(text: &str) -> Result<ExplainPort, ErrorObject> {
     }
 }
 
+fn address_not_a_node(text: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        format!("{text} is an IPv4 address, and nodes are not addressed by IPv4."),
+    )
+    .with_hint("Use the node's name, as shown by latchet peers.")
+}
+
 fn no_netmap() -> ErrorObject {
     ErrorObject::new(
         ErrorCode::ControlUnavailable,
@@ -859,16 +873,6 @@ fn resolve<'a>(map: &'a Netmap, text: &str) -> Option<Endpoint<'a>> {
             .peers
             .iter()
             .find(|peer| peer.key == key)
-            .map(Endpoint::Peer);
-    }
-    if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
-        if ip == map.self_node.ip {
-            return Some(Endpoint::SelfNode);
-        }
-        return map
-            .peers
-            .iter()
-            .find(|peer| peer.ip == ip)
             .map(Endpoint::Peer);
     }
     let suffix = map.network.suffix.as_str();
