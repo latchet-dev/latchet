@@ -15,7 +15,9 @@ nodes publish; no root and no public port.
 
 ## Rules
 
-- Default deny: a connection needs both a policy rule and a published port.
+- A port that is not published is unreachable. Who can reach a published port
+  is set by the policy; a new network starts with a rule that lets every node
+  reach every other node.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 - Keys and join keys never go into code, logs, commits or reports.
@@ -71,7 +73,9 @@ nodes publish; no root and no public port.
 
 ## Rules
 
-- Default deny: a connection needs both a policy rule and a published port.
+- A port that is not published is unreachable. Who can reach a published port
+  is set by the policy; a new network starts with a rule that lets every node
+  reach every other node.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 

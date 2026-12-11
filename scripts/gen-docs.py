@@ -731,10 +731,10 @@ def build_llms_txt(full_files, data, ref_texts=None):
     intro = (
         "# Latchet\n\n"
         "> Latchet gives an application or an AI agent a private network of its own. "
-        "Import a library and the process joins an end-to-end encrypted network where "
-        "nothing is reachable unless the service owner published the port and the "
-        "network policy allows the connection, without root, a virtual network "
-        "adapter, or a public port.\n\n"
+        "Import a library and the process joins an end-to-end encrypted network. "
+        "A port that is not published is unreachable, and the network policy decides "
+        "who can reach a published port. It needs no root, virtual network "
+        "adapter, or public port.\n\n"
         "Start with the agent kit when the task is to add Latchet to a project; start "
         "with the protocol specification when the task is to implement or review an "
         "implementation.\n" + footprint_line
