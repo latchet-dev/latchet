@@ -1031,7 +1031,11 @@ the daemon would refuse to start TUN mode. With `--tun` running, a `fail` means
 an address on this host now overlaps one that TUN mode uses. A note about
 `100.100.0.0/16` is only a reminder: some cloud providers keep their metadata
 service and internal DNS there, and a peer address in that range takes that one
-address.
+address. On Linux, a running Tailscale also shows up here: its firewall drops
+every packet from `100.64.0.0/10` that does not arrive through its own
+interface, so the replies of a Latchet device never reach the host. The check
+looks for the `tailscale0` interface (when it is up) or the `ts-input` firewall
+chain.
 
 **What to do.** First choice: use the library API or the local proxy instead of
 `--tun`; neither is affected by address conflicts. Second choice: ask the

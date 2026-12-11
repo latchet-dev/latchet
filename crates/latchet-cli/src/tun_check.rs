@@ -64,6 +64,10 @@ pub struct HostFacts {
     pub nameservers: Vec<Ipv4Addr>,
     /// Addresses of the control plane host.
     pub control: Vec<Ipv4Addr>,
+    /// What shows Tailscale on this Linux host, when it does. Its firewall drops
+    /// every packet from 100.64.0.0/10 that does not arrive through its own
+    /// interface, which includes the replies a Latchet device receives.
+    pub tailscale: Option<String>,
 }
 
 /// What TUN mode takes over, as far as the conflict check is concerned.
@@ -90,6 +94,21 @@ impl Conflict {
     /// One line for logs and human output.
     pub fn text(&self) -> String {
         format!("{} overlaps {}", self.range, self.with)
+    }
+}
+
+/// Words that mark a conflict as Tailscale, for the hint.
+const TAILSCALE_MARK: &str = "Tailscale";
+
+/// The hint for a set of conflicts.
+pub fn conflict_hint(conflicts: &[Conflict]) -> &'static str {
+    if conflicts
+        .iter()
+        .any(|conflict| conflict.with.contains(TAILSCALE_MARK))
+    {
+        "Tailscale is running on this host, and its firewall rules drop 100.64.0.0/10 traffic that does not come through its own interface, so TUN mode cannot work next to it. Turn TUN mode off with `latchet set tun off` and use the local proxy instead with `latchet set local-proxy on`."
+    } else {
+        "Use the library API or the local proxy instead (start without --tun); they are not affected by address conflicts. Otherwise ask the network admin to give the network a different address range."
     }
 }
 
@@ -251,6 +270,27 @@ pub fn check_takeover(
                     with,
                 });
             }
+        }
+    }
+    if let Some(found) = &facts.tailscale {
+        let shared = Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        let hit = takeover
+            .in_use
+            .iter()
+            .find(|address| shared.contains(**address))
+            .map(|address| format!("overlay address {address}"))
+            .or_else(|| {
+                takeover
+                    .mapping
+                    .iter()
+                    .find(|(_, range)| overlaps(*range, shared))
+                    .map(|(name, range)| format!("{name} {}", cidr_text(*range)))
+            });
+        if let Some(range) = hit {
+            conflicts.push(Conflict {
+                range,
+                with: format!("{TAILSCALE_MARK} ({found}), which drops packets from 100.64.0.0/10 that do not arrive through its own interface"),
+            });
         }
     }
     for (with, address) in guarded(facts, &takeover.relays, own_resolver) {
@@ -502,9 +542,7 @@ pub fn refusal(conflicts: &[Conflict]) -> latchet_proto::errors::ErrorObject {
             shown.join("; ")
         ),
     )
-    .with_hint(
-        "Use the library API or the local proxy instead (start without --tun); they are not affected by address conflicts. Otherwise ask the network admin to give the network a different address range.",
-    )
+    .with_hint(conflict_hint(conflicts))
 }
 
 #[cfg(test)]
@@ -654,6 +692,34 @@ mod tests {
         let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "utun5", None);
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert!(conflicts[0].with.contains("utun7"), "{conflicts:?}");
+    }
+
+    #[test]
+    fn tailscale_next_to_a_100_64_overlay_is_a_conflict_with_its_own_hint() {
+        let mut facts = lan();
+        facts.tailscale = Some(String::from("the interface tailscale0"));
+        let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "latchet0", None);
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert!(conflicts[0].with.contains("tailscale0"), "{conflicts:?}");
+        let error = refusal(&conflicts);
+        let hint = error.hint.as_str();
+        assert!(hint.contains("latchet set tun off"), "{hint}");
+        assert!(hint.contains("latchet set local-proxy on"), "{hint}");
+        // Without Tailscale the same addresses are fine.
+        let (none, _) = check_takeover(&takeover(&["100.64.0.2"]), &lan(), "latchet0", None);
+        assert!(none.is_empty(), "{none:?}");
+        // An overlay outside 100.64.0.0/10 is not touched by its rule; a
+        // reserved mapping range lies inside it, so that one still counts.
+        let mut outside = takeover(&["10.235.0.2"]);
+        outside.mapping.clear();
+        let (none, _) = check_takeover(&outside, &facts, "latchet0", None);
+        assert!(none.is_empty(), "{none:?}");
+        // An address conflict keeps the generic hint.
+        assert!(!conflict_hint(&[Conflict {
+            range: String::from("x"),
+            with: String::from("interface eth1 (100.64.0.0/10)"),
+        }])
+        .contains("set tun off"));
     }
 
     #[test]
