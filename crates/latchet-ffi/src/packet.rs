@@ -56,13 +56,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use latchet::{Error, ErrorCode, Node, NodeEvent, Target};
+use latchet_core::state::{self, StateLocation};
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::policy::Proto;
+use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
-use latchet_tun::mapping::{
-    ipv4_route_targets, route_for_hostname, MappingTable, FLOW_IDENTITY_CIDR, HOST_MAPPING_CIDR,
-    MAPPED_RANGES_CIDR,
-};
+use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
+use latchet_tun::pinned::PinnedNames;
 use latchet_tun::{
     run_controlled, Config as StackConfig, Event, IpPacketIo, Stack, StackUpdate, TcpFlow, UdpFlow,
 };
@@ -359,38 +359,196 @@ impl AsyncWrite for PacketIo {
 
 impl IpPacketIo for PacketIo {}
 
-/// The overlay subnet and prefix the node's address belongs to.
+/// The local address block and the seed that spreads names over it.
 ///
-/// The default range of the product covers every address a server assigns unless
-/// it was configured with another range. The network map does not carry the
-/// server's range, so a node outside the default one falls back to the /24 its
-/// address is in; the host only needs a range that contains its own address and
-/// the peers it talks to, and every peer of one network is assigned from the same
-/// pool. The fallback is documented in the module report.
-fn overlay_of(address: Ipv4Addr) -> (Ipv4Cidr, bool) {
-    let default = Ipv4Cidr::parse(latchet_proto::naming::OVERLAY_IPV4_CIDR)
-        .unwrap_or(Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10));
-    if default.contains(address) {
-        return (default, true);
-    }
-    (Ipv4Cidr::new(address, 24), false)
+/// Every address the interface hands out lives in this one block; none of them
+/// comes from the network. The block is chosen once for the node and kept in
+/// the state directory, so a restart gives the same addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalAddresses {
+    block: LocalBlock,
+    seed: [u8; 16],
 }
 
-/// Builds the name records from the node's current view.
-fn dns_records(node: &Node) -> Records {
-    let status = node.status();
-    let suffix = match status.network.as_ref() {
-        Some(network) => network.suffix.clone(),
-        None => return Records::empty(),
+/// What the phone already uses, as far as a library can see.
+///
+/// A mobile system does not let an app read its routing table, so only the
+/// interface addresses and the routes of this network are known. An address in
+/// the carrier-grade NAT range (cellular networks hand those out) rules out the
+/// candidates inside it. The address a candidate gives to the tunnel itself is
+/// ignored: once the host has configured its interface, that address is on the
+/// device and must not push the choice to another block.
+fn host_facts(interfaces: &[(String, Ipv4Addr)], route_targets: &[(Ipv4Addr, u8)]) -> HostFacts {
+    let own: Vec<Ipv4Addr> = LocalBlock::candidates()
+        .iter()
+        .map(LocalBlock::self_addr)
+        .collect();
+    let mut facts = HostFacts::default();
+    let cgnat = Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+    for (name, address) in interfaces {
+        if own.contains(address) || address.is_loopback() {
+            continue;
+        }
+        if cgnat.contains(*address) && facts.cgnat_occupied.is_none() {
+            facts.cgnat_occupied = Some(format!("the interface {name}"));
+        }
+        facts.addresses.push(HostAddress {
+            address: *address,
+            owner: format!("the interface {name}"),
+        });
+    }
+    facts.route_targets = route_targets
+        .iter()
+        .filter(|(_, prefix)| *prefix != 0)
+        .map(|(network, prefix)| Ipv4Cidr::new(*network, *prefix))
+        .collect();
+    facts
+}
+
+/// The IPv4 addresses of the device's interfaces.
+fn interface_addresses() -> Vec<(String, Ipv4Addr)> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| match interface.addr {
+            if_addrs::IfAddr::V4(v4) => Some((interface.name, v4.ip)),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+/// Picks the block: the stored one while it is still usable, else the first
+/// usable candidate.
+fn pick_block(stored: Option<Ipv4Addr>, facts: &HostFacts) -> Result<LocalBlock, FfiError> {
+    let stored = stored.and_then(LocalBlock::candidate);
+    block::choose(&LocalBlock::candidates(), stored, facts).map_err(|blocked| {
+        let reasons: Vec<String> = blocked
+            .iter()
+            .map(|entry| format!("{}: {}", entry.block, entry.reason))
+            .collect();
+        FfiError::unsupported(
+            format!(
+                "No local address block is free on this device ({}).",
+                reasons.join("; ")
+            ),
+            "Disconnect the other VPN or tunnel that uses these address ranges, then attach again.",
+        )
+    })
+}
+
+/// The block and seed of this node, remembering a new choice in the state
+/// directory when there is one.
+fn local_addresses(node: &Node) -> Result<LocalAddresses, FfiError> {
+    let location = node
+        .runtime_unstable()
+        .state_dir()
+        .map(StateLocation::directory);
+    // A damaged preferences file is the daemon's to report; here it only means
+    // nothing was stored, and nothing is written over it.
+    let saved = location
+        .as_ref()
+        .map(state::load_preferences)
+        .transpose()
+        .ok();
+    let preferences = saved.flatten().unwrap_or_default();
+    let routes = ipv4_route_targets(&node.runtime_unstable().routes());
+    let facts = host_facts(&interface_addresses(), &routes);
+    let block = pick_block(preferences.local_block, &facts)?;
+    // The node key is public, so a seed taken from it spreads names the same
+    // way after every restart without any stored secret.
+    let seed = preferences.local_addr_seed.unwrap_or_else(|| {
+        let mut seed = [0u8; 16];
+        seed.copy_from_slice(&node.runtime_unstable().status().node_id.as_bytes()[..16]);
+        seed
+    });
+    if let (Some(location), Some(_)) = (location.as_ref(), saved) {
+        let wanted = (Some(block.network()), Some(seed));
+        if (preferences.local_block, preferences.local_addr_seed) != wanted {
+            let mut updated = preferences;
+            updated.local_block = wanted.0;
+            updated.local_addr_seed = wanted.1;
+            // The choice is a cache: when it cannot be written the next attach
+            // chooses again.
+            let _ = state::save_preferences(location, &updated);
+        }
+    }
+    Ok(LocalAddresses { block, seed })
+}
+
+/// The full names of the node's peers in a network map, as the pinned table
+/// keys them.
+fn peer_names(map: &latchet_proto::netmap::Netmap) -> Vec<String> {
+    map.peers
+        .iter()
+        .map(|peer| {
+            format!(
+                "{}.{}",
+                peer.name.as_str().to_ascii_lowercase(),
+                map.network.suffix
+            )
+        })
+        .collect()
+}
+
+/// Builds the name records from the node's current view, pinning every peer
+/// name to its local address first.
+fn dns_records(node: &Node, block: LocalBlock, pinned: &Mutex<PinnedNames>) -> Records {
+    let Some(map) = node.runtime_unstable().netmap() else {
+        return Records::empty();
     };
-    let mut nodes: Vec<(String, Ipv4Addr)> = Vec::new();
-    if let (Some(name), Some(ip)) = (status.name.as_ref(), status.ip) {
-        nodes.push((name.as_str().to_owned(), ip));
+    let mut pinned = pinned
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let names = peer_names(&map);
+    pinned.sync(names.iter().map(String::as_str));
+    Records::from_block(&map, block, &pinned)
+}
+
+/// Where the interface sends a connection to one destination address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Destination {
+    /// A host name that was mapped to an address for a while.
+    Mapped(String),
+    /// A node, by its full name.
+    Node(String),
+    /// An address of the network's routes, outside the local block.
+    Outside,
+}
+
+/// The tables that turn a destination address back into a name.
+#[derive(Clone)]
+struct Names {
+    block: LocalBlock,
+    mapping: Arc<MappingTable>,
+    pinned: Arc<Mutex<PinnedNames>>,
+}
+
+impl Names {
+    /// Classifies a destination address.
+    ///
+    /// An address inside the local block has to be one this node handed out:
+    /// anything else is refused, and never falls through to a lookup by
+    /// literal address.
+    fn destination(&self, address: Ipv4Addr, now_ms: u64) -> Result<Destination, Error> {
+        if let Some(name) = self.mapping.lookup(address, now_ms) {
+            return Ok(Destination::Mapped(name));
+        }
+        if !self.block.contains(address) {
+            return Ok(Destination::Outside);
+        }
+        let pinned = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match pinned.name_of(address) {
+            Some(name) => Ok(Destination::Node(name.to_owned())),
+            None => Err(Error::new(
+                ErrorCode::NotFound,
+                format!("{address} is not the address of any name this device resolved."),
+            )
+            .with_hint("Connect by name; the address comes from the interface's resolver.")),
+        }
     }
-    for peer in node.peers() {
-        nodes.push((peer.name.as_str().to_owned(), peer.ip));
-    }
-    Records::from_parts(&suffix, &nodes, &node.runtime_unstable().routes())
 }
 
 fn unknown_packet() -> FfiError {
@@ -503,23 +661,24 @@ fn start_interface(
     context: *mut c_void,
     inbound_queue: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), FfiError> {
-    let status = node.status();
-    let address = status.ip.ok_or_else(|| {
-        FfiError::internal("The node has no overlay address after applying a network map.")
-    })?;
-    let (overlay, _) = overlay_of(address);
-    let mut config = StackConfig::new(overlay.network(), overlay.prefix());
+    let LocalAddresses { block, seed } = local_addresses(node)?;
+    let mut config = StackConfig::for_block(block);
     config.mtu = MTU;
-    config.dns = Some(latchet_proto::naming::DNS_OVERLAY_ADDR);
     let mut stack = Stack::new(config).map_err(|error| {
         FfiError::internal(format!(
             "The packet stack rejected its configuration: {error}."
         ))
     })?;
-    stack.set_dns_records(dns_records(node));
+    let pinned = Arc::new(Mutex::new(PinnedNames::new(block, seed)));
+    stack.set_dns_records(dns_records(node, block, &pinned));
     let mapping = stack.mapping().ok_or_else(|| {
         FfiError::internal("The packet stack did not create its name mapping table.")
     })?;
+    let names = Names {
+        block,
+        mapping,
+        pinned,
+    };
 
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
     let (updates, update_queue) = mpsc::channel(UPDATE_QUEUE);
@@ -537,8 +696,8 @@ fn start_interface(
             // the stack reads end of file, or the stack reports a device error.
             let _ = run_controlled(stack, io, events, update_queue).await;
         });
-        let pump_task = runtime.spawn(pump_flows(event_queue, node.clone(), mapping));
-        let watch_task = runtime.spawn(watch_netmap(node.clone(), updates));
+        let pump_task = runtime.spawn(pump_flows(event_queue, node.clone(), names.clone()));
+        let watch_task = runtime.spawn(watch_netmap(node.clone(), updates, names));
         vec![packet_task, pump_task, watch_task]
     });
     if started {
@@ -639,45 +798,39 @@ pub unsafe extern "C" fn latchet_packet_detach(
     })
 }
 
-/// The routes the host points at its interface: one host route per peer, the
-/// reserved DNS address and mapped ranges, and the routed targets.
+/// The routes the host points at its interface: the one local block, which
+/// holds every name this node resolves, the DNS address and the mapped ranges,
+/// plus the routed targets.
 ///
-/// No range is listed for the overlay: the network may use any private range
-/// (the map does not say which), and routing a whole range would take it from
-/// everything else on the device that uses it. A route's catch-all target is
-/// left out on purpose: installing it as the host's default route would capture
-/// the control channel too, so an exit route is reached through the proxy.
-fn config_routes(peers: &[Ipv4Addr], targets: &[(Ipv4Addr, u8)]) -> Vec<String> {
-    let mut routes: Vec<String> = vec![
-        format!("{}/32", latchet_proto::naming::DNS_OVERLAY_ADDR),
-        // Both reserved ranges are covered by one route.
-        MAPPED_RANGES_CIDR.to_string(),
-    ];
-    routes.extend(peers.iter().map(|peer| format!("{peer}/32")));
+/// No route is listed per peer: a peer's address is chosen on this device, so
+/// the block covers it. A route's catch-all target is left out on purpose:
+/// installing it as the host's default route would capture the control channel
+/// too, so an exit route is reached through the proxy.
+fn config_routes(block: LocalBlock, targets: &[(Ipv4Addr, u8)]) -> Vec<String> {
+    let mut routes: Vec<String> = vec![block.cidr().to_string()];
     routes.extend(
         targets
             .iter()
             .filter(|(_, prefix)| *prefix != 0)
             .map(|(target, prefix)| format!("{target}/{prefix}")),
     );
-    routes.sort();
     routes.dedup();
     routes
 }
 
 /// Returns what the host has to configure on its virtual interface as JSON.
 ///
-/// The object carries the interface address with prefix length 32, the overlay
-/// subnet the packet stack assumes, the MTU, the reserved DNS address and the
-/// network suffix, the reserved host mapping and flow identity ranges, and the
-/// routes the host has to point at the interface: one host route per peer, the
-/// DNS address, the mapped ranges and the routed targets. No range is listed
-/// for the overlay, so the rest of it stays with the other apps and tunnels of
-/// the device. A route's catch-all target is left out on purpose: installing it
-/// as the host's default route would capture the control channel too, so an
-/// exit route is reached through the proxy. Everything in the object is derived
-/// from the node's current network map, so the host should call it again after
-/// the map changes; a peer that joins adds a route.
+/// The object carries the interface address with prefix length 32, the MTU,
+/// the resolver address and port, the network suffix, the reserved host mapping
+/// and flow identity ranges, and the routes the host has to point at the
+/// interface: the one local address block, followed by the routed targets. All
+/// local addresses come from that block, which the library picks so that it does
+/// not collide with an address already on the device, and keeps for the node
+/// (in the state directory when there is one). A peer that joins adds no route.
+/// A route's catch-all target is left out on purpose: installing it as the
+/// host's default route would capture the control channel too, so an exit route
+/// is reached through the proxy. The routed targets come from the node's
+/// current network map, so the host should call it again after the map changes.
 ///
 /// The string is owned by the caller and must be released with
 /// `latchet_string_free`.
@@ -694,31 +847,20 @@ pub unsafe extern "C" fn latchet_packet_config_json(
     call(out_error, || {
         let node = node_of(node)?;
         let status = node.status();
-        let address = status.ip.ok_or_else(|| {
-            FfiError::internal("The node has no overlay address after applying a network map.")
-        })?;
         let suffix = status
             .network
             .as_ref()
             .map(|network| network.suffix.clone())
             .unwrap_or_default();
-        let (overlay, default_range) = overlay_of(address);
-        let peers: Vec<Ipv4Addr> = node
-            .peers()
-            .iter()
-            .map(|peer| peer.ip)
-            .filter(|ip| *ip != address)
-            .collect();
+        let LocalAddresses { block, .. } = local_addresses(&node)?;
         let routes = config_routes(
-            &peers,
+            block,
             &ipv4_route_targets(&node.runtime_unstable().routes()),
         );
         #[derive(Serialize)]
         struct PacketConfigDocument {
             address: String,
             prefix_len: u8,
-            overlay: String,
-            overlay_is_default_range: bool,
             mtu: usize,
             dns: String,
             dns_port: u16,
@@ -728,16 +870,14 @@ pub unsafe extern "C" fn latchet_packet_config_json(
             routes: Vec<String>,
         }
         let document = PacketConfigDocument {
-            address: address.to_string(),
+            address: block.self_addr().to_string(),
             prefix_len: 32,
-            overlay: overlay.to_string(),
-            overlay_is_default_range: default_range,
             mtu: MTU,
-            dns: latchet_proto::naming::DNS_OVERLAY_ADDR.to_string(),
+            dns: block.dns().to_string(),
             dns_port: latchet_tun::dns::PORT,
             suffix,
-            mapping: HOST_MAPPING_CIDR.to_string(),
-            flow_identities: FLOW_IDENTITY_CIDR.to_string(),
+            mapping: block.dynamic().to_string(),
+            flow_identities: block.flow_identities().to_string(),
             routes,
         };
         let encoded = serde_json::to_string(&document)
@@ -749,20 +889,16 @@ pub unsafe extern "C" fn latchet_packet_config_json(
 }
 
 /// Serves new flows until the event queue closes.
-async fn pump_flows(
-    mut events: mpsc::Receiver<Event>,
-    node: Arc<Node>,
-    mapping: Arc<MappingTable>,
-) {
+async fn pump_flows(mut events: mpsc::Receiver<Event>, node: Arc<Node>, names: Names) {
     let mut flows = JoinSet::new();
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(Event::Tcp(flow)) => {
-                    flows.spawn(serve_tcp(flow, node.clone(), mapping.clone()));
+                    flows.spawn(serve_tcp(flow, node.clone(), names.clone()));
                 }
                 Some(Event::Udp(flow)) => {
-                    flows.spawn(serve_udp(flow, node.clone(), mapping.clone()));
+                    flows.spawn(serve_udp(flow, node.clone(), names.clone()));
                 }
                 Some(Event::TcpConnect { .. })
                 | Some(Event::Icmp { .. })
@@ -779,14 +915,18 @@ async fn pump_flows(
 }
 
 /// Keeps the answerer's names current as network maps arrive.
-async fn watch_netmap(node: Arc<Node>, updates: mpsc::Sender<StackUpdate>) {
+async fn watch_netmap(node: Arc<Node>, updates: mpsc::Sender<StackUpdate>, names: Names) {
     let mut events = node.events();
     while let Some(event) = events.recv().await {
         if matches!(event, NodeEvent::NetmapApplied { .. }) {
             // A full channel still has a newer map queued; the stack only needs
             // the latest names, and dropping this update is safe because the
             // next one replaces it.
-            let _ = updates.try_send(StackUpdate::DnsRecords(Box::new(dns_records(&node))));
+            let _ = updates.try_send(StackUpdate::DnsRecords(Box::new(dns_records(
+                &node,
+                names.block,
+                &names.pinned,
+            ))));
         }
     }
 }
@@ -822,51 +962,57 @@ fn is_custom_name(node: &Node, name: &str) -> bool {
 /// the router the route names and carries the name instead of the address.
 async fn dial(
     node: &Node,
-    mapping: &MappingTable,
+    names: &Names,
     address: Ipv4Addr,
     port: u16,
 ) -> Result<latchet::TcpStream, Error> {
-    if let Some(name) = mapping.lookup(address, latchet_tun::now_ms()) {
-        if is_custom_name(node, &name) {
-            return node.dial(name.as_str(), port).await;
+    match names.destination(address, latchet_tun::now_ms())? {
+        Destination::Mapped(name) => {
+            if is_custom_name(node, &name) {
+                return node.dial(name.as_str(), port).await;
+            }
+            let routes = node.runtime_unstable().routes();
+            let route = route_for_hostname(&routes, &name, Proto::Tcp, port)
+                .ok_or_else(|| no_route(&name, port))?;
+            node.dial_via(router_of(route), &name, port).await
         }
-        let routes = node.runtime_unstable().routes();
-        let route = route_for_hostname(&routes, &name, Proto::Tcp, port)
-            .ok_or_else(|| no_route(&name, port))?;
-        return node.dial_via(router_of(route), &name, port).await;
+        Destination::Node(name) => node.dial(name.as_str(), port).await,
+        Destination::Outside => node.dial_to(address, port).await,
     }
-    node.dial_to(address, port).await
 }
 
 /// Opens the network association behind one UDP flow, with the same routing
 /// rule as [dial].
 async fn dial_udp(
     node: &Node,
-    mapping: &MappingTable,
+    names: &Names,
     address: Ipv4Addr,
     port: u16,
 ) -> Result<latchet::UdpSocket, Error> {
-    if let Some(name) = mapping.lookup(address, latchet_tun::now_ms()) {
-        if is_custom_name(node, &name) {
-            return node.dial_udp(name.as_str(), port).await;
+    match names.destination(address, latchet_tun::now_ms())? {
+        Destination::Mapped(name) => {
+            if is_custom_name(node, &name) {
+                return node.dial_udp(name.as_str(), port).await;
+            }
+            let routes = node.runtime_unstable().routes();
+            let route = route_for_hostname(&routes, &name, Proto::Udp, port)
+                .ok_or_else(|| no_route(&name, port))?;
+            node.dial_udp_via(router_of(route), &name, port).await
         }
-        let routes = node.runtime_unstable().routes();
-        let route = route_for_hostname(&routes, &name, Proto::Udp, port)
-            .ok_or_else(|| no_route(&name, port))?;
-        return node.dial_udp_via(router_of(route), &name, port).await;
+        Destination::Node(name) => node.dial_udp(name.as_str(), port).await,
+        Destination::Outside => node.dial_udp_to(address, port).await,
     }
-    node.dial_udp_to(address, port).await
 }
 
 /// Serves one terminated TCP connection by copying it to a network stream.
-async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, mapping: Arc<MappingTable>) {
+async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, names: Names) {
     use tokio::io::AsyncWriteExt;
     let remote = flow.remote_addr();
     let std::net::IpAddr::V4(peer) = remote.ip() else {
         flow.abort();
         return;
     };
-    match dial(&node, &mapping, peer, remote.port()).await {
+    match dial(&node, &names, peer, remote.port()).await {
         Ok(mut stream) => {
             let _ = tokio::io::copy_bidirectional(&mut flow, &mut stream).await;
             let _ = stream.shutdown().await;
@@ -878,12 +1024,12 @@ async fn serve_tcp(mut flow: TcpFlow, node: Arc<Node>, mapping: Arc<MappingTable
 }
 
 /// Serves one UDP flow by pumping it through one network association.
-async fn serve_udp(mut flow: UdpFlow, node: Arc<Node>, mapping: Arc<MappingTable>) {
+async fn serve_udp(mut flow: UdpFlow, node: Arc<Node>, names: Names) {
     let remote = flow.remote_addr();
     let std::net::IpAddr::V4(peer) = remote.ip() else {
         return;
     };
-    let socket = match dial_udp(&node, &mapping, peer, remote.port()).await {
+    let socket = match dial_udp(&node, &names, peer, remote.port()).await {
         Ok(socket) => socket,
         Err(_error) => {
             return;
@@ -1074,27 +1220,96 @@ mod tests {
         assert_eq!(detach(handle), crate::error::STATUS_OK);
     }
 
-    /// The mobile host routes each peer by itself and never the whole shared
-    /// range, which would take 100.64.0.0/10 (or the network's own range) from
-    /// every other app and tunnel on the phone.
+    fn names_for(block: LocalBlock, peers: &[&str]) -> Names {
+        let mut pinned = PinnedNames::new(block, [7; 16]);
+        pinned.sync(peers.iter().copied());
+        Names {
+            block,
+            mapping: Arc::new(MappingTable::new(block.dynamic(), 8, 60_000)),
+            pinned: Arc::new(Mutex::new(pinned)),
+        }
+    }
+
+    /// The host routes the one local block and the routed targets. A peer adds
+    /// no route, so a phone with many peers still installs a handful of routes
+    /// and takes nothing else from the other apps and tunnels on the device.
     #[test]
-    fn the_config_routes_peers_one_by_one_and_no_overlay_range() {
+    fn the_config_carries_one_block_route_and_no_peer_routes() {
+        let block = LocalBlock::candidates()[0];
         let routes = config_routes(
-            &[Ipv4Addr::new(10, 235, 0, 7), Ipv4Addr::new(10, 235, 0, 3)],
+            block,
             &[
                 (Ipv4Addr::new(198, 51, 100, 0), 24),
                 (Ipv4Addr::UNSPECIFIED, 0),
             ],
         );
+        assert_eq!(routes, ["100.127.0.0/16", "198.51.100.0/24"]);
+        assert_eq!(config_routes(block, &[]), ["100.127.0.0/16"]);
+    }
+
+    /// Carriers hand out addresses in 100.64.0.0/10 to phones, so the first
+    /// candidate inside that range is skipped; the tunnel's own address on the
+    /// device does not count against its block.
+    #[test]
+    fn a_cellular_cgnat_address_moves_the_tunnel_off_100_127() {
+        let candidates = LocalBlock::candidates();
+        let wifi = ("en0".to_owned(), Ipv4Addr::new(192, 168, 1, 20));
+        let facts = host_facts(std::slice::from_ref(&wifi), &[]);
+        assert_eq!(pick_block(None, &facts).expect("block"), candidates[0]);
+
+        let cellular = ("pdp_ip0".to_owned(), Ipv4Addr::new(100, 80, 3, 9));
+        let facts = host_facts(&[wifi.clone(), cellular], &[]);
+        assert_eq!(pick_block(None, &facts).expect("block"), candidates[1]);
+
+        // A block stored while the phone was on wifi gives way to a new one.
+        let stored = Some(candidates[0].network());
+        let cellular = ("pdp_ip0".to_owned(), Ipv4Addr::new(100, 80, 3, 9));
+        let facts = host_facts(&[cellular], &[]);
+        assert_eq!(pick_block(stored, &facts).expect("block"), candidates[1]);
+
+        // The address the host configured on the tunnel itself is not a rival.
+        let own = ("utun4".to_owned(), candidates[0].self_addr());
+        let facts = host_facts(&[wifi, own], &[]);
+        assert_eq!(pick_block(stored, &facts).expect("block"), candidates[0]);
+
+        // A routed target that overlaps a candidate moves the tunnel as well.
+        let facts = host_facts(&[], &[(Ipv4Addr::new(198, 19, 4, 0), 24)]);
+        assert_eq!(pick_block(None, &facts).expect("block"), candidates[0]);
+        let facts = host_facts(&[], &[(Ipv4Addr::new(100, 127, 4, 0), 24)]);
+        assert_eq!(pick_block(None, &facts).expect("block"), candidates[1]);
+    }
+
+    /// An address inside the block resolves through the pinned table by name;
+    /// one the table never handed out is refused instead of being dialled as a
+    /// literal address, and an address outside the block is a routed target.
+    #[test]
+    fn a_dial_target_inside_the_block_must_be_a_pinned_name() {
+        let block = LocalBlock::candidates()[0];
+        let names = names_for(block, &["db.corp.test"]);
+        let pinned = names
+            .pinned
+            .lock()
+            .unwrap()
+            .address_of("db.corp.test")
+            .expect("pinned address");
+        assert!(block.pinned().contains(pinned));
         assert_eq!(
-            routes,
-            [
-                "10.235.0.3/32",
-                "10.235.0.7/32",
-                "100.127.128.0/17",
-                "100.127.255.53/32",
-                "198.51.100.0/24"
-            ]
+            names.destination(pinned, 0).expect("a node"),
+            Destination::Node("db.corp.test".to_owned())
+        );
+        let unpinned = Ipv4Addr::from(u32::from(block.pinned().network()) + 20_000);
+        assert!(names.destination(unpinned, 0).is_err());
+        assert!(names.destination(block.self_addr(), 0).is_err());
+        assert_eq!(
+            names
+                .destination(Ipv4Addr::new(10, 20, 0, 6), 0)
+                .expect("outside"),
+            Destination::Outside
+        );
+        let mapped = names.mapping.bind("http.corp.internal", 0).expect("mapped");
+        assert_eq!(
+            names.destination(mapped, 0).expect("mapped"),
+            Destination::Mapped("http.corp.internal".to_owned())
         );
     }
 }
