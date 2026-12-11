@@ -51,12 +51,19 @@ network, any collision fails with `name_taken` and no suffix is appended.
 
 A registered node's name is fixed for the lifetime of its key; subsequent
 `register` requests carrying a different `name` ignore it and return the
-assigned name.
+assigned name. A node that reconnects cannot rename itself. In an unlocked
+network the server may assign a different name than the one requested (`web`
+becomes `web-2`), and the node logs a warning naming both. In a locked network
+the server never changes a requested name; a collision fails with `name_taken`.
 
 ### 3.1 The network suffix
 
-The network suffix is the DNS zone carried in `network.suffix` (at least two
-lowercase DNS labels, at most 253 bytes).
+The network suffix is the DNS zone carried in `network.suffix`: lowercase DNS
+labels, at most 253 bytes. The suffix is either two or more labels, or one label
+that contains a hyphen or a digit (every ASCII top-level domain is letters only,
+so such a label never collides with one). The control plane checks this when it
+sets the suffix; a node accepts the suffix it receives and applies no stricter
+check, so a network that already uses another single-label suffix keeps working.
 
 ## 4. Tags
 
