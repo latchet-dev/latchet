@@ -223,7 +223,7 @@ $oldVersion = ''
 $newVersion = ''
 if ($registered) {
     if ($Key) {
-        $logout = '& "{0}" down --logout --state-dir "{1}"' -f $exe, $state
+        $logout = '& "{0}" logout --state-dir "{1}"' -f $exe, $state
         # The state directory belongs to the service account; the name is a
         # courtesy, so a file this shell cannot read still gives the next step.
         $identity = $null
