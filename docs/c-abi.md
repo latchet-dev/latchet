@@ -54,6 +54,20 @@ adds `latchet_packet_attach()`, `latchet_packet_input()`,
 manage their own virtual network interface. A node allows one attached packet
 interface at a time, and the callback must not call `latchet_packet_detach()`.
 
+`latchet_packet_config_json()` returns what the host configures on its
+interface: `address` (the interface's own address, prefix length `prefix_len`
+32), `mtu`, `dns` and `dns_port`, `suffix`, `mapping` and `flow_identities`
+(reserved ranges inside the block), and `routes`. No address comes from the
+network. The library picks one local /16 block from a short list of candidates
+that does not collide with an address already on the device (a cellular address
+in `100.64.0.0/10` moves it off the first candidate), keeps it for the node in
+the state directory, and answers every peer name with an address from that
+block. `routes` is that one /16 followed by the network's routed targets; a
+peer adds no route, and a catch-all target is never listed. A connection to an
+address inside the block that the resolver did not hand out is refused. Call
+the function again after the network map changes, because the routed targets
+come from the map.
+
 ## Base symbols
 
 Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
