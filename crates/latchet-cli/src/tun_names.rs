@@ -141,6 +141,10 @@ pub fn hosts_entries(
     names.sort_by(|left, right| left.0.cmp(&right.0));
     names.dedup_by(|left, right| left.0 == right.0);
     names.truncate(MAX_HOSTS_NAMES);
+    // A custom name shares its target's address, and a reverse lookup through
+    // the hosts file answers with the first name on an address: node names go
+    // first so that answer is the node's full name, as the answerer's is.
+    names.sort_by_key(|(_, short, _, _)| short.is_none());
     let mut entries = Vec::with_capacity(4 * names.len());
     for (full, short, address, address6) in names {
         let address6 = address6.filter(|_| ip6);
@@ -457,6 +461,17 @@ mod tests {
             .address_of(&map.peers[1].name.with_suffix(&suffix))
             .expect("pinned");
         assert!(entries.contains(&(IpAddr::V4(second_address), format!("api.{suffix}"))));
+        // On the shared address the node's own name comes first, so a reverse
+        // lookup through the hosts file gives the node name.
+        let on_second: Vec<&str> = entries
+            .iter()
+            .filter(|(address, _)| *address == IpAddr::V4(second_address))
+            .map(|(_, name)| name.as_str())
+            .collect();
+        assert_eq!(
+            on_second.first().copied(),
+            Some(map.peers[1].name.with_suffix(&suffix).as_str())
+        );
         assert!(entries.contains(&(IpAddr::V4(block().self_addr()), format!("me.{suffix}"))));
         assert!(!entries.iter().any(|(_, name)| name.contains("wild")));
     }
