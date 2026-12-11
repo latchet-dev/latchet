@@ -259,7 +259,7 @@ void latchet_listener_free(latchet_listener listener);
  * caller as a file descriptor.
  *
  * On success out_fd holds a close-on-exec descriptor and out_peer_json
- * holds the peer identity as {"key","name","tags","ip"}. The caller owns
+ * holds the peer identity as {"key","name","tags","ip6"}. The caller owns
  * the descriptor: reading, writing, setting deadlines, half-closing and
  * closing it are ordinary socket operations, and closing it ends the network
  * stream. out_stream receives the stream handle for
@@ -395,7 +395,7 @@ void latchet_udp_listener_free(latchet_udp_listener listener);
  * Waits for the next datagram on a published UDP port.
  *
  * On success buffer receives the payload, out_len its length and
- * out_peer_json the sender as {"key","name","tags","ip"}, exactly the
+ * out_peer_json the sender as {"key","name","tags","ip6"}, exactly the
  * object latchet_accept returns. A timeout_ms of zero waits up to the
  * default deadline of 30 seconds and reports timeout when nothing arrived;
  * call again to keep waiting.

@@ -6,14 +6,14 @@ public struct Peer: Hashable, Sendable {
     public var key: String
     public var name: String
     public var tags: [String]
-    /// The overlay address.
-    public var ip: String
+    /// The network address (IPv6).
+    public var ip6: String
 
-    public init(key: String = "", name: String = "", tags: [String] = [], ip: String = "") {
+    public init(key: String = "", name: String = "", tags: [String] = [], ip6: String = "") {
         self.key = key
         self.name = name
         self.tags = tags
-        self.ip = ip
+        self.ip6 = ip6
     }
 
     init(json: String?) {
@@ -29,7 +29,7 @@ public struct Peer: Hashable, Sendable {
             key: object.text("key"),
             name: object.text("name"),
             tags: (object["tags"] as? [Any])?.compactMap { $0 as? String } ?? [],
-            ip: object.text("ip")
+            ip6: object.text("ip6")
         )
     }
 }
@@ -86,8 +86,8 @@ public struct Status: Hashable, Sendable {
     public let nodeId: String
     /// The name the network assigned, once registered.
     public let name: String
-    /// The overlay address assigned to this node.
-    public let ip: String
+    /// This node's network address (IPv6); empty before registration.
+    public let ip6: String
     public let network: Network?
     public let mapVersion: Int
     public let peers: [PeerStatus]
@@ -107,7 +107,7 @@ public struct Status: Hashable, Sendable {
         self.state = object.text("state")
         self.nodeId = object.text("node_id")
         self.name = object.text("name")
-        self.ip = object.text("ip")
+        self.ip6 = object.text("ip6")
         self.network = network
         self.mapVersion = object.int("map_version")
         self.peers = (object["peers"] as? [[String: Any]] ?? []).map { peer in

@@ -53,7 +53,7 @@ type Peer struct {
 	Key  string   `json:"key"`
 	Name string   `json:"name"`
 	Tags []string `json:"tags"`
-	IP   string   `json:"ip"`
+	IP6  string   `json:"ip6"`
 }
 
 // ErrorObject is a failure as the node reports it, without the local status.
@@ -96,8 +96,8 @@ type Status struct {
 	NodeID string `json:"node_id"`
 	// Name is the name the network assigned, once registered.
 	Name string `json:"name"`
-	// IP is the overlay address assigned to this node.
-	IP string `json:"ip"`
+	// IP6 is this node's network address (IPv6), empty before registration.
+	IP6 string `json:"ip6"`
 	// Network is the network this node joined.
 	Network *Network `json:"network"`
 	// MapVersion is the version of the network map in force.

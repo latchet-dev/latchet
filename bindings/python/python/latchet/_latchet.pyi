@@ -29,7 +29,7 @@ class PeerInfo:
     key: str
     name: str
     tags: list[str]
-    ip: str
+    ip6: str
     def as_dict(self) -> dict[str, Any]: ...
 
 class PeerStatus:
@@ -61,7 +61,7 @@ class Status:
     state: str
     node_id: str
     name: Optional[str]
-    ip: Optional[str]
+    ip6: Optional[str]
     network: Optional[dict[str, str]]
     map_version: int
     peers: list[PeerStatus]

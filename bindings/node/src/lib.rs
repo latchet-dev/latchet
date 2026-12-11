@@ -137,8 +137,8 @@ pub struct PeerObject {
     pub name: String,
     /// Tags the network granted the peer.
     pub tags: Vec<String>,
-    /// The peer's overlay address, for display only.
-    pub ip: String,
+    /// The peer's network address (IPv6), for display only.
+    pub ip6: String,
 }
 
 #[napi(object)]
@@ -157,7 +157,7 @@ pub struct NodeStatusObject {
     pub state: String,
     pub node_id: String,
     pub name: Option<String>,
-    pub ip: Option<String>,
+    pub ip6: Option<String>,
     pub network: Option<NetworkObject>,
     /// Network map version in force, as a JavaScript number.
     pub map_version: f64,
@@ -247,7 +247,7 @@ fn peer_object(peer: &PeerInfo) -> PeerObject {
             .iter()
             .map(|tag| tag.as_str().to_owned())
             .collect(),
-        ip: peer.ip.to_string(),
+        ip6: peer.ip6.to_string(),
     }
 }
 
@@ -395,7 +395,7 @@ fn status_object(status: latchet::Status) -> NodeStatusObject {
         state: state_text(&status.state).to_owned(),
         node_id: status.node_id.to_hex(),
         name: status.name.as_ref().map(|name| name.as_str().to_owned()),
-        ip: status.ip.map(|ip| ip.to_string()),
+        ip6: status.ip6.map(|ip| ip.to_string()),
         network: status.network.map(|network| NetworkObject {
             id: network.id.to_string(),
             suffix: network.suffix,

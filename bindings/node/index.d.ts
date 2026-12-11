@@ -23,8 +23,8 @@ export interface PeerInfo {
   readonly name: string
   /** Tags the network granted the peer. */
   readonly tags: readonly string[]
-  /** The peer's overlay address, for display only. */
-  readonly ip: string
+  /** The peer's network address (IPv6), for display only. */
+  readonly ip6: string
 }
 
 /** State of the control connection. */
@@ -67,7 +67,7 @@ export interface NodeStatus {
   readonly state: ConnectionState
   readonly nodeId: string
   readonly name: string | null
-  readonly ip: string | null
+  readonly ip6: string | null
   readonly network: NetworkInfo | null
   /** Version of the network map in force; zero before the first map. */
   readonly mapVersion: number

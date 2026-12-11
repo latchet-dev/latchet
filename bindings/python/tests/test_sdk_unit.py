@@ -148,7 +148,7 @@ class _Peer:
         self.name = name
 
     def as_dict(self) -> dict:
-        return {"key": "ab" * 32, "name": self.name, "tags": [], "ip": "100.64.0.2"}
+        return {"key": "ab" * 32, "name": self.name, "tags": [], "ip6": "fd81:a0f3:8d5a::2"}
 
 
 class _Node:

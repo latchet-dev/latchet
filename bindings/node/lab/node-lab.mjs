@@ -380,7 +380,7 @@ async function runServer(args, sdk) {
       whoisError = { code: error.code, message: error.message }
     }
     const body = JSON.stringify({
-      peer: peer ? { name: peer.name, key: peer.key, ip: peer.ip } : null,
+      peer: peer ? { name: peer.name, key: peer.key, ip6: peer.ip6, has_ip: 'ip' in peer } : null,
       whois_error: whoisError,
       path: req.url,
     })
