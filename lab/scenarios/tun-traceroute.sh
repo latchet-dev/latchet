@@ -51,11 +51,7 @@ lab_exec_detached node_a2 sh -c "LATCHET_JOIN=\$(cat /lab-secrets/t2-direct.toke
 lab_exec_detached node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/t2-relay.token) $LATCHET up --name relaypeer --state-dir /tmp/t2-relay --json >/tmp/t2-relay.out 2>/tmp/t2-relay.log"
 wait_started node_a2 /tmp/t2-direct.out || fatal "direct-peer-start"
 wait_started node_b /tmp/t2-relay.out || fatal "relay-peer-start"
-direct_ip="$(lab_compose exec -T node_a2 "$LATCHET" --json --state-dir /tmp/t2-direct status | json_field ip)"
-relay_ip="$(lab_compose exec -T node_b "$LATCHET" --json --state-dir /tmp/t2-relay status | json_field ip)"
-if [ -z "$direct_ip" ] || [ -z "$relay_ip" ]; then
-    fatal "peer-addresses"
-fi
+SUFFIX="$(sed -n "s/^pub const DOMAIN_SUFFIX: &str = \"\(.*\)\";/\1/p" "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
 
 cat > "$SECRETS/t2-policy.json" <<'JSON'
 {"rules": [{"src": ["tag:saas"], "dst": ["tag:echo"], "ports": ["tcp:8000"]}], "tests": [], "endpoints": [], "routes": []}
@@ -86,6 +82,15 @@ run_mode() {
         if [ "$ready" = true ]; then record "$mode.settle-$peer" ok; else record "$mode.settle-$peer" FAIL; fi
     done
     sleep 3
+    # The peers' addresses are the local ones the TUN node's hosts block names.
+    local direct_ip relay_ip
+    direct_ip="$(lab_compose exec -T node_a getent ahostsv4 "directpeer.$SUFFIX" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}')"
+    relay_ip="$(lab_compose exec -T node_a getent ahostsv4 "relaypeer.$SUFFIX" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}')"
+    if [ -z "$direct_ip" ] || [ -z "$relay_ip" ]; then
+        record "$mode.peer-addresses" FAIL
+        return
+    fi
+    local relay_hops="${direct_ip%.*.*}.0."
     local ip label
     for spec in "direct:$direct_ip:1" "relay:$relay_ip:2"; do
         label=${spec%%:*}; rest=${spec#*:}; ip=${rest%%:*}; want=${rest#*:}
@@ -102,7 +107,7 @@ run_mode() {
             fi
             if [ "$want" = 2 ]; then
                 first="$(printf '%s' "$out" | grep -m1 '^ *[0-9]' || true)"
-                if printf '%s' "$first" | grep -q '100\.127\.0\.'; then
+                if printf '%s' "$first" | grep -qF " $relay_hops"; then
                     record "$mode.$label.repaddr" ok
                 else
                     record "$mode.$label.repaddr" FAIL

@@ -57,6 +57,7 @@ json_field() {
 }
 
 client() { lab_compose exec -T node_a "$@"; }
+SUFFIX="$(sed -n "s/^pub const DOMAIN_SUFFIX: &str = \"\(.*\)\";/\1/p" "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
 
 stop_client() {
     client ip route del "$PUBLIC_IP/32" dev latchet0 >/dev/null 2>&1 || true
@@ -138,7 +139,8 @@ start_client() { # [extra flags]
 }
 
 # Verifies that traceroute output lists the expected hops strictly in order:
-#   [optional relay 100.127.0.x], exit_ip, router1, router2, router3, target_ip
+#   [optional relay hop in the block's .0.0/24], exit_ip, router1, router2,
+#   router3, target_ip; exit_ip is the local address the client gives exi2exit
 check_trace_order() {
     local output="$1" exit_ip="$2" r1="$3" r2="$4" r3="$5" dst="$6"
     printf '%s\n' "$output" | python3 -c '
@@ -155,7 +157,8 @@ for line in sys.stdin:
 expected_tail = [exit_ip, r1, r2, r3, dst]
 if hops == expected_tail:
     sys.exit(0)
-if len(hops) == len(expected_tail) + 1 and hops[0].startswith("100.127.0.") and hops[1:] == expected_tail:
+relay_prefix = ".".join(exit_ip.split(".")[:2]) + ".0."
+if len(hops) == len(expected_tail) + 1 and hops[0].startswith(relay_prefix) and hops[1:] == expected_tail:
     sys.exit(0)
 sys.stderr.write(f"expected [opt relay]+{expected_tail}, got {hops}\n")
 sys.exit(1)
@@ -218,11 +221,6 @@ if ! wait_registered compose node_d "$EXIT_STATE"; then
     fail_step "exit-registered" "exi2exit did not register"
     exit 1
 fi
-exit_overlay_ip="$(lab_compose exec -T node_d "$LATCHET" --json --state-dir "$EXIT_STATE" status | json_field ip)"
-if [ -z "$exit_overlay_ip" ]; then
-    fail_step "exit-ip" "could not read exi2exit overlay ip"
-    exit 1
-fi
 
 if ! apply_policy '{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"exit","via":"node:exi2exit","targets":["0.0.0.0/0"],"ports":["tcp:443","icmp"],"src":["tag:client"]}]}'; then
     fail_step "policy-apply" "failed to apply icmp exit route"
@@ -237,8 +235,14 @@ run_mode() {
         fail_step "${mode}.start" "client failed to start"
         return
     fi
-    local label out
+    local label out exit_overlay_ip
     local -a tr_args
+    # The exit router answers as the local address the client gives its name.
+    exit_overlay_ip="$(client getent ahostsv4 "exi2exit.$SUFFIX" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}')"
+    if [ -z "$exit_overlay_ip" ]; then
+        fail_step "${mode}.exit-ip" "the client does not resolve exi2exit"
+        return
+    fi
     for label in U I T; do
         # Wait past the exit node's 1-second 20/s per-source ICMP rate-limit window
         # between consecutive concurrent traceroute bursts.
@@ -274,7 +278,6 @@ if ! wait_registered docker "$NOICMP_EXIT" "$NOICMP_STATE"; then
     fail_step "noicmp-doctor" "exi2noicmp did not register"
     fail_step "noicmp-traceroute" "exi2noicmp did not register"
 else
-    noicmp_ip="$(docker exec "$NOICMP_EXIT" "$LATCHET" --json --state-dir "$NOICMP_STATE" status | json_field ip)"
     if ! apply_policy '{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"exit-noicmp","via":"node:exi2noicmp","targets":["0.0.0.0/0"],"ports":["tcp:443","icmp"],"src":["tag:client"]}]}'; then
         fail_step "noicmp-doctor" "failed to apply exi2noicmp route"
         fail_step "noicmp-traceroute" "failed to apply exi2noicmp route"
@@ -287,6 +290,8 @@ else
             client "$LATCHET" --state-dir "$CLIENT_STATE" ping exi2noicmp >/dev/null 2>&1 && break
             sleep 0.5
         done
+        # The exit router answers as the local address the client gives its name.
+        noicmp_ip="$(client getent ahostsv4 "exi2noicmp.$SUFFIX" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}')"
         doc_out="$(docker exec "$NOICMP_EXIT" "$LATCHET" --json --state-dir "$NOICMP_STATE" doctor 2>&1 || true)"
         if printf '%s' "$doc_out" | python3 -c 'import json,sys
 d = json.load(sys.stdin)

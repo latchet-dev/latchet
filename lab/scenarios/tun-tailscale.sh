@@ -1,22 +1,20 @@
 #!/usr/bin/env bash
-# tun-tailscale: TUN mode refuses to start next to Tailscale on Linux.
+# tun-tailscale: TUN mode starts next to Tailscale on Linux and stays out of
+# its range.
 #
 # Tailscale's firewall drops every packet from 100.64.0.0/10 that does not come
-# in through its own interface, which kills the replies of a Latchet device that
-# uses the same range. The lab has no tailscaled, so a dummy interface called
-# tailscale0 stands in: the check goes by the interface name and its UP flag, as
-# it does on a real host.
+# in through its own interface, which would kill the replies of a Latchet
+# device inside that range. The lab has no tailscaled, so a dummy interface
+# called tailscale0 stands in: the check goes by the interface name and its UP
+# flag, as it does on a real host.
 #
 # Steps:
-#   refused-with-tailscale0   `latchet up --tun` stops before it creates a device
-#                             and the error names Tailscale
-#   hint-names-the-commands   the hint says `latchet set tun off` and
-#                             `latchet set local-proxy on`
-#   no-device                 no latchet0 interface was left behind
-#   doctor-reports-it         doctor on a running node without TUN warns about
-#                             the same conflict
-#   starts-without-it         with the dummy interface gone the same command
-#                             creates latchet0
+#   starts-with-tailscale0   `latchet up --tun` starts and creates latchet0
+#   avoids-its-range         the local block is 198.19.0.0/16, outside
+#                            100.64.0.0/10, and the log says why
+#   tcp-by-name              an HTTP request to the peer by name is answered
+#   doctor-reports-it        doctor on a running node without TUN says TUN mode
+#                            would use 198.19.0.0/16 because of tailscale0
 #
 # Usage: lab/scenarios/tun-tailscale.sh
 set -uo pipefail
@@ -35,6 +33,8 @@ a() { lab_compose exec -T node_a "$@"; }
 
 cleanup() {
     a "$LATCHET" down --state-dir "$STATE" >/dev/null 2>&1 || true
+    lab_compose exec -T node_b "$LATCHET" down --state-dir /tmp/tt-b >/dev/null 2>&1 || true
+    lab_stop_helpers node_b
     a sh -c "pkill -9 -f '[l]atchet up --name tta' >/dev/null 2>&1; ip link del tailscale0 >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     lab_result "$SCENARIO" "$ok" "$detail"
     [ "$ok" = true ]
@@ -48,23 +48,46 @@ if ! lab_network_init || ! lab_server_start; then
     exit 1
 fi
 
+SUFFIX="$(sed -n "s/^pub const DOMAIN_SUFFIX: &str = \"\(.*\)\";/\1/p" "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
+STATE_B=/tmp/tt-b
+lab_exec_detached node_b sh -c "python3 -u /lab/identity_http.py ttb 8080 >/tmp/tt-identity.out 2>&1"
+lab_exec_detached node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $LATCHET up --name ttb --state-dir $STATE_B --json >/tmp/tt-b.out 2>/tmp/tt-b.log"
+if ! lab_wait_for_text node_b /tmp/tt-b.out '"event":"started"' 60; then
+    fail_step "peer" "node_b did not start"
+    exit 1
+fi
+lab_compose exec -T node_b "$LATCHET" expose add 8000 --target 127.0.0.1:8080 --state-dir "$STATE_B" >/dev/null 2>&1 \
+    || fail_step "expose" "node_b could not publish 8000"
+
 a sh -c "rm -rf $STATE; ip link del tailscale0 >/dev/null 2>&1; ip link add tailscale0 type dummy && ip addr add 100.99.0.9/32 dev tailscale0 && ip link set tailscale0 up" \
     || { fail_step "setup" "the stand-in interface could not be created"; exit 1; }
 
-output="$(a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) timeout 90 $LATCHET up --name tta --state-dir $STATE --tun 2>&1; echo exit=\$?" | tr -d '\r')"
-if printf '%s' "$output" | grep -q 'Tailscale' && ! printf '%s' "$output" | grep -q 'exit=0'; then
-    pass_step "refused-with-tailscale0"
+# The block choice is logged at info level, which the default filter hides.
+lab_exec_detached node_a sh -c "RUST_LOG=info LATCHET_JOIN=\$(cat /lab-secrets/join.token) $LATCHET up --name tta --state-dir $STATE --tun --json >/tmp/tt.out 2>/tmp/tt.log"
+if lab_wait_for_text node_a /tmp/tt.out '"event":"started"' 60 && a ip -o link show latchet0 >/dev/null 2>&1; then
+    pass_step "starts-with-tailscale0"
 else
-    fail_step "refused-with-tailscale0" "$(printf '%s' "$output" | tail -4 | tr '\n' ' ')"
+    fail_step "starts-with-tailscale0" "$(a tail -3 /tmp/tt.log 2>/dev/null | tr '\n' ' ')"
 fi
-if printf '%s' "$output" | grep -q 'latchet set tun off' && printf '%s' "$output" | grep -q 'latchet set local-proxy on'; then
-    pass_step "hint-names-the-commands"
-else
-    fail_step "hint-names-the-commands" "$(printf '%s' "$output" | tail -4 | tr '\n' ' ')"
+block="$(a "$LATCHET" --json --state-dir "$STATE" status 2>/dev/null | tr -d '\r' | python3 -c '
+import json, sys
+try:
+    print((json.load(sys.stdin).get("tun") or {}).get("overlay", ""))
+except ValueError:
+    print("")' 2>/dev/null)"
+if [ "$block" = "198.19.0.0/16" ] && a grep -q 'tailscale0' /tmp/tt.log; then pass_step "avoids-its-range"; else
+    fail_step "avoids-its-range" "block=[$block]"
 fi
-if a ip -o link show latchet0 >/dev/null 2>&1; then fail_step "no-device" "latchet0 exists"; else pass_step "no-device"; fi
+body=""
+for _ in $(seq 1 30); do
+    body="$(a curl -sS --max-time 5 "http://ttb.$SUFFIX:8000/" 2>/dev/null | tr -d '\r\n')"
+    [ "$body" = ttb ] && break
+    sleep 1
+done
+if [ "$body" = ttb ]; then pass_step "tcp-by-name"; else fail_step "tcp-by-name" "body=[$body]"; fi
+a "$LATCHET" down --state-dir "$STATE" >/dev/null 2>&1 || true
 
-# Without TUN the node runs, and doctor says what TUN mode would run into.
+# Without TUN the node runs, and doctor says which block TUN mode would use.
 a sh -c "rm -rf $STATE"
 lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $LATCHET up --name tta --state-dir $STATE >/tmp/tt.out 2>/tmp/tt.log"
 deadline=$((SECONDS + 60))
@@ -73,18 +96,7 @@ until a "$LATCHET" --json --state-dir "$STATE" status --ready >/dev/null 2>&1; d
     sleep 0.5
 done
 doctor="$(a "$LATCHET" --json --state-dir "$STATE" doctor 2>&1 | tr -d '\r')"
-if printf '%s' "$doctor" | grep -q 'Tailscale'; then pass_step "doctor-reports-it"; else
+if printf '%s' "$doctor" | grep -q '198.19.0.0/16' && printf '%s' "$doctor" | grep -q 'tailscale0'; then pass_step "doctor-reports-it"; else
     fail_step "doctor-reports-it" "$(printf '%s' "$doctor" | grep -i 'tun' | head -3 | tr '\n' ' ')"
 fi
 a "$LATCHET" down --state-dir "$STATE" >/dev/null 2>&1 || true
-
-a sh -c "ip link del tailscale0; rm -rf $STATE"
-lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $LATCHET up --name tta --state-dir $STATE --tun >/tmp/tt.out 2>/tmp/tt.log"
-deadline=$((SECONDS + 60))
-until a ip -o link show latchet0 >/dev/null 2>&1; do
-    [ "$SECONDS" -lt "$deadline" ] || break
-    sleep 0.5
-done
-if a ip -o link show latchet0 >/dev/null 2>&1; then pass_step "starts-without-it"; else
-    fail_step "starts-without-it" "$(a tail -3 /tmp/tt.log 2>/dev/null | tr '\n' ' ')"
-fi

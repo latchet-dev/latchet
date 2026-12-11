@@ -5,14 +5,15 @@
 # The scenario builds the conflicts the daemon must notice and checks both the
 # behaviour and the report:
 #
-#   overlay-kept         a local interface covers node_a's and node_b's
-#                        overlay addresses; TUN mode still starts because it
-#                        routes each peer by itself: node_b goes through the
-#                        device, the rest of that network keeps the interface
+#   overlay-kept         a local interface sits in 100.64.0.0/10, over the
+#                        addresses the server hands out and next to the first
+#                        local block; TUN mode still starts on a block clear of
+#                        it: node_b is reached by name through the device and
+#                        that network keeps its interface
 #   route-skipped        a route target equals node_a's own LAN, so only that
 #                        route is skipped, status and doctor name it, and the
 #                        overlay and the other route keep working
-#   egress-error         a higher priority policy rule sends overlay traffic out
+#   egress-error         a higher priority policy rule sends block traffic out
 #                        through another interface, so status, doctor and the
 #                        log report an error; once the rule is gone and the
 #                        network map changes, the error clears
@@ -25,6 +26,8 @@ SCENARIO="tun-conflicts"
 LATCHET="$(lab_binary latchet)"
 SERVER="$(lab_binary latchet-server)"
 DATA="$LATCHET_LAB_DATA"
+SUFFIX="$(sed -n "s/^pub const DOMAIN_SUFFIX: &str = \"\(.*\)\";/\1/p" "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
+PEER="connector1.$SUFFIX"
 SECRETS="$LAB_SECRETS_DIR"
 STATE_A=/tmp/tc-a
 STATE_B=/tmp/tc-b
@@ -162,51 +165,39 @@ if ! apply_policy tc-policy-1; then
     exit 0
 fi
 
-# node_a joins once without TUN so its overlay address is known; the address
-# stays the same when the same state directory starts again.
 start_a() { # extra flags
     lab_compose exec -T node_a sh -c "rm -f /tmp/tc-a.out /tmp/tc-a.log" >/dev/null 2>&1
     lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/tc-saas.token) $LATCHET up --name a --state-dir $STATE_A $* --json >/tmp/tc-a.out 2>/tmp/tc-a.log"
     lab_wait_for_text node_a /tmp/tc-a.out '"event":"started"' 60
 }
-if ! start_a; then
-    detail="join:FAIL;"
-    ok=false
-    exit 0
-fi
-overlay_ip="$(lab_compose exec -T node_a "$LATCHET" --json --state-dir "$STATE_A" status 2>/dev/null | json_field ip)"
-stop_a
-if [ -z "$overlay_ip" ]; then
-    detail="join-address:FAIL;"
-    ok=false
-    exit 0
-fi
 
-# --- 1. A local interface covers the overlay address ----------------------
-prefix="${overlay_ip%.*}"
+# --- 1. A local interface in 100.64.0.0/10 ---------------------------------
 lab_compose exec -T node_a sh -c "
     (ip link add cfl0 type dummy || ip link add cfl0 type veth peer name cfl1) >/dev/null 2>&1
-    ip addr add ${prefix}.254/24 dev cfl0 && ip link set cfl0 up" >/dev/null 2>&1
-if ! lab_check node_a sh -c "ip -o -4 addr show dev cfl0 | grep -q '${prefix}.254/24'"; then
+    ip addr add 100.64.0.254/16 dev cfl0 && ip link set cfl0 up" >/dev/null 2>&1
+if ! lab_check node_a sh -c "ip -o -4 addr show dev cfl0 | grep -q '100.64.0.254/16'"; then
     fail_step "overlay.setup" "the conflicting interface could not be created"
 else
-    # The device routes each peer by itself, so a local network over the
-    # overlay addresses is no conflict: TUN mode starts, the peer goes through
-    # the device and the rest of that network keeps its interface.
-    peer_ip="$(lab_compose exec -T node_b "$LATCHET" --json --state-dir "$STATE_B" status 2>/dev/null | json_field ip)"
+    # The device routes only its own block, chosen clear of the interface: TUN
+    # mode starts, the peer goes through the device by name and the rest of
+    # that network keeps its interface.
     if start_a --tun; then
         pass_step "overlay.starts"
+        block="$(status_field tun.overlay | tr -d '"')"
         peer_route=""
         for _ in $(seq 1 30); do
-            peer_route="$(lab_compose exec -T node_a ip -4 route get "$peer_ip" 2>/dev/null | head -1)"
+            peer_ip="$(lab_compose exec -T node_a getent ahostsv4 "$PEER" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}')"
+            [ -n "$peer_ip" ] && peer_route="$(lab_compose exec -T node_a ip -4 route get "$peer_ip" 2>/dev/null | head -1)"
             printf '%s' "$peer_route" | grep -q 'dev latchet0' && break
             sleep 0.5
         done
-        other_route="$(lab_compose exec -T node_a ip -4 route get "${prefix}.200" 2>/dev/null | head -1)"
-        if printf '%s' "$peer_route" | grep -q 'dev latchet0' && printf '%s' "$other_route" | grep -q 'dev cfl0'; then
+        other_route="$(lab_compose exec -T node_a ip -4 route get 100.64.0.200 2>/dev/null | head -1)"
+        code="$(lab_compose exec -T node_a curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://$PEER:8000/" 2>/dev/null | tr -d '\r')"
+        if [ "$block" != "100.127.0.0/16" ] && printf '%s' "$peer_route" | grep -q 'dev latchet0' \
+            && printf '%s' "$other_route" | grep -q 'dev cfl0' && [ "$code" = 200 ]; then
             pass_step "overlay.peer-routed-rest-kept"
         else
-            fail_step "overlay.peer-routed-rest-kept" "peer=[$peer_route] other=[$other_route]"
+            fail_step "overlay.peer-routed-rest-kept" "block=[$block] peer=[$peer_route] other=[$other_route] http=$code"
         fi
         report="$(lab_compose exec -T node_a "$LATCHET" doctor --json --state-dir "$STATE_A" 2>&1)"
         if [ "$(report_field "$report" tun-egress verdict)" = ok ] \
@@ -253,8 +244,8 @@ else
     else
         fail_step "route.egress-ok" "$(report_field "$report" tun-egress message)"
     fi
-    # The rest works: the overlay carries an HTTP request to the router.
-    peer_ip="$(lab_compose exec -T node_b "$LATCHET" --json --state-dir "$STATE_B" status 2>/dev/null | json_field ip)"
+    # The rest works: the block carries an HTTP request to the router by name.
+    peer_ip="$PEER"
     code=""
     for _ in $(seq 1 30); do
         code="$(lab_compose exec -T node_a curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "http://$peer_ip:8000/" 2>/dev/null | tr -d '\r')"
@@ -272,12 +263,17 @@ else
 fi
 stop_a
 
-# --- 3. A policy rule steals the overlay -----------------------------------
+# --- 3. A policy rule steals the block --------------------------------------
+# The rule's table covers every candidate block, which the main table leaves
+# free: whichever block is chosen (the state directory may keep one from the
+# steps above), the rule takes its traffic.
 lab_compose exec -T node_a sh -c "
     ip link add cfl0 type dummy >/dev/null 2>&1 || ip link add cfl0 type veth peer name cfl1 >/dev/null 2>&1
     ip link set cfl0 up
     ip route add 100.64.0.0/10 dev cfl0 table 200
-    ip rule add priority 100 to 100.64.0.0/10 lookup 200" >/dev/null 2>&1
+    ip route add 198.18.0.0/15 dev cfl0 table 200
+    ip route add 10.213.0.0/16 dev cfl0 table 200
+    ip rule add priority 100 lookup 200" >/dev/null 2>&1
 if ! lab_check node_a sh -c "ip rule show | grep -q 'lookup 200'"; then
     fail_step "egress.setup" "the policy rule could not be created"
 elif ! start_a --tun; then

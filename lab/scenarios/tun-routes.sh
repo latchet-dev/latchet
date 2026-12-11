@@ -1,28 +1,28 @@
 #!/usr/bin/env bash
-# tun-routes: TUN mode routes each peer by itself, never a range.
+# tun-routes: TUN mode routes its local block in one route, never the range
+# the server hands out and never a peer by itself.
 #
 # The control plane hands out addresses from 10.235.0.0/24, a range of its own
 # as hosted networks use. node_a runs --tun --local-proxy; node_b, node_c
 # and later node_d are plain peers. Before node_a starts, its host already has a
-# host route for node_c's address through another interface, as another VPN
-# would.
+# host route for an address in that range through another interface, as another
+# VPN would.
 #
 # Steps:
-#   device-host-address   latchet0 carries node_a's address as /32
-#   status-range          status (human and --json tun.overlay) names the
-#                         network's own range 10.235.0.0/24, not the default
-#   no-range-route        no route through latchet0 covers more than one address
-#                         except Latchet's reserved blocks in 100.127.0.0/16
-#                         (relay hops, mapped ranges); 10.192.0.0/10, 10.235.0.0/24 and
+#   device-host-address   latchet0 carries the block's adapter address as /32
+#   status-range          status (human and --json tun.overlay) names the local
+#                         block, not the network's range 10.235.0.0/24
+#   no-range-route        the only route through latchet0 is the block's /16:
+#                         no /32 per peer; 10.192.0.0/10, 10.235.0.0/24 and
 #                         100.64.0.0/10 are routed nowhere
-#   peer-route            node_b's address has a /32 route with metric 1024
-#   peer-reachable        node_b answers ping through the device
-#   identical-skipped     node_c's existing host route keeps its interface, and
-#                         status reports the address as skipped
-#   rules-list-peers      the local proxy's rule set lists node_b's /32 and no
-#                         range of the overlay
-#   peer-added            node_d joins and gets its route
-#   peer-removed          node_b is removed from the network and loses its route
+#   block-route           the block route has metric 1024
+#   peer-reachable        node_b answers ping by name through the device
+#   assigned-untouched    that address keeps the other interface's route,
+#                         nothing is reported as skipped, and node_c is still
+#                         reached by name
+#   peer-added            node_d joins, is named in the hosts block and answers
+#   peer-removed          node_b is removed from the network: its name leaves
+#                         the hosts block and its old address is refused
 #   down-clean            after latchet down no route through latchet0 is left
 #                         and the other interface's route is untouched
 #
@@ -71,19 +71,16 @@ status_of() { # SERVICE
     lab_compose exec -T "$1" "$LATCHET" --json --state-dir "$STATE" status 2>/dev/null
 }
 
-wait_ip() { # SERVICE -> prints the overlay address once registered
-    local deadline=$((SECONDS + 90)) ip
+wait_registered() { # SERVICE
+    local deadline=$((SECONDS + 90))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        ip="$(status_of "$1" | python3 -c '
+        if status_of "$1" | python3 -c '
 import json, sys
 try:
     s = json.load(sys.stdin)
 except ValueError:
     sys.exit(1)
-if s.get("control", {}).get("state") == "registered" and s.get("ip"):
-    print(s["ip"])' 2>/dev/null)"
-        if [ -n "$ip" ]; then
-            printf '%s' "$ip"
+sys.exit(0 if s.get("control", {}).get("state") == "registered" else 1)' 2>/dev/null; then
             return 0
         fi
         sleep 0.5
@@ -91,19 +88,38 @@ if s.get("control", {}).get("state") == "registered" and s.get("ip"):
     return 1
 }
 
-route_of() { # ADDRESS -> the line `ip route show ADDRESS/32` prints
-    a ip -4 route show "$1/32" 2>/dev/null | tr -d '\r' | head -1
+# The first IPv4 address node_a resolves NAME to.
+addr_of() { # NAME
+    a getent ahostsv4 "$1" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}'
 }
 
-wait_route() { # ADDRESS present|absent
-    local deadline=$((SECONDS + 30)) line
+wait_name() { # NAME present|absent
+    local deadline=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        line="$(route_of "$1")"
-        if [ "$2" = present ] && printf '%s' "$line" | grep -q 'dev latchet0'; then return 0; fi
-        if [ "$2" = absent ] && ! printf '%s' "$line" | grep -q 'dev latchet0'; then return 0; fi
+        if [ "$2" = present ] && [ -n "$(addr_of "$1")" ]; then return 0; fi
+        if [ "$2" = absent ] && [ -z "$(addr_of "$1")" ]; then return 0; fi
         sleep 0.5
     done
     return 1
+}
+
+refused() { # ADDRESS PORT
+    [ "$(a python3 -c '
+import socket, sys
+s = socket.socket()
+s.settimeout(5)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    print("connected")
+except ConnectionRefusedError:
+    print("refused")
+except OSError as error:
+    print("other", error)
+' "$1" "$2" 2>&1 | tr -d '\r')" = refused ]
+}
+
+route_of() { # ADDRESS -> the line `ip route show ADDRESS/32` prints
+    a ip -4 route show "$1/32" 2>/dev/null | tr -d '\r' | head -1
 }
 
 lab_reset
@@ -114,55 +130,68 @@ if ! lab_network_init --overlay "$OVERLAY" || ! lab_server_start; then
 fi
 mapfile -t lock_args < <(lab_lock_args)
 
+SUFFIX="$(sed -n "s/^pub const DOMAIN_SUFFIX: &str = \"\(.*\)\";/\1/p" "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
+lab_exec_detached node_c sh -c "python3 -u /lab/identity_http.py c 8080 >/tmp/tr-identity-c.out 2>&1"
+lab_exec_detached node_b sh -c "python3 -u /lab/identity_http.py b 8080 >/tmp/tr-identity-b.out 2>&1"
 start_node node_b trb
 start_node node_c trc
-b_ip="$(wait_ip node_b)" || fail_step "peers-registered" "node_b did not register"
-c_ip="$(wait_ip node_c)" || fail_step "peers-registered" "node_c did not register"
-case "$b_ip" in 10.235.0.*) ;; *) fail_step "overlay-range" "node_b got [$b_ip]" ;; esac
+wait_registered node_b || fail_step "peers-registered" "node_b did not register"
+wait_registered node_c || fail_step "peers-registered" "node_c did not register"
+for service in node_b node_c; do
+    lab_compose exec -T "$service" "$LATCHET" expose add 8000 --target 127.0.0.1:8080 --state-dir "$STATE" >/dev/null 2>&1 \
+        || fail_step "expose" "$service could not publish 8000"
+done
+# An address in the network's own range that another VPN routes on node_a.
+c_ip=10.235.0.77
 
-# Another "VPN" already routes node_c's address on node_a.
+# Another "VPN" already routes that address on node_a.
 a sh -c "ip link add trvpn0 type dummy && ip link set trvpn0 up && ip route add $c_ip/32 dev trvpn0"
 
 start_node node_a tra --tun --local-proxy
-a_ip="$(wait_ip node_a)" || fail_step "tun-registered" "node_a did not register"
+wait_registered node_a || fail_step "tun-registered" "node_a did not register"
 deadline=$((SECONDS + 30))
 until a ip -o link show latchet0 >/dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || break
     sleep 0.5
 done
 
-address="$(a ip -4 -o addr show dev latchet0 2>/dev/null | tr -d '\r')"
-if printf '%s' "$address" | grep -q "inet $a_ip/32 "; then pass_step "device-host-address"; else
-    fail_step "device-host-address" "$address"
-fi
-
-json_range="$(status_of node_a | python3 -c '
+block="$(status_of node_a | python3 -c '
 import json, sys
 print((json.load(sys.stdin).get("tun") or {}).get("overlay", ""))' 2>/dev/null)"
+prefix="${block%%.0.0/16}"
+address="$(a ip -4 -o addr show dev latchet0 2>/dev/null | tr -d '\r')"
+if [ -n "$block" ] && printf '%s' "$address" | grep -q "inet $prefix.1.1/32 "; then pass_step "device-host-address"; else
+    fail_step "device-host-address" "block=[$block] $address"
+fi
+
 human="$(a "$LATCHET" --state-dir "$STATE" status 2>/dev/null | tr -d '\r' | grep '^tun ')"
-if [ "$json_range" = "$OVERLAY" ] && printf '%s' "$human" | grep -q "for $OVERLAY\($\|,\)"; then
+case "$block" in
+    */16) block_ok=true ;;
+    *) block_ok=false ;;
+esac
+if [ "$block_ok" = true ] && [ "$block" != "$OVERLAY" ] && printf '%s' "$human" | grep -q "for $block\($\|,\)"; then
     pass_step "status-range"
 else
-    fail_step "status-range" "json=[$json_range] human=[$human]"
+    fail_step "status-range" "json=[$block] human=[$human]"
 fi
 
-wait_route "$b_ip" present
-wide="$(a sh -c 'ip -4 route show table all dev latchet0' 2>/dev/null | tr -d '\r' | awk '{print $1}' \
-    | grep '/' | grep -v '/32$' | grep -v -x -e '100.127.0.0/24' -e '100.127.128.0/17' -e '100.127.128.0/18' -e '100.127.192.0/18' | tr '\n' ' ')"
+wait_name "trb.$SUFFIX" present
+through="$(a sh -c 'ip -4 route show table all dev latchet0' 2>/dev/null | tr -d '\r' | awk '{print $1}' | grep -v '^local$\|^broadcast$')"
+others="$(printf '%s\n' "$through" | grep -v -x -e "$block" -e "$prefix.1.1" | grep . | tr '\n' ' ')"
 ranges="$(a sh -c 'ip -4 route show table all' 2>/dev/null | tr -d '\r' | awk '{print $1}' \
     | grep -x -e '10.192.0.0/10' -e '10.235.0.0/24' -e '100.64.0.0/10' | tr '\n' ' ')"
-if [ -z "$wide" ] && [ -z "$ranges" ]; then pass_step "no-range-route"; else
-    fail_step "no-range-route" "through latchet0: [$wide] ranges: [$ranges]"
+if printf '%s\n' "$through" | grep -qx "$block" && [ -z "$others" ] && [ -z "$ranges" ]; then pass_step "no-range-route"; else
+    fail_step "no-range-route" "through latchet0: [$(printf '%s' "$through" | tr '\n' ' ')] ranges: [$ranges]"
 fi
 
-line="$(route_of "$b_ip")"
+line="$(a ip -4 route show "$block" 2>/dev/null | tr -d '\r' | head -1)"
 if printf '%s' "$line" | grep -q 'dev latchet0' && printf '%s' "$line" | grep -q 'metric 1024'; then
-    pass_step "peer-route"
+    pass_step "block-route"
 else
-    fail_step "peer-route" "[$line]"
+    fail_step "block-route" "[$line]"
 fi
 
-pinged="$(a ping -c 3 -W 2 "$b_ip" 2>&1 | tr -d '\r')"
+pinged="$(a ping -c 3 -W 2 "trb.$SUFFIX" 2>&1 | tr -d '\r')"
 if printf '%s' "$pinged" | grep -q ' 0% packet loss\| [12] received'; then pass_step "peer-reachable"; else
     fail_step "peer-reachable" "$(printf '%s' "$pinged" | tail -2 | tr '\n' ' ')"
 fi
@@ -173,29 +202,34 @@ import json, sys
 s = json.load(sys.stdin)
 for item in (s.get("tun") or {}).get("checks", {}).get("skipped_routes", []):
     print(item["range"], "|", item["with"])' 2>/dev/null)"
-if printf '%s' "$got" | grep -q 'dev trvpn0' && printf '%s' "$skipped" | grep -q "overlay address $c_ip .*trvpn0"; then
-    pass_step "identical-skipped"
+c_name="$(addr_of "trc.$SUFFIX")"
+c_body="$(a curl -sS --max-time 5 "http://trc.$SUFFIX:8000/" 2>/dev/null | tr -d '\r\n')"
+case "$c_name" in "$prefix".*) c_local=true ;; *) c_local=false ;; esac
+if printf '%s' "$got" | grep -q 'dev trvpn0' && [ -z "$skipped" ] && [ "$c_local" = true ] && [ "$c_body" = c ]; then
+    pass_step "assigned-untouched"
 else
-    fail_step "identical-skipped" "route=[$got] skipped=[$skipped]"
-fi
-
-rules="$(a curl -sS -m 10 http://127.0.0.1:7378/latchet/rules/clash.yaml 2>&1 | tr -d '\r')"
-if printf '%s' "$rules" | grep -q "IP-CIDR,$b_ip/32,no-resolve" \
-    && ! printf '%s' "$rules" | grep -q -e '10\.235\.0\.0' -e '100\.64\.0\.0/10' -e '10\.192\.0\.0'; then
-    pass_step "rules-list-peers"
-else
-    fail_step "rules-list-peers" "$(printf '%s' "$rules" | grep IP-CIDR | tr '\n' ' ')"
+    fail_step "assigned-untouched" "route=[$got] skipped=[$skipped] trc=[$c_name] body=[$c_body]"
 fi
 
 start_node node_d trd
-d_ip="$(wait_ip node_d)" || fail_step "peer-added" "node_d did not register"
-if [ -n "${d_ip:-}" ] && wait_route "$d_ip" present; then pass_step "peer-added"; else
-    fail_step "peer-added" "no route for [$d_ip]: $(a ip -4 route show dev latchet0 | tr '\n' ' ')"
+wait_registered node_d || fail_step "peer-added" "node_d did not register"
+d_pinged=false
+if wait_name "trd.$SUFFIX" present; then
+    for _ in $(seq 1 20); do
+        if a ping -c 1 -W 2 -q "trd.$SUFFIX" >/dev/null 2>&1; then d_pinged=true; break; fi
+        sleep 1
+    done
+fi
+if [ "$d_pinged" = true ]; then pass_step "peer-added"; else
+    fail_step "peer-added" "trd=[$(addr_of "trd.$SUFFIX")]"
 fi
 
+b_addr="$(addr_of "trb.$SUFFIX")"
 lab_compose exec -T node_b "$LATCHET" down --state-dir "$STATE" >/dev/null 2>&1 || true
-if admin node remove trb >/dev/null 2>&1 && wait_route "$b_ip" absent; then pass_step "peer-removed"; else
-    fail_step "peer-removed" "$(route_of "$b_ip")"
+if admin node remove trb >/dev/null 2>&1 && wait_name "trb.$SUFFIX" absent && [ -n "$b_addr" ] && refused "$b_addr" 8000; then
+    pass_step "peer-removed"
+else
+    fail_step "peer-removed" "old=[$b_addr] now=[$(addr_of "trb.$SUFFIX")]"
 fi
 
 a "$LATCHET" down --state-dir "$STATE" >/dev/null 2>&1 || true
