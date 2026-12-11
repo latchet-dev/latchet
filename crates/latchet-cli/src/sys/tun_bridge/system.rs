@@ -672,7 +672,7 @@ impl RewriteHost for NodeRewriteHost {
             candidate.online
                 && match address {
                     IpAddr::V4(v4) => candidate.peer.ip == v4,
-                    IpAddr::V6(v6) => candidate.peer.ip6 == Some(v6),
+                    IpAddr::V6(v6) => candidate.peer.ip6 == v6,
                 }
         })?;
         let path = peer.path.as_ref()?;
@@ -696,7 +696,7 @@ impl RewriteHost for NodeRewriteHost {
                 peer.online
                     && match address {
                         IpAddr::V4(v4) => peer.peer.ip == v4,
-                        IpAddr::V6(v6) => peer.peer.ip6 == Some(v6),
+                        IpAddr::V6(v6) => peer.peer.ip6 == v6,
                     }
             })
             .map(|peer| peer.peer.key)?;

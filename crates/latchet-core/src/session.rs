@@ -43,8 +43,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use latchet_proto::control::EventDirection;
 use latchet_proto::errors::ErrorCode;
-use latchet_proto::identity::{NodeId, NodeName, Tag};
+use latchet_proto::identity::{NetworkId, NodeId, NodeName, Tag};
 use latchet_proto::limits::MAX_UDP_PAYLOAD;
+use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{Netmap, NetmapError, PathInfo, PathKind, Peer, Service};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteIn, RouteOut, ViaTarget};
@@ -232,22 +233,18 @@ impl PeerTransport for QuinnTransport {
 
 #[derive(Debug, PartialEq, Eq)]
 enum IpDestination {
-    Peer(NodeId),
     Router(NodeId),
 }
 
 fn select_ip_destination(
-    peer: Option<NodeId>,
     routes: &[RouteOut],
     ip: Ipv4Addr,
     proto: Proto,
     port: u16,
 ) -> Result<IpDestination, SessionError> {
-    match (peer, router_for_ip(routes, ip, proto, port)?) {
-        (Some(_), Some(_)) => Err(SessionError::AmbiguousRoute(ip, port)),
-        (Some(peer), None) => Ok(IpDestination::Peer(peer)),
-        (None, Some(via)) => Ok(IpDestination::Router(via)),
-        (None, None) => Err(SessionError::AddressUnreachable(ip, port)),
+    match router_for_ip(routes, ip, proto, port)? {
+        Some(via) => Ok(IpDestination::Router(via)),
+        None => Err(SessionError::AddressUnreachable(ip, port)),
     }
 }
 
@@ -495,18 +492,19 @@ pub struct PeerInfo {
     pub tags: Vec<Tag>,
     /// The peer's overlay address, for display and TUN mode only.
     pub ip: Ipv4Addr,
-    /// The peer's derived IPv6 overlay address, when present in the map.
-    pub ip6: Option<std::net::Ipv6Addr>,
+    /// The peer's overlay IPv6 address: the map's value, or the derivation
+    /// that defines it when the map left it out.
+    pub ip6: std::net::Ipv6Addr,
 }
 
 impl PeerInfo {
-    fn from_peer(peer: &Peer) -> Self {
+    pub(crate) fn from_peer(peer: &Peer, network: &NetworkId) -> Self {
         Self {
             key: peer.key,
             name: peer.name.clone(),
             tags: peer.tags.clone(),
             ip: peer.ip,
-            ip6: peer.ip6,
+            ip6: peer.ip6.unwrap_or_else(|| node_ip6(network, &peer.key)),
         }
     }
 }
@@ -1426,6 +1424,14 @@ impl NetmapView {
         Ok(())
     }
 
+    /// The peer entry and its public identity, both from one map snapshot.
+    fn peer_with_info(&self, key: &NodeKey) -> Option<(Peer, PeerInfo)> {
+        let map = self.current()?;
+        let peer = map.peers.iter().find(|peer| peer.key.as_bytes() == key)?;
+        let info = PeerInfo::from_peer(peer, &map.network.id);
+        Some((peer.clone(), info))
+    }
+
     fn peer(&self, key: &NodeKey) -> Option<Peer> {
         self.current()?
             .peers
@@ -1843,7 +1849,6 @@ impl SessionLayer {
         port: u16,
     ) -> Result<TcpStream, SessionError> {
         match self.inner.route_for_ip(ip, Proto::Tcp, port)? {
-            IpDestination::Peer(peer) => self.dial_tcp(peer, port).await,
             IpDestination::Router(via) => self.dial_tcp_via(via, ViaTarget::Ip(ip), port).await,
         }
     }
@@ -1854,7 +1859,6 @@ impl SessionLayer {
         port: u16,
     ) -> Result<UdpAssociation, SessionError> {
         match self.inner.route_for_ip(ip, Proto::Udp, port)? {
-            IpDestination::Peer(peer) => self.associate_udp(peer, port).await,
             IpDestination::Router(via) => {
                 self.associate_udp_via(via, ViaTarget::Ip(ip), port).await
             }
@@ -3182,17 +3186,11 @@ impl Inner {
             return Err(SessionError::InvalidPort);
         }
         let map = self.netmap.current();
-        let peer = map.as_ref().and_then(|map| {
-            map.peers
-                .iter()
-                .find(|peer| peer.ip == ip)
-                .map(|peer| peer.key)
-        });
         let routes = map
             .as_ref()
             .and_then(|map| map.self_node.routes_out.as_deref())
             .unwrap_or_default();
-        select_ip_destination(peer, routes, ip, proto, port)
+        select_ip_destination(routes, ip, proto, port)
     }
 
     fn peer_for_ip6(&self, ip: std::net::Ipv6Addr, port: u16) -> Result<NodeId, SessionError> {
@@ -3204,7 +3202,11 @@ impl Inner {
             .and_then(|map| {
                 map.peers
                     .iter()
-                    .find(|peer| peer.ip6 == Some(ip))
+                    .find(|peer| {
+                        peer.ip6
+                            .unwrap_or_else(|| node_ip6(&map.network.id, &peer.key))
+                            == ip
+                    })
                     .map(|peer| peer.key)
             })
             .ok_or(SessionError::Unreachable)
@@ -3769,7 +3771,7 @@ impl Inner {
         mut send: SendStream,
         recv: RecvStream,
     ) {
-        let Some(peer_entry) = self.netmap.peer(&conn.peer()) else {
+        let Some((peer_entry, peer_info)) = self.netmap.peer_with_info(&conn.peer()) else {
             // The peer left the map between the connection check and this
             // stream; the enforcement pass resets it the same way.
             let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
@@ -3822,7 +3824,7 @@ impl Inner {
         );
         permit.send(IncomingTcp {
             stream: TcpStream::new(shared, send, recv, self.spawner()),
-            peer: PeerInfo::from_peer(&peer_entry),
+            peer: peer_info,
         });
     }
 
@@ -3834,7 +3836,7 @@ impl Inner {
         mut send: SendStream,
         recv: RecvStream,
     ) {
-        let Some(peer_entry) = self.netmap.peer(&conn.peer()) else {
+        let Some((peer_entry, peer_info)) = self.netmap.peer_with_info(&conn.peer()) else {
             let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
             return;
         };
@@ -3928,7 +3930,7 @@ impl Inner {
                 dialed: false,
                 _lifetime: lifetime,
             },
-            peer: PeerInfo::from_peer(&peer_entry),
+            peer: peer_info,
         });
     }
 
@@ -5240,7 +5242,7 @@ mod tests {
         ];
         for proto in [Proto::Tcp, Proto::Udp] {
             for _ in 0..2 {
-                let error = select_ip_destination(None, &routes, ip, proto, 8080)
+                let error = select_ip_destination(&routes, ip, proto, 8080)
                     .expect_err("the destination has two routers");
                 assert_eq!(error.code().as_str(), "ambiguous_route");
                 routes.reverse();
@@ -5257,32 +5259,14 @@ mod tests {
             test_route("host", router, "203.0.113.42"),
         ];
         assert_eq!(
-            select_ip_destination(None, &routes, ip, Proto::Tcp, 8080).unwrap(),
+            select_ip_destination(&routes, ip, Proto::Tcp, 8080).unwrap(),
             IpDestination::Router(router)
         );
         assert_eq!(
-            select_ip_destination(None, &routes, ip, Proto::Tcp, 22)
+            select_ip_destination(&routes, ip, Proto::Tcp, 22)
                 .unwrap_err()
                 .code(),
             ErrorCode::NotFound
-        );
-    }
-
-    #[test]
-    fn implicit_ip_dial_refuses_a_peer_and_a_router_for_the_same_address() {
-        let ip = Ipv4Addr::new(100, 64, 0, 42);
-        let peer = NodeId::from_bytes([2; 32]);
-        let routes = [test_route(
-            "host",
-            NodeId::from_bytes([3; 32]),
-            "100.64.0.42",
-        )];
-        let error = select_ip_destination(Some(peer), &routes, ip, Proto::Tcp, 8080)
-            .expect_err("the address names a peer and is covered by a route");
-        assert_eq!(error.code(), ErrorCode::AmbiguousRoute);
-        assert_eq!(
-            select_ip_destination(Some(peer), &routes, ip, Proto::Tcp, 22).unwrap(),
-            IpDestination::Peer(peer)
         );
     }
 

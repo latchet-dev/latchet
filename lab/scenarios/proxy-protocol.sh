@@ -5,6 +5,8 @@
 # The service node writes the header with `expose --proxy-protocol`; HAProxy
 # reads the 0xE0/0xE1 TLVs and turns them into request headers. The scenario
 # also sends a forged X-Latchet-Node header and asserts the proxy replaced it.
+# The header is TCP over IPv6: the source HAProxy reports is the caller's
+# overlay IPv6 address, which the scenario compares with the caller's status.
 #
 # Usage: lab/scenarios/proxy-protocol.sh
 set -uo pipefail
@@ -95,6 +97,8 @@ frontend latchet
     http-request del-header X-Latchet-Tags
     http-request set-header X-Latchet-Node %[fc_pp_tlv(0xE0)]
     http-request set-header X-Latchet-Tags %[fc_pp_tlv(0xE1)]
+    http-request del-header X-Latchet-Src
+    http-request set-header X-Latchet-Src %[src]
     default_backend app
 
 backend app
@@ -144,6 +148,13 @@ if printf '%s' "$reply" | grep -q '"x-latchet-node": "client"'; then
     pass_step "node-name"
 else
     fail_step "node-name" "reply=$reply"
+fi
+client_ip6="$(lab_compose exec -T node_a "$LATCHET" --json --state-dir /tmp/a1-client status 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ip6") or "")' 2>/dev/null | tail -1)"
+seen_src="$(printf '%s' "$reply" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("x-latchet-src",""))' 2>/dev/null | tail -1)"
+if [ -n "$client_ip6" ] && [ "$seen_src" = "$client_ip6" ]; then
+    pass_step "source-ip6"
+else
+    fail_step "source-ip6" "the proxy saw source '$seen_src', the caller's ip6 is '$client_ip6'"
 fi
 if printf '%s' "$reply" | grep -q 'forged'; then
     fail_step "forged-header" "the client's forged header reached the backend: $reply"
