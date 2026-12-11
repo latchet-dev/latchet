@@ -28,6 +28,12 @@ people and coding agents alike.
 The CI runs the same `make check`, the binding tests and the Windows and macOS
 integration tests on every pull request.
 
+## Changes to saved files
+
+From version 0.1.2, a change to the format of `state.json`, `node-config.json`
+or `published.json` must migrate existing files in place. A node that already
+joined a network must not have to join again after an upgrade.
+
 ## Sign off and sign your commits
 
 Every commit needs a `Signed-off-by` line. It certifies that you wrote the
