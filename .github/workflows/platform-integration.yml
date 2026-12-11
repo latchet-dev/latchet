@@ -322,7 +322,7 @@ jobs:
             echo "::error::a resolver file is left"; exit 1
           fi
           if grep -q '^# latchet:' /etc/hosts; then
-            grep -n -A12 '^# latchet:' /etc/hosts
+            sed -n '/^# latchet:/,$p' /etc/hosts | head -20
             echo "::error::the hosts block is left"; exit 1
           fi
           dscacheutil -flushcache || true
