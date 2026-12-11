@@ -30,6 +30,7 @@ pub mod dns;
 mod flow;
 pub mod mapping;
 mod packet;
+pub mod pinned;
 pub mod rewrite;
 pub mod stack;
 
@@ -44,6 +45,7 @@ pub use mapping::{
     RELAY_ROUTE_IPV6_NET, RELAY_ROUTE_IPV6_PREFIX,
 };
 pub use packet::IpPacketIo;
+pub use pinned::PinnedNames;
 pub use rewrite::{
     PeerFuture, PeerRoute, RewriteConfig, RewriteConfigError, RewriteHost, RewriteTarget,
     RewriteTerminator, RoutedIcmpPath, RoutedProbeReply, UdpAssociation, MAX_TRACEROUTE_TTL,
