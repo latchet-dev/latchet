@@ -274,10 +274,18 @@ async fn serve_dns_on(
     responder: &Arc<Mutex<Responder>>,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, ErrorObject> {
     let mut listeners = Vec::new();
+    let mut addresses: Vec<std::net::SocketAddrV4> = Vec::with_capacity(2);
+    // The container address and the proxy's may be the same; one socket
+    // serves both.
     for listen in [settings.listen, settings.local_proxy]
         .into_iter()
         .flatten()
     {
+        if !addresses.contains(&listen) {
+            addresses.push(listen);
+        }
+    }
+    for listen in addresses {
         match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
             Ok(socket) => {
                 tracing::info!(%listen, "the DNS answerer is also served on this address");
@@ -299,4 +307,33 @@ async fn serve_dns_on(
         }
     }
     Ok(listeners)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The container address and the proxy's can be the same; serving both
+    /// must not try to bind the address twice.
+    #[tokio::test]
+    async fn the_same_address_for_containers_and_the_proxy_is_served_once() {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("free port");
+        let std::net::SocketAddr::V4(listen) = probe.local_addr().expect("address") else {
+            panic!("an IPv4 address");
+        };
+        drop(probe);
+        let block = LocalBlock::candidates()[0];
+        let responder = Arc::new(Mutex::new(Responder::for_block(block, 16, 60_000)));
+        let settings = DnsSettings {
+            enabled: true,
+            resolv_conf: false,
+            listen: Some(listen),
+            local_proxy: Some(listen),
+        };
+        let listeners = serve_dns_on(&settings, &responder).await.expect("served");
+        assert_eq!(listeners.len(), 1);
+        for listener in listeners {
+            listener.abort();
+        }
+    }
 }

@@ -30,7 +30,9 @@
 #   mihomo        the generated provider, rule set and DNS set load in the real
 #                 Mihomo, which then routes the private name through Latchet
 #   sing-box      the same with the real sing-box
-#   tun           with TUN mode and --dns the DNS answers the mapped address
+#   tun           with TUN mode and --dns the DNS answers the mapped address,
+#                 also with the userspace stack and a proxy on any port, and
+#                 with --dns-listen on the proxy's own address
 #
 # Usage: lab/scenarios/local-proxy.sh
 set -uo pipefail
@@ -524,6 +526,55 @@ else
     fail_step "tun.daemon" "the TUN daemon did not register"
 fi
 a "$LATCHET" --json --state-dir /tmp/lp-tun down >/dev/null 2>&1
+
+# The userspace stack with a proxy on any port: the proxy and its DNS share one
+# port, and the DNS answers with the mapped address.
+is_mapped() { # ANSWER
+    python3 - "$1" "$PLACEHOLDER" <<'PY'
+import ipaddress, sys
+answer, placeholder = sys.argv[1:3]
+try:
+    address = ipaddress.ip_address(answer)
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if answer != placeholder and any(address in ipaddress.ip_network(n) for n in ("198.18.0.0/15", "100.127.128.0/17")) else 1)
+PY
+}
+start_daemon node_a lp-tun-us /tmp/lp-tun-us --tun --tun-userspace --dns=resolv-conf --local-proxy=127.0.0.1:0
+if wait_registered node_a /tmp/lp-tun-us; then
+    us_view=""
+    for _ in $(seq 1 20); do
+        us_view="$(a "$LATCHET" --json --state-dir /tmp/lp-tun-us local-proxy 2>/dev/null)"
+        printf '%s' "$us_view" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["dns"]["answers"] != "mapped")' 2>/dev/null && break
+        sleep 0.5
+    done
+    us_port="$(printf '%s' "$us_view" | python3 -c 'import json,sys; v=json.load(sys.stdin); p=v["address"].rsplit(":",1)[1]; sys.exit(1) if v["dns"]["address"] != v["address"] else print(p)' 2>/dev/null)"
+    if [ -n "$us_port" ] && [ "$us_port" != 0 ]; then pass_step "tun.userspace-any-port-shared($us_port)"; else fail_step "tun.userspace-any-port-shared" "$us_view"; fi
+    us_mapped="$(a dig +time=3 +tries=1 +short -p "${us_port:-0}" @127.0.0.1 "$NAME" A 2>&1 | tr -d '\r')"
+    is_mapped "$us_mapped" && pass_step "tun.userspace-dns-mapped($us_mapped)" || fail_step "tun.userspace-dns-mapped" "answer=$us_mapped"
+    expect_body "tun.userspace-proxy-reaches-the-site" "^lp-web host=lp-web:8080" a curl -sS -m 15 --proxy "http://127.0.0.1:$us_port" "http://lp-web:8080/"
+else
+    fail_step "tun.userspace-daemon" "the TUN daemon did not register"
+fi
+a "$LATCHET" --json --state-dir /tmp/lp-tun-us down >/dev/null 2>&1
+
+# The container address may be the proxy's own: TUN mode still starts and the
+# one socket answers.
+start_daemon node_a lp-tun-same /tmp/lp-tun-same --tun --dns=resolv-conf --local-proxy=127.0.0.1:7382 --dns-listen=127.0.0.1:7382
+if wait_registered node_a /tmp/lp-tun-same; then
+    mode=""
+    for _ in $(seq 1 20); do
+        mode="$(a "$LATCHET" --json --state-dir /tmp/lp-tun-same status 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["access"]["mode"])' 2>/dev/null)"
+        [ "$mode" = tun ] && break
+        sleep 0.5
+    done
+    [ "$mode" = tun ] && pass_step "tun.same-dns-listen-stays-tun" || fail_step "tun.same-dns-listen-stays-tun" "mode=$mode"
+    same_mapped="$(a dig +time=3 +tries=1 +short -p 7382 @127.0.0.1 "$NAME" A 2>&1 | tr -d '\r')"
+    is_mapped "$same_mapped" && pass_step "tun.same-dns-listen-mapped($same_mapped)" || fail_step "tun.same-dns-listen-mapped" "answer=$same_mapped"
+else
+    fail_step "tun.same-dns-listen-daemon" "the TUN daemon did not register"
+fi
+a "$LATCHET" --json --state-dir /tmp/lp-tun-same down >/dev/null 2>&1
 
 lab_result "$SCENARIO" "$ok" "$detail"
 [ "$ok" = true ]
