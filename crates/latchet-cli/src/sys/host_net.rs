@@ -74,7 +74,7 @@ pub fn tailscale_marker() -> Option<String> {
         }
     }
     let chain_exists = |program: &str, args: &[&str]| {
-        std::process::Command::new(program)
+        crate::sys::tool::command(program)
             .args(args)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -117,7 +117,7 @@ pub fn route_get(address: Ipv4Addr) -> io::Result<Option<String>> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
-    let output = std::process::Command::new("ip")
+    let output = crate::sys::tool::command("ip")
         .args(["-4", "route", "get", &address.to_string()])
         .output()
         .map_err(unsupported_when_missing)?;
@@ -135,7 +135,7 @@ pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
-    let output = std::process::Command::new("ip")
+    let output = crate::sys::tool::command("ip")
         .args(["-6", "route", "get", &address.to_string()])
         .output()
         .map_err(unsupported_when_missing)?;
@@ -180,7 +180,7 @@ fn run_ip(args: &[&str]) -> io::Result<String> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::from(io::ErrorKind::Unsupported));
     }
-    let output = std::process::Command::new("ip")
+    let output = crate::sys::tool::command("ip")
         .args(args)
         .output()
         .map_err(unsupported_when_missing)?;
@@ -192,7 +192,7 @@ fn run_ip(args: &[&str]) -> io::Result<String> {
 
 /// Runs `route` with the arguments of one lookup and returns the interface.
 fn bsd_route_get(args: &[&str]) -> io::Result<Option<String>> {
-    let output = std::process::Command::new("route")
+    let output = crate::sys::tool::command("route")
         .args(args)
         .output()
         .map_err(unsupported_when_missing)?;
@@ -203,7 +203,7 @@ fn bsd_route_get(args: &[&str]) -> io::Result<Option<String>> {
 }
 
 fn run_tool(program: &str, args: &[&str]) -> io::Result<String> {
-    let output = std::process::Command::new(program)
+    let output = crate::sys::tool::command(program)
         .args(args)
         .output()
         .map_err(unsupported_when_missing)?;

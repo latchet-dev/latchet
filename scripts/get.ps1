@@ -623,14 +623,15 @@ try {
     Invoke-WebRequest -Uri "$downloadBase/SHA256SUMS" -OutFile $sums -UseBasicParsing
     # ssh-keygen 8.2 or newer can check the release signature; older ones do
     # not know `-Y verify` and answer with an option error.
-    # The copy that runs as administrator takes the one Windows ships before
-    # anything a user's PATH names.
+    # The copy that runs as administrator takes only the one Windows ships; a
+    # user's PATH is searched only for a per-user install, which runs with that
+    # user's own rights.
     # A 32-bit PowerShell on 64-bit Windows sees System32 redirected to
     # SysWOW64, which has no OpenSSH; Sysnative reaches the real folder.
     $systemFolder = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
     $sshKeygen = Join-Path $env:SystemRoot "$systemFolder\OpenSSH\ssh-keygen.exe"
     if (-not (Test-Path -LiteralPath $sshKeygen -PathType Leaf)) {
-        $found = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $found = if ($User) { Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 } else { $null }
         $sshKeygen = if ($found) { $found.Source } else { $null }
     }
     $canVerify = $false

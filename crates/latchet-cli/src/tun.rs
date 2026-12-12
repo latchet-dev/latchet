@@ -294,7 +294,7 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
-        let output = std::process::Command::new(program).args(args).output()?;
+        let output = crate::sys::tool::command(program).args(args).output()?;
         Ok(CommandOutput {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -319,7 +319,7 @@ impl CommandRunner for SystemRunner {
         env: &[(&str, String)],
     ) -> io::Result<CommandOutput> {
         use std::io::Write as _;
-        let mut child = std::process::Command::new(program)
+        let mut child = crate::sys::tool::command(program)
             .args(args)
             .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(std::process::Stdio::piped())
