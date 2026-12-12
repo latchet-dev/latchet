@@ -337,7 +337,9 @@ impl LocalNames {
 /// lock around this keeps a late write from landing after the removal.
 pub struct NameFiles {
     hosts: Option<HostsBlock>,
-    resolver: Option<Resolver>,
+    /// Shared so the self-check can ask it for conflicts, which may run a
+    /// command, without holding the lock the cleanup needs.
+    resolver: Option<Arc<Resolver>>,
     dns: Ipv4Addr,
     closed: bool,
     writes: u64,
@@ -360,7 +362,7 @@ impl NameFiles {
     pub fn new(hosts: Option<HostsBlock>, resolver: Option<Resolver>, dns: Ipv4Addr) -> Self {
         Self {
             hosts,
-            resolver,
+            resolver: resolver.map(Arc::new),
             dns,
             closed: false,
             writes: 0,
@@ -392,7 +394,7 @@ impl NameFiles {
 
     /// What the answerer is connected to, when it is.
     pub fn resolver_kind(&self) -> Option<&'static str> {
-        self.resolver.as_ref().map(Resolver::kind)
+        self.resolver.as_deref().map(Resolver::kind)
     }
 
     /// True when the hosts block is written.
@@ -854,15 +856,14 @@ fn settle(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = (probe == Probe::Right).then_some(key);
     let failing = probe != Probe::Right;
-    let resolver_conflicts = if failing {
-        lock_files(files)
-            .resolver
-            .as_ref()
-            .map(|resolver| resolver.conflicts(&set.domains))
-            .unwrap_or_default()
+    let resolver = if failing {
+        lock_files(files).resolver.clone()
     } else {
-        Vec::new()
+        None
     };
+    let resolver_conflicts = resolver
+        .map(|resolver| resolver.conflicts(&set.domains))
+        .unwrap_or_default();
     let proxy = (probe == Probe::Missing).then(|| (lookups.proxy)());
     compose_notes(&NoteInput {
         suffix,
@@ -1321,6 +1322,58 @@ mod tests {
         Passed::default()
     }
 
+    /// Runs `resolvectl domain` and records whether the name files were
+    /// locked while it ran.
+    #[derive(Default)]
+    struct LockWatcher {
+        files: Mutex<Option<std::sync::Weak<Mutex<NameFiles>>>>,
+        locked: Mutex<Vec<bool>>,
+    }
+
+    impl crate::tun::CommandRunner for LockWatcher {
+        fn run(&self, _program: &str, args: &[String]) -> io::Result<crate::tun::CommandOutput> {
+            if args.first().map(String::as_str) == Some("domain") {
+                let files = self.files.lock().expect("lock").clone();
+                if let Some(files) = files.and_then(|files| files.upgrade()) {
+                    let busy = matches!(files.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+                    self.locked.lock().expect("lock").push(busy);
+                }
+            }
+            Ok(crate::tun::CommandOutput {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    /// Asking the resolver for conflicts can run a slow command; the cleanup
+    /// must not wait for it behind the lock of the name files.
+    #[test]
+    fn resolver_conflicts_are_read_without_holding_the_name_files() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "").expect("hosts");
+        let watcher = Arc::new(LockWatcher::default());
+        let resolver = Resolver::Resolved(crate::sys::resolver::ResolvedLink::new(
+            "/usr/bin/resolvectl",
+            "latchet0",
+            Arc::clone(&watcher) as Arc<dyn crate::tun::CommandRunner>,
+        ));
+        let files = Arc::new(Mutex::new(NameFiles::new(
+            Some(HostsBlock::new(&hosts_path)),
+            Some(resolver),
+            block().dns(),
+        )));
+        *watcher.files.lock().expect("lock") = Some(Arc::downgrade(&files));
+        let map = map();
+        let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
+        let (_, set) = names.apply(&map);
+        settle(&files, &set, &lookups(|_, _| Probe::Missing), &passed());
+        assert_eq!(*watcher.locked.lock().expect("lock"), vec![false]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Lines of other programs that take one of our names stay as they are,
     /// and the user is told the line number: a short name is a hint, a full
     /// name an error.
@@ -1680,7 +1733,7 @@ mod tests {
         }
         let link =
             crate::sys::resolver::ResolvedLink::new("resolvectl", "latchet0", Arc::new(Refusing));
-        lock_files(&files).resolver = Some(Resolver::Resolved(link));
+        lock_files(&files).resolver = Some(Arc::new(Resolver::Resolved(link)));
         let checks: SharedChecks = Default::default();
         lock_files(&files).set_checks(Arc::clone(&checks));
         assert!(lock_files(&files).write(&set).is_err());
