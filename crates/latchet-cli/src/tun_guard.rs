@@ -526,6 +526,13 @@ struct Round {
     leak6: Option<String>,
 }
 
+/// Whether a round asks about the IPv6 overlay. Only Linux can tell that IPv6
+/// is switched off (`Some(true)`); elsewhere the answer is unknown and the
+/// check runs, since the device carries IPv6 whenever `check6` is set.
+fn checks_ipv6(check6: bool, ipv6_disabled: Option<bool>) -> bool {
+    check6 && ipv6_disabled != Some(true)
+}
+
 /// Reads the host and asks the kernel, off the async threads.
 async fn run_round(inputs: Arc<RoundInputs>) -> Option<Round> {
     tokio::task::spawn_blocking(move || round(&inputs))
@@ -544,7 +551,7 @@ fn round(inputs: &RoundInputs) -> Round {
         .first()
         .map(|leak| format!("traffic to {} leaves through {}", leak.address, leak.device));
     let mut leak6 = None;
-    if inputs.check6 && ipv6_disabled == Some(false) {
+    if checks_ipv6(inputs.check6, ipv6_disabled) {
         if let Some(own6) = inputs.own6 {
             let egress6 = check_egress_v6(
                 &inputs.device,
@@ -798,6 +805,16 @@ mod tests {
             .ipv6_off
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(!guard.checks6());
+    }
+
+    /// macOS cannot say whether IPv6 is switched off; the leak check must
+    /// still run there, and only a host that says it is off skips it.
+    #[test]
+    fn the_ipv6_leak_check_runs_where_the_ipv6_switch_cannot_be_read() {
+        assert!(checks_ipv6(true, None));
+        assert!(checks_ipv6(true, Some(false)));
+        assert!(!checks_ipv6(true, Some(true)));
+        assert!(!checks_ipv6(false, None));
     }
 
     #[test]
