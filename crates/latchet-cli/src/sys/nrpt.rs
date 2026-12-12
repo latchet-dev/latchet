@@ -33,12 +33,15 @@ use crate::tun::CommandRunner;
 /// The comment of a rule written by a version without instance tags.
 pub const RULE_COMMENT: &str = "latchet: managed rule, removed when latchet stops";
 
+/// What follows the instance tag in the comment of a tagged rule.
+const RULE_COMMENT_TAIL: &str = ": managed rule, removed when latchet stops";
+
 /// The comment of the rules one instance writes.
 fn rule_comment(instance: &str) -> String {
     if instance.is_empty() {
         String::from(RULE_COMMENT)
     } else {
-        format!("latchet[{instance}]: managed rule, removed when latchet stops")
+        format!("latchet[{instance}]{RULE_COMMENT_TAIL}")
     }
 }
 
@@ -148,9 +151,20 @@ impl NrptRules {
     }
 }
 
-/// Removes the rules a previous run left behind.
-pub fn remove_stale(runner: &dyn CommandRunner, program: &str, instance: &str) -> io::Result<()> {
-    run(runner, program, &remove_script(instance, None)).map(|_| ())
+/// Removes the rules a previous run left behind, whatever instance wrote them.
+///
+/// Only for a caller that holds the lock that keeps a second daemon from
+/// running: every rule with one of our comments is then a leftover.
+pub fn remove_stale(runner: &dyn CommandRunner, program: &str) -> io::Result<()> {
+    let steps = [
+        format!(
+            "Get-DnsClientNrptRule | Where-Object {{ $_.Comment -eq {} -or ($_.Comment -and $_.Comment.StartsWith('latchet[') -and $_.Comment.EndsWith({})) }} | Remove-DnsClientNrptRule -Force",
+            quote(RULE_COMMENT),
+            quote(RULE_COMMENT_TAIL)
+        ),
+        String::from("Clear-DnsClientCache"),
+    ];
+    run(runner, program, &script_line(&steps)).map(|_| ())
 }
 
 /// What a write script reported about rules of other programs.
@@ -518,17 +532,18 @@ mod tests {
     #[test]
     fn stale_rules_are_found_by_their_comment() {
         let recorder = Recorder::default();
-        remove_stale(&recorder, "powershell.exe", "").expect("remove");
+        remove_stale(&recorder, "powershell.exe").expect("remove");
         let calls = recorder.calls.lock().expect("lock");
         let script = calls[0].2.clone();
-        assert!(script.contains(&format!("Where-Object Comment -eq '{RULE_COMMENT}'")));
+        assert!(script.contains(&format!("$_.Comment -eq '{RULE_COMMENT}'")));
+        assert!(script.contains("StartsWith('latchet[')"));
         assert!(!script.contains("Set-DnsClient"));
     }
 
     #[test]
     fn the_script_goes_in_through_standard_input_with_a_system_only_module_path() {
         let recorder = Recorder::default();
-        remove_stale(&recorder, "powershell.exe", "").expect("remove");
+        remove_stale(&recorder, "powershell.exe").expect("remove");
         let calls = recorder.calls.lock().expect("lock");
         let (_, args, script, env) = &calls[0];
         assert_eq!(args.last().map(String::as_str), Some("-"));
@@ -604,7 +619,7 @@ mod tests {
                 })
             }
         }
-        assert!(remove_stale(&Silent, "powershell.exe", "").is_err());
+        assert!(remove_stale(&Silent, "powershell.exe").is_err());
     }
 
     #[test]
