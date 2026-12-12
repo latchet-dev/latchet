@@ -254,22 +254,25 @@ pub fn parse_addresses(text: &str) -> Vec<Subnet> {
             continue;
         };
         let device = device.trim_end_matches(':');
-        // A point-to-point address prints "local peer remote/prefix"; the
-        // remote end is the subnet that matters.
-        let text = if first.contains('/') {
-            Some(*first)
-        } else {
-            tokens
-                .iter()
-                .position(|token| *token == "peer")
-                .and_then(|peer| tokens.get(peer + 1).copied())
-        };
-        if let Some(cidr) = text.and_then(parse_destination) {
-            subnets.push(Subnet {
-                device: device.to_owned(),
-                cidr,
-            });
+        // A point-to-point address prints "local peer remote/prefix": the
+        // remote end is the subnet, and the local end is an address of this
+        // host as well, wherever it lies.
+        if first.contains('/') {
+            if let Some(cidr) = parse_destination(first) {
+                subnets.push(Subnet {
+                    device: device.to_owned(),
+                    cidr,
+                });
+            }
+            continue;
         }
+        let remote = tokens
+            .iter()
+            .position(|token| *token == "peer")
+            .and_then(|peer| tokens.get(peer + 1).copied())
+            .and_then(parse_destination);
+        let local = first.parse::<Ipv4Addr>().ok();
+        push_point_to_point(&mut subnets, device, local, remote);
     }
     subnets
 }
@@ -405,10 +408,33 @@ pub fn parse_route_get(text: &str) -> Option<String> {
     tokens.get(at + 1).map(|device| (*device).to_owned())
 }
 
+/// The subnet of a point-to-point address's remote end, and its local end as
+/// one address when the remote subnet does not hold it: another VPN may put
+/// its local end in a candidate block while the remote end lies elsewhere.
+fn push_point_to_point(
+    subnets: &mut Vec<Subnet>,
+    device: &str,
+    local: Option<Ipv4Addr>,
+    remote: Option<Ipv4Cidr>,
+) {
+    if let Some(cidr) = remote {
+        subnets.push(Subnet {
+            device: device.to_owned(),
+            cidr,
+        });
+    }
+    if let Some(local) = local.filter(|local| !remote.is_some_and(|cidr| cidr.contains(*local))) {
+        subnets.push(Subnet {
+            device: device.to_owned(),
+            cidr: Ipv4Cidr::new(local, 32),
+        });
+    }
+}
+
 /// Parses macOS `ifconfig`: the IPv4 subnet of every interface address.
 ///
 /// A point-to-point address (`inet A --> B netmask M`) counts as the subnet of
-/// its remote end, as on Linux.
+/// its remote end, and its local end as one address, as on Linux.
 pub fn parse_ifconfig(text: &str) -> Vec<Subnet> {
     let mut subnets = Vec::new();
     let mut device = String::new();
@@ -433,16 +459,21 @@ pub fn parse_ifconfig(text: &str) -> Vec<Subnet> {
                 .and_then(|at| tokens.get(at + 1))
                 .copied()
         };
-        let address = value_after("-->")
-            .and_then(|text| text.parse::<Ipv4Addr>().ok())
-            .unwrap_or(local);
         let Some(prefix) = value_after("netmask").and_then(parse_hex_mask) else {
             continue;
         };
-        subnets.push(Subnet {
-            device: device.clone(),
-            cidr: Ipv4Cidr::new(address, prefix),
-        });
+        match value_after("-->").and_then(|text| text.parse::<Ipv4Addr>().ok()) {
+            Some(remote) => push_point_to_point(
+                &mut subnets,
+                &device,
+                Some(local),
+                Some(Ipv4Cidr::new(remote, prefix)),
+            ),
+            None => subnets.push(Subnet {
+                device: device.clone(),
+                cidr: Ipv4Cidr::new(local, prefix),
+            }),
+        }
     }
     subnets
 }
@@ -586,10 +617,13 @@ mod tests {
                     2: eth0    inet 172.30.0.10/24 brd 172.30.0.255 scope global eth0\\       valid_lft forever\n\
                     5: ppp0    inet 10.9.0.1 peer 10.9.0.2/32 scope global ppp0\\       valid_lft forever\n";
         let subnets = parse_addresses(text);
-        assert_eq!(subnets.len(), 3);
+        assert_eq!(subnets.len(), 4);
         assert_eq!(subnets[1].device, "eth0");
         assert_eq!(subnets[1].cidr, Ipv4Cidr::parse("172.30.0.0/24").unwrap());
         assert_eq!(subnets[2].cidr, Ipv4Cidr::parse("10.9.0.2/32").unwrap());
+        // The local end of a point-to-point address is this host's too.
+        assert_eq!(subnets[3].device, "ppp0");
+        assert_eq!(subnets[3].cidr, Ipv4Cidr::parse("10.9.0.1/32").unwrap());
     }
 
     #[test]
@@ -648,9 +682,15 @@ mod tests {
                     \tether 00:00:5e:00:53:01\n\
                     \tinet 172.20.10.95 netmask 0xffffff00 broadcast 172.20.10.255\n\
                     utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\
-                    \tinet 10.235.0.3 --> 10.235.0.3 netmask 0xffffffff\n";
+                    \tinet 10.235.0.3 --> 10.235.0.3 netmask 0xffffffff\n\
+                    utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\
+                    \tinet 100.127.9.9 --> 10.8.0.1 netmask 0xffffffff\n";
         let subnets = parse_ifconfig(text);
-        assert_eq!(subnets.len(), 3);
+        assert_eq!(subnets.len(), 5);
+        // A local end outside the remote subnet is an address of this host.
+        assert_eq!(subnets[3].cidr, Ipv4Cidr::parse("10.8.0.1/32").unwrap());
+        assert_eq!(subnets[4].device, "utun6");
+        assert_eq!(subnets[4].cidr, Ipv4Cidr::parse("100.127.9.9/32").unwrap());
         assert_eq!(subnets[0].cidr, Ipv4Cidr::parse("127.0.0.0/8").unwrap());
         assert_eq!(subnets[1].device, "en0");
         assert_eq!(subnets[1].cidr, Ipv4Cidr::parse("172.20.10.0/24").unwrap());
