@@ -335,7 +335,7 @@ async fn run_session(
 
     if let Some(limit) = socket::path_over_limit(&state_dir) {
         return Err(protocol::path_too_long_error(
-            ErrorCode::IoError,
+            ErrorCode::InvalidArgument,
             &state_dir,
             limit,
         ));
