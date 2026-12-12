@@ -222,7 +222,7 @@ public final class Node: @unchecked Sendable {
     /// Opens a TCP connection to a port another member published.
     ///
     /// `target` is a member name, a name with the network suffix, a node id or
-    /// an overlay address. Cancelling the call closes the connection as soon as
+    /// an IPv6 address. Cancelling the call closes the connection as soon as
     /// it is established, so nothing is left open.
     public func dial(_ target: String, port: Int, timeout: TimeInterval? = nil) async throws -> LatchetSocket {
         try ensureOpen()

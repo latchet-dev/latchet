@@ -1149,7 +1149,7 @@ async fn prepare_tunnel(
 /// The target a proxy client asked to reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyTarget {
-    /// Host exactly as the client wrote it: a node name, a NodeId or an overlay
+    /// Host exactly as the client wrote it: a node name, a NodeId or an IPv6
     /// address.
     pub host: String,
     /// Destination port.
