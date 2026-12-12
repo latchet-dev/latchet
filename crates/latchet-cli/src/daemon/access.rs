@@ -68,6 +68,10 @@ impl Access {
                 view.checks = checks.clone();
             }
         }
+        // IPv6 can be taken off the device while the bridge runs.
+        if now.names.as_ref().is_some_and(|names| !names.has_ipv6()) {
+            view.ip6_prefix = None;
+        }
         view.moves = now.moves.clone();
         Some(view)
     }
@@ -346,7 +350,7 @@ impl Runner {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     info!(error = %error.message, "the default local proxy address is taken; a free port is used");
-                    match free_loopback_port() {
+                    match free_port(Ipv4Addr::LOCALHOST) {
                         Some(port) => {
                             self.start_proxy(
                                 SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
@@ -420,18 +424,32 @@ impl Runner {
     }
 }
 
-/// A loopback port that is free for TCP and UDP now. The proxy takes it a
+/// A port of `ip` that is free for TCP and UDP now. The proxy takes it a
 /// moment later; another program that grabs it in between makes the start
 /// fail like any taken port.
-fn free_loopback_port() -> Option<u16> {
+fn free_port(ip: Ipv4Addr) -> Option<u16> {
     for _ in 0..8 {
-        let tcp = std::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).ok()?;
+        let tcp = std::net::TcpListener::bind(SocketAddrV4::new(ip, 0)).ok()?;
         let port = tcp.local_addr().ok()?.port();
-        if std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok() {
+        if std::net::UdpSocket::bind(SocketAddrV4::new(ip, port)).is_ok() {
             return Some(port);
         }
     }
     None
+}
+
+/// The proxy address with its port chosen now when it asks for any port.
+///
+/// The TUN answerer serves DNS over UDP on the proxy's address while the proxy
+/// listens on TCP there; a port the system picked for each socket would
+/// differ between the two, and the DNS address status shows would be wrong.
+pub fn fixed_proxy_address(address: Option<SocketAddr>) -> Option<SocketAddr> {
+    match address {
+        Some(SocketAddr::V4(v4)) if v4.port() == 0 => free_port(*v4.ip())
+            .map(|port| SocketAddr::V4(SocketAddrV4::new(*v4.ip(), port)))
+            .or(address),
+        other => other,
+    }
 }
 
 /// The move to `to` after the block given up last, with the reason it was
@@ -486,6 +504,51 @@ fn placeholder_dns(listen: SocketAddrV4) -> LocalDnsView {
 mod tests {
     use super::*;
     use latchet_proto::errors::ErrorCode;
+
+    /// A proxy asked for on any port gets one port for TCP and UDP alike.
+    #[test]
+    fn a_proxy_on_any_port_gets_one_fixed_port() {
+        let any = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let fixed = fixed_proxy_address(Some(any)).expect("address");
+        assert_eq!(fixed.ip(), any.ip());
+        assert_ne!(fixed.port(), 0);
+        let given = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7378));
+        assert_eq!(fixed_proxy_address(Some(given)), Some(given));
+        assert_eq!(fixed_proxy_address(None), None);
+    }
+
+    /// Once IPv6 comes off the device, status stops showing its prefix.
+    #[test]
+    fn the_ipv6_prefix_leaves_the_view_when_ipv6_is_taken_off() {
+        let block = latchet_tun::LocalBlock::candidates()[0];
+        let names = Arc::new(LocalNames::new(
+            block,
+            [0; 16],
+            &latchet_core::state::StateLocation::Memory,
+            true,
+        ));
+        let access = Access::default();
+        {
+            let mut now = access.now();
+            now.tun = Some(TunView {
+                device: String::from("latchet0"),
+                local_block: block.to_string(),
+                dns_address: block.dns().to_string(),
+                ip6_prefix: Some(String::from("fd88:833a:6602::/48")),
+                hosts_file: String::from("/etc/hosts"),
+                mode: String::from("system-stack"),
+                dns: String::from("hosts"),
+                dns_listen: None,
+                checks: Default::default(),
+                moves: Vec::new(),
+            });
+            now.names = Some(Arc::clone(&names));
+        }
+        let shown = access.tun_view().expect("view").ip6_prefix;
+        assert_eq!(shown.as_deref(), Some("fd88:833a:6602::/48"));
+        names.withdraw_ipv6();
+        assert_eq!(access.tun_view().expect("view").ip6_prefix, None);
+    }
 
     #[test]
     fn a_move_while_running_names_the_block_given_up_and_why_without_saved_state() {

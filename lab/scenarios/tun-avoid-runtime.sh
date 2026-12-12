@@ -31,8 +31,11 @@
 #   second-hosts    /etc/hosts holds one block per daemon, each with node_b at
 #                   an address of its own block, and the system resolver gives
 #                   node_b's name
+#   second-ipv6     the reserved IPv6 range of mapped names stays routed into
+#                   the first daemon's device, and the second runs IPv4 only
 #   second-stop     stopping the second daemon leaves the first daemon's block
-#                   in /etc/hosts byte for byte, and removes only its own
+#                   in /etc/hosts byte for byte, and removes only its own, and
+#                   the IPv6 range stays with the first daemon
 #
 # Usage: lab/scenarios/tun-avoid-runtime.sh
 set -uo pipefail
@@ -175,6 +178,23 @@ if [ -n "$second" ] && [ "$second" != "$first" ] && [ "$second_mode" = tun ]; th
 else
     fail_step "second-block" "first=$first second=$second mode=$second_mode log=$(lab_compose exec -T node_a grep -E 'WARN|ERROR|moved' /tmp/daemon-c.log 2>&1 | tr -d '\r' | tr '\n' ' ' | head -c 900)"
 fi
+# The reserved IPv6 range of mapped names is the same for both daemons: the
+# first keeps its route, the second runs IPv4 only.
+MAPPING6="fd81:a0f3:8d5a:1::/64"
+mapping_dev() {
+    lab_compose exec -T node_a ip -6 route show exact "$MAPPING6" 2>/dev/null | tr -d '\r' \
+        | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' | head -1
+}
+first_dev="$(status_expr "$STATE_A" 'd["tun"]["device"]')"
+first6="$(status_expr "$STATE_A" 'd["tun"].get("ip6_prefix") or ""')"
+second6="$(status_expr "$STATE_C" 'd["tun"].get("ip6_prefix") or ""')"
+owner6="$(mapping_dev)"
+if [ -n "$first6" ] && [ -z "$second6" ] && [ -n "$first_dev" ] && [ "$owner6" = "$first_dev" ]; then
+    pass_step "second-ipv6-stays-with-first"
+else
+    fail_step "second-ipv6-stays-with-first" "first=$first6 second=$second6 route=$owner6 first_dev=$first_dev"
+fi
+
 # Each daemon's answerer names node_b in its own block, and both addresses
 # carry TCP to node_b.
 by_name_ok=true
@@ -223,4 +243,10 @@ if [ -n "$before_first" ] && [ "$after" = "$before_first" ]; then
     pass_step "second-stop"
 else
     fail_step "second-stop" "before=$before_first after=$after"
+fi
+owner6="$(mapping_dev)"
+if [ -n "$first_dev" ] && [ "$owner6" = "$first_dev" ]; then
+    pass_step "second-stop-keeps-ipv6"
+else
+    fail_step "second-stop-keeps-ipv6" "route=$owner6 first_dev=$first_dev"
 fi

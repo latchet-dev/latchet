@@ -51,7 +51,7 @@ takes the first of these four that nothing else on the host uses:
 | Order | Block | Usually taken by |
 |---|---|---|
 | 1 | `100.127.0.0/16` | Tailscale, carrier-grade NAT addresses, any other route in `100.64.0.0/10` |
-| 2 | `198.19.0.0/16` | Clash, mihomo and Surge, which use `198.18.0.0/15` for their fake addresses |
+| 2 | `198.19.0.0/16` | Clash, mihomo and Surge, which use `198.18.0.0/15` for their fake addresses, on this machine or on the router |
 | 3 | `198.18.0.0/16` | the same tools |
 | 4 | `10.213.0.0/16` | a company VPN or a local network that covers it |
 
@@ -59,7 +59,9 @@ A block is skipped when a route that does not belong to the TUN device overlaps
 it, when an interface address of the host is inside it, or, for the first block,
 when Tailscale or another program holds addresses in `100.64.0.0/10`. A block
 that contains the default gateway, a system name server, the control server or a
-relay is skipped too.
+relay is skipped too. When the system's DNS server answers `example.com` with
+an address in `198.18.0.0/15`, as a router running a proxy app in fake-ip mode
+does, both blocks in that range are skipped.
 
 Inside the block:
 

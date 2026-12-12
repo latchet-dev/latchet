@@ -134,7 +134,9 @@ the same run. When something cannot be changed, use the proxy on purpose: see
   mode, make it send Latchet's own process direct and keep the local block out of
   its routes; see [Local proxy](operator/local-proxy.md#when-the-app-runs-its-own-tun-mode).
   If the app answers DNS with fake addresses, let the network suffix go to the
-  system resolver or use the local proxy.
+  system resolver or use the local proxy. When the app runs on the router
+  instead, no route on this machine shows the range; Latchet sees the fake
+  addresses in the DNS answers and skips the same two blocks.
 
 ### Permission denied
 

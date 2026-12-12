@@ -1924,10 +1924,17 @@ fn dns_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
                 String::from("Use the library API or the local proxy for those names, or start the daemon with --dns=resolv-conf to let the answerer take every query on this machine."),
             ));
         }
-        connection => checks.push(Check::ok(
-            "tun-dns",
-            format!("The DNS answerer is connected to {connection}."),
-        )),
+        connection => match &tun.checks.dns_unused {
+            Some(reason) => checks.push(Check::warn(
+                "tun-dns",
+                format!("The DNS answerer is not connected to {connection}: {reason}."),
+                String::from("Remove the other program's entry for the network's domain, then restart the daemon; see the tun-names line for the file or rule."),
+            )),
+            None => checks.push(Check::ok(
+                "tun-dns",
+                format!("The DNS answerer is connected to {connection}."),
+            )),
+        },
     }
     if tun.dns_listen.is_none() && crate::sys::docker::present() {
         checks.push(Check::warn(
@@ -2769,6 +2776,34 @@ mod tests {
             .expect("dns check");
         assert_eq!(dns.verdict, Verdict::Ok);
         assert!(dns.message.contains("systemd-resolved"));
+    }
+
+    /// A connection that left the network's domain to another program's rule
+    /// is not reported as connected.
+    #[test]
+    fn an_answerer_left_out_by_another_rule_is_not_called_connected() {
+        use crate::tun_check::TunChecks;
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        let mut view = tun_view(TunChecks {
+            dns_unused: Some(String::from(
+                "NRPT rule .latchet.internal (local) keeps the network's domain; the hosts file names the peers",
+            )),
+            ..TunChecks::default()
+        });
+        view.dns = String::from("NRPT");
+        snap.status.tun = Some(view);
+        let checks = dns_checks(&snap);
+        let dns = checks
+            .iter()
+            .find(|c| c.name == "tun-dns")
+            .expect("dns check");
+        assert_eq!(dns.verdict, Verdict::Warn);
+        assert!(
+            dns.message.contains("not connected to NRPT"),
+            "{}",
+            dns.message
+        );
+        assert!(dns.message.contains("hosts file"), "{}", dns.message);
     }
 
     #[test]

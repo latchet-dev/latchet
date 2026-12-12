@@ -197,6 +197,14 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
     let own_full = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
     let own = names.iter().find(|name| name.0 == own_full).cloned();
     names.truncate(MAX_HOSTS_NAMES);
+    // The self-check looks this node's own name up; a cut that dropped it
+    // would report a fault that is not there.
+    if let Some(own) = &own {
+        if !names.iter().any(|name| name.0 == own.0) {
+            names.pop();
+            names.push(own.clone());
+        }
+    }
     // A custom name shares its target's address, and a reverse lookup through
     // the hosts file answers with the first name on an address: node names go
     // first so that answer is the node's full name, as the answerer's is.
@@ -262,6 +270,12 @@ impl LocalNames {
         self.ip6.store(false, std::sync::atomic::Ordering::Release);
     }
 
+    /// True while names get IPv6 addresses: the device carries IPv6 and it
+    /// was not taken off.
+    pub fn has_ipv6(&self) -> bool {
+        self.ip6.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn pinned(&self) -> MutexGuard<'_, PinnedNames> {
         // Every change under the lock is one `sync` call that leaves the table
         // whole, so a panic elsewhere cannot leave it half updated.
@@ -323,7 +337,9 @@ impl LocalNames {
 /// lock around this keeps a late write from landing after the removal.
 pub struct NameFiles {
     hosts: Option<HostsBlock>,
-    resolver: Option<Resolver>,
+    /// Shared so the self-check can ask it for conflicts, which may run a
+    /// command, without holding the lock the cleanup needs.
+    resolver: Option<Arc<Resolver>>,
     dns: Ipv4Addr,
     closed: bool,
     writes: u64,
@@ -346,7 +362,7 @@ impl NameFiles {
     pub fn new(hosts: Option<HostsBlock>, resolver: Option<Resolver>, dns: Ipv4Addr) -> Self {
         Self {
             hosts,
-            resolver,
+            resolver: resolver.map(Arc::new),
             dns,
             closed: false,
             writes: 0,
@@ -378,7 +394,7 @@ impl NameFiles {
 
     /// What the answerer is connected to, when it is.
     pub fn resolver_kind(&self) -> Option<&'static str> {
-        self.resolver.as_ref().map(Resolver::kind)
+        self.resolver.as_deref().map(Resolver::kind)
     }
 
     /// True when the hosts block is written.
@@ -397,22 +413,47 @@ impl NameFiles {
         self.writes += 1;
         let mut changed = self.write_hosts(&set.hosts);
         let mut result = Ok(());
+        let mut unused = None;
         if let Some(resolver) = &self.resolver {
             match resolver.write(self.dns, &set.domains) {
                 Ok(did) => {
                     changed |= did;
                     self.resolver_failure = None;
+                    unused = resolver
+                        .left_to_others(&set.domains)
+                        .map(|place| format!("{place} keeps the network's domain"));
                 }
                 Err(error) => {
+                    unused = Some(format!("the update failed ({})", plain_reason(&error)));
                     self.resolver_failure = Some(plain_reason(&error));
                     result = Err(error);
                 }
             }
         }
+        self.publish_dns_unused(unused);
         if changed {
             crate::sys::resolver::flush_dns_cache();
         }
         result
+    }
+
+    /// Tells status and doctor whether the answerer is really connected and,
+    /// when it is not, what names the peers instead.
+    fn publish_dns_unused(&self, reason: Option<String>) {
+        let text = reason.map(|reason| match &self.hosts_failure {
+            None if self.hosts.is_some() => {
+                format!("{reason}; the hosts file names the peers")
+            }
+            Some(failure) => {
+                format!("{reason}, and the hosts file cannot be written either ({failure})")
+            }
+            None => format!("{reason}, and no hosts file is written"),
+        });
+        if let Some(checks) = &self.checks {
+            if let Ok(mut checks) = checks.lock() {
+                checks.dns_unused = text;
+            }
+        }
     }
 
     /// Writes the hosts block alone and reports whether the file changed.
@@ -840,15 +881,14 @@ fn settle(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = (probe == Probe::Right).then_some(key);
     let failing = probe != Probe::Right;
-    let resolver_conflicts = if failing {
-        lock_files(files)
-            .resolver
-            .as_ref()
-            .map(|resolver| resolver.conflicts(&set.domains))
-            .unwrap_or_default()
+    let resolver = if failing {
+        lock_files(files).resolver.clone()
     } else {
-        Vec::new()
+        None
     };
+    let resolver_conflicts = resolver
+        .map(|resolver| resolver.conflicts(&set.domains))
+        .unwrap_or_default();
     let proxy = (probe == Probe::Missing).then(|| (lookups.proxy)());
     compose_notes(&NoteInput {
         suffix,
@@ -1150,6 +1190,30 @@ mod tests {
         assert!(!entries.iter().any(|(_, name)| name == "n01009"));
     }
 
+    /// A node whose name sorts after the cut still finds its own name in the
+    /// hosts block.
+    #[test]
+    fn the_hosts_block_keeps_the_own_name_past_the_name_limit() {
+        let mut map = map();
+        map.self_node.name = NodeName::parse("zz-self").expect("name");
+        let template = map.peers[0].clone();
+        map.peers.clear();
+        for index in 0..(MAX_HOSTS_NAMES + 10) {
+            let mut peer: Peer = template.clone();
+            peer.name = NodeName::parse(&format!("n{index:05}")).expect("name");
+            peer.key = NodeId::from_bytes([(index % 251) as u8; 32]);
+            map.peers.push(peer);
+        }
+        let names = names_for(&map);
+        let entries = hosts_entries(&map, block(), &names.pinned(), false);
+        let full = entries
+            .iter()
+            .filter(|(_, name)| name.contains('.'))
+            .count();
+        assert_eq!(full, MAX_HOSTS_NAMES);
+        assert!(entries.iter().any(|(_, name)| name == "zz-self"));
+    }
+
     /// Only a change of what would be written reaches the files: a map that
     /// differs in endpoints alone leaves them alone.
     #[tokio::test]
@@ -1281,6 +1345,98 @@ mod tests {
 
     fn passed() -> Passed {
         Passed::default()
+    }
+
+    /// Runs `resolvectl domain` and records whether the name files were
+    /// locked while it ran.
+    #[derive(Default)]
+    struct LockWatcher {
+        files: Mutex<Option<std::sync::Weak<Mutex<NameFiles>>>>,
+        locked: Mutex<Vec<bool>>,
+    }
+
+    impl crate::tun::CommandRunner for LockWatcher {
+        fn run(&self, _program: &str, args: &[String]) -> io::Result<crate::tun::CommandOutput> {
+            if args.first().map(String::as_str) == Some("domain") {
+                let files = self.files.lock().expect("lock").clone();
+                if let Some(files) = files.and_then(|files| files.upgrade()) {
+                    let busy = matches!(files.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+                    self.locked.lock().expect("lock").push(busy);
+                }
+            }
+            Ok(crate::tun::CommandOutput {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    /// A resolver file of another program for the network's domain keeps the
+    /// answerer out; status says so instead of calling it connected.
+    #[test]
+    fn a_domain_kept_by_another_resolver_file_is_reported_as_not_connected() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "").expect("hosts");
+        let resolvers = dir.join("resolver");
+        std::fs::create_dir_all(&resolvers).expect("resolver dir");
+        let map = map();
+        let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
+        let (_, set) = names.apply(&map);
+        let domain = set.domains.search[0].clone();
+        let foreign = resolvers.join(&domain);
+        std::fs::write(&foreign, "nameserver 10.0.0.53\n").expect("foreign file");
+        let resolver = Resolver::Directory(crate::sys::resolver::ResolverDir::new(&resolvers));
+        let checks: SharedChecks = Arc::new(Mutex::new(Default::default()));
+        let files = Mutex::new(NameFiles::new(
+            Some(HostsBlock::new(&hosts_path)),
+            Some(resolver),
+            block().dns(),
+        ));
+        lock_files(&files).set_checks(Arc::clone(&checks));
+        lock_files(&files).write(&set).expect("write");
+        let unused = checks
+            .lock()
+            .expect("checks")
+            .dns_unused
+            .clone()
+            .expect("not connected");
+        assert!(unused.contains(&foreign.display().to_string()), "{unused}");
+        assert!(unused.contains("hosts file names the peers"), "{unused}");
+        // Once the other file is gone the answerer is connected again.
+        std::fs::remove_file(&foreign).expect("remove");
+        let (_, set) = names.apply(&map);
+        lock_files(&files).write(&set).expect("write");
+        assert_eq!(checks.lock().expect("checks").dns_unused, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Asking the resolver for conflicts can run a slow command; the cleanup
+    /// must not wait for it behind the lock of the name files.
+    #[test]
+    fn resolver_conflicts_are_read_without_holding_the_name_files() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "").expect("hosts");
+        let watcher = Arc::new(LockWatcher::default());
+        let resolver = Resolver::Resolved(crate::sys::resolver::ResolvedLink::new(
+            "/usr/bin/resolvectl",
+            "latchet0",
+            Arc::clone(&watcher) as Arc<dyn crate::tun::CommandRunner>,
+        ));
+        let files = Arc::new(Mutex::new(NameFiles::new(
+            Some(HostsBlock::new(&hosts_path)),
+            Some(resolver),
+            block().dns(),
+        )));
+        *watcher.files.lock().expect("lock") = Some(Arc::downgrade(&files));
+        let map = map();
+        let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
+        let (_, set) = names.apply(&map);
+        settle(&files, &set, &lookups(|_, _| Probe::Missing), &passed());
+        assert_eq!(*watcher.locked.lock().expect("lock"), vec![false]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Lines of other programs that take one of our names stay as they are,
@@ -1642,7 +1798,7 @@ mod tests {
         }
         let link =
             crate::sys::resolver::ResolvedLink::new("resolvectl", "latchet0", Arc::new(Refusing));
-        lock_files(&files).resolver = Some(Resolver::Resolved(link));
+        lock_files(&files).resolver = Some(Arc::new(Resolver::Resolved(link)));
         let checks: SharedChecks = Default::default();
         lock_files(&files).set_checks(Arc::clone(&checks));
         assert!(lock_files(&files).write(&set).is_err());
