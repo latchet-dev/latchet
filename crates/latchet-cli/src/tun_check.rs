@@ -447,11 +447,10 @@ pub fn check_egress(
                     leaks: Vec::new(),
                 };
             }
-            Err(_) => {
-                // The command ran and the kernel refused the lookup, which
-                // means there is no usable route at all for this address.
-                None
-            }
+            // The lookup itself did not run (no process slot, the tool was
+            // killed). That says nothing about the route, so this address is
+            // left out of this round instead of counted as a leak.
+            Err(_) => continue,
         };
         checked += 1;
         // The local address is answered by the loopback device (`lo` on Linux,
@@ -470,14 +469,22 @@ pub fn check_egress(
         }
     }
     Egress {
-        state: if leaks.is_empty() {
-            EgressState::Ok
-        } else {
-            EgressState::Error
-        },
+        state: egress_state(&leaks, checked),
         checked,
         total,
         leaks,
+    }
+}
+
+/// Leaks make an error; with none, a round that could ask about no address at
+/// all has no result yet.
+fn egress_state(leaks: &[EgressLeak], checked: usize) -> EgressState {
+    if !leaks.is_empty() {
+        EgressState::Error
+    } else if checked == 0 {
+        EgressState::Pending
+    } else {
+        EgressState::Ok
     }
 }
 
@@ -553,7 +560,7 @@ pub fn check_egress_v6(
                     leaks: Vec::new(),
                 };
             }
-            Err(_) => None,
+            Err(_) => continue,
         };
         checked += 1;
         let expected = if address == own {
@@ -569,11 +576,7 @@ pub fn check_egress_v6(
         }
     }
     Egress {
-        state: if leaks.is_empty() {
-            EgressState::Ok
-        } else {
-            EgressState::Error
-        },
+        state: egress_state(&leaks, checked),
         checked,
         total,
         leaks,
@@ -947,6 +950,38 @@ mod tests {
         });
         assert_eq!(unsupported.state, EgressState::NotChecked);
         assert!(unsupported.leaks.is_empty());
+    }
+
+    /// A lookup that did not run says nothing about the route: it is left out
+    /// of the round and never counted as a leak.
+    #[test]
+    fn a_lookup_that_failed_to_run_is_not_a_leak() {
+        let own = ip("100.127.1.1");
+        let failing = |_: Ipv4Addr| Err(io::Error::other("no process slot"));
+        let none = check_egress("latchet0", own, &[ip("100.127.64.9")], &failing);
+        assert!(none.leaks.is_empty(), "{none:?}");
+        assert_eq!(none.checked, 0);
+        assert_eq!(none.state, EgressState::Pending);
+
+        // One failing lookup among working ones leaves the rest checked.
+        let some = check_egress("latchet0", own, &[ip("100.127.64.9")], &|address| {
+            if address == own {
+                Ok(Some(String::from("lo")))
+            } else {
+                Err(io::Error::other("killed"))
+            }
+        });
+        assert!(some.leaks.is_empty(), "{some:?}");
+        assert_eq!((some.checked, some.state), (1, EgressState::Ok));
+
+        let peer = "fd12::2".parse().expect("address");
+        let none6 = check_egress_v6(
+            "latchet0",
+            "fd12::1".parse().expect("address"),
+            &[peer],
+            &|_| Err(io::Error::other("no process slot")),
+        );
+        assert!(none6.leaks.is_empty() && none6.checked == 0, "{none6:?}");
     }
 
     #[test]

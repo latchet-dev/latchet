@@ -108,7 +108,7 @@ pub async fn start(
         if let Some(v6) = map.self_node.ip6 {
             let net6 = tun::overlay_v6_network(network_prefix(&map.network.id));
             options.address_v6 = Some(v6);
-            options.overlay_v6 = Some((net6, 48));
+            options.overlay_v6 = Some((net6, tun::OVERLAY_V6_PREFIX));
             overlay6_cidr = Some(format!("{net6}/48"));
         }
     }
@@ -138,15 +138,10 @@ pub async fn start(
         }
         None => Default::default(),
     };
+    // A resolver that refuses the write does not stop the device: the hosts
+    // file still names the peers, and the failure is published as a note.
     if let Err(error) = lock_files(&files).write(&initial) {
-        let _ = bridge.shutdown();
-        return Err(StartError::Failed(
-            ErrorObject::new(
-                ErrorCode::PermissionDenied,
-                format!("The system resolver could not be updated: {error}."),
-            )
-            .with_hint("Fix the problem named above, then start the daemon again."),
-        ));
+        warn!(%error, "the system resolver could not be updated");
     }
     let listeners = if dns.enabled {
         match super::serve_dns_on(&dns, &responder).await {
@@ -180,6 +175,7 @@ pub async fn start(
     };
     guard.set_device(bridge.device_name());
     let checks = guard.checks();
+    lock_files(&files).set_checks(Arc::clone(&checks));
     let (shutdown, shutdown_rx) = watch::channel(false);
     let exit = exit_mark.map(|mark| ExitRules::new(bridge.device_name(), mark, &SystemRunner));
     lock_files(&files).set_checks(Arc::clone(&checks));
@@ -238,6 +234,17 @@ impl Attached {
         self.guard.recheck();
     }
 
+    /// Takes IPv6 off the device after the guard found its overlay leaking:
+    /// the address and the IPv6 routes go, and the names stop carrying IPv6
+    /// addresses.
+    fn withdraw_ipv6(&self, reason: &str) {
+        let address = self.node.netmap().and_then(|map| map.self_node.ip6);
+        self.bridge.withdraw_ipv6(address);
+        self.names.withdraw_ipv6();
+        lock_files(&self.bridge.name_files()).withdraw_ipv6(reason);
+        self.apply_map();
+    }
+
     fn apply_exit(&mut self) {
         let Some(map) = self.node.netmap() else {
             return;
@@ -254,9 +261,18 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     let monitor = attached.guard.spawn_monitor(attached.node.clone());
     attached.apply_exit();
     let mut events = attached.node.events();
+    let mut lost6 = attached.guard.lost6();
     loop {
         tokio::select! {
             _ = attached.bridge.closed() => break,
+            changed = lost6.changed() => {
+                if changed.is_ok() {
+                    let reason = lost6.borrow_and_update().clone();
+                    if let Some(reason) = reason {
+                        attached.withdraw_ipv6(&reason);
+                    }
+                }
+            }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -276,6 +292,11 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     attached.name_sync.stop();
     for listener in &attached.listeners {
         listener.abort();
+    }
+    // Wait until the sockets are closed, so a bridge started next on the same
+    // address can bind it.
+    for listener in std::mem::take(&mut attached.listeners) {
+        let _ = listener.await;
     }
     if let Some(exit) = attached.exit.as_mut() {
         exit.set(false, &[], &SystemRunner);
