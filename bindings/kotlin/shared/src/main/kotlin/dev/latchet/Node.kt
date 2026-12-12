@@ -125,8 +125,8 @@ class Node internal constructor(
     /**
      * Opens a TCP connection to a port another member published.
      *
-     * [target] is a member name, a name with the network suffix, a node id or an
-     * IPv6 address. Cancelling the call closes the connection as soon as it
+     * [target] is a member name, a name with the network suffix or a node id.
+     * Cancelling the call closes the connection as soon as it
      * is established, so nothing is left open.
      */
     suspend fun dial(target: String, port: Int, timeout: Duration? = null): LatchetSocket {
@@ -371,7 +371,7 @@ class Node internal constructor(
         if (target.isBlank()) {
             throw LatchetException.invalid(
                 "The target must not be empty.",
-                "Pass a member name, a suffixed name, a node id or an IPv6 address.",
+                "Pass a member name, a suffixed name or a node id.",
             )
         }
     }
