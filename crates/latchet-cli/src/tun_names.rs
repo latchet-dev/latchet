@@ -9,6 +9,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -383,6 +384,11 @@ impl NameFiles {
 
     /// Writes the hosts block alone and reports whether the file changed.
     fn write_hosts(&mut self, entries: &[(IpAddr, String)]) -> bool {
+        // A write that was already in flight when the files were closed must
+        // not bring the block back after the removal.
+        if self.closed {
+            return false;
+        }
         let Some(hosts) = &self.hosts else {
             return false;
         };
@@ -455,17 +461,51 @@ pub enum Probe {
 /// Longest the system gets to answer one lookup.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// Most lookup threads that may be stuck in the system at once.
+const MAX_PROBES: usize = 2;
+
+static PROBES_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// Holds one of the few lookup slots until the lookup thread ends, so a
+/// resolver that never answers cannot pile up threads.
+struct ProbeSlot;
+
+impl ProbeSlot {
+    fn take() -> Option<Self> {
+        take_slot(&PROBES_RUNNING, MAX_PROBES).then_some(Self)
+    }
+}
+
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        PROBES_RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Takes one of `max` places in `running`, if one is free.
+fn take_slot(running: &AtomicUsize, max: usize) -> bool {
+    running
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |now| {
+            (now < max).then_some(now + 1)
+        })
+        .is_ok()
+}
+
 /// Looks `name` up the way any program on this machine does.
 ///
 /// The lookup runs on a thread of its own: a resolver that does not answer can
 /// hold it for longer than the daemon should wait, and a thread that is left
 /// behind does not hold up the daemon's exit.
 pub fn probe_system(name: &str, expected: Ipv4Addr) -> Probe {
+    let Some(slot) = ProbeSlot::take() else {
+        return Probe::Missing;
+    };
     let (sender, receiver) = mpsc::channel();
     let target = name.to_owned();
     let spawned = std::thread::Builder::new()
         .name(String::from("latchet-name-check"))
         .spawn(move || {
+            let _slot = slot;
             let found = (target.as_str(), 0)
                 .to_socket_addrs()
                 .map(|found| {
@@ -621,7 +661,15 @@ fn compose_notes(input: &NoteInput<'_>) -> Vec<Note> {
 
 /// What the self-check last found right, so the same files are not looked up
 /// again.
-type Passed = Mutex<Option<(String, Ipv4Addr, bool, bool)>>;
+#[derive(Default)]
+pub struct Passed {
+    /// The key of the last lookup that was right.
+    right: Mutex<Option<(String, Ipv4Addr, bool, bool)>>,
+    /// Whether the resolver connection answered alone, for one set of names
+    /// over the hosts limit; the emptied-block lookup is not repeated on every
+    /// update.
+    alone: Mutex<Option<((String, Ipv4Addr, bool), bool)>>,
+}
 
 /// A lookup of a name that says whether it is the given adapter address.
 pub type ProbeFn = dyn Fn(&str, Ipv4Addr) -> Probe + Send + Sync;
@@ -669,15 +717,52 @@ fn settle(
     let mut cut = false;
     let mut probe = None;
     if set.over_limit {
-        lock_files(files).write_hosts(&[]);
-        let alone = (lookups.probe)(&set.own_name, expected);
+        let akey = (
+            set.own_name.clone(),
+            expected,
+            lock_files(files).resolver.is_some(),
+        );
+        let cached = passed
+            .alone
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(key, _)| *key == akey)
+            .map(|(_, alone)| *alone);
+        let alone = match cached {
+            Some(alone) => alone,
+            None => {
+                {
+                    let mut locked = lock_files(files);
+                    if locked.closed {
+                        return Vec::new();
+                    }
+                    if locked.write_hosts(&[]) {
+                        crate::sys::resolver::flush_dns_cache();
+                    }
+                }
+                let alone = (lookups.probe)(&set.own_name, expected) == Probe::Right;
+                *passed
+                    .alone
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((akey, alone));
+                alone
+            }
+        };
         let mut locked = lock_files(files);
-        if alone == Probe::Right {
-            locked.write_hosts(&set.hosts_local);
+        // The lookup above can take seconds; the files may be closed by now.
+        if locked.closed {
+            return Vec::new();
+        }
+        let changed = if alone {
             probe = Some(Probe::Right);
+            locked.write_hosts(&set.hosts_local)
         } else {
-            locked.write_hosts(&set.hosts);
             cut = true;
+            locked.write_hosts(&set.hosts)
+        };
+        if changed {
+            crate::sys::resolver::flush_dns_cache();
         }
     }
     let (hosts_file, hosts_failure, claims, has_resolver) = {
@@ -702,6 +787,7 @@ fn settle(
         Some(probe) => probe,
         None => {
             let known = passed
+                .right
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .as_ref()
@@ -714,6 +800,7 @@ fn settle(
         }
     };
     *passed
+        .right
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = (probe == Probe::Right).then_some(key);
     let failing = probe != Probe::Right;
@@ -787,7 +874,7 @@ impl NameSync {
         lookups: Arc<Lookups>,
     ) -> Self {
         let (updates, mut receiver) = watch::channel(written.clone());
-        let passed: Arc<Passed> = Arc::new(Mutex::new(None));
+        let passed: Arc<Passed> = Arc::new(Passed::default());
         let task = tokio::spawn(async move {
             let first = {
                 let (files, lookups, passed) = (
@@ -1129,7 +1216,7 @@ mod tests {
     }
 
     fn passed() -> Passed {
-        Mutex::new(None)
+        Passed::default()
     }
 
     /// Lines of other programs that take one of our names stay as they are,
@@ -1383,6 +1470,95 @@ mod tests {
             "{notes:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn over_limit_set() -> NameSet {
+        let mut map = map();
+        let template = map.peers[0].clone();
+        map.peers.clear();
+        for index in 0..(MAX_HOSTS_NAMES + 10) {
+            let mut peer: Peer = template.clone();
+            peer.name = NodeName::parse(&format!("n{index:05}")).expect("name");
+            peer.key = NodeId::from_bytes([(index % 251) as u8; 32]);
+            map.peers.push(peer);
+        }
+        let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
+        names.apply(&map).1
+    }
+
+    #[test]
+    fn a_closed_name_file_set_does_not_write_the_hosts_block_again() {
+        let (set, files, path, _) = set_with_file("127.0.0.1 localhost\n");
+        lock_files(&files).write(&set).expect("write");
+        lock_files(&files).close().expect("close");
+        let after_close = std::fs::read_to_string(&path).expect("hosts");
+        assert!(!after_close.contains(&set.own_name), "{after_close}");
+        assert!(!lock_files(&files).write_hosts(&set.hosts));
+        assert_eq!(std::fs::read_to_string(&path).expect("hosts"), after_close);
+    }
+
+    /// `latchet down` can land while the over-the-limit lookup is waiting on
+    /// the system; the block must not come back afterwards.
+    #[test]
+    fn closing_during_the_over_the_limit_lookup_leaves_no_block_behind() {
+        let set = over_limit_set();
+        let dir = temp_dir();
+        let path = dir.join("hosts");
+        std::fs::write(&path, "127.0.0.1 localhost\n").expect("hosts");
+        let files = Arc::new(Mutex::new(NameFiles::new(
+            Some(HostsBlock::new(&path)),
+            None,
+            block().dns(),
+        )));
+        lock_files(&files).write(&set).expect("write");
+        let closer = Arc::clone(&files);
+        let answers = lookups(move |_, _| {
+            lock_files(&closer).close().expect("close");
+            Probe::Right
+        });
+        settle(&files, &set, &answers, &passed());
+        let text = std::fs::read_to_string(&path).expect("hosts");
+        assert_eq!(text, "127.0.0.1 localhost\n", "{}", text.len());
+    }
+
+    /// The emptied-block lookup runs once for a set of names, not on every
+    /// update.
+    #[test]
+    fn the_over_the_limit_lookup_is_remembered() {
+        let set = over_limit_set();
+        let dir = temp_dir();
+        let path = dir.join("hosts");
+        std::fs::write(&path, "127.0.0.1 localhost\n").expect("hosts");
+        let files = Arc::new(Mutex::new(NameFiles::new(
+            Some(HostsBlock::new(&path)),
+            None,
+            block().dns(),
+        )));
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&count);
+        let answers = lookups(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Probe::Missing
+        });
+        let memory = passed();
+        settle(&files, &set, &answers, &memory);
+        let first = count.load(Ordering::SeqCst);
+        settle(&files, &set, &answers, &memory);
+        // Once for the emptied block; the check after it is the other lookup.
+        assert!(count.load(Ordering::SeqCst) <= first + 1, "{first}");
+        assert_eq!(first, 2);
+        let text = std::fs::read_to_string(&path).expect("hosts");
+        assert!(text.contains("n00005"));
+    }
+
+    #[test]
+    fn lookup_threads_are_limited() {
+        let running = AtomicUsize::new(0);
+        assert!(take_slot(&running, 2));
+        assert!(take_slot(&running, 2));
+        assert!(!take_slot(&running, 2));
+        running.fetch_sub(1, Ordering::SeqCst);
+        assert!(take_slot(&running, 2));
     }
 
     /// The task looks the name up once at the start and again after a write,
