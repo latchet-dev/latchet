@@ -24,7 +24,8 @@ latchet --state-dir /tmp/latchet-service expose add 18081 --target 127.0.0.1:180
 
 The node opens the published port in the network and writes one PROXY
 protocol version 2 header on every accepted connection before the application
-bytes. The header carries:
+bytes. The address part is TCP over IPv6: the source is the calling node's `ip6`
+and the destination is this node's `ip6`. The header also carries:
 
 | TLV | Meaning |
 |---|---|

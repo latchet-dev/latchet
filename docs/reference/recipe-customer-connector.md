@@ -123,7 +123,7 @@ by a route are refused locally.
 - Sources outside `src`, ports outside `ports`, and addresses or host names
   outside `targets`.
 - Loopback, link-local (including `169.254.169.254`), multicast, unspecified,
-  and Latchet IPs unless explicitly named in a route.
+  and shared-address (`100.64.0.0/10`) ranges unless explicitly named in a route.
 - Private ranges under an exit route unless named in another route.
 
 ## Verify

@@ -1,4 +1,4 @@
-<!-- source-sha256: 13935b2705314ac5d30eebc6c95b9ca97c54aecd8f3389571f22982034b78c91 -->
+<!-- source-sha256: 28fefb4c1365c4004d5278cfe06704dcdcf35a37df09fbebac2d8df1c1c7cb2f -->
 # 哪些接口是稳定的
 
 本页说明哪些部分可以放心依赖，哪些部分还可能变。范围是程序或脚本会用到的接口：各语言 SDK、C ABI、CLI 和错误码。
@@ -20,6 +20,7 @@
 | Node.js SDK | `index.d.ts` 声明的全部内容。 |
 | Go SDK | 默认构建下该包导出的 API。 |
 | C ABI | [C ABI](c-abi.md) 列出的基础符号、`latchet_options`、状态码和错误对象。其中任何一项改动时，`LATCHET_ABI_VERSION` 随之改变。 |
+| 节点 IPv6 地址 | `ip6` 由网络和节点公钥推导，推导方式见[身份与凭据](spec/identity.md)，不会改变。 |
 | 错误码 | [错误码表](spec/errors.md)里的错误码。错误码不会改名，也不会被复用。错误信息和提示可能改写措辞。 |
 | CLI | 命令名、参数和 `--json` 输出的字段。面向人的文字可能改写措辞。 |
 | 各 SDK 共有的名称和行为 | [SDK 与 CLI 功能](api-parity.md)描述的内容：密钥存放位置、关闭时的行为、拨号超时和 UDP 大小上限。 |
@@ -30,6 +31,7 @@
 | --- | --- |
 | 包模式 | C ABI 里的 packet 符号，以及 Go API 中 `latchet_packet` 构建标签后面的部分。 |
 | 网络锁 | 在[网络锁（实验性）](spec/lock.md)里标为实验性。 |
+| TUN 模式的本机地址 | 一台机器从中挑选的地址段列表、它挑中的地址段，以及 `--json` 输出里的 `tun_addr` 和 `tun.local_block` 字段。程序和配置里请用名字；这些地址只在一台机器上有意义。 |
 | 调优开关 | `LATCHET_DATA_PLANE_THREAD`、`LATCHET_WORKER_THREADS` 这类环境变量。 |
 
 ## 不属于公开接口
