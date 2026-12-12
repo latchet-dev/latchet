@@ -53,7 +53,7 @@ cleanup() {
     done
     a ip link del trvpn0 >/dev/null 2>&1 || true
     lab_result "$SCENARIO" "$ok" "$detail"
-    [ "$ok" = true ]
+    [ "$ok" = true ] || exit 1
 }
 trap 'cleanup' EXIT
 
