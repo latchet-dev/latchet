@@ -38,7 +38,7 @@ use latchet_tun::{
 };
 
 use super::exit::ExitRules;
-use super::{Attachment, StartError, TunSettings};
+use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::sys::tun::{TunConfig, TunDevice};
 use crate::tun::{
@@ -145,7 +145,7 @@ pub async fn start_system(
     node: Node,
     tun_settings: TunSettings,
     given_up: &[latchet_tun::Blocked],
-) -> Result<SystemBridge, StartError> {
+) -> Result<SystemBridge, StartFailure> {
     let TunSettings {
         dns: settings,
         control_host,
@@ -200,9 +200,15 @@ pub async fn start_system(
     // mapped names, the identities the kernel replies to, the relay hops and the
     // answerer. Nothing outside it is taken over.
     let block_route = RoutePlan::block(block, device_name.clone())?;
-    block_route
-        .add(runner.as_ref())
-        .map_err(|error| route_error("install the local address route", error))?;
+    if let Err(error) = block_route.add(runner.as_ref()) {
+        if error.kind() == io::ErrorKind::AddrInUse {
+            return Err(StartFailure::BlockTaken(latchet_tun::Blocked {
+                block,
+                reason: error.to_string(),
+            }));
+        }
+        return Err(route_error("install the local address route", error).into());
+    }
     routes.push(block_route);
     let map = node.netmap();
     let mut address_v6 = None;
@@ -382,6 +388,7 @@ pub async fn start_system(
     };
     // The route targets are routed before the bridge counts as started.
     apply_map(&node, &responder, &mut resources);
+    resources.guard.keep_block();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(run(node, device, engine, responder, resources, shutdown_rx));
     Ok(SystemBridge {

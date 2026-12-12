@@ -394,28 +394,58 @@ pub fn keep_local_block(
     location: &StateLocation,
     block: Ipv4Addr,
 ) -> Result<LocalBlockSeed, ErrorObject> {
+    let read = local_addr_seed(location)?;
+    if read.not_kept.is_some() {
+        return Ok(read);
+    }
+    Ok(LocalBlockSeed {
+        seed: read.seed,
+        not_kept: save_local_block(location, block, read.seed),
+    })
+}
+
+/// The node's address seed as kept at `location`, or a new random one when
+/// none is kept yet; nothing is written.
+///
+/// A caller that may still fail to use the block reads the seed with this and
+/// keeps block and seed with [save_local_block] once the block works, so a
+/// block that never ran is not remembered. When the preferences cannot be read
+/// the seed is new and `not_kept` says why.
+pub fn local_addr_seed(location: &StateLocation) -> Result<LocalBlockSeed, ErrorObject> {
+    match load_preferences(location) {
+        Ok(preferences) => Ok(LocalBlockSeed {
+            seed: match preferences.local_addr_seed {
+                Some(seed) => seed,
+                None => random_seed()?,
+            },
+            not_kept: None,
+        }),
+        Err(error) => Ok(LocalBlockSeed {
+            seed: random_seed()?,
+            not_kept: Some(error),
+        }),
+    }
+}
+
+/// Keeps `block` and `seed` in the preferences at `location`; returns why
+/// they could not be written, if they could not. Without a state directory
+/// nothing is written.
+pub fn save_local_block(
+    location: &StateLocation,
+    block: Ipv4Addr,
+    seed: [u8; 16],
+) -> Option<ErrorObject> {
+    location.path()?;
     let mut preferences = match load_preferences(location) {
         Ok(preferences) => preferences,
-        Err(error) => {
-            return Ok(LocalBlockSeed {
-                seed: random_seed()?,
-                not_kept: Some(error),
-            })
-        }
+        Err(error) => return Some(error),
     };
-    let seed = match preferences.local_addr_seed {
-        Some(seed) => seed,
-        None => random_seed()?,
-    };
-    let mut not_kept = None;
-    if location.path().is_some()
-        && (preferences.local_block, preferences.local_addr_seed) != (Some(block), Some(seed))
-    {
-        preferences.local_block = Some(block);
-        preferences.local_addr_seed = Some(seed);
-        not_kept = save_preferences(location, &preferences).err();
+    if (preferences.local_block, preferences.local_addr_seed) == (Some(block), Some(seed)) {
+        return None;
     }
-    Ok(LocalBlockSeed { seed, not_kept })
+    preferences.local_block = Some(block);
+    preferences.local_addr_seed = Some(seed);
+    save_preferences(location, &preferences).err()
 }
 
 fn random_seed() -> Result<[u8; 16], ErrorObject> {
@@ -1142,6 +1172,23 @@ mod tests {
         assert_ne!(third.seed, first.seed);
         let _ = fs::remove_dir_all(&path);
         let _ = fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn reading_the_seed_writes_nothing_until_the_block_is_kept() {
+        let path = directory("local-seed-read");
+        let location = StateLocation::directory(&path);
+        let block: Ipv4Addr = "198.19.0.0".parse().expect("block");
+        let read = local_addr_seed(&location).expect("seed");
+        assert!(read.not_kept.is_none());
+        assert!(!path.join(NODE_CONFIG_FILE).exists());
+        assert!(save_local_block(&location, block, read.seed).is_none());
+        let saved = load_preferences(&location).expect("preferences");
+        assert_eq!(saved.local_block, Some(block));
+        assert_eq!(saved.local_addr_seed, Some(read.seed));
+        assert_eq!(local_addr_seed(&location).expect("seed").seed, read.seed);
+        assert!(save_local_block(&StateLocation::Memory, block, read.seed).is_none());
+        let _ = fs::remove_dir_all(&path);
     }
 
     #[test]
