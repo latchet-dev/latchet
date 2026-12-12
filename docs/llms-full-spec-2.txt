@@ -229,7 +229,7 @@ receives `CHALLENGE`, `AUTH_OK`, `AUTH_ERR`, `RECV`, `PEER_GONE` and
 # Protocol version
 
 Every node, control plane and relay speaks exactly one wire protocol version.
-This document is version **1**. Two sides of different versions do not talk to
+This document is version **2**. Two sides of different versions do not talk to
 each other: the control plane rejects the node at `register` with an error that
 says which side to upgrade to which release.
 
@@ -257,8 +257,8 @@ Rules:
 * A later major version that changes the wire format of the peer session or of
   the relay TCP fallback may offer a new ALPN name (`latchet/2`,
   `latchet-relay/2`) next to the old one, so the two sides settle the format in
-  the TLS handshake. A node that only speaks version 1 keeps offering the
-  version 1 names and is served in version 1. The UDP relay has no ALPN: a
+  the TLS handshake. A node that only speaks the older format keeps offering the
+  old names and is served in the older format. The UDP relay has no ALPN: a
   change to its format is a new message type number, and a relay drops the types
   it does not know.
 
@@ -275,7 +275,7 @@ control connection ([Control channel](spec/control.md) section 5):
   `version_unsupported` and closes the connection.
 * `message` names both releases and their protocol versions. The control
   plane's release carries its build (`Latchet 0.1.0 (build 1a2b3c4d,
-  protocol 1)`) so that two builds of one version can be told apart. `hint`
+  protocol 2)`) so that two builds of one version can be told apart. `hint`
   names the side to upgrade, the release to upgrade it to, and where the steps
   are; for a node it also gives the install command:
 
@@ -314,7 +314,7 @@ with its control plane.
 ## 4. Optional content
 
 The wire protocol has no capability negotiation. Every member and method in
-this specification is part of version 1, and every implementation of version 1
+this specification is part of version 2, and every implementation of version 2
 implements all of them. Members marked optional are omitted when they have no
 value (for example `names` when no custom name is visible to the receiver), not
 because the receiver might not understand them.
