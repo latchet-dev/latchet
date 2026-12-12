@@ -1597,9 +1597,11 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     let hosts = HostsBlock::new(options.hosts_path.clone());
     // Writing an empty block first removes a block left behind by a previous
     // run that did not shut down cleanly.
+    // A hosts file that cannot be written does not stop TUN mode: the
+    // resolver connection can carry the names, and when it cannot either, the
+    // name check tells the user which file and why.
     if let Err(error) = hosts.write(&[]) {
-        let _ = route.remove(runner.as_ref());
-        return Err(permission_failure("update the hosts file", &error));
+        warn!(%error, "the managed hosts block could not be written");
     }
     let resolv = match resolver {
         Some(resolver) => Some(resolver),
