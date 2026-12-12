@@ -181,8 +181,8 @@ it is absent without TUN mode and not stable across machines or blocks. `access`
 says how apps reach the network: `mode` is `tun`, `local-proxy` or `none`,
 `wanted` is what was asked for, and when they differ `reason_code`
 (`no_free_block`, `no_permission` or `device_failed`), `reason`, `local_proxy` and
-`hint` say why. See [TUN, DNS and declarative node
-config](<DOCS_URL>/operator/node-networking.md#the-local-address-block).
+`hint` say why. See
+[TUN, DNS and declarative node config](<DOCS_URL>/operator/node-networking.md#the-local-address-block).
 
 ## Publish, forward, proxy
 
