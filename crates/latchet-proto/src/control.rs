@@ -883,6 +883,7 @@ pub struct RegisterResult {
     /// Tags granted by the join key.
     pub tags: Vec<Tag>,
     /// The network.
+    #[serde(deserialize_with = "Network::read_lenient")]
     pub network: Network,
     /// UNIX seconds when this node expires, or null.
     pub expires_at: Option<u64>,
@@ -1817,7 +1818,7 @@ mod tests {
         let json = serde_json::json!({
             "name": "api",
             "tags": ["svc"],
-            "network": {"id": "u7Ql2mYb9Xe4Tz1pRc3aBw", "suffix": "latchet.internal"},
+            "network": {"id": "u7Ql2mYb9Xe4Tz1pRc3aBw", "suffix": "latchet.internal", "future": 1},
             "expires_at": null,
             "future_member": true
         });
