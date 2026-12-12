@@ -471,7 +471,7 @@ With `--local-proxy`, the node also listens on one loopback address for HTTP and
 SOCKS5, with no password, and for DNS. Any program of the machine can use it, and
 the listener refuses any address that is not loopback. The nodes the map shows, the
 custom names, every name under the network suffix, the host names and networks of
-and the node's routes go through the network, and an exit route
+the node's routes go through the network, and an exit route
 does not widen that. Every other destination is connected directly from this
 machine, which any local program could do without the proxy. Through the network it
 reaches nothing the node could not reach with `--tun`, and a policy that allows less
