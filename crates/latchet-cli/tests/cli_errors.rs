@@ -370,3 +370,32 @@ fn status_live_and_ready_fail_when_daemon_not_running() {
         assert_eq!(error["code"], "not_running");
     }
 }
+
+#[test]
+fn status_names_a_state_directory_path_that_is_too_long_for_a_socket() {
+    let directory = support::TempDir::new("long-path");
+    let long = directory.path().join("a".repeat(120));
+    std::fs::create_dir_all(&long).expect("create the long directory");
+    let dir = long.to_str().expect("path");
+    let (code, stdout, _stderr) = run(&["status", "--json", "--state-dir", dir]);
+    assert_eq!(code, 1);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one JSON error");
+    assert_eq!(error["code"], "not_running");
+    assert!(
+        error["message"].as_str().unwrap().contains("too long"),
+        "unexpected message: {error}"
+    );
+    assert!(error["hint"].as_str().unwrap().contains("shorter --state-dir"));
+}
+
+#[test]
+fn up_names_a_state_directory_path_that_is_too_long_for_a_socket() {
+    let directory = support::TempDir::new("long-path-up");
+    let long = directory.path().join("a".repeat(120));
+    std::fs::create_dir_all(&long).expect("create the long directory");
+    let dir = long.to_str().expect("path");
+    let (code, stdout, stderr) = run(&["up", "--json", "--state-dir", dir]);
+    assert_ne!(code, 0);
+    let text = format!("{stdout}{stderr}");
+    assert!(text.contains("too long"), "unexpected output: {text}");
+}
