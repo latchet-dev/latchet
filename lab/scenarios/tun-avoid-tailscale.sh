@@ -107,9 +107,10 @@ fi
 
 # --- Exit node ---------------------------------------------------------------
 # Tailscale with an exit node: rules 5210 to 5270 and a default route in table
-# 52. The lab's own networks are exempted at 5100 (what Tailscale's fwmark rule
-# does for its own traffic), (every lab network, but not the Latchet block) so the control channel and the peers keep working
-# while only the Latchet block is exposed to the shadowing.
+# 52. Every lab network but the Latchet block is exempted at 5100 (what
+# Tailscale's fwmark rule does for its own traffic), so the control channel and
+# the peers keep working while only the Latchet block is exposed to the
+# shadowing.
 tl_down node_a "$STATE_A"
 remove_tailscale
 if [ -n "${LAB_SUBNET_PREFIX:-}" ]; then LAB_EXEMPT="${LAB_SUBNET_PREFIX}.0.0/16"; else LAB_EXEMPT="172.16.0.0/12"; fi
