@@ -301,12 +301,26 @@ impl CommandRunner for SystemRunner {
 /// route the host already had for the same destination keeps priority.
 pub const ROUTE_METRIC: u32 = 1024;
 
+/// The priority of the `ip rule` that sends a local address block to the main
+/// table (Linux).
+///
+/// Tailscale keeps its own table behind rules at 5210 to 5270 and, with an
+/// exit node, puts a default route in it; a block route in the main table
+/// would never be consulted. 5200 is the highest priority below those that no
+/// common tool uses (WireGuard's quick scripts, NetworkManager and
+/// systemd-networkd stay at 32000 and above, IPsec at 220), so the rule only
+/// moves our block ahead of Tailscale and nothing else.
+pub const BYPASS_RULE_PRIORITY: u32 = 5200;
+
 /// One route installed while the bridge runs (IPv4 or IPv6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutePlan {
     network: IpAddr,
     prefix_len: u8,
     device: String,
+    /// Also keep the route ahead of other tools' routing tables (see
+    /// [BYPASS_RULE_PRIORITY]); only the `ip` tool has such rules.
+    bypass_rule: bool,
 }
 
 impl RoutePlan {
@@ -338,6 +352,7 @@ impl RoutePlan {
             network: IpAddr::V4(Ipv4Addr::from(u32::from(overlay) & mask)),
             prefix_len,
             device,
+            bypass_rule: false,
         })
     }
 
@@ -369,12 +384,44 @@ impl RoutePlan {
             network: IpAddr::V6(Ipv6Addr::from(u128::from(overlay) & mask)),
             prefix_len,
             device,
+            bypass_rule: false,
         })
     }
 
     /// The route that sends a whole local address block into the device.
     pub fn block(block: LocalBlock, device: impl Into<String>) -> Result<Self, ErrorObject> {
-        Self::new(block.network(), block.cidr().prefix(), device)
+        Ok(Self::new(block.network(), block.cidr().prefix(), device)?.with_bypass_rule())
+    }
+
+    /// Makes the route win against routing tables other tools put in front of
+    /// the main one, such as Tailscale's exit-node table.
+    pub fn with_bypass_rule(mut self) -> Self {
+        self.bypass_rule = true;
+        self
+    }
+
+    /// The `ip rule` command that adds or removes the bypass rule, if this
+    /// route has one with `tool`. It matches on priority and destination only,
+    /// so it removes nothing but the rule this route added.
+    pub fn rule_command(&self, tool: RouteTool, add: bool) -> Option<(String, Vec<String>)> {
+        if !self.bypass_rule || tool != RouteTool::Ip {
+            return None;
+        }
+        let mut args = Vec::with_capacity(8);
+        if self.network.is_ipv6() {
+            args.push(String::from("-6"));
+        }
+        args.extend(
+            ["rule", if add { "add" } else { "del" }, "to"]
+                .iter()
+                .map(|word| word.to_string()),
+        );
+        args.push(self.cidr());
+        args.push(String::from("lookup"));
+        args.push(String::from("main"));
+        args.push(String::from("pref"));
+        args.push(BYPASS_RULE_PRIORITY.to_string());
+        Some((String::from("ip"), args))
     }
 
     /// The overlay network in CIDR form.
@@ -473,13 +520,67 @@ impl RoutePlan {
     }
 
     fn add_with(&self, tool: RouteTool, runner: &dyn CommandRunner) -> io::Result<()> {
+        // Rules a crashed run left behind are removed first, or the new one
+        // would stack on top of them.
+        self.delete_rules(tool, runner);
+        let rule_error = match self.rule_command(tool, true) {
+            Some((program, args)) => run_checked(runner, &program, &args).err(),
+            None => None,
+        };
         let (program, args) = self.command_for(tool, true);
-        run_checked(runner, &program, &args)
+        run_checked(runner, &program, &args)?;
+        if let Some(error) = rule_error {
+            // Without the rule the route still works on a host that has no
+            // competing table, so only a shadowed route is a failure: traffic
+            // meant for the private network would leave in clear.
+            if !self.is_selected(runner) {
+                let (program, args) = self.command_for(tool, false);
+                let _ = run_checked(runner, &program, &args);
+                return Err(io::Error::other(format!(
+                    "another routing table shadows {} and the rule that keeps it first could not be added: {error}",
+                    self.cidr()
+                )));
+            }
+            warn!(route = %self.cidr(), %error, "the rule that keeps the route first could not be added");
+        }
+        Ok(())
+    }
+
+    /// Whether the kernel picks this route's device for its own network (Linux).
+    fn is_selected(&self, runner: &dyn CommandRunner) -> bool {
+        let mut args = Vec::with_capacity(4);
+        if self.network.is_ipv6() {
+            args.push(String::from("-6"));
+        }
+        args.extend(["route", "get"].map(String::from));
+        args.push(self.network.to_string());
+        match runner.run("ip", &args) {
+            Ok(output) if output.success => {
+                let mut words = output.stdout.split_whitespace();
+                words.any(|word| word == "dev") && words.next() == Some(self.device.as_str())
+            }
+            _ => false,
+        }
     }
 
     fn remove_with(&self, tool: RouteTool, runner: &dyn CommandRunner) -> io::Result<()> {
+        self.delete_rules(tool, runner);
         let (program, args) = self.command_for(tool, false);
         run_checked(runner, &program, &args)
+    }
+
+    /// Deletes every copy of the bypass rule; `ip rule del` removes one per call
+    /// and fails once none is left.
+    fn delete_rules(&self, tool: RouteTool, runner: &dyn CommandRunner) {
+        let Some((program, args)) = self.rule_command(tool, false) else {
+            return;
+        };
+        for _ in 0..8 {
+            match runner.run(&program, &args) {
+                Ok(output) if output.success => {}
+                _ => break,
+            }
+        }
     }
 }
 
@@ -1387,7 +1488,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
             HOST_MAPPING_IPV6_PREFIX,
             device_name.clone(),
         ) {
-            fixed_routes.push(plan);
+            fixed_routes.push(plan.with_bypass_rule());
         }
     }
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
@@ -2528,6 +2629,82 @@ mod tests {
     }
 
     #[test]
+    fn a_block_route_is_added_with_its_rule() {
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0").expect("plan");
+        let runner = FakeRunner::default();
+        plan.add_with(RouteTool::Ip, &runner).expect("add");
+        let lines: Vec<String> = runner
+            .calls()
+            .into_iter()
+            .map(|(program, args)| format!("{program} {}", args.join(" ")))
+            .collect();
+        assert_eq!(
+            lines[0],
+            "ip rule del to 100.127.0.0/16 lookup main pref 5200"
+        );
+        assert!(lines.contains(&String::from(
+            "ip rule add to 100.127.0.0/16 lookup main pref 5200"
+        )));
+        assert!(lines
+            .last()
+            .expect("call")
+            .starts_with("ip route replace 100.127.0.0/16 dev latchet0"));
+        assert!(RoutePlan::new(OVERLAY, PREFIX_LEN, "latchet0")
+            .expect("plan")
+            .rule_command(RouteTool::Ip, true)
+            .is_none());
+        assert!(plan.rule_command(RouteTool::Bsd, true).is_none());
+    }
+
+    /// Rule additions fail; `ip route get` answers with `selected`.
+    struct NoRuleRunner {
+        selected: &'static str,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for NoRuleRunner {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            let line = format!("{program} {}", args.join(" "));
+            let stdout = if line.contains("route get") {
+                self.selected.to_owned()
+            } else {
+                String::new()
+            };
+            let success = !line.contains("rule ");
+            self.calls.lock().expect("runner lock").push(line);
+            Ok(CommandOutput {
+                success,
+                stdout,
+                stderr: String::from("denied"),
+            })
+        }
+    }
+
+    #[test]
+    fn a_shadowed_block_route_is_an_error_when_its_rule_cannot_be_added() {
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0").expect("plan");
+        let shadowed = NoRuleRunner {
+            selected: "100.127.0.0 dev tailscale0 table 52",
+            calls: Mutex::default(),
+        };
+        let error = plan
+            .add_with(RouteTool::Ip, &shadowed)
+            .expect_err("a shadowed route must fail");
+        assert!(error.to_string().contains("shadows"), "{error}");
+        let calls = shadowed.calls.lock().expect("runner lock");
+        assert!(calls.last().expect("call").starts_with("ip route del"));
+
+        let clear = NoRuleRunner {
+            selected: "local 100.127.0.0 dev latchet0 src 100.127.0.1",
+            calls: Mutex::default(),
+        };
+        plan.add_with(RouteTool::Ip, &clear)
+            .expect("an unshadowed route works without the rule");
+    }
+
+    #[test]
     fn route_plan_adds_and_removes_through_the_runner() {
         let plan = RoutePlan::new(OVERLAY, PREFIX_LEN, "latchet0").expect("plan");
         let runner = FakeRunner::default();
@@ -2954,7 +3131,13 @@ mod tests {
                 "the managed block must be gone"
             );
             assert!(written.contains("127.0.0.1 localhost"));
-            let calls = self.runner.calls();
+            // The rules that keep the route first are checked on their own.
+            let calls: Vec<_> = self
+                .runner
+                .calls()
+                .into_iter()
+                .filter(|(_, args)| !args.iter().any(|word| word == "rule"))
+                .collect();
             assert_eq!(calls.len(), 2, "expected the route to be added and removed");
             // The host's own route tool; both forms are checked one by one above.
             let removal = RoutePlan::block(test_block(), "test0")
