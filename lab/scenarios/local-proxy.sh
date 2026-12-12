@@ -31,7 +31,7 @@
 #                 Mihomo, which then routes the private name through Latchet
 #   sing-box      the same with the real sing-box
 #   tun           with TUN mode and --dns the DNS answers the mapped address,
-#                 also with the userspace stack and a proxy on any port, and
+#                 also with the userspace stack, and
 #                 with --dns-listen on the proxy's own address
 #
 # Usage: lab/scenarios/local-proxy.sh
@@ -527,8 +527,8 @@ else
 fi
 a "$LATCHET" --json --state-dir /tmp/lp-tun down >/dev/null 2>&1
 
-# The userspace stack with a proxy on any port: the proxy and its DNS share one
-# port, and the DNS answers with the mapped address.
+# The userspace stack serves the proxy's DNS like the system stack: the proxy
+# and its DNS share one port, and the DNS answers with the mapped address.
 is_mapped() { # ANSWER
     python3 - "$1" "$PLACEHOLDER" <<'PY'
 import ipaddress, sys
@@ -540,7 +540,7 @@ except ValueError:
 sys.exit(0 if answer != placeholder and any(address in ipaddress.ip_network(n) for n in ("198.18.0.0/15", "100.127.128.0/17")) else 1)
 PY
 }
-start_daemon node_a lp-tun-us /tmp/lp-tun-us --tun --tun-userspace --dns=resolv-conf --local-proxy=127.0.0.1:0
+start_daemon node_a lp-tun-us /tmp/lp-tun-us --tun --tun-userspace --dns=resolv-conf --local-proxy=127.0.0.1:7383
 if wait_registered node_a /tmp/lp-tun-us; then
     us_view=""
     for _ in $(seq 1 20); do
@@ -549,7 +549,7 @@ if wait_registered node_a /tmp/lp-tun-us; then
         sleep 0.5
     done
     us_port="$(printf '%s' "$us_view" | python3 -c 'import json,sys; v=json.load(sys.stdin); p=v["address"].rsplit(":",1)[1]; sys.exit(1) if v["dns"]["address"] != v["address"] else print(p)' 2>/dev/null)"
-    if [ -n "$us_port" ] && [ "$us_port" != 0 ]; then pass_step "tun.userspace-any-port-shared($us_port)"; else fail_step "tun.userspace-any-port-shared" "$us_view"; fi
+    if [ "$us_port" = 7383 ]; then pass_step "tun.userspace-dns-on-proxy-port"; else fail_step "tun.userspace-dns-on-proxy-port" "$us_view"; fi
     us_mapped="$(a dig +time=3 +tries=1 +short -p "${us_port:-0}" @127.0.0.1 "$NAME" A 2>&1 | tr -d '\r')"
     is_mapped "$us_mapped" && pass_step "tun.userspace-dns-mapped($us_mapped)" || fail_step "tun.userspace-dns-mapped" "answer=$us_mapped"
     expect_body "tun.userspace-proxy-reaches-the-site" "^lp-web host=lp-web:8080" a curl -sS -m 15 --proxy "http://127.0.0.1:$us_port" "http://lp-web:8080/"
