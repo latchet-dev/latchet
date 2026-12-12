@@ -113,7 +113,7 @@ fi
 # shadowing.
 tl_down node_a "$STATE_A"
 remove_tailscale
-if [ -n "${LAB_SUBNET_PREFIX:-}" ]; then LAB_EXEMPT="${LAB_SUBNET_PREFIX}.0.0/16"; else LAB_EXEMPT="172.16.0.0/12"; fi
+if [ -n "${LAB_SUBNET_PREFIX:-}" ]; then LAB_EXEMPT="${LAB_SUBNET_PREFIX}.0.0/16"; else LAB_EXEMPT="172.0.0.0/8"; fi
 if ! lab_compose exec -T node_a sh -c "
     ip link add tailscale0 type dummy && ip addr add 100.99.0.9/32 dev tailscale0 && ip link set tailscale0 up || exit 1
     ip rule add to $LAB_EXEMPT lookup main pref 5100 || exit 1
