@@ -35,6 +35,21 @@ pub const RESOLVER_FILE: bool = true;
 pub const PERMISSION_HINT: &str =
     "Run the command as root, or start the daemon without --tun to use the library API instead.";
 
+/// How to get TUN mode back after the daemon fell back for lack of permission.
+#[cfg(target_os = "macos")]
+pub const FALLBACK_PERMISSION_HINT: &str = "Start the daemon with sudo.";
+/// How to get TUN mode back after the daemon fell back for lack of permission.
+#[cfg(not(target_os = "macos"))]
+pub const FALLBACK_PERMISSION_HINT: &str =
+    "Start the daemon as root or with the CAP_NET_ADMIN capability.";
+
+/// How to get TUN mode back after the device failed without a hint of its own.
+#[cfg(target_os = "macos")]
+pub const FALLBACK_DEVICE_HINT: &str = "Start the daemon again; macOS creates the utun device.";
+/// How to get TUN mode back after the device failed without a hint of its own.
+#[cfg(not(target_os = "macos"))]
+pub const FALLBACK_DEVICE_HINT: &str = "Check that this system provides /dev/net/tun.";
+
 /// True when the local kernel can terminate the TCP flows of the device
 /// (the system-stack mode).
 pub const SYSTEM_STACK: bool = true;

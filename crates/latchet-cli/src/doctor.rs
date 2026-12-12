@@ -1705,7 +1705,7 @@ fn access_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
         let hint = access
             .hint
             .clone()
-            .unwrap_or_else(|| String::from(crate::daemon::access::DEVICE_HINT));
+            .unwrap_or_else(|| String::from(crate::sys::tun::FALLBACK_DEVICE_HINT));
         checks.push(Check::warn(
             "tun-access",
             format!("{line} The next start tries TUN mode again."),
@@ -2658,7 +2658,7 @@ mod tests {
             .iter()
             .find(|c| c.name == "tun-access")
             .expect("tun-access");
-        assert_eq!(access.hint, crate::daemon::access::DEVICE_HINT);
+        assert_eq!(access.hint, crate::sys::tun::FALLBACK_DEVICE_HINT);
     }
 
     #[test]
