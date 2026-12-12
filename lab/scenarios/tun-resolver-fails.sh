@@ -52,6 +52,7 @@ lab_compose exec -T node_a sh -c "
     chmod +x $FAKEBIN/resolvectl
     [ -d /run/systemd/resolve ] || { mkdir -p /run/systemd/resolve && touch /tmp/trf-made-run; }" >/dev/null 2>&1
 
+# shellcheck disable=SC2034 # read by tl_up in tun-lib.sh
 TL_ENV="PATH=$FAKEBIN:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin RUST_LOG=warn"
 tl_up node_a a "$STATE_A" --tun --dns || { fail_step "start" "the TUN daemon did not start"; exit 1; }
 
