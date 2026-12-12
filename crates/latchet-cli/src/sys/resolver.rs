@@ -344,6 +344,9 @@ impl ResolverDir {
         }
         if !self.dir.is_dir() {
             std::fs::create_dir_all(&self.dir)?;
+            // mDNSResponder runs as another user and reads the directory, so
+            // it must not inherit a restrictive umask from the caller.
+            set_world_readable(&self.dir, 0o755)?;
         }
         let searched: Vec<String> = valid_domains(&domains.search)
             .into_iter()
@@ -362,6 +365,12 @@ impl ResolverDir {
                 content.push_str(&format!("search {domain}\n"));
             }
             let path = self.dir.join(domain);
+            // A link is somebody else's arrangement, and writing through a
+            // dangling one would create a file wherever it points.
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                tracing::warn!(file = %path.display(), "a resolver file of another program already covers this domain; it is left alone");
+                continue;
+            }
             match std::fs::read_to_string(&path) {
                 Ok(current) if current == content => continue,
                 Ok(current) if !self.is_marked(&current) => {
@@ -372,9 +381,7 @@ impl ResolverDir {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            // mDNSResponder reads the file as its own user, so it stays world
-            // readable (the umask of a root process leaves it 0644).
-            std::fs::write(&path, content.as_bytes())?;
+            write_world_readable(&path, content.as_bytes())?;
             changed = true;
         }
         Ok(changed)
@@ -432,6 +439,64 @@ impl ResolverDir {
         }
         Ok(changed)
     }
+}
+
+/// Sets the mode of a directory or file that other users must be able to read.
+#[cfg(unix)]
+fn set_world_readable(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_world_readable(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
+/// Replaces `path` with `content` in one step, readable by everyone.
+///
+/// mDNSResponder reads the file as its own user, so the mode is set to 0644
+/// whatever umask the process was started with. The content goes to a new
+/// file next to the target that is created exclusively and renamed over it, so
+/// nothing is written through a link that appeared in between.
+fn write_world_readable(path: &Path, content: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut attempt = 0;
+    let (temporary, mut file) = loop {
+        let name = format!(
+            ".latchet-{}-{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let candidate = directory.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 8 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let result = file
+        .write_all(content)
+        .and_then(|()| file.flush())
+        .and_then(|()| set_world_readable(&temporary, 0o644))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// The valid domains of a list, as text.
@@ -897,6 +962,37 @@ mod tests {
 
     /// Two daemons on one machine: each writes and removes only its own files,
     /// and each cleans up the untagged files of an older version.
+    #[cfg(unix)]
+    #[test]
+    fn a_resolver_file_is_world_readable_and_never_written_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = resolver_dir("mode");
+        let outside = resolver_dir("outside");
+        let files = ResolverDir::new(&dir);
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        files
+            .write(answerer, &routed(&["corp.example", "link.example"]))
+            .expect("write");
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o755);
+        assert_eq!(mode(&dir.join("corp.example")), 0o644);
+        assert!(std::fs::read_dir(&dir).expect("dir").all(|entry| !entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
+
+        std::fs::remove_file(dir.join("link.example")).expect("remove");
+        std::os::unix::fs::symlink(&outside, dir.join("link.example")).expect("link");
+        files
+            .write(answerer, &routed(&["corp.example", "link.example"]))
+            .expect("write again");
+        assert!(!outside.exists(), "nothing is created behind the link");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
     #[test]
     fn a_resolver_dir_leaves_the_files_of_another_instance_alone() {
         let dir = resolver_dir("instances");
