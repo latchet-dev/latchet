@@ -342,7 +342,7 @@ pub fn load_preferences(location: &StateLocation) -> Result<NodePreferences, Err
             ),
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|error| {
+    let preferences: NodePreferences = serde_json::from_slice(&bytes).map_err(|error| {
         ErrorObject::new(
             ErrorCode::StateCorrupt,
             format!(
@@ -350,7 +350,23 @@ pub fn load_preferences(location: &StateLocation) -> Result<NodePreferences, Err
                 path.display()
             ),
         )
-    })
+    })?;
+    // The local proxy takes no credential, so an address other machines can
+    // reach would hand the network to them.
+    if preferences
+        .local_proxy
+        .is_some_and(|address| !address.ip().is_loopback())
+    {
+        return Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The node preferences file {} gives the local proxy an address that is not a loopback address.",
+                path.display()
+            ),
+        )
+        .with_hint("Set local_proxy to 127.0.0.1:7378, or remove it, then start again."));
+    }
+    Ok(preferences)
 }
 
 /// Persists the node preferences. Does nothing in memory-only mode.
@@ -1056,6 +1072,16 @@ mod tests {
                 ErrorCode::StateCorrupt
             );
         }
+        // A local proxy on an address other machines reach is refused.
+        fs::write(
+            path.join(NODE_CONFIG_FILE),
+            b"{\"local_proxy\":\"0.0.0.0:7378\"}",
+        )
+        .expect("write");
+        assert_eq!(
+            load_preferences(&location).unwrap_err().code,
+            ErrorCode::StateCorrupt
+        );
         let _ = fs::remove_dir_all(&path);
     }
 

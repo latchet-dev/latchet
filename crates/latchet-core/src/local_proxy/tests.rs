@@ -89,6 +89,40 @@ fn an_upgrade_keeps_its_connection_header() {
 }
 
 #[test]
+fn an_upgrade_header_alone_does_not_keep_the_connection_open() {
+    let LocalRequest::Forward { head, .. } =
+        parse("GET http://wiki/ HTTP/1.1\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n")
+            .expect("forward")
+    else {
+        panic!("not a forward");
+    };
+    let text = String::from_utf8(head).expect("utf8");
+    assert!(text.contains("Connection: close\r\n"));
+    assert!(!text.contains("keep-alive"));
+}
+
+#[test]
+fn header_lines_that_could_hide_another_header_are_refused() {
+    for text in [
+        "GET http://wiki/ HTTP/1.1\r\nA: b\rX-Hidden: 1\r\n\r\n",
+        "GET http://wiki/ HTTP/1.1\r\nA: b\x00c\r\n\r\n",
+        "POST http://wiki/ HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+        "POST http://wiki/ HTTP/1.1\r\nContent-Length: 1\r\ncontent-length: 2\r\n\r\n",
+    ] {
+        assert!(parse(text).is_err(), "{text:?} must be refused");
+    }
+}
+
+#[test]
+fn an_ipv6_listener_is_matched_by_its_bracketed_host() {
+    let bound: SocketAddr = "[::1]:7378".parse().expect("address");
+    assert!(host_header_allowed("[::1]:7378", bound));
+    assert!(host_header_allowed("localhost:7378", bound));
+    assert!(!host_header_allowed("[::1]:80", bound));
+    assert!(!host_header_allowed("[::2]:7378", bound));
+}
+
+#[test]
 fn requests_that_cannot_be_forwarded_safely_are_refused() {
     for text in [
         // https is a CONNECT, never an absolute URI here.
