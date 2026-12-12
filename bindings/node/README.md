@@ -64,7 +64,7 @@ const node = await up({ ephemeral: true })
 ## Local services
 
 ```js
-// Publish a local TCP server to the network as overlay port 80.
+// Publish a local TCP server to the network as port 80 of this node.
 const exposed = await node.expose(80, '127.0.0.1:8000')
 
 // The other direction: 127.0.0.1:15432 now reaches db:5432 in the network.

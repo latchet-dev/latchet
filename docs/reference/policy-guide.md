@@ -114,7 +114,7 @@ Drafting a route:
 
 A route whose targets contain `0.0.0.0/0` or `::/0` is an **exit route**: every
 source it names can reach arbitrary internet addresses through the router.
-Private, loopback, link-local, multicast, unspecified and overlay ranges stay
+Private, loopback, link-local, multicast, unspecified and shared-address (`100.64.0.0/10`) ranges stay
 refused under it unless another route names them explicitly, but the public
 internet does not. This is a separate security decision:
 

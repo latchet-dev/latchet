@@ -72,7 +72,7 @@ committed `.env`.
 `node.Listen` publishes the port over the same number the HTTP server would use,
 so peers address `api:8000`. The process opens no host port. If the application must keep a normal listener as well (a
 health probe from the host, for example), bind that one to `127.0.0.1` and
-publish the overlay port with `node.Expose(8000, "127.0.0.1:8000")`.
+publish the port with `node.Expose(8000, "127.0.0.1:8000")`.
 
 For a process that already has an HTTP server, `node.Expose` plus the existing
 loopback listen is the smaller change:
