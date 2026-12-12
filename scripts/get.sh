@@ -424,7 +424,7 @@ start_background() {
             set -a
             if [ -r /etc/latchet/join.env ]; then . /etc/latchet/join.env; fi
             set +a
-            umask 077
+            umask 022
             nohup "$@" </dev/null >>"/var/lib/latchet/latchet.log" 2>&1 &
             printf "%s\n" "$!"
         ' sh "$@" > "$work/daemon.pid"
@@ -511,6 +511,11 @@ case "$mode" in
             as_root launchctl bootout system/com.latchet.daemon 2>/dev/null || true
             apply_settings
             as_root launchctl bootstrap system "$plist"
+            # The installer's private umask is for its own files. The daemon
+            # creates files other programs must read, such as the resolver
+            # file macOS reads as another user; its state directory is 0700,
+            # and its key files set their own mode.
+            umask 022
         fi ;;
     usersystemd)
         mkdir -p "$user_unit_dir"
