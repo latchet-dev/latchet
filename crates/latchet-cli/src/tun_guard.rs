@@ -6,7 +6,7 @@
 //! changes) and keeps the result where status and doctor can read it.
 
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
@@ -107,11 +107,8 @@ impl TunGuard {
                 return Err(StartError::NoFreeBlock(blocked));
             }
         };
-        // Say why the block is not the one kept, or not the first candidate.
-        let passed_over = stored
-            .filter(|stored| *stored != block)
-            .or_else(|| candidates.first().copied().filter(|first| *first != block));
-        if let Some(passed) = passed_over {
+        // Only a real change is worth a line; a kept block is not news.
+        if let Some(passed) = block_left(stored, &candidates, block) {
             let reason = latchet_tun::block::conflict(passed, &host).unwrap_or_default();
             info!("Local addresses moved from {passed} to {block} because {reason}.");
         }
@@ -421,15 +418,41 @@ fn remember(location: &StateLocation, block: LocalBlock, seed: [u8; 16]) {
     }
 }
 
+/// The block this run gave up: the kept one when there is one and it is not
+/// the one chosen now, the first candidate when nothing was kept. `None` when
+/// the choice is the kept block, which is what every ordinary restart does.
+fn block_left(
+    stored: Option<LocalBlock>,
+    candidates: &[LocalBlock],
+    chosen: LocalBlock,
+) -> Option<LocalBlock> {
+    let previous = match stored {
+        Some(stored) => Some(stored),
+        None => candidates.first().copied(),
+    };
+    previous.filter(|previous| *previous != chosen)
+}
+
+/// The block kept in `state_dir` by an earlier run, if it is still a candidate.
+fn kept_block(state_dir: &Path) -> Option<LocalBlock> {
+    let location = StateLocation::directory(state_dir.to_path_buf());
+    latchet_core::state::load_preferences(&location)
+        .ok()
+        .and_then(|saved| saved.local_block)
+        .and_then(LocalBlock::candidate)
+}
+
 /// The checks the doctor runs when TUN mode is not running: what would happen
 /// if it were enabled now.
 ///
 /// The doctor has no say over the block, so the ranges it passes are not used:
-/// every candidate block is judged, and the report says which one would be
-/// taken, or why none could be.
+/// the block kept in `state_dir` is judged first, as the daemon does, then
+/// every candidate, and the report says which one would be taken, or why none
+/// could be.
 pub fn preflight_report(
     node: &Node,
     control_host: Option<&str>,
+    state_dir: &Path,
     _mapping: Vec<(String, latchet_proto::ip::Ipv4Cidr)>,
 ) -> TunChecks {
     let device = "latchet0";
@@ -449,10 +472,10 @@ pub fn preflight_report(
     let targets = route_targets(&map);
     let host = block_facts(&facts, device, &relays, &targets);
     let candidates = LocalBlock::candidates();
-    match choose(&candidates, None, &host) {
+    match choose(&candidates, kept_block(state_dir), &host) {
         Ok(block) => {
-            if let Some(first) = candidates.first().filter(|first| **first != block) {
-                let reason = latchet_tun::block::conflict(*first, &host).unwrap_or_default();
+            if let Some(passed) = block_left(kept_block(state_dir), &candidates, block) {
+                let reason = latchet_tun::block::conflict(passed, &host).unwrap_or_default();
                 checks.hints.push(format!(
                     "TUN mode would use the local addresses {block}, because {reason}."
                 ));
@@ -473,4 +496,48 @@ pub fn preflight_report(
     }
     checks.skipped_routes = partition_targets(&targets, &relays, &facts, device, None).1;
     checks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidates() -> Vec<LocalBlock> {
+        LocalBlock::candidates()
+    }
+
+    #[test]
+    fn a_kept_block_that_is_not_the_first_candidate_is_not_news_on_restart() {
+        let all = candidates();
+        assert_eq!(block_left(Some(all[1]), &all, all[1]), None);
+    }
+
+    #[test]
+    fn a_kept_block_that_had_to_change_names_the_kept_one() {
+        let all = candidates();
+        assert_eq!(block_left(Some(all[1]), &all, all[2]), Some(all[1]));
+    }
+
+    #[test]
+    fn without_a_kept_block_the_first_candidate_is_the_one_passed_over() {
+        let all = candidates();
+        assert_eq!(block_left(None, &all, all[0]), None);
+        assert_eq!(block_left(None, &all, all[1]), Some(all[0]));
+    }
+
+    #[test]
+    fn the_doctor_reads_the_block_the_daemon_kept() {
+        let all = candidates();
+        let directory =
+            std::env::temp_dir().join(format!("latchet-guard-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("create the state directory");
+        assert_eq!(kept_block(&directory), None);
+        remember(
+            &StateLocation::directory(directory.clone()),
+            all[1],
+            [7; 16],
+        );
+        assert_eq!(kept_block(&directory), Some(all[1]));
+        std::fs::remove_dir_all(&directory).expect("remove the state directory");
+    }
 }
