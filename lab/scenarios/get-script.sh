@@ -449,10 +449,11 @@ alpine_path=$(docker exec "$alpine" sh -c 'printf %s "$PATH"')
 output=$(printf '%s\n' "$ephemeral_key" | docker exec -i -u installer -e HOME=/home/installer -e "PATH=/home/installer/.local/bin:$alpine_path" "$alpine" sh -c "$install_cmd" sh "$wan_base/real" --user --ephemeral --name get-ephemeral 2>&1)
 check_secret "$ephemeral_key" "$output"
 not grep -Fq 'is not on your PATH' <<<"$output"
-check_block "$output" 'Reach a port on another node, then open http://localhost:8080:' 'latchet forward add 8080 NODE:8080'
-record 'Alpine without systemd, --user --ephemeral, join key' "$output"
 runtime=$(sed -n 's/^    .* --state-dir \([^ ]*\) down$/\1/p' <<<"$output")
 [ -n "$runtime" ]
+# An ephemeral node keeps its state in a temporary directory, so the hints name it.
+check_block "$output" 'Reach a port on another node, then open http://localhost:8080:' "latchet forward add 8080 NODE:8080 --state-dir $runtime"
+record 'Alpine without systemd, --user --ephemeral, join key' "$output"
 docker exec "$alpine" test ! -e "$runtime/node.key"
 docker exec "$alpine" test ! -e "$runtime/state.json"
 list_nodes() {
