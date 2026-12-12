@@ -779,6 +779,7 @@ fn host_tun_check(node: &Node, state_dir: &Path) -> Option<TunChecks> {
     Some(crate::tun_guard::preflight_report(
         node,
         control_host(state_dir).as_deref(),
+        state_dir,
         vec![
             (String::from("mapped host range"), HOST_MAPPING_CIDR),
             (String::from("flow identity range"), FLOW_IDENTITY_CIDR),

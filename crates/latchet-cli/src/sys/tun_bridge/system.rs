@@ -31,6 +31,7 @@ use latchet_tun::mapping::{
     FLOW_IDENTITY_IPV6_PREFIX, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX,
 };
 use latchet_tun::rewrite::PeerStream;
+use latchet_tun::LocalBlock;
 use latchet_tun::{
     lock_responder, PeerFuture, RewriteConfig, RewriteHost, RewriteTarget, RewriteTerminator,
     UdpAssociation,
@@ -500,14 +501,23 @@ impl NodeRewriteHost {
 /// anything else in the block that the answerer did not map is nothing, and
 /// must never be dialled as an address.
 pub(super) fn block_target(names: &LocalNames, address: IpAddr) -> Option<Option<String>> {
+    block_target_in(names.block(), Some(names), address)
+}
+
+/// [block_target] for a bridge whose pinned names may not exist yet: before
+/// they do, every address of the block stands for nothing.
+pub(super) fn block_target_in(
+    block: LocalBlock,
+    names: Option<&LocalNames>,
+    address: IpAddr,
+) -> Option<Option<String>> {
     let IpAddr::V4(v4) = address else {
         return None;
     };
-    let block = names.block();
     if !block.contains(v4) {
         return None;
     }
-    Some(names.name_of(v4))
+    Some(names.and_then(|names| names.name_of(v4)))
 }
 
 /// The peer a destination address stands for: a pinned address through its
@@ -688,8 +698,12 @@ impl RewriteHost for NodeRewriteHost {
         payload: Vec<u8>,
     ) -> Option<PeerFuture<Vec<u8>>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
-        let (router, target_text) =
-            pick_icmp_router(&self.node, destination, mapped_name.as_deref())?;
+        let (router, target_text) = pick_icmp_router(
+            &self.node,
+            self.names.block(),
+            destination,
+            mapped_name.as_deref(),
+        )?;
         let node = self.node.clone();
         Some(Box::pin(async move {
             let outcome = node
@@ -707,7 +721,12 @@ impl RewriteHost for NodeRewriteHost {
 
     fn ping_exit(&self, destination: Ipv4Addr) -> Option<PeerFuture<()>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
-        ping_exit_for(&self.node, destination, mapped_name.as_deref())
+        ping_exit_for(
+            &self.node,
+            self.names.block(),
+            destination,
+            mapped_name.as_deref(),
+        )
     }
 
     fn probe_routed(
@@ -721,10 +740,10 @@ impl RewriteHost for NodeRewriteHost {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
         probe_routed_for(
             &self.node,
+            self.names.block(),
             destination,
             mapped_name.as_deref(),
-            id,
-            seq,
+            (id, seq),
             ttl,
             payload,
         )
@@ -757,15 +776,33 @@ fn route_error(action: &str, error: io::Error) -> ErrorObject {
     )
 }
 
+/// Whether an echo to `destination` may be handed to an exit route.
+///
+/// Inside the local block an address is either pinned to a peer, mapped to a
+/// name by the answerer, or nothing. None of them may fall back to the literal
+/// address: a tombstoned or never issued block address would otherwise leave
+/// through an exit node as if it were a public host.
+pub(super) fn routed_icmp_allowed(
+    block: LocalBlock,
+    destination: Ipv4Addr,
+    mapped_host: Option<&str>,
+) -> bool {
+    mapped_host.is_some() || !block.contains(destination)
+}
+
 /// Picks a unique router that covers `destination` (or its mapped host name)
 /// with `icmp` in its route's `ports` list and is online. Returns `None` when no
 /// route allows `icmp`, when the router is offline, or when multiple distinct
 /// routers match ambiguously.
 pub(super) fn pick_icmp_router(
     node: &Node,
+    block: LocalBlock,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
 ) -> Option<(latchet_proto::identity::NodeId, String)> {
+    if !routed_icmp_allowed(block, destination, mapped_host) {
+        return None;
+    }
     let map = node.netmap()?;
     let routes = map.self_node.routes_out.as_deref()?;
     let mut routers: Vec<latchet_proto::identity::NodeId> = Vec::new();
@@ -816,7 +853,7 @@ pub(super) fn routed_icmp_path_for(
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
 ) -> Option<latchet_tun::RoutedIcmpPath> {
-    let (router, _) = pick_icmp_router(node, destination, mapped_host)?;
+    let (router, _) = pick_icmp_router(node, names.block(), destination, mapped_host)?;
     let status = node.status();
     let peer = status
         .peers
@@ -840,10 +877,11 @@ pub(super) fn routed_icmp_path_for(
 /// Sends one session ping to the exit router serving `destination`.
 pub(super) fn ping_exit_for(
     node: &Node,
+    block: LocalBlock,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
 ) -> Option<PeerFuture<()>> {
-    let (router, _) = pick_icmp_router(node, destination, mapped_host)?;
+    let (router, _) = pick_icmp_router(node, block, destination, mapped_host)?;
     let node = node.clone();
     Some(Box::pin(async move {
         node.ping(router).await.map_err(io_failure)
@@ -853,14 +891,15 @@ pub(super) fn ping_exit_for(
 /// Sends one TTL-limited traceroute probe through the exit router serving `destination`.
 pub(super) fn probe_routed_for(
     node: &Node,
+    block: LocalBlock,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
-    id: u16,
-    seq: u16,
+    echo_id: (u16, u16),
     ttl: u8,
     payload: Vec<u8>,
 ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
-    let (router, target_text) = pick_icmp_router(node, destination, mapped_host)?;
+    let (id, seq) = echo_id;
+    let (router, target_text) = pick_icmp_router(node, block, destination, mapped_host)?;
     let node = node.clone();
     Some(Box::pin(async move {
         let outcome = node
@@ -897,6 +936,42 @@ mod tests {
         assert!(error.message.contains("ip command"), "{}", error.message);
         assert!(error.hint.contains("iproute2"), "{}", error.hint);
         assert!(!error.message.contains("os error"), "{}", error.message);
+    }
+
+    fn test_block() -> LocalBlock {
+        LocalBlock::candidates()[1]
+    }
+
+    /// The addresses a block holds that no peer owns must never leave through
+    /// an exit route, whether they were never issued or were pinned once.
+    #[test]
+    fn echo_to_an_address_inside_the_block_is_never_routed() {
+        let block = test_block();
+        let network = u32::from(block.network());
+        for offset in [1u32, 0x0102, 0x4000, 0x8001, 0xc001, 0xff01] {
+            let inside = Ipv4Addr::from(network + offset);
+            assert!(block.contains(inside));
+            assert!(!routed_icmp_allowed(block, inside, None), "{inside}");
+        }
+    }
+
+    #[test]
+    fn echo_to_a_mapped_name_or_an_outside_address_may_be_routed() {
+        let block = test_block();
+        let inside = Ipv4Addr::from(u32::from(block.network()) + 0x8001);
+        assert!(routed_icmp_allowed(block, inside, Some("db.corp.example")));
+        assert!(routed_icmp_allowed(block, Ipv4Addr::new(8, 8, 8, 8), None));
+    }
+
+    /// Before the pinned names exist no address of the block stands for a
+    /// peer, and none is dialled as written.
+    #[test]
+    fn an_address_of_the_block_stands_for_nothing_before_the_names_exist() {
+        let block = test_block();
+        let inside = IpAddr::V4(Ipv4Addr::from(u32::from(block.network()) + 0x0102));
+        assert_eq!(block_target_in(block, None, inside), Some(None));
+        let outside = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+        assert_eq!(block_target_in(block, None, outside), None);
     }
 
     #[test]
