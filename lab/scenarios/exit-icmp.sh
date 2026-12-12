@@ -12,9 +12,11 @@
 #   policy-explain-allowed   policy explain allows icmp once added to route ports
 #   system-ping-ok           ping -c 3 succeeds in system-stack TUN mode with real RTT
 #   userspace-ping-ok        ping -c 3 succeeds in userspace TUN mode with real RTT
-#   system-block-gap-silent  ping to an unissued address of the local block gets no
-#   userspace-block-gap-silent  reply and no echo reaches the exit node's network,
-#                            although the exit route would carry that address
+#   system-block-gap-silent  once an exit route names the local block, the bridge
+#   userspace-block-gap-silent  moves to another block (a route of the network
+#                            leads to the old one); ping to an unissued address of
+#                            the new block, which the exit route also covers, gets
+#                            no reply and no echo reaches the exit node's network
 #   ping-group-range-doctor  exit node with ping_group_range="1 0" warns in doctor
 #   ping-group-range-silent  ping through that exit node stays silent
 #
@@ -122,33 +124,51 @@ public_echo_count() { # [ADDRESS]
         | awk -v ip="${1:-$PUBLIC_IP}" '$0 ~ /icmptype 8/ && index($0, ip) > 0 {print $1; exit}'
 }
 
-# An address of the local block that no peer owns must neither be answered nor
-# leave through the exit route. The addresses are put behind the "public" host
-# so an echo that wrongly left the exit node would be counted there.
-check_block_gap() { # LABEL
-    local label="$1" block prefix address recv before after bad=""
-    block="$(client "$LATCHET" --json --state-dir "$CLIENT_STATE" status 2>/dev/null | tr -d '\r' \
+# The local block of the client, as status shows it.
+client_block() {
+    client "$LATCHET" --json --state-dir "$CLIENT_STATE" status 2>/dev/null | tr -d '\r' \
         | python3 -c 'import json,sys
 try:
     print((json.load(sys.stdin).get("tun") or {}).get("local_block", ""))
 except Exception:
-    print("")')"
-    prefix="${block%%.0.0/16}"
-    if [ -z "$block" ] || [ "$prefix" = "$block" ]; then
-        fail_step "$label" "no local block in status: [$block]"
+    print("")'
+}
+
+# An address of the local block that no peer owns must neither be answered nor
+# leave through an exit route. A route that names the block takes it from the
+# bridge, which moves to the next free block; the old block's addresses then
+# belong to the route. So the route names the block, the bridge is expected to
+# move, and the unissued addresses of the new block, which the exit route covers
+# too, are put behind the "public" host, where an echo that wrongly left the
+# exit node would be counted.
+check_block_gap() { # LABEL
+    local label="$1" old block prefix address recv before after bad="" moves
+    old="$(client_block)"
+    if [ -z "$old" ] || [ "${old%%.0.0/16}" = "$old" ]; then
+        fail_step "$label" "no local block in status: [$old]"
         return
     fi
-    # The exit refuses private and special addresses unless a route names them,
-    # so the route names the block: an echo that wrongly left would then be
-    # carried to the "public" host instead of being dropped by the exit.
-    if ! apply_policy '{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"exit","via":"node:exiexit","targets":["0.0.0.0/0","'"$block"'"],"ports":["tcp:443","icmp"],"src":["tag:client"]}]}'; then
+    if ! apply_policy '{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"exit","via":"node:exiexit","targets":["0.0.0.0/0","'"$old"'"],"ports":["tcp:443","icmp"],"src":["tag:client"]}]}'; then
         fail_step "$label" "failed to apply the route naming the block"
         return
     fi
-    for _ in $(seq 1 40); do
-        client "$LATCHET" --json --state-dir "$CLIENT_STATE" routes 2>/dev/null | grep -q "$block" && break
-        sleep 0.25
+    block="$old"
+    for _ in $(seq 1 120); do
+        block="$(client_block)"
+        [ -n "$block" ] && [ "$block" != "$old" ] && break
+        sleep 0.5
     done
+    moves="$(client "$LATCHET" --json --state-dir "$CLIENT_STATE" status 2>/dev/null | tr -d '\r' \
+        | python3 -c 'import json,sys
+try:
+    print(" | ".join((json.load(sys.stdin).get("tun") or {}).get("moves", [])))
+except Exception:
+    print("")')"
+    prefix="${block%%.0.0/16}"
+    if [ "$block" = "$old" ] || [ "$prefix" = "$block" ] || ! printf '%s' "$moves" | grep -q "leads to $old"; then
+        fail_step "$label" "the bridge did not move off $old: block=[$block] moves=[$moves]"
+        return
+    fi
     # One address in the dynamic range and one in the pinned range, neither issued.
     for address in "$prefix.140.9" "$prefix.100.213"; do
         docker exec "$PUBLIC_HOST" ip addr replace "$address/32" dev lo
@@ -163,7 +183,7 @@ except Exception:
         fi
         lab_compose exec -T router_d ip route del "$address/32" >/dev/null 2>&1 || true
     done
-    if [ -z "$bad" ]; then pass_step "$label"; else fail_step "$label" "$bad"; fi
+    if [ -z "$bad" ]; then pass_step "$label($old->$block)"; else fail_step "$label" "$old->$block$bad"; fi
 }
 
 parse_ping_received() {
