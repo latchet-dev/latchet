@@ -2937,11 +2937,18 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::from_bytes([4; 16]), &NodeId::from_bytes([1; 32])),},
+                ip6: latchet_proto::names::node_ip6(
+                    &latchet_proto::identity::NetworkId::from_bytes([4; 16]),
+                    &NodeId::from_bytes([1; 32]),
+                ),
+            },
             peers: vec![latchet_proto::netmap::Peer {
                 key: peer,
                 name: latchet_proto::identity::NodeName::parse("peer").unwrap(),
-                ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::from_bytes([4; 16]), &peer),
+                ip6: latchet_proto::names::node_ip6(
+                    &latchet_proto::identity::NetworkId::from_bytes([4; 16]),
+                    &peer,
+                ),
                 tags: Vec::new(),
                 online: true,
                 paused: false,
@@ -2954,7 +2961,8 @@ mod tests {
                 allow_in: Default::default(),
                 allow_out: Default::default(),
                 lock: None,
-                offers: Default::default(),}],
+                offers: Default::default(),
+            }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {
                 payload: "AA".to_owned(),
@@ -3006,11 +3014,18 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::from_bytes([4; 16]), &NodeId::from_bytes([1; 32])),},
+                ip6: latchet_proto::names::node_ip6(
+                    &latchet_proto::identity::NetworkId::from_bytes([4; 16]),
+                    &NodeId::from_bytes([1; 32]),
+                ),
+            },
             peers: vec![latchet_proto::netmap::Peer {
                 key: peer,
                 name: latchet_proto::identity::NodeName::parse("peer").unwrap(),
-                ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::from_bytes([4; 16]), &peer),
+                ip6: latchet_proto::names::node_ip6(
+                    &latchet_proto::identity::NetworkId::from_bytes([4; 16]),
+                    &peer,
+                ),
                 tags: Vec::new(),
                 online: true,
                 paused: false,
@@ -3023,7 +3038,8 @@ mod tests {
                 allow_in: Default::default(),
                 allow_out: Default::default(),
                 lock: None,
-                offers: Default::default(),}],
+                offers: Default::default(),
+            }],
             relays: Vec::new(),
             relay_ticket: latchet_proto::netmap::RelayTicket {
                 payload: "AA".to_owned(),

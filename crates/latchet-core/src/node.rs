@@ -19,10 +19,10 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use latchet_proto::control::{ConnectionEvent, EventResult, RegisterResult};
-use latchet_proto::netmap::Network;
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
+use latchet_proto::netmap::Network;
 use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, Peer, RelayId, Service};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, ViaTarget};
@@ -1313,12 +1313,7 @@ impl Node {
     /// The visible peers, in network map order.
     pub fn peers(&self) -> Vec<PeerInfo> {
         self.netmap()
-            .map(|map| {
-                map.peers
-                    .iter()
-                    .map(PeerInfo::from_peer)
-                    .collect()
-            })
+            .map(|map| map.peers.iter().map(PeerInfo::from_peer).collect())
             .unwrap_or_default()
     }
 

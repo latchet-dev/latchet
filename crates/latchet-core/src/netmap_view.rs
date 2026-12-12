@@ -435,7 +435,10 @@ mod tests {
 
     fn peer(seed: u8, name: &str, port: u16) -> Peer {
         Peer {
-            ip6: latchet_proto::names::node_ip6(&NetworkId::from_slice(&[9u8; 16]).unwrap(), &key(seed)),
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::from_slice(&[9u8; 16]).unwrap(),
+                &key(seed),
+            ),
             key: key(seed),
             name: NodeName::parse(name).unwrap(),
             tags: Vec::new(),
@@ -451,7 +454,8 @@ mod tests {
             allow_in: AllowList::empty(),
             allow_out: AllowList::empty(),
             lock: None,
-            offers: Default::default(),}
+            offers: Default::default(),
+        }
     }
 
     fn map(version: u64, peers: Vec<Peer>) -> Netmap {
@@ -468,7 +472,11 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: latchet_proto::names::node_ip6(&NetworkId::from_slice(&[9u8; 16]).unwrap(), &key(1)),},
+                ip6: latchet_proto::names::node_ip6(
+                    &NetworkId::from_slice(&[9u8; 16]).unwrap(),
+                    &key(1),
+                ),
+            },
             peers,
             relays: Vec::new(),
             relay_ticket: {

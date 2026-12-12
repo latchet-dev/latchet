@@ -22,10 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use latchet_proto::control::RegisterResult;
-use latchet_proto::netmap::Network;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NodeId, NodeName};
 use latchet_proto::limits::MAX_JOIN_TOKEN_ENDPOINTS;
+use latchet_proto::netmap::Network;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 

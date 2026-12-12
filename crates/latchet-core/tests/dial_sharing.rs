@@ -99,9 +99,16 @@ fn map(self_key: [u8; 32], peer_key: [u8; 32]) -> Netmap {
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &NodeId::from_bytes(self_key)),},
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(self_key),
+            ),
+        },
         peers: vec![Peer {
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &NodeId::from_bytes(peer_key)),
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(peer_key),
+            ),
             key: NodeId::from_bytes(peer_key),
             name: NodeName::parse("offline").expect("peer name"),
             tags: Vec::new(),
@@ -113,7 +120,8 @@ fn map(self_key: [u8; 32], peer_key: [u8; 32]) -> Netmap {
             allow_in: AllowList::canonicalise(Vec::new()),
             allow_out: AllowList::canonicalise(vec![PortSpec::tcp(PORT)]),
             lock: None,
-            offers: Default::default(),}],
+            offers: Default::default(),
+        }],
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
         endpoints: Vec::new(),

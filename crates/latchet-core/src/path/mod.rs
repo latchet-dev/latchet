@@ -2814,7 +2814,11 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([9; 16]), &NodeId::from_bytes([1; 32])),},
+                ip6: latchet_proto::names::node_ip6(
+                    &NetworkId::from_bytes([9; 16]),
+                    &NodeId::from_bytes([1; 32]),
+                ),
+            },
             peers: Vec::new(),
             relays: vec![Relay {
                 id: RelayId::parse("r1").expect("relay id"),
@@ -2847,7 +2851,10 @@ mod tests {
     fn netmap_with_peer(home_relay: Option<RelayId>) -> Netmap {
         let mut netmap = netmap_with_one_relay();
         netmap.peers.push(Peer {
-            ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([9; 16]), &NodeId::from_bytes([3; 32])),
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::from_bytes([9; 16]),
+                &NodeId::from_bytes([3; 32]),
+            ),
             key: NodeId::from_bytes([3; 32]),
             name: NodeName::parse("api").expect("name"),
             tags: Vec::new(),
@@ -2859,7 +2866,8 @@ mod tests {
             allow_in: AllowList::default(),
             allow_out: AllowList::default(),
             lock: None,
-            offers: Default::default(),});
+            offers: Default::default(),
+        });
         netmap
     }
 

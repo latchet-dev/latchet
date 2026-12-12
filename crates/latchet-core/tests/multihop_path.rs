@@ -465,7 +465,8 @@ fn build_netmap(
             tags: vec![Tag::parse("app").expect("tag")],
             expires_at: None,
             routes_out: None,
-            routes_in: None,},
+            routes_in: None,
+        },
         peers: vec![Peer {
             key: peer_id,
             name: NodeName::parse(peer_name).expect("peer name"),
@@ -479,7 +480,8 @@ fn build_netmap(
             allow_in: allow.clone(),
             allow_out: allow,
             lock: None,
-            offers: Default::default(),}],
+            offers: Default::default(),
+        }],
         relays: relays_sorted,
         relay_ticket: RelayTicket::from_raw(&ticket_bytes, &sig),
         endpoints: Vec::new(),
@@ -516,16 +518,7 @@ fn build_pair_maps(
         mh_claim,
     );
     let map_b = build_netmap(
-        version,
-        server,
-        b_id,
-        "beta",
-        a_id,
-        "alpha",
-        home_a,
-        relays,
-        offers,
-        mh_claim,
+        version, server, b_id, "beta", a_id, "alpha", home_a, relays, offers, mh_claim,
     );
     (map_a, map_b)
 }

@@ -118,9 +118,16 @@ fn build_map(
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &NodeId::from_bytes(self_key)),},
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(self_key),
+            ),
+        },
         peers: vec![Peer {
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &NodeId::from_bytes(peer_key)),
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(peer_key),
+            ),
             key: NodeId::from_bytes(peer_key),
             name: NodeName::parse(_peer_plan.name).expect("peer name"),
             tags: _peer_plan.tags.clone(),
@@ -132,7 +139,8 @@ fn build_map(
             allow_in: AllowList::canonicalise(plan.allow_in.clone()),
             allow_out: AllowList::canonicalise(plan.allow_out.clone()),
             lock: None,
-            offers: Default::default(),}],
+            offers: Default::default(),
+        }],
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
         endpoints: Vec::new(),
@@ -532,11 +540,7 @@ async fn expose_forwards_to_a_local_service_and_whois_names_the_peer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_local_address_is_reported_as_not_found() {
-    let pair = start_pair(
-        NodePlan::new("api"),
-        NodePlan::new("client"),
-    )
-    .await;
+    let pair = start_pair(NodePlan::new("api"), NodePlan::new("client")).await;
     let host = FakeHost::new(&pair.a);
     let services = host.services();
     let unknown: SocketAddr = "127.0.0.1:9".parse().expect("address");
@@ -1251,11 +1255,7 @@ async fn udp_send_to_a_peer_without_an_association_is_a_clear_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_a_udp_listener_unpublishes_the_port() {
-    let pair = start_pair(
-        NodePlan::new("api"),
-        NodePlan::new("client"),
-    )
-    .await;
+    let pair = start_pair(NodePlan::new("api"), NodePlan::new("client")).await;
     let host = FakeHost::new(&pair.a);
     host.publish(Proto::Udp, 9003);
     let host_dyn: Arc<dyn ServiceHost> = host.clone();
@@ -1319,11 +1319,7 @@ async fn a_udp_listener_replies_while_a_receive_is_pending() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_a_udp_listener_wakes_a_pending_receive() {
-    let pair = start_pair(
-        NodePlan::new("api"),
-        NodePlan::new("client"),
-    )
-    .await;
+    let pair = start_pair(NodePlan::new("api"), NodePlan::new("client")).await;
     let host = FakeHost::new(&pair.a);
     host.publish(Proto::Udp, 9005);
     let host_dyn: Arc<dyn ServiceHost> = host.clone();
