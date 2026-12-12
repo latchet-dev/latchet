@@ -129,8 +129,8 @@ pub struct UpArgs {
     ///
     /// Listens on a loopback address (default 127.0.0.1:7378) for HTTP and
     /// SOCKS5, and on the same address over UDP for DNS. Private DNS names
-    /// and network addresses (node names, custom names, routes and the
-    /// local address block) go through Latchet; every other destination is
+    /// and network addresses (node names, custom names and routes)
+    /// go through Latchet; every other destination is
     /// connected directly, so the proxy can stay set for all traffic. The same
     /// port serves a proxy auto-configuration script and name lists for Clash,
     /// Mihomo, sing-box and Surge; run `latchet local-proxy` for the addresses.
@@ -3055,7 +3055,7 @@ fn print_report(json: bool, report: &doctor::Report) {
         if check.verdict != Verdict::Ok && !check.hint.is_empty() {
             println!("{:<10}      fix: {}", "", check.hint);
         }
-        if check.verdict == Verdict::Fail {
+        if check.verdict != Verdict::Ok {
             if let Some(url) = crate::docs_link::url_for_check(&check.name, check.code.as_deref()) {
                 println!("{:<10}      docs: {url}", "");
             }
