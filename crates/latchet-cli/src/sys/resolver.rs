@@ -36,6 +36,48 @@ use crate::tun::CommandRunner;
 /// The directory systemd-resolved publishes while it runs.
 pub const RESOLVED_RUN_DIR: &str = "/run/systemd/resolve";
 
+/// Something another program set up that covers one of our domains and that
+/// we left alone. The three parts become one note for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolverConflict {
+    /// Where it is: a link, a file or a rule source.
+    pub place: String,
+    /// What was done about it.
+    pub did: String,
+    /// What the user can do.
+    pub todo: String,
+}
+
+/// Empties the system's name cache so a name that was just added or removed
+/// takes effect at once.
+///
+/// Only macOS keeps a cache the hosts file and resolver files do not reach by
+/// themselves. A failure only costs the wait for the cache to expire, so it is
+/// logged and nothing more.
+pub fn flush_dns_cache() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    for (program, args) in [
+        ("/usr/bin/dscacheutil", &["-flushcache"][..]),
+        ("/usr/bin/killall", &["-HUP", "mDNSResponder"][..]),
+    ] {
+        let result = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        match result {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                tracing::debug!(program, %status, "the system name cache was not flushed")
+            }
+            Err(error) => tracing::debug!(program, %error, "the system name cache was not flushed"),
+        }
+    }
+}
+
 /// One TUN device's configuration inside systemd-resolved.
 pub struct ResolvedLink {
     resolvectl: PathBuf,
@@ -149,6 +191,21 @@ impl ResolvedLink {
         self.run(&[String::from("revert"), self.device.clone()])
     }
 
+    /// The other links that already route one of the search domains.
+    ///
+    /// systemd-resolved asks every link that routes a domain, so our link
+    /// still works next to them; this only names them for the user when the
+    /// names do not resolve after all. Nothing about them is changed.
+    pub fn conflicts(&self, domains: &Domains) -> Vec<ResolverConflict> {
+        let program = self.resolvectl.to_string_lossy();
+        match self.runner.run(program.as_ref(), &[String::from("domain")]) {
+            Ok(output) if output.success => {
+                foreign_links(&output.stdout, &self.device, &domains.search)
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn run(&self, args: &[String]) -> io::Result<()> {
         let program = self.resolvectl.to_string_lossy();
         let output = self.runner.run(program.as_ref(), args)?;
@@ -161,6 +218,43 @@ impl ResolvedLink {
             output.stderr.trim()
         )))
     }
+}
+
+/// The links other than `own` that list one of `search` among their domains,
+/// from the output of `resolvectl domain`: one `Link <n> (<name>): <domains>`
+/// line per link.
+fn foreign_links(text: &str, own: &str, search: &[String]) -> Vec<ResolverConflict> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("Link ") else {
+            continue;
+        };
+        let Some((head, domains)) = rest.split_once("):") else {
+            continue;
+        };
+        let Some((_, name)) = head.split_once(" (") else {
+            continue;
+        };
+        if name == own {
+            continue;
+        }
+        let taken = domains
+            .split_whitespace()
+            .map(|domain| domain.trim_start_matches('~').to_ascii_lowercase())
+            .find(|domain| {
+                search
+                    .iter()
+                    .any(|wanted| wanted.eq_ignore_ascii_case(domain))
+            });
+        if let Some(domain) = taken {
+            found.push(ResolverConflict {
+                place: format!("link {name}"),
+                did: String::from("Latchet set up its own link and left this one as it is."),
+                todo: format!("Remove {domain} from the domains of link {name}."),
+            });
+        }
+    }
+    found
 }
 
 /// Picks the first connection the machine offers, in the fixed order.
@@ -262,6 +356,30 @@ impl ResolverDir {
     /// Removes every marked file.
     pub fn revert(&self) -> io::Result<()> {
         self.remove_except(&[]).map(|_| ())
+    }
+
+    /// The files of other programs that cover one of the search domains. They
+    /// are never changed; the names go through the hosts file instead.
+    pub fn conflicts(&self, domains: &Domains) -> Vec<ResolverConflict> {
+        let mut found = Vec::new();
+        for domain in valid_domains(&domains.search) {
+            let path = self.dir.join(domain.to_ascii_lowercase());
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if !is_marked(&text) {
+                found.push(ResolverConflict {
+                    place: path.display().to_string(),
+                    did: String::from(
+                        "Latchet left this file as it is and uses the hosts file for the names.",
+                    ),
+                    todo: format!(
+                        "Delete the file, or move it away so that Latchet can use {domain}."
+                    ),
+                });
+            }
+        }
+        found
     }
 
     fn remove_except(&self, keep: &[String]) -> io::Result<bool> {
@@ -1219,5 +1337,74 @@ mod tests {
             runner.calls(),
             vec![(String::from("resolvectl"), strings(&["revert", "latchet0"]))]
         );
+    }
+
+    /// Another link that routes the same domain is named, ours and links of
+    /// other domains are not, and nothing is changed on any of them.
+    #[test]
+    fn a_link_that_routes_the_same_domain_is_named() {
+        let runner = Arc::new(RecordingRunner::default());
+        *runner.stdout.lock().expect("runner lock") = String::from(
+            "Global:\nLink 2 (eth0): ~.\nLink 5 (corp0): ~latchet.internal corp.example\nLink 7 (latchet0): ~latchet.internal latchet.internal\nLink 9 (wg0): ~other.example\n",
+        );
+        let link = ResolvedLink::new(
+            "resolvectl",
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>,
+        );
+        let found = link.conflicts(&domains(&["latchet.internal"], &["latchet.internal"]));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].place, "link corp0");
+        assert!(found[0].todo.contains("latchet.internal"), "{found:?}");
+        // Only a read: no command changes a link.
+        assert_eq!(
+            runner.calls(),
+            vec![(String::from("resolvectl"), strings(&["domain"]))]
+        );
+    }
+
+    /// A resolver file of another program for the suffix is not replaced and
+    /// is named; the reverse-zone file next to it is still ours, and stopping
+    /// removes only that one.
+    #[test]
+    fn a_foreign_suffix_file_is_kept_while_the_reverse_zone_file_is_written() {
+        let dir = resolver_dir("suffix");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let foreign = "nameserver 10.0.0.53\n";
+        std::fs::write(dir.join("latchet.internal"), foreign).expect("foreign");
+        let routed = Domains {
+            search: vec![String::from("latchet.internal")],
+            route: vec![
+                String::from("latchet.internal"),
+                String::from("127.100.in-addr.arpa"),
+            ],
+        };
+        let files = ResolverDir::new(&dir);
+        files
+            .write(Ipv4Addr::new(100, 127, 255, 53), &routed)
+            .expect("write");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("latchet.internal")).expect("foreign"),
+            foreign
+        );
+        let reverse = std::fs::read_to_string(dir.join("127.100.in-addr.arpa")).expect("reverse");
+        assert!(is_marked(&reverse), "{reverse}");
+        let found = files.conflicts(&routed);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].place.ends_with("latchet.internal"), "{found:?}");
+        files.revert().expect("revert");
+        assert!(!dir.join("127.100.in-addr.arpa").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("latchet.internal")).expect("foreign"),
+            foreign
+        );
+        // Our own file is not a conflict.
+        let _ = std::fs::remove_file(dir.join("latchet.internal"));
+        files
+            .write(Ipv4Addr::new(100, 127, 255, 53), &routed)
+            .expect("write");
+        assert!(files.conflicts(&routed).is_empty());
+        files.revert().expect("revert");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
