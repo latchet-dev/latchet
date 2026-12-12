@@ -2073,6 +2073,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             socket: String::new(),
             started_unix: 0,
             tun: None,
+            access: Default::default(),
             saved: Default::default(),
             settings: None,
         },
@@ -2675,11 +2676,23 @@ fn print_status(json: bool, status: &StatusView) {
     if !status.socket.is_empty() {
         println!("socket   {}", status.socket);
     }
+    if let Some(line) = status.access.fallback_line() {
+        println!("tun      {line}");
+    }
     if let Some(tun) = &status.tun {
         if let Some(overlay6) = &tun.overlay6 {
-            println!("tun      {} for {}, {overlay6}", tun.device, tun.overlay);
+            println!(
+                "tun      {} for {}, {overlay6}",
+                tun.device, tun.local_block
+            );
         } else {
-            println!("tun      {} for {}", tun.device, tun.overlay);
+            println!("tun      {} for {}", tun.device, tun.local_block);
+        }
+        for moved in &tun.moves {
+            println!("tun      {moved}");
+        }
+        for note in &tun.checks.notes {
+            println!("tun      {}", note_text(note));
         }
         for conflict in &tun.checks.conflicts {
             println!("tun      conflict: {}", conflict.text());
@@ -2696,6 +2709,16 @@ fn print_status(json: bool, status: &StatusView) {
             }
         }
     }
+}
+
+/// One name resolution note as a line: where, what was done, what is left.
+pub(crate) fn note_text(note: &crate::tun_names::Note) -> String {
+    let mut line = format!("{}: {}", note.place, note.did);
+    if !note.todo.is_empty() {
+        line.push_str("; ");
+        line.push_str(&note.todo);
+    }
+    line
 }
 
 fn control_text(control: &ControlView) -> String {
@@ -2955,6 +2978,11 @@ fn print_events(json: bool, events: &[crate::daemon::view::EventView]) {
             .as_deref()
             .map_or_else(|| "unknown".to_owned(), short_key);
         match event.kind.as_str() {
+            "tun" => println!(
+                "{:<6} {}",
+                age_text(age),
+                event.message.as_deref().unwrap_or(&event.result)
+            ),
             "ingress" => println!(
                 "{:<6} {:<13} {}:{}  from {} via ingress {}",
                 age_text(age),

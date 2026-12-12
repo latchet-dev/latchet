@@ -21,14 +21,22 @@ const MAX_LINES: usize = 4096;
 /// Reads interface subnets, main-table routes, default gateways, the system
 /// name servers and the addresses of the control plane host.
 ///
+/// `own_adapter` is the address of the adapter this process runs, once it
+/// exists. Windows names the interface of a route by its address, so that is
+/// how its rows are told apart there; elsewhere the device name does it.
+///
 /// An error means the host cannot be inspected here.
-pub fn gather(resolv_conf: &Path, control_host: Option<&str>) -> io::Result<HostFacts> {
+pub fn gather(
+    resolv_conf: &Path,
+    control_host: Option<&str>,
+    own_adapter: Option<Ipv4Addr>,
+) -> io::Result<HostFacts> {
     let (interfaces, (routes, gateways)) = if cfg!(target_os = "macos") {
         let addresses = run_tool("ifconfig", &[])?;
         let routes = run_tool("netstat", &["-rn", "-f", "inet"])?;
         (parse_ifconfig(&addresses), parse_netstat_routes(&routes))
     } else if cfg!(windows) {
-        parse_route_print(&run_tool("route", &["print", "-4"])?)
+        parse_route_print(&run_tool("route", &["print", "-4"])?, own_adapter)
     } else {
         let addresses = run_ip(&["-4", "-o", "addr", "show"])?;
         let routes = run_ip(&["-4", "route", "show", "table", "main"])?;
@@ -318,14 +326,14 @@ pub fn parse_routes(text: &str) -> (Vec<LocalRoute>, Vec<Ipv4Addr>) {
 /// routes are translated on localised systems, so neither is relied on.
 /// Windows names the interface of a route by its address; that address stands
 /// for the interface here, and every distinct one counts as an interface
-/// address. Rows of our own adapter, whose address is the adapter address of
-/// a candidate block, are left out: the block route through it is not a
-/// conflict with itself.
-pub fn parse_route_print(text: &str) -> (Vec<Subnet>, (Vec<LocalRoute>, Vec<Ipv4Addr>)) {
-    let own: Vec<Ipv4Addr> = latchet_tun::LocalBlock::candidates()
-        .iter()
-        .map(latchet_tun::LocalBlock::self_addr)
-        .collect();
+/// address. Rows of `own`, the adapter this process created, are left out: the
+/// block route through it is not a conflict with itself. The adapter of
+/// another daemon on the same host stays in, so a second one picks another
+/// block.
+pub fn parse_route_print(
+    text: &str,
+    own: Option<Ipv4Addr>,
+) -> (Vec<Subnet>, (Vec<LocalRoute>, Vec<Ipv4Addr>)) {
     let mut interfaces: Vec<Subnet> = Vec::new();
     let mut routes = Vec::new();
     let mut gateways = Vec::new();
@@ -352,7 +360,7 @@ pub fn parse_route_print(text: &str) -> (Vec<Subnet>, (Vec<LocalRoute>, Vec<Ipv4
         };
         let mask = u32::from(mask);
         let prefix = mask.leading_ones();
-        if mask.checked_shl(prefix).unwrap_or(0) != 0 || own.contains(&interface) {
+        if mask.checked_shl(prefix).unwrap_or(0) != 0 || Some(interface) == own {
             continue;
         }
         let device = interface.to_string();
@@ -729,7 +737,8 @@ Ständige Routen:
        10.9.0.0      255.255.0.0       10.20.1.1       1
 ===========================================================================
 ";
-        let (interfaces, (routes, gateways)) = parse_route_print(text);
+        let (interfaces, (routes, gateways)) =
+            parse_route_print(text, Some(Ipv4Addr::new(198, 19, 1, 1)));
         let devices: Vec<&str> = interfaces
             .iter()
             .map(|subnet| subnet.device.as_str())
@@ -771,6 +780,35 @@ Ständige Routen:
     }
 
     #[test]
+    fn windows_route_print_counts_the_adapter_of_another_daemon() {
+        // A first daemon on this host runs 100.127.0.0/16; before a second one
+        // has an adapter of its own, that adapter is someone else's.
+        let text = "\
+          0.0.0.0          0.0.0.0      10.20.1.1     10.20.1.50     25
+      10.20.1.0    255.255.255.0         On-link     10.20.1.50    281
+      100.127.0.0      255.255.0.0         On-link      100.127.1.1      5
+";
+        let (interfaces, (routes, gateways)) = parse_route_print(text, None);
+        let facts = HostFacts {
+            interfaces,
+            routes,
+            gateways,
+            ..HostFacts::default()
+        };
+        let host = crate::tun_check::block_facts(&facts, "", &[], &[]);
+        let chosen = latchet_tun::choose(&latchet_tun::LocalBlock::candidates(), None, &host)
+            .expect("a free block");
+        assert_eq!(chosen.network(), Ipv4Addr::new(198, 19, 0, 0));
+        // The daemon that owns that adapter does not see itself.
+        let (interfaces, (routes, _)) =
+            parse_route_print(text, Some(Ipv4Addr::new(100, 127, 1, 1)));
+        assert!(interfaces
+            .iter()
+            .all(|subnet| subnet.device != "100.127.1.1"));
+        assert!(routes.iter().all(|route| route.device != "100.127.1.1"));
+    }
+
+    #[test]
     fn windows_route_print_in_a_legacy_code_page_still_parses() {
         // A Chinese Windows 10 prints the gateway word in GBK; lossy decoding
         // turns it into replacement characters, still one column.
@@ -779,7 +817,8 @@ Ständige Routen:
         127.0.0.0        255.0.0.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf         127.0.0.1    331\r
     10.20.120.0    255.255.255.0     \xd4\xda\xc1\xb4\xc2\xb7\xc9\xcf   10.20.120.160    281\r
 ";
-        let (interfaces, (routes, gateways)) = parse_route_print(&String::from_utf8_lossy(raw));
+        let (interfaces, (routes, gateways)) =
+            parse_route_print(&String::from_utf8_lossy(raw), None);
         assert_eq!(gateways, [Ipv4Addr::new(10, 20, 120, 1)]);
         assert_eq!(interfaces.len(), 1);
         assert_eq!(interfaces[0].device, "10.20.120.160");
