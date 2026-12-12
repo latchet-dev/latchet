@@ -12,6 +12,9 @@
 #   policy-explain-allowed   policy explain allows icmp once added to route ports
 #   system-ping-ok           ping -c 3 succeeds in system-stack TUN mode with real RTT
 #   userspace-ping-ok        ping -c 3 succeeds in userspace TUN mode with real RTT
+#   system-block-gap-silent  ping to an unissued address of the local block gets no
+#   userspace-block-gap-silent  reply and no echo reaches the exit node's network,
+#                            although the exit route would carry that address
 #   ping-group-range-doctor  exit node with ping_group_range="1 0" warns in doctor
 #   ping-group-range-silent  ping through that exit node stays silent
 #
@@ -114,9 +117,53 @@ start_client() { # [extra flags]
     client ip route replace "$PUBLIC_IP/32" dev latchet0
 }
 
-public_echo_count() {
+public_echo_count() { # [ADDRESS]
     docker exec "$PUBLIC_HOST" iptables -L INPUT -n -v -x 2>/dev/null \
-        | awk -v ip="$PUBLIC_IP" '$0 ~ /icmptype 8/ && index($0, ip) > 0 {print $1; exit}'
+        | awk -v ip="${1:-$PUBLIC_IP}" '$0 ~ /icmptype 8/ && index($0, ip) > 0 {print $1; exit}'
+}
+
+# An address of the local block that no peer owns must neither be answered nor
+# leave through the exit route. The addresses are put behind the "public" host
+# so an echo that wrongly left the exit node would be counted there.
+check_block_gap() { # LABEL
+    local label="$1" block prefix address recv before after bad=""
+    block="$(client "$LATCHET" --json --state-dir "$CLIENT_STATE" status 2>/dev/null | tr -d '\r' \
+        | python3 -c 'import json,sys
+try:
+    print((json.load(sys.stdin).get("tun") or {}).get("overlay", ""))
+except Exception:
+    print("")')"
+    prefix="${block%%.0.0/16}"
+    if [ -z "$block" ] || [ "$prefix" = "$block" ]; then
+        fail_step "$label" "no local block in status: [$block]"
+        return
+    fi
+    # The exit refuses private and special addresses unless a route names them,
+    # so the route names the block: an echo that wrongly left would then be
+    # carried to the "public" host instead of being dropped by the exit.
+    if ! apply_policy '{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"exit","via":"node:exiexit","targets":["0.0.0.0/0","'"$block"'"],"ports":["tcp:443","icmp"],"src":["tag:client"]}]}'; then
+        fail_step "$label" "failed to apply the route naming the block"
+        return
+    fi
+    for _ in $(seq 1 40); do
+        client "$LATCHET" --json --state-dir "$CLIENT_STATE" routes 2>/dev/null | grep -q "$block" && break
+        sleep 0.25
+    done
+    # One address in the dynamic range and one in the pinned range, neither issued.
+    for address in "$prefix.140.9" "$prefix.100.213"; do
+        docker exec "$PUBLIC_HOST" ip addr replace "$address/32" dev lo
+        docker exec "$PUBLIC_HOST" iptables -C INPUT -d "$address" -p icmp --icmp-type echo-request -j ACCEPT 2>/dev/null \
+            || docker exec "$PUBLIC_HOST" iptables -I INPUT -d "$address" -p icmp --icmp-type echo-request -j ACCEPT
+        lab_compose exec -T router_d ip route replace "$address/32" via "$PUBLIC_HOST_IP"
+        before="$(public_echo_count "$address")"
+        recv="$(parse_ping_received "$(client ping -c 2 -W 1 "$address" 2>&1 || true)")"
+        after="$(public_echo_count "$address")"
+        if [ "${recv:-99}" != "0" ] || [ "${before:-0}" != "${after:-1}" ]; then
+            bad="${bad} ${address}(recv=${recv:-?} pkts=${before}->${after})"
+        fi
+        lab_compose exec -T router_d ip route del "$address/32" >/dev/null 2>&1 || true
+    done
+    if [ -z "$bad" ]; then pass_step "$label"; else fail_step "$label" "$bad"; fi
 }
 
 parse_ping_received() {
@@ -306,6 +353,8 @@ else
     fail_step "system-ping-ok" "recv=${recv_sys:-?} min=${min_sys:-?} avg=${avg_sys:-?} exit_seg=${exit_seg_min:-?}/${exit_seg_avg:-?} c2e=${c2e_ms:-?} pkts=${delta_sys}"
 fi
 
+check_block_gap "system-block-gap-silent"
+
 # --- Phase 3: userspace TUN mode (--tun-userspace) ---------------------------
 stop_client
 if ! start_client --tun-userspace; then
@@ -332,6 +381,7 @@ else
     else
         fail_step "userspace-ping-ok" "recv=${recv_usr:-?} min=${min_usr:-?} avg=${avg_usr:-?} exit_seg=${exit_seg_min:-?}/${exit_seg_avg:-?} c2e=${c2e_ms:-?} pkts=${delta_usr}"
     fi
+    check_block_gap "userspace-block-gap-silent"
 fi
 
 # --- Phase 4: exit node with ping_group_range disabled ("1 0") ---------------
