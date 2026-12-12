@@ -121,8 +121,12 @@ impl TunConfig {
 pub struct TunDevice {
     packets: mpsc::Receiver<Vec<u8>>,
     reader: Option<std::thread::JoinHandle<()>>,
-    // Dropped last: the reader must be gone before the session ends.
+    // Dropped after the reader: the reader must be gone before the session
+    // ends.
     device: Arc<wintun::Device>,
+    // Dropped last: another daemon may create the adapter only once this one
+    // has closed it.
+    _lock: wintun::InstanceLock,
 }
 
 impl TunDevice {
@@ -132,8 +136,9 @@ impl TunDevice {
     /// `NotFound`, a refused adapter as `PermissionDenied`.
     pub fn open(config: &TunConfig) -> io::Result<Self> {
         // Another TUN daemon owns the adapter and its resolver rule; cleaning
-        // up here would take its name resolution away.
-        wintun::lock_instance()?;
+        // up here would take its name resolution away. A failure below drops
+        // the lock again.
+        let lock = wintun::lock_instance()?;
         // A run that was killed leaves its resolver rule behind (the adapter,
         // its routes and its suffix went with the process). Remove it before
         // anything else, so a start that fails below still cleans up.
@@ -159,6 +164,7 @@ impl TunDevice {
             packets,
             reader: Some(reader),
             device,
+            _lock: lock,
         })
     }
 
