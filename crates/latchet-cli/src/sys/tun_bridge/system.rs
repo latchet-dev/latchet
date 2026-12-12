@@ -57,6 +57,7 @@ const IDLE_TICK_MS: u64 = 250;
 pub struct SystemBridge {
     shutdown: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
+    ended: watch::Receiver<bool>,
     view: TunView,
     checks: SharedChecks,
     attachment: Attachment,
@@ -75,6 +76,11 @@ impl SystemBridge {
 
     pub(super) fn attachment(&self) -> &Attachment {
         &self.attachment
+    }
+
+    /// Becomes `true` when the packet loop stopped and cleaned up.
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        self.ended.clone()
     }
 
     /// Stops the bridge, waits for the packet loop and lets it clean up.
@@ -390,10 +396,15 @@ pub async fn start_system(
     apply_map(&node, &responder, &mut resources);
     resources.guard.keep_block();
     let (shutdown, shutdown_rx) = watch::channel(false);
-    let task = tokio::spawn(run(node, device, engine, responder, resources, shutdown_rx));
+    let (ended_tx, ended) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        run(node, device, engine, responder, resources, shutdown_rx).await;
+        ended_tx.send_replace(true);
+    });
     Ok(SystemBridge {
         shutdown,
         task: Mutex::new(Some(task)),
+        ended,
         view,
         checks,
         attachment,
