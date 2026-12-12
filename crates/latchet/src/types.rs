@@ -7,7 +7,7 @@
 //! older SDK. That is why every one of them is `#[non_exhaustive]`.
 
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv6Addr, SocketAddr};
 
 use latchet_core::gateway as core_gateway;
 use latchet_core::node as core_node;
@@ -148,9 +148,9 @@ impl std::str::FromStr for NodeId {
 
 /// What a dial accepts as a destination.
 ///
-/// Build one from a string (`"db"`, `"db.<suffix>"`, a 64 character node id or
-/// an overlay address), from a [NodeId] or from an [Ipv4Addr]. Every call that
-/// takes a target accepts those values directly.
+/// Build one from a string (`"db"`, `"db.<suffix>"` or a 64 character node id)
+/// or from a [NodeId]. Every call that takes a target accepts those values
+/// directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target(pub(crate) core_node::Target);
 
@@ -184,12 +184,6 @@ impl From<NodeId> for Target {
     }
 }
 
-impl From<Ipv4Addr> for Target {
-    fn from(ip: Ipv4Addr) -> Self {
-        Self(ip.into())
-    }
-}
-
 /// The network a node joined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -201,7 +195,7 @@ pub struct NetworkInfo {
 }
 
 impl NetworkInfo {
-    pub(crate) fn from_core(network: proto_control::NetworkInfo) -> Self {
+    pub(crate) fn from_core(network: proto_netmap::Network) -> Self {
         Self {
             id: network.id.to_string(),
             suffix: network.suffix,

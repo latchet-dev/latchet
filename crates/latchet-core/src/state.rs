@@ -5,7 +5,7 @@
 //! * `node.key` holds the 32 byte ed25519 seed of the node key and nothing else.
 //!   It is the only secret in the directory.
 //! * `state.json` holds what the control plane assigned to that key: the NodeId,
-//!   the node name, the overlay address, the network, and the control endpoint
+//!   the node name, the network, and the control endpoint
 //!   together with the server key needed to verify it again. It contains no
 //!   secret, so it may be inspected and copied.
 //!
@@ -21,7 +21,8 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use latchet_proto::control::{NetworkInfo, RegisterResult};
+use latchet_proto::control::RegisterResult;
+use latchet_proto::netmap::Network;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NodeId, NodeName};
 use latchet_proto::limits::MAX_JOIN_TOKEN_ENDPOINTS;
@@ -127,12 +128,28 @@ pub struct NodeState {
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
     /// Network id and suffix.
-    pub network: NetworkInfo,
-    /// Overlay address assigned to this node.
-    pub ip: Ipv4Addr,
+    ///
+    /// A file written by release 0.1.1 also records the network's address range;
+    /// it is read and dropped, and the next write leaves it out.
+    #[serde(deserialize_with = "read_network")]
+    pub network: Network,
     /// The identity must have a valid lock record to restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_required: bool,
+}
+
+/// Reads the network member, ignoring members this release no longer keeps.
+fn read_network<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Network, D::Error> {
+    #[derive(Deserialize)]
+    struct Recorded {
+        id: latchet_proto::identity::NetworkId,
+        suffix: String,
+    }
+    let recorded = Recorded::deserialize(deserializer)?;
+    Ok(Network {
+        id: recorded.id,
+        suffix: recorded.suffix,
+    })
 }
 
 impl NodeState {
@@ -154,7 +171,6 @@ impl NodeState {
             control_fallbacks: rest.iter().map(ToString::to_string).collect(),
             server_key,
             network: result.network.clone(),
-            ip: result.ip,
             lock_required: false,
         }
     }
@@ -222,13 +238,7 @@ pub fn load(location: &StateLocation) -> Result<Option<NodeState>, ErrorObject> 
     // it has a layout this release no longer reads.
     let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(corrupt)?;
     if let Some(version) = document.get("version").and_then(serde_json::Value::as_u64) {
-        // Builds before the first release candidate also wrote version 1, but
-        // without the network range; that layout is told apart here, once.
-        let before_range = version == u64::from(STATE_VERSION)
-            && document
-                .get("network")
-                .is_some_and(|network| network.is_object() && network.get("range").is_none());
-        if version < u64::from(STATE_VERSION) || before_range {
+        if version < u64::from(STATE_VERSION) {
             return Err(ErrorObject::new(
                 ErrorCode::StateOld,
                 format!(
@@ -756,12 +766,10 @@ mod tests {
             control: "control.example:7000".to_owned(),
             control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
             server_key: key(2),
-            network: NetworkInfo {
+            network: Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
                 suffix: "latchet.internal".to_owned(),
-                range: "100.64.0.0/10".parse().expect("range"),
             },
-            ip: Ipv4Addr::new(100, 64, 0, 2),
             lock_required: true,
         }
     }
@@ -787,7 +795,7 @@ mod tests {
     /// a change that cannot be read that way raises [`STATE_VERSION`].
     const STATE_LAYOUTS: &[(u32, &str)] = &[(
         1,
-        "control control_fallbacks ip lock_required name network network.id network.range network.suffix node_id server_key version",
+        "control control_fallbacks lock_required name network network.id network.suffix node_id server_key version",
     )];
 
     #[test]
@@ -822,6 +830,41 @@ mod tests {
             serde_json::to_vec(&newer).expect("encode"),
         )
         .expect("write");
+        assert_eq!(load(&location).expect("load"), Some(sample_state()));
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_state_file_from_0_1_1_loads_and_drops_the_address() {
+        let path = directory("from-0-1-1");
+        let location = StateLocation::directory(&path);
+        save(&location, &sample_state()).expect("save");
+        let mut old: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
+        old["ip"] = "100.64.0.2".into();
+        old["network"]["range"] = "100.64.0.0/10".into();
+        fs::write(
+            path.join(STATE_FILE),
+            serde_json::to_vec(&old).expect("encode"),
+        )
+        .expect("write");
+        let loaded = load(&location).expect("load").expect("state");
+        assert_eq!(loaded, sample_state());
+        save(&location, &loaded).expect("save again");
+        let text = fs::read_to_string(path.join(STATE_FILE)).expect("read");
+        assert!(!text.contains("\"ip\""), "{text}");
+        assert!(!text.contains("range"), "{text}");
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn a_state_file_without_a_range_loads() {
+        let path = directory("no-range");
+        let location = StateLocation::directory(&path);
+        save(&location, &sample_state()).expect("save");
+        let old: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
+        assert!(old["network"].get("range").is_none());
         assert_eq!(load(&location).expect("load"), Some(sample_state()));
         let _ = fs::remove_dir_all(&path);
     }
@@ -876,14 +919,10 @@ mod tests {
         save(&location, &sample_state()).expect("save");
         assert!(load(&location).expect("load").is_some());
 
-        // The format of release 0.1.0: version 1 and no network range.
+        // A format older than the first one this release reads.
         let mut old: serde_json::Value =
             serde_json::from_slice(&fs::read(path.join(STATE_FILE)).expect("read")).expect("json");
-        old["version"] = 1.into();
-        old["network"]
-            .as_object_mut()
-            .expect("network")
-            .remove("range");
+        old["version"] = 0.into();
         fs::write(
             path.join(STATE_FILE),
             serde_json::to_vec(&old).expect("encode"),
@@ -917,8 +956,7 @@ mod tests {
         fs::write(path.join(STATE_FILE), b"{ not json").expect("write");
         assert_eq!(load(&location).unwrap_err().code, ErrorCode::StateCorrupt);
         old["version"] = STATE_VERSION.into();
-        old["network"]["range"] = "100.64.0.0/10".into();
-        old["ip"] = 7.into();
+        old["name"] = 7.into();
         fs::write(
             path.join(STATE_FILE),
             serde_json::to_vec(&old).expect("encode"),

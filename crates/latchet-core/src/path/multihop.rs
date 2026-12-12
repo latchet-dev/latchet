@@ -684,8 +684,7 @@ mod tests {
         Peer {
             key: NodeId::from_bytes([key_byte; 32]),
             name: NodeName::parse(name).unwrap(),
-            ip: Ipv4Addr::new(100, 64, 0, key_byte),
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([0x11; 16]), &NodeId::from_bytes([key_byte; 32])),
             tags: vec![Tag::parse("app").unwrap()],
             online: true,
             paused: false,
@@ -695,8 +694,7 @@ mod tests {
             allow_in: AllowList::empty(),
             allow_out: AllowList::empty(),
             lock: None,
-            offers: Default::default(),
-        }
+            offers: Default::default(),}
     }
 
     fn sample_multihop_map(share: u16, predicted_ms: u16, mh_claim: bool) -> Netmap {
@@ -723,13 +721,11 @@ mod tests {
             self_node: SelfNode {
                 key: self_id,
                 name: NodeName::parse("self").unwrap(),
-                ip: Ipv4Addr::new(100, 64, 0, 1),
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([0x11; 16]), &self_id),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: None,
-                routes_in: None,
-            },
+                routes_in: None,},
             peers: vec![peer_entry(0x02, "peer-e", "r3")],
             relays: vec![ra, rc],
             relay_ticket: RelayTicket::from_raw(&serde_json::to_vec(&ticket).unwrap(), &[0u8; 64]),

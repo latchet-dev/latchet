@@ -107,8 +107,6 @@ pub enum ControlState {
     Registered {
         /// Assigned node name.
         name: NodeName,
-        /// Assigned overlay address.
-        ip: Ipv4Addr,
     },
     /// The connection intentionally paused in silent mode.
     Paused,
@@ -1156,7 +1154,6 @@ impl ControlClient {
         outbox.push(ControlEvent::Identity(result.clone()));
         outbox.push(ControlEvent::State(ControlState::Registered {
             name: result.name.clone(),
-            ip: result.ip,
         }));
         if !outbox.flush(events) {
             return Ok(Attempt::Stopped);
@@ -2079,13 +2076,11 @@ mod tests {
             self_node: SelfNode {
                 key: self_id,
                 name: NodeName::parse("api").expect("name"),
-                ip: Ipv4Addr::new(100, 64, 0, 5),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
-            },
+                ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &self_id),},
             peers: Vec::new(),
             relays: Vec::new(),
             relay_ticket: signed_ticket(self_id, 1_760_003_600),
@@ -2280,7 +2275,7 @@ mod tests {
         let mut map = sample_map(node);
         let mut forged = latchet_proto::names::node_ip6(&map.network.id, &node).octets();
         forged[15] ^= 0xff;
-        map.self_node.ip6 = Some(std::net::Ipv6Addr::from(forged));
+        map.self_node.ip6 = std::net::Ipv6Addr::from(forged);
         let payload = PushEvent::Netmap(Box::new(map)).encode().expect("encode");
         let frame = encode_frame(&payload).expect("frame");
         peer.write_all(&frame).await.expect("write");
@@ -2500,12 +2495,10 @@ mod tests {
                     }
                     let result = RegisterResult {
                         name: NodeName::parse("api").expect("name"),
-                        ip: Ipv4Addr::new(100, 64, 0, 5),
                         tags: Vec::new(),
-                        network: latchet_proto::control::NetworkInfo {
+                        network: latchet_proto::netmap::Network {
                             id: NetworkId::parse(NETWORK_ID).expect("network id"),
                             suffix: "latchet.internal".to_owned(),
-                            range: "100.64.0.0/24".parse().expect("range"),
                         },
                         expires_at: None,
                         notice: behaviour.register_notice.clone(),

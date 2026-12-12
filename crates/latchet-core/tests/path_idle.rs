@@ -9,7 +9,6 @@
 //!
 //! Run with `--nocapture` in a release build to see the timings.
 
-use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,12 +39,10 @@ fn endpoint(index: usize) -> Endpoint {
 }
 
 fn peer(index: usize) -> Peer {
-    let ip = 0x6440_0002u32 + index as u32;
     Peer {
-        ip6: None,
+        ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &peer_id(index)),
         key: peer_id(index),
         name: NodeName::parse(&format!("peer{index}")).expect("name"),
-        ip: Ipv4Addr::from(ip),
         tags: Vec::new(),
         online: true,
         paused: false,
@@ -55,8 +52,7 @@ fn peer(index: usize) -> Peer {
         allow_in: AllowList::canonicalise(Vec::new()),
         allow_out: AllowList::canonicalise(Vec::new()),
         lock: None,
-        offers: Default::default(),
-    }
+        offers: Default::default(),}
 }
 
 fn netmap(me: NodeId, peers: usize) -> Netmap {
@@ -73,13 +69,11 @@ fn netmap(me: NodeId, peers: usize) -> Netmap {
         self_node: SelfNode {
             key: me,
             name: NodeName::parse("me").expect("name"),
-            ip: Ipv4Addr::new(100, 64, 0, 1),
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
-        },
+            ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &me),},
         peers: (0..peers).map(peer).collect(),
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),

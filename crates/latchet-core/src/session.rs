@@ -43,9 +43,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use latchet_proto::control::EventDirection;
 use latchet_proto::errors::ErrorCode;
-use latchet_proto::identity::{NetworkId, NodeId, NodeName, Tag};
+use latchet_proto::identity::{NodeId, NodeName, Tag};
 use latchet_proto::limits::MAX_UDP_PAYLOAD;
-use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{Netmap, NetmapError, PathInfo, PathKind, Peer, Service};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteIn, RouteOut, ViaTarget};
@@ -490,21 +489,17 @@ pub struct PeerInfo {
     pub name: NodeName,
     /// The tags the network gave the peer.
     pub tags: Vec<Tag>,
-    /// The peer's overlay address, for display and TUN mode only.
-    pub ip: Ipv4Addr,
-    /// The peer's overlay IPv6 address: the map's value, or the derivation
-    /// that defines it when the map left it out.
+    /// The peer's overlay IPv6 address.
     pub ip6: std::net::Ipv6Addr,
 }
 
 impl PeerInfo {
-    pub(crate) fn from_peer(peer: &Peer, network: &NetworkId) -> Self {
+    pub(crate) fn from_peer(peer: &Peer) -> Self {
         Self {
             key: peer.key,
             name: peer.name.clone(),
             tags: peer.tags.clone(),
-            ip: peer.ip,
-            ip6: peer.ip6.unwrap_or_else(|| node_ip6(network, &peer.key)),
+            ip6: peer.ip6,
         }
     }
 }
@@ -1428,7 +1423,7 @@ impl NetmapView {
     fn peer_with_info(&self, key: &NodeKey) -> Option<(Peer, PeerInfo)> {
         let map = self.current()?;
         let peer = map.peers.iter().find(|peer| peer.key.as_bytes() == key)?;
-        let info = PeerInfo::from_peer(peer, &map.network.id);
+        let info = PeerInfo::from_peer(peer);
         Some((peer.clone(), info))
     }
 
@@ -3202,11 +3197,7 @@ impl Inner {
             .and_then(|map| {
                 map.peers
                     .iter()
-                    .find(|peer| {
-                        peer.ip6
-                            .unwrap_or_else(|| node_ip6(&map.network.id, &peer.key))
-                            == ip
-                    })
+                    .find(|peer| peer.ip6 == ip)
                     .map(|peer| peer.key)
             })
             .ok_or(SessionError::Unreachable)
@@ -5293,13 +5284,11 @@ mod tests {
             self_node: SelfNode {
                 key: NodeId::from_bytes([1; 32]),
                 name: NodeName::parse("self").expect("name"),
-                ip: std::net::Ipv4Addr::new(100, 64, 0, 2),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
-            },
+                ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([9; 16]), &NodeId::from_bytes([1; 32])),},
             peers: Vec::new(),
             relays: Vec::new(),
             relay_ticket: RelayTicket {
@@ -5612,8 +5601,7 @@ mod tests {
         map.peers.push(latchet_proto::netmap::Peer {
             key: peer_id,
             name: NodeName::parse("mobile").expect("name"),
-            ip: Ipv4Addr::new(100, 64, 0, 3),
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::from_bytes([9; 16]), &peer_id),
             tags: Vec::new(),
             online: false,
             paused: true,
@@ -5625,8 +5613,7 @@ mod tests {
                 latchet_proto::policy::PortSpec::tcp(8080),
             ]),
             lock: None,
-            offers: Default::default(),
-        });
+            offers: Default::default(),});
         let transport = Arc::new(NeverDialTransport::default());
         let (_tx, rx) = watch::channel(Arc::new(map));
         let layer = SessionLayer::with_transport([1; 32], transport.clone(), rx).expect("layer");

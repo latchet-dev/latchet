@@ -1569,10 +1569,9 @@ pub(crate) mod tests {
         use latchet_proto::netmap::Peer;
         use latchet_proto::policy::AllowList;
         Peer {
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("net"), &NodeId::from_bytes([byte; 32])),
             key: NodeId::from_bytes([byte; 32]),
             name: NodeName::parse(name).expect("name"),
-            ip: std::net::Ipv4Addr::new(100, 64, 0, byte),
             tags: tags
                 .iter()
                 .map(|tag| Tag::parse(tag).expect("tag"))
@@ -1585,8 +1584,7 @@ pub(crate) mod tests {
             allow_in: AllowList::canonicalise(vec![PortSpec::Any]),
             allow_out: AllowList::canonicalise(vec![PortSpec::Any]),
             lock: proof,
-            offers: Default::default(),
-        }
+            offers: Default::default(),}
     }
 
     fn test_map(policy: String, peers: Vec<latchet_proto::netmap::Peer>) -> Netmap {
@@ -1600,14 +1598,12 @@ pub(crate) mod tests {
             self_node: SelfNode {
                 key: NodeId::from_bytes([0x11; 32]),
                 name: NodeName::parse("api").expect("name"),
-                ip: std::net::Ipv4Addr::new(100, 64, 0, 5),
                 // Hostile tags: a locked node must replace them with its grant's.
                 tags: vec![Tag::parse("admin").expect("tag")],
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
-            },
+                ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("net"), &NodeId::from_bytes([0x11; 32])),},
             peers,
             relays: vec![],
             relay_ticket: RelayTicket::from_raw(

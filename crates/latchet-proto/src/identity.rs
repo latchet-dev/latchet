@@ -12,7 +12,6 @@ use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::b64;
-use crate::ip::Ipv4Cidr;
 use crate::limits::{
     MAX_HOSTNAME_LEN, MAX_JOIN_SECRET_LEN, MAX_JOIN_TOKEN_ENDPOINTS, MAX_JOIN_TOKEN_LEN,
     MAX_JOIN_TOKEN_PAYLOAD, MAX_NODE_NAME_LEN, MAX_TAG_LEN, MIN_JOIN_SECRET_LEN,
@@ -86,9 +85,6 @@ pub enum IdentityError {
     /// The join key port is zero or out of range.
     #[error("join key port must be between 1 and 65535")]
     EndpointPort,
-    /// The overlay address is outside the configured range.
-    #[error("address is outside the overlay range")]
-    OverlayOutOfRange,
     /// The network id is not 22 base64url characters decoding to 16 bytes.
     #[error("network id must be 22 base64url characters decoding to 16 bytes")]
     InvalidNetworkId,
@@ -986,87 +982,6 @@ impl FromStr for JoinToken {
     }
 }
 
-const OVERLAY_CIDR_FALLBACK: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
-
-/// The overlay address range.
-pub fn overlay_cidr() -> Ipv4Cidr {
-    Ipv4Cidr::parse(naming::OVERLAY_IPV4_CIDR).unwrap_or(OVERLAY_CIDR_FALLBACK)
-}
-
-/// An address allocated from the overlay range.
-///
-/// Only the optional TUN mode and the managed hosts block use it; SDK mode does
-/// not depend on it and never routes by it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct OverlayIpv4(Ipv4Addr);
-
-impl OverlayIpv4 {
-    /// Validates an address against the default overlay range.
-    pub fn new(addr: Ipv4Addr) -> Result<Self, IdentityError> {
-        Self::new_in(overlay_cidr(), addr)
-    }
-
-    /// Validates an address against a network's configured overlay range.
-    pub fn new_in(cidr: Ipv4Cidr, addr: Ipv4Addr) -> Result<Self, IdentityError> {
-        if cidr.contains(addr) {
-            Ok(Self(addr))
-        } else {
-            Err(IdentityError::OverlayOutOfRange)
-        }
-    }
-
-    /// Parses the dotted text form and validates the range.
-    pub fn parse(text: &str) -> Result<Self, IdentityError> {
-        let addr: Ipv4Addr = text.parse().map_err(|_| IdentityError::OverlayOutOfRange)?;
-        Self::new(addr)
-    }
-
-    /// The raw address.
-    pub const fn addr(self) -> Ipv4Addr {
-        self.0
-    }
-}
-
-impl fmt::Display for OverlayIpv4 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl FromStr for OverlayIpv4 {
-    type Err = IdentityError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        OverlayIpv4::parse(s)
-    }
-}
-
-impl Serialize for OverlayIpv4 {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for OverlayIpv4 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct OverlayVisitor;
-
-        impl Visitor<'_> for OverlayVisitor {
-            type Value = OverlayIpv4;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an overlay IPv4 address")
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<OverlayIpv4, E> {
-                OverlayIpv4::parse(value).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(OverlayVisitor)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1494,26 +1409,6 @@ mod tests {
         assert_eq!(
             ControlEndpoint::parse("bad_host:7300").unwrap_err(),
             IdentityError::EndpointHost
-        );
-    }
-
-    #[test]
-    fn overlay_addresses_are_range_checked() {
-        assert_eq!(
-            OverlayIpv4::parse("100.64.0.5").unwrap().to_string(),
-            "100.64.0.5"
-        );
-        assert_eq!(
-            OverlayIpv4::parse("10.0.0.1").unwrap_err(),
-            IdentityError::OverlayOutOfRange
-        );
-        assert_eq!(
-            OverlayIpv4::parse("100.128.0.1").unwrap_err(),
-            IdentityError::OverlayOutOfRange
-        );
-        assert_eq!(
-            Ipv4Cidr::parse(naming::OVERLAY_IPV4_CIDR).unwrap(),
-            OVERLAY_CIDR_FALLBACK
         );
     }
 }
