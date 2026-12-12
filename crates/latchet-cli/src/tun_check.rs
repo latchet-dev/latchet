@@ -826,12 +826,12 @@ mod tests {
         let mut windows = lan();
         windows.routes.push(LocalRoute {
             cidr: cidr("100.127.0.0/16"),
-            device: String::from("192.168.120.160"),
+            device: String::from("10.20.30.40"),
         });
         let host = block_facts(&windows, "", &[], &[]);
         assert_eq!(
             latchet_tun::block::conflict(candidates[0], &host).as_deref(),
-            Some("the interface with the address 192.168.120.160 has a route to 100.127.0.0/16")
+            Some("the interface with the address 10.20.30.40 has a route to 100.127.0.0/16")
         );
         let mut linux = lan();
         linux.routes.push(LocalRoute {
