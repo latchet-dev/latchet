@@ -75,7 +75,7 @@ finish() {
         [ -f "$REPORT" ] && cp -f "$REPORT" "$fail_dir/" || true
     fi
     lab_result "$SCENARIO" "$ok" "$detail"
-    [ "$ok" = true ]
+    [ "$ok" = true ] || exit 1
 }
 
 cleanup() {

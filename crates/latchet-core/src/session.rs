@@ -1920,8 +1920,8 @@ impl SessionLayer {
 
     /// Sends one unprivileged ICMP echo to an external target through a router node.
     ///
-    /// Fails locally without opening a stream when the router does not advertise
-    /// `icmp-via` or when no route for `router` permits `icmp` to `target`.
+    /// Fails locally without opening a stream when no route for `router`
+    /// permits `icmp` to `target`.
     pub async fn icmp_echo_via(
         &self,
         router: NodeId,

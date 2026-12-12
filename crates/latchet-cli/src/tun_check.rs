@@ -26,14 +26,6 @@ use crate::tun_names::Note;
 /// finds it; the bound keeps a large network from spawning one process per peer.
 pub const MAX_EGRESS_PROBES: usize = 64;
 
-/// Ranges that other software commonly occupies. They only produce a hint,
-/// because nothing proves they are in use on this host.
-const COMMON_RANGES: &[(&str, u8, &str)] = &[(
-    "100.100.0.0",
-    16,
-    "some cloud providers use 100.100.0.0/16 for their metadata service and internal DNS",
-)];
-
 /// One subnet a local interface is configured with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Subnet {
@@ -75,8 +67,6 @@ pub struct HostFacts {
 /// What TUN mode takes over, as far as the conflict check is concerned.
 #[derive(Debug, Clone)]
 pub struct Takeover {
-    /// Local addresses this node itself answers on.
-    pub in_use: Vec<Ipv4Addr>,
     /// Reserved mapping ranges, named for the report.
     pub mapping: Vec<(String, Ipv4Cidr)>,
     /// Relay addresses.
@@ -250,13 +240,13 @@ fn shielded(address: Ipv4Addr, range: Ipv4Cidr, facts: &HostFacts, own_device: &
 
 /// Judges the overlay and the mapping ranges.
 ///
-/// Returns the conflicts that make TUN mode unsafe to enable, and the hints.
+/// Returns the conflicts that make TUN mode unsafe to enable.
 pub fn check_takeover(
     takeover: &Takeover,
     facts: &HostFacts,
     own_device: &str,
     own_resolver: Option<Ipv4Addr>,
-) -> (Vec<Conflict>, Vec<String>) {
+) -> Vec<Conflict> {
     let mut conflicts = Vec::new();
     for (name, range) in &takeover.mapping {
         for (with, cidr) in occupants(facts, own_device) {
@@ -278,22 +268,8 @@ pub fn check_takeover(
             }
         }
     }
-    let mut hints = Vec::new();
-    for (network, prefix, why) in COMMON_RANGES {
-        let common = Ipv4Cidr::new(network.parse().unwrap_or(Ipv4Addr::UNSPECIFIED), *prefix);
-        if takeover
-            .in_use
-            .iter()
-            .any(|address| common.contains(*address))
-        {
-            hints.push(format!(
-                "Some local addresses lie in {}; {why}. Check that those services still answer if this host uses them.",
-                cidr_text(common)
-            ));
-        }
-    }
     conflicts.dedup();
-    (conflicts, hints)
+    conflicts
 }
 
 /// Splits route targets into the ones that can be installed and the ones that
@@ -603,9 +579,8 @@ mod tests {
         }
     }
 
-    fn takeover(in_use: &[&str]) -> Takeover {
+    fn takeover() -> Takeover {
         Takeover {
-            in_use: in_use.iter().map(|text| ip(text)).collect(),
             mapping: vec![
                 (String::from("host mapping range"), cidr("100.127.128.0/18")),
                 (String::from("identity range"), cidr("100.127.192.0/18")),
@@ -634,23 +609,11 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_lan_has_no_conflict_and_a_peer_in_a_common_range_only_gets_a_hint() {
-        let (conflicts, hints) = check_takeover(
-            &takeover(&["100.64.0.2", "100.100.0.3"]),
-            &lan(),
-            "latchet0",
-            None,
-        );
+    fn a_plain_lan_has_no_conflict() {
+        let conflicts = check_takeover(&takeover(), &lan(), "latchet0", None);
         assert!(conflicts.is_empty(), "{conflicts:?}");
-        assert_eq!(hints.len(), 1, "{hints:?}");
-        assert!(hints[0].contains("100.100.0.0/16"));
-        let (_, hints) = check_takeover(&takeover(&["100.64.0.2"]), &lan(), "latchet0", None);
-        assert!(hints.is_empty(), "{hints:?}");
     }
 
-    /// A wider interface or route around the adapter address (another overlay
-    /// tool, a carrier grade NAT uplink) is not a conflict of the mapping
-    /// ranges by itself; the block choice keeps the block clear of it.
     #[test]
     fn a_wider_local_range_over_a_peer_is_not_a_conflict() {
         let mut facts = lan();
@@ -659,7 +622,7 @@ mod tests {
             cidr: cidr("100.64.0.0/24"),
             device: String::from("wg0"),
         });
-        let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "latchet0", None);
+        let conflicts = check_takeover(&takeover(), &facts, "latchet0", None);
         assert!(conflicts.is_empty(), "{conflicts:?}");
     }
 
@@ -671,7 +634,7 @@ mod tests {
             cidr: cidr("100.127.128.0/18"),
             device: String::from("latchet0"),
         });
-        let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "latchet0", None);
+        let conflicts = check_takeover(&takeover(), &facts, "latchet0", None);
         assert!(conflicts.is_empty(), "{conflicts:?}");
     }
 
@@ -688,7 +651,7 @@ mod tests {
             cidr: cidr("100.127.128.0/18"),
             device: String::from("utun7"),
         });
-        let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "utun5", None);
+        let conflicts = check_takeover(&takeover(), &facts, "utun5", None);
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert!(conflicts[0].with.contains("utun7"), "{conflicts:?}");
     }
@@ -699,7 +662,7 @@ mod tests {
     fn tailscale_is_avoided_by_choosing_a_block_outside_its_range() {
         let mut facts = lan();
         facts.tailscale = Some(String::from("the interface tailscale0"));
-        let (conflicts, _) = check_takeover(&takeover(&["100.127.1.1"]), &facts, "latchet0", None);
+        let conflicts = check_takeover(&takeover(), &facts, "latchet0", None);
         assert!(conflicts.is_empty(), "{conflicts:?}");
         let host = block_facts(&facts, "latchet0", &[], &[]);
         assert_eq!(
@@ -830,14 +793,14 @@ mod tests {
             cidr: cidr("100.127.128.0/17"),
             device: String::from("utun"),
         });
-        let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "latchet0", None);
+        let conflicts = check_takeover(&takeover(), &facts, "latchet0", None);
         // A /17 is wider than our /18 ranges, so the /18 keeps priority.
         assert!(conflicts.is_empty(), "{conflicts:?}");
         facts.routes.push(LocalRoute {
             cidr: cidr("100.127.128.0/18"),
             device: String::from("utun"),
         });
-        let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "latchet0", None);
+        let conflicts = check_takeover(&takeover(), &facts, "latchet0", None);
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert!(conflicts[0].range.contains("100.127.128.0/18"));
     }
@@ -849,7 +812,7 @@ mod tests {
             cidr: cidr("198.18.0.0/15"),
             device: String::from("utun"),
         });
-        let (conflicts, _) = check_takeover(&takeover(&["100.64.0.2"]), &facts, "latchet0", None);
+        let conflicts = check_takeover(&takeover(), &facts, "latchet0", None);
         assert!(conflicts.is_empty(), "{conflicts:?}");
     }
 
@@ -858,18 +821,18 @@ mod tests {
         // Nothing routes the rest of the shared range any more.
         let mut facts = lan();
         facts.control = vec![ip("100.80.1.1")];
-        let mut taken = takeover(&["100.64.0.2"]);
+        let mut taken = takeover();
         taken.relays = vec![ip("100.90.0.4")];
         facts.nameservers = vec![ip("100.100.2.136")];
-        let (conflicts, _) = check_takeover(&taken, &facts, "latchet0", None);
+        let conflicts = check_takeover(&taken, &facts, "latchet0", None);
         assert!(conflicts.is_empty(), "{conflicts:?}");
     }
 
     #[test]
     fn a_relay_address_in_a_mapping_range_is_a_conflict() {
-        let mut taken = takeover(&["100.64.0.2"]);
+        let mut taken = takeover();
         taken.relays = vec![ip("100.127.130.4")];
-        let (conflicts, _) = check_takeover(&taken, &lan(), "latchet0", None);
+        let conflicts = check_takeover(&taken, &lan(), "latchet0", None);
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert!(conflicts[0].with.contains("relay"));
     }
@@ -878,12 +841,7 @@ mod tests {
     fn a_name_server_in_a_mapping_range_is_a_conflict_but_our_own_is_not() {
         let mut facts = lan();
         facts.nameservers = vec![ip("100.127.200.9"), ip("100.127.255.53")];
-        let (conflicts, _) = check_takeover(
-            &takeover(&["100.64.0.2"]),
-            &facts,
-            "latchet0",
-            Some(ip("100.127.255.53")),
-        );
+        let conflicts = check_takeover(&takeover(), &facts, "latchet0", Some(ip("100.127.255.53")));
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert!(conflicts[0].with.contains("100.127.200.9"));
     }

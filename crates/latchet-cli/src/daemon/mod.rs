@@ -246,16 +246,15 @@ pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
     }
 }
 
-/// A TUN device or a gateway that did not start is most often a service that
-/// was installed without the permission for it.
+/// A gateway that did not start is most often a service that was installed
+/// without the permission for it. A TUN device that cannot start never gets
+/// here: the node falls back to the local proxy instead of failing.
 fn permission_hint(
     error: ErrorObject,
     before: &latchet_core::state::NodePreferences,
     tried: &latchet_core::state::NodePreferences,
 ) -> ErrorObject {
-    let option = if tried.tun && !before.tun {
-        "--tun"
-    } else if tried.gateway && !before.gateway {
+    let option = if tried.gateway && !before.gateway {
         "--gateway"
     } else {
         return error;

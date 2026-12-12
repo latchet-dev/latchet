@@ -366,7 +366,7 @@ grep -Fxq 'Waiting for you to confirm in the browser...' <<<"$output"
 check_block "$output" 'Open this link to sign in:' 'http://127.0.0.1:7400/device?code=BCDF-GHJK'
 grep -Eq '^Connected to .+ as get-login(-[0-9]+)?\.$' <<<"$output"
 # A name still held by an earlier node is given out with a suffix, and the installer says so.
-if grep -Fq ' as get-login-2 ' <<<"$output"; then
+if grep -Fq ' as get-login-2.' <<<"$output"; then
     grep -Fxq 'The name get-login was taken, so this node got get-login-2.' <<<"$output"
 fi
 not grep -Fq 'Confirmed. Joining' <<<"$output"
@@ -681,7 +681,7 @@ check_tun_install() {
         fi
         sleep 1
     done
-    [ "$ok" = true ]
+    [ "$ok" = true ] || exit 1
 }
 
 # The managed block reached the real /etc/hosts through the unit's sandbox,
@@ -770,7 +770,7 @@ reaches_peer() { # EXEC-PREFIX...: curl through the local proxy until the peer a
         fi
         sleep 1
     done
-    [ "$ok" = true ]
+    [ "$ok" = true ] || exit 1
 }
 
 step='local-proxy-system'
@@ -972,7 +972,7 @@ not grep -Fq 'already a node' <<<"$output"
 grep -Fxq 'Your code: BCDF-GHJK' <<<"$output"
 grep -Eq '^Connected to .+ as get-login(-[0-9]+)?\.$' <<<"$output"
 # A name still held by an earlier node is given out with a suffix, and the installer says so.
-if grep -Fq ' as get-login-2 ' <<<"$output"; then
+if grep -Fq ' as get-login-2.' <<<"$output"; then
     grep -Fxq 'The name get-login was taken, so this node got get-login-2.' <<<"$output"
 fi
 wait_identity "${system_status[@]}" >/dev/null
@@ -1013,7 +1013,7 @@ if [ "$result" -ne 0 ]; then login_diagnostics "$output"; exit 1; fi
 check_block "$output" 'Open this link to sign in:' 'http://127.0.0.1:7400/device?code=BCDF-GHJK'
 grep -Eq '^Connected to .+ as get-login(-[0-9]+)?\.$' <<<"$output"
 # A name still held by an earlier node is given out with a suffix, and the installer says so.
-if grep -Fq ' as get-login-2 ' <<<"$output"; then
+if grep -Fq ' as get-login-2.' <<<"$output"; then
     grep -Fxq 'The name get-login was taken, so this node got get-login-2.' <<<"$output"
 fi
 check_block "$output" 'This node runs in the background and will not start again after a reboot. To stop it:' '/home/installer/.local/bin/latchet --state-dir /home/installer/.latchet down'

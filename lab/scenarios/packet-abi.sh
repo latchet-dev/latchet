@@ -67,7 +67,7 @@ cleanup() {
     lab_compose exec -T node_b sh -c "pkill -9 -f '[t]cp_echo.py' >/dev/null 2>&1; pkill -9 -f '[u]dp_echo.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     docker network disconnect -f "$CUSTOMER_NET" ${LATCHET_LAB_PROJECT}-node-c >/dev/null 2>&1 || true
     "${COMPOSE[@]}" down >/dev/null 2>&1 || true
-    lab_stop_helpers node_a node_b node_c
+    for service in node_a node_b node_c; do lab_stop_helpers "$service"; done
 }
 trap cleanup EXIT
 

@@ -142,8 +142,7 @@ impl Node {
 
     /// Open a connection to `port` on another node.
     ///
-    /// The target may be a node name, a name with the network suffix, a NodeId or
-    /// an IPv6 address.
+    /// The target may be a node name, a name with the network suffix or a NodeId.
     pub fn dial<'py>(
         &self,
         py: Python<'py>,
@@ -230,8 +229,8 @@ impl Node {
 
     /// Open a UDP association to a published port on another node.
     ///
-    /// The target may be a node name, a name with the network suffix, a NodeId or
-    /// an IPv6 address. Datagrams are unreliable: one that is lost on the path
+    /// The target may be a node name, a name with the network suffix or a NodeId.
+    /// Datagrams are unreliable: one that is lost on the path
     /// is not reported as an error.
     pub fn dial_udp<'py>(
         &self,

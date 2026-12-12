@@ -19,7 +19,7 @@ cleanup() {
     lab_compose exec -T node_a2 "$LATCHET" down --state-dir /tmp/t2-direct >/dev/null 2>&1 || true
     lab_compose exec -T node_b "$LATCHET" down --state-dir /tmp/t2-relay >/dev/null 2>&1 || true
     lab_result "$scenario" "$ok" "${detail:-}"
-    [ "$ok" = true ]
+    [ "$ok" = true ] || exit 1
     return "$result"
 }
 trap cleanup EXIT

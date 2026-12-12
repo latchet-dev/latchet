@@ -142,8 +142,9 @@ Connections require both an allow rule and a published port on the target node.
 Run `latchet doctor --connect PEER:PORT` and check:
 
 * **`policy`**: rules active on this node.
-* **`services`** and **`connect:PEER:PORT`**: separates `policy_denied` (no
-  allow rule) from `port_not_published` (target has not published the port).
+* **`connect:PEER:PORT`**: separates `policy_denied` (no allow rule) from
+  `port_not_published` (target has not published the port). **`services`** counts
+  the ports the policy denies and fails only for the other errors.
 * On the control host, run
   `latchet-server --data DIR admin policy explain SRC DST tcp:PORT` (or check
   the dashboard policy rules).
@@ -1052,8 +1053,10 @@ checks that each peer really publishes the ports its map entry advertises.
 **How to confirm.** Run `latchet doctor --json`; the message names the failing
 peer and port and carries the code from the dial.
 
-**What to do.** Follow the code: `policy_denied` means the policy, and
-`port_not_published` means the peer stopped publishing the port.
+**What to do.** Follow the code: `port_not_published` means the peer stopped
+publishing the port. A port the policy does not allow this node to reach is not an
+error: the message counts it as denied by default, and `latchet doctor --connect
+NODE:PORT` still reports it as `policy_denied` when you ask for it.
 
 ### `service_unavailable`
 
@@ -1063,8 +1066,7 @@ its network map entry carries the service as unavailable.
 
 **How to confirm.** Run `latchet doctor --json --connect NODE:PORT`; the check reports
 `service_unavailable` when the destination's published port has no working
-local listener. `latchet peers --json` shows the peer's `services` entry with
-`available: false`.
+local listener.
 
 **What to do.** Start the local service on the destination node (or point the
 published port at the right process), wait one probe interval (10 seconds) and
@@ -1125,15 +1127,15 @@ address block and moved to the next free one.
 
 **How to confirm.** The message names both blocks and what held the first one, for
 example "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because ...". The
-check is a `pass`: nothing is broken.
+check is `ok`: nothing is broken.
 
 **What to do.** Nothing. Applications that cached an old address can fail to
-connect for up to 60 seconds and then recover. To get the first block back, stop the
-program that holds it and restart the daemon; see [tun-addr](#tun-addr).
+connect for up to 60 seconds and then recover. The node keeps the block it moved
+to, also after the other program stops; see [tun-addr](#tun-addr).
 
 ### tun-addr
 
-**When it appears.** On Linux and macOS hosts, every run. It compares the local
+**When it appears.** Every run. It compares the local
 address blocks TUN mode can use with the interfaces and routes of this host, and
 checks that at least one of them is free of the control plane, a relay, the
 default gateway, a system name server and any other software's addresses.
@@ -1141,15 +1143,16 @@ default gateway, a system name server and any other software's addresses.
 **How to confirm.** Run `latchet doctor --json`. Without `--tun` a `warn` means
 the node would fall back to the local proxy because every block is taken. With
 `--tun` running, a `fail` means the block in use now overlaps an address on this
-host. A note about `100.100.0.0/16` is only a reminder: some cloud providers keep
-their metadata service and internal DNS there.
+host.
 
 **What to do.** Nothing in the usual case: when Tailscale, a proxy app's fake-ip
 range, Docker or a VPN holds a block, Latchet takes the next one by itself and
 `latchet doctor` reports the move in a `tun-block` line ("Local addresses moved
 from 100.127.0.0/16 to 198.19.0.0/16 because ..."). Applications that cached an
-old address can fail to connect for up to 60 seconds and then recover. When all four are taken, the node uses the local proxy
-(see [TUN is off](#tun-is-off-and-the-node-uses-the-local-proxy)); stop the program that holds a block, or keep using the proxy.
+old address can fail to connect for up to 60 seconds and then recover. The node
+keeps the block it moved to. When all four are taken, the node uses the local proxy
+(see [TUN is off](#tun-is-off-and-the-node-uses-the-local-proxy)); stop the program
+that holds a block and start TUN mode again, or keep using the proxy.
 
 ### tun-routes
 
@@ -1183,7 +1186,7 @@ update or restart the daemon.
 
 **When it appears.** While TUN mode runs. It says how the DNS answerer is
 connected to the machine: to systemd-resolved, NetworkManager in its dnsmasq mode
-or the dnsmasq of an OpenWrt router (a `pass`), to openresolv or the resolver file
+or the dnsmasq of an OpenWrt router (`ok`), to openresolv or the resolver file
 with `--dns=resolv-conf`, or not at all because the machine has none
 of them (a `warn`, "hosts"), or not started because `--dns` was not given.
 
@@ -1213,7 +1216,7 @@ uses the library or the local proxy needs none of this.
 **When it appears.** While TUN mode runs, when Latchet could not make a name work on
 this machine as it should: a line in the hosts file already claims one of the names,
 the hosts file cannot be written, the system proxy sends the names elsewhere, or a
-name lookup on this machine does not return the node's address. A `pass` means a
+name lookup on this machine does not return the node's address. An `ok` means a
 smaller note, for example that only the first names fit in the hosts file.
 
 **How to confirm.** Run `latchet doctor --json`. The message names the file or

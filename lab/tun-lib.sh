@@ -21,9 +21,12 @@ check_step() { # NAME CONDITION_STATUS DETAIL
     if [ "$2" = 0 ]; then pass_step "$1"; else fail_step "$1" "$3"; fi
 }
 
+# Reports the result and, when a step failed, exits non-zero. Scenarios call
+# it from an EXIT trap, where a failing last command does not change the exit
+# status, so the exit has to be explicit.
 tl_finish() {
     lab_result "$SCENARIO" "$TL_OK" "$TL_DETAIL"
-    [ "$TL_OK" = true ]
+    [ "$TL_OK" = true ] || exit 1
 }
 
 # Brings up a fresh topology and control plane; exits the scenario on failure.

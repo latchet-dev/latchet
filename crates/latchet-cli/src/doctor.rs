@@ -1214,6 +1214,9 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
         );
     }
     let mut probes = 0usize;
+    // A port the policy keeps this node away from is the default, not a fault:
+    // the map lists every port a peer publishes, whoever may reach it.
+    let mut denied = 0usize;
     for peer in &snapshot.peers {
         for service in &peer.services {
             if probes >= MAX_SERVICE_PROBES {
@@ -1222,6 +1225,10 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
             probes += 1;
             let probe = match prober.dial(&peer.name, service.port, &service.proto).await {
                 Ok(probe) => probe,
+                Err(error) if error.code == ErrorCode::PolicyDenied => {
+                    denied += 1;
+                    continue;
+                }
                 Err(error) => {
                     return Check::fail_with(
                         "services",
@@ -1240,16 +1247,7 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
             };
             match probe.result.as_str() {
                 "ok" => {}
-                "policy_denied" => {
-                    return Check::fail(
-                        "services",
-                        ErrorCode::PolicyDenied,
-                        format!(
-                            "The policy does not allow this node to reach {}:{}.",
-                            peer.name, service.port
-                        ),
-                    )
-                }
+                "policy_denied" => denied += 1,
                 "port_not_published" => {
                     return Check::fail(
                         "services",
@@ -1281,16 +1279,18 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
         1 => String::from("This node publishes one port"),
         count => format!("This node publishes {count} ports"),
     };
-    match probes {
-        0 => Check::ok(
-            "services",
-            format!("{local}; no peer publishes a port to probe."),
-        ),
-        count => Check::ok(
-            "services",
-            format!("{local}; {count} published peer ports answered."),
-        ),
+    let answered = probes - denied;
+    let mut message = match probes {
+        0 => format!("{local}; no peer publishes a port to probe"),
+        _ => format!("{local}; {answered} published peer ports answered"),
+    };
+    if denied > 0 {
+        message.push_str(&format!(
+            ", {denied} not allowed by the policy (access is denied by default)"
+        ));
     }
+    message.push('.');
+    Check::ok("services", message)
 }
 
 async fn connect_check(node: &str, port: u16, prober: &dyn Prober) -> Check {
@@ -2499,12 +2499,54 @@ mod tests {
         )
         .await;
         assert!(!result.ok);
+        // A published port the policy keeps this node away from is expected.
         let services = find(&result, "services");
-        assert_eq!(services.verdict, Verdict::Fail);
-        assert_eq!(services.code.as_deref(), Some("policy_denied"));
+        assert_eq!(services.verdict, Verdict::Ok, "{services:?}");
+        assert!(
+            services.message.contains("1 not allowed by the policy"),
+            "{}",
+            services.message
+        );
+        // Asking for that port by name is a request that should succeed.
         let connect = find(&result, "connect:b:8000");
         assert_eq!(connect.verdict, Verdict::Fail);
         assert_eq!(connect.code.as_deref(), Some("policy_denied"));
+    }
+
+    struct RefusingProber;
+
+    impl Prober for RefusingProber {
+        fn dial(&self, _node: &str, _port: u16, _proto: &str) -> ProberFuture {
+            Box::pin(async {
+                Err(ErrorObject::new(
+                    ErrorCode::PolicyDenied,
+                    "The policy does not allow this connection.",
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dial_the_policy_refuses_does_not_fail_the_services_check() {
+        let relay = fake_relay().await;
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snapshot(
+                    registered(),
+                    vec![peer("b", Some("direct"), &[(Proto::Tcp, 8000)])],
+                    vec![relay_view(&relay)],
+                ),
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &RefusingProber,
+        )
+        .await;
+        let services = find(&result, "services");
+        assert_eq!(services.verdict, Verdict::Ok, "{services:?}");
+        assert!(services.message.contains("not allowed by the policy"));
+        assert!(result.ok, "{result:?}");
     }
 
     #[tokio::test]
