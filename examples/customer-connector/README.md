@@ -75,7 +75,7 @@ request with status 2, so an accidental restart without the flag closes the
 customer network instead of silently leaving it reachable.
 
 The connector also refuses targets the route does not name, addresses in the
-loopback, link-local, multicast, unspecified and overlay ranges, and private
+loopback, link-local, multicast, unspecified and shared-address (`100.64.0.0/10`) ranges, and private
 addresses under a catch-all exit route. A host name is resolved once and the
 connection uses that address, so a name cannot be re-bound to another address
 between the check and the connection.

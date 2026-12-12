@@ -2,7 +2,7 @@
 # Run the published quick start in a fresh container.
 #
 # The scenario does not keep its own copy of the commands: it extracts the shell
-# blocks from the "Quick start" section of docs/quickstart.md and runs them in a new
+# blocks from the "Run the server yourself" section of docs/quickstart.md and runs them in a new
 # container with the repository mounted, so a guide that stops working fails
 # this scenario and the test uses the commands readers see.
 #
@@ -37,12 +37,12 @@ extract_shell() {
         END { if (!seen) exit 1 }
     ' "$1"
 }
-if ! extract_shell "$ROOT_DIR/docs/quickstart.md" 'Quick start' >"$SCRIPT"; then
+if ! extract_shell "$ROOT_DIR/docs/quickstart.md" 'Run the server yourself' >"$SCRIPT"; then
     lab_result "$SCENARIO" false 'the published quick-start section has no shell example'
     exit 1
 fi
 if [ -f "$ROOT_DIR/docs/zh/quickstart.md" ]; then
-    if ! extract_shell "$ROOT_DIR/docs/zh/quickstart.md" >"$SCRIPT_ZH" || ! cmp -s "$SCRIPT" "$SCRIPT_ZH"; then
+    if ! extract_shell "$ROOT_DIR/docs/zh/quickstart.md" '自己运行服务端' >"$SCRIPT_ZH" || ! cmp -s "$SCRIPT" "$SCRIPT_ZH"; then
         lab_result "$SCENARIO" false 'docs/zh/quickstart.md shell example is missing or out of sync'
         exit 1
     fi

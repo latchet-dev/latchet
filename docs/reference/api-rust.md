@@ -49,7 +49,7 @@ A node that joined with a join key carrying the `gateway` tag can serve public i
 ## Serve and connect
 
 ```rust
-// Publish an overlay port and accept streams in the process.
+// Publish a port and accept streams in the process.
 let mut listener = node.listen(8000).await?;
 let (mut stream, peer) = listener.accept().await?; // TcpStream: AsyncRead+AsyncWrite
 println!("{}", peer.name);
@@ -59,7 +59,7 @@ let exposed = node.expose(8000, "127.0.0.1:8080").await?;
 exposed.port();  // 8000
 exposed.local(); // 127.0.0.1:8080
 
-// Reach a published port: name, name.suffix, NodeId or Latchet IP.
+// Reach a published port: name, name.suffix, NodeId or `ip6`.
 let mut db = node.dial("db", 5432).await?;
 ```
 
