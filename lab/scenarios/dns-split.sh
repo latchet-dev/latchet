@@ -178,7 +178,7 @@ hosts_only_checks() {
     # and only the hosts file carries them: the resolver file stays byte for
     # byte as it was.
     if [ "$resolv_a_before" = "$resolv_a_after" ] \
-        && ! lab_check node_a test -e /etc/resolv.conf.latchet.bak \
+        && ! lab_check node_a sh -c 'ls /etc/resolv.conf.latchet*.bak' \
         && printf '%s' "$hosts_text" | grep -q "web1.$SUFFIX" && printf '%s' "$hosts_text" | grep -qE '[[:space:]]web1$' \
         && printf '%s' "$hosts_text" | grep -qE '[[:space:]]api\.example\.com$' \
         && ! printf '%s' "$hosts_text" | grep -q 'dev\.example\.com'; then
@@ -198,7 +198,7 @@ cleanup() {
     for service in node_a node_a2 node_b node_b2 node_c; do
         lab_compose exec -T "$service" sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1; pkill -9 -f '[i]dentity_http' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     done
-    lab_compose exec -T node_a sh -c 'rm -f /etc/resolv.conf.latchet.bak' >/dev/null 2>&1 || true
+    lab_compose exec -T node_a sh -c 'rm -f /etc/resolv.conf.latchet*.bak' >/dev/null 2>&1 || true
     docker network disconnect -f "$CUSTOMER_NET" "$(lab_container node_c)" >/dev/null 2>&1 || true
     "${COMPOSE[@]}" down >/dev/null 2>&1 || true
     lab_stop_helpers node_a node_a2 node_b node_b2 node_c systemd

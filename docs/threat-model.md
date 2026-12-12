@@ -412,7 +412,7 @@ reverse zones of the overlay and mapped ranges.
 - **On Windows**, the daemon adds one rule to the Name Resolution Policy Table
   (NRPT) with the DnsClient PowerShell cmdlets, and sets a connection-specific
   suffix on its adapter. The rule lives in the registry, not in the process, and
-  it carries the comment `latchet: managed rule, removed when latchet stops`.
+  it carries a comment that starts with `latchet` and ends with `: managed rule, removed when latchet stops`; the comment holds a short tag of the daemon's state directory, so two daemons on one machine do not remove each other's rules.
   If the daemon is killed or the machine loses power, the rule stays and keeps
   sending the network's names to an address nobody answers, until the daemon
   starts again (it removes old rules first) or the rule is removed by hand; the

@@ -217,13 +217,13 @@ Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction Silently
 Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 # 守护进程被强杀时，TUN 模式会留下一条 DNS 规则和 hosts 文件里的一段内容；
 # 还在的话在这里清掉。
-Get-DnsClientNrptRule | Where-Object Comment -like 'latchet:*' | Remove-DnsClientNrptRule -Force
+Get-DnsClientNrptRule | Where-Object Comment -like 'latchet*: managed rule*' | Remove-DnsClientNrptRule -Force
 $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
 $skip = $false
 $lines = @(Get-Content -LiteralPath $hosts | ForEach-Object {
-    if ($_.Trim() -eq '# latchet: managed host names below, do not edit') { $skip = $true }
+    if ($_.Trim() -like '# latchet*: managed host names below, do not edit') { $skip = $true }
     if (-not $skip) { $_ }
-    if ($_.Trim() -eq '# latchet: end of managed host names') { $skip = $false }
+    if ($_.Trim() -like '# latchet*: end of managed host names') { $skip = $false }
 })
 [IO.File]::WriteAllLines($hosts, [string[]]$lines)
 Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
