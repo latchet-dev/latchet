@@ -482,6 +482,9 @@ async fn run_session(
     // TUN mode needs nothing from the node but its names: every address it
     // hands out comes from the local block. When it cannot run, the daemon
     // stays up and the local proxy carries the applications.
+    if !options.tun && !options.ephemeral {
+        access::remove_leftovers_without_tun(&state_dir);
+    }
     let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
         dns: tun_bridge::DnsSettings {
             enabled: options.dns,

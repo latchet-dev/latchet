@@ -36,6 +36,7 @@
 #                /etc/resolv.conf keeps its answerer; a start without
 #                CAP_NET_ADMIN (plain --tun), which falls back, restores the
 #                file byte for byte and drops the backup
+#   stale-resolv-no-tun  the same, with a start without --tun
 #
 # Usage: lab/scenarios/tun-device-lost.sh
 set -uo pipefail
@@ -245,33 +246,42 @@ fi
 resolv_sum() { lab_compose exec -T node_a md5sum /etc/resolv.conf 2>/dev/null | tr -d '\r' | cut -d' ' -f1; }
 lab_compose exec -T node_a cp /etc/resolv.conf /tmp/tdl-resolv.orig >/dev/null 2>&1
 resolv_before="$(resolv_sum)"
-left=""
-block=""
-if start_a "" --tun --dns=resolv-conf; then
-    block="$(tl_block node_a "$STATE_A")"
-    for _ in $(seq 1 40); do
-        [ "$(resolv_sum)" != "$resolv_before" ] && break
-        sleep 0.25
-    done
-    lab_compose exec -T node_a sh -c "pkill -9 -x latchet" >/dev/null 2>&1
-    lab_wait_for_text node_a /tmp/tdl-a.rc . 20 >/dev/null 2>&1 || true
-    if [ "$(resolv_sum)" != "$resolv_before" ] && lab_check node_a sh -c 'ls /etc/resolv.conf.latchet-*.bak'; then
-        left=yes
+
+# Kills a daemon with --dns=resolv-conf, starts the node again with WRAPPER and
+# FLAGS, and checks that the start and the stop after it leave resolv.conf as
+# it was before. REASON is the reason_code status gives, or "" for none.
+stale_resolv() { # LABEL REASON WRAPPER FLAGS...
+    local label="$1" want="$2" wrapper="$3" left="" block="" reason after_start after_down
+    shift 3
+    if start_a "" --tun --dns=resolv-conf; then
+        block="$(tl_block node_a "$STATE_A")"
+        for _ in $(seq 1 40); do
+            [ "$(resolv_sum)" != "$resolv_before" ] && break
+            sleep 0.25
+        done
+        lab_compose exec -T node_a sh -c "pkill -9 -x latchet" >/dev/null 2>&1
+        lab_wait_for_text node_a /tmp/tdl-a.rc . 20 >/dev/null 2>&1 || true
+        if [ "$(resolv_sum)" != "$resolv_before" ] && lab_check node_a sh -c 'ls /etc/resolv.conf.latchet-*.bak'; then
+            left=yes
+        fi
     fi
-fi
-if [ "$left" = yes ] && start_a "setpriv --bounding-set -net_admin --" --tun; then
-    after_start="$(resolv_sum)"
-    reason="$(status_expr 'd["access"].get("reason_code", "")')"
-    stop_a
-    after_down="$(resolv_sum)"
-    if [ "$reason" = no_permission ] && [ "$after_start" = "$resolv_before" ] && [ "$after_down" = "$resolv_before" ] \
-        && ! lab_check node_a sh -c 'ls /etc/resolv.conf.latchet*.bak'; then
-        pass_step "stale-resolv"
+    if [ "$left" = yes ] && start_a "$wrapper" "$@"; then
+        after_start="$(resolv_sum)"
+        reason="$(status_expr 'd["access"].get("reason_code") or ""')"
+        stop_a
+        after_down="$(resolv_sum)"
+        if [ "$reason" = "$want" ] && [ "$after_start" = "$resolv_before" ] && [ "$after_down" = "$resolv_before" ] \
+            && ! lab_check node_a sh -c 'ls /etc/resolv.conf.latchet*.bak'; then
+            pass_step "$label"
+        else
+            fail_step "$label" "reason=$reason block=$block after-start=$after_start after-down=$after_down before=$resolv_before $(lab_compose exec -T node_a sh -c 'grep nameserver /etc/resolv.conf; ls /etc/resolv.conf*' 2>/dev/null | tr '\n' ' ')"
+        fi
     else
-        fail_step "stale-resolv" "reason=$reason block=$block after-start=$after_start after-down=$after_down before=$resolv_before $(lab_compose exec -T node_a sh -c 'grep nameserver /etc/resolv.conf; ls /etc/resolv.conf*' 2>/dev/null | tr '\n' ' ')"
+        fail_step "$label" "left=$left block=$block (the killed daemon left the file unchanged, or the next start failed)"
+        stop_a
     fi
-else
-    fail_step "stale-resolv" "left=$left block=$block (the killed daemon left the file unchanged, or the next start failed)"
-    stop_a
-fi
+}
+
+stale_resolv stale-resolv no_permission "setpriv --bounding-set -net_admin --" --tun
+stale_resolv stale-resolv-no-tun "" ""
 lab_compose exec -T node_a rm -f /tmp/tdl-resolv.orig >/dev/null 2>&1 || true
