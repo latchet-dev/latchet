@@ -2,13 +2,12 @@
 
 use std::net::Ipv4Addr;
 
-/// Reserved overlay address that answers DNS queries in system level access
-/// mode.
+/// The offset of the address that answers DNS queries in system level access
+/// mode, as it sits in the default local block.
 ///
 /// The host sends queries for the network suffix to this address and routes it
-/// into the virtual interface, so the address is answered locally and never
-/// assigned to a node. It sits at the top of the default overlay range, which the
-/// address pool fills from the bottom.
+/// into the virtual interface, so the address is answered locally. Only its
+/// offset inside the chosen block is fixed.
 pub const DNS_OVERLAY_ADDR: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 53);
 
 /// The address the local proxy's DNS gives for a private name when TUN mode is
@@ -16,20 +15,17 @@ pub const DNS_OVERLAY_ADDR: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 53);
 ///
 /// No route leads to it, so a program that connects to it by address instead of
 /// asking the proxy by name reaches nothing; the private network is reached
-/// through the proxy, by name. It is in the unassigned top of the default
-/// overlay range, next to [DNS_OVERLAY_ADDR], and never assigned to a node.
+/// through the proxy, by name. It is next to [DNS_OVERLAY_ADDR].
 pub const LOCAL_PROXY_PLACEHOLDER_ADDR: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 254);
 
-/// Reserved overlay subnet whose addresses represent relays in TUN
-/// traceroute replies. It sits inside the default overlay range and the node
-/// address pool never assigns from it.
+/// Subnet, in the default local block, whose addresses represent relays in TUN
+/// traceroute replies.
 pub const RELAY_ROUTE_IPV4_CIDR: &str = "100.127.0.0/24";
 
-/// Reserved overlay subnet the TUN mode draws its local-only addresses from:
-/// the top half of `100.127.0.0/16`. Names the resolver maps onto a route and
-/// the identities of rewritten connections live here, so the node address pool
-/// never assigns from it. It is not in `198.18.0.0/15`, which proxy tools use
-/// for their own fake addresses.
+/// Subnet TUN mode draws its local-only addresses from in the default local
+/// block: the top half of `100.127.0.0/16`. Names the resolver maps onto a
+/// route and the identities of rewritten connections live here. It is not in
+/// `198.18.0.0/15`, which proxy tools use for their own fake addresses.
 pub const MAPPED_IPV4_CIDR: &str = "100.127.128.0/17";
 
 /// The /16 blocks TUN mode can hold its local-only IPv4 addresses in, in order

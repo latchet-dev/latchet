@@ -32,7 +32,8 @@ A node's NodeId is its 32-byte Ed25519 public key.
 
 A NodeId is self-certifying: protocol messages naming a NodeId are trusted only
 after verifying a signature or authenticated TLS channel for that public key.
-Names, tags, and overlay addresses are server-assigned labels.
+Names and tags are server-assigned labels. The overlay address is derived from
+the key (section 5).
 
 ## 3. Node names
 
@@ -74,18 +75,12 @@ tags. Tags are assigned on initial registration of a NodeId and remain fixed
 across reconnects (an already-registered node MUST NOT send `join_secret` on
 subsequent `register` calls, see [Control channel](control.md) section 6.1).
 
-## 5. Overlay addresses
+## 5. Overlay address
 
-### 5.1 IPv4 overlay address
-
-Each node is assigned one unique dotted-decimal IPv4 overlay address within the
-network's overlay CIDR. The address stays bound to the registered NodeId until
-the node is removed or expires; exhaustion returns `resource_limit`.
-
-### 5.2 IPv6 overlay address
-
-Every node also has a deterministic ULA IPv6 overlay address derived from the
-16-byte raw network ID and the node's 32-byte public key:
+Every node has exactly one network-wide address: a deterministic ULA IPv6
+address derived from the 16-byte raw network ID and the node's 32-byte public
+key. The server assigns no address of its own. The address stays the same for
+as long as the node keeps its key and the network keeps its ID:
 
 * **Network prefix:** byte `0xfd` followed by the first 40 bits of
   `SHA-256("latchet overlay-ip6 network prefix v1" || network_id[16])` (`/48`).
@@ -93,7 +88,7 @@ Every node also has a deterministic ULA IPv6 overlay address derived from the
   `SHA-256("latchet overlay-ip6 node suffix v1" || node_key[32])`.
 * **In the map:** carried in `self.ip6` and `peers[].ip6`. Receivers MUST
   recompute and reject mismatches
-  ([Network map](netmap.md) section 6, check 10).
+  ([Network map](netmap.md) section 6, check 9).
 * **Collisions:** registration rejects keys whose derived suffix collides with
   an existing node (`invalid_argument`).
 
@@ -161,7 +156,7 @@ Errors: `join_secret_invalid`, `join_secret_expired`, `join_secret_revoked`,
 
 ### 6.3 Disconnect, logout, and removal
 
-* Disconnecting keeps persistent membership and assigned overlay address.
+* Disconnecting keeps persistent membership.
 * `logout` marks persistent nodes offline and deletes ephemeral memberships
   immediately; un-graceful ephemeral disconnects expire after 60 seconds unless
   paused via `pause`.
