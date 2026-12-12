@@ -301,14 +301,14 @@ pub enum Command {
     /// carries a token: keep it private. A node installed with --ephemeral
     /// saves nothing. This proxy needs the token and can go through an exit
     /// node; --local-proxy is the one without a password that only takes
-    /// private names.
+    /// private DNS names and network addresses.
     Proxy {
         /// Give the proxy a new token on the same port; the old URL stops
         /// working at once.
         #[arg(long)]
         new: bool,
     },
-    /// Show the browser and system proxy: no password, only private names go through Latchet.
+    /// Show the browser and system proxy: no password, only private DNS names go through Latchet.
     ///
     /// It also reports what this machine already does about proxies.
     ///
