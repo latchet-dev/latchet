@@ -90,24 +90,24 @@
   },
   "release_artifacts": {
     "cli_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 7550000,
-      "aarch64-unknown-linux-gnu": 6390000,
-      "riscv64gc-unknown-linux-gnu": 6220000,
-      "x86_64-unknown-linux-musl": 7660000,
-      "aarch64-unknown-linux-musl": 6200000,
-      "x86_64-pc-windows-msvc": 6640000,
-      "aarch64-pc-windows-msvc": 5800000
+      "x86_64-unknown-linux-gnu": 7670000,
+      "aarch64-unknown-linux-gnu": 6490000,
+      "riscv64gc-unknown-linux-gnu": 6340000,
+      "x86_64-unknown-linux-musl": 7780000,
+      "aarch64-unknown-linux-musl": 6310000,
+      "x86_64-pc-windows-msvc": 6770000,
+      "aarch64-pc-windows-msvc": 5920000
     },
     "installer_archive_bytes": {
-      "latchet-linux-amd64.tar.gz": 3460000,
-      "latchet-linux-arm64.tar.gz": 3230000,
-      "latchet-linux-riscv64.tar.gz": 3310000,
-      "latchet-linux-amd64-musl.tar.gz": 3530000,
-      "latchet-linux-arm64-musl.tar.gz": 3260000,
+      "latchet-linux-amd64.tar.gz": 3530000,
+      "latchet-linux-arm64.tar.gz": 3290000,
+      "latchet-linux-riscv64.tar.gz": 3380000,
+      "latchet-linux-amd64-musl.tar.gz": 3590000,
+      "latchet-linux-arm64-musl.tar.gz": 3320000,
       "latchet-darwin-amd64.tar.gz": 3280000,
       "latchet-darwin-arm64.tar.gz": 2980000,
-      "latchet-windows-amd64.zip": 3180000,
-      "latchet-windows-arm64.zip": 3000000,
+      "latchet-windows-amd64.zip": 3260000,
+      "latchet-windows-arm64.zip": 3060000,
       "latchet-skill.tar.gz": 100000
     }
   },
