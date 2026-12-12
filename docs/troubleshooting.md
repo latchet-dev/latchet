@@ -1101,6 +1101,33 @@ traffic through this node but its router role is off.
 **What to do.** Run `latchet set router on` on the node, with no restart, if it is
 meant to be a connector, or ask the administrator to change the policy if it is not.
 
+### tun-access
+
+**When it appears.** When the node was asked for TUN mode and could not start it. It
+carries the same sentence `latchet status` shows on its `tun` line.
+
+**How to confirm.** Run `latchet doctor --json`; the `warn` says why TUN mode is off
+and whether the node reaches the network through the local proxy meanwhile. The next
+start tries TUN mode again.
+
+**What to do.** Follow the hint in the check. The usual causes are a missing
+permission (root or `CAP_NET_ADMIN` on Linux, `sudo` on macOS, an administrator on
+Windows), no TUN device on the machine, or every local address block taken by other
+software. See [TUN is off](#tun-is-off-and-the-node-uses-the-local-proxy).
+
+### tun-block
+
+**When it appears.** While TUN mode runs, when the node did not use the first local
+address block and moved to the next free one.
+
+**How to confirm.** The message names both blocks and what held the first one, for
+example "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because ...". The
+check is a `pass`: nothing is broken.
+
+**What to do.** Nothing. Applications that cached an old address can fail to
+connect for up to 60 seconds and then recover. To get the first block back, stop the
+program that holds it and restart the daemon; see [tun-addr](#tun-addr).
+
 ### tun-addr
 
 **When it appears.** On Linux and macOS hosts, every run. It compares the local
@@ -1177,6 +1204,37 @@ resolver connection the daemon made, so it cannot resolve the network's names:
 `"dns": ["<bridge address>"]` in Docker's `daemon.json`, then restart Docker. For
 CoreDNS write `forward <domain> <bridge address>`. A program in the container that
 uses the library or the local proxy needs none of this.
+
+### tun-names
+
+**When it appears.** While TUN mode runs, when Latchet could not make a name work on
+this machine as it should: a line in the hosts file already claims one of the names,
+the hosts file cannot be written, the system proxy sends the names elsewhere, or a
+name lookup on this machine does not return the node's address. A `pass` means a
+smaller note, for example that only the first names fit in the hosts file.
+
+**How to confirm.** Run `latchet doctor --json`. The message names the file or
+setting and what Latchet did about it; `latchet status` prints the same notes on
+`tun` lines.
+
+**What to do.** Follow the hint in the check: delete the conflicting line from the
+hosts file, make the file writable for Latchet, or add the network suffix and the
+local address block to the direct rules of the proxy. Then follow
+[A name does not resolve](#a-name-does-not-resolve) to confirm.
+
+### tun-ipv6
+
+**When it appears.** While TUN mode runs, and also before it when the node would
+start it. It reports whether this host has IPv6 enabled.
+
+**How to confirm.** Run `latchet doctor --json`. A `warn` means IPv6 is disabled on
+the host, so other nodes cannot be reached by their IPv6 address through the TUN
+device. Names are not affected. If the daemon turned IPv6 off for a run because a
+route took the network's IPv6 addresses, `latchet status` shows a note for it.
+
+**What to do.** Enable IPv6 (`net.ipv6.conf.all.disable_ipv6=0` and
+`net.ipv6.conf.default.disable_ipv6=0`) if you need to reach nodes by IPv6 address,
+or keep using their names.
 
 ### local-proxy
 
