@@ -65,7 +65,7 @@ skip_step() {
 
 finish() {
     lab_result "$SCENARIO" "$ok" "$detail"
-    [ "$ok" = true ]
+    [ "$ok" = true ] || exit 1
 }
 
 cleanup() {
