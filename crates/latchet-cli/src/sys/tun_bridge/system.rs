@@ -168,6 +168,7 @@ pub async fn start_system(
     .await?;
     let block = guard.block();
     let mut options = TunOptions::new(block);
+    options.instance = tun::instance_tag(&guard.state_location());
     options.dns = settings.enabled;
     options.dns_resolv_conf = settings.resolv_conf;
     let device = TunDevice::open(&TunConfig {
@@ -268,7 +269,7 @@ pub async fn start_system(
     // A hosts file that cannot be written now stays in the name files: every
     // later write tries again, and its failure is what tells the user which
     // file is in the way.
-    let hosts = HostsBlock::new(options.hosts_path.clone());
+    let hosts = HostsBlock::new(options.hosts_path.clone()).with_instance(&options.instance);
     if let Err(error) = hosts.write(&[]) {
         warn!(%error, "the managed hosts block could not be written");
     }

@@ -301,13 +301,13 @@ Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction Silently
 Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 # TUN mode leaves a DNS rule and a block in the hosts file if the daemon was
 # killed; remove them if they are still there.
-Get-DnsClientNrptRule | Where-Object Comment -like 'latchet:*' | Remove-DnsClientNrptRule -Force
+Get-DnsClientNrptRule | Where-Object Comment -like 'latchet*: managed rule*' | Remove-DnsClientNrptRule -Force
 $hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
 $skip = $false
 $lines = @(Get-Content -LiteralPath $hosts | ForEach-Object {
-    if ($_.Trim() -eq '# latchet: managed host names below, do not edit') { $skip = $true }
+    if ($_.Trim() -like '# latchet*: managed host names below, do not edit') { $skip = $true }
     if (-not $skip) { $_ }
-    if ($_.Trim() -eq '# latchet: end of managed host names') { $skip = $false }
+    if ($_.Trim() -like '# latchet*: end of managed host names') { $skip = $false }
 })
 [IO.File]::WriteAllLines($hosts, [string[]]$lines)
 Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
