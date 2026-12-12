@@ -144,6 +144,8 @@ pub struct ExitRules {
     tool: RouteTool,
     installed: bool,
     split: Split,
+    /// Whether the user was told that another daemon holds the exit routing.
+    told_held: bool,
 }
 
 impl ExitRules {
@@ -179,7 +181,12 @@ impl ExitRules {
                 record,
                 ..Split::default()
             },
+            told_held: false,
         };
+        // The routing of a daemon that still runs is not a leftover.
+        if rules.held_elsewhere(runner).is_some() {
+            return rules;
+        }
         match tool {
             RouteTool::Ip => rules.remove_policy(runner),
             RouteTool::Bsd => rules.remove_recorded(runner),
@@ -187,6 +194,56 @@ impl ExitRules {
             RouteTool::Netsh => {}
         }
         rules
+    }
+
+    /// The device of another daemon on this host whose exit routing is in
+    /// place now, when there is one.
+    ///
+    /// The routing uses one table and one pair of rules (Linux) or the two
+    /// half routes and one record (macOS) for the whole host, so a second
+    /// daemon would replace the first one's and remove it on exit. Routing that
+    /// names a device which is gone is a crash's leftover and does not count.
+    fn held_elsewhere(&self, runner: &dyn CommandRunner) -> Option<String> {
+        let device = match self.tool {
+            RouteTool::Ip => {
+                let table = EXIT_TABLE.to_string();
+                let output = runner
+                    .run("ip", &strings(&["route", "show", "table", &table]))
+                    .ok()
+                    .filter(|output| output.success)?;
+                let device = output.stdout.lines().find_map(|line| {
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    if words.first() != Some(&"default") {
+                        return None;
+                    }
+                    let at = words.iter().position(|word| *word == "dev")?;
+                    words.get(at + 1).map(|device| (*device).to_owned())
+                })?;
+                let exists = runner
+                    .run("ip", &strings(&["link", "show", "dev", &device]))
+                    .is_ok_and(|output| output.success);
+                exists.then_some(device)?
+            }
+            RouteTool::Bsd => {
+                let text = std::fs::read_to_string(&self.split.record).ok()?;
+                let device = text.lines().find_map(|line| {
+                    line.strip_prefix("device ")
+                        .map(str::trim)
+                        .filter(|name| valid_interface(name))
+                        .map(str::to_owned)
+                })?;
+                // The half route is there and goes into that device.
+                let output = runner
+                    .run("route", &strings(&["-n", "get", "-inet", "1.0.0.0"]))
+                    .ok()
+                    .filter(|output| output.success)?;
+                let route = BsdRoute::parse(&output.stdout)?;
+                (route.destination == "0.0.0.0" && route.interface.as_deref() == Some(&device))
+                    .then_some(device)?
+            }
+            RouteTool::Netsh => return None,
+        };
+        (device != self.device).then_some(device)
     }
 
     /// Installs the routing when `wanted` and removes it otherwise.
@@ -205,6 +262,18 @@ impl ExitRules {
                 info!("the exit node no longer carries this machine's traffic");
             }
             return;
+        }
+        if !self.installed {
+            if let Some(device) = self.held_elsewhere(runner) {
+                if !self.told_held {
+                    warn!(
+                        %device,
+                        "another Latchet daemon on this host already sends this machine's traffic through an exit node; this daemon leaves it to that one"
+                    );
+                    self.told_held = true;
+                }
+                return;
+            }
         }
         match self.tool {
             RouteTool::Ip => {
@@ -339,6 +408,9 @@ impl ExitRules {
             }
         }
         self.installed = true;
+        if let Some(next_hop) = self.split.next_hop.clone() {
+            self.write_record(&next_hop);
+        }
         info!(
             device = %self.device,
             "traffic that no more specific route claims now goes through the exit node"
@@ -458,17 +530,20 @@ impl ExitRules {
         let _ = std::fs::remove_file(&self.split.record);
     }
 
+    /// Records the device and the host routes. The device line tells another
+    /// daemon on this host that this one's exit routing is in place.
     fn write_record(&self, next_hop: &NextHop) {
-        if self.split.bypass.is_empty() {
+        if self.split.bypass.is_empty() && !self.installed {
             let _ = std::fs::remove_file(&self.split.record);
             return;
         }
-        let text: String = self
-            .split
-            .bypass
-            .iter()
-            .map(|address| format!("{address} {}\n", next_hop.record()))
-            .collect();
+        let mut text = format!("device {}\n", self.device);
+        text.extend(
+            self.split
+                .bypass
+                .iter()
+                .map(|address| format!("{address} {}\n", next_hop.record())),
+        );
         if let Err(error) = std::fs::write(&self.split.record, text) {
             warn!(%error, "the exit node host routes could not be recorded; a crash would leave them behind");
         }
@@ -533,7 +608,7 @@ mod tests {
     impl CommandRunner for Recorder {
         fn run(&self, program: &str, args: &[String]) -> std::io::Result<CommandOutput> {
             let line = format!("{program} {}", args.join(" "));
-            if args.get(1).map(String::as_str) == Some("get") {
+            if matches!(args.get(1).map(String::as_str), Some("get" | "show")) {
                 let target = args.last().cloned().unwrap_or_default();
                 let answer = self
                     .lookups
@@ -676,7 +751,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(&record).expect("record"),
-            "10.9.120.103 gateway 172.20.10.1\n203.0.113.7 gateway 172.20.10.1\n"
+            "device utun5\n10.9.120.103 gateway 172.20.10.1\n203.0.113.7 gateway 172.20.10.1\n"
         );
         // A relay that left the map loses its host route.
         rules.set(true, &transport[..2], &recorder);
@@ -695,6 +770,67 @@ mod tests {
             ]
         );
         assert!(!record.exists());
+    }
+
+    /// A second daemon on the host leaves the first one's exit routing alone:
+    /// it removes nothing at start and installs nothing over it.
+    #[test]
+    fn linux_leaves_the_exit_routing_of_another_running_daemon_alone() {
+        let recorder = Recorder {
+            lookups: vec![
+                ("19540", "default dev latchet0 scope link \n"),
+                ("latchet0", "7: latchet0: <POINTOPOINT,UP> mtu 1280\n"),
+            ],
+            ..Recorder::default()
+        };
+        let mut rules =
+            ExitRules::with_tool(RouteTool::Ip, "latchet1", 7, record_path("held"), &recorder);
+        assert!(take(&recorder).is_empty());
+        rules.set(true, &[], &recorder);
+        assert!(!rules.installed());
+        assert!(take(&recorder).is_empty());
+    }
+
+    /// Routing that names a device which is gone is a crash's leftover.
+    #[test]
+    fn linux_removes_exit_routing_whose_device_is_gone() {
+        let recorder = Recorder {
+            lookups: vec![("19540", "default dev latchet0 scope link \n")],
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Ip,
+            "latchet1",
+            7,
+            record_path("stale"),
+            &recorder,
+        );
+        assert_eq!(take(&recorder).len(), 3);
+        rules.set(true, &[], &recorder);
+        assert!(rules.installed());
+    }
+
+    /// macOS: the record and the half route of another running daemon keep
+    /// this one from touching either.
+    #[test]
+    fn macos_leaves_the_exit_routing_of_another_running_daemon_alone() {
+        let record = record_path("macheld");
+        std::fs::write(&record, "device utun3\n10.9.120.103 gateway 172.20.10.1\n")
+            .expect("record");
+        let recorder = Recorder {
+            lookups: vec![
+                ("default", DEFAULT_ROUTE),
+                ("1.0.0.0", "   route to: 1.0.0.0\ndestination: 0.0.0.0\n       mask: 128.0.0.0\n  interface: utun3\n"),
+            ],
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(RouteTool::Bsd, "utun5", 0, record.clone(), &recorder);
+        assert!(take(&recorder).is_empty());
+        rules.set(true, &[], &recorder);
+        assert!(!rules.installed());
+        assert!(take(&recorder).is_empty());
+        assert!(record.exists());
+        let _ = std::fs::remove_file(&record);
     }
 
     /// The host routes outlive a crash; the next start removes what the record
