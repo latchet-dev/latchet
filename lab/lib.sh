@@ -351,22 +351,26 @@ lab_check() {
 # The bracket trick keeps pkill from matching its own command line, which would
 # kill the shell before it kills anything else.
 lab_stop_helpers() {
-    local service="$1"
-    lab_compose exec -T "$service" sh -c "
-        pkill -9 -f '[l]atchet-server' >/dev/null 2>&1
-        pkill -9 -f '[l]atchet-relay' >/dev/null 2>&1
-        pkill -9 -f '[n]ode-listen' >/dev/null 2>&1
-        pkill -9 -f '[n]ode-dial' >/dev/null 2>&1
-        pkill -9 -f '[n]ode-wait' >/dev/null 2>&1
-        pkill -9 -f '[n]ode-sdk' >/dev/null 2>&1
-        pkill -9 -f '[n]ode-pin' >/dev/null 2>&1
-        pkill -9 -f '[a]gent-orchestrator' >/dev/null 2>&1
-        pkill -9 -f '[a]gent-sandbox' >/dev/null 2>&1
-        pkill -9 -f '[t]cpdump' >/dev/null 2>&1
-        pkill -9 -f '[h]ttp_probe' >/dev/null 2>&1
-        pkill -9 -f '[p]roxy.py' >/dev/null 2>&1
-        true
-    " >/dev/null 2>&1 || true
+    local service
+    for service in "$@"; do
+        lab_compose exec -T "$service" sh -c "
+            pkill -9 -f '[l]atchet-server' >/dev/null 2>&1
+            pkill -9 -f '[l]atchet-relay' >/dev/null 2>&1
+            pkill -9 -f '[n]ode-listen' >/dev/null 2>&1
+            pkill -9 -f '[n]ode-dial' >/dev/null 2>&1
+            pkill -9 -f '[n]ode-wait' >/dev/null 2>&1
+            pkill -9 -f '[n]ode-sdk' >/dev/null 2>&1
+            pkill -9 -f '[n]ode-pin' >/dev/null 2>&1
+            pkill -9 -f '[a]gent-orchestrator' >/dev/null 2>&1
+            pkill -9 -f '[a]gent-sandbox' >/dev/null 2>&1
+            pkill -9 -f '[t]cpdump' >/dev/null 2>&1
+            pkill -9 -f '[h]ttp_probe' >/dev/null 2>&1
+            pkill -9 -f '[p]roxy.py' >/dev/null 2>&1
+            pkill -9 -f '[i]dentity_http.py' >/dev/null 2>&1
+            pkill -9 -f '[u]dp_echo.py' >/dev/null 2>&1
+            true
+            " >/dev/null 2>&1 || true
+    done
 }
 
 # --- Control plane and node helpers for the scenario scripts -----------------
