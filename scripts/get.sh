@@ -378,11 +378,67 @@ if [ "$ephemeral" = true ]; then
     state_dir=$(mktemp -d "${TMPDIR:-/tmp}/latchet-node.XXXXXXXX")
 fi
 
+configured=true
+if [ -z "$join_key" ] && [ "$registered" = false ]; then
+    configured=false
+fi
+
+# The process ids of the node daemons that run in this state directory,
+# whoever started them: found by their command line, because an older release
+# may speak another version of the local protocol and cannot be asked to stop.
+daemon_pids() {
+    ps -axo pid=,args= 2>/dev/null | awk -v dir="$state_dir" '
+        {
+            pid = $1
+            line = $0
+            sub(/^[ \t]*[0-9]+[ \t]+/, "", line)
+            split(line, word, " ")
+            n = split(word[1], part, "/")
+            if (part[n] != "latchet" || word[2] != "up") next
+            target = "--state-dir " dir
+            at = index(line, target)
+            if (at == 0) next
+            rest = substr(line, at + length(target), 1)
+            if (rest == "" || rest == " ") print pid
+        }'
+}
+# Stops what runs in the state directory, so the binary can be replaced and a
+# daemon of this release started. A node of another release is asked to
+# terminate, which it handles by undoing its network changes first.
+stop_old_daemon() {
+    pids=$(daemon_pids)
+    [ -n "$pids" ] || return 0
+    # shellcheck disable=SC2086
+    state_run kill -TERM $pids 2>/dev/null || true
+    waited=0
+    while [ "$waited" -lt 30 ] && [ -n "$(daemon_pids)" ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    [ -z "$(daemon_pids)" ] ||
+        fail 'The node that is already running did not stop. Stop it, then run the installer again.' \
+            '' 'To find it:' '' "    ps -ax | grep 'latchet up'"
+}
+
 # The version being replaced, and the one being installed, for the result.
 version_of() { "$1" --version 2>/dev/null | sed -n '1s/^[^ ]* \([^ ]*\).*/\1/p' || true; }
 old_version=
 if [ -x "$bin_dir/latchet" ]; then old_version=$(version_of "$bin_dir/latchet"); fi
 new_version=$(version_of "$work/latchet")
+
+# A node of another release cannot be stopped by this release's commands, so
+# stop it before its binary is replaced: first through its service manager,
+# then by signal for one started by hand or by an older installer in the
+# background. A node of the same release keeps running through the upgrade.
+if [ "$configured" = true ] && [ -n "$old_version" ] && [ "$old_version" != "$new_version" ]; then
+    case "$mode" in
+        systemd) as_root systemctl stop latchet.service >/dev/null 2>&1 || true ;;
+        launchd) as_root launchctl bootout system/com.latchet.daemon >/dev/null 2>&1 || true ;;
+        usersystemd) systemctl --user stop latchet.service >/dev/null 2>&1 || true ;;
+        useragent) launchctl bootout "gui/$uid/$agent_label" >/dev/null 2>&1 || true ;;
+    esac
+    stop_old_daemon
+fi
 
 run_install mkdir -p "$bin_dir"
 new_binary=$(run_install mktemp "$bin_dir/.latchet.XXXXXXXX")
@@ -430,6 +486,8 @@ start_background() {
             waited=$((waited + 1))
         done
     fi
+    # A node this binary cannot talk to still holds the state directory.
+    stop_old_daemon
     apply_settings
     set -- "$binary" up --state-dir "$state_dir" --json
     # An ephemeral node saves nothing, so it takes its settings as options.
@@ -453,16 +511,16 @@ start_background() {
         (
             if [ -n "$join_key" ]; then export LATCHET_JOIN="$join_key"; fi
             if [ -n "$node_name" ]; then export LATCHET_NAME="$node_name"; fi
+            # The installer's private umask is for its own files. The daemon
+            # creates files other programs must read, such as the resolver
+            # file macOS reads as another user; its state directory is 0700,
+            # and its key files set their own mode.
+            umask 022
             exec nohup "$@"
         ) </dev/null >>"$state_dir/latchet.log" 2>&1 &
         printf '%s\n' "$!" > "$work/daemon.pid"
     fi
 }
-
-configured=true
-if [ -z "$join_key" ] && [ "$registered" = false ]; then
-    configured=false
-fi
 
 # Saves what the options turn on, with latchet set, while the node is stopped
 # or through the node that runs; either way it lasts across restarts.
@@ -507,6 +565,10 @@ case "$mode" in
                 printf 'CapabilityBoundingSet=%s\n' "$systemd_caps"
             fi
             printf 'DeviceAllow=\n'
+            # The unit's own list names the hosts file for TUN; only what this
+            # install turns on stays writable.
+            printf 'ReadWritePaths=\n'
+            printf 'ReadWritePaths=/var/lib/latchet\n'
             if [ "$tun" = true ]; then
                 printf 'DeviceAllow=/dev/net/tun rw\n'
                 # The daemon keeps node names in a marked block of /etc/hosts,
@@ -532,18 +594,21 @@ case "$mode" in
             as_root launchctl bootout system/com.latchet.daemon 2>/dev/null || true
             apply_settings
             as_root launchctl bootstrap system "$plist"
-            # The installer's private umask is for its own files. The daemon
-            # creates files other programs must read, such as the resolver
-            # file macOS reads as another user; its state directory is 0700,
-            # and its key files set their own mode.
-            umask 022
         fi ;;
     usersystemd)
         mkdir -p "$user_unit_dir"
         {
             printf '[Unit]\nDescription=Latchet node\n\n[Service]\nType=simple\n'
-            printf 'ExecStart="%s" up --state-dir "%s" --json\n' "$binary" "$state_dir"
-            printf 'EnvironmentFile=-%s\n' "$bootstrap_file"
+            case "$binary" in
+                *[\$\\\"\']*)
+                    # systemd refuses these characters in the path of the
+                    # program, but takes any of them in an argument, so a shell
+                    # starts the node from the path it is given.
+                    printf 'ExecStart=/bin/sh -c '\''exec "$$0" "$$@"'\'' "%s" up --state-dir "%s" --json\n' "$(unit_word "$binary")" "$(unit_word "$state_dir")" ;;
+                *)
+                    printf 'ExecStart="%s" up --state-dir "%s" --json\n' "$(unit_word "$binary")" "$(unit_word "$state_dir")" ;;
+            esac
+            printf 'EnvironmentFile=-%s\n' "$(printf '%s' "$bootstrap_file" | sed 's/%/%%/g')"
             printf 'KillMode=mixed\nTimeoutStopSec=30\nRestart=on-failure\nRestartSec=2\nRestartPreventExitStatus=78\nNoNewPrivileges=true\nPrivateTmp=true\n\n'
             printf '[Install]\nWantedBy=default.target\n'
         } > "$user_unit_dir/latchet.service"
@@ -554,6 +619,7 @@ case "$mode" in
             # hold the state directory; stop it without logging out.
             if ! systemctl --user is-active --quiet latchet.service; then
                 "$binary" --state-dir "$state_dir" down >/dev/null 2>&1 || true
+                stop_old_daemon
             fi
             systemctl --user enable latchet.service >/dev/null 2>&1
             systemctl --user stop latchet.service >/dev/null 2>&1 || true
@@ -569,7 +635,8 @@ case "$mode" in
             printf '    <key>Label</key>\n    <string>%s</string>\n' "$agent_label"
             printf '    <key>ProgramArguments</key>\n    <array>\n        <string>/bin/sh</string>\n        <string>-c</string>\n'
             printf '        <string>set -a; if [ -r "%s" ]; then . "%s"; fi; exec "%s" up --state-dir "%s" --json</string>\n    </array>\n' \
-                "$bootstrap_file" "$bootstrap_file" "$binary" "$state_dir"
+                "$(xml_text "$(shell_word "$bootstrap_file")")" "$(xml_text "$(shell_word "$bootstrap_file")")" \
+                "$(xml_text "$(shell_word "$binary")")" "$(xml_text "$(shell_word "$state_dir")")"
             printf '    <key>RunAtLoad</key>\n    <true/>\n'
             printf '    <key>KeepAlive</key>\n    <dict>\n        <key>SuccessfulExit</key>\n        <false/>\n    </dict>\n'
             printf '    <key>ExitTimeout</key>\n    <integer>30</integer>\n'
@@ -584,16 +651,13 @@ case "$mode" in
             write_bootstrap
             if ! launchctl print "gui/$uid/$agent_label" >/dev/null 2>&1; then
                 "$binary" --state-dir "$state_dir" down >/dev/null 2>&1 || true
+                stop_old_daemon
             fi
             launchctl bootout "gui/$uid/$agent_label" 2>/dev/null || true
             # bootout returns before launchd lets go of the label, and a
             # bootstrap in that window fails; wait for it, then retry a few times.
             waited=0
             while [ "$waited" -lt 30 ] && launchctl print "gui/$uid/$agent_label" >/dev/null 2>&1; do
-            # The unit's own list names the hosts file for TUN; only what this
-            # install turns on stays writable.
-            printf 'ReadWritePaths=\n'
-            printf 'ReadWritePaths=/var/lib/latchet\n'
                 sleep 1
                 waited=$((waited + 1))
             done

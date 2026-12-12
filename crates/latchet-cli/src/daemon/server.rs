@@ -198,7 +198,7 @@ mod tests {
             let error = response.error.expect("the request is refused");
             assert_eq!(error.code, ErrorCode::VersionUnsupported);
             assert!(error.message.starts_with("The latchet command"));
-            assert!(error.hint.contains("latchet down"));
+            assert!(error.hint.contains("systemctl restart latchet"));
             assert_eq!(response.v, LOCAL_PROTOCOL_VERSION);
             assert!(response.result.is_none());
         }
