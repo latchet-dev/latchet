@@ -889,12 +889,12 @@ mod tests {
             from: all[0],
             to: all[1],
             reason: String::from(
-                "interface eth1 has a route to 100.127.64.0/18 that overlaps 100.127.0.0/16",
+                "interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16",
             ),
         };
         assert_eq!(
             moved.text(),
-            "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because interface eth1 has a route to 100.127.64.0/18 that overlaps 100.127.0.0/16."
+            "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16."
         );
     }
 
