@@ -21,6 +21,7 @@
 # Usage: lab/scenarios/tun-fakeip.sh
 set -uo pipefail
 source "$(dirname "$0")/../lib.sh"
+# shellcheck disable=SC2034 # read by tl_finish in tun-lib.sh
 SCENARIO="tun-fakeip"
 source "$(dirname "$0")/../tun-lib.sh"
 
@@ -88,7 +89,6 @@ check_mode() { # LABEL [extra up flags]
     else
         fail_step "$mode.unused-refused" "a connection to $prefix.100.200 was not refused"
     fi
-    A_ADDRESS="$address"
     tl_down node_a "$STATE_A"
 }
 

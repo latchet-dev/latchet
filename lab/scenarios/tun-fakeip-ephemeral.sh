@@ -19,6 +19,7 @@
 # Usage: lab/scenarios/tun-fakeip-ephemeral.sh
 set -uo pipefail
 source "$(dirname "$0")/../lib.sh"
+# shellcheck disable=SC2034 # read by tl_finish in tun-lib.sh
 SCENARIO="tun-fakeip-ephemeral"
 source "$(dirname "$0")/../tun-lib.sh"
 

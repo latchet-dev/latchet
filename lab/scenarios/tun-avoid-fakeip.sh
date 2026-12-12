@@ -18,6 +18,7 @@
 # Usage: lab/scenarios/tun-avoid-fakeip.sh
 set -uo pipefail
 source "$(dirname "$0")/../lib.sh"
+# shellcheck disable=SC2034 # read by tl_finish in tun-lib.sh
 SCENARIO="tun-avoid-fakeip"
 source "$(dirname "$0")/../tun-lib.sh"
 

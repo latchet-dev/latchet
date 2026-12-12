@@ -10,6 +10,7 @@
 
 LATCHET="$(lab_binary latchet)"
 TL_SERVER="$(lab_binary latchet-server)"
+# shellcheck disable=SC2034 # read by the scenarios that source this file
 SUFFIX="$(sed -n "s/^pub const DOMAIN_SUFFIX: &str = \"\(.*\)\";/\1/p" "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
 TL_DETAIL=""
 TL_OK=true
