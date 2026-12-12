@@ -371,6 +371,8 @@ fn status_live_and_ready_fail_when_daemon_not_running() {
     }
 }
 
+// Named pipes on Windows have no path limit a state directory can reach.
+#[cfg(unix)]
 #[test]
 fn status_names_a_state_directory_path_that_is_too_long_for_a_socket() {
     let directory = support::TempDir::new("long-path");
@@ -391,6 +393,8 @@ fn status_names_a_state_directory_path_that_is_too_long_for_a_socket() {
         .contains("shorter --state-dir"));
 }
 
+// Named pipes on Windows have no path limit a state directory can reach.
+#[cfg(unix)]
 #[test]
 fn up_names_a_state_directory_path_that_is_too_long_for_a_socket() {
     let directory = support::TempDir::new("long-path-up");
