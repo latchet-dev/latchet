@@ -56,7 +56,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use latchet::{Error, ErrorCode, Node, NodeEvent, Target};
-use latchet_core::state::{self, StateLocation};
+use latchet_core::state::{self, LocalNamesWriter, StateLocation};
 use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::policy::Proto;
 use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
@@ -147,6 +147,11 @@ pub(crate) struct PacketState {
     phase_changed: Condvar,
     /// Tasks the interface owns and stops when it is released.
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// The block and seed the running interface uses. The configuration the
+    /// host reads while the interface runs has to describe this block, not a
+    /// new choice: the stack, the answerer and the pinned names stay on it
+    /// until detach.
+    addresses: Mutex<Option<LocalAddresses>>,
     /// The node is held so the interface keeps working even when the caller
     /// releases the node handle first.
     _node: Option<Arc<Node>>,
@@ -161,6 +166,7 @@ impl PacketState {
             phase: Mutex::new(Phase::Reserved),
             phase_changed: Condvar::new(),
             tasks: Mutex::new(Vec::new()),
+            addresses: Mutex::new(None),
             _node: node,
         }
     }
@@ -168,6 +174,21 @@ impl PacketState {
     /// The node handle this interface was attached to.
     pub(crate) fn node_handle(&self) -> u64 {
         self.node_handle
+    }
+
+    /// The block and seed the interface runs on, once it has them.
+    fn addresses(&self) -> Option<LocalAddresses> {
+        *self
+            .addresses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_addresses(&self, addresses: LocalAddresses) {
+        *self
+            .addresses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(addresses);
     }
 
     fn phase(&self) -> std::sync::MutexGuard<'_, Phase> {
@@ -436,43 +457,47 @@ fn pick_block(stored: Option<Ipv4Addr>, facts: &HostFacts) -> Result<LocalBlock,
     })
 }
 
-/// The block and seed of this node, remembering a new choice in the state
-/// directory when there is one.
+/// Chooses the block for this node and returns it with the node's address
+/// seed, remembering both in the state directory when there is one.
+///
+/// The seed is the same random one the desktop daemon keeps, so the slots the
+/// names land on cannot be worked out from anything public.
 fn local_addresses(node: &Node) -> Result<LocalAddresses, FfiError> {
     let location = node
         .runtime_unstable()
         .state_dir()
-        .map(StateLocation::directory);
+        .map(StateLocation::directory)
+        .unwrap_or(StateLocation::Memory);
     // A damaged preferences file is the daemon's to report; here it only means
     // nothing was stored, and nothing is written over it.
-    let saved = location
-        .as_ref()
-        .map(state::load_preferences)
-        .transpose()
-        .ok();
-    let preferences = saved.flatten().unwrap_or_default();
+    let preferences = state::load_preferences(&location).unwrap_or_default();
     let routes = ipv4_route_targets(&node.runtime_unstable().routes());
     let facts = host_facts(&interface_addresses(), &routes);
     let block = pick_block(preferences.local_block, &facts)?;
-    // The node key is public, so a seed taken from it spreads names the same
-    // way after every restart without any stored secret.
-    let seed = preferences.local_addr_seed.unwrap_or_else(|| {
-        let mut seed = [0u8; 16];
-        seed.copy_from_slice(&node.runtime_unstable().status().node_id.as_bytes()[..16]);
-        seed
-    });
-    if let (Some(location), Some(_)) = (location.as_ref(), saved) {
-        let wanted = (Some(block.network()), Some(seed));
-        if (preferences.local_block, preferences.local_addr_seed) != wanted {
-            let mut updated = preferences;
-            updated.local_block = wanted.0;
-            updated.local_addr_seed = wanted.1;
-            // The choice is a cache: when it cannot be written the next attach
-            // chooses again.
-            let _ = state::save_preferences(location, &updated);
-        }
+    // The choice is a cache: when it cannot be written the next attach
+    // chooses again, so a failure to keep it is not an error here.
+    let kept = state::keep_local_block(&location, block.network())
+        .map_err(|error| FfiError::internal(error.message))?;
+    Ok(LocalAddresses {
+        block,
+        seed: kept.seed,
+    })
+}
+
+/// The block the host configures: the running interface's when one is
+/// attached, so the routes and the resolver match what the stack answers;
+/// otherwise a choice made now.
+fn config_block(
+    node_handle: u64,
+    choose: impl FnOnce() -> Result<LocalAddresses, FfiError>,
+) -> Result<LocalBlock, FfiError> {
+    let attached = registry()
+        .packet_for(node_handle)
+        .and_then(|state| state.addresses());
+    match attached {
+        Some(addresses) => Ok(addresses.block),
+        None => choose().map(|addresses| addresses.block),
     }
-    Ok(LocalAddresses { block, seed })
 }
 
 /// The full names of the node's peers in a network map, as the pinned table
@@ -491,17 +516,23 @@ fn peer_names(map: &latchet_proto::netmap::Netmap) -> Vec<String> {
 }
 
 /// Builds the name records from the node's current view, pinning every peer
-/// name to its local address first.
-fn dns_records(node: &Node, block: LocalBlock, pinned: &Mutex<PinnedNames>) -> Records {
+/// name to its local address first and saving the table when it changed.
+fn dns_records(node: &Node, names: &Names) -> Records {
     let Some(map) = node.runtime_unstable().netmap() else {
         return Records::empty();
     };
-    let mut pinned = pinned
+    let mut pinned = names
+        .pinned
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let names = peer_names(&map);
-    pinned.sync(names.iter().map(String::as_str));
-    Records::from_block(&map, block, &pinned)
+    let peers = peer_names(&map);
+    pinned.sync(peers.iter().map(String::as_str));
+    if let Some(writer) = &names.writer {
+        if let Some(bytes) = pinned.take_unsaved() {
+            writer.save(bytes);
+        }
+    }
+    Records::from_block(&map, names.block, &pinned)
 }
 
 /// Where the interface sends a connection to one destination address.
@@ -521,6 +552,10 @@ struct Names {
     block: LocalBlock,
     mapping: Arc<MappingTable>,
     pinned: Arc<Mutex<PinnedNames>>,
+    /// Saves the pinned table after a change, when the node has a state
+    /// directory; dropped with the last copy, which leaves the latest table
+    /// on disk.
+    writer: Option<Arc<LocalNamesWriter>>,
 }
 
 impl Names {
@@ -661,7 +696,8 @@ fn start_interface(
     context: *mut c_void,
     inbound_queue: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), FfiError> {
-    let LocalAddresses { block, seed } = local_addresses(node)?;
+    let addresses = local_addresses(node)?;
+    let LocalAddresses { block, seed } = addresses;
     let mut config = StackConfig::for_block(block);
     config.mtu = MTU;
     let mut stack = Stack::new(config).map_err(|error| {
@@ -669,8 +705,13 @@ fn start_interface(
             "The packet stack rejected its configuration: {error}."
         ))
     })?;
-    let pinned = Arc::new(Mutex::new(PinnedNames::new(block, seed)));
-    stack.set_dns_records(dns_records(node, block, &pinned));
+    let location = node
+        .runtime_unstable()
+        .state_dir()
+        .map(StateLocation::directory)
+        .unwrap_or(StateLocation::Memory);
+    let saved = state::load_local_names(&location).map_err(|error| error.message);
+    let pinned = Arc::new(Mutex::new(PinnedNames::restore(block, seed, saved)));
     let mapping = stack.mapping().ok_or_else(|| {
         FfiError::internal("The packet stack did not create its name mapping table.")
     })?;
@@ -678,7 +719,10 @@ fn start_interface(
         block,
         mapping,
         pinned,
+        writer: LocalNamesWriter::start(&location).map(Arc::new),
     };
+    stack.set_dns_records(dns_records(node, &names));
+    state.set_addresses(addresses);
 
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
     let (updates, update_queue) = mpsc::channel(UPDATE_QUEUE);
@@ -832,6 +876,11 @@ fn config_routes(block: LocalBlock, targets: &[(Ipv4Addr, u8)]) -> Vec<String> {
 /// is reached through the proxy. The routed targets come from the node's
 /// current network map, so the host should call it again after the map changes.
 ///
+/// While an interface is attached the block is the one it runs on: the call
+/// does not choose again and writes nothing, even when the device moved to a
+/// network whose addresses overlap the block. The block changes only when the
+/// host detaches and attaches again.
+///
 /// The string is owned by the caller and must be released with
 /// `latchet_string_free`.
 ///
@@ -845,6 +894,7 @@ pub unsafe extern "C" fn latchet_packet_config_json(
     out_error: *mut *mut c_char,
 ) -> i32 {
     call(out_error, || {
+        let node_handle = node.raw();
         let node = node_of(node)?;
         let status = node.status();
         let suffix = status
@@ -852,7 +902,7 @@ pub unsafe extern "C" fn latchet_packet_config_json(
             .as_ref()
             .map(|network| network.suffix.clone())
             .unwrap_or_default();
-        let LocalAddresses { block, .. } = local_addresses(&node)?;
+        let block = config_block(node_handle, || local_addresses(&node))?;
         let routes = config_routes(
             block,
             &ipv4_route_targets(&node.runtime_unstable().routes()),
@@ -923,9 +973,7 @@ async fn watch_netmap(node: Arc<Node>, updates: mpsc::Sender<StackUpdate>, names
             // the latest names, and dropping this update is safe because the
             // next one replaces it.
             let _ = updates.try_send(StackUpdate::DnsRecords(Box::new(dns_records(
-                &node,
-                names.block,
-                &names.pinned,
+                &node, &names,
             ))));
         }
     }
@@ -1227,6 +1275,7 @@ mod tests {
             block,
             mapping: Arc::new(MappingTable::new(block.dynamic(), 8, 60_000)),
             pinned: Arc::new(Mutex::new(pinned)),
+            writer: None,
         }
     }
 
@@ -1310,6 +1359,45 @@ mod tests {
         assert_eq!(
             names.destination(mapped, 0).expect("mapped"),
             Destination::Mapped("http.corp.internal".to_owned())
+        );
+    }
+
+    /// While an interface is attached the configuration describes its block,
+    /// whatever a new choice would give now (a phone that moved to a carrier
+    /// network would choose another one); the choice is made only without an
+    /// interface, and again after detach.
+    #[test]
+    fn the_config_keeps_the_attached_block() {
+        let node_handle = u64::MAX - 3;
+        let candidates = LocalBlock::candidates();
+        let attached = LocalAddresses {
+            block: candidates[0],
+            seed: [1; 16],
+        };
+        let moved = LocalAddresses {
+            block: candidates[1],
+            seed: [1; 16],
+        };
+        assert_eq!(
+            config_block(node_handle, || Ok(moved)).expect("chosen"),
+            candidates[1]
+        );
+        let (inbound, _receiver) = mpsc::channel(1);
+        let state = Arc::new(PacketState::reserved(inbound, node_handle, None));
+        state.set_addresses(attached);
+        let identifier = registry().insert(Entry::Packet(Arc::clone(&state)));
+        for _ in 0..2 {
+            let block = config_block(node_handle, || -> Result<LocalAddresses, FfiError> {
+                panic!("an attached interface must not choose again")
+            })
+            .expect("attached");
+            assert_eq!(block, candidates[0]);
+        }
+        state.detach().expect("detach");
+        drop(registry().take_packet(identifier));
+        assert_eq!(
+            config_block(node_handle, || Ok(moved)).expect("chosen"),
+            candidates[1]
         );
     }
 }

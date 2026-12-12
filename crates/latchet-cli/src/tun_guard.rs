@@ -15,7 +15,6 @@ use tracing::{error, info, warn};
 
 use latchet_core::node::Node;
 use latchet_core::state::StateLocation;
-use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::netmap::Netmap;
 use latchet_tun::{choose, LocalBlock};
 
@@ -115,18 +114,15 @@ impl TunGuard {
             let reason = latchet_tun::block::conflict(passed, &host).unwrap_or_default();
             info!("Local addresses moved from {passed} to {block} because {reason}.");
         }
-        let seed = match saved.and_then(|saved| saved.local_addr_seed) {
-            Some(seed) => seed,
-            None => new_seed()?,
-        };
-        if let Some(location) = &location {
-            let unchanged = saved.is_some_and(|saved| {
-                saved.local_block == Some(block.network()) && saved.local_addr_seed == Some(seed)
-            });
-            if !unchanged {
-                remember(location, block, seed);
-            }
+        let kept = latchet_core::state::keep_local_block(
+            location.as_ref().unwrap_or(&StateLocation::Memory),
+            block.network(),
+        )
+        .map_err(StartError::Failed)?;
+        if let Some(error) = kept.not_kept {
+            warn!(error = %error.message, "the chosen local address block could not be saved; it may change after a restart");
         }
+        let seed = kept.seed;
         let mut checks = TunChecks {
             checked: facts.is_some(),
             ipv6_disabled: host_net::ipv6_disabled(None),
@@ -160,6 +156,15 @@ impl TunGuard {
     /// The seed that spreads peer names over the pinned range.
     pub fn seed(&self) -> [u8; 16] {
         self.seed
+    }
+
+    /// Where the pinned names are kept across restarts.
+    pub fn state_location(&self) -> StateLocation {
+        self.spec
+            .state_dir
+            .clone()
+            .map(StateLocation::directory)
+            .unwrap_or(StateLocation::Memory)
     }
 
     /// Records the pinned addresses in use, for the egress check.
@@ -386,38 +391,6 @@ fn takeover_for(block: LocalBlock, relays: Vec<Ipv4Addr>) -> Takeover {
         in_use: vec![block.self_addr()],
         mapping: vec![(String::from("local address block"), block.cidr())],
         relays,
-    }
-}
-
-/// A new random address seed.
-fn new_seed() -> Result<[u8; 16], StartError> {
-    use ring::rand::SecureRandom;
-    let mut seed = [0u8; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut seed)
-        .map_err(|_| {
-            StartError::Failed(ErrorObject::new(
-                ErrorCode::Internal,
-                "TUN mode could not get random bytes for its local addresses.",
-            ))
-        })?;
-    Ok(seed)
-}
-
-/// Keeps the chosen block and the seed in `node-config.json`, so a restart
-/// gives every name the same address.
-///
-/// The file is read again right before the write, so a setting the user
-/// changed in the meantime is kept. A failure only costs the addresses their
-/// stability across a restart, so it is logged and TUN mode starts anyway.
-fn remember(location: &StateLocation, block: LocalBlock, seed: [u8; 16]) {
-    let result = latchet_core::state::load_preferences(location).and_then(|mut preferences| {
-        preferences.local_block = Some(block.network());
-        preferences.local_addr_seed = Some(seed);
-        latchet_core::state::save_preferences(location, &preferences)
-    });
-    if let Err(error) = result {
-        warn!(error = %error.message, "the chosen local address block could not be saved; it may change after a restart");
     }
 }
 

@@ -66,7 +66,14 @@ block. `routes` is that one /16 followed by the network's routed targets; a
 peer adds no route, and a catch-all target is never listed. A connection to an
 address inside the block that the resolver did not hand out is refused. Call
 the function again after the network map changes, because the routed targets
-come from the map.
+come from the map. While an interface is attached, the block is the one the
+attached interface runs on: the call does not choose again, even after the
+device switches networks. To move to another block, detach and attach again,
+then configure the interface from a fresh call.
+
+Each peer name keeps its address across restarts when the node has a state
+directory: the library keeps a random seed in `node-config.json` and the
+address of every name in `local-names.txt`.
 
 ## Base symbols
 
