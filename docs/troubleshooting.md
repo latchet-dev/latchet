@@ -142,8 +142,9 @@ Connections require both an allow rule and a published port on the target node.
 Run `latchet doctor --connect PEER:PORT` and check:
 
 * **`policy`**: rules active on this node.
-* **`services`** and **`connect:PEER:PORT`**: separates `policy_denied` (no
-  allow rule) from `port_not_published` (target has not published the port).
+* **`connect:PEER:PORT`**: separates `policy_denied` (no allow rule) from
+  `port_not_published` (target has not published the port). **`services`** counts
+  the ports the policy denies and fails only for the other errors.
 * On the control host, run
   `latchet-server --data DIR admin policy explain SRC DST tcp:PORT` (or check
   the dashboard policy rules).
@@ -1049,8 +1050,10 @@ checks that each peer really publishes the ports its map entry advertises.
 **How to confirm.** Run `latchet doctor --json`; the message names the failing
 peer and port and carries the code from the dial.
 
-**What to do.** Follow the code: `policy_denied` means the policy, and
-`port_not_published` means the peer stopped publishing the port.
+**What to do.** Follow the code: `port_not_published` means the peer stopped
+publishing the port. A port the policy does not allow this node to reach is not an
+error: the message counts it as denied by default, and `latchet doctor --connect
+NODE:PORT` still reports it as `policy_denied` when you ask for it.
 
 ### `service_unavailable`
 
