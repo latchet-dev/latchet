@@ -70,6 +70,9 @@ pub struct HostFacts {
     /// interface, which includes the replies a Latchet device receives, so no
     /// block inside that range is chosen next to it.
     pub tailscale: Option<String>,
+    /// The fake-ip address the system resolver gave for a public name, when
+    /// the DNS server hands those out.
+    pub fake_ip: Option<Ipv4Addr>,
 }
 
 /// What TUN mode takes over, as far as the conflict check is concerned.
@@ -388,6 +391,7 @@ pub fn block_facts(
         }
         out.reserved.push(HostAddress { address, owner });
     }
+    out.fake_ip = facts.fake_ip;
     out.route_targets = route_targets
         .iter()
         .filter(|(_, prefix)| *prefix != 0)
