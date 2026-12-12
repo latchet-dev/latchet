@@ -711,6 +711,21 @@ fn run_checked(runner: &dyn CommandRunner, program: &str, args: &[String]) -> io
         output.stderr.trim()
     )))
 }
+/// Most claims [HostsBlock::claims] reports.
+pub const MAX_CLAIMS: usize = 64;
+
+/// A hosts line of another program that gives one of our names to a
+/// different address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostsClaim {
+    /// The line number in the file, counted from 1.
+    pub line: usize,
+    /// The name, in lower case.
+    pub name: String,
+    /// The address the line gives it.
+    pub address: IpAddr,
+}
+
 /// The managed block of overlay host names in a hosts file.
 ///
 /// The block is the only part of the file this type touches: every unrelated
@@ -748,6 +763,54 @@ impl HostsBlock {
         let current = self.read()?;
         let next = render(&current, None);
         self.rewrite(&current, &next)
+    }
+
+    /// The lines outside the block that give a name of `entries` to another
+    /// address, with their line numbers.
+    ///
+    /// The hosts file answers with the first line that has a name, and the
+    /// block is the last thing in it, so such a line wins over ours. It is
+    /// never changed; this only lets the user be told where it is. At most
+    /// [MAX_CLAIMS] are returned.
+    pub fn claims(&self, entries: &[(IpAddr, String)]) -> io::Result<Vec<HostsClaim>> {
+        let mut ours: std::collections::HashMap<&str, Vec<IpAddr>> =
+            std::collections::HashMap::new();
+        for (address, name) in entries {
+            ours.entry(name.as_str()).or_default().push(*address);
+        }
+        let mut found = Vec::new();
+        let mut inside = false;
+        for (index, line) in self.read()?.lines().enumerate() {
+            let trimmed = line.trim();
+            if inside {
+                inside = trimmed != HOSTS_END;
+                continue;
+            }
+            if trimmed == HOSTS_BEGIN {
+                inside = true;
+                continue;
+            }
+            let text = trimmed.split('#').next().unwrap_or("");
+            let mut fields = text.split_whitespace();
+            let Some(address) = fields.next().and_then(|field| field.parse::<IpAddr>().ok()) else {
+                continue;
+            };
+            for name in fields {
+                let name = name.to_ascii_lowercase();
+                if ours
+                    .get(name.as_str())
+                    .is_some_and(|addresses| !addresses.contains(&address))
+                    && found.len() < MAX_CLAIMS
+                {
+                    found.push(HostsClaim {
+                        line: index + 1,
+                        name,
+                        address,
+                    });
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn read(&self) -> io::Result<String> {
@@ -893,6 +956,8 @@ pub(crate) fn valid_host_name(name: &str) -> bool {
 pub struct ResolvBlock {
     path: PathBuf,
     backup: PathBuf,
+    /// Why the file was not changed, when it could not or should not be.
+    blocked: Mutex<Option<String>>,
 }
 
 impl ResolvBlock {
@@ -900,7 +965,11 @@ impl ResolvBlock {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let backup = PathBuf::from(format!("{}.latchet.bak", path.display()));
-        Self { path, backup }
+        Self {
+            path,
+            backup,
+            blocked: Mutex::new(None),
+        }
     }
 
     /// The file the block lives in.
@@ -914,7 +983,50 @@ impl ResolvBlock {
     }
 
     /// Rewrites the managed block and reports whether the file changed.
+    ///
+    /// A file that is a link to another program's file, or that cannot be
+    /// written, is left as it is: the names are then carried by the hosts
+    /// file, and [ResolvBlock::conflict] says why the file was not used.
     pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
+        let reason = managed_elsewhere(&self.path)
+            .map(|target| format!("it is a link to {target}, which another program manages"));
+        let result = match reason {
+            Some(reason) => Err(io::Error::other(reason)),
+            None => self.write_block(resolver, domains),
+        };
+        let mut blocked = self
+            .blocked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match result {
+            Ok(changed) => {
+                *blocked = None;
+                Ok(changed)
+            }
+            Err(error) => {
+                *blocked = Some(plain_reason(&error));
+                Ok(false)
+            }
+        }
+    }
+
+    /// Why the last write left the file alone, as a conflict to tell the user.
+    pub fn conflict(&self) -> Option<crate::sys::resolver::ResolverConflict> {
+        let reason = self
+            .blocked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        Some(crate::sys::resolver::ResolverConflict {
+            place: format!("{} ({reason})", self.path.display()),
+            did: String::from(
+                "Latchet did not change the file and uses the hosts file for the names.",
+            ),
+            todo: String::from("Let Latchet write the file, or start without --dns=resolv-conf."),
+        })
+    }
+
+    fn write_block(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
         let suffixes = &domains.search;
         let original = self.original()?;
         let original = String::from_utf8_lossy(&original);
@@ -1041,6 +1153,19 @@ impl Resolver {
         }
     }
 
+    /// What of other programs the connection found covering the network's
+    /// domains and left alone. Reading it may run a command, so it is asked
+    /// for only when a name does not resolve.
+    pub fn conflicts(&self, domains: &Domains) -> Vec<crate::sys::resolver::ResolverConflict> {
+        match self {
+            Resolver::Managed(block) => block.conflict().into_iter().collect(),
+            Resolver::Resolved(link) => link.conflicts(domains),
+            Resolver::Directory(files) => files.conflicts(domains),
+            Resolver::Nrpt(rules) => rules.conflicts(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Restores the resolver configuration this process found.
     pub fn remove(&self) -> io::Result<()> {
         match self {
@@ -1053,6 +1178,34 @@ impl Resolver {
             Resolver::Nrpt(rules) => rules.revert(),
         }
     }
+}
+
+/// The error text without the operating system's code, which only the
+/// developers read.
+pub(crate) fn plain_reason(error: &io::Error) -> String {
+    let text = error.to_string();
+    match text.find(" (os error") {
+        Some(end) => text[..end].to_owned(),
+        None => text,
+    }
+}
+
+/// Where `path` really is, when it is a link into a place only another
+/// program writes: the runtime directories of the system's resolvers.
+///
+/// A link into an ordinary file stays a link and is written through, so the
+/// machine keeps what it had after the restore.
+fn managed_elsewhere(path: &Path) -> Option<String> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return None;
+    }
+    let target = std::fs::canonicalize(path)
+        .or_else(|_| std::fs::read_link(path))
+        .ok()?;
+    ["/run/", "/var/run/", "/usr/lib/systemd/", "/lib/systemd/"]
+        .iter()
+        .any(|prefix| target.starts_with(prefix))
+        .then(|| target.display().to_string())
 }
 
 fn read_file_or_empty(path: &Path) -> io::Result<Vec<u8>> {
@@ -2438,6 +2591,89 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn resolver_domains() -> Domains {
+        Domains {
+            search: vec![String::from("latchet.internal")],
+            route: vec![String::from("latchet.internal")],
+        }
+    }
+
+    /// A resolver file that cannot be written, or that is a link into
+    /// another program's runtime directory, is left alone: no error, nothing
+    /// written, and the reason is kept for the user.
+    #[test]
+    fn a_resolver_file_that_cannot_be_used_is_left_alone_and_explained() {
+        let dir = temp_dir();
+        // A path below a regular file can be neither read nor written.
+        let file = dir.join("plain");
+        std::fs::write(&file, "x").expect("file");
+        let blocked = ResolvBlock::new(file.join("resolv.conf"));
+        assert!(!blocked
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("not an error"));
+        let conflict = blocked.conflict().expect("a conflict");
+        assert!(conflict.place.contains("resolv.conf"), "{conflict:?}");
+        assert!(!conflict.place.contains("os error"), "{conflict:?}");
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("resolv.conf");
+            std::os::unix::fs::symlink("/run/latchet-test-managed/stub-resolv.conf", &link)
+                .expect("symlink");
+            let managed = ResolvBlock::new(&link);
+            assert!(!managed
+                .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+                .expect("not an error"));
+            let conflict = managed.conflict().expect("a conflict");
+            assert!(
+                conflict.place.contains("/run/latchet-test-managed"),
+                "{conflict:?}"
+            );
+            assert!(!dir.join("resolv.conf.latchet.bak").exists());
+        }
+
+        // A normal file is used and leaves no conflict behind.
+        let plain = dir.join("normal.conf");
+        std::fs::write(&plain, "nameserver 10.0.0.1\n").expect("file");
+        let used = ResolvBlock::new(&plain);
+        assert!(used
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write"));
+        assert!(used.conflict().is_none());
+        used.remove().expect("remove");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only lines outside the block that give one of our names another
+    /// address are claims, with their numbers.
+    #[test]
+    fn hosts_claims_name_the_foreign_lines_outside_the_block() {
+        let path = temp_dir().join("hosts");
+        std::fs::write(
+            &path,
+            "127.0.0.1 localhost\n10.9.9.9 db other # note\n10.9.9.8 DB.latchet.internal\n10.1.1.1 unrelated\n",
+        )
+        .expect("hosts");
+        let hosts = HostsBlock::new(&path);
+        let ours = vec![
+            entry([100, 127, 4, 4], "db"),
+            entry([100, 127, 4, 4], "db.latchet.internal"),
+            entry([100, 127, 4, 5], "same"),
+        ];
+        hosts.write(&ours).expect("write");
+        let claims = hosts.claims(&ours).expect("claims");
+        let found: Vec<(usize, &str)> = claims
+            .iter()
+            .map(|claim| (claim.line, claim.name.as_str()))
+            .collect();
+        assert_eq!(found, vec![(2, "db"), (3, "db.latchet.internal")]);
+        // Our own block is never a claim against itself.
+        assert!(claims
+            .iter()
+            .all(|claim| claim.address != IpAddr::from([100, 127, 4, 4])));
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
     #[test]
     fn route_plan_masks_the_network_address() {
         let plan = RoutePlan::new(Ipv4Addr::new(100, 64, 0, 5), 10, "latchet0").expect("plan");
@@ -3321,6 +3557,7 @@ mod tests {
                     block: Some(test_block()),
                     hosts: vec![(IpAddr::V4(LOCAL_APP), String::from("self.latchet.internal"))],
                     domains: Domains::default(),
+                    ..Default::default()
                 })
                 .expect("hosts block");
             let hosts = std::fs::read_to_string(&hosts_path).expect("hosts file");
@@ -3440,6 +3677,7 @@ options edns0
                     search: vec![String::from("latchet.internal")],
                     route: vec![String::from("latchet.internal")],
                 },
+                ..Default::default()
             })
             .expect("dns update");
         assert_eq!(
