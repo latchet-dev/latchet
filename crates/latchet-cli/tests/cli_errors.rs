@@ -405,4 +405,8 @@ fn up_names_a_state_directory_path_that_is_too_long_for_a_socket() {
     assert_ne!(code, 0);
     let text = format!("{stdout}{stderr}");
     assert!(text.contains("too long"), "unexpected output: {text}");
+    assert!(
+        text.contains("invalid_argument"),
+        "a path the user chose is an argument error: {text}"
+    );
 }
