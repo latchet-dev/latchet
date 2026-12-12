@@ -645,7 +645,7 @@ fi
 step='debian-default-has-no-tun'
 # The default install is userspace: the machine gets no network device.
 not lab_check systemd ip link show latchet0
-not lab_compose exec -T systemd grep -Fq -e '--tun' -e 'net/tun' /etc/systemd/system/latchet.service.d/installer.conf
+not lab_compose exec -T systemd grep -Fq -e '--tun' -e 'net/tun' -e '/etc/hosts' /etc/systemd/system/latchet.service.d/installer.conf
 
 step='debian-tun'
 # --tun: the system service gets the device, DNS and the two things the sandbox
@@ -684,8 +684,23 @@ check_tun_install() {
     [ "$ok" = true ]
 }
 
+# The managed block reached the real /etc/hosts through the unit's sandbox,
+# with the peer's name in it.
+check_hosts_block() {
+    local ok=false
+    for _ in $(seq 1 30); do
+        if lab_compose exec -T systemd grep -Fq 'managed host names below' /etc/hosts &&
+            lab_compose exec -T systemd grep -Fq "tun-peer.$suffix" /etc/hosts; then
+            ok=true
+            break
+        fi
+        sleep 1
+    done
+    [ "$ok" = true ]
+}
+
 # First without systemd-resolved: the node names go into /etc/hosts, so the
-# installer must let the unit write there.
+# installer must let the unit write that file, and no other file under /etc.
 # The daemon looks for systemd-resolved's runtime directory, so remove it too.
 lab_compose exec -T systemd sh -c 'systemctl mask --now systemd-resolved >/dev/null 2>&1 || true; rm -rf /run/systemd/resolve'
 output=$(printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" --tun 2>&1)
@@ -694,16 +709,20 @@ check_block "$output" 'Reach other nodes by name, for example:' 'ping NAME'
 check_block "$output" 'Publish a port so others can reach it:' 'latchet expose add PORT'
 record 'Debian with systemd, --tun' "$output"
 not grep -Fq 'latchet forward' <<<"$output"
-lab_compose exec -T systemd grep -Fxq 'ReadWritePaths=/etc' "$tun_unit"
+lab_compose exec -T systemd grep -Fxq 'ReadWritePaths=-/etc/hosts' "$tun_unit"
+not lab_compose exec -T systemd grep -Fxq 'ReadWritePaths=/etc' "$tun_unit"
 check_tun_install
+check_hosts_block
 
-# Then with systemd-resolved: the unit stays read-only under /etc and the
-# daemon uses resolvectl.
+# Then with systemd-resolved: the same, the daemon still names its peers in the
+# hosts file and uses resolvectl.
 lab_compose exec -T systemd systemctl unmask systemd-resolved
 lab_systemd_resolved_up
 printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" --tun >/dev/null
-not lab_compose exec -T systemd grep -Fq 'ReadWritePaths=' "$tun_unit"
+lab_compose exec -T systemd grep -Fxq 'ReadWritePaths=-/etc/hosts' "$tun_unit"
+not lab_compose exec -T systemd grep -Fxq 'ReadWritePaths=/etc' "$tun_unit"
 check_tun_install
+check_hosts_block
 lab_compose exec -T systemd grep -Fq '"tun":true' /var/lib/latchet/node-config.json
 
 step='debian-tun-stays-on-upgrade'
