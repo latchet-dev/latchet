@@ -90,7 +90,7 @@ cleanup() {
     lab_compose exec -T router_d ip route del "$PUBLIC_IP/32" >/dev/null 2>&1 || true
     docker rm -f "$PUBLIC_HOST" >/dev/null 2>&1 || true
     lab_result "$SCENARIO" "$ok" "$detail"
-    [ "$ok" = true ]
+    [ "$ok" = true ] || exit 1
 }
 trap 'cleanup' EXIT
 

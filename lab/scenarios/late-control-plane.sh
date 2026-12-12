@@ -48,7 +48,7 @@ cleanup() {
     a sh -c "pkill -9 -f '[l]atchet up --name lcp-' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     b sh -c "pkill -9 -f '[l]atchet up --name lcp-' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     lab_result "$SCENARIO" "$ok" "$detail"
-    [ "$ok" = true ]
+    [ "$ok" = true ] || exit 1
 }
 trap 'cleanup' EXIT
 

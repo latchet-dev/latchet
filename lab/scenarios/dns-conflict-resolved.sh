@@ -15,8 +15,8 @@
 #                 when asked of systemd-resolved itself
 #   tcp           TCP to b.<suffix> reaches node_b
 #   other-kept    while the daemon runs, ctrl0 still has its address and domain
-#   restore       after `latchet down` ctrl0 is as it was, and the daemon's
-#                 link and block are gone
+#   restore       after `latchet down` ctrl0 and /etc/hosts are as they were,
+#                 and the daemon's link and block are gone
 #
 # Usage: lab/scenarios/dns-conflict-resolved.sh
 set -uo pipefail
@@ -63,6 +63,8 @@ if ! printf '%s' "$other_before" | grep -q "$BLACKHOLE" || ! printf '%s' "$other
     exit 1
 fi
 
+hosts_before="$(on_systemd cat /etc/hosts | tr -d '\r')"
+
 # shellcheck disable=SC2034 # read by tl_up in tun-lib.sh
 TL_ENV="RUST_LOG=warn"
 if ! tl_up systemd a "$STATE_A" --tun --dns; then
@@ -99,8 +101,9 @@ tl_down systemd "$STATE_A"
 other_after="$(link_state)"
 gone=true
 on_systemd ip -o link show latchet0 >/dev/null 2>&1 && gone=false
-if [ "$other_after" = "$other_before" ] && [ "$gone" = true ]; then
+hosts_after="$(on_systemd cat /etc/hosts | tr -d '\r')"
+if [ "$other_after" = "$other_before" ] && [ "$gone" = true ] && [ "$hosts_after" = "$hosts_before" ]; then
     pass_step "restore"
 else
-    fail_step "restore" "ctrl0 after: $other_after; device gone: $gone"
+    fail_step "restore" "ctrl0 after: $other_after; device gone: $gone; hosts restored: $([ "$hosts_after" = "$hosts_before" ] && echo yes || echo no)"
 fi

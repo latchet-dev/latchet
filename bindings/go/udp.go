@@ -203,8 +203,8 @@ type UDPSocket struct {
 
 // DialUDP opens a UDP association to a port another member published.
 //
-// The target may be a member name, a name with the network suffix, a node id or
-// an IPv6 address. A port the destination does not publish is reported with
+// The target may be a member name, a name with the network suffix or a node id.
+// A port the destination does not publish is reported with
 // the port_not_published code. The context bounds the call that opens the
 // association; the association itself is not tied to it.
 func (n *Node) DialUDP(ctx context.Context, target string, port uint16) (*UDPSocket, error) {
@@ -215,7 +215,7 @@ func (n *Node) DialUDP(ctx context.Context, target string, port uint16) (*UDPSoc
 		return nil, err
 	}
 	if target == "" {
-		return nil, invalidArgument("The target must not be empty.", "Pass a member name, a suffixed name, a node id or an IPv6 address.")
+		return nil, invalidArgument("The target must not be empty.", "Pass a member name, a suffixed name or a node id.")
 	}
 	if port == 0 {
 		return nil, invalidArgument("Port 0 is not a valid destination port.", "Pass a port between 1 and 65535.")

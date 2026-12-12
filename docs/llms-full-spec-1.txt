@@ -1114,7 +1114,7 @@ MUST NOT be applied (section 6).
 | `via` | Router NodeId (MUST appear in `peers[]`) |
 | `src` | Authorized source NodeIds (sorted ascending, unique) |
 | `targets` | Canonical sorted unique targets: IPv4 addresses (byte order), then IPv4 CIDRs `(network, prefix)`, then host names or `*.` patterns (lowercase byte order) |
-| `ports` | Canonical port specifications (section 3, plus optional `icmp` with `icmp-via`) |
+| `ports` | Canonical port specifications (section 3, plus optional `icmp`) |
 
 Approved routes keep source and router nodes visible in each other's `peers[]`
 even when both `allow_in` and `allow_out` are empty.

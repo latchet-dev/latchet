@@ -16,13 +16,12 @@ device by itself. IPv6 uses the network's own derived `/48`.
 Routes for approved route targets are separate system routes. On Linux and Windows
 every route Latchet adds has metric 1024, so a route the host already has for
 exactly the same destination keeps priority; macOS routes have no metric, so
-there the check below is what keeps it. On Linux and macOS, Latchet does not
+there the check below is what keeps it. On every platform Latchet does not
 add a route that would change the path of something the host already uses: a
 route target that overlaps a local network or route, or any route that holds
 the default gateway, a name server, the control server or a relay.
 `latchet status` and
-`latchet doctor` list these as skipped. Windows does not run this check, and
-`latchet doctor` says so.
+`latchet doctor` list these as skipped.
 
 ### Windows
 
@@ -196,9 +195,10 @@ dig @100.127.255.53 db.<suffix> +short
 
 Use the `tun.dns_address` shown by `latchet status --json` in place of
 `100.127.255.53`. A hosts line that someone else wrote is never changed: the daemon
-reports it in `latchet doctor` with the file and the line number. Several nodes on
-one machine each manage their own marked block in the hosts file and their own
-resolver entry.
+reports it in `latchet doctor` with the file and the line number. On Linux and macOS,
+several nodes on one machine each manage their own marked block in the hosts file
+and their own resolver entry. Windows runs one TUN node per machine; a second one
+exits before it changes anything.
 
 If the daemon cannot write the DNS configuration, TUN mode keeps running and
 `latchet doctor` says what to do.
@@ -230,8 +230,9 @@ each naming the answerer as its only name server, and deletes the files on exit.
 The network suffix's file also lists the suffix as a search domain, so a bare
 node name such as `db` resolves to `db.<suffix>`, as it does on Linux.
 Every other name keeps using your normal resolver. The files start with a
-`# latchet:` line; a file without it belongs to another program and is left
-alone, and files a killed daemon left behind are removed at the next start.
+`# latchet[<id>]:` line, where `<id>` tells the node apart from other nodes on
+the machine; a file without it belongs to another program and is left alone, and files a
+killed daemon left behind are removed at the next start.
 Check with `scutil --dns` or `dscacheutil -q host -a name <node>`.
 
 Browsers configured to use their own DNS-over-HTTPS server bypass the system
@@ -245,7 +246,7 @@ and sets the network suffix as the DNS suffix of the TUN adapter, so Windows
 completes a bare node name such as `db` to `db.<suffix>`. Every other name
 keeps using your normal resolver. The adapter does not register its address in
 DNS. On exit the daemon removes the rule; the suffix goes with the adapter. The
-rule's comment starts with `latchet:`, and a rule a killed daemon left behind
+rule's comment starts with `latchet[<id>]:`, and a rule a killed daemon left behind
 is removed at the next TUN start. Check with `Get-DnsClientNrptRule` or
 `Resolve-DnsName <node>`. A rule set by Group Policy takes precedence over local
 rules; on such a machine the managed hosts block still names the nodes.

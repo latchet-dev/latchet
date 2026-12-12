@@ -71,15 +71,26 @@ pub fn url_for_code(code: ErrorCode) -> String {
     page_url(anchor)
 }
 
-/// The section for a failed doctor check: the error code's section when the
-/// check names one, else the check's own section when it has one.
+/// Checks whose own section explains the failure better than the error code
+/// they carry, which is often a generic one such as `invalid_argument`.
+fn has_specific_section(base: &str) -> bool {
+    base.starts_with("tun-") || base == "local-proxy" || base == "proxy-app"
+}
+
+/// The section for a doctor check that did not pass: the check's own section
+/// when it has one that is more specific than its code, else the error code's
+/// section, else the check's own section when it has one.
 pub fn url_for_check(name: &str, code: Option<&str>) -> Option<String> {
+    // Names such as `connect:host:80` carry their target after the first colon.
+    let base = name.split(':').next().unwrap_or(name);
+    let own = DOCTOR_SECTIONS.contains(&base).then(|| page_url(base));
+    if has_specific_section(base) && own.is_some() {
+        return own;
+    }
     if let Some(code) = code.and_then(ErrorCode::parse) {
         return Some(url_for_code(code));
     }
-    // Names such as `connect:host:80` carry their target after the first colon.
-    let base = name.split(':').next().unwrap_or(name);
-    DOCTOR_SECTIONS.contains(&base).then(|| page_url(base))
+    own
 }
 
 #[cfg(test)]
@@ -120,5 +131,23 @@ mod tests {
             Some(format!("{}/troubleshooting#connect", docs_base()))
         );
         assert_eq!(url_for_check("router-icmp", None), None);
+    }
+
+    #[test]
+    fn a_tun_check_links_to_its_own_section_even_with_a_generic_code() {
+        for name in [
+            "tun-access",
+            "tun-block",
+            "tun-addr",
+            "tun-egress",
+            "tun-names",
+            "tun-ipv6",
+        ] {
+            assert_eq!(
+                url_for_check(name, Some("invalid_argument")),
+                Some(format!("{}/troubleshooting#{name}", docs_base())),
+                "{name}"
+            );
+        }
     }
 }

@@ -228,7 +228,7 @@ pub trait RewriteHost: Send + Sync + 'static {
     }
 
     /// Returns the Latchet path to the exit router covering `destination` when
-    /// a route explicitly allows `icmp` and the router supports `icmp-via`.
+    /// a route explicitly allows `icmp`.
     fn routed_icmp_path(&self, _destination: Ipv4Addr) -> Option<RoutedIcmpPath> {
         None
     }

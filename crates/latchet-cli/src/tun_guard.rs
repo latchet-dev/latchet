@@ -216,16 +216,11 @@ impl TunGuard {
             .map(|facts| block_facts(facts, "", &relays, &targets))
             .unwrap_or_default();
         let Chosen { block, seed, moved } = choose_and_keep(location.as_ref(), &host, given_up)?;
-        let mut checks = TunChecks {
+        let checks = TunChecks {
             checked: facts.is_some(),
             ipv6_disabled: host_net::ipv6_disabled(None),
             ..TunChecks::default()
         };
-        if let Some(facts) = &facts {
-            let takeover = takeover_for(block, relays);
-            let (_, hints) = check_takeover(&takeover, facts, "", own_resolver(&spec, block));
-            checks.hints = hints;
-        }
         let device = spec.device.clone();
         let (lost, _) = watch::channel(None);
         let (lost6, _) = watch::channel(None);
@@ -555,7 +550,7 @@ fn round(inputs: &RoundInputs) -> Round {
     .ok();
     let conflicts = facts
         .as_ref()
-        .map(|facts| check_takeover(&inputs.takeover, facts, &inputs.device, inputs.resolver).0)
+        .map(|facts| check_takeover(&inputs.takeover, facts, &inputs.device, inputs.resolver))
         .unwrap_or_default();
     let taken = facts.as_ref().and_then(|facts| {
         let host = block_facts(facts, &inputs.device, &inputs.relays, &inputs.targets);
@@ -645,7 +640,6 @@ pub fn route_targets(map: &Netmap) -> Vec<(Ipv4Addr, u8)> {
 
 fn takeover_for(block: LocalBlock, relays: Vec<Ipv4Addr>) -> Takeover {
     Takeover {
-        in_use: vec![block.self_addr()],
         mapping: vec![(String::from("local address block"), block.cidr())],
         relays,
     }
@@ -715,9 +709,6 @@ pub fn preflight_report(
                     "TUN mode would use the local addresses {block}, because {reason}."
                 ));
             }
-            let (_, hints) =
-                check_takeover(&takeover_for(block, relays.clone()), &facts, device, None);
-            checks.hints.extend(hints);
         }
         Err(blocked) => {
             checks.conflicts = blocked

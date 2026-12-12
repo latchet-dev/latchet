@@ -78,7 +78,7 @@ cleanup() {
     docker rm -f "$PUB_R1" "$PUB_R2" "$PUB_DST" "$NOICMP_EXIT" >/dev/null 2>&1 || true
     docker network rm "$NET_HOP1" "$NET_HOP2" >/dev/null 2>&1 || true
     lab_result "$SCENARIO" "$ok" "$detail"
-    [ "$ok" = true ]
+    [ "$ok" = true ] || exit 1
 }
 trap 'cleanup' EXIT
 

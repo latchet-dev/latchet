@@ -328,13 +328,12 @@ device by itself. IPv6 uses the network's own derived `/48`.
 Routes for approved route targets are separate system routes. On Linux and Windows
 every route Latchet adds has metric 1024, so a route the host already has for
 exactly the same destination keeps priority; macOS routes have no metric, so
-there the check below is what keeps it. On Linux and macOS, Latchet does not
+there the check below is what keeps it. On every platform Latchet does not
 add a route that would change the path of something the host already uses: a
 route target that overlaps a local network or route, or any route that holds
 the default gateway, a name server, the control server or a relay.
 `latchet status` and
-`latchet doctor` list these as skipped. Windows does not run this check, and
-`latchet doctor` says so.
+`latchet doctor` list these as skipped.
 
 ### Windows
 
@@ -508,9 +507,10 @@ dig @100.127.255.53 db.<suffix> +short
 
 Use the `tun.dns_address` shown by `latchet status --json` in place of
 `100.127.255.53`. A hosts line that someone else wrote is never changed: the daemon
-reports it in `latchet doctor` with the file and the line number. Several nodes on
-one machine each manage their own marked block in the hosts file and their own
-resolver entry.
+reports it in `latchet doctor` with the file and the line number. On Linux and macOS,
+several nodes on one machine each manage their own marked block in the hosts file
+and their own resolver entry. Windows runs one TUN node per machine; a second one
+exits before it changes anything.
 
 If the daemon cannot write the DNS configuration, TUN mode keeps running and
 `latchet doctor` says what to do.
@@ -542,8 +542,9 @@ each naming the answerer as its only name server, and deletes the files on exit.
 The network suffix's file also lists the suffix as a search domain, so a bare
 node name such as `db` resolves to `db.<suffix>`, as it does on Linux.
 Every other name keeps using your normal resolver. The files start with a
-`# latchet:` line; a file without it belongs to another program and is left
-alone, and files a killed daemon left behind are removed at the next start.
+`# latchet[<id>]:` line, where `<id>` tells the node apart from other nodes on
+the machine; a file without it belongs to another program and is left alone, and files a
+killed daemon left behind are removed at the next start.
 Check with `scutil --dns` or `dscacheutil -q host -a name <node>`.
 
 Browsers configured to use their own DNS-over-HTTPS server bypass the system
@@ -557,7 +558,7 @@ and sets the network suffix as the DNS suffix of the TUN adapter, so Windows
 completes a bare node name such as `db` to `db.<suffix>`. Every other name
 keeps using your normal resolver. The adapter does not register its address in
 DNS. On exit the daemon removes the rule; the suffix goes with the adapter. The
-rule's comment starts with `latchet:`, and a rule a killed daemon left behind
+rule's comment starts with `latchet[<id>]:`, and a rule a killed daemon left behind
 is removed at the next TUN start. Check with `Get-DnsClientNrptRule` or
 `Resolve-DnsName <node>`. A rule set by Group Policy takes precedence over local
 rules; on such a machine the managed hosts block still names the nodes.
@@ -822,8 +823,9 @@ Connections require both an allow rule and a published port on the target node.
 Run `latchet doctor --connect PEER:PORT` and check:
 
 * **`policy`**: rules active on this node.
-* **`services`** and **`connect:PEER:PORT`**: separates `policy_denied` (no
-  allow rule) from `port_not_published` (target has not published the port).
+* **`connect:PEER:PORT`**: separates `policy_denied` (no allow rule) from
+  `port_not_published` (target has not published the port). **`services`** counts
+  the ports the policy denies and fails only for the other errors.
 * On the control host, run
   `latchet-server --data DIR admin policy explain SRC DST tcp:PORT` (or check
   the dashboard policy rules).
@@ -1732,8 +1734,10 @@ checks that each peer really publishes the ports its map entry advertises.
 **How to confirm.** Run `latchet doctor --json`; the message names the failing
 peer and port and carries the code from the dial.
 
-**What to do.** Follow the code: `policy_denied` means the policy, and
-`port_not_published` means the peer stopped publishing the port.
+**What to do.** Follow the code: `port_not_published` means the peer stopped
+publishing the port. A port the policy does not allow this node to reach is not an
+error: the message counts it as denied by default, and `latchet doctor --connect
+NODE:PORT` still reports it as `policy_denied` when you ask for it.
 
 ### `service_unavailable`
 
@@ -1743,8 +1747,7 @@ its network map entry carries the service as unavailable.
 
 **How to confirm.** Run `latchet doctor --json --connect NODE:PORT`; the check reports
 `service_unavailable` when the destination's published port has no working
-local listener. `latchet peers --json` shows the peer's `services` entry with
-`available: false`.
+local listener.
 
 **What to do.** Start the local service on the destination node (or point the
 published port at the right process), wait one probe interval (10 seconds) and
@@ -1805,15 +1808,15 @@ address block and moved to the next free one.
 
 **How to confirm.** The message names both blocks and what held the first one, for
 example "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because ...". The
-check is a `pass`: nothing is broken.
+check is `ok`: nothing is broken.
 
 **What to do.** Nothing. Applications that cached an old address can fail to
-connect for up to 60 seconds and then recover. To get the first block back, stop the
-program that holds it and restart the daemon; see [tun-addr](troubleshooting.md#tun-addr).
+connect for up to 60 seconds and then recover. The node keeps the block it moved
+to, also after the other program stops; see [tun-addr](troubleshooting.md#tun-addr).
 
 ### tun-addr
 
-**When it appears.** On Linux and macOS hosts, every run. It compares the local
+**When it appears.** Every run. It compares the local
 address blocks TUN mode can use with the interfaces and routes of this host, and
 checks that at least one of them is free of the control plane, a relay, the
 default gateway, a system name server and any other software's addresses.
@@ -1821,15 +1824,16 @@ default gateway, a system name server and any other software's addresses.
 **How to confirm.** Run `latchet doctor --json`. Without `--tun` a `warn` means
 the node would fall back to the local proxy because every block is taken. With
 `--tun` running, a `fail` means the block in use now overlaps an address on this
-host. A note about `100.100.0.0/16` is only a reminder: some cloud providers keep
-their metadata service and internal DNS there.
+host.
 
 **What to do.** Nothing in the usual case: when Tailscale, a proxy app's fake-ip
 range, Docker or a VPN holds a block, Latchet takes the next one by itself and
 `latchet doctor` reports the move in a `tun-block` line ("Local addresses moved
 from 100.127.0.0/16 to 198.19.0.0/16 because ..."). Applications that cached an
-old address can fail to connect for up to 60 seconds and then recover. When all four are taken, the node uses the local proxy
-(see [TUN is off](troubleshooting.md#tun-is-off-and-the-node-uses-the-local-proxy)); stop the program that holds a block, or keep using the proxy.
+old address can fail to connect for up to 60 seconds and then recover. The node
+keeps the block it moved to. When all four are taken, the node uses the local proxy
+(see [TUN is off](troubleshooting.md#tun-is-off-and-the-node-uses-the-local-proxy)); stop the program
+that holds a block and start TUN mode again, or keep using the proxy.
 
 ### tun-routes
 
@@ -1863,7 +1867,7 @@ update or restart the daemon.
 
 **When it appears.** While TUN mode runs. It says how the DNS answerer is
 connected to the machine: to systemd-resolved, NetworkManager in its dnsmasq mode
-or the dnsmasq of an OpenWrt router (a `pass`), to openresolv or the resolver file
+or the dnsmasq of an OpenWrt router (`ok`), to openresolv or the resolver file
 with `--dns=resolv-conf`, or not at all because the machine has none
 of them (a `warn`, "hosts"), or not started because `--dns` was not given.
 
@@ -1893,7 +1897,7 @@ uses the library or the local proxy needs none of this.
 **When it appears.** While TUN mode runs, when Latchet could not make a name work on
 this machine as it should: a line in the hosts file already claims one of the names,
 the hosts file cannot be written, the system proxy sends the names elsewhere, or a
-name lookup on this machine does not return the node's address. A `pass` means a
+name lookup on this machine does not return the node's address. An `ok` means a
 smaller note, for example that only the first names fit in the hosts file.
 
 **How to confirm.** Run `latchet doctor --json`. The message names the file or
