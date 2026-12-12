@@ -101,6 +101,7 @@ pub async fn start(
     .await?;
     let block = guard.block();
     let mut options = TunOptions::new(block);
+    options.instance = tun::instance_tag(&guard.state_location());
     options.dns = dns.enabled;
     options.dns_resolv_conf = dns.resolv_conf;
     let mut overlay6_cidr = None;
