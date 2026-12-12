@@ -466,7 +466,7 @@ if ! lab_compose exec -T systemd sh -c '
     systemctl mask systemd-resolved
     umount /etc/resolv.conf 2>/dev/null || true
     rm -rf /run/systemd/resolve
-    rm -f /etc/resolv.conf.latchet.bak
+    rm -f /etc/resolv.conf.latchet*.bak
     test ! -d /run/systemd/resolve
     test -w /etc/resolv.conf
 '; then
@@ -520,7 +520,7 @@ fi
 # search list.
 managed=false
 for _ in $(seq 1 40); do
-    if lab_compose exec -T systemd sh -c "grep -q 'latchet: managed resolver block below' /etc/resolv.conf"; then
+    if lab_compose exec -T systemd sh -c "grep -q 'latchet.*: managed resolver block below' /etc/resolv.conf"; then
         managed=true
         break
     fi
@@ -588,7 +588,7 @@ restored=false
 for _ in $(seq 1 40); do
     resolv_restored="$(lab_compose exec -T systemd sh -c 'md5sum /etc/resolv.conf' 2>/dev/null | tr -d "$(printf '\\r')")"
     if [ -n "$resolv_before" ] && [ "$resolv_before" = "$resolv_restored" ] \
-        && ! lab_compose exec -T systemd sh -c "grep -q 'latchet: managed resolver block below' /etc/resolv.conf"; then
+        && ! lab_compose exec -T systemd sh -c "grep -q 'latchet.*: managed resolver block below' /etc/resolv.conf"; then
         restored=true
         break
     fi
@@ -599,10 +599,10 @@ if [ "$restored" = true ]; then
 else
     fail_step "no-resolved.resolv-conf-restored" "before=$resolv_before after=$resolv_restored"
 fi
-if lab_compose exec -T systemd test ! -e /etc/resolv.conf.latchet.bak; then
-    pass_step "no-resolved.backup-removed"
+if lab_compose exec -T systemd sh -c 'ls /etc/resolv.conf.latchet*.bak' >/dev/null 2>&1; then
+    fail_step "no-resolved.backup-removed" "a resolv.conf backup survived the stop"
 else
-    fail_step "no-resolved.backup-removed" "/etc/resolv.conf.latchet.bak survived the stop"
+    pass_step "no-resolved.backup-removed"
 fi
 
 # The drop-in is removed again so the security score below is the shipped

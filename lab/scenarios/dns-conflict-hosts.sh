@@ -65,7 +65,7 @@ tl_wait_addr node_a "db.$SUFFIX" >/dev/null
 
 after="$(lab_compose exec -T node_a cat /etc/hosts | tr -d '\r')"
 if printf '%s\n' "$after" | head -n "$(printf '%s\n' "$before" | wc -l)" | cmp -s - <(printf '%s\n' "$before") \
-    && printf '%s\n' "$after" | grep -q '^# latchet:'; then
+    && printf '%s\n' "$after" | grep -q '^# latchet[:[]'; then
     pass_step "lines-kept"
 else
     fail_step "lines-kept" "$(printf '%s' "$after" | tail -5 | tr '\n' '|')"

@@ -409,7 +409,7 @@ run_systemd_leg() {
             if lab_compose exec -T node_a sh -c "grep -qE '^dns latchet[0-9]+ $RESOLVER$' $calls \
                 && grep -qE '^domain latchet[0-9]+ ~$SUFFIX' $calls" \
                 && [ "$(lab_compose exec -T node_a md5sum /etc/resolv.conf | tr -d "\r")" = "$resolv_before" ] \
-                && ! lab_check node_a test -e /etc/resolv.conf.latchet.bak; then
+                && ! lab_check node_a sh -c 'ls /etc/resolv.conf.latchet*.bak'; then
                 installed=true
                 break
             fi
