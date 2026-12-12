@@ -1926,6 +1926,10 @@ fn unavailable() -> ErrorObject {
 }
 
 /// True when retrying a registration cannot help.
+///
+/// A refused first registration has already used the join key from the
+/// config, so a retry would arrive without it and be answered as an unknown,
+/// removed node; that is why `NodeLimit` is reported at once.
 pub fn is_permanent(code: ErrorCode) -> bool {
     matches!(
         code,
@@ -1936,6 +1940,7 @@ pub fn is_permanent(code: ErrorCode) -> bool {
             | ErrorCode::InvalidJoinToken
             | ErrorCode::NodeRemoved
             | ErrorCode::NodeExpired
+            | ErrorCode::NodeLimit
             | ErrorCode::VersionUnsupported
             | ErrorCode::NameTaken
     )
@@ -2175,6 +2180,7 @@ mod tests {
             ErrorCode::InvalidJoinToken,
             ErrorCode::NodeRemoved,
             ErrorCode::NodeExpired,
+            ErrorCode::NodeLimit,
             ErrorCode::VersionUnsupported,
             ErrorCode::NameTaken,
         ] {

@@ -110,8 +110,8 @@ Failure:
   timer.
 * Permanent failures (stop retrying): `join_secret_invalid`,
   `join_secret_expired`, `join_secret_revoked`, `join_secret_exhausted`,
-  `invalid_join_token`, `node_removed`, `node_expired`, `version_unsupported`,
-  `name_taken`.
+  `invalid_join_token`, `node_removed`, `node_expired`, `node_limit`,
+  `version_unsupported`, `name_taken`.
 * Transient failures (retry per section 4.4): `internal`, `rate_limited`,
   `resource_limit`, `control_unavailable`, and TCP/TLS errors.
 
