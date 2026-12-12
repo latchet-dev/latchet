@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use latchet_tun::dns::Domains;
 
+use crate::sys::resolver::ResolverConflict;
 use crate::tun::CommandRunner;
 
 /// The comment of every rule this program writes.
@@ -33,6 +34,10 @@ pub const RULE_COMMENT: &str = "latchet: managed rule, removed when latchet stop
 
 /// The line a script prints when every step ran.
 const DONE_MARKER: &str = "latchet-done";
+
+/// The line a script prints, followed by `local` or `policy`, when a rule of
+/// another program already covers the network's namespace.
+const CONFLICT_MARKER: &str = "latchet-conflict";
 
 /// Most domains one rule lists; a map with more is cut at this many.
 const MAX_DOMAINS: usize = 256;
@@ -44,6 +49,8 @@ pub struct NrptRules {
     runner: Arc<dyn CommandRunner>,
     /// What the last successful write set, so an unchanged map costs nothing.
     written: Mutex<Option<(Ipv4Addr, Domains)>>,
+    /// Rules of other programs the last write found and left alone.
+    conflicts: Mutex<Vec<ResolverConflict>>,
 }
 
 impl std::fmt::Debug for NrptRules {
@@ -67,6 +74,7 @@ impl NrptRules {
             program: program.into(),
             runner,
             written: Mutex::new(None),
+            conflicts: Mutex::new(Vec::new()),
         }
     }
 
@@ -83,13 +91,26 @@ impl NrptRules {
         {
             return Ok(false);
         }
-        run(
+        let output = run(
             self.runner.as_ref(),
             &self.program,
             &write_script(&self.device, resolver, domains),
         )?;
+        *self
+            .conflicts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = parse_conflicts(&output, domains);
         *written = Some((resolver, domains.clone()));
         Ok(true)
+    }
+
+    /// The rules of other programs that cover the network's namespace. The
+    /// last write left them alone and did not add its own rule.
+    pub fn conflicts(&self) -> Vec<ResolverConflict> {
+        self.conflicts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Removes the rule and the adapter suffix.
@@ -110,7 +131,47 @@ impl NrptRules {
 
 /// Removes the rules a previous run left behind.
 pub fn remove_stale(runner: &dyn CommandRunner, program: &str) -> io::Result<()> {
-    run(runner, program, &remove_script(None))
+    run(runner, program, &remove_script(None)).map(|_| ())
+}
+
+/// What a write script reported about rules of other programs.
+fn parse_conflicts(output: &str, domains: &Domains) -> Vec<ResolverConflict> {
+    let suffix = domains
+        .search
+        .iter()
+        .find(|domain| crate::tun::valid_host_name(domain))
+        .map(String::as_str)
+        .unwrap_or("the network's domain");
+    let mut found = Vec::new();
+    for line in output.lines() {
+        let Some(source) = line.trim().strip_prefix(CONFLICT_MARKER) else {
+            continue;
+        };
+        let (place, todo) = match source.trim() {
+            "policy" => (
+                "a name rule from group policy",
+                String::from(
+                    "Ask the administrator to add the network's domain to the group policy rule, or to leave it out of the policy.",
+                ),
+            ),
+            "local" => (
+                "a name rule in the local settings",
+                format!("Remove the rule for {suffix} from the local settings so that Latchet can use it."),
+            ),
+            _ => continue,
+        };
+        let conflict = ResolverConflict {
+            place: place.to_owned(),
+            did: String::from(
+                "Latchet did not touch the rule and uses the hosts file for the names.",
+            ),
+            todo,
+        };
+        if !found.contains(&conflict) {
+            found.push(conflict);
+        }
+    }
+    found
 }
 
 /// A PowerShell string literal: single quotes, with quotes inside doubled.
@@ -173,21 +234,45 @@ fn remove_rules() -> String {
 /// The adapter does not register its address in DNS: the overlay address means
 /// nothing to the name servers of the other networks.
 pub fn write_script(device: &str, resolver: Ipv4Addr, domains: &Domains) -> String {
-    let mut steps = vec![remove_rules()];
     let names = namespaces(domains);
+    let suffix = domains
+        .search
+        .iter()
+        .find(|domain| crate::tun::valid_host_name(domain));
+    // Rules of other programs come first, read before ours is removed: one
+    // that already covers the network's namespace is left alone and ours is
+    // not added next to it, and so is a group policy, which makes the local
+    // rules count for nothing.
+    let mut steps = vec![
+        format!(
+            "$foreign = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -ne {} }} | ForEach-Object {{ $_.Namespace }})",
+            quote(RULE_COMMENT)
+        ),
+        String::from("$policy = @(); try { $local = @(Get-DnsClientNrptRule | ForEach-Object { $_.Namespace }); $policy = @(Get-DnsClientNrptPolicy -Effective | ForEach-Object { $_.Namespace } | Where-Object { $local -notcontains $_ }) } catch { }"),
+    ];
+    let own_namespaces = match suffix {
+        Some(suffix) => format!("@({},{})", quote(&format!(".{suffix}")), quote(suffix)),
+        None => String::from("@()"),
+    };
+    steps.push(format!(
+        "$taken = @({own_namespaces} | Where-Object {{ $foreign -contains $_ }})"
+    ));
+    steps.push(format!(
+        "if ($taken.Count -gt 0) {{ [Console]::Out.WriteLine('{CONFLICT_MARKER} local') }}"
+    ));
+    steps.push(format!(
+        "if ($policy.Count -gt 0) {{ [Console]::Out.WriteLine('{CONFLICT_MARKER} policy') }}"
+    ));
+    steps.push(remove_rules());
     if !names.is_empty() {
         let list: Vec<String> = names.iter().map(|name| quote(name)).collect();
         steps.push(format!(
-            "Add-DnsClientNrptRule -Namespace @({}) -NameServers {} -Comment {}",
+            "if ($taken.Count -eq 0 -and $policy.Count -eq 0) {{ Add-DnsClientNrptRule -Namespace @({}) -NameServers {} -Comment {} }}",
             list.join(","),
             quote(&resolver.to_string()),
             quote(RULE_COMMENT)
         ));
     }
-    let suffix = domains
-        .search
-        .iter()
-        .find(|domain| crate::tun::valid_host_name(domain));
     steps.push(match suffix {
         Some(suffix) => format!(
             "Set-DnsClient -InterfaceAlias {} -ConnectionSpecificSuffix {} -RegisterThisConnectionsAddress $false",
@@ -238,11 +323,12 @@ fn environment() -> [(&'static str, String); 1] {
     )]
 }
 
-fn run(runner: &dyn CommandRunner, program: &str, script: &str) -> io::Result<()> {
+/// Runs a script and returns what it printed.
+fn run(runner: &dyn CommandRunner, program: &str, script: &str) -> io::Result<String> {
     let output = runner.run_with_input_env(program, &arguments(), script, &environment())?;
     // The marker is what counts: it is only printed after the last step.
     if output.success && output.stdout.lines().any(|line| line.trim() == DONE_MARKER) {
-        return Ok(());
+        return Ok(output.stdout);
     }
     let detail = if output.stderr.trim().is_empty() {
         output.stdout.trim()
@@ -469,5 +555,69 @@ mod tests {
         assert!(script.contains(&format!(
             "; [Console]::Out.WriteLine('{DONE_MARKER}') }} catch"
         )));
+    }
+
+    /// A rule of another program for the network's namespace is read before
+    /// ours is removed, and our rule is only added when none of them covers
+    /// it. Only rules with our comment are ever removed.
+    #[test]
+    fn the_script_leaves_other_rules_alone_and_adds_ours_only_when_free() {
+        let script = write_script("latchet0", Ipv4Addr::new(100, 127, 255, 53), &domains());
+        let foreign = script.find("$_.Comment -ne '").expect("foreign read");
+        let removed = script.find("Remove-DnsClientNrptRule").expect("remove");
+        let added = script.find("Add-DnsClientNrptRule").expect("add");
+        assert!(foreign < removed && removed < added);
+        assert!(script.contains("@('.latchet.internal','latchet.internal')"));
+        assert!(script
+            .contains("if ($taken.Count -eq 0 -and $policy.Count -eq 0) { Add-DnsClientNrptRule"));
+        // The removal filter is the comment of our rule and nothing else.
+        let removal = remove_rules();
+        assert!(removal.contains(&format!("Where-Object Comment -eq '{RULE_COMMENT}'")));
+        assert_eq!(script.matches("Remove-DnsClientNrptRule").count(), 1);
+    }
+
+    #[test]
+    fn rules_of_other_programs_are_reported_from_the_script_output() {
+        struct Foreign;
+        impl CommandRunner for Foreign {
+            fn run(&self, _: &str, _: &[String]) -> io::Result<CommandOutput> {
+                unreachable!()
+            }
+            fn run_with_input_env(
+                &self,
+                _: &str,
+                _: &[String],
+                _: &str,
+                _: &[(&str, String)],
+            ) -> io::Result<CommandOutput> {
+                Ok(CommandOutput {
+                    success: true,
+                    stdout: format!(
+                        "latchet-conflict local\nlatchet-conflict policy\n{DONE_MARKER}\n"
+                    ),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let rules = NrptRules::new("latchet0", "powershell.exe", Arc::new(Foreign));
+        assert!(rules.conflicts().is_empty());
+        rules
+            .write(Ipv4Addr::new(100, 127, 255, 53), &domains())
+            .expect("write");
+        let found = rules.conflicts();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].place.contains("local settings"), "{found:?}");
+        assert!(found[0].todo.contains("latchet.internal"), "{found:?}");
+        assert!(found[1].place.contains("group policy"), "{found:?}");
+    }
+
+    #[test]
+    fn no_conflict_is_reported_when_the_script_finds_none() {
+        let recorder = Arc::new(Recorder::default());
+        let rules = NrptRules::new("latchet0", "powershell.exe", recorder);
+        rules
+            .write(Ipv4Addr::new(100, 127, 255, 53), &domains())
+            .expect("write");
+        assert!(rules.conflicts().is_empty());
     }
 }

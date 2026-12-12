@@ -8,20 +8,23 @@
 //! write changed: the pinned names, the routed domains or the block.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use latchet_core::state::{LocalNamesWriter, StateLocation};
 use latchet_proto::netmap::Netmap;
 use latchet_tun::dns::{Domains, Records};
 use latchet_tun::{LocalBlock, PinnedNames};
 
-use crate::tun::{HostsBlock, Resolver};
+use crate::sys::proxy_detect::SystemProxy;
+use crate::sys::resolver::ResolverConflict;
+use crate::tun::{plain_reason, HostsBlock, HostsClaim, Resolver};
 use crate::tun_check::SharedChecks;
 
 /// Most names the hosts block carries.
@@ -29,6 +32,17 @@ use crate::tun_check::SharedChecks;
 /// A hosts file is read line by line on every lookup on some systems; past this
 /// size the resolver connection is what names the rest.
 pub const MAX_HOSTS_NAMES: usize = 1000;
+
+/// How much a note matters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteLevel {
+    /// Something to know; names still work.
+    #[default]
+    Hint,
+    /// A name does not resolve the way it should.
+    Error,
+}
 
 /// One thing name resolution found on this host, in three short parts: where
 /// it is, what was done about it, and what is left for the user to do.
@@ -40,6 +54,20 @@ pub struct Note {
     pub did: String,
     /// What the user can do, or an empty string when nothing is needed.
     pub todo: String,
+    /// Whether names are broken or it is only worth knowing.
+    #[serde(default)]
+    pub level: NoteLevel,
+}
+
+impl Note {
+    fn new(level: NoteLevel, place: String, did: String, todo: String) -> Self {
+        Self {
+            place,
+            did,
+            todo,
+            level,
+        }
+    }
 }
 
 /// Hands the notes of the last name update to status and doctor.
@@ -59,6 +87,13 @@ pub struct NameSet {
     pub hosts: Vec<(IpAddr, String)>,
     /// The domains the resolver sends to the answerer.
     pub domains: Domains,
+    /// The full name of this node, which the self-check looks up.
+    pub own_name: String,
+    /// Only the entries of this node, for when the resolver answers for the
+    /// rest.
+    pub hosts_local: Vec<(IpAddr, String)>,
+    /// True when `hosts` was cut at [MAX_HOSTS_NAMES].
+    pub over_limit: bool,
 }
 
 /// The full names of the peers of a map, as keys of the pinned table.
@@ -92,6 +127,22 @@ pub fn hosts_entries(
     pinned: &PinnedNames,
     ip6: bool,
 ) -> Vec<(IpAddr, String)> {
+    hosts_plan(map, block, pinned, ip6).entries
+}
+
+/// What the hosts block would hold, and what it would hold with this node's
+/// names alone.
+pub struct HostsPlan {
+    /// The entries, cut at [MAX_HOSTS_NAMES].
+    pub entries: Vec<(IpAddr, String)>,
+    /// The entries of this node's own names.
+    pub local: Vec<(IpAddr, String)>,
+    /// True when there were more names than the block holds.
+    pub over_limit: bool,
+}
+
+/// The hosts block of a map, see [hosts_entries].
+pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bool) -> HostsPlan {
     let suffix = map.network.suffix.as_str();
     // (full name, short name, IPv4, IPv6)
     let mut names: Vec<(String, Option<String>, Ipv4Addr, Option<std::net::Ipv6Addr>)> =
@@ -141,22 +192,32 @@ pub fn hosts_entries(
     });
     names.sort_by(|left, right| left.0.cmp(&right.0));
     names.dedup_by(|left, right| left.0 == right.0);
+    let over_limit = names.len() > MAX_HOSTS_NAMES;
+    let own_full = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
+    let own = names.iter().find(|name| name.0 == own_full).cloned();
     names.truncate(MAX_HOSTS_NAMES);
     // A custom name shares its target's address, and a reverse lookup through
     // the hosts file answers with the first name on an address: node names go
     // first so that answer is the node's full name, as the answerer's is.
     names.sort_by_key(|(_, short, _, _)| short.is_none());
-    let mut entries = Vec::with_capacity(4 * names.len());
-    for (full, short, address, address6) in names {
-        let address6 = address6.filter(|_| ip6);
-        for name in std::iter::once(full).chain(short) {
-            entries.push((IpAddr::V4(address), name.clone()));
-            if let Some(address6) = address6 {
-                entries.push((IpAddr::V6(address6), name));
+    let lines = |names: Vec<(String, Option<String>, Ipv4Addr, Option<std::net::Ipv6Addr>)>| {
+        let mut entries = Vec::with_capacity(4 * names.len());
+        for (full, short, address, address6) in names {
+            let address6 = address6.filter(|_| ip6);
+            for name in std::iter::once(full).chain(short) {
+                entries.push((IpAddr::V4(address), name.clone()));
+                if let Some(address6) = address6 {
+                    entries.push((IpAddr::V6(address6), name));
+                }
             }
         }
+        entries
+    };
+    HostsPlan {
+        entries: lines(names),
+        local: lines(own.into_iter().collect()),
+        over_limit,
     }
-    entries
 }
 
 /// The pinned table saved in `location` for this block and seed, or an empty
@@ -213,10 +274,19 @@ impl LocalNames {
             }
         }
         let records = Records::from_block(map, self.block, &pinned);
+        let plan = hosts_plan(map, self.block, &pinned, self.ip6);
+        let domains = records.domains();
+        let own_name = match domains.search.first() {
+            Some(suffix) => map.self_node.name.with_suffix(suffix).to_ascii_lowercase(),
+            None => String::new(),
+        };
         let set = NameSet {
             block: Some(self.block),
-            hosts: hosts_entries(map, self.block, &pinned, self.ip6),
-            domains: records.domains(),
+            hosts: plan.entries,
+            domains,
+            own_name,
+            hosts_local: plan.local,
+            over_limit: plan.over_limit,
         };
         (records, set)
     }
@@ -247,6 +317,14 @@ pub struct NameFiles {
     dns: Ipv4Addr,
     closed: bool,
     writes: u64,
+    /// Why the last hosts write failed, when it did.
+    hosts_failure: Option<String>,
+    /// Lines of other programs in the hosts file that take one of our names.
+    claims: Vec<HostsClaim>,
+    /// Where the notes of the self-check go.
+    checks: Option<SharedChecks>,
+    /// The notes the last self-check gave.
+    notes: Vec<Note>,
 }
 
 impl NameFiles {
@@ -258,7 +336,16 @@ impl NameFiles {
             dns,
             closed: false,
             writes: 0,
+            hosts_failure: None,
+            claims: Vec::new(),
+            checks: None,
+            notes: Vec::new(),
         }
+    }
+
+    /// Where the self-check publishes its notes for `status` and `doctor`.
+    pub fn set_checks(&mut self, checks: SharedChecks) {
+        self.checks = Some(checks);
     }
 
     /// What the answerer is connected to, when it is.
@@ -280,15 +367,38 @@ impl NameFiles {
             return Ok(());
         }
         self.writes += 1;
-        if let Some(hosts) = &self.hosts {
-            if let Err(error) = hosts.write(&set.hosts) {
-                warn!(%error, "the managed hosts block could not be written");
+        let mut changed = self.write_hosts(&set.hosts);
+        let mut result = Ok(());
+        if let Some(resolver) = &self.resolver {
+            match resolver.write(self.dns, &set.domains) {
+                Ok(did) => changed |= did,
+                Err(error) => result = Err(error),
             }
         }
-        if let Some(resolver) = &self.resolver {
-            resolver.write(self.dns, &set.domains)?;
+        if changed {
+            crate::sys::resolver::flush_dns_cache();
         }
-        Ok(())
+        result
+    }
+
+    /// Writes the hosts block alone and reports whether the file changed.
+    fn write_hosts(&mut self, entries: &[(IpAddr, String)]) -> bool {
+        let Some(hosts) = &self.hosts else {
+            return false;
+        };
+        let changed = match hosts.write(entries) {
+            Ok(changed) => {
+                self.hosts_failure = None;
+                changed
+            }
+            Err(error) => {
+                warn!(%error, "the managed hosts block could not be written");
+                self.hosts_failure = Some(plain_reason(&error));
+                false
+            }
+        };
+        self.claims = hosts.claims(entries).unwrap_or_default();
+        changed
     }
 
     /// How many times the files were written, for tests.
@@ -317,6 +427,9 @@ impl NameFiles {
                 }
             }
         }
+        // The system keeps answering from its cache for a while; without this
+        // the names would still resolve after the daemon is gone.
+        crate::sys::resolver::flush_dns_cache();
         result
     }
 }
@@ -328,6 +441,332 @@ pub fn lock_files(files: &Mutex<NameFiles>) -> MutexGuard<'_, NameFiles> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// What a lookup of this node's own name through the system gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// The address of this node's adapter, and nothing else.
+    Right,
+    /// Other addresses.
+    Elsewhere(Vec<Ipv4Addr>),
+    /// No answer.
+    Missing,
+}
+
+/// Longest the system gets to answer one lookup.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Looks `name` up the way any program on this machine does.
+///
+/// The lookup runs on a thread of its own: a resolver that does not answer can
+/// hold it for longer than the daemon should wait, and a thread that is left
+/// behind does not hold up the daemon's exit.
+pub fn probe_system(name: &str, expected: Ipv4Addr) -> Probe {
+    let (sender, receiver) = mpsc::channel();
+    let target = name.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name(String::from("latchet-name-check"))
+        .spawn(move || {
+            let found = (target.as_str(), 0)
+                .to_socket_addrs()
+                .map(|found| {
+                    found
+                        .filter_map(|address| match address.ip() {
+                            IpAddr::V4(address) => Some(address),
+                            IpAddr::V6(_) => None,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let _ = sender.send(found);
+        });
+    if spawned.is_err() {
+        return Probe::Missing;
+    }
+    match receiver.recv_timeout(PROBE_TIMEOUT) {
+        Ok(found) => judge(found, expected),
+        Err(_) => Probe::Missing,
+    }
+}
+
+/// Sorts the answers of a lookup.
+fn judge(mut found: Vec<Ipv4Addr>, expected: Ipv4Addr) -> Probe {
+    found.dedup();
+    if found.is_empty() {
+        Probe::Missing
+    } else if found.iter().all(|address| *address == expected) {
+        Probe::Right
+    } else {
+        Probe::Elsewhere(found)
+    }
+}
+
+/// Everything the notes of one self-check depend on.
+struct NoteInput<'a> {
+    suffix: &'a str,
+    block: LocalBlock,
+    own_name: &'a str,
+    probe: &'a Probe,
+    hosts_file: Option<&'a str>,
+    hosts_failure: Option<&'a str>,
+    entries: &'a [(IpAddr, String)],
+    claims: &'a [HostsClaim],
+    resolver_conflicts: &'a [ResolverConflict],
+    proxy: Option<&'a SystemProxy>,
+    cut: bool,
+}
+
+/// Turns what was found into what the user is told.
+///
+/// Claims of hosts lines are reported whatever the lookup gave: they are
+/// facts of the file. Everything else is only worth saying when the node's own
+/// name does not resolve, since then the system has no other way to the names.
+fn compose_notes(input: &NoteInput<'_>) -> Vec<Note> {
+    let mut notes = Vec::new();
+    let file = input.hosts_file.unwrap_or("hosts file");
+    for claim in input.claims {
+        let place = format!("{file}, line {}", claim.line);
+        if claim.name.contains('.') {
+            notes.push(Note::new(
+                NoteLevel::Error,
+                place,
+                format!(
+                    "Latchet left that line alone, so {} goes to {} on this machine.",
+                    claim.name, claim.address
+                ),
+                String::from("Delete that line from the hosts file."),
+            ));
+        } else {
+            let full = input
+                .entries
+                .iter()
+                .map(|(_, name)| name)
+                .find(|name| {
+                    name.strip_prefix(claim.name.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+                })
+                .cloned()
+                .unwrap_or_else(|| format!("{}.{}", claim.name, input.suffix));
+            notes.push(Note::new(
+                NoteLevel::Hint,
+                place,
+                format!(
+                    "Latchet left that line alone, so {} still goes to {}.",
+                    claim.name, claim.address
+                ),
+                format!("Use the full name {full} for the Latchet node."),
+            ));
+        }
+    }
+    if input.cut {
+        notes.push(Note::new(
+            NoteLevel::Hint,
+            file.to_owned(),
+            format!("Latchet wrote the first {MAX_HOSTS_NAMES} names only."),
+            String::from("Use the library API or the local proxy for the other names."),
+        ));
+    }
+    let failing = *input.probe != Probe::Right;
+    if failing {
+        for conflict in input.resolver_conflicts {
+            notes.push(Note::new(
+                NoteLevel::Error,
+                conflict.place.clone(),
+                conflict.did.clone(),
+                conflict.todo.clone(),
+            ));
+        }
+        if let Some(reason) = input.hosts_failure {
+            notes.push(Note::new(
+                NoteLevel::Error,
+                format!("{file} ({reason})"),
+                String::from("Latchet could not add its names to the hosts file."),
+                String::from("Make the file writable for Latchet and start it again."),
+            ));
+        }
+        if let (Probe::Missing, Some(proxy)) = (input.probe, input.proxy) {
+            notes.push(Note::new(
+                NoteLevel::Error,
+                format!("the system proxy ({})", proxy.source),
+                String::from("Latchet does not change proxy settings."),
+                format!(
+                    "Add {} and {} to the direct rules of the proxy.",
+                    input.suffix, input.block
+                ),
+            ));
+        }
+        if !notes.iter().any(|note| note.level == NoteLevel::Error) {
+            let did = match input.probe {
+                Probe::Elsewhere(found) => format!(
+                    "Latchet looked up {} and got {} instead of {}.",
+                    input.own_name,
+                    found
+                        .iter()
+                        .map(Ipv4Addr::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    input.block.self_addr()
+                ),
+                _ => format!("Latchet looked up {} and got no answer.", input.own_name),
+            };
+            notes.push(Note::new(
+                NoteLevel::Error,
+                String::from("name lookup on this machine"),
+                did,
+                String::from("Check the hosts file and the DNS settings of this machine."),
+            ));
+        }
+    }
+    notes
+}
+
+/// What the self-check last found right, so the same files are not looked up
+/// again.
+type Passed = Mutex<Option<(String, Ipv4Addr, bool, bool)>>;
+
+/// A lookup of a name that says whether it is the given adapter address.
+pub type ProbeFn = dyn Fn(&str, Ipv4Addr) -> Probe + Send + Sync;
+
+/// The two lookups the self-check makes, replaceable in tests.
+pub struct Lookups {
+    /// Resolves a name the way the system does, and says if it is this node's
+    /// adapter address.
+    pub probe: Box<ProbeFn>,
+    /// Reads the system proxy setting.
+    pub proxy: Box<dyn Fn() -> SystemProxy + Send + Sync>,
+}
+
+impl Lookups {
+    /// The lookups of the running system.
+    pub fn system() -> Self {
+        Self {
+            probe: Box::new(probe_system),
+            proxy: Box::new(crate::sys::proxy_detect::system_proxy),
+        }
+    }
+}
+
+/// Looks up this node's own name after a write and says what was found.
+///
+/// Returns nothing to say when the name is right and the hosts file holds no
+/// line of another program for one of ours. With more names than the hosts
+/// block holds, the block is first emptied to see whether the resolver
+/// connection answers on its own; only when it does not does the block carry
+/// the first names.
+fn settle(
+    files: &Mutex<NameFiles>,
+    set: &NameSet,
+    lookups: &Lookups,
+    passed: &Passed,
+) -> Vec<Note> {
+    let Some(block) = set.block else {
+        return Vec::new();
+    };
+    let suffix = match set.domains.search.first() {
+        Some(suffix) if !set.own_name.is_empty() => suffix.as_str(),
+        _ => return Vec::new(),
+    };
+    let expected = block.self_addr();
+    let mut cut = false;
+    let mut probe = None;
+    if set.over_limit {
+        lock_files(files).write_hosts(&[]);
+        let alone = (lookups.probe)(&set.own_name, expected);
+        let mut locked = lock_files(files);
+        if alone == Probe::Right {
+            locked.write_hosts(&set.hosts_local);
+            probe = Some(Probe::Right);
+        } else {
+            locked.write_hosts(&set.hosts);
+            cut = true;
+        }
+    }
+    let (hosts_file, hosts_failure, claims, has_resolver) = {
+        let locked = lock_files(files);
+        (
+            locked
+                .hosts
+                .as_ref()
+                .map(|hosts| hosts.path().display().to_string()),
+            locked.hosts_failure.clone(),
+            locked.claims.clone(),
+            locked.resolver.is_some(),
+        )
+    };
+    let key = (
+        set.own_name.clone(),
+        expected,
+        hosts_failure.is_some(),
+        has_resolver,
+    );
+    let probe = match probe {
+        Some(probe) => probe,
+        None => {
+            let known = passed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                == Some(&key);
+            if known && !cut {
+                Probe::Right
+            } else {
+                (lookups.probe)(&set.own_name, expected)
+            }
+        }
+    };
+    *passed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = (probe == Probe::Right).then_some(key);
+    let failing = probe != Probe::Right;
+    let resolver_conflicts = if failing {
+        lock_files(files)
+            .resolver
+            .as_ref()
+            .map(|resolver| resolver.conflicts(&set.domains))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let proxy = (probe == Probe::Missing).then(|| (lookups.proxy)());
+    compose_notes(&NoteInput {
+        suffix,
+        block,
+        own_name: &set.own_name,
+        probe: &probe,
+        hosts_file: hosts_file.as_deref(),
+        hosts_failure: hosts_failure.as_deref(),
+        entries: &set.hosts,
+        claims: &claims,
+        resolver_conflicts: &resolver_conflicts,
+        proxy: proxy.as_ref().filter(|proxy| proxy.set),
+        cut,
+    })
+}
+
+/// Hands the notes to status and doctor, when there is somewhere to hand them,
+/// and writes them to the log when they changed.
+fn publish(files: &Mutex<NameFiles>, notes: Vec<Note>) {
+    let (checks, changed) = {
+        let mut locked = lock_files(files);
+        let changed = locked.notes != notes;
+        locked.notes = notes.clone();
+        (locked.checks.clone(), changed)
+    };
+    if changed {
+        for note in &notes {
+            warn!(
+                level = ?note.level,
+                place = %note.place,
+                did = %note.did,
+                todo = %note.todo,
+                "names on this machine do not resolve cleanly"
+            );
+        }
+    }
+    if let Some(checks) = checks {
+        publish_notes(&checks, notes);
+    }
+}
+
 /// The background task that writes the name files.
 pub struct NameSync {
     updates: watch::Sender<NameSet>,
@@ -336,15 +775,48 @@ pub struct NameSync {
 
 impl NameSync {
     /// Starts the task. `written` is what the files already hold, so the task
-    /// does not write it again.
+    /// does not write it again; it is looked up once, as every later write is.
     pub fn start(files: Arc<Mutex<NameFiles>>, written: NameSet) -> Self {
-        let (updates, mut receiver) = watch::channel(written);
+        Self::start_with(files, written, Arc::new(Lookups::system()))
+    }
+
+    /// Starts the task with other lookups, for tests.
+    pub fn start_with(
+        files: Arc<Mutex<NameFiles>>,
+        written: NameSet,
+        lookups: Arc<Lookups>,
+    ) -> Self {
+        let (updates, mut receiver) = watch::channel(written.clone());
+        let passed: Arc<Passed> = Arc::new(Mutex::new(None));
         let task = tokio::spawn(async move {
+            let first = {
+                let (files, lookups, passed) = (
+                    Arc::clone(&files),
+                    Arc::clone(&lookups),
+                    Arc::clone(&passed),
+                );
+                tokio::task::spawn_blocking(move || {
+                    let notes = settle(&files, &written, &lookups, &passed);
+                    publish(&files, notes);
+                })
+            };
+            if first.await.is_err() {
+                debug!("the first name check did not finish");
+            }
             while receiver.changed().await.is_ok() {
                 let set = receiver.borrow_and_update().clone();
-                let files = Arc::clone(&files);
-                let result =
-                    tokio::task::spawn_blocking(move || lock_files(&files).write(&set)).await;
+                let (files, lookups, passed) = (
+                    Arc::clone(&files),
+                    Arc::clone(&lookups),
+                    Arc::clone(&passed),
+                );
+                let result = tokio::task::spawn_blocking(move || {
+                    let result = lock_files(&files).write(&set);
+                    let notes = settle(&files, &set, &lookups, &passed);
+                    publish(&files, notes);
+                    result
+                })
+                .await;
                 if let Ok(Err(error)) = result {
                     warn!(%error, "the system resolver could not be updated");
                 }
@@ -629,5 +1101,338 @@ mod tests {
             std::fs::read(dir.join(latchet_core::state::LOCAL_NAMES_FILE)).expect("saved");
         assert!(PinnedNames::decode(block(), [5; 16], &rewritten).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- the name self-check and its notes ---------------------------------
+
+    fn lookups(probe: impl Fn(&str, Ipv4Addr) -> Probe + Send + Sync + 'static) -> Lookups {
+        Lookups {
+            probe: Box::new(probe),
+            proxy: Box::new(SystemProxy::default),
+        }
+    }
+
+    /// A set for the fixture map on the test block, with its hosts file.
+    fn set_with_file(hosts_text: &str) -> (NameSet, Arc<Mutex<NameFiles>>, PathBuf, Netmap) {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, hosts_text).expect("hosts");
+        let files = Arc::new(Mutex::new(NameFiles::new(
+            Some(HostsBlock::new(&hosts_path)),
+            None,
+            block().dns(),
+        )));
+        let map = map();
+        let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
+        let (_, set) = names.apply(&map);
+        (set, files, hosts_path, map)
+    }
+
+    fn passed() -> Passed {
+        Mutex::new(None)
+    }
+
+    /// Lines of other programs that take one of our names stay as they are,
+    /// and the user is told the line number: a short name is a hint, a full
+    /// name an error.
+    #[test]
+    fn hosts_lines_that_take_our_names_are_kept_and_reported() {
+        let (set, files, path, map) = set_with_file("");
+        let suffix = map.network.suffix.as_str();
+        let short = map.peers[0].name.as_str().to_owned();
+        let full = map.peers[1].name.with_suffix(suffix);
+        let before = format!("127.0.0.1 localhost\n10.9.9.9 {short}\n10.9.9.8 {full} # mine\n");
+        std::fs::write(&path, &before).expect("hosts");
+        lock_files(&files).write(&set).expect("write");
+        let written = std::fs::read_to_string(&path).expect("hosts");
+        assert!(written.starts_with(&before), "{written}");
+        assert!(
+            written.contains(&format!("\t{short}\n")),
+            "our own line is there too"
+        );
+
+        let notes = settle(
+            &files,
+            &set,
+            &lookups(|_, _| Probe::Elsewhere(vec![])),
+            &passed(),
+        );
+        let hint = notes
+            .iter()
+            .find(|note| note.level == NoteLevel::Hint)
+            .expect("a hint");
+        assert!(hint.place.ends_with("line 2"), "{hint:?}");
+        assert!(
+            hint.todo.contains(&map.peers[0].name.with_suffix(suffix)),
+            "{hint:?}"
+        );
+        let error = notes
+            .iter()
+            .find(|note| note.level == NoteLevel::Error && note.place.ends_with("line 3"))
+            .expect("an error for the full name");
+        assert!(
+            error.todo.to_ascii_lowercase().contains("delete that line"),
+            "{error:?}"
+        );
+        assert!(error.did.contains(&full), "{error:?}");
+
+        // Our removal leaves exactly the lines that were there.
+        lock_files(&files).close().expect("close");
+        assert_eq!(std::fs::read_to_string(&path).expect("hosts"), before);
+    }
+
+    /// A claim with the address we would write anyway is no conflict, and a
+    /// name that resolves right needs no note beyond the claims.
+    #[test]
+    fn a_line_with_our_own_address_and_a_right_answer_say_nothing() {
+        let (set, files, path, _) = set_with_file("");
+        let (address, name) = set.hosts[0].clone();
+        std::fs::write(&path, format!("{address} {name}\n")).expect("hosts");
+        lock_files(&files).write(&set).expect("write");
+        let notes = settle(&files, &set, &lookups(|_, _| Probe::Right), &passed());
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn a_lookup_is_not_repeated_while_nothing_it_depends_on_changed() {
+        let (set, files, _, _) = set_with_file("");
+        lock_files(&files).write(&set).expect("write");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let lookups = lookups(move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Probe::Right
+        });
+        let passed = passed();
+        settle(&files, &set, &lookups, &passed);
+        settle(&files, &set, &lookups, &passed);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // A different hosts state is looked at again.
+        lock_files(&files).hosts_failure = Some(String::from("Read-only file system"));
+        settle(&files, &set, &lookups, &passed);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    /// A hosts file that cannot be written is skipped; with no resolver
+    /// connection either, the user gets one error with the file and the reason.
+    #[test]
+    fn an_unwritable_hosts_file_without_a_resolver_is_an_error_with_its_reason() {
+        let (set, files, path, _) = set_with_file("");
+        // A directory in place of the file: every read and write fails.
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("directory");
+        let _ = lock_files(&files).write(&set);
+        let notes = settle(&files, &set, &lookups(|_, _| Probe::Missing), &passed());
+        let error = notes
+            .iter()
+            .find(|note| note.level == NoteLevel::Error)
+            .expect("an error");
+        assert!(
+            error.place.contains(&path.display().to_string()),
+            "{error:?}"
+        );
+        // The reason follows the path in plain words; its wording is the
+        // system's.
+        assert!(error.place.ends_with(')'), "{error:?}");
+        assert!(!error.place.contains("os error"), "{error:?}");
+    }
+
+    /// With a resolver connection that works, an unwritable hosts file is
+    /// nothing to report: the names resolve.
+    #[test]
+    fn an_unwritable_hosts_file_is_quiet_when_the_resolver_answers() {
+        let (set, files, path, _) = set_with_file("");
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("directory");
+        let _ = lock_files(&files).write(&set);
+        let notes = settle(&files, &set, &lookups(|_, _| Probe::Right), &passed());
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    fn input<'a>(probe: &'a Probe, conflicts: &'a [ResolverConflict]) -> NoteInput<'a> {
+        NoteInput {
+            suffix: "latchet.internal",
+            block: block(),
+            own_name: "me.latchet.internal",
+            probe,
+            hosts_file: Some("/etc/hosts"),
+            hosts_failure: None,
+            entries: &[],
+            claims: &[],
+            resolver_conflicts: conflicts,
+            proxy: None,
+            cut: false,
+        }
+    }
+
+    /// Conflicts of the resolver setup are told only when the name does not
+    /// resolve in the end.
+    #[test]
+    fn resolver_conflicts_are_told_only_when_the_own_name_fails() {
+        let conflicts = [ResolverConflict {
+            place: String::from("link corp0"),
+            did: String::from("Latchet set up its own link and left this one as it is."),
+            todo: String::from("Remove latchet.internal from the domains of link corp0."),
+        }];
+        assert!(compose_notes(&input(&Probe::Right, &conflicts)).is_empty());
+        let notes = compose_notes(&input(&Probe::Missing, &conflicts));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].place, "link corp0");
+        assert_eq!(notes[0].level, NoteLevel::Error);
+    }
+
+    #[test]
+    fn a_proxy_that_hides_the_names_gets_the_direct_rule_advice() {
+        let proxy = SystemProxy {
+            set: true,
+            source: String::from("macos"),
+            settings: vec![String::from("http 127.0.0.1:7890")],
+        };
+        let mut wanted = input(&Probe::Missing, &[]);
+        wanted.proxy = Some(&proxy);
+        let notes = compose_notes(&wanted);
+        let todo = &notes[0].todo;
+        assert!(todo.contains("latchet.internal"), "{todo}");
+        assert!(todo.contains(&block().to_string()), "{todo}");
+        assert!(todo.contains("direct"), "{todo}");
+        // Another answer than none is not a proxy's doing.
+        let elsewhere = Probe::Elsewhere(vec![Ipv4Addr::new(10, 9, 9, 9)]);
+        let mut other = input(&elsewhere, &[]);
+        other.proxy = Some(&proxy);
+        assert!(compose_notes(&other)
+            .iter()
+            .all(|note| !note.todo.contains("direct")));
+    }
+
+    #[test]
+    fn a_name_that_resolves_elsewhere_with_no_known_cause_still_gets_one_error() {
+        let elsewhere = Probe::Elsewhere(vec![Ipv4Addr::new(10, 9, 9, 9)]);
+        let notes = compose_notes(&input(&elsewhere, &[]));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].did.contains("10.9.9.9"), "{notes:?}");
+        assert!(
+            notes[0].did.contains(&block().self_addr().to_string()),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn answers_are_sorted_into_right_elsewhere_and_missing() {
+        let me = Ipv4Addr::new(100, 127, 1, 1);
+        assert_eq!(judge(vec![me, me], me), Probe::Right);
+        assert_eq!(judge(Vec::new(), me), Probe::Missing);
+        let other = Ipv4Addr::new(10, 9, 9, 9);
+        assert_eq!(
+            judge(vec![other, me], me),
+            Probe::Elsewhere(vec![other, me])
+        );
+    }
+
+    /// With more names than the block holds: when the resolver answers on its
+    /// own the block carries only this node's names, otherwise the first ones
+    /// and a hint.
+    #[test]
+    fn over_the_limit_the_block_shrinks_to_this_node_only_when_the_resolver_answers() {
+        let mut map = map();
+        let template = map.peers[0].clone();
+        map.peers.clear();
+        for index in 0..(MAX_HOSTS_NAMES + 10) {
+            let mut peer: Peer = template.clone();
+            peer.name = NodeName::parse(&format!("n{index:05}")).expect("name");
+            peer.key = NodeId::from_bytes([(index % 251) as u8; 32]);
+            map.peers.push(peer);
+        }
+        let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
+        let (_, set) = names.apply(&map);
+        assert!(set.over_limit);
+        assert!(set.hosts_local.len() <= 2);
+
+        let dir = temp_dir();
+        let path = dir.join("hosts");
+        std::fs::write(&path, "127.0.0.1 localhost\n").expect("hosts");
+        let files = Arc::new(Mutex::new(NameFiles::new(
+            Some(HostsBlock::new(&path)),
+            None,
+            block().dns(),
+        )));
+        lock_files(&files).write(&set).expect("write");
+        // The resolver answers only while the hosts block does not already.
+        let watched = path.clone();
+        let own = set.own_name.clone();
+        let answers = lookups(move |_, _| {
+            let text = std::fs::read_to_string(&watched).expect("hosts");
+            if text.contains(&own) {
+                panic!("the own name must not be in the block while the resolver is tried");
+            }
+            Probe::Right
+        });
+        let notes = settle(&files, &set, &answers, &passed());
+        assert!(notes.is_empty(), "{notes:?}");
+        let text = std::fs::read_to_string(&path).expect("hosts");
+        assert!(text.contains(&set.own_name), "{text}");
+        assert!(!text.contains("n00005"), "only this node is in the block");
+
+        // A resolver that does not answer: the first 1000 names and a hint.
+        let notes = settle(&files, &set, &lookups(|_, _| Probe::Missing), &passed());
+        let text = std::fs::read_to_string(&path).expect("hosts");
+        assert!(text.contains("n00005"), "{}", text.len());
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.level == NoteLevel::Hint && note.did.contains("1000")),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The task looks the name up once at the start and again after a write,
+    /// and hands the notes over.
+    #[tokio::test]
+    async fn the_name_task_checks_after_it_writes_and_publishes_the_notes() {
+        let (set, files, path, map) = set_with_file("");
+        let suffix = map.network.suffix.clone();
+        let full = map.peers[0].name.with_suffix(&suffix);
+        let checks: SharedChecks = Default::default();
+        lock_files(&files).set_checks(Arc::clone(&checks));
+        lock_files(&files).write(&set).expect("write");
+        let sync = NameSync::start_with(
+            Arc::clone(&files),
+            set.clone(),
+            Arc::new(lookups(|_, _| Probe::Right)),
+        );
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(checks.lock().expect("checks").notes.is_empty());
+
+        // A new foreign line plus a new name: the next write reports it.
+        std::fs::write(
+            &path,
+            format!(
+                "{}10.9.9.7 {full}\n",
+                std::fs::read_to_string(&path).expect("hosts")
+            ),
+        )
+        .expect("hosts");
+        let mut grown = set.clone();
+        grown.hosts.push((
+            IpAddr::V4(Ipv4Addr::new(100, 127, 9, 9)),
+            String::from("extra"),
+        ));
+        sync.update(grown);
+        let mut found = Vec::new();
+        for _ in 0..100 {
+            found = checks.lock().expect("checks").notes.clone();
+            if !found.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            found.iter().any(|note| note.level == NoteLevel::Error),
+            "{found:?}"
+        );
+        sync.stop();
+        lock_files(&files).close().expect("close");
     }
 }
