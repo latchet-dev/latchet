@@ -244,8 +244,7 @@ mod tests {
             "Run the install script again with --tun: curl -fsSL https://get.example | sh -s -- --tun"
         );
         // Another service, a user unit, or no systemd at all: the capability.
-        let user_unit =
-            "0::/user.slice/user-1000.slice/app.slice/latchet.service\n";
+        let user_unit = "0::/user.slice/user-1000.slice/app.slice/latchet.service\n";
         for (systemd, cgroup) in [
             (true, "0::/system.slice/other.service\n"),
             (true, user_unit),
