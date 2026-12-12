@@ -1375,10 +1375,17 @@ fn managed_elsewhere(path: &Path) -> Option<String> {
     let target = std::fs::canonicalize(path)
         .or_else(|_| std::fs::read_link(path))
         .ok()?;
-    ["/run/", "/var/run/", "/usr/lib/systemd/", "/lib/systemd/"]
-        .iter()
-        .any(|prefix| target.starts_with(prefix))
-        .then(|| target.display().to_string())
+    // macOS resolves /var/run to /private/var/run.
+    [
+        "/run/",
+        "/var/run/",
+        "/private/var/run/",
+        "/usr/lib/systemd/",
+        "/lib/systemd/",
+    ]
+    .iter()
+    .any(|prefix| target.starts_with(prefix))
+    .then(|| target.display().to_string())
 }
 
 /// True when `text` holds the resolver block of another daemon than
@@ -2746,6 +2753,21 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).expect("resolver file"),
             original
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// macOS keeps the resolver runtime files under /private/var/run; a link
+    /// there belongs to the system.
+    #[cfg(unix)]
+    #[test]
+    fn a_resolver_file_linked_into_the_macos_run_directory_is_managed_elsewhere() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("/private/var/run/resolv.conf", &path).expect("link");
+        assert_eq!(
+            managed_elsewhere(&path).as_deref(),
+            Some("/private/var/run/resolv.conf")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
