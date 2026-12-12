@@ -159,7 +159,7 @@ run_leg() {
         return
     fi
 
-    # Wait for latchet0 IPv6 address, overlay6 route, and resolv.conf.
+    # Wait for latchet0 IPv6 address, ip6 route, and resolv.conf.
     local self_ip6=""
     local ready=false
     for _ in $(seq 1 40); do

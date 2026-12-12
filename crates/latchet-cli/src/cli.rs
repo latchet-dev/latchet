@@ -2681,9 +2681,9 @@ fn print_status(json: bool, status: &StatusView) {
         println!("tun      {line}");
     }
     if let Some(tun) = &status.tun {
-        if let Some(overlay6) = &tun.overlay6 {
+        if let Some(ip6_prefix) = &tun.ip6_prefix {
             println!(
-                "tun      {} for {}, {overlay6}",
+                "tun      {} for {}, {ip6_prefix}",
                 tun.device, tun.local_block
             );
         } else {

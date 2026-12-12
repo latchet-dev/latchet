@@ -2576,7 +2576,7 @@ mod tests {
             device: String::from("latchet0"),
             local_block: String::from("100.127.0.0/16"),
             dns_address: String::from("100.127.255.53"),
-            overlay6: None,
+            ip6_prefix: None,
             hosts_file: String::from("/etc/hosts"),
             mode: String::from("system-stack"),
             dns: String::from("off"),
