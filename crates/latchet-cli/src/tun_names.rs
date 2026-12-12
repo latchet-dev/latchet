@@ -1006,7 +1006,7 @@ impl Drop for NameSync {
 mod tests {
     use super::*;
 
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use latchet_proto::identity::{NodeId, NodeName};
@@ -1640,13 +1640,8 @@ mod tests {
                 })
             }
         }
-        let link = crate::sys::resolver::ResolvedLink::detect_with(
-            path.parent().expect("dir"),
-            Path::new("/bin/sh"),
-            "latchet0",
-            Arc::new(Refusing),
-        )
-        .expect("the link is detected");
+        let link =
+            crate::sys::resolver::ResolvedLink::new("resolvectl", "latchet0", Arc::new(Refusing));
         lock_files(&files).resolver = Some(Resolver::Resolved(link));
         let checks: SharedChecks = Default::default();
         lock_files(&files).set_checks(Arc::clone(&checks));
