@@ -223,10 +223,14 @@ pub fn conflict(block: LocalBlock, facts: &HostFacts) -> Option<String> {
         .iter()
         .find(|route| route.cidr.prefix() >= MIN_CONFLICTING_PREFIX && overlaps(route.cidr, cidr))
     {
-        return Some(format!(
-            "{} has a route to {} that overlaps {block}",
-            route.owner, route.cidr
-        ));
+        return Some(if route.cidr == cidr {
+            format!("{} has a route to {block}", route.owner)
+        } else {
+            format!(
+                "{} has a route to {}, which overlaps {block}",
+                route.owner, route.cidr
+            )
+        });
     }
     if let Some(address) = facts
         .addresses
@@ -414,6 +418,19 @@ mod tests {
         };
         let reason = conflict(candidates[1], &narrow).expect("blocked");
         assert!(reason.contains("utun9") && reason.contains("198.18.0.0/15"));
+        assert_eq!(
+            conflict(candidates[2], &narrow).as_deref(),
+            Some("utun9 has a route to 198.18.0.0/15, which overlaps 198.18.0.0/16")
+        );
+        let same = HostFacts {
+            routes: vec![route("100.127.0.0/16", "eth1")],
+            ..HostFacts::default()
+        };
+        assert_eq!(
+            conflict(candidates[0], &same).as_deref(),
+            Some("eth1 has a route to 100.127.0.0/16"),
+            "a route to the block itself is named once"
+        );
         assert!(conflict(candidates[2], &narrow).is_some());
         assert!(conflict(candidates[0], &narrow).is_none());
         // Prefix 8 is the shortest that still counts; a single host route counts.

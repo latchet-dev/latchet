@@ -214,6 +214,18 @@ fn occupants<'a>(
     interfaces.chain(routes)
 }
 
+/// An interface as a conflict line names it. Windows names the interface of a
+/// route by its address, which is not a gateway; it is said so.
+fn interface_text(device: &str) -> String {
+    if device.is_empty() {
+        String::from("this host")
+    } else if device.parse::<Ipv4Addr>().is_ok() {
+        format!("the interface with the address {device}")
+    } else {
+        format!("interface {device}")
+    }
+}
+
 fn cidr_text(cidr: Ipv4Cidr) -> String {
     format!("{}/{}", cidr.network(), cidr.prefix())
 }
@@ -353,8 +365,26 @@ pub fn block_facts(
 ) -> latchet_tun::HostFacts {
     let cgnat = Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
     let mut out = latchet_tun::HostFacts::default();
-    for (owner, cidr) in occupants(facts, own_device) {
-        out.routes.push(HostRoute { cidr, owner });
+    // The conflict line names the range itself; the owner is only who has it.
+    for subnet in facts
+        .interfaces
+        .iter()
+        .filter(|subnet| !is_own(&subnet.device, own_device))
+    {
+        out.routes.push(HostRoute {
+            cidr: subnet.cidr,
+            owner: interface_text(&subnet.device),
+        });
+    }
+    for route in facts
+        .routes
+        .iter()
+        .filter(|route| !is_own(&route.device, own_device))
+    {
+        out.routes.push(HostRoute {
+            cidr: route.cidr,
+            owner: interface_text(&route.device),
+        });
     }
     for subnet in facts
         .interfaces
@@ -363,7 +393,11 @@ pub fn block_facts(
     {
         out.addresses.push(HostAddress {
             address: subnet.cidr.network(),
-            owner: format!("interface {}", subnet.device),
+            owner: if subnet.device.parse::<Ipv4Addr>().is_ok() {
+                String::from("an interface")
+            } else {
+                format!("interface {}", subnet.device)
+            },
         });
     }
     out.cgnat_occupied = facts.tailscale.clone().or_else(|| {
@@ -781,6 +815,33 @@ mod tests {
                 .expect("block")
                 .to_string(),
             "198.19.0.0/16"
+        );
+    }
+
+    /// A conflict line names the range once and an interface by what it is:
+    /// on Windows the route's interface is an address, not a gateway.
+    #[test]
+    fn a_conflict_names_the_range_once_and_the_interface_as_such() {
+        let candidates = LocalBlock::candidates();
+        let mut windows = lan();
+        windows.routes.push(LocalRoute {
+            cidr: cidr("100.127.0.0/16"),
+            device: String::from("192.168.120.160"),
+        });
+        let host = block_facts(&windows, "", &[], &[]);
+        assert_eq!(
+            latchet_tun::block::conflict(candidates[0], &host).as_deref(),
+            Some("the interface with the address 192.168.120.160 has a route to 100.127.0.0/16")
+        );
+        let mut linux = lan();
+        linux.routes.push(LocalRoute {
+            cidr: cidr("100.127.64.0/18"),
+            device: String::from("tar0"),
+        });
+        let host = block_facts(&linux, "", &[], &[]);
+        assert_eq!(
+            latchet_tun::block::conflict(candidates[0], &host).as_deref(),
+            Some("interface tar0 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16")
         );
     }
 
