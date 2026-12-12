@@ -437,7 +437,22 @@ fn decode_response(body: &[u8]) -> Result<Response, ErrorObject> {
     serde_json::from_slice(body).map_err(|_| unreadable())
 }
 
+/// Explains that the state directory path leaves no room for the socket file.
+pub fn path_too_long_error(code: ErrorCode, state_dir: &Path, limit: usize) -> ErrorObject {
+    ErrorObject::new(
+        code,
+        format!(
+            "The state directory path {} is too long for the daemon socket (the limit is {limit} bytes including the socket file name).",
+            state_dir.display()
+        ),
+    )
+    .with_hint("Use a shorter --state-dir, for example one directly under your home directory.")
+}
+
 fn connect_error(state_dir: &Path, error: io::Error) -> ErrorObject {
+    if let Some(limit) = socket::path_over_limit(state_dir) {
+        return path_too_long_error(ErrorCode::NotRunning, state_dir, limit);
+    }
     let system_dir = crate::sys::state_dir::system_state_dir();
     match error.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
