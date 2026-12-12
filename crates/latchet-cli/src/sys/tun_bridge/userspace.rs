@@ -19,10 +19,10 @@ use latchet_core::node::{Node, NodeEvent};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
 use latchet_proto::names::network_prefix;
-use latchet_tun::lock_responder;
+use latchet_tun::{lock_responder, LocalBlock};
 
 use super::exit::ExitRules;
-use super::system::{block_target, peer_route_for, ping_for};
+use super::system::{block_target, block_target_in, peer_route_for, ping_for};
 use super::StartError;
 use crate::daemon::view::TunView;
 use crate::tun::{
@@ -104,6 +104,7 @@ pub async fn start(
     let hosts_file = options.hosts_path.display().to_string();
     let network = Arc::new(NodePeerNetwork {
         node: node.clone(),
+        block,
         names: OnceLock::new(),
     });
     let bridge = TunBridge::start(options, Arc::clone(&network) as Arc<dyn PeerNetwork>).await?;
@@ -264,6 +265,9 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
 /// Answers flows with ordinary peer sessions.
 struct NodePeerNetwork {
     node: Node,
+    /// The block is known before the device exists, so the addresses in it
+    /// are refused from the first packet, also before the names are set.
+    block: LocalBlock,
     /// The pinned peer names, set once the bridge is up; before that no
     /// address of the block stands for anything.
     names: OnceLock<Arc<LocalNames>>,
@@ -282,10 +286,11 @@ impl NodePeerNetwork {
     /// address outside the block, and an error for an address in the block
     /// that stands for nothing, so the connection is refused at once.
     fn block_name(&self, address: IpAddr) -> io::Result<Option<String>> {
-        let Some(names) = self.names() else {
-            return Ok(None);
+        let target = match self.names() {
+            Some(names) => block_target(names, address),
+            None => block_target_in(self.block, None, address),
         };
-        match block_target(names, address) {
+        match target {
             None => Ok(None),
             Some(Some(name)) => Ok(Some(name)),
             Some(None) => Err(io_failure(ErrorObject::new(
@@ -357,7 +362,8 @@ impl PeerNetwork for NodePeerNetwork {
         seq: u16,
         payload: Vec<u8>,
     ) -> Option<PeerFuture<Vec<u8>>> {
-        let (router, target_text) = super::system::pick_icmp_router(&self.node, destination, host)?;
+        let (router, target_text) =
+            super::system::pick_icmp_router(&self.node, self.block, destination, host)?;
         let node = self.node.clone();
         Some(Box::pin(async move {
             let outcome = node
@@ -377,7 +383,7 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn ping_exit(&self, destination: Ipv4Addr, host: Option<&str>) -> Option<PeerFuture<()>> {
-        super::system::ping_exit_for(&self.node, destination, host)
+        super::system::ping_exit_for(&self.node, self.block, destination, host)
     }
 
     fn probe_routed(
@@ -389,7 +395,15 @@ impl PeerNetwork for NodePeerNetwork {
         ttl: u8,
         payload: Vec<u8>,
     ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
-        super::system::probe_routed_for(&self.node, destination, host, id, seq, ttl, payload)
+        super::system::probe_routed_for(
+            &self.node,
+            self.block,
+            destination,
+            host,
+            (id, seq),
+            ttl,
+            payload,
+        )
     }
 
     fn routes(&self) -> Vec<latchet_proto::routes::RouteOut> {
