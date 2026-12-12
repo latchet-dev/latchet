@@ -379,7 +379,7 @@ impl RoutePlan {
         if prefix_len > 32 {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
-                "The overlay prefix length must be 32 or shorter.",
+                "The prefix length must be 32 or shorter.",
             ));
         }
         if device.is_empty() {
@@ -411,7 +411,7 @@ impl RoutePlan {
         if prefix_len > 128 {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
-                "The IPv6 overlay prefix length must be 128 or shorter.",
+                "The IPv6 prefix length must be 128 or shorter.",
             ));
         }
         if device.is_empty() {

@@ -101,11 +101,11 @@ pub struct UpArgs {
     pub tun: bool,
     /// Answer DNS for the network's names instead of relying on the hosts file.
     ///
-    /// Needs --tun: the answerer listens on a reserved overlay address that
-    /// is routed into the TUN device. Plain --dns connects it to the system
-    /// resolver per domain (systemd-resolved, NetworkManager in its dnsmasq
-    /// mode, or the dnsmasq of an OpenWrt router) and writes only the hosts
-    /// file when the machine has none of them. --dns=resolv-conf puts the
+    /// Needs --tun: the answerer listens on an address in the local address
+    /// block (it ends in .255.53) that is routed into the TUN device. Plain
+    /// --dns connects it to the system resolver per domain (systemd-resolved,
+    /// NetworkManager in its dnsmasq mode, or the dnsmasq of an OpenWrt
+    /// router) and writes only the hosts file when the machine has none of them. --dns=resolv-conf puts the
     /// answerer among the machine's servers instead (through openresolv, or
     /// by editing the resolver file), where it sees every query.
     #[arg(
@@ -130,11 +130,12 @@ pub struct UpArgs {
     /// Listens on a loopback address (default 127.0.0.1:7378) for HTTP and
     /// SOCKS5, and on the same address over UDP for DNS. Private DNS names
     /// and network addresses (node names, custom names, routes and the
-    /// overlay range) go through Latchet; every other destination is
-    /// connected directly, so the proxy can stay set for all traffic. The same port serves a proxy auto-configuration script and name
-    /// lists for Clash, Mihomo, sing-box and Surge; run `latchet local-proxy`
-    /// for the addresses. It takes no password, so every program on this
-    /// machine can reach whatever this node can reach, as with --tun. Latchet
+    /// local address block) go through Latchet; every other destination is
+    /// connected directly, so the proxy can stay set for all traffic. The same
+    /// port serves a proxy auto-configuration script and name lists for Clash,
+    /// Mihomo, sing-box and Surge; run `latchet local-proxy` for the addresses.
+    /// It takes no password, so every program on this machine can reach
+    /// whatever this node can reach, as with --tun. Latchet
     /// never changes the system's proxy setting.
     #[arg(
         long,
@@ -392,7 +393,7 @@ pub enum ExposeAction {
         /// service is 127.0.0.1 on the same port.
         #[arg(value_name = "TARGET", conflicts_with = "target")]
         target_arg: Option<String>,
-        /// Overlay port to publish, when it differs from the local port.
+        /// Port to publish on the network, when it differs from the local port.
         #[arg(long = "as", value_name = "PORT")]
         as_port: Option<u16>,
         /// Local service as HOST:PORT; with a list of ports, only HOST.
@@ -407,7 +408,7 @@ pub enum ExposeAction {
         udp: bool,
         /// Send a PROXY protocol version 2 header to the local TCP service.
         ///
-        /// The header carries the peer's overlay address, its node name and its
+        /// The header carries the peer's IPv6 address, its node name and its
         /// tags. A local service that does not read the header will fail on it.
         #[arg(long)]
         proxy_protocol: bool,
@@ -417,13 +418,13 @@ pub enum ExposeAction {
     List,
     /// Stop publishing ports that expose add published.
     ///
-    /// PORTS is the overlay port, or a list or range such as 47984,47989 or
+    /// PORTS is the published port, or a list or range such as 47984,47989 or
     /// 47998-48000. The port is also removed from the saved set, so it does not
     /// come back at the next start. A port declared with --expose or a config
     /// file is changed there instead.
     #[command(visible_aliases = ["rm", "remove"])]
     Del {
-        /// Overlay port, or a list or range of ports.
+        /// Published port, or a list or range of ports.
         #[arg(value_name = "PORTS")]
         ports: String,
         /// The ports are UDP ports.

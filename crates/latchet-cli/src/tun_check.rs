@@ -287,7 +287,7 @@ pub fn check_takeover(
             .any(|address| common.contains(*address))
         {
             hints.push(format!(
-                "Some overlay addresses lie in {}; {why}. Check that those services still answer if this host uses them.",
+                "Some local addresses lie in {}; {why}. Check that those services still answer if this host uses them.",
                 cidr_text(common)
             ));
         }
