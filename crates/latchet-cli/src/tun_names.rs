@@ -262,6 +262,12 @@ impl LocalNames {
         self.ip6.store(false, std::sync::atomic::Ordering::Release);
     }
 
+    /// True while names get IPv6 addresses: the device carries IPv6 and it
+    /// was not taken off.
+    pub fn has_ipv6(&self) -> bool {
+        self.ip6.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn pinned(&self) -> MutexGuard<'_, PinnedNames> {
         // Every change under the lock is one `sync` call that leaves the table
         // whole, so a panic elsewhere cannot leave it half updated.

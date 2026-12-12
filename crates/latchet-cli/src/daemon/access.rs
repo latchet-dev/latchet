@@ -68,6 +68,10 @@ impl Access {
                 view.checks = checks.clone();
             }
         }
+        // IPv6 can be taken off the device while the bridge runs.
+        if now.names.as_ref().is_some_and(|names| !names.has_ipv6()) {
+            view.ip6_prefix = None;
+        }
         view.moves = now.moves.clone();
         Some(view)
     }
@@ -486,6 +490,39 @@ fn placeholder_dns(listen: SocketAddrV4) -> LocalDnsView {
 mod tests {
     use super::*;
     use latchet_proto::errors::ErrorCode;
+
+    /// Once IPv6 comes off the device, status stops showing its prefix.
+    #[test]
+    fn the_ipv6_prefix_leaves_the_view_when_ipv6_is_taken_off() {
+        let block = latchet_tun::LocalBlock::candidates()[0];
+        let names = Arc::new(LocalNames::new(
+            block,
+            [0; 16],
+            &latchet_core::state::StateLocation::Memory,
+            true,
+        ));
+        let access = Access::default();
+        {
+            let mut now = access.now();
+            now.tun = Some(TunView {
+                device: String::from("latchet0"),
+                local_block: block.to_string(),
+                dns_address: block.dns().to_string(),
+                ip6_prefix: Some(String::from("fd88:833a:6602::/48")),
+                hosts_file: String::from("/etc/hosts"),
+                mode: String::from("system-stack"),
+                dns: String::from("hosts"),
+                dns_listen: None,
+                checks: Default::default(),
+                moves: Vec::new(),
+            });
+            now.names = Some(Arc::clone(&names));
+        }
+        let shown = access.tun_view().expect("view").ip6_prefix;
+        assert_eq!(shown.as_deref(), Some("fd88:833a:6602::/48"));
+        names.withdraw_ipv6();
+        assert_eq!(access.tun_view().expect("view").ip6_prefix, None);
+    }
 
     #[test]
     fn a_move_while_running_names_the_block_given_up_and_why_without_saved_state() {
