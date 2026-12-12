@@ -17,6 +17,14 @@
 #                         reaches the same node
 #   udp-flow-continues    a UDP flow sending to the old address keeps getting
 #                         echoes from the same node across the restart
+#   late-join-next-slot   two more names share a first slot; the one that sorts
+#                         last joins first and takes it, the other joins while
+#                         node_a runs and takes the next slot
+#   late-join-same-after-restart
+#                         after another restart both keep those addresses
+#                         (placing them from scratch would swap them)
+#   late-join-tcp-old-address
+#                         the late name's old address still reaches its node
 #
 # Usage: lab/scenarios/tun-fakeip-restart.sh
 set -uo pipefail
@@ -28,6 +36,8 @@ source "$(dirname "$0")/../tun-lib.sh"
 STATE_A=/tmp/tr-a
 STATE_B=/tmp/tr-b
 STATE_C=/tmp/tr-c
+STATE_B2=/tmp/tr-b2
+STATE_C2=/tmp/tr-c2
 SEED=6c617463686574207265737461727431
 
 cleanup() {
@@ -35,30 +45,41 @@ cleanup() {
     tl_down node_a "$STATE_A"
     tl_down node_b "$STATE_B"
     tl_down node_c "$STATE_C"
+    tl_down node_b "$STATE_B2"
+    tl_down node_c "$STATE_C2"
     lab_stop_helpers node_a
     lab_stop_helpers node_b
     lab_stop_helpers node_c
 }
 trap 'cleanup; tl_finish' EXIT
 
-# Two names with the same first slot under SEED, and that slot.
-pair="$(python3 - "$SEED" "$SUFFIX" <<'EOF'
+# Two names with the same first slot under SEED, and that slot. Slots near
+# AVOID are skipped, so a second pair never lands next to the first.
+collision_pair() { # PREFIX [AVOID]
+    python3 - "$SEED" "$SUFFIX" "$1" "${2:--100}" <<'EOF'
 import hashlib, sys
 seed = bytes.fromhex(sys.argv[1])
-suffix = sys.argv[2]
+suffix, prefix, avoid = sys.argv[2], sys.argv[3], int(sys.argv[4])
 seen = {}
 for index in range(5000):
-    name = "p%d" % index
+    name = "%s%d" % (prefix, index)
     digest = hashlib.sha256(b"latchet local-addr v1" + seed + ("%s.%s" % (name, suffix)).encode()).digest()
     slot = int.from_bytes(digest[:4], "big") % 16382
+    if abs(slot - avoid) < 4 or slot >= 16380:
+        continue
     if slot in seen:
         first, second = sorted([seen[slot], name])
         print(first, second, slot)
         break
     seen[slot] = name
 EOF
-)"
-read -r FIRST SECOND SLOT <<<"$pair"
+}
+# The address of slot INDEX in BLOCK.
+slot_address() { # BLOCK INDEX
+    python3 -c 'import ipaddress,sys; b=ipaddress.ip_network(sys.argv[1]); print(b.network_address + 64*256 + 1 + int(sys.argv[2]) % 16382)' "$1" "$2" 2>/dev/null
+}
+
+read -r FIRST SECOND SLOT <<<"$(collision_pair p)"
 if [ -n "${SLOT:-}" ]; then pass_step "collision-pair"; else fail_step "collision-pair" "no pair found"; exit 1; fi
 
 tl_setup
@@ -71,8 +92,8 @@ tl_up node_a a "$STATE_A" --tun || { fail_step "start" "the TUN daemon did not s
 block="$(tl_block node_a "$STATE_A")"
 first_before="$(tl_wait_addr node_a "$FIRST.$SUFFIX")"
 second_before="$(tl_wait_addr node_a "$SECOND.$SUFFIX")"
-expected_first="$(python3 -c 'import ipaddress,sys; b=ipaddress.ip_network(sys.argv[1]); print(b.network_address + 64*256 + 1 + int(sys.argv[2]))' "$block" "$SLOT" 2>/dev/null)"
-expected_second="$(python3 -c 'import ipaddress,sys; b=ipaddress.ip_network(sys.argv[1]); print(b.network_address + 64*256 + 1 + (int(sys.argv[2]) + 1) % 16382)' "$block" "$SLOT" 2>/dev/null)"
+expected_first="$(slot_address "$block" "$SLOT")"
+expected_second="$(slot_address "$block" $((SLOT + 1)))"
 if [ "$first_before" = "$expected_first" ] && [ "$second_before" = "$expected_second" ]; then
     pass_step "first-slot-order"
 else
@@ -121,3 +142,35 @@ if [ "${before_udp:-0}" -gt 0 ] && [ "${after_udp:-0}" -gt 0 ]; then
 else
     fail_step "udp-flow-continues" "before=$before_udp after=$after_udp"
 fi
+
+# A second pair, placed while node_a runs: LATE sorts first but joins last.
+read -r LATE EARLY SLOT2 <<<"$(collision_pair q "$SLOT")"
+if [ -z "${SLOT2:-}" ]; then fail_step "late-join-pair" "no pair found"; exit 1; fi
+tl_down node_c "$STATE_C"
+tl_stop_services node_c
+tl_peer node_c "$EARLY" "$STATE_C2" || { fail_step "late-join-early" "node_c did not start"; exit 1; }
+early_before="$(tl_wait_addr node_a "$EARLY.$SUFFIX")"
+tl_down node_b "$STATE_B"
+tl_stop_services node_b
+tl_peer node_b "$LATE" "$STATE_B2" || { fail_step "late-join-late" "node_b did not start"; exit 1; }
+late_before="$(tl_wait_addr node_a "$LATE.$SUFFIX")"
+if [ "$early_before" = "$(slot_address "$block" "$SLOT2")" ] \
+    && [ "$late_before" = "$(slot_address "$block" $((SLOT2 + 1)))" ]; then
+    pass_step "late-join-next-slot"
+else
+    fail_step "late-join-next-slot" "early=$early_before late=$late_before slot=$SLOT2"
+fi
+[ "$(tl_identity node_a "$late_before")" = "$LATE" ] && pass_step "late-join-tcp-before" || fail_step "late-join-tcp-before" "no answer"
+
+tl_down node_a "$STATE_A"
+tl_up node_a a "$STATE_A" --tun || { fail_step "late-join-restart" "the TUN daemon did not start again"; exit 1; }
+early_after="$(tl_wait_addr node_a "$EARLY.$SUFFIX")"
+late_after="$(tl_wait_addr node_a "$LATE.$SUFFIX")"
+first_again="$(tl_wait_addr node_a "$FIRST.$SUFFIX")"
+if [ "$early_after" = "$early_before" ] && [ "$late_after" = "$late_before" ] && [ "$first_again" = "$first_before" ]; then
+    pass_step "late-join-same-after-restart"
+else
+    fail_step "late-join-same-after-restart" "early=$early_before/$early_after late=$late_before/$late_after first=$first_before/$first_again"
+fi
+body="$(tl_identity node_a "$late_before")"
+[ "$body" = "$LATE" ] && pass_step "late-join-tcp-old-address" || fail_step "late-join-tcp-old-address" "address=$late_before body=$body"

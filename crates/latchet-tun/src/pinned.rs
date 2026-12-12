@@ -9,9 +9,12 @@
 //! keeps its slot until the slot is really needed.
 //!
 //! The first slot a name tries is derived from a per-node random seed and the
-//! name, so a restart with the same seed and the same names gives every name
-//! the same address. The hash only spreads names over the slots; nothing about
-//! it is secret or security relevant.
+//! name. That alone does not make a restart give every name the same address:
+//! a name that arrived after another one with the same first slot holds the
+//! next slot, and placing both again from scratch would swap them. So the table
+//! is written out with [PinnedNames::encode] whenever it changes and read back
+//! with [PinnedNames::decode] on the next start. The seed is random so that
+//! nobody who only knows the names can pick one that lands on a given slot.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -34,6 +37,35 @@ pub const MAX_PROBE: u16 = 64;
 /// Domain separation for the slot hash.
 const SLOT_DOMAIN: &[u8] = b"latchet local-addr v1";
 
+/// First line of a saved table; another version is not read.
+const SAVED_HEADER: &str = "latchet local-names 1";
+
+/// Domain separation for the seed fingerprint in a saved table.
+const SEED_DOMAIN: &[u8] = b"latchet local-names seed";
+
+/// Largest saved table [PinnedNames::decode] reads: the header lines plus
+/// [MAX_REMEMBERED] entries of the longest name.
+pub const MAX_SAVED_BYTES: usize = 128 + MAX_REMEMBERED * (8 + mapping::MAX_MAPPED_NAME);
+
+/// Why a saved table was not used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreError {
+    /// The table was saved for another block or another seed; its offsets
+    /// mean nothing now.
+    Stale,
+    /// The file is not a table this release wrote.
+    Damaged(&'static str),
+}
+
+impl std::fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RestoreError::Stale => f.write_str("it was saved for another block or seed"),
+            RestoreError::Damaged(reason) => write!(f, "it is damaged: {reason}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Slot {
     name: String,
@@ -54,6 +86,10 @@ pub struct PinnedNames {
     /// Tombstones by age.
     tombstones: BTreeMap<u64, u16>,
     next_tombstone: u64,
+    /// Counts changes to the slots, so a caller saves only after a change.
+    revision: u64,
+    /// The revision [take_unsaved](PinnedNames::take_unsaved) last returned.
+    saved: u64,
 }
 
 impl PinnedNames {
@@ -66,7 +102,153 @@ impl PinnedNames {
             by_name: HashMap::new(),
             tombstones: BTreeMap::new(),
             next_tombstone: 0,
+            revision: 0,
+            saved: 0,
         }
+    }
+
+    /// The table saved for this block and seed, or an empty one.
+    ///
+    /// `saved` is what the state directory holds: nothing, the bytes of the
+    /// file, or why it could not be read. A table that cannot be used is
+    /// logged and replaced by an empty one, which only costs the names the
+    /// addresses they had before.
+    pub fn restore(
+        block: LocalBlock,
+        seed: [u8; 16],
+        saved: Result<Option<Vec<u8>>, String>,
+    ) -> Self {
+        let bytes = match saved {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Self::new(block, seed),
+            Err(error) => {
+                tracing::warn!(%error, "the saved local addresses of the peer names could not be read; they are given out again");
+                return Self::new(block, seed);
+            }
+        };
+        match Self::decode(block, seed, &bytes) {
+            Ok(table) => table,
+            Err(error @ RestoreError::Stale) => {
+                tracing::info!(reason = %error, "the saved local addresses of the peer names are not used");
+                Self::new(block, seed)
+            }
+            Err(error) => {
+                tracing::warn!(reason = %error, "the saved local addresses of the peer names are not used; they are given out again");
+                Self::new(block, seed)
+            }
+        }
+    }
+
+    /// The encoded table when it changed since the last call (or since it was
+    /// made or restored), so the caller writes the file only after a change.
+    pub fn take_unsaved(&mut self) -> Option<Vec<u8>> {
+        if self.revision == self.saved {
+            return None;
+        }
+        self.saved = self.revision;
+        Some(self.encode())
+    }
+
+    /// Changes with every name placed, buried, revived or forgotten. Equal
+    /// revisions of one table hold the same slots.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The table as text for the state directory.
+    ///
+    /// One header line, the block, a fingerprint of the seed (the seed itself
+    /// stays in the node preferences), then one line per slot: `L <slot>
+    /// <name>` for a live name and `T <slot> <name>` for a tombstone, the
+    /// tombstones oldest first.
+    pub fn encode(&self) -> Vec<u8> {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(96 + self.slots.len() * 48);
+        let _ = writeln!(out, "{SAVED_HEADER}");
+        let _ = writeln!(out, "block {}", self.block.network());
+        let _ = writeln!(out, "seed {}", seed_fingerprint(&self.seed));
+        for (index, slot) in &self.slots {
+            if slot.tombstone.is_none() {
+                let _ = writeln!(out, "L {index} {}", slot.name);
+            }
+        }
+        for index in self.tombstones.values() {
+            if let Some(slot) = self.slots.get(index) {
+                let _ = writeln!(out, "T {index} {}", slot.name);
+            }
+        }
+        out.into_bytes()
+    }
+
+    /// Reads a table [encode](Self::encode) wrote for the same block and seed.
+    ///
+    /// Every name keeps the slot it had, live names stay live and tombstones
+    /// keep their order, so the next [sync](Self::sync) treats the names as if
+    /// the table had never gone away. Anything that is not exactly such a
+    /// table is refused whole; the caller then starts an empty one.
+    pub fn decode(block: LocalBlock, seed: [u8; 16], bytes: &[u8]) -> Result<Self, RestoreError> {
+        if bytes.len() > MAX_SAVED_BYTES {
+            return Err(RestoreError::Damaged("larger than the limit"));
+        }
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| RestoreError::Damaged("not UTF-8 text"))?;
+        let mut lines = text.lines();
+        if lines.next() != Some(SAVED_HEADER) {
+            return Err(RestoreError::Damaged("unknown header"));
+        }
+        let saved_block = lines
+            .next()
+            .and_then(|line| line.strip_prefix("block "))
+            .and_then(|value| value.parse::<Ipv4Addr>().ok())
+            .ok_or(RestoreError::Damaged("no block line"))?;
+        let saved_seed = lines
+            .next()
+            .and_then(|line| line.strip_prefix("seed "))
+            .ok_or(RestoreError::Damaged("no seed line"))?;
+        if saved_block != block.network() || saved_seed != seed_fingerprint(&seed) {
+            return Err(RestoreError::Stale);
+        }
+        let mut table = Self::new(block, seed);
+        for line in lines {
+            if table.slots.len() >= MAX_REMEMBERED {
+                return Err(RestoreError::Damaged("too many names"));
+            }
+            let mut parts = line.split(' ');
+            let live = match parts.next() {
+                Some("L") => true,
+                Some("T") => false,
+                _ => return Err(RestoreError::Damaged("unknown entry")),
+            };
+            let index = parts
+                .next()
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|index| *index < PINNED_SLOTS)
+                .ok_or(RestoreError::Damaged("bad slot"))?;
+            let name = parts.next().ok_or(RestoreError::Damaged("no name"))?;
+            if parts.next().is_some() || mapping::normalize(name).as_deref() != Some(name) {
+                return Err(RestoreError::Damaged("bad name"));
+            }
+            if table.slots.contains_key(&index) || table.by_name.contains_key(name) {
+                return Err(RestoreError::Damaged("a slot or name twice"));
+            }
+            let tombstone = if live {
+                None
+            } else {
+                let age = table.next_tombstone;
+                table.next_tombstone += 1;
+                table.tombstones.insert(age, index);
+                Some(age)
+            };
+            table.slots.insert(
+                index,
+                Slot {
+                    name: name.to_owned(),
+                    tombstone,
+                },
+            );
+            table.by_name.insert(name.to_owned(), index);
+        }
+        Ok(table)
     }
 
     /// The block the addresses are in.
@@ -150,7 +332,10 @@ impl PinnedNames {
     /// Moves the table to another block. Every name keeps its offset, so the
     /// same seed and names give the same last two bytes in any block.
     pub fn rebuild(&mut self, block: LocalBlock) {
-        self.block = block;
+        if self.block != block {
+            self.block = block;
+            self.revision += 1;
+        }
     }
 
     fn address(&self, index: u16) -> Ipv4Addr {
@@ -194,12 +379,14 @@ impl PinnedNames {
         self.next_tombstone += 1;
         slot.tombstone = Some(age);
         self.tombstones.insert(age, index);
+        self.revision += 1;
     }
 
     fn revive(&mut self, index: u16) {
         if let Some(slot) = self.slots.get_mut(&index) {
             if let Some(age) = slot.tombstone.take() {
                 self.tombstones.remove(&age);
+                self.revision += 1;
             }
         }
     }
@@ -212,6 +399,7 @@ impl PinnedNames {
         if let Some(slot) = self.slots.remove(&index) {
             self.by_name.remove(&slot.name);
         }
+        self.revision += 1;
         true
     }
 
@@ -227,6 +415,7 @@ impl PinnedNames {
                     tombstone: None,
                 });
                 self.by_name.insert(name, index);
+                self.revision += 1;
                 return;
             }
             probes += 1;
@@ -257,6 +446,19 @@ impl PinnedNames {
     fn tombstone_count(&self) -> usize {
         self.tombstones.len()
     }
+}
+
+/// A short value that tells whether a saved table belongs to a seed, without
+/// writing the seed a second time.
+fn seed_fingerprint(seed: &[u8; 16]) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(SEED_DOMAIN);
+    context.update(seed);
+    let digest = context.finish();
+    digest.as_ref()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -464,5 +666,236 @@ mod tests {
             table.name_of(Ipv4Addr::new(first, second, third, fourth)),
             None
         );
+    }
+
+    /// Two names with the same first slot under [SEED], in name order, and
+    /// that slot.
+    fn colliding_pair(skip: &[u16]) -> (String, String, u16) {
+        let table = PinnedNames::new(block(0), SEED);
+        let mut seen: HashMap<u16, String> = HashMap::new();
+        for index in 0..5_000 {
+            let name = format!("p{index}.latchet.internal");
+            let first = table.first_slot(&name);
+            if first + 2 >= PINNED_SLOTS || skip.iter().any(|taken| first.abs_diff(*taken) < 3) {
+                continue;
+            }
+            if let Some(other) = seen.get(&first) {
+                let mut pair = [other.clone(), name];
+                pair.sort();
+                let [low, high] = pair;
+                return (low, high, first);
+            }
+            seen.insert(first, name);
+        }
+        panic!("no two names share a first slot");
+    }
+
+    fn restart(table: &PinnedNames) -> PinnedNames {
+        PinnedNames::decode(table.block(), SEED, &table.encode()).expect("the saved table")
+    }
+
+    fn slot_address(index: u16) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(block(0).pinned().network()) + 1 + u32::from(index))
+    }
+
+    /// The name that sorts last arrives first and takes the shared first slot;
+    /// the other one arrives later and takes the next slot. Placing both again
+    /// from scratch would swap them, so the saved table is what a restart uses.
+    #[test]
+    fn a_late_name_with_a_taken_first_slot_keeps_its_address_after_a_restart() {
+        let (low, high, first) = colliding_pair(&[]);
+        let mut table = PinnedNames::new(block(0), SEED);
+        table.sync([high.as_str()]);
+        table.sync([high.as_str(), low.as_str()]);
+        assert_eq!(table.address_of(&high), Some(slot_address(first)));
+        assert_eq!(table.address_of(&low), Some(slot_address(first + 1)));
+
+        // What a restart without the saved table would give.
+        let mut fresh = PinnedNames::new(block(0), SEED);
+        fresh.sync([high.as_str(), low.as_str()]);
+        assert_eq!(fresh.address_of(&low), Some(slot_address(first)));
+
+        let mut restarted = restart(&table);
+        restarted.sync([low.as_str(), high.as_str()]);
+        assert_eq!(snapshot(&restarted), snapshot(&table));
+        assert_eq!(restarted.address_of(&high), Some(slot_address(first)));
+        assert_eq!(restarted.address_of(&low), Some(slot_address(first + 1)));
+    }
+
+    /// A tombstone keeps its slot, so a later name with the same first slot
+    /// goes next to it; after a restart that name stays there, and the buried
+    /// name still gets its old slot back.
+    #[test]
+    fn a_name_pushed_aside_by_a_tombstone_keeps_its_address_after_a_restart() {
+        let (low, high, first) = colliding_pair(&[]);
+        let mut table = PinnedNames::new(block(0), SEED);
+        table.sync([low.as_str()]);
+        table.sync(std::iter::empty());
+        table.sync([high.as_str()]);
+        assert_eq!(table.address_of(&high), Some(slot_address(first + 1)));
+        assert_eq!(table.tombstone_count(), 1);
+
+        let mut restarted = restart(&table);
+        assert_eq!(restarted.tombstone_count(), 1);
+        restarted.sync([high.as_str()]);
+        assert_eq!(restarted.address_of(&high), Some(slot_address(first + 1)));
+        assert_eq!(restarted.name_of(slot_address(first)), None);
+        restarted.sync([high.as_str(), low.as_str()]);
+        assert_eq!(restarted.address_of(&low), Some(slot_address(first)));
+    }
+
+    /// Tombstones come back in the order they were made, so the oldest one is
+    /// still the first to give way.
+    #[test]
+    fn a_saved_table_keeps_the_tombstone_order() {
+        let all = names(5);
+        let mut table = PinnedNames::new(block(0), SEED);
+        table.sync(all.iter().map(String::as_str));
+        for index in [3, 0, 4] {
+            let kept: Vec<&str> = all
+                .iter()
+                .map(String::as_str)
+                .filter(|name| table.address_of(name).is_some() && *name != all[index])
+                .collect();
+            table.sync(kept);
+        }
+        let mut restarted = restart(&table);
+        assert_eq!(restarted.take_unsaved(), None, "a restored table is saved");
+        let order = |table: &PinnedNames| -> Vec<String> {
+            table
+                .tombstones
+                .values()
+                .map(|index| table.slots[index].name.clone())
+                .collect()
+        };
+        assert_eq!(
+            order(&restarted),
+            [all[3].clone(), all[0].clone(), all[4].clone()]
+        );
+        assert_eq!(order(&restarted), order(&table));
+        assert_eq!(restarted.encode(), table.encode());
+    }
+
+    #[test]
+    fn a_saved_table_for_another_block_or_seed_is_stale() {
+        let table = table(&names(20));
+        let bytes = table.encode();
+        assert_eq!(
+            PinnedNames::decode(block(1), SEED, &bytes).err(),
+            Some(RestoreError::Stale)
+        );
+        assert_eq!(
+            PinnedNames::decode(block(0), [8; 16], &bytes).err(),
+            Some(RestoreError::Stale)
+        );
+        assert!(PinnedNames::decode(block(0), SEED, &bytes).is_ok());
+    }
+
+    #[test]
+    fn a_damaged_saved_table_is_refused_whole() {
+        let table = table(&names(20));
+        let good = String::from_utf8(table.encode()).expect("text");
+        let (head, body) = good.split_at(good.find("\nL ").expect("an entry") + 1);
+        let first_entry = body.lines().next().expect("an entry");
+        let cases: Vec<(&str, String)> = vec![
+            ("empty", String::new()),
+            ("header", good.replacen("local-names 1", "local-names 2", 1)),
+            ("block", good.replacen("block ", "block x", 1)),
+            ("no seed", good.replacen("seed ", "sead ", 1)),
+            ("kind", format!("{head}X{}", &body[1..])),
+            (
+                "slot range",
+                format!("{head}L 16382 x.latchet.internal\n{body}"),
+            ),
+            (
+                "slot text",
+                format!("{head}L -1 x.latchet.internal\n{body}"),
+            ),
+            (
+                "upper case",
+                format!("{head}L 9 X.latchet.internal\n{body}"),
+            ),
+            ("bad name", format!("{head}L 9 a..b\n{body}")),
+            (
+                "extra field",
+                format!("{head}L 9 x.latchet.internal 1\n{body}"),
+            ),
+            ("no name", format!("{head}L 9\n{body}")),
+            ("slot twice", format!("{head}{first_entry}\n{body}")),
+            (
+                "name twice",
+                format!(
+                    "{head}L 16000 {}\n{body}",
+                    first_entry.rsplit(' ').next().expect("name")
+                ),
+            ),
+        ];
+        for (case, text) in cases {
+            assert!(
+                matches!(
+                    PinnedNames::decode(block(0), SEED, text.as_bytes()),
+                    Err(RestoreError::Damaged(_))
+                ),
+                "{case}"
+            );
+        }
+        let mut binary = good.clone().into_bytes();
+        binary.push(0xff);
+        assert!(PinnedNames::decode(block(0), SEED, &binary).is_err());
+        let huge = vec![b'L'; MAX_SAVED_BYTES + 1];
+        assert!(PinnedNames::decode(block(0), SEED, &huge).is_err());
+    }
+
+    #[test]
+    fn a_saved_table_holds_at_most_the_remembered_names() {
+        let table = table(&names(MAX_REMEMBERED));
+        let bytes = table.encode();
+        assert!(bytes.len() <= MAX_SAVED_BYTES);
+        let restored = PinnedNames::decode(block(0), SEED, &bytes).expect("restored");
+        assert_eq!(restored.len(), MAX_REMEMBERED);
+        let mut text = String::from_utf8(bytes).expect("text");
+        let free = (0..PINNED_SLOTS)
+            .find(|index| !table.slots.contains_key(index))
+            .expect("a free slot");
+        text.push_str(&format!("T {free} one-more.latchet.internal\n"));
+        assert_eq!(
+            PinnedNames::decode(block(0), SEED, text.as_bytes()).err(),
+            Some(RestoreError::Damaged("too many names"))
+        );
+    }
+
+    #[test]
+    fn the_revision_moves_only_when_a_slot_changes() {
+        let all = names(10);
+        let mut table = PinnedNames::new(block(0), SEED);
+        table.sync(all.iter().map(String::as_str));
+        let placed = table.revision();
+        table.sync(all.iter().rev().map(String::as_str));
+        assert_eq!(table.revision(), placed);
+        table.sync(all[1..].iter().map(String::as_str));
+        let buried = table.revision();
+        assert_ne!(buried, placed);
+        table.sync(all.iter().map(String::as_str));
+        assert_ne!(table.revision(), buried);
+        let revived = table.revision();
+        table.rebuild(block(0));
+        assert_eq!(table.revision(), revived);
+        assert!(table.take_unsaved().is_some());
+        assert_eq!(table.take_unsaved(), None);
+        table.sync(all.iter().map(String::as_str));
+        assert_eq!(table.take_unsaved(), None);
+        table.sync(all[2..].iter().map(String::as_str));
+        assert!(table.take_unsaved().is_some());
+    }
+
+    #[test]
+    fn restoring_falls_back_to_an_empty_table() {
+        let saved = table(&names(5)).encode();
+        let restored = PinnedNames::restore(block(0), SEED, Ok(Some(saved.clone())));
+        assert_eq!(restored.len(), 5);
+        assert!(PinnedNames::restore(block(0), SEED, Ok(None)).is_empty());
+        assert!(PinnedNames::restore(block(0), SEED, Err("unreadable".into())).is_empty());
+        assert!(PinnedNames::restore(block(1), SEED, Ok(Some(saved))).is_empty());
+        assert!(PinnedNames::restore(block(0), SEED, Ok(Some(b"junk".to_vec()))).is_empty());
     }
 }

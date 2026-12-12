@@ -109,7 +109,12 @@ pub async fn start(
     let bridge = TunBridge::start(options, Arc::clone(&network) as Arc<dyn PeerNetwork>).await?;
     let ip6 = overlay6_cidr.is_some()
         && crate::sys::host_net::ipv6_disabled(Some(bridge.device_name())) != Some(true);
-    let names = Arc::new(LocalNames::new(block, guard.seed(), ip6));
+    let names = Arc::new(LocalNames::new(
+        block,
+        guard.seed(),
+        &guard.state_location(),
+        ip6,
+    ));
     network.set_names(Arc::clone(&names));
     let responder = bridge.responder();
     let files = bridge.name_files();

@@ -173,6 +173,9 @@ pub const NODE_KEY_FILE: &str = "node.key";
 pub const STATE_FILE: &str = "state.json";
 /// Node preferences file name: what the local administrator switched on.
 pub const NODE_CONFIG_FILE: &str = "node-config.json";
+/// File that keeps which local address TUN mode gave each peer name, so a
+/// restart gives every name the same address.
+pub const LOCAL_NAMES_FILE: &str = "local-names.txt";
 /// File that holds the ports and forwards the `expose` and `forward` commands
 /// added, restored at the next start.
 pub const PUBLISHED_FILE: &str = "published.json";
