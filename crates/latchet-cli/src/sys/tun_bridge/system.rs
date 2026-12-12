@@ -265,14 +265,14 @@ pub async fn start_system(
     // The hosts block is written on every system, also next to a resolver
     // connection: it answers before any resolver does and names the peers when
     // the resolver connection does not reach the answerer.
+    // A hosts file that cannot be written now stays in the name files: every
+    // later write tries again, and its failure is what tells the user which
+    // file is in the way.
     let hosts = HostsBlock::new(options.hosts_path.clone());
-    let hosts = match hosts.write(&[]) {
-        Ok(_) => Some(hosts),
-        Err(error) => {
-            warn!(%error, "the managed hosts block could not be written");
-            None
-        }
-    };
+    if let Err(error) = hosts.write(&[]) {
+        warn!(%error, "the managed hosts block could not be written");
+    }
+    let hosts = Some(hosts);
     let files = Arc::new(Mutex::new(NameFiles::new(hosts, resolver, block.dns())));
     let initial = match &map {
         Some(map) => {
