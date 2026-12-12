@@ -11,8 +11,10 @@
 #   install -m 0600 -o root -g root /etc/latchet/join.env  # LATCHET_JOIN=...
 #   systemctl daemon-reload && systemctl enable --now latchet
 #
-# On a host that does not run systemd-resolved, install the drop-in as well.
-# It is the only supported way to give the daemon write access under /etc:
+# The daemon edits the marked block of node names in /etc/hosts, which this unit
+# allows, and nothing else under /etc. To have it rewrite /etc/resolv.conf
+# instead, change --dns to --dns=resolv-conf in ExecStart and install the
+# drop-in, the only supported way to give the daemon write access to all of /etc:
 #   install -d -m 0755 /etc/systemd/system/latchet.service.d
 #   install -m 0644 packaging/systemd/latchet.service.d/resolv-conf.conf \
 #       /etc/systemd/system/latchet.service.d/
@@ -20,17 +22,12 @@
 #
 # ExecStart enables TUN mode with DNS answering. A machine that runs
 # systemd-resolved keeps /etc/resolv.conf as its own: the daemon configures the
-# latchet0 link per link through resolvectl and never edits a file under /etc,
-# which is why this unit leaves /etc read-only. NetworkManager in its dnsmasq
-# mode is connected the same way, per domain, through its own command. A machine
-# with neither gets only the marked block in /etc/hosts, and therefore needs the
-# drop-in above; so does a daemon started with --tun but without --dns. Change
-# --dns to --dns=resolv-conf to put the answerer among the machine's servers
-# instead (through openresolv where it owns /etc/resolv.conf, otherwise by
-# rewriting the file), which also needs the drop-in.
+# latchet0 link per link through resolvectl. NetworkManager in its dnsmasq mode
+# is connected the same way, per domain, through its own command. A machine with
+# neither gets only the marked block in /etc/hosts.
 # For a daemon that never creates the device remove --tun --dns from ExecStart
 # and drop the AmbientCapabilities, CapabilityBoundingSet, DeviceAllow lines and
-# the /var/lib/latchet entry in ReadWritePaths.
+# the /var/lib/latchet and /etc/hosts entries in ReadWritePaths.
 
 [Unit]
 Description=Latchet private network daemon
@@ -111,10 +108,13 @@ DeviceAllow=/dev/net/tun rw
 # CAP_NET_ADMIN covers creating the device and changing the routes.
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
-# The state directory is the only path this unit makes writable. Everything
-# under /etc stays read-only; the optional drop-in adds /etc back for hosts
-# that do not run systemd-resolved.
-ReadWritePaths=/var/lib/latchet
+# The state directory and the hosts file are the only paths this unit makes
+# writable. The daemon keeps its managed block of node names in /etc/hosts; a
+# bind-mounted single file cannot be replaced by a rename inside the read-only
+# /etc, so it is rewritten in place. Everything else under /etc stays
+# read-only; the optional drop-in adds /etc back for hosts that rewrite the
+# resolver file.
+ReadWritePaths=/var/lib/latchet -/etc/hosts
 
 [Install]
 WantedBy=multi-user.target

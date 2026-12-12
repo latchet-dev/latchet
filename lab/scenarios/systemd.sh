@@ -16,8 +16,9 @@
 #                configuration, and systemctl stop removes the per-link
 #                configuration again
 #   hardening    inside the daemon's own mount namespace /etc is not writable
-#                and the state directory is, with the unit's default
-#                ReadWritePaths; the packaged drop-in is what grants /etc
+#                except the hosts file, and the state directory is, with the
+#                unit's default ReadWritePaths; the daemon's managed block is
+#                in /etc/hosts; the packaged drop-in is what grants all of /etc
 #   no-resolved  with systemd-resolved stopped, the drop-in is installed and
 #                the daemon, asked for --dns=resolv-conf, takes the managed
 #                resolver block path: the block
@@ -232,6 +233,31 @@ else
                 fail_step "hardening.etc-read-only" "the /etc write failed for an unexpected reason: $probe" ;;
         esac
     fi
+    # The one file the daemon may edit under /etc is the hosts file, and it can
+    # only be edited in place: a rename needs the read-only directory.
+    if lab_compose exec -T systemd sh -c "nsenter -t $main_pid -m -- sh -c 'cat /etc/hosts > /dev/null && : >> /etc/hosts'" 2>/dev/null; then
+        pass_step "hardening.hosts-writable"
+    else
+        fail_step "hardening.hosts-writable" "/etc/hosts is not writable inside the daemon mount namespace"
+    fi
+    if lab_compose exec -T systemd sh -c "nsenter -t $main_pid -m -- sh -c 'printf x > /etc/.latchet-hosts-probe'" >/dev/null 2>&1; then
+        lab_compose exec -T systemd rm -f /etc/.latchet-hosts-probe >/dev/null 2>&1 || true
+        fail_step "hardening.hosts-only" "a new file in /etc could be created next to the hosts file"
+    else
+        pass_step "hardening.hosts-only"
+    fi
+fi
+# The daemon wrote its managed block of node names into the hosts file through
+# the sandbox, and did not report the file as read-only.
+if lab_compose exec -T systemd grep -q 'managed host names below' /etc/hosts; then
+    pass_step "daemon.hosts-block-written"
+else
+    fail_step "daemon.hosts-block-written" "the managed block is not in /etc/hosts"
+fi
+if lab_compose exec -T systemd sh -c "journalctl -u latchet.service -o cat --no-pager | grep -q 'managed hosts block could not be written'"; then
+    fail_step "daemon.hosts-no-warning" "the daemon reported that it could not write the hosts file"
+else
+    pass_step "daemon.hosts-no-warning"
 fi
 
 # 3c. the per-link configuration exists: the latchet0 link points at the
