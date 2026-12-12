@@ -373,7 +373,9 @@ when Tailscale or another program holds addresses in `100.64.0.0/10`. A block
 that contains the default gateway, a system name server, the control server or a
 relay is skipped too. When the system's DNS server answers `example.com` with
 an address in `198.18.0.0/15`, as a router running a proxy app in fake-ip mode
-does, both blocks in that range are skipped.
+does, both blocks in that range are skipped. Latchet asks this when TUN mode
+starts, and again only after the system's name servers or default gateway
+change.
 
 Inside the block:
 

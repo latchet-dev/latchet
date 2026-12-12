@@ -80,6 +80,9 @@ pub struct TunGuard {
     /// be given its IPv6 address has nothing to leak, and asking the kernel
     /// about that address would only find the host's default route.
     ipv6_on: std::sync::atomic::AtomicBool,
+    /// The fake-ip probe of this run: made at the start, and again only when
+    /// the name servers or the default gateways change.
+    fake_ip: Arc<host_net::FakeIpProbe>,
 }
 
 /// A block given up for another one, and why.
@@ -216,7 +219,8 @@ impl TunGuard {
         spec: GuardSpec,
         given_up: &[Blocked],
     ) -> Result<Arc<Self>, StartError> {
-        let facts = read_facts(&spec).await;
+        let fake_ip = Arc::new(host_net::FakeIpProbe::default());
+        let facts = read_facts(&spec, Arc::clone(&fake_ip)).await;
         let map = node.netmap();
         let location = spec
             .state_dir
@@ -261,6 +265,7 @@ impl TunGuard {
             lost6,
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
             ipv6_on: std::sync::atomic::AtomicBool::new(false),
+            fake_ip,
         }))
     }
 
@@ -359,6 +364,7 @@ impl TunGuard {
             &self.spec.resolv_conf,
             self.spec.control_host.as_deref(),
             Some(self.block.self_addr()),
+            Some(&self.fake_ip),
         ) else {
             return targets.to_vec();
         };
@@ -510,6 +516,7 @@ impl TunGuard {
             relays,
             resolver: own_resolver(&self.spec, self.block),
             check6: self.checks6(),
+            fake_ip: Arc::clone(&self.fake_ip),
         }
     }
 }
@@ -533,6 +540,7 @@ struct RoundInputs {
     relays: Vec<Ipv4Addr>,
     resolver: Option<Ipv4Addr>,
     check6: bool,
+    fake_ip: Arc<host_net::FakeIpProbe>,
 }
 
 /// What one round found.
@@ -597,6 +605,7 @@ fn round(inputs: &RoundInputs) -> Round {
         &inputs.resolv_conf,
         inputs.control_host.as_deref(),
         Some(own),
+        Some(&inputs.fake_ip),
     )
     .ok();
     let conflicts = facts
@@ -653,13 +662,15 @@ where
     Some(second)
 }
 
-async fn read_facts(spec: &GuardSpec) -> Option<HostFacts> {
+async fn read_facts(spec: &GuardSpec, fake_ip: Arc<host_net::FakeIpProbe>) -> Option<HostFacts> {
     let resolv = spec.resolv_conf.clone();
     let control = spec.control_host.clone();
-    tokio::task::spawn_blocking(move || host_net::gather(&resolv, control.as_deref(), None).ok())
-        .await
-        .ok()
-        .flatten()
+    tokio::task::spawn_blocking(move || {
+        host_net::gather(&resolv, control.as_deref(), None, Some(&fake_ip)).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The answerer address the system resolver may name, which is ours.
@@ -735,8 +746,12 @@ pub fn preflight_report(
 ) -> TunChecks {
     // TUN mode is not running, so no device on this host is this daemon's.
     let device = "";
-    let Ok(facts) = host_net::gather(std::path::Path::new("/etc/resolv.conf"), control_host, None)
-    else {
+    let Ok(facts) = host_net::gather(
+        std::path::Path::new("/etc/resolv.conf"),
+        control_host,
+        None,
+        None,
+    ) else {
         return TunChecks::default();
     };
     let mut checks = TunChecks {
@@ -808,6 +823,7 @@ mod tests {
             lost6,
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
             ipv6_on: std::sync::atomic::AtomicBool::new(false),
+            fake_ip: Default::default(),
         }
     }
 
