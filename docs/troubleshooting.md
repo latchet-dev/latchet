@@ -389,6 +389,18 @@ gone. `latchet status --json` shows this code in `control`.
 **What to do.** Ask an administrator to add the node back, then join again with a
 fresh join key.
 
+### `node_limit`
+
+**When it appears.** The network already holds as many nodes as its operator
+allows, so a new node cannot register.
+
+**How to confirm.** `latchet status --json` shows this code in `control`. On a
+self-hosted server, `latchet-server --data DIR admin node list` shows the nodes
+that are counted.
+
+**What to do.** Remove nodes you no longer use, or ask the network's operator to
+raise the limit.
+
 ### `server_key_changed`
 
 **When it appears.** The control plane rotated its server key and this node pins

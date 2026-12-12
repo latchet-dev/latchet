@@ -48,6 +48,8 @@ pub enum ErrorCode {
     NodeExpired,
     /// The node was removed from the network by an administrator.
     NodeRemoved,
+    /// The network has reached the number of nodes it may hold.
+    NodeLimit,
     /// No shared protocol version exists between the two sides.
     VersionUnsupported,
     /// A frame exceeded the maximum control frame size.
@@ -173,6 +175,7 @@ impl ErrorCode {
         ErrorCode::JoinSecretExhausted,
         ErrorCode::NodeExpired,
         ErrorCode::NodeRemoved,
+        ErrorCode::NodeLimit,
         ErrorCode::VersionUnsupported,
         ErrorCode::FrameTooLarge,
         ErrorCode::RateLimited,
@@ -244,6 +247,7 @@ impl ErrorCode {
             ErrorCode::JoinSecretExhausted => "join_secret_exhausted",
             ErrorCode::NodeExpired => "node_expired",
             ErrorCode::NodeRemoved => "node_removed",
+            ErrorCode::NodeLimit => "node_limit",
             ErrorCode::VersionUnsupported => "version_unsupported",
             ErrorCode::FrameTooLarge => "frame_too_large",
             ErrorCode::RateLimited => "rate_limited",
@@ -316,6 +320,7 @@ impl ErrorCode {
             ErrorCode::JoinSecretExhausted => "The join key has no uses left.",
             ErrorCode::NodeExpired => "This node has expired.",
             ErrorCode::NodeRemoved => "This node was removed from the network.",
+            ErrorCode::NodeLimit => "This network has reached its node limit.",
             ErrorCode::VersionUnsupported => "The two sides speak different protocol versions.",
             ErrorCode::FrameTooLarge => "A frame exceeded the maximum frame size.",
             ErrorCode::RateLimited => "Too many requests were sent.",
@@ -414,6 +419,7 @@ impl ErrorCode {
             ErrorCode::JoinSecretExhausted => "Ask an administrator for a new join key.",
             ErrorCode::NodeExpired => "Join again with a fresh join key.",
             ErrorCode::NodeRemoved => "Ask an administrator to add the node back, then join again with a fresh join key.",
+            ErrorCode::NodeLimit => "Remove nodes you no longer use, or ask the network's operator to raise the limit.",
             ErrorCode::VersionUnsupported => "Upgrade the side that runs the older release so both run the same release.",
             ErrorCode::FrameTooLarge => "Reduce the size of the request; the limit is documented in the protocol reference.",
             ErrorCode::RateLimited => "Wait a moment and retry; the client backs off automatically.",
@@ -498,6 +504,7 @@ impl ErrorCode {
             "join_secret_exhausted" => ErrorCode::JoinSecretExhausted,
             "node_expired" => ErrorCode::NodeExpired,
             "node_removed" => ErrorCode::NodeRemoved,
+            "node_limit" => ErrorCode::NodeLimit,
             "version_unsupported" => ErrorCode::VersionUnsupported,
             "frame_too_large" => ErrorCode::FrameTooLarge,
             "rate_limited" => ErrorCode::RateLimited,
@@ -687,6 +694,19 @@ mod tests {
             assert_eq!(ErrorCode::parse(s), Some(code), "{s} does not round-trip");
             assert_eq!(code.to_string(), s);
         }
+    }
+
+    #[test]
+    fn node_limit_round_trips_with_its_text() {
+        assert_eq!(ErrorCode::parse("node_limit"), Some(ErrorCode::NodeLimit));
+        assert_eq!(ErrorCode::NodeLimit.as_str(), "node_limit");
+        assert_eq!(
+            ErrorCode::NodeLimit.default_message(),
+            "This network has reached its node limit."
+        );
+        let json = serde_json::to_value(ErrorObject::from_code(ErrorCode::NodeLimit)).unwrap();
+        let back: ErrorObject = serde_json::from_value(json).unwrap();
+        assert_eq!(back.code, ErrorCode::NodeLimit);
     }
 
     #[test]

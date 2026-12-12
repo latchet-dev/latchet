@@ -2445,10 +2445,7 @@ impl Server {
             }
         }
         if state.nodes.len() >= MAX_NODES {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                "The network already holds the maximum number of nodes.",
-            ));
+            return Err(ErrorObject::from_code(ErrorCode::NodeLimit));
         }
         let Some(secret) = params.join_secret.as_ref() else {
             // A saved identity reconnecting without a join key is not a new

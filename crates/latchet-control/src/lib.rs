@@ -238,22 +238,29 @@ pub trait Handler: Send + Sync + 'static {
 /// ends, which turns a join burst into a number an operator can read. Dropping
 /// the guard releases the count, so a connection that fails its handshake or
 /// sends something else first cannot leave the figure stuck above zero.
+///
+/// It also owns the connection's slot in the unregistered-connection limit,
+/// so that limit bounds sockets that have not registered yet and does not cap
+/// how many nodes can stay online.
 struct PendingRegistration<H: Handler> {
     handler: Arc<H>,
     counted: bool,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl<H: Handler> PendingRegistration<H> {
-    fn new(handler: Arc<H>) -> Self {
+    fn new(handler: Arc<H>, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
         handler.pending_registration(1);
         Self {
             handler,
             counted: true,
+            permit: Some(permit),
         }
     }
 
     /// The connection registered and is no longer waiting.
     fn registered(&mut self) {
+        self.permit = None;
         if self.counted {
             self.counted = false;
             self.handler.pending_registration(-1);
@@ -471,11 +478,10 @@ impl<H: Handler> ControlServer<H> {
             let server = self.clone();
             let handler = Arc::clone(&self.handler);
             tokio::spawn(async move {
-                let pending = PendingRegistration::new(handler);
+                let pending = PendingRegistration::new(handler, permit);
                 if let Err(error) = server.connection(stream, peer, &acceptor, pending).await {
                     debug!(%peer, %error, "control connection ended");
                 }
-                drop(permit);
             });
         }
         info!("control listener stopped");
@@ -500,11 +506,10 @@ impl<H: Handler> ControlServer<H> {
                 return;
             }
         };
-        let pending = PendingRegistration::new(Arc::clone(&self.handler));
+        let pending = PendingRegistration::new(Arc::clone(&self.handler), permit);
         if let Err(error) = self.serve_handshake(tls, peer, pending).await {
             debug!(%peer, %error, "control connection ended");
         }
-        drop(permit);
     }
 
     async fn connection(

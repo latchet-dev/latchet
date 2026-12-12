@@ -1110,6 +1110,36 @@ async fn connections_above_the_unregistered_limit_are_dropped() {
 }
 
 #[tokio::test]
+async fn registered_connections_do_not_use_up_the_unregistered_limit() {
+    let config = Config {
+        max_unregistered: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let mut first = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&[31u8; 32]).unwrap(),
+    )
+    .await;
+    first.register().await;
+    // The first node stays connected and registered; its slot is free again,
+    // so another node can still join.
+    let mut second = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&[32u8; 32]).unwrap(),
+    )
+    .await;
+    second.register().await;
+    first.send(2, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        first.next().await,
+        Message::Response(Response::Ok { id: 2, .. })
+    ));
+}
+
+#[tokio::test]
 async fn a_node_cannot_hold_more_connections_than_the_limit() {
     let config = Config {
         max_connections_per_node: 1,
