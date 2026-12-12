@@ -429,6 +429,11 @@ impl RoutePlan {
         format!("{}/{}", self.network, self.prefix_len)
     }
 
+    /// True for an IPv6 route.
+    pub fn is_v6(&self) -> bool {
+        self.network.is_ipv6()
+    }
+
     /// The command that installs the route with this host's route tool.
     pub fn add_command(&self) -> (String, Vec<String>) {
         self.command_for(crate::sys::tun::ROUTE_TOOL, true)
@@ -647,6 +652,57 @@ pub fn configure_ipv6_address(
     let (program, args) =
         ipv6_address_command(crate::sys::tun::ROUTE_TOOL, device, address, prefix_len);
     run_checked(runner, &program, &args)
+}
+
+/// The prefix length the IPv6 overlay address is added with.
+pub const OVERLAY_V6_PREFIX: u8 = 48;
+
+/// Takes the IPv6 overlay address off the device again; with it goes the
+/// connected route of its prefix. A failure is logged, not returned: the
+/// address is removed with the device at the latest.
+pub fn remove_ipv6_address(
+    runner: &dyn CommandRunner,
+    device: &str,
+    address: Ipv6Addr,
+    prefix_len: u8,
+) {
+    let (program, args) = match crate::sys::tun::ROUTE_TOOL {
+        RouteTool::Ip => (
+            String::from("ip"),
+            vec![
+                String::from("-6"),
+                String::from("addr"),
+                String::from("del"),
+                format!("{address}/{prefix_len}"),
+                String::from("dev"),
+                device.to_owned(),
+            ],
+        ),
+        RouteTool::Bsd => (
+            String::from("ifconfig"),
+            vec![
+                device.to_owned(),
+                String::from("inet6"),
+                format!("{address}/{prefix_len}"),
+                String::from("-alias"),
+            ],
+        ),
+        RouteTool::Netsh => (
+            crate::sys::tun::netsh(),
+            vec![
+                String::from("interface"),
+                String::from("ipv6"),
+                String::from("delete"),
+                String::from("address"),
+                format!("interface={device}"),
+                format!("address={address}"),
+                String::from("store=active"),
+            ],
+        ),
+    };
+    if let Err(error) = run_checked(runner, &program, &args) {
+        warn!(%error, "the IPv6 overlay address could not be removed from the TUN device");
+    }
 }
 
 /// The command that adds the IPv6 overlay address with `tool`.
@@ -1387,7 +1443,7 @@ pub struct TunBridge {
     /// use, installed in addition to the block route.
     extra_routes: Mutex<Vec<RoutePlan>>,
     /// Routes the IPv6 mapping configuration always needs.
-    fixed_routes: Vec<RoutePlan>,
+    fixed_routes: Mutex<Vec<RoutePlan>>,
     /// The hosts block and the resolver connection.
     files: Arc<Mutex<NameFiles>>,
     /// The stack's answerer, shared with the extra DNS listeners.
@@ -1480,13 +1536,47 @@ impl TunBridge {
                 desired.push(plan);
             }
         }
-        desired.extend(self.fixed_routes.iter().cloned());
+        desired.extend(self.fixed_routes().iter().cloned());
         let mut installed = self
             .extra_routes
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         sync_routes(&mut installed, desired, self.runner.as_ref());
         Ok(())
+    }
+
+    fn fixed_routes(&self) -> std::sync::MutexGuard<'_, Vec<RoutePlan>> {
+        self.fixed_routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Takes IPv6 off the device: its overlay address and every IPv6 route.
+    /// Failures are logged; what is left is removed with the device.
+    pub fn withdraw_ipv6(&self, address: Option<Ipv6Addr>) {
+        self.fixed_routes().retain(|plan| !plan.is_v6());
+        let mut installed = self
+            .extra_routes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        installed.retain(|plan| {
+            if plan.is_v6() {
+                if let Err(error) = plan.remove(self.runner.as_ref()) {
+                    warn!(route = %plan.cidr(), %error, "an IPv6 route could not be removed");
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(address) = address {
+            remove_ipv6_address(
+                self.runner.as_ref(),
+                &self.device_name,
+                address,
+                OVERLAY_V6_PREFIX,
+            );
+        }
     }
 
     /// The hosts block and the resolver connection, for the name task.
@@ -1532,7 +1622,7 @@ impl TunBridge {
                     }
                 }
             }
-            for plan in &self.fixed_routes {
+            for plan in self.fixed_routes().iter() {
                 if let Err(error) = plan.remove(self.runner.as_ref()) {
                     if result.is_ok() {
                         result = Err(error);
@@ -1676,7 +1766,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         block,
         route,
         extra_routes: Mutex::new(Vec::new()),
-        fixed_routes,
+        fixed_routes: Mutex::new(fixed_routes),
         files,
         responder,
         runner,

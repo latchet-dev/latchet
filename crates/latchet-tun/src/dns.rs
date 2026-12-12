@@ -491,6 +491,15 @@ impl Records {
         self.block
     }
 
+    /// The same records without any IPv6 answer, for a host whose device does
+    /// not carry IPv6: a name then has no AAAA record to try and fail on.
+    pub fn without_v6(mut self) -> Self {
+        self.names_v6.clear();
+        self.reverse_v6.clear();
+        self.overlay_v6 = None;
+        self
+    }
+
     /// Sets the overlay range whose reverse lookups are answered.
     pub fn with_overlay(mut self, overlay: Ipv4Cidr) -> Self {
         self.overlay = Some(overlay);

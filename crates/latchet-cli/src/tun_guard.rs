@@ -69,6 +69,11 @@ pub struct TunGuard {
     /// Set once, with the reason, when something took the block while the
     /// bridge runs; the owner of the bridge then moves to another block.
     lost: watch::Sender<Option<String>>,
+    /// Set once, with the reason, when the IPv6 overlay of the device turned
+    /// out to leak; the owner of the bridge then takes IPv6 off the device.
+    lost6: watch::Sender<Option<String>>,
+    /// True once IPv6 was taken off: it is not checked again in this run.
+    ipv6_off: std::sync::atomic::AtomicBool,
 }
 
 /// A block given up for another one, and why.
@@ -223,6 +228,7 @@ impl TunGuard {
         }
         let device = spec.device.clone();
         let (lost, _) = watch::channel(None);
+        let (lost6, _) = watch::channel(None);
         Ok(Arc::new(Self {
             spec,
             checks: Arc::new(Mutex::new(checks)),
@@ -235,6 +241,8 @@ impl TunGuard {
             active: Mutex::new(Vec::new()),
             moved,
             lost,
+            lost6,
+            ipv6_off: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -247,6 +255,12 @@ impl TunGuard {
     /// runs.
     pub fn lost(&self) -> watch::Receiver<Option<String>> {
         self.lost.subscribe()
+    }
+
+    /// Becomes `Some(reason)` when the IPv6 overlay of the device leaks and
+    /// IPv6 has to come off the bridge.
+    pub fn lost6(&self) -> watch::Receiver<Option<String>> {
+        self.lost6.subscribe()
     }
 
     /// The local address block this bridge uses.
@@ -385,67 +399,23 @@ impl TunGuard {
                 let Some(map) = node.netmap() else {
                     continue;
                 };
-                let device = guard.device_name();
-                let spec_resolv = guard.spec.resolv_conf.clone();
-                let control = guard.spec.control_host.clone();
-                let block = guard.block;
-                let own = block.self_addr();
-                let active = guard
-                    .active
-                    .lock()
-                    .map(|active| active.clone())
-                    .unwrap_or_default();
-                let probes = egress_probes(block, &active);
-                let own6 = map.self_node.ip6;
-                let peers6: Vec<std::net::Ipv6Addr> =
-                    map.peers.iter().filter_map(|peer| peer.ip6).collect();
-                let relays = relay_addresses(&map);
-                let targets = route_targets(&map);
-                let takeover = takeover_for(block, relays.clone());
-                let resolver = own_resolver(&guard.spec, block);
-                let probe_device = device.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let ipv6_disabled = host_net::ipv6_disabled(Some(&probe_device));
-                    let mut egress =
-                        check_egress(&probe_device, own, &probes, &host_net::route_get);
-                    // Only an IPv4 leak is the block's: another block cannot
-                    // fix the IPv6 range, so that one is only reported.
-                    let leaked = egress.leaks.first().map(|leak| {
-                        format!("traffic to {} leaves through {}", leak.address, leak.device)
-                    });
-                    if ipv6_disabled == Some(false) {
-                        if let Some(own6) = own6 {
-                            let egress6 = check_egress_v6(
-                                &probe_device,
-                                own6,
-                                &peers6,
-                                &host_net::route_get_v6,
-                            );
-                            if egress6.state != EgressState::NotChecked {
-                                egress.checked += egress6.checked;
-                                egress.total += egress6.total;
-                                egress.leaks.extend(egress6.leaks);
-                                if !egress.leaks.is_empty() {
-                                    egress.state = EgressState::Error;
-                                }
-                            }
-                        }
-                    }
-                    let facts = host_net::gather(&spec_resolv, control.as_deref(), Some(own)).ok();
-                    let conflicts = facts
-                        .as_ref()
-                        .map(|facts| check_takeover(&takeover, facts, &probe_device, resolver).0)
-                        .unwrap_or_default();
-                    let taken = facts.as_ref().and_then(|facts| {
-                        let host = block_facts(facts, &probe_device, &relays, &targets);
-                        latchet_tun::block::conflict(block, &host)
-                    });
-                    (egress, conflicts, ipv6_disabled, taken.or(leaked))
+                let inputs = Arc::new(guard.round_inputs(&map));
+                let first = run_round(Arc::clone(&inputs)).await;
+                let Some(round) = confirmed_round(first, CONFIRM_DELAY, || {
+                    let inputs = Arc::clone(&inputs);
+                    async move { run_round(inputs).await }
                 })
-                .await;
-                let Ok((egress, conflicts, ipv6_disabled, lost)) = result else {
+                .await
+                else {
                     continue;
                 };
+                let Round {
+                    egress,
+                    conflicts,
+                    ipv6_disabled,
+                    lost,
+                    leak6,
+                } = round;
                 if egress.state == EgressState::Error {
                     for leak in &egress.leaks {
                         error!(
@@ -464,13 +434,177 @@ impl TunGuard {
                     checks.ipv6_disabled = ipv6_disabled;
                 }
                 if let Some(reason) = lost {
-                    warn!(block = %block, %reason, "the local address block is no longer usable on this host");
+                    warn!(block = %guard.block, %reason, "the local address block is no longer usable on this host");
                     guard.lost.send_replace(Some(reason));
                     return;
+                }
+                if let Some(reason) = leak6 {
+                    warn!(%reason, "IPv6 traffic of the overlay does not enter the TUN device; IPv6 is switched off for this run");
+                    guard
+                        .ipv6_off
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    guard.lost6.send_replace(Some(reason));
                 }
             }
         })
     }
+
+    /// Everything one round of the monitor needs, read once so that the
+    /// confirming round asks the same questions.
+    fn round_inputs(&self, map: &Netmap) -> RoundInputs {
+        let active = self
+            .active
+            .lock()
+            .map(|active| active.clone())
+            .unwrap_or_default();
+        let relays = relay_addresses(map);
+        RoundInputs {
+            device: self.device_name(),
+            resolv_conf: self.spec.resolv_conf.clone(),
+            control_host: self.spec.control_host.clone(),
+            block: self.block,
+            probes: egress_probes(self.block, &active),
+            own6: map.self_node.ip6,
+            peers6: map.peers.iter().filter_map(|peer| peer.ip6).collect(),
+            targets: route_targets(map),
+            takeover: takeover_for(self.block, relays.clone()),
+            relays,
+            resolver: own_resolver(&self.spec, self.block),
+            check6: !self.ipv6_off.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+}
+
+/// How long a conflict or leak must persist before it counts: a route that is
+/// being replaced or a lookup that raced with a link change shows up once and
+/// is gone, and giving up the block over it would drop every connection.
+const CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What one round of the monitor asks.
+struct RoundInputs {
+    device: String,
+    resolv_conf: PathBuf,
+    control_host: Option<String>,
+    block: LocalBlock,
+    probes: Vec<Ipv4Addr>,
+    own6: Option<std::net::Ipv6Addr>,
+    peers6: Vec<std::net::Ipv6Addr>,
+    targets: Vec<(Ipv4Addr, u8)>,
+    takeover: Takeover,
+    relays: Vec<Ipv4Addr>,
+    resolver: Option<Ipv4Addr>,
+    check6: bool,
+}
+
+/// What one round found.
+#[derive(Debug, Clone)]
+struct Round {
+    egress: Egress,
+    conflicts: Vec<Conflict>,
+    ipv6_disabled: Option<bool>,
+    /// Why the block cannot be used any more, when something took it.
+    lost: Option<String>,
+    /// Why the IPv6 overlay does not enter the device, when it does not.
+    leak6: Option<String>,
+}
+
+/// Reads the host and asks the kernel, off the async threads.
+async fn run_round(inputs: Arc<RoundInputs>) -> Option<Round> {
+    tokio::task::spawn_blocking(move || round(&inputs))
+        .await
+        .ok()
+}
+
+fn round(inputs: &RoundInputs) -> Round {
+    let own = inputs.block.self_addr();
+    let ipv6_disabled = host_net::ipv6_disabled(Some(&inputs.device));
+    let mut egress = check_egress(&inputs.device, own, &inputs.probes, &host_net::route_get);
+    // An IPv4 leak is the block's: another block fixes it. An IPv6 leak is not,
+    // so it only switches the IPv6 half off.
+    let leaked = egress
+        .leaks
+        .first()
+        .map(|leak| format!("traffic to {} leaves through {}", leak.address, leak.device));
+    let mut leak6 = None;
+    if inputs.check6 && ipv6_disabled == Some(false) {
+        if let Some(own6) = inputs.own6 {
+            let egress6 = check_egress_v6(
+                &inputs.device,
+                own6,
+                &inputs.peers6,
+                &host_net::route_get_v6,
+            );
+            if egress6.state != EgressState::NotChecked {
+                leak6 = egress6.leaks.first().map(|leak| {
+                    format!("traffic to {} leaves through {}", leak.address, leak.device)
+                });
+                egress.checked += egress6.checked;
+                egress.total += egress6.total;
+                egress.leaks.extend(egress6.leaks);
+                if !egress.leaks.is_empty() {
+                    egress.state = EgressState::Error;
+                }
+            }
+        }
+    }
+    let facts = host_net::gather(
+        &inputs.resolv_conf,
+        inputs.control_host.as_deref(),
+        Some(own),
+    )
+    .ok();
+    let conflicts = facts
+        .as_ref()
+        .map(|facts| check_takeover(&inputs.takeover, facts, &inputs.device, inputs.resolver).0)
+        .unwrap_or_default();
+    let taken = facts.as_ref().and_then(|facts| {
+        let host = block_facts(facts, &inputs.device, &inputs.relays, &inputs.targets);
+        latchet_tun::block::conflict(inputs.block, &host)
+    });
+    Round {
+        egress,
+        conflicts,
+        ipv6_disabled,
+        lost: taken.or(leaked),
+        leak6,
+    }
+}
+
+/// A round whose finding must hold twice before it counts.
+///
+/// When the first round found the block taken or the IPv6 overlay leaking,
+/// `again` runs after `delay` and only what both rounds found is kept; the
+/// second round's readings are the ones reported. A round that could not run
+/// at all counts as nothing found, and `None` is returned when the first one
+/// did not run.
+async fn confirmed_round<F, Fut>(
+    first: Option<Round>,
+    delay: std::time::Duration,
+    again: F,
+) -> Option<Round>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<Round>>,
+{
+    let first = first?;
+    if first.lost.is_none() && first.leak6.is_none() {
+        return Some(first);
+    }
+    tokio::time::sleep(delay).await;
+    let Some(mut second) = again().await else {
+        return Some(Round {
+            lost: None,
+            leak6: None,
+            ..first
+        });
+    };
+    if first.lost.is_none() {
+        second.lost = None;
+    }
+    if first.leak6.is_none() {
+        second.leak6 = None;
+    }
+    Some(second)
 }
 
 async fn read_facts(spec: &GuardSpec) -> Option<HostFacts> {
@@ -661,6 +795,65 @@ mod tests {
         let order: Vec<LocalBlock> = blocked.iter().map(|blocked| blocked.block).collect();
         assert_eq!(order, all);
         assert_eq!(blocked[2].reason, "reason 2");
+    }
+
+    fn found(lost: Option<&str>, leak6: Option<&str>) -> Round {
+        Round {
+            egress: Egress::default(),
+            conflicts: Vec::new(),
+            ipv6_disabled: None,
+            lost: lost.map(str::to_owned),
+            leak6: leak6.map(str::to_owned),
+        }
+    }
+
+    /// A conflict seen once is a reading that raced with a change; only one
+    /// that is still there after the pause gives the block up.
+    #[tokio::test]
+    async fn a_finding_counts_only_when_the_second_round_agrees() {
+        let delay = std::time::Duration::ZERO;
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let clean = confirmed_round(Some(found(None, None)), delay, || async {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(found(Some("never asked"), None))
+        })
+        .await
+        .expect("round");
+        assert_eq!(clean.lost, None);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let gone = confirmed_round(
+            Some(found(Some("eth1 routes it"), Some("leak"))),
+            delay,
+            || async { Some(found(None, None)) },
+        )
+        .await
+        .expect("round");
+        assert_eq!((gone.lost, gone.leak6), (None, None));
+
+        let held = confirmed_round(Some(found(Some("eth1 routes it"), None)), delay, || async {
+            Some(found(Some("eth1 still routes it"), Some("a new v6 leak")))
+        })
+        .await
+        .expect("round");
+        assert_eq!(held.lost.as_deref(), Some("eth1 still routes it"));
+        assert_eq!(
+            held.leak6, None,
+            "a finding the first round did not make is not confirmed"
+        );
+
+        let unreadable =
+            confirmed_round(Some(found(Some("eth1 routes it"), None)), delay, || async {
+                None
+            })
+            .await
+            .expect("round");
+        assert_eq!(unreadable.lost, None);
+        assert!(
+            confirmed_round(None, delay, || async { Some(found(None, None)) })
+                .await
+                .is_none()
+        );
     }
 
     #[test]

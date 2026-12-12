@@ -231,7 +231,9 @@ pub fn restore_pinned(location: &StateLocation, block: LocalBlock, seed: [u8; 16
 pub struct LocalNames {
     block: LocalBlock,
     pinned: Mutex<PinnedNames>,
-    ip6: bool,
+    /// Whether the device carries IPv6; off for the rest of the run once the
+    /// guard found the overlay leaking.
+    ip6: std::sync::atomic::AtomicBool,
     /// Saves the table after a change, when the node has a state directory.
     writer: Option<LocalNamesWriter>,
 }
@@ -244,7 +246,7 @@ impl LocalNames {
         Self {
             block,
             pinned: Mutex::new(restore_pinned(location, block, seed)),
-            ip6,
+            ip6: std::sync::atomic::AtomicBool::new(ip6),
             writer: LocalNamesWriter::start(location),
         }
     }
@@ -252,6 +254,11 @@ impl LocalNames {
     /// The block the addresses are in.
     pub fn block(&self) -> LocalBlock {
         self.block
+    }
+
+    /// Stops giving IPv6 addresses to names from the next [apply](Self::apply).
+    pub fn withdraw_ipv6(&self) {
+        self.ip6.store(false, std::sync::atomic::Ordering::Release);
     }
 
     fn pinned(&self) -> MutexGuard<'_, PinnedNames> {
@@ -273,8 +280,10 @@ impl LocalNames {
                 writer.save(bytes);
             }
         }
+        let ip6 = self.ip6.load(std::sync::atomic::Ordering::Acquire);
         let records = Records::from_block(map, self.block, &pinned);
-        let plan = hosts_plan(map, self.block, &pinned, self.ip6);
+        let records = if ip6 { records } else { records.without_v6() };
+        let plan = hosts_plan(map, self.block, &pinned, ip6);
         let domains = records.domains();
         let own_name = match domains.search.first() {
             Some(suffix) => map.self_node.name.with_suffix(suffix).to_ascii_lowercase(),
@@ -319,6 +328,10 @@ pub struct NameFiles {
     writes: u64,
     /// Why the last hosts write failed, when it did.
     hosts_failure: Option<String>,
+    /// Why the last resolver write failed, when it did.
+    resolver_failure: Option<String>,
+    /// Why IPv6 was taken off the device, when it was.
+    ipv6_off: Option<String>,
     /// Lines of other programs in the hosts file that take one of our names.
     claims: Vec<HostsClaim>,
     /// Where the notes of the self-check go.
@@ -337,6 +350,8 @@ impl NameFiles {
             closed: false,
             writes: 0,
             hosts_failure: None,
+            resolver_failure: None,
+            ipv6_off: None,
             claims: Vec::new(),
             checks: None,
             notes: Vec::new(),
@@ -346,6 +361,18 @@ impl NameFiles {
     /// Where the self-check publishes its notes for `status` and `doctor`.
     pub fn set_checks(&mut self, checks: SharedChecks) {
         self.checks = Some(checks);
+    }
+
+    /// Records that IPv6 was taken off the device for the rest of the run, and
+    /// tells status and doctor now instead of at the next name update.
+    pub fn withdraw_ipv6(&mut self, reason: &str) {
+        let note = ipv6_note(reason);
+        self.ipv6_off = Some(reason.to_owned());
+        if let Some(checks) = &self.checks {
+            if let Ok(mut checks) = checks.lock() {
+                checks.notes.push(note);
+            }
+        }
     }
 
     /// What the answerer is connected to, when it is.
@@ -371,8 +398,14 @@ impl NameFiles {
         let mut result = Ok(());
         if let Some(resolver) = &self.resolver {
             match resolver.write(self.dns, &set.domains) {
-                Ok(did) => changed |= did,
-                Err(error) => result = Err(error),
+                Ok(did) => {
+                    changed |= did;
+                    self.resolver_failure = None;
+                }
+                Err(error) => {
+                    self.resolver_failure = Some(plain_reason(&error));
+                    result = Err(error);
+                }
             }
         }
         if changed {
@@ -742,11 +775,39 @@ fn settle(
     })
 }
 
+/// The note for IPv6 taken off the device.
+fn ipv6_note(reason: &str) -> Note {
+    Note::new(
+        NoteLevel::Hint,
+        String::from("IPv6 overlay"),
+        format!(
+            "It is off until the daemon restarts, because {reason}; names and IPv4 work as before."
+        ),
+        String::from("Remove the route that takes these addresses, then restart the daemon."),
+    )
+}
+
 /// Hands the notes to status and doctor, when there is somewhere to hand them,
 /// and writes them to the log when they changed.
-fn publish(files: &Mutex<NameFiles>, notes: Vec<Note>) {
+fn publish(files: &Mutex<NameFiles>, mut notes: Vec<Note>) {
     let (checks, changed) = {
         let mut locked = lock_files(files);
+        // A resolver that refuses the write leaves the hosts file to name the
+        // peers; the tunnel itself is not at fault, so it is a note and not a
+        // reason to drop the device.
+        if let Some(reason) = &locked.ipv6_off {
+            notes.push(ipv6_note(reason));
+        }
+        if let Some(reason) = &locked.resolver_failure {
+            notes.push(Note::new(
+                NoteLevel::Hint,
+                String::from("system resolver"),
+                format!(
+                    "It could not be updated ({reason}); names are served from the hosts file."
+                ),
+                String::from("Fix the problem named above; names are retried on the next change."),
+            ));
+        }
         let changed = locked.notes != notes;
         locked.notes = notes.clone();
         (locked.checks.clone(), changed)
@@ -855,7 +916,7 @@ impl Drop for NameSync {
 mod tests {
     use super::*;
 
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use latchet_proto::identity::{NodeId, NodeName};
@@ -1383,6 +1444,45 @@ mod tests {
             "{notes:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A resolver that cannot be written is a note, and the hosts file is
+    /// still written.
+    #[test]
+    fn a_resolver_that_cannot_be_written_is_a_note_not_a_failure_to_start() {
+        let (set, files, path, _map) = set_with_file("");
+        struct Refusing;
+        impl crate::tun::CommandRunner for Refusing {
+            fn run(&self, _: &str, _: &[String]) -> io::Result<crate::tun::CommandOutput> {
+                Ok(crate::tun::CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: String::from("Failed to set DNS configuration"),
+                })
+            }
+        }
+        let link = crate::sys::resolver::ResolvedLink::detect_with(
+            path.parent().expect("dir"),
+            Path::new("/bin/sh"),
+            "latchet0",
+            Arc::new(Refusing),
+        )
+        .expect("the link is detected");
+        lock_files(&files).resolver = Some(Resolver::Resolved(link));
+        let checks: SharedChecks = Default::default();
+        lock_files(&files).set_checks(Arc::clone(&checks));
+        assert!(lock_files(&files).write(&set).is_err());
+        let notes = settle(&files, &set, &lookups(|_, _| Probe::Right), &passed());
+        publish(&files, notes);
+        let found = checks.lock().expect("checks").notes.clone();
+        assert!(
+            found
+                .iter()
+                .any(|note| note.place == "system resolver" && note.level == NoteLevel::Hint),
+            "{found:?}"
+        );
+        let text = std::fs::read_to_string(&path).expect("hosts");
+        assert!(text.contains(&set.own_name), "{text}");
     }
 
     /// The task looks the name up once at the start and again after a write,
