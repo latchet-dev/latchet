@@ -1711,13 +1711,30 @@ impl TunBridge {
         self.block
     }
 
-    /// Stops the bridge and removes the route and the managed hosts block.
-    pub fn shutdown(self) -> Result<(), ErrorObject> {
-        self.cleanup()
-            .map_err(|error| io_failure(format!("The TUN mode cleanup failed: {error}.")))
+    /// Stops the bridge, removes the route and the managed hosts block, and
+    /// waits until the packet loop has let go of the device.
+    ///
+    /// The device is closed when this returns: a Wintun adapter with the same
+    /// fixed GUID, or a device with the same name and address, can be created
+    /// again at once.
+    pub async fn shutdown(self) -> Result<(), ErrorObject> {
+        let result = self.release();
+        for task in self.take_tasks() {
+            task.abort();
+            let _ = task.await;
+        }
+        result.map_err(|error| io_failure(format!("The TUN mode cleanup failed: {error}.")))
     }
 
-    fn cleanup(&self) -> io::Result<()> {
+    fn take_tasks(&self) -> Vec<JoinHandle<()>> {
+        self.tasks
+            .lock()
+            .map(|mut tasks| std::mem::take(&mut *tasks))
+            .unwrap_or_default()
+    }
+
+    /// Removes the routes and the name files, once.
+    fn release(&self) -> io::Result<()> {
         self.shutdown.send_replace(true);
         let first = !self.cleaned.swap(true, Ordering::AcqRel);
         let mut result = Ok(());
@@ -1744,19 +1761,19 @@ impl TunBridge {
                 }
             }
         }
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for task in tasks.drain(..) {
-                task.abort();
-            }
-        }
         result
     }
 }
 
 impl Drop for TunBridge {
     fn drop(&mut self) {
-        if let Err(error) = self.cleanup() {
+        if let Err(error) = self.release() {
             warn!(%error, "TUN mode cleanup failed");
+        }
+        // Without an await the device closes a moment later, when the
+        // runtime drops the aborted packet loop.
+        for task in self.take_tasks() {
+            task.abort();
         }
     }
 }
@@ -3661,8 +3678,8 @@ mod tests {
     }
 
     impl TestBridge {
-        fn finish(self) {
-            self.bridge.shutdown().expect("shutdown");
+        async fn finish(self) {
+            self.bridge.shutdown().await.expect("shutdown");
             let written = std::fs::read_to_string(&self.hosts_path).expect("hosts file");
             assert!(
                 !written.contains(HOSTS_BEGIN),
@@ -3717,7 +3734,7 @@ mod tests {
         let reply = test.app.expect_tcp(|info| info.payload == b"pong").await;
         assert_eq!(reply.src_port, 8000);
         assert_eq!(reply.dst_port, 20_000);
-        test.finish();
+        test.finish().await;
     }
 
     /// A packet the kernel routes into the device for a route's target is a
@@ -3755,7 +3772,7 @@ mod tests {
             .expect("the peer did not receive the payload")
             .expect("the peer read failed");
         assert_eq!(&buffer[..read], b"ping");
-        test.finish();
+        test.finish().await;
     }
 
     #[tokio::test]
@@ -3772,7 +3789,7 @@ mod tests {
             .expect_tcp(|info| info.control == TcpControl::Rst)
             .await;
         assert_eq!(reset.dst_port, 20_000);
-        test.finish();
+        test.finish().await;
     }
 
     #[tokio::test]
@@ -3801,7 +3818,7 @@ mod tests {
         assert_eq!(reply.payload, b"pong");
         assert_eq!(reply.src_port, 9_000);
         assert_eq!(reply.dst_port, 5_000);
-        test.finish();
+        test.finish().await;
     }
 
     #[test]
@@ -3877,7 +3894,7 @@ mod tests {
             .expect("the TUN exchange failed");
             assert_eq!(exchanged, expected);
 
-            bridge.shutdown().expect("shutdown");
+            bridge.shutdown().await.expect("shutdown");
             let after = std::fs::read_to_string(&hosts_path).expect("hosts file");
             assert!(!after.contains(HOSTS_BEGIN));
             echo.abort();
@@ -3993,7 +4010,7 @@ options edns0
                 .contains(RESOLV_BEGIN),
             "no managed block may be written when systemd-resolved is running"
         );
-        bridge.shutdown().expect("shutdown");
+        bridge.shutdown().await.expect("shutdown");
         assert_eq!(
             std::fs::read_to_string(&resolv_path).expect("resolver file"),
             original
@@ -4177,9 +4194,29 @@ options edns0
         assert!(installed >= 2, "the block route and the IPv6 route");
         bridge
             .shutdown()
+            .await
             .expect("every route is removed exactly once");
         assert!(table.refused.lock().expect("table lock").is_empty());
         assert!(table.entries.lock().expect("table lock").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When shutdown returns, the packet loop has dropped the device: a new
+    /// device with the same name, address or fixed Wintun GUID can be created
+    /// at once.
+    #[tokio::test]
+    async fn shutdown_returns_after_the_device_is_closed() {
+        let mut test = test_bridge().await;
+        test.bridge.shutdown().await.expect("shutdown");
+        loop {
+            match test.app.from_bridge.try_recv() {
+                Ok(_) => continue,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    panic!("the packet loop still holds the device after shutdown")
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&test.dir);
     }
 }
