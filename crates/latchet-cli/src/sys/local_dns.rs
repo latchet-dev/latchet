@@ -41,6 +41,25 @@ pub async fn start(node: Node, listen: SocketAddrV4) -> Result<Option<LocalDns>,
     }))
 }
 
+/// Receives the next datagram; `None` once the socket is unusable.
+///
+/// Windows reports an earlier answer that found no listener as an error of the
+/// next receive. The socket itself is fine, so that error is skipped; ending
+/// the loop on it would let any client that closes its port before the answer
+/// arrives switch the answerer off.
+pub(super) async fn receive(
+    socket: &tokio::net::UdpSocket,
+    buffer: &mut [u8],
+) -> Option<(usize, std::net::SocketAddr)> {
+    loop {
+        match socket.recv_from(buffer).await {
+            Ok(received) => return Some(received),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Answers datagrams, following the network map of the node.
 ///
 /// The input is bounded by the answerer itself: a message larger than the
@@ -49,12 +68,8 @@ async fn serve(node: Node, socket: tokio::net::UdpSocket, mut responder: Respond
     let mut buffer = vec![0u8; MAX_MESSAGE + 1];
     let mut version = 0u64;
     loop {
-        let (length, source) = match socket.recv_from(&mut buffer).await {
-            Ok(received) => received,
-            // Windows reports an answer that found no listener as an error of
-            // the next receive; the socket itself is fine.
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
-            Err(_) => return,
+        let Some((length, source)) = receive(&socket, &mut buffer).await else {
+            return;
         };
         if let Some(map) = node.netmap() {
             if map.version != version {

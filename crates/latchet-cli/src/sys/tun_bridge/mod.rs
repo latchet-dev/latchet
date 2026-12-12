@@ -386,7 +386,8 @@ async fn serve_dns(socket: tokio::net::UdpSocket, responder: Arc<Mutex<Responder
     let mut buffer = vec![0u8; latchet_tun::dns::MAX_MESSAGE + 1];
     let mut limit = SourceLimit::default();
     loop {
-        let Ok((length, source)) = socket.recv_from(&mut buffer).await else {
+        let Some((length, source)) = crate::sys::local_dns::receive(&socket, &mut buffer).await
+        else {
             return;
         };
         let now = latchet_tun::now_ms();
@@ -504,6 +505,60 @@ mod tests {
         for listener in listeners {
             listener.abort();
         }
+    }
+
+    /// A query for a name nobody in the network owns; any answerer replies.
+    fn reserved_query() -> Vec<u8> {
+        let mut message = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in ["wpad", "example"] {
+            message.push(label.len() as u8);
+            message.extend_from_slice(label.as_bytes());
+        }
+        message.extend_from_slice(&[0, 0, 1, 0, 1]);
+        message
+    }
+
+    /// A client that closes its port before the answer arrives must not switch
+    /// the answerer off for everyone after it. Windows turns such an answer
+    /// into an error of the next receive.
+    #[tokio::test]
+    async fn an_answer_that_finds_no_listener_does_not_stop_the_answerer() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = socket.local_addr().expect("address");
+        let responder = Arc::new(Mutex::new(Responder::for_block(
+            LocalBlock::candidates()[0],
+            16,
+            60_000,
+        )));
+        let query = reserved_query();
+        {
+            // Sent and closed before the answerer runs, so its answer finds
+            // nobody listening.
+            let gone = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+            gone.send_to(&query, address).expect("send");
+        }
+        let task = tokio::spawn(serve_dns(socket, responder, false));
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        // Let the first answer go out and the system report it while the
+        // answerer waits for the next datagram.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        client.send_to(&query, address).await.expect("send");
+        let mut buffer = [0u8; 512];
+        let answered = matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client.recv_from(&mut buffer),
+            )
+            .await,
+            Ok(Ok((length, _))) if length >= 12 && buffer[..2] == query[..2]
+        );
+        assert!(answered, "the answerer stopped after an unanswered client");
+        assert!(!task.is_finished());
+        task.abort();
     }
 
     fn taken(block: LocalBlock) -> Blocked {
