@@ -2,22 +2,25 @@
 
 ## TUN routes
 
-With `--tun`, the device (`latchet0` on Linux and Windows, the next free `utun`
-on macOS) gets this node's Latchet IP as a host address (`/32`), and each peer's Latchet
-IP gets its own host route through the device. Peers that join or leave add or
-remove their route. No range is routed for the overlay, so the rest of
-`100.64.0.0/10` (or of the range your network uses) keeps the path it had. The only ranges Latchet routes into
-the device by itself are its reserved ones in `100.127.0.0/16` (below). IPv6
-uses the network's own derived `/48`.
+Nodes have no IPv4 address on the network. In TUN mode this machine gives each
+peer name an IPv4 address of its own, taken from one block of addresses it
+keeps for the purpose (the [local address block](#the-local-address-block)).
+Applications use the name; the address only has meaning on this machine.
 
-Routes for approved route targets are added the same way. On Linux and Windows
+With `--tun`, the device (`latchet0` on Linux and Windows, the next free `utun`
+on macOS) gets the address `.1.1` of that block as a host address (`/32`), and
+the whole block, a `/16`, is routed through the device. Peers that join or leave
+add or remove no route. The block is the only IPv4 range Latchet routes into the
+device by itself. IPv6 uses the network's own derived `/48`.
+
+Routes for approved route targets are separate system routes. On Linux and Windows
 every route Latchet adds has metric 1024, so a route the host already has for
 exactly the same destination keeps priority; macOS routes have no metric, so
 there the check below is what keeps it. On Linux and macOS, Latchet does not
 add a route that would change the path of something the host already uses: a
-peer address the host already has a host route or address for, a route target
-that overlaps a local network or route, or any route that holds the default
-gateway, a name server, the control server or a relay. `latchet status` and
+route target that overlaps a local network or route, or any route that holds
+the default gateway, a name server, the control server or a relay.
+`latchet status` and
 `latchet doctor` list these as skipped. Windows does not run this check, and
 `latchet doctor` says so.
 
@@ -41,44 +44,164 @@ always uses the userspace packet stack; `--dns-listen`, `--dns=resolv-conf` and
 To send all other traffic through an exit node, see
 [Recipe: send all of a machine's traffic through an exit node](../reference/recipe-full-tunnel-linux.md).
 
+## The local address block
+
+The block is a `/16` of IPv4 addresses that exist only on this machine. Latchet
+takes the first of these four that nothing else on the host uses:
+
+| Order | Block | Usually taken by |
+|---|---|---|
+| 1 | `100.127.0.0/16` | Tailscale, carrier-grade NAT addresses, any other route in `100.64.0.0/10` |
+| 2 | `198.19.0.0/16` | Clash, mihomo and Surge, which use `198.18.0.0/15` for their fake addresses |
+| 3 | `198.18.0.0/16` | the same tools |
+| 4 | `10.213.0.0/16` | a company VPN or a local network that covers it |
+
+A block is skipped when a route that does not belong to the TUN device overlaps
+it, when an interface address of the host is inside it, or, for the first block,
+when Tailscale or another program holds addresses in `100.64.0.0/10`. The
+default gateway, the system name servers, the control server and the relays are
+never put in the block.
+
+Inside the block:
+
+| Part | Used for |
+|---|---|
+| `.0.0/24` | the relay hop in `traceroute` |
+| `.1.1` | the TUN device itself |
+| `.64.0/18` | one address per peer name |
+| `.128.0/18` | custom names, service names and the host names of routes |
+| `.192.0/18` | connection bookkeeping |
+| `.255.53` | the DNS answerer |
+
+The first start picks the block and the node remembers it, together with a
+random seed, in its state directory. Each peer name keeps its address across
+restarts. A node without a state directory picks again every start.
+
+The addresses are not part of the network and not known to other nodes. Another
+machine gives the same peer a different address. Do not copy an address to
+another machine, into a configuration file or into a message. Use the name.
+
+`latchet peers --json` shows the address of each peer in this block as
+`tun_addr`. `latchet status --json` shows the block as `tun.local_block`.
+
+### When the block is taken
+
+Latchet checks the block again about once a minute while TUN mode runs. If
+something now uses it, Latchet waits 2 seconds, checks once more, and moves to
+the next free block. It rebuilds the device address, the route, the name table and
+the DNS answerer for the new block, and rewrites the hosts block. A peer name
+keeps its position inside the block, so the last two parts of its address stay
+the same. Running connections drop.
+
+Applications that cached the old address can fail to connect for up to 60
+seconds, the DNS lifetime of the answers, and recover on their own after that.
+
+`latchet status` says what happened, and `tun.moves` in `--json` holds the same
+sentence:
+
+```text
+tun      Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because the interface tailscale0 uses 100.64.0.0/10, which contains 100.127.0.0/16.
+```
+
+Examples:
+
+- **Tailscale** is running, so `tailscale0` holds an address in `100.64.0.0/10`.
+  Latchet skips `100.127.0.0/16` and takes `198.19.0.0/16`.
+- **Clash or mihomo** with fake-ip send `198.18.0.0/15` into their own device.
+  Latchet leaves that range alone and takes `100.127.0.0/16`. With Tailscale
+  running as well, the first three blocks are taken and Latchet takes
+  `10.213.0.0/16`.
+- **Docker** has a network whose subnet covers a block, for example one created
+  with `docker network create --subnet 100.127.0.0/16 net1`. The containers keep
+  their route and Latchet takes the next block.
+
+Latchet does not move back to a block it left, even when that block is free again.
+
+If the machine also has an IPv6 prefix that clashes, Latchet removes the IPv6
+address from the TUN device and the names answer with IPv4 only. `latchet status`
+says so.
+
+### When TUN mode cannot run
+
+If no block is free, the process may not create a TUN device, or the device
+cannot be created (no `/dev/net/tun`, no Wintun driver), the node stays online and
+opens the [local proxy](local-proxy.md) on `127.0.0.1:7378` instead. If that port
+is taken it uses another loopback port. The same happens when the last block is
+lost while the node runs.
+
+`latchet up` still exits with 0. `latchet status` says why and where the proxy
+is:
+
+```text
+tun      TUN is off: this process may not create a TUN device. Apps reach the network through the local proxy at 127.0.0.1:7378.
+```
+
+In `--json` the `access` object has `mode` (`tun`, `local-proxy` or `none`),
+`wanted`, `reason_code` (`no_free_block`, `no_permission` or `device_failed`),
+`reason`, `local_proxy`, `hint` and, for `no_free_block`, `blocked`: each block
+and what holds it. The `tun` setting stays on, so the next start tries TUN
+mode again. Policy applies to the proxy in the same way as to TUN mode.
+
 ## TUN ping and traceroute
 
-With `--tun` or `--tun-userspace`, ICMP and ICMPv6 echo requests to overlay
-IPv4/IPv6 addresses work normally; off-network IPv4 destinations work when
-covered by a route whose `ports` list includes `icmp`.
+With `--tun` or `--tun-userspace`, ICMP and ICMPv6 echo requests to a peer's name
+or to its `tun_addr` or `ip6` address work normally; off-network IPv4 destinations
+work when covered by a route whose `ports` list includes `icmp`.
 
 `traceroute -n` (or `traceroute -6 -n`) shows 1 hop when direct and 2 hops
-(relay, then peer) when relayed. Representative relay addresses come from
-`100.127.0.0/24` (IPv4) and `fd81:a0f3:8d5a:3::/64` (IPv6); `100.127.0.0/24`
-and the top half of `100.127.0.0/16` (`100.127.128.0/17`, which holds the
-mapped addresses, the connection addresses TUN mode uses internally and
-`100.127.255.53`) are reserved and never assigned to nodes. Nothing Latchet
-installs uses `198.18.0.0/15`, the range Clash, Surge and sing-box use for their
-own fake addresses, so those tools and `--tun` can run together.
+(relay, then peer) when relayed. The relay hop shows an address from `.0.0/24` of
+the block (IPv4) or `fd81:a0f3:8d5a:3::/64` (IPv6). A connection to an address
+inside the block that no name was given is refused at once.
 
 ## TUN DNS integration
 
-With `--tun --dns`, the node answers DNS queries for the network on
-`100.127.255.53`, routed into the TUN device.
+With `--tun --dns`, the node answers DNS queries for the network on the `.255.53`
+address of the local address block, routed into the TUN device. `latchet status`
+shows the address as `tun.dns_address` in `--json`.
 
 ### Query answers
 
 | Question | Answer |
 |---|---|
-| `A` for a node name under the network suffix | Node's IPv4 Latchet IP |
-| `AAAA` for a node name under the network suffix | Node's derived IPv6 Latchet IP (`fd00::/8`) when the map carries `ip6` |
-| `A` for a custom name, service name under the suffix, or routed host name | Local mapped address in `100.127.128.0/18` |
-| `AAAA` for a custom name, service name under the suffix, or routed host name | Local mapped address in `fd81:a0f3:8d5a:1::/64` when IPv6 overlay is active |
+| `A` for a node name under the network suffix | The address `.64.0/18` of the local block that names this peer |
+| `AAAA` for a node name under the network suffix | The peer's `ip6` address |
+| `A` for a custom name, service name under the suffix, or routed host name | An address in `.128.0/18` of the local block |
+| `AAAA` for a custom name, service name under the suffix, or routed host name | An address in `fd81:a0f3:8d5a:1::/64` when IPv6 is active in TUN mode |
 | Any other record type for an existing name | `NOERROR` with empty answer |
 | Unknown name under the network suffix | `NXDOMAIN` |
-| `PTR` for a visible node's Latchet IP | Node's full domain name |
-| `PTR` for a mapped address | Mapped name |
-| `PTR` for another address in the overlay or mapping range | `NXDOMAIN` |
+| `PTR` for a local address of a peer, a custom name or the node itself | The full domain name |
+| `PTR` for another address in the local block | `NXDOMAIN` |
 | Any other name or class | `REFUSED` |
 
-Mapped addresses (`100.127.128.0/18`, `fd81:a0f3:8d5a:1::/64`) are local to the
-host that queried them; do not pass them to another host or embed them in
-application payloads.
+Answers live for 60 seconds. The local addresses belong to the machine that
+queried them; do not pass them to another host or embed them in application
+payloads.
+
+### Which programs see the names
+
+The daemon writes every peer name, short and full, into a block of the hosts
+file (`# latchet[<id>]:` markers), and also connects the answerer to the system
+resolver when the machine has a per-domain one. Programs that use the system
+(`getaddrinfo`, `getent hosts`, `ping`, `curl`, browsers without their own
+resolver) see the names.
+
+Tools that send DNS packets themselves do not read the hosts file and may not use
+the per-domain resolver: `dig`, `nslookup`, `host`, and Node.js `dns.resolve4`
+(Node's `dns.lookup` is fine). They can report `NXDOMAIN` for a name that works
+everywhere else. Query the answerer directly to check it:
+
+```sh
+dig @100.127.255.53 db.<suffix> +short
+```
+
+Use the `tun.dns_address` shown by `latchet status --json` in place of
+`100.127.255.53`. A hosts line that someone else wrote is never changed: the daemon
+reports it in `latchet doctor` with the file and the line number. Several nodes on
+one machine each manage their own marked block in the hosts file and their own
+resolver entry.
+
+If the daemon cannot write the DNS configuration, TUN mode keeps running and
+`latchet doctor` says what to do.
 
 ### Linux resolver integration
 
@@ -131,8 +254,11 @@ rules; on such a machine the managed hosts block still names the nodes.
 
 Pass `--dns-listen ADDRESS:PORT` (requires system-stack TUN mode) to expose the
 same DNS answerer over UDP on a local interface such as a container bridge.
-Containers pointing at that address resolve private DNS names and reach mapped
-addresses through the host's TUN device.
+Containers pointing at that address resolve private DNS names and reach the
+local addresses it returns through the host's TUN device. Point a container at
+that address, not at the `.255.53` address of the block: the block can change,
+and the address in `--dns-listen` does not. `latchet status --json`
+shows the address in use as `tun.dns_listen`.
 
 ## Declarative node configuration
 
