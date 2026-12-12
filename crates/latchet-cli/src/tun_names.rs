@@ -1231,10 +1231,9 @@ mod tests {
             error.place.contains(&path.display().to_string()),
             "{error:?}"
         );
-        assert!(
-            error.place.to_ascii_lowercase().contains("directory"),
-            "{error:?}"
-        );
+        // The reason follows the path in plain words; its wording is the
+        // system's.
+        assert!(error.place.ends_with(')'), "{error:?}");
         assert!(!error.place.contains("os error"), "{error:?}");
     }
 
