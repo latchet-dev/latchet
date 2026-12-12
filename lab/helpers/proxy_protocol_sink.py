@@ -38,22 +38,22 @@ def parse_header(conn):
         raise ValueError("no PROXY protocol v2 signature")
     if fixed[12] != 0x21:
         raise ValueError("not a version 2 PROXY command")
-    if fixed[13] != 0x11:
-        raise ValueError("not TCP over IPv4")
+    if fixed[13] != 0x21:
+        raise ValueError("not TCP over IPv6")
     length = struct.unpack("!H", fixed[14:16])[0]
-    if length < 12:
+    if length < 36:
         raise ValueError("the address block is too short")
     body = read_exactly(conn, length)
     info = {
-        "src": socket.inet_ntoa(body[0:4]),
-        "dst": socket.inet_ntoa(body[4:8]),
-        "sport": struct.unpack("!H", body[8:10])[0],
-        "dport": struct.unpack("!H", body[10:12])[0],
+        "src": socket.inet_ntop(socket.AF_INET6, body[0:16]),
+        "dst": socket.inet_ntop(socket.AF_INET6, body[16:32]),
+        "sport": struct.unpack("!H", body[32:34])[0],
+        "dport": struct.unpack("!H", body[34:36])[0],
         "name": "",
         "tags": [],
         "header_bytes": 16 + length,
     }
-    at = 12
+    at = 36
     while at + 3 <= len(body):
         kind, size = struct.unpack_from("!BH", body, at)
         at += 3
