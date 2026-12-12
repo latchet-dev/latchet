@@ -337,6 +337,13 @@ async fn run_session(
         None => None,
     };
 
+    if let Some(limit) = socket::path_over_limit(&state_dir) {
+        return Err(protocol::path_too_long_error(
+            ErrorCode::InvalidArgument,
+            &state_dir,
+            limit,
+        ));
+    }
     let listener = socket::Listener::bind(&state_dir).map_err(|error| bind_error(&error))?;
     let socket_address = listener.address();
     let started_unix = unix_now();
