@@ -1565,6 +1565,8 @@ pub struct TunBridge {
     closed: watch::Receiver<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     cleaned: AtomicBool,
+    /// True when the stack and the device were given the IPv6 overlay.
+    ipv6: bool,
 }
 
 impl std::fmt::Debug for TunBridge {
@@ -1597,23 +1599,19 @@ impl TunBridge {
         let name = device.name().to_owned();
         info!(device = %name, "TUN device created");
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
-        if let (Some(addr6), Some((_, prefix6))) = (options.address_v6, options.overlay_v6) {
-            if let Err(error) = configure_ipv6_address(runner.as_ref(), &name, addr6, prefix6) {
-                warn!(
-                    device = %name,
-                    %error,
-                    "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
-                );
-                options.address_v6 = None;
-                options.overlay_v6 = None;
-            }
-        }
+        give_device_ipv6(runner.as_ref(), &name, &mut options);
         start_with_io(device, name, options, network, runner).await
     }
 
     /// The interface name the kernel assigned.
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// True when the device carries the IPv6 overlay: it was asked for and
+    /// the device accepted the address.
+    pub fn has_ipv6(&self) -> bool {
+        self.ipv6
     }
 
     /// Waits until the packet loop stopped, by itself or after [shutdown].
@@ -1771,6 +1769,24 @@ impl Drop for TunBridge {
 ///
 /// Tests use this with an in-memory pair; [TunBridge::start] passes the real
 /// device.
+/// Adds the IPv6 overlay address to the device, or drops IPv6 from `options`
+/// when the device refuses it, so the stack, the names and the leak check
+/// carry only what the device really has.
+fn give_device_ipv6(runner: &dyn CommandRunner, device: &str, options: &mut TunOptions) {
+    let (Some(addr6), Some((_, prefix6))) = (options.address_v6, options.overlay_v6) else {
+        return;
+    };
+    if let Err(error) = configure_ipv6_address(runner, device, addr6, prefix6) {
+        warn!(
+            device = %device,
+            %error,
+            "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
+        );
+        options.address_v6 = None;
+        options.overlay_v6 = None;
+    }
+}
+
 async fn start_with_io<IO: IpPacketIo + 'static>(
     io: IO,
     device_name: String,
@@ -1886,6 +1902,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         closed,
         tasks: Mutex::new(vec![packet_loop, supervisor]),
         cleaned: AtomicBool::new(false),
+        ipv6: options.overlay_v6.is_some(),
     };
     // Install the routes the device needs before the caller treats the bridge as
     // started; a failure is logged by the route helper and does not stop the
@@ -3621,6 +3638,38 @@ mod tests {
             &[],
         ));
         (client_seq + 1, peer_next)
+    }
+
+    /// A device that refuses its IPv6 address leaves the bridge without IPv6,
+    /// so the names and the leak check do not count on an address the device
+    /// does not have.
+    #[tokio::test]
+    async fn a_device_that_refuses_ipv6_leaves_the_bridge_without_it() {
+        let net6: Ipv6Addr = "fd88:833a:6602::".parse().expect("prefix");
+        let own6: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128"
+            .parse()
+            .expect("address");
+        for refused in [true, false] {
+            let dir = temp_dir();
+            let hosts_path = dir.join("hosts");
+            std::fs::write(&hosts_path, "").expect("hosts file");
+            let runner = Arc::new(FakeRunner::default());
+            *runner.failing.lock().expect("runner lock") = refused;
+            let mut options = TunOptions::new(test_block());
+            options.hosts_path = hosts_path;
+            options.address_v6 = Some(own6);
+            options.overlay_v6 = Some((net6, OVERLAY_V6_PREFIX));
+            give_device_ipv6(runner.as_ref(), "test0", &mut options);
+            *runner.failing.lock().expect("runner lock") = false;
+            let (io, _app) = packet_pair();
+            let (network, ..) = fake_network();
+            let bridge = start_with_io(io, String::from("test0"), options, network, runner)
+                .await
+                .expect("bridge");
+            assert_eq!(bridge.has_ipv6(), !refused, "refused: {refused}");
+            let _ = bridge.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     struct TestBridge {

@@ -219,6 +219,7 @@ pub async fn start_system(
                 tun::OVERLAY_V6_PREFIX,
             ) {
                 Ok(()) => {
+                    guard.set_ipv6(true);
                     address_v6 = Some(v6);
                     overlay6_cidr = Some(format!("{net6}/48"));
                     for (range6, prefix6) in [
