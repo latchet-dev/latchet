@@ -66,6 +66,19 @@ pub fn open_failure(error: &io::Error) -> ErrorObject {
     )
 }
 
+/// Whether the device `name` still exists, when this system can tell.
+///
+/// A Linux TUN device removed under an open descriptor does not wake a reader
+/// waiting on it, so the bridge asks the kernel's interface list instead. macOS
+/// does not let another program remove a utun device.
+pub fn device_present(name: &str) -> Option<bool> {
+    if cfg!(target_os = "linux") {
+        Some(std::path::Path::new("/sys/class/net").join(name).exists())
+    } else {
+        None
+    }
+}
+
 /// The name to ask the kernel for.
 ///
 /// macOS only creates `utun` devices and picks the unit number itself; the

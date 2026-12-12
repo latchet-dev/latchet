@@ -297,6 +297,24 @@ pub async fn start(
     .await
 }
 
+/// How often a bridge checks that its device still exists.
+const DEVICE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Returns once the device `name` is gone from the host; never where the
+/// system cannot tell, and the device's own end of file ends the bridge.
+async fn device_removed(name: String) {
+    if crate::sys::tun::device_present(&name).is_none() {
+        return std::future::pending().await;
+    }
+    loop {
+        tokio::time::sleep(DEVICE_CHECK).await;
+        if crate::sys::tun::device_present(&name) == Some(false) {
+            tracing::warn!(device = %name, "the TUN device was removed while the bridge ran");
+            return;
+        }
+    }
+}
+
 /// Waits until `ended` is true or its sender is gone.
 pub async fn wait_ended(mut ended: watch::Receiver<bool>) {
     loop {

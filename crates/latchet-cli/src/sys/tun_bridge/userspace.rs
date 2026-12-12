@@ -286,9 +286,12 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     attached.apply_exit();
     let mut events = attached.node.events();
     let mut lost6 = attached.guard.lost6();
+    let removed = super::device_removed(attached.bridge.device_name().to_owned());
+    tokio::pin!(removed);
     loop {
         tokio::select! {
             _ = attached.bridge.closed() => break,
+            () = &mut removed => break,
             changed = lost6.changed() => {
                 if changed.is_ok() {
                     let reason = lost6.borrow_and_update().clone();

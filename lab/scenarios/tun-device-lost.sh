@@ -128,7 +128,7 @@ run_mode() { # LABEL [FLAGS...]
     if printf '%s' "$human" | grep -q 'TUN is off: The TUN device went away while the daemon ran'; then
         pass_step "$label.says-why"
     else
-        fail_step "$label.says-why" "$(printf '%s' "$human" | grep -i tun | head -c 300)"
+        fail_step "$label.says-why" "$(printf '%s' "$human" | grep -i tun | tr '\n' ' ' | head -c 300)"
     fi
 
     local hint doctor

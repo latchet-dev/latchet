@@ -430,6 +430,8 @@ async fn run(
     let mut events = node.events();
     let mut lost6 = resources.guard.lost6();
     let mut buffer = vec![0u8; engine.mtu() + 4];
+    let removed = super::device_removed(resources.device.clone());
+    tokio::pin!(removed);
     loop {
         let tick = if engine.has_pending_work() {
             POLL_TICK_MS
@@ -437,6 +439,7 @@ async fn run(
             IDLE_TICK_MS
         };
         tokio::select! {
+            () = &mut removed => break,
             read = reader.read(&mut buffer) => match read {
                 Ok(0) => break,
                 Ok(count) => {
