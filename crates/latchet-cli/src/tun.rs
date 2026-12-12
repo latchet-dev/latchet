@@ -1724,20 +1724,14 @@ impl TunBridge {
         if first {
             // Remove the routes first: after this the kernel stops handing
             // overlay and routed packets to the device, so the file edits that
-            // follow cannot race new flows.
+            // follow cannot race new flows. The fixed routes are among the
+            // installed ones; a fixed route that failed to install is not.
             if let Ok(mut routes) = self.extra_routes.lock() {
                 for plan in routes.drain(..) {
                     if let Err(error) = plan.remove(self.runner.as_ref()) {
                         if result.is_ok() {
                             result = Err(error);
                         }
-                    }
-                }
-            }
-            for plan in self.fixed_routes().iter() {
-                if let Err(error) = plan.remove(self.runner.as_ref()) {
-                    if result.is_ok() {
-                        result = Err(error);
                     }
                 }
             }
@@ -4111,5 +4105,81 @@ options edns0
                 "nodad",
             ])
         );
+    }
+
+    /// A routing table: it keeps the routes and rules it was asked to add and
+    /// refuses to remove one it does not have, as `ip route del` does.
+    #[derive(Default)]
+    struct RouteTable {
+        entries: Mutex<Vec<String>>,
+        refused: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for RouteTable {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            let action = args
+                .iter()
+                .position(|word| ["replace", "add", "del", "delete"].contains(&word.as_str()));
+            let mut success = true;
+            if let Some(at) = action {
+                let mut key: Vec<String> = args.to_vec();
+                key[at] = String::from("*");
+                let key = format!("{program} {}", key.join(" "));
+                let mut entries = self.entries.lock().expect("table lock");
+                if matches!(args[at].as_str(), "replace" | "add") {
+                    if !entries.contains(&key) {
+                        entries.push(key);
+                    }
+                } else if let Some(index) = entries.iter().position(|entry| *entry == key) {
+                    entries.remove(index);
+                } else {
+                    success = false;
+                    if !args.iter().any(|word| word == "rule") {
+                        self.refused.lock().expect("table lock").push(key);
+                    }
+                }
+            }
+            Ok(CommandOutput {
+                success,
+                stdout: String::new(),
+                stderr: String::from("RTNETLINK answers: No such process"),
+            })
+        }
+    }
+
+    /// The fixed IPv6 route is one of the installed routes; the cleanup must
+    /// remove it once, or the second removal fails and the whole shutdown
+    /// reports an error.
+    #[tokio::test]
+    async fn each_route_is_removed_once_with_the_ipv6_mapping() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("hosts file");
+        let (io, _app) = packet_pair();
+        let (network, _dials, _targets, _udp) = fake_network();
+        let table = Arc::new(RouteTable::default());
+        let mut options = TunOptions::new(test_block());
+        options.hosts_path = hosts_path;
+        options.overlay_v6 = Some((
+            overlay_v6_network([0xfd, 0x12, 0x34, 0x56, 0x78, 0x9a]),
+            OVERLAY_V6_PREFIX,
+        ));
+        let bridge = start_with_io(
+            io,
+            String::from("test0"),
+            options,
+            network,
+            table.clone() as Arc<dyn CommandRunner>,
+        )
+        .await
+        .expect("bridge");
+        let installed = table.entries.lock().expect("table lock").len();
+        assert!(installed >= 2, "the block route and the IPv6 route");
+        bridge
+            .shutdown()
+            .expect("every route is removed exactly once");
+        assert!(table.refused.lock().expect("table lock").is_empty());
+        assert!(table.entries.lock().expect("table lock").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
