@@ -84,10 +84,9 @@ fn key(index: u32) -> NodeId {
 fn peer(index: u32, name: &str) -> Peer {
     let ports = AllowList::canonicalise(vec![PortSpec::Tcp { lo: 1, hi: 65535 }]);
     Peer {
-        ip6: None,
+        ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([9; 16]), &key(index)),
         key: key(index),
         name: NodeName::parse(name).expect("name"),
-        ip: Ipv4Addr::from(0x6440_0000 + index),
         tags: Vec::new(),
         online: true,
         paused: false,
@@ -135,12 +134,11 @@ fn base_map() -> Netmap {
         self_node: SelfNode {
             key: key(u32::MAX),
             name: NodeName::parse("self").expect("name"),
-            ip: Ipv4Addr::new(100, 127, 255, 254),
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([9; 16]), &key(u32::MAX)),
         },
         peers: (0..PEERS).map(|index| peer(index, &name(index))).collect(),
         relays: Vec::new(),

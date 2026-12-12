@@ -194,7 +194,7 @@ impl Node {
     /// Open a TCP connection to `port` on another node.
     ///
     /// The target may be a node name (`db`), a name with the network suffix
-    /// (`db.latchet.internal`), a NodeId, an overlay address, or a custom name an
+    /// (`db.latchet.internal`), a NodeId, or a custom name an
     /// administrator gave to this network (`api.example.com`). A custom name can
     /// point at several nodes; the node that is online and on the best path is
     /// chosen each time a connection is opened. The connection is encrypted end
@@ -392,8 +392,8 @@ impl Node {
 
     /// Open a UDP association to a published port on another node.
     ///
-    /// The target may be a node name, a name with the network suffix, a NodeId, an
-    /// overlay address or a custom name. Datagrams are unreliable: a payload that does not fit
+    /// The target may be a node name, a name with the network suffix, a NodeId or
+    /// a custom name. Datagrams are unreliable: a payload that does not fit
     /// or that is lost on the way is not reported as an error.
     ///
     /// # Examples
@@ -495,7 +495,7 @@ impl Node {
             .map_err(Error::from_core)
     }
 
-    /// Dial an overlay or routed IPv4 address using TCP.
+    /// Dial a routed IPv4 address using TCP.
     ///
     /// Returns `ambiguous_route` if the address matches multiple destinations.
     /// Use [Self::dial_via] to select a router explicitly.
@@ -507,7 +507,7 @@ impl Node {
             .map_err(Error::from_core)
     }
 
-    /// Dial an overlay or routed IPv4 address using UDP.
+    /// Dial a routed IPv4 address using UDP.
     ///
     /// Returns `ambiguous_route` if the address matches multiple destinations.
     /// Use [Self::dial_udp_via] to select a router explicitly.

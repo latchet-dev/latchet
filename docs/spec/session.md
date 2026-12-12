@@ -158,7 +158,7 @@ against `self.routes_in` (after confirming router role is active, else `0x02`):
 2. IPv4 literal matches `route.targets`, or hostname matches pattern and resolves
    once into a valid target range.
 3. Special-use IPv4 addresses (loopback, link-local including `169.254.169.254`,
-   multicast, unspecified, overlay range, reserved space) are refused unless
+   multicast, unspecified, `100.64.0.0/10`, reserved space) are refused unless
    explicitly covered by a matching non-catch-all route entry.
 4. Exit routes (`>= 50%` of IPv4 space, such as `0.0.0.0/0` or `0.0.0.0/1`)
    additionally refuse private ranges (RFC 1918, CGNAT, ULA) unless another

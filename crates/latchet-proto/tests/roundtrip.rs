@@ -16,6 +16,7 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{JoinSecret, JoinToken, NetworkId, NodeId, NodeName, Tag};
 use latchet_proto::ip::EndpointAddr;
 use latchet_proto::json;
+use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{
     Endpoint, EndpointKind, IngressEndpoint, MultihopOffer, Netmap, Network, PathKind, Peer, Relay,
     RelayId, RelayTicket, RelayTicketPayload, SelfNode, Service,
@@ -148,18 +149,16 @@ fn arb_netmap() -> impl Strategy<Value = Netmap> {
                     self_node: SelfNode {
                         key: self_key,
                         name: NodeName::parse("self").expect("valid"),
-                        ip: Ipv4Addr::new(100, 64, 0, 1),
                         tags,
                         expires_at: None,
                         routes_out: None,
                         routes_in: None,
-                        ip6: None,
+                        ip6: node_ip6(&network_id, &self_key),
                     },
                     peers: vec![Peer {
-                        ip6: None,
+                        ip6: node_ip6(&network_id, &NodeId::from_bytes([0x22; 32])),
                         key: NodeId::from_bytes([0x22; 32]),
                         name: peer_name,
-                        ip: Ipv4Addr::new(100, 64, 0, 2),
                         tags: vec![],
                         online: true,
                         endpoints: vec![Endpoint {
@@ -259,7 +258,7 @@ proptest! {
             arch: "x86_64".to_owned(),
             version,
             ephemeral: Some(false),
-            protocol: 1,
+            protocol: latchet_proto::naming::PROTOCOL_VERSION,
             lock: None,
         };
         params.validate().unwrap();
@@ -622,12 +621,10 @@ proptest! {
 
         let result = RegisterResult {
             name: NodeName::parse("api").unwrap(),
-            ip: Ipv4Addr::new(100, 64, 0, 5),
             tags: vec![Tag::parse("svc").unwrap()],
-            network: control::NetworkInfo {
+            network: Network {
                 id: NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(),
                 suffix: "latchet.internal".to_owned(),
-                range: latchet_proto::ip::Ipv4Cidr::parse("10.235.0.0/24").unwrap(),
             },
             expires_at: None,
             notice: None,

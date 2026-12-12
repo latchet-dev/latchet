@@ -684,8 +684,10 @@ mod tests {
         Peer {
             key: NodeId::from_bytes([key_byte; 32]),
             name: NodeName::parse(name).unwrap(),
-            ip: Ipv4Addr::new(100, 64, 0, key_byte),
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::from_bytes([0x11; 16]),
+                &NodeId::from_bytes([key_byte; 32]),
+            ),
             tags: vec![Tag::parse("app").unwrap()],
             online: true,
             paused: false,
@@ -723,8 +725,7 @@ mod tests {
             self_node: SelfNode {
                 key: self_id,
                 name: NodeName::parse("self").unwrap(),
-                ip: Ipv4Addr::new(100, 64, 0, 1),
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([0x11; 16]), &self_id),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: None,

@@ -423,7 +423,6 @@ fn delta_error(error: NetmapError) -> ErrorObject {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     use latchet_proto::identity::{NetworkId, NodeName};
     use latchet_proto::limits::MAX_NETMAP_DELTA_ENTRIES;
@@ -436,10 +435,12 @@ mod tests {
 
     fn peer(seed: u8, name: &str, port: u16) -> Peer {
         Peer {
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::from_slice(&[9u8; 16]).unwrap(),
+                &key(seed),
+            ),
             key: key(seed),
             name: NodeName::parse(name).unwrap(),
-            ip: Ipv4Addr::new(100, 64, 0, seed),
             tags: Vec::new(),
             online: true,
             paused: false,
@@ -467,12 +468,14 @@ mod tests {
             self_node: SelfNode {
                 key: key(1),
                 name: NodeName::parse("node-a").unwrap(),
-                ip: Ipv4Addr::new(100, 64, 0, 1),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(
+                    &NetworkId::from_slice(&[9u8; 16]).unwrap(),
+                    &key(1),
+                ),
             },
             peers,
             relays: Vec::new(),

@@ -9,7 +9,6 @@
 //! the view exactly as a connection does: the merged map must equal the oracle
 //! merge, and a delta before any map must ask for a whole one.
 
-use std::net::Ipv4Addr;
 
 use latchet_core::netmap_view::{merge_delta, MapView, ViewOutcome};
 use latchet_proto::control::{PushEvent, ServerFrame, ServerMessage};
@@ -38,12 +37,11 @@ fn base_map(version: u64) -> Netmap {
         self_node: SelfNode {
             key: self_id,
             name: NodeName::parse("node-a").expect("name"),
-            ip: Ipv4Addr::new(100, 64, 0, 1),
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&network, &self_id),
         },
         peers: Vec::new(),
         relays: Vec::new(),

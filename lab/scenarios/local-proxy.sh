@@ -176,10 +176,6 @@ lab_compose exec -T node_b "$LATCHET" --json --state-dir /tmp/lp-b expose add 84
 lab_compose exec -T node_b "$LATCHET" --json --state-dir /tmp/lp-b expose add 8080 --target 127.0.0.1:8080 >/dev/null
 admin name add "$NAME" --node lp-web >/dev/null 2>&1 || { lab_result "$SCENARIO" false "the name could not be added"; exit 1; }
 if a ip link show latchet0 >/dev/null 2>&1; then fail_step "setup.no-tun" "a TUN device exists"; else pass_step "setup.no-tun"; fi
-# The server still assigns an IPv4 address; only the operator sees it. The
-# proxy must not treat it as a way into the network.
-WEB_IP="$(admin node list 2>/dev/null | python3 -c 'import json,sys; print(next(n["ip"] for n in json.load(sys.stdin)["nodes"] if n["name"] == "lp-web"))' 2>/dev/null)"
-case "$WEB_IP" in 100.64.*) pass_step "setup.peer-address-known" ;; *) fail_step "setup.peer-address" "lp-web has no 100.64 address (${WEB_IP:-none})" ;; esac
 # An address of the shared range that no node has.
 STRANGER_IP=100.100.0.9
 
@@ -205,7 +201,7 @@ done < <(endpoint_paths)
 [ "$(status_of -X POST "http://$PROXY/latchet/proxy.pac")" = 405 ] && pass_step "endpoints.post-405" || fail_step "endpoints.post-405" "not 405"
 expect_body "endpoints.rules-have-the-name" "DOMAIN,$NAME" a curl -sS "http://$PROXY/latchet/rules/clash.yaml"
 expect_body "endpoints.rules-have-the-suffix" "DOMAIN-SUFFIX,$SUFFIX" a curl -sS "http://$PROXY/latchet/rules/surge.list"
-if a curl -sS "http://$PROXY/latchet/rules/clash.yaml" | grep -q -e "$WEB_IP" -e 'IP-CIDR,100\.'; then
+if a curl -sS "http://$PROXY/latchet/rules/clash.yaml" | grep -q 'IP-CIDR,100\.'; then
     fail_step "endpoints.rules-have-no-peer-address" "the rule set names a node address"
 else
     pass_step "endpoints.rules-have-no-peer-address"
@@ -217,12 +213,12 @@ wide="$(for path in rules/clash.yaml rules/sing-box.json rules/surge.list proxy.
 docker image inspect "$NODE_IMAGE" >/dev/null 2>&1 || docker pull -q "$(lab_registry_prefix)$NODE_IMAGE" >/dev/null 2>&1
 a curl -sS "http://$PROXY/latchet/proxy.pac" > "$work/proxy.pac"
 evaluated="$(docker run --rm -i --network none -v "$LAB_DIR/helpers/pac_eval.js:/pac_eval.js:ro" "$NODE_IMAGE" node /pac_eval.js \
-    "https://$NAME:8443/" "http://lp-web:8080/" "https://lp-web.$SUFFIX/" "https://example.com/" "http://8.8.8.8/" "http://10.1.2.3/" "http://$STRANGER_IP/" "http://$WEB_IP/" < "$work/proxy.pac" 2>&1)"
+    "https://$NAME:8443/" "http://lp-web:8080/" "https://lp-web.$SUFFIX/" "https://example.com/" "http://8.8.8.8/" "http://10.1.2.3/" "http://$STRANGER_IP/" < "$work/proxy.pac" 2>&1)"
 pick() { printf '%s\n' "$evaluated" | awk -v url="$1" '$1 == url { $1 = ""; sub(/^ /, ""); print }'; }
 for url in "https://$NAME:8443/" "http://lp-web:8080/" "https://lp-web.$SUFFIX/"; do
     [ "$(pick "$url")" = "PROXY $PROXY" ] && pass_step "pac.private($url)" || fail_step "pac.private($url)" "$(pick "$url")"
 done
-for url in "https://example.com/" "http://8.8.8.8/" "http://10.1.2.3/" "http://$STRANGER_IP/" "http://$WEB_IP/"; do
+for url in "https://example.com/" "http://8.8.8.8/" "http://10.1.2.3/" "http://$STRANGER_IP/"; do
     [ "$(pick "$url")" = DIRECT ] && pass_step "pac.public-direct($url)" || fail_step "pac.public-direct($url)" "$(pick "$url")"
 done
 picked="$(pick "https://$NAME:8443/")"
@@ -257,11 +253,11 @@ expect_body "proxy.absolute-uri-http" "^lp-web host=lp-web:8080" a curl -sS -m 1
 expect_body "proxy.absolute-uri-custom-name" "^lp-web host=$NAME:8080" a curl -sS -m 15 --proxy "http://$PROXY" "http://$NAME:8080/"
 expect_body "proxy.socks5h-short-name" "^lp-web host=lp-web:8080" a curl -sS -m 15 --proxy "socks5h://$PROXY" "http://lp-web:8080/"
 expect_body "proxy.suffix-name" "^lp-web host=lp-web.$SUFFIX:8080" a curl -sS -m 15 --proxy "http://$PROXY" "http://lp-web.$SUFFIX:8080/"
-# The same node by its 100.64 address is not reachable: the proxy has no route
-# for it, so it is neither tunnelled nor answered by the node.
+# An address of the shared range is not reachable: the proxy has no route for
+# it, so it is neither tunnelled nor answered by a node.
 for form in "http://$PROXY" "socks5h://$PROXY"; do
-    addr_body="$(a curl -sS -m 15 --proxy "$form" "http://$WEB_IP:8080/" 2>&1 | tr -d '\r')"
-    addr_code="$(status_of --proxy "$form" "http://$WEB_IP:8080/")"
+    addr_body="$(a curl -sS -m 15 --proxy "$form" "http://$STRANGER_IP:8080/" 2>&1 | tr -d '\r')"
+    addr_code="$(status_of --proxy "$form" "http://$STRANGER_IP:8080/")"
     if [ "$addr_code" != 200 ] && ! printf '%s' "$addr_body" | grep -q '^lp-web'; then
         pass_step "proxy.node-address-refused($form)"
     else

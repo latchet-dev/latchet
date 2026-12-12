@@ -113,9 +113,6 @@ enum Command {
         /// a change in the behaviour a user sees.
         #[arg(long, default_value_t = latchet_server::keys::TICKET_LIFETIME_SECS)]
         ticket_lifetime_secs: u64,
-        /// Overlay range for node addresses.
-        #[arg(long)]
-        overlay: Option<String>,
         /// Smallest public ingress port a policy may listen on.
         #[arg(long)]
         ingress_port_min: Option<u16>,
@@ -640,7 +637,6 @@ async fn main() -> ExitCode {
             advertise,
             rotation_lead_secs,
             ticket_lifetime_secs,
-            overlay,
             ingress_port_min,
             ingress_port_max,
             lock,
@@ -657,7 +653,6 @@ async fn main() -> ExitCode {
             advertise,
             rotation_lead_secs,
             ticket_lifetime_secs,
-            overlay,
             ingress_port_min,
             ingress_port_max,
             lock,
@@ -807,7 +802,6 @@ fn init(
     advertise: Vec<String>,
     rotation_lead_secs: u64,
     ticket_lifetime_secs: u64,
-    overlay: Option<String>,
     ingress_port_min: Option<u16>,
     ingress_port_max: Option<u16>,
     lock: bool,
@@ -829,7 +823,6 @@ fn init(
         packets_per_second: relay_packets_per_second,
         bytes_per_second: relay_bytes_per_second,
     };
-    options.overlay_cidr = overlay;
     options.ingress_port_min = ingress_port_min.unwrap_or(DEFAULT_INGRESS_PORT_MIN);
     options.ingress_port_max = ingress_port_max.unwrap_or(DEFAULT_INGRESS_PORT_MAX);
     options.ticket_lifetime_secs = ticket_lifetime_secs;
@@ -2110,10 +2103,9 @@ async fn node_command(
             print_value(json_output, &result, || {
                 for node in result["nodes"].as_array().into_iter().flatten() {
                     println!(
-                        "{} {} {} online={} tags={} expires={} parent={} children={}",
+                        "{} {} online={} tags={} expires={} parent={} children={}",
                         node["name"].as_str().unwrap_or("-"),
                         node["short_key"].as_str().unwrap_or("-"),
-                        node["ip"].as_str().unwrap_or("-"),
                         node["online"],
                         node["tags"],
                         node["expires_at"],

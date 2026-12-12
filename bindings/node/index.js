@@ -123,7 +123,7 @@ function checkText(value, name) {
     throw new LatchetError(
       'invalid_argument',
       `${name} must be a non-empty string.`,
-      'Pass a node name, a NodeId or an overlay address.',
+      'Pass a node name or a NodeId.',
     )
   }
 }
@@ -503,15 +503,15 @@ class Node {
   /**
    * Opens a UDP association to a port another node published.
    *
-   * The target may be a node name, a name with the network suffix, a NodeId or
-   * an overlay address. Datagrams are unreliable and unordered.
+   * The target may be a node name, a name with the network suffix or a
+   * NodeId. Datagrams are unreliable and unordered.
    */
   async dialUdp(target, port) {
     this.#assertOpen('open a UDP association')
     if (typeof target !== 'string' || target.length === 0) {
       throw new LatchetError(
         'invalid_argument',
-        'The dial target must be a node name, a NodeId or an overlay address.',
+        'The dial target must be a node name or a NodeId.',
         'Pass the name another node registered with.',
       )
     }
@@ -576,7 +576,7 @@ class Node {
     if (typeof router !== 'string' || router.length === 0) {
       throw new LatchetError(
         'invalid_argument',
-        'The router must be a node name, a NodeId or an overlay address.',
+        'The router must be a node name or a NodeId.',
         'Pass the name of the router node that carries the route.',
       )
     }
@@ -593,14 +593,14 @@ class Node {
    * Opens an encrypted connection to a service another node published.
    *
    * The target may be a node name ("db"), a name with the network suffix
-   * ("db.latchet.internal"), a NodeId or an overlay address.
+   * ("db.latchet.internal") or a NodeId.
    */
   async dial(target, port) {
     this.#assertOpen('dial')
     if (typeof target !== 'string' || target.length === 0) {
       throw new LatchetError(
         'invalid_argument',
-        'The dial target must be a node name, a NodeId or an overlay address.',
+        'The dial target must be a node name or a NodeId.',
         'Pass the name another node registered with.',
       )
     }
@@ -643,7 +643,7 @@ class Node {
     if (typeof target !== 'string' || target.length === 0) {
       throw new LatchetError(
         'invalid_argument',
-        'The forward target must be a node name, a NodeId or an overlay address.',
+        'The forward target must be a node name or a NodeId.',
         'Pass the name another node registered with.',
       )
     }

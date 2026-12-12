@@ -20,7 +20,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::EndpointAddr;
-use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathInfo, PathKind, RelayId};
 use latchet_proto::path::{classify, DatagramClass};
 use latchet_proto::relay::RelayMessage;
@@ -2085,11 +2084,12 @@ impl PathLayer {
     fn collect_candidates(&self) -> (Vec<Endpoint>, Vec<EndpointAddr>, HashSet<Ipv6Addr>) {
         let port = self.udp.local_addr().map(|addr| addr.port()).unwrap_or(0);
         let v6_flags = crate::sys::ipv6_address_flags();
-        let overlay = self.netmap.read().expect("netmap").as_ref().map(|map| {
-            map.self_node
-                .ip6
-                .unwrap_or_else(|| node_ip6(&map.network.id, &map.self_node.key))
-        });
+        let overlay = self
+            .netmap
+            .read()
+            .expect("netmap")
+            .as_ref()
+            .map(|map| map.self_node.ip6);
         let host_ips: Vec<IpAddr> = if_addrs::get_if_addrs()
             .map(|interfaces| {
                 interfaces
@@ -2810,12 +2810,14 @@ mod tests {
             self_node: SelfNode {
                 key: NodeId::from_bytes([1; 32]),
                 name: NodeName::parse("self").expect("name"),
-                ip: Ipv4Addr::new(100, 64, 0, 2),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(
+                    &NetworkId::from_bytes([9; 16]),
+                    &NodeId::from_bytes([1; 32]),
+                ),
             },
             peers: Vec::new(),
             relays: vec![Relay {
@@ -2849,10 +2851,12 @@ mod tests {
     fn netmap_with_peer(home_relay: Option<RelayId>) -> Netmap {
         let mut netmap = netmap_with_one_relay();
         netmap.peers.push(Peer {
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::from_bytes([9; 16]),
+                &NodeId::from_bytes([3; 32]),
+            ),
             key: NodeId::from_bytes([3; 32]),
             name: NodeName::parse("api").expect("name"),
-            ip: Ipv4Addr::new(100, 64, 0, 3),
             tags: Vec::new(),
             online: true,
             paused: false,
@@ -2928,10 +2932,9 @@ mod tests {
             let key = NodeId::from_bytes(key);
             keys.push(key);
             netmap.peers.push(Peer {
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(&netmap.network.id, &key),
                 key,
                 name: NodeName::parse(&format!("peer{index}")).expect("name"),
-                ip: Ipv4Addr::new(100, 64, 1, index as u8),
                 tags: Vec::new(),
                 online: true,
                 paused: false,

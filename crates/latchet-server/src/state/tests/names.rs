@@ -97,12 +97,12 @@ fn the_ipv6_address_in_the_map_is_the_derived_one() {
     let (directory, server, _) = split_server("names-ip6");
     let map = server.netmap_for(node_key(1)).expect("map");
     let network = map.network.id;
-    assert_eq!(map.self_node.ip6, Some(node_ip6(&network, &id(1))));
+    assert_eq!(map.self_node.ip6, node_ip6(&network, &id(1)));
     assert_eq!(map.peers.len(), 1);
-    assert_eq!(map.peers[0].ip6, Some(node_ip6(&network, &id(2))));
+    assert_eq!(map.peers[0].ip6, node_ip6(&network, &id(2)));
     // A server that attached the address of another key would be rejected.
     let mut forged = map.clone();
-    forged.peers[0].ip6 = Some(node_ip6(&network, &id(3)));
+    forged.peers[0].ip6 = node_ip6(&network, &id(3));
     assert_eq!(
         forged.validate(),
         Err(latchet_proto::netmap::NetmapError::Ip6)

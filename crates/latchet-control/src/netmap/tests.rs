@@ -74,10 +74,9 @@ fn a_4500_peer_map_is_sharded_for_a_capable_receiver() {
         let mut bytes = [0u8; 32];
         bytes[..4].copy_from_slice(&index.to_be_bytes());
         peers.push(Peer {
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&network, &NodeId::from_slice(&bytes).unwrap()),
             key: NodeId::from_slice(&bytes).unwrap(),
             name: NodeName::parse(&format!("peer-{index:05}")).unwrap(),
-            ip: Ipv4Addr::new(100, 64, (index / 256) as u8, (index % 256) as u8),
             tags: vec![
                 Tag::parse("service").unwrap(),
                 Tag::parse("monitoring").unwrap(),
@@ -107,12 +106,11 @@ fn a_4500_peer_map_is_sharded_for_a_capable_receiver() {
         self_node: SelfNode {
             key: NodeId::from_slice(&self_key).unwrap(),
             name: NodeName::parse("node-a").unwrap(),
-            ip: "100.64.0.5".parse().unwrap(),
             tags: vec![],
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&network, &NodeId::from_slice(&self_key).unwrap()),
         },
         peers,
         relays: vec![],
@@ -218,7 +216,6 @@ fn multihop_offers_require_capability_and_ticket_claim() {
         id: key_a,
         name: &name_a,
         tags: &[],
-        ip: Ipv4Addr::new(100, 64, 0, 10),
         expires_at: None,
         endpoints: &[],
         home_relay: None,
@@ -232,7 +229,6 @@ fn multihop_offers_require_capability_and_ticket_claim() {
     let rec_b = NodeRecord {
         id: key_b,
         name: &name_b,
-        ip: Ipv4Addr::new(100, 64, 0, 11),
         ..rec_a
     };
     let nodes = [rec_a, rec_b];
@@ -320,7 +316,6 @@ fn peer_paused_reaches_every_receiver_of_a_shared_class() {
             id: key_paused,
             name: &name_paused,
             tags: &[],
-            ip: Ipv4Addr::new(100, 64, 0, 10),
             expires_at: None,
             endpoints: &[],
             home_relay: None,
@@ -333,7 +328,6 @@ fn peer_paused_reaches_every_receiver_of_a_shared_class() {
             id: key_cap,
             name: &name_cap,
             tags: &[],
-            ip: Ipv4Addr::new(100, 64, 0, 11),
             expires_at: None,
             endpoints: &[],
             home_relay: None,
@@ -346,7 +340,6 @@ fn peer_paused_reaches_every_receiver_of_a_shared_class() {
             id: key_other,
             name: &name_other,
             tags: &[],
-            ip: Ipv4Addr::new(100, 64, 0, 12),
             expires_at: None,
             endpoints: &[],
             home_relay: None,

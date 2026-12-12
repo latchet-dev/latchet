@@ -1571,14 +1571,14 @@ async fn connect_target(
             "Port 0 is not a valid destination.",
         ));
     }
-    let target = Target::from(host.to_owned());
     let session = services.host.session()?;
-    if let Target::Ip(ip) = target {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
         return session
             .dial_tcp_to(ip, port)
             .await
             .map_err(ErrorObject::from);
     }
+    let target = Target::from(host.to_owned());
     if let Ok(peer) = services.host.resolve(&target) {
         return session
             .dial_tcp(peer, port)
@@ -1966,7 +1966,6 @@ mod tests {
                 .iter()
                 .map(|tag| Tag::parse(tag).expect("tag"))
                 .collect(),
-            ip: Ipv4Addr::new(100, 64, 0, 7),
             ip6,
         }
     }

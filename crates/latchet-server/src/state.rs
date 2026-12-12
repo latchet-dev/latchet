@@ -11,7 +11,7 @@
 //! state and network maps after the atomic state-file replacement succeeds.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,7 +36,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
 use crate::control::{NetmapKind, NetmapPush, NetmapRequest};
-use crate::ipam::{AddressPool, IpamError};
 use crate::keys::{
     self, ChildKeyRequest, DelegableScope, JoinKeyRecord, JoinKeyRequest, ServerKey,
 };
@@ -188,8 +187,6 @@ pub struct ServerConfig {
     pub last_run_address: String,
     /// Token bucket limits applied to the embedded relay.
     pub relay_limits: RelayLimitConfig,
-    /// Overlay range nodes are allocated from.
-    pub overlay_cidr: String,
     /// Smallest public ingress port a policy may listen on.
     pub ingress_port_min: u16,
     /// Largest public ingress port a policy may listen on.
@@ -207,7 +204,6 @@ impl Default for ServerConfig {
             relay_advertise: None,
             last_run_address: String::new(),
             relay_limits: RelayLimitConfig::default(),
-            overlay_cidr: latchet_proto::naming::OVERLAY_IPV4_CIDR.to_owned(),
             ingress_port_min: latchet_proto::policy::DEFAULT_INGRESS_PORT_MIN,
             ingress_port_max: latchet_proto::policy::DEFAULT_INGRESS_PORT_MAX,
             ticket_lifetime_secs: crate::keys::TICKET_LIFETIME_SECS,
@@ -224,8 +220,6 @@ pub struct NodeRecord {
     pub name: NodeName,
     /// Tags granted by the join key that admitted it.
     pub tags: Vec<Tag>,
-    /// Overlay address.
-    pub ip: Ipv4Addr,
     /// Whether the node is deleted when its connection closes.
     pub ephemeral: bool,
     /// UNIX seconds of the first registration.
@@ -278,7 +272,6 @@ impl NodeSource for NodeRecord {
             id: self.id,
             name: &self.name,
             tags: &self.tags,
-            ip: self.ip,
             expires_at: self.expires_at,
             endpoints: &self.endpoints,
             home_relay: self.home_relay.as_ref(),
@@ -542,12 +535,6 @@ pub enum StartupError {
     /// The server key could not be loaded.
     #[error("the server key could not be loaded: {0}")]
     Key(#[from] keys::KeyError),
-    /// The overlay range in the configuration is not usable.
-    #[error("the overlay range in the configuration is not usable: {0}")]
-    Overlay(#[from] IpamError),
-    /// A persistent node address is outside the overlay range.
-    #[error("a stored node address is outside the overlay range: {0}")]
-    Address(IpamError),
     /// The state file uses a schema this build does not read.
     #[error(
         "the server state file has schema version {}, this build reads only version {supported}",
@@ -582,14 +569,6 @@ impl StartupError {
             StartupError::Key(error) => ErrorObject::new(
                 ErrorCode::IoError,
                 format!("The server key could not be loaded: {error}."),
-            ),
-            StartupError::Overlay(error) => ErrorObject::new(
-                ErrorCode::InvalidArgument,
-                format!("The overlay range in the configuration is not usable: {error}."),
-            ),
-            StartupError::Address(error) => ErrorObject::new(
-                ErrorCode::StateCorrupt,
-                format!("A stored node address is outside the overlay range: {error}."),
             ),
             StartupError::OtherSchema { found, supported } => {
                 let found = found.map_or_else(|| "none".to_owned(), |found| found.to_string());
@@ -1090,7 +1069,6 @@ pub struct Server {
     data_dir: PathBuf,
     /// The current server key and the announced next one.
     keys: Arc<keys::ServerKeys>,
-    pool: AddressPool,
     state: Mutex<ServerState>,
     published_map_version: AtomicU64,
     map_watchers: Mutex<HashMap<NetworkId, watch::Sender<u64>>>,
@@ -1228,10 +1206,6 @@ impl Server {
         let keys = keys::ServerKeys::load(data_dir)?;
         let state_bytes = fs::read(data_dir.join(SERVER_STATE_FILE))?;
         let mut state = ServerState::decode(&state_bytes)?;
-        let pool = AddressPool::parse(&state.config.overlay_cidr)?;
-        for node in &state.nodes {
-            pool.validate(node.ip)?;
-        }
         let policy_bytes = state.policy_json.as_bytes().to_vec();
         let actual = sha256_hex(&policy_bytes);
         if actual != state.policy_sha256 {
@@ -1286,7 +1260,6 @@ impl Server {
             self_ref: self_ref.clone(),
             data_dir: data_dir.to_path_buf(),
             keys: Arc::new(keys),
-            pool,
             audit: Mutex::new(audit),
             state: Mutex::new(state),
             published_map_version: AtomicU64::new(version),
@@ -1398,11 +1371,6 @@ impl Server {
             "switch_at": at,
             "current_server_key": self.keys.node_id(now).to_hex(),
         }))
-    }
-
-    /// The configured overlay pool.
-    pub fn pool(&self) -> &AddressPool {
-        &self.pool
     }
 
     fn subscribe_netmap(&self, network: &NetworkId) -> watch::Receiver<u64> {
@@ -1813,20 +1781,10 @@ impl Server {
             relay_advertise: options.relay_advertise.clone(),
             last_run_address: options.last_run_address.clone(),
             relay_limits: options.relay_limits,
-            overlay_cidr: options
-                .overlay_cidr
-                .clone()
-                .unwrap_or_else(|| latchet_proto::naming::OVERLAY_IPV4_CIDR.to_owned()),
             ingress_port_min: options.ingress_port_min,
             ingress_port_max: options.ingress_port_max,
             ticket_lifetime_secs: options.ticket_lifetime_secs,
         };
-        AddressPool::parse(&config.overlay_cidr).map_err(|error| {
-            ErrorObject::new(
-                ErrorCode::InvalidArgument,
-                format!("The overlay range is not usable: {error}."),
-            )
-        })?;
         // The network id comes first because a locked network's key proof binds
         // the key file to it.
         let network = Network {
@@ -2023,8 +1981,6 @@ pub struct InitOptions {
     pub last_run_address: String,
     /// Token bucket limits applied to the embedded relay.
     pub relay_limits: RelayLimitConfig,
-    /// Overlay range, or the default.
-    pub overlay_cidr: Option<String>,
     /// Smallest public ingress port.
     pub ingress_port_min: u16,
     /// Largest public ingress port.
@@ -2058,7 +2014,6 @@ impl InitOptions {
             relay_advertise: None,
             last_run_address: String::new(),
             relay_limits: RelayLimitConfig::default(),
-            overlay_cidr: None,
             ingress_port_min: latchet_proto::policy::DEFAULT_INGRESS_PORT_MIN,
             ingress_port_max: latchet_proto::policy::DEFAULT_INGRESS_PORT_MAX,
             ticket_lifetime_secs: crate::keys::TICKET_LIFETIME_SECS,
@@ -2425,7 +2380,6 @@ impl Server {
         let Registration { key, params } = request;
         params.validate()?;
         let node_id = NodeId::from_bytes(*key);
-        let pool = self.pool;
         let lock_proof = params.lock.as_ref();
         if let Some(index) = state.nodes.iter().position(|node| node.id == node_id) {
             if params.join_secret.is_some() {
@@ -2641,13 +2595,6 @@ impl Server {
             )
             .with_hint("Create a new identity for this node and join again."));
         }
-        let used_addresses: BTreeSet<Ipv4Addr> = state.nodes.iter().map(|node| node.ip).collect();
-        let ip = pool.allocate(&used_addresses).map_err(|_| {
-            ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                "The overlay address range has no free address left.",
-            )
-        })?;
         let (mut tags, ephemeral, mut expires_at) = match &lock_data {
             Some((verified, _)) => (
                 verified.tags.clone(),
@@ -2672,7 +2619,6 @@ impl Server {
             id: node_id,
             name,
             tags,
-            ip,
             ephemeral,
             registered_at: now,
             expires_at,
@@ -5415,20 +5361,12 @@ fn store_member_proof(
 
 fn register_result(state: &ServerState, index: usize) -> Result<RegisterResult, ErrorObject> {
     let node = &state.nodes[index];
-    let range = latchet_proto::ip::Ipv4Cidr::parse(&state.config.overlay_cidr).map_err(|_| {
-        ErrorObject::new(
-            ErrorCode::Internal,
-            "The overlay range in the server configuration is not a valid range.",
-        )
-    })?;
     Ok(RegisterResult {
         name: node.name.clone(),
-        ip: node.ip,
         tags: node.tags.clone(),
-        network: latchet_proto::control::NetworkInfo {
+        network: latchet_proto::netmap::Network {
             id: state.network.id,
             suffix: state.network.suffix.clone(),
-            range,
         },
         expires_at: node.expires_at,
         notice: None,
@@ -5927,7 +5865,7 @@ mod tests {
             arch: "x86_64".to_owned(),
             version: "0.1.0".to_owned(),
             ephemeral: None,
-            protocol: 1,
+            protocol: latchet_proto::naming::PROTOCOL_VERSION,
             lock: None,
         }
     }
@@ -5977,7 +5915,6 @@ mod tests {
         assert_eq!(left.id, right.id);
         assert_eq!(left.name, right.name);
         assert_eq!(left.tags, right.tags);
-        assert_eq!(left.ip, right.ip);
         assert_eq!(left.ephemeral, right.ephemeral);
         assert_eq!(left.registered_at, right.registered_at);
         assert_eq!(left.expires_at, right.expires_at);
@@ -6078,7 +6015,37 @@ mod tests {
     }
 
     #[test]
-    fn names_get_a_numeric_suffix_and_addresses_are_allocated_in_order() {
+    fn a_0_1_1_data_directory_opens_and_forgets_addresses() {
+        let (directory, report) = initialized("from-0-1-1");
+        let secret = secret_from_token(&report.token);
+        {
+            let server = Server::open(&directory).expect("open");
+            register_node(&server, 1, "api", secret.as_str());
+            server.update(true, false, |_| Ok(())).expect("persist");
+        }
+        // The layout release 0.1.1 wrote: an address on every node and the
+        // address range in the configuration.
+        let path = directory.join(SERVER_STATE_FILE);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).expect("read")).expect("json");
+        document["config"]["overlay_cidr"] = "100.64.0.0/10".into();
+        for node in document["nodes"].as_array_mut().expect("nodes") {
+            node["ip"] = "100.64.0.1".into();
+        }
+        fs::write(&path, serde_json::to_vec(&document).expect("encode")).expect("write");
+
+        let server = Server::open(&directory).expect("a 0.1.1 directory opens");
+        assert_eq!(server.snapshot().nodes.len(), 1);
+        register_node(&server, 2, "web", secret.as_str());
+        server.update(true, false, |_| Ok(())).expect("persist");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("overlay_cidr"), "{text}");
+        assert!(!text.contains("\"ip\""), "{text}");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn names_get_a_numeric_suffix() {
         let (directory, report) = initialized("names");
         let secret = secret_from_token(&report.token);
         let server = Server::open(&directory).expect("open");
@@ -6106,9 +6073,6 @@ mod tests {
         assert_eq!(first.name.as_str(), "api");
         assert_eq!(second.name.as_str(), "api-2");
         assert_eq!(third.name.as_str(), "api-3");
-        assert_eq!(first.ip, Ipv4Addr::new(100, 64, 0, 1));
-        assert_eq!(second.ip, Ipv4Addr::new(100, 64, 0, 2));
-        assert_eq!(third.ip, Ipv4Addr::new(100, 64, 0, 3));
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -6279,14 +6243,13 @@ mod tests {
                 delegable: None,
             })
             .expect("key");
-        let joined = server
+        let _joined = server
             .register(
                 key(12),
                 registration(None, Some(ephemeral_secret.as_str()), "host"),
                 "127.0.0.1:1000".parse().expect("address"),
             )
             .expect("join");
-        assert_eq!(joined.ip, Ipv4Addr::new(100, 64, 0, 1));
         server.offline(key(12));
         {
             let mut guard = server.lock();
@@ -6295,7 +6258,6 @@ mod tests {
         }
         assert!(server.reap().expect("reap") > 0);
         assert!(server.snapshot().nodes.is_empty());
-        // The address returns to the pool.
         let again = server
             .register(
                 key(13),
@@ -6303,7 +6265,7 @@ mod tests {
                 "127.0.0.1:1001".parse().expect("address"),
             )
             .expect("join");
-        assert_eq!(again.ip, Ipv4Addr::new(100, 64, 0, 1));
+        assert!(!again.name.as_str().is_empty());
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -6423,7 +6385,6 @@ mod tests {
                     id: NodeId::from_slice(&[index; 32]).expect("node id"),
                     name: NodeName::parse(&format!("node-{index:03}")).expect("name"),
                     tags: Vec::new(),
-                    ip: Ipv4Addr::new(100, 64, 1, index),
                     ephemeral: false,
                     registered_at: 1,
                     expires_at: None,
@@ -6507,7 +6468,6 @@ mod tests {
                 .iter()
                 .map(|tag| latchet_proto::identity::Tag::parse(tag).expect("tag"))
                 .collect(),
-            ip: Ipv4Addr::new(100, 64, 0, id.as_bytes()[0]),
             ephemeral: false,
             registered_at: 1,
             expires_at: None,
@@ -7232,7 +7192,7 @@ mod tests {
     ) -> RegisterParams {
         RegisterParams {
             ephemeral: None,
-            protocol: 1,
+            protocol: latchet_proto::naming::PROTOCOL_VERSION,
             lock: proof,
             ..registration(Some("api"), secret, "host-a")
         }
@@ -9200,7 +9160,6 @@ mod tests {
             id: node_id,
             name: NodeName::parse(name).expect("name"),
             tags: Vec::new(),
-            ip: Ipv4Addr::new(100, 64, 1, node_id.as_bytes()[0]),
             ephemeral: false,
             registered_at: 1,
             expires_at: None,
@@ -9335,7 +9294,6 @@ mod tests {
             .register(key(1), registration(None, None, "host"), address)
             .expect("refresh with the registered key");
         assert_eq!(after.name, before.name);
-        assert_eq!(after.ip, before.ip);
         let snapshot = restored.snapshot();
         assert_eq!(snapshot.nodes.len(), 1);
         assert!(snapshot.nodes[0].online);
@@ -10172,7 +10130,7 @@ mod tests {
 
         let paused_ver = server.current_netmap_version();
         let params = RegisterParams {
-            protocol: 1,
+            protocol: latchet_proto::naming::PROTOCOL_VERSION,
             join_secret: None,
             ..registration(None, None, "host")
         };

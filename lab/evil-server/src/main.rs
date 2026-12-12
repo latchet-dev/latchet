@@ -27,7 +27,7 @@
 //! same file makes the token and the server key agree.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -60,10 +60,6 @@ use tokio_rustls::TlsAcceptor;
 const NETWORK_ID: &str = "u7Ql2mYb9Xe4Tz1pRc3aBw";
 /// The suffix the fake network claims.
 const NETWORK_SUFFIX: &str = "latchet.internal";
-/// The overlay address the fake server assigns.
-const SELF_IP: [u8; 4] = [100, 64, 0, 2];
-/// The overlay range the fake server allocates from.
-const OVERLAY_RANGE: &str = "100.64.0.0/24";
 /// The release the `newer-protocol` control plane claims to run.
 const NEWER_RELEASE: &str = "99.0.0";
 
@@ -256,12 +252,11 @@ impl RelayPoolFixture {
             self_node: SelfNode {
                 key: node,
                 name: NodeName::parse("node").map_err(|error| error.to_string())?,
-                ip: SELF_IP.into(),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(&net, &node),
             },
             peers: Vec::new(),
             relays: self.relays.clone(),
@@ -393,7 +388,7 @@ impl MultihopFixture {
 struct RegisteredNode {
     conn_gen: u64,
     name: NodeName,
-    ip: Ipv4Addr,
+    serial: u8,
     endpoints: Vec<Endpoint>,
     home_relay: Option<RelayId>,
     services: Vec<Service>,
@@ -478,20 +473,19 @@ impl MultihopHub {
     ) -> Result<RegisterResult, String> {
         let network_id = NetworkId::parse(NETWORK_ID).map_err(|error| error.to_string())?;
         let mut nodes = self.nodes.lock().expect("nodes");
-        let ip = if let Some(existing) = nodes.get(&node) {
-            existing.ip
+        let serial = if let Some(existing) = nodes.get(&node) {
+            existing.serial
         } else {
-            let octet = (self.next_ip.fetch_add(1, Ordering::Relaxed) % 240 + 10) as u8;
-            Ipv4Addr::new(100, 64, 0, octet)
+            (self.next_ip.fetch_add(1, Ordering::Relaxed) % 240 + 10) as u8
         };
         let requested_name = params
             .name
-            .unwrap_or_else(|| NodeName::parse(&format!("node-{}", ip.octets()[3])).expect("name"));
+            .unwrap_or_else(|| NodeName::parse(&format!("node-{serial}")).expect("name"));
         let name = if nodes
             .iter()
             .any(|(other_id, other)| *other_id != node && other.name == requested_name)
         {
-            NodeName::parse(&format!("{}-{}", requested_name.as_str(), ip.octets()[3]))
+            NodeName::parse(&format!("{}-{}", requested_name.as_str(), serial))
                 .map_err(|error| error.to_string())?
         } else {
             requested_name
@@ -499,7 +493,7 @@ impl MultihopHub {
         let entry = RegisteredNode {
             conn_gen,
             name: name.clone(),
-            ip,
+            serial,
             endpoints: Vec::new(),
             home_relay: None,
             services: Vec::new(),
@@ -509,14 +503,10 @@ impl MultihopHub {
         self.bump();
         Ok(RegisterResult {
             name,
-            ip,
             tags: vec![Tag::parse("app").map_err(|error| error.to_string())?],
-            network: latchet_proto::control::NetworkInfo {
+            network: Network {
                 id: network_id,
                 suffix: NETWORK_SUFFIX.to_owned(),
-                range: OVERLAY_RANGE
-                    .parse()
-                    .map_err(|_| "overlay range".to_owned())?,
             },
             expires_at: None,
             notice: None,
@@ -592,8 +582,7 @@ impl MultihopHub {
             .map(|(id, rec)| Peer {
                 key: *id,
                 name: rec.name.clone(),
-                ip: rec.ip,
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(&net, id),
                 tags: vec![Tag::parse("app").expect("tag")],
                 online: true,
                 paused: false,
@@ -626,12 +615,11 @@ impl MultihopHub {
             self_node: SelfNode {
                 key: node,
                 name: self_rec.name.clone(),
-                ip: self_rec.ip,
                 tags: vec![Tag::parse("app").expect("tag")],
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(&net, &node),
             },
             peers,
             relays: fixture.relays,
@@ -897,14 +885,10 @@ async fn connection(
             Method::Register => {
                 let result = RegisterResult {
                     name: NodeName::parse("node").map_err(|error| error.to_string())?,
-                    ip: SELF_IP.into(),
                     tags: Vec::new(),
-                    network: latchet_proto::control::NetworkInfo {
+                    network: Network {
                         id: NetworkId::parse(NETWORK_ID).map_err(|e| e.to_string())?,
                         suffix: NETWORK_SUFFIX.to_owned(),
-                        range: OVERLAY_RANGE
-                            .parse()
-                            .map_err(|_| "overlay range".to_owned())?,
                     },
                     expires_at: None,
                     notice: None,
@@ -1085,8 +1069,10 @@ fn peer_with_fixed_proof(
     Ok(Peer {
         key: peer_key,
         name: NodeName::parse(name).map_err(|_| internal("name"))?,
-        ip: std::net::Ipv4Addr::new(100, 64, 0, id_byte),
-        ip6: None,
+        ip6: latchet_proto::names::node_ip6(
+            &NetworkId::parse(NETWORK_ID).map_err(|_| internal("network"))?,
+            &peer_key,
+        ),
         tags,
         online: true,
         paused: false,
@@ -1321,12 +1307,11 @@ fn build_maps(
                     "node"
                 })
                 .map_err(|_| internal("name"))?,
-                ip: SELF_IP.into(),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(&network_id, &node),
             },
             peers: peers.clone(),
             relays: Vec::new(),
@@ -1393,18 +1378,16 @@ fn forged_ip6_map(node: NodeId, server_key: &ServerKey, now: u64) -> Result<Netm
         self_node: SelfNode {
             key: node,
             name: NodeName::parse("node").map_err(|error| error.to_string())?,
-            ip: SELF_IP.into(),
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: Some(forged_self),
+            ip6: forged_self,
         },
         peers: vec![Peer {
             key: peer_key,
             name: NodeName::parse("db").map_err(|error| error.to_string())?,
-            ip: std::net::Ipv4Addr::new(100, 64, 0, 0x22),
-            ip6: Some(forged_peer),
+            ip6: forged_peer,
             tags: Vec::new(),
             online: true,
             paused: false,

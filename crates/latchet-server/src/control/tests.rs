@@ -97,7 +97,7 @@ impl Client {
             arch: "x86_64".to_owned(),
             version: "0.1.0".to_owned(),
             ephemeral: None,
-            protocol: 1,
+            protocol: latchet_proto::naming::PROTOCOL_VERSION,
             lock: None,
         }
     }

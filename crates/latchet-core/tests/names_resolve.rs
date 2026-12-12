@@ -1,7 +1,5 @@
 //! How a dial target is resolved against a map that carries custom names.
 
-use std::net::Ipv4Addr;
-
 use latchet_core::node::Target;
 use latchet_proto::errors::ErrorCode;
 use latchet_proto::identity::{NetworkId, NodeId, NodeName};
@@ -17,8 +15,7 @@ fn peer(byte: u8, name: &str) -> Peer {
     Peer {
         key: key(byte),
         name: NodeName::parse(name).expect("name"),
-        ip: Ipv4Addr::new(100, 64, 0, byte),
-        ip6: None,
+        ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([7; 16]), &key(byte)),
         tags: Vec::new(),
         online: true,
         paused: false,
@@ -52,8 +49,7 @@ fn map() -> Netmap {
         self_node: SelfNode {
             key: key(1),
             name: NodeName::parse("me").expect("name"),
-            ip: Ipv4Addr::new(100, 64, 0, 1),
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([7; 16]), &key(1)),
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
@@ -162,7 +158,7 @@ fn a_delta_cannot_attach_an_ipv6_address_to_the_wrong_key() {
     let network = base.network.id;
     let delta = |address| {
         let mut entry = peer(4, "web3");
-        entry.ip6 = Some(address);
+        entry.ip6 = address;
         NetmapDelta {
             base: 1,
             version: 2,

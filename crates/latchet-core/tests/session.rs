@@ -56,7 +56,6 @@ fn service(proto: Proto, port: u16) -> Service {
 #[derive(Clone)]
 struct NodePlan {
     name: &'static str,
-    ip: Ipv4Addr,
     /// Ports the peer may reach on this node.
     allow_in: Vec<PortSpec>,
     /// Ports this node may reach on the peer.
@@ -66,10 +65,9 @@ struct NodePlan {
 }
 
 impl NodePlan {
-    fn new(name: &'static str, ip: Ipv4Addr) -> Self {
+    fn new(name: &'static str) -> Self {
         Self {
             name,
-            ip,
             allow_in: Vec::new(),
             allow_out: Vec::new(),
             peer_services: Vec::new(),
@@ -112,18 +110,22 @@ fn build_map(
         self_node: SelfNode {
             key: NodeId::from_bytes(self_key),
             name: NodeName::parse(plan.name).expect("name"),
-            ip: plan.ip,
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(self_key),
+            ),
         },
         peers: vec![Peer {
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(peer_key),
+            ),
             key: NodeId::from_bytes(peer_key),
             name: NodeName::parse(peer_plan.name).expect("peer name"),
-            ip: peer_plan.ip,
             tags: Vec::new(),
             online: true,
             paused: false,
@@ -161,12 +163,14 @@ fn build_empty_map(version: u64, self_key: PeerKey, plan: &NodePlan) -> Netmap {
         self_node: SelfNode {
             key: NodeId::from_bytes(self_key),
             name: NodeName::parse(plan.name).expect("name"),
-            ip: plan.ip,
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(self_key),
+            ),
         },
         peers: Vec::new(),
         relays: Vec::new(),
@@ -372,7 +376,7 @@ async fn acceptor_and_raw_listed(plan: NodePlan, listed: bool) -> AcceptorAndRaw
     let acceptor_identity = Arc::new(Identity::generate().expect("identity acceptor"));
     let raw_identity = Arc::new(Identity::generate().expect("identity raw"));
     let (acceptor_key, raw_key) = (acceptor_identity.node_key(), raw_identity.node_key());
-    let raw_plan = NodePlan::new("raw", Ipv4Addr::new(100, 64, 0, 9));
+    let raw_plan = NodePlan::new("raw");
     let map = if listed {
         build_map(1, acceptor_key, &plan, raw_key, &raw_plan)
     } else {
@@ -429,8 +433,8 @@ fn spawn_echo(layer: Arc<SessionLayer>, port: u16) -> JoinHandle<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_does_not_use_a_stale_map_to_refuse_an_exposed_port() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8100)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)).allow_out(vec![tcp(8100)]),
+        NodePlan::new("server").allow_in(vec![tcp(8100)]),
+        NodePlan::new("client").allow_out(vec![tcp(8100)]),
     )
     .await;
     // The listener starts after the client's map was built; the client's peer
@@ -456,8 +460,8 @@ async fn dial_does_not_use_a_stale_map_to_refuse_an_exposed_port() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_to_a_port_the_target_does_not_listen_on_is_still_refused() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8100)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)).allow_out(vec![tcp(8100)]),
+        NodePlan::new("server").allow_in(vec![tcp(8100)]),
+        NodePlan::new("client").allow_out(vec![tcp(8100)]),
     )
     .await;
     let error = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8100))
@@ -487,7 +491,7 @@ async fn read_status(recv: &mut RecvStream) -> u8 {
 }
 
 async fn routed_udp_status(cross_org: bool, switched_off: bool) -> (u8, AcceptorAndRaw) {
-    let pair = acceptor_and_raw(NodePlan::new("router", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let pair = acceptor_and_raw(NodePlan::new("router")).await;
     let source = NodeId::from_bytes(pair.raw.key());
     let backend = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -591,8 +595,8 @@ async fn read_reset(recv: &mut RecvStream, expected_code: u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_echo_carries_bytes_both_ways() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8000)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(8000)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(8000)])
             .peer_services(vec![service(Proto::Tcp, 8000)]),
     )
@@ -623,8 +627,8 @@ async fn tcp_echo_carries_bytes_both_ways() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pair_on_data_planes_transfers_while_the_caller_runtime_stays_outside() {
     let pair = start_pair_on_planes(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8000)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(8000)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(8000)])
             .peer_services(vec![service(Proto::Tcp, 8000)]),
     )
@@ -666,8 +670,8 @@ async fn a_pair_on_data_planes_transfers_while_the_caller_runtime_stays_outside(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_default_pair_runs_without_a_data_plane() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8000)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(8000)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(8000)])
             .peer_services(vec![service(Proto::Tcp, 8000)]),
     )
@@ -693,10 +697,10 @@ async fn the_default_pair_runs_without_a_data_plane() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_stream_reports_the_peer_identity() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))
+        NodePlan::new("server")
             .allow_in(vec![tcp(8001)])
             .peer_services(vec![service(Proto::Tcp, 8001)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("client")
             .allow_out(vec![tcp(8001)])
             .peer_services(vec![service(Proto::Tcp, 8001)]),
     )
@@ -713,7 +717,6 @@ async fn accepted_stream_reports_the_peer_identity() {
         .expect("accept");
     assert_eq!(peer.key, pair.b.id());
     assert_eq!(peer.name.as_str(), "client");
-    assert_eq!(peer.ip, Ipv4Addr::new(100, 64, 0, 2));
     let mut stream = timeout(STEP, dial)
         .await
         .expect("dial timed out")
@@ -728,8 +731,8 @@ async fn accepted_stream_reports_the_peer_identity() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn half_close_is_propagated_and_the_other_direction_keeps_flowing() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8002)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(8002)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(8002)])
             .peer_services(vec![service(Proto::Tcp, 8002)]),
     )
@@ -767,7 +770,7 @@ async fn half_close_is_propagated_and_the_other_direction_keeps_flowing() {
 async fn policy_denied_is_reported_with_status_one() {
     // The peer's allow_in list does not cover the port, so the accepting side
     // refuses before it looks at publication.
-    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let pair = acceptor_and_raw(NodePlan::new("server")).await;
     let mut events = pair.acceptor.layer.connection_events();
     let conn = pair.raw.connect(pair.acceptor.id()).await;
     let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
@@ -787,10 +790,7 @@ async fn policy_denied_is_reported_with_status_one() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpublished_port_is_reported_with_status_two() {
-    let pair = acceptor_and_raw(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9000)]),
-    )
-    .await;
+    let pair = acceptor_and_raw(NodePlan::new("server").allow_in(vec![tcp(9000)])).await;
     let mut events = pair.acceptor.layer.connection_events();
     let conn = pair.raw.connect(pair.acceptor.id()).await;
     let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
@@ -805,7 +805,7 @@ async fn unpublished_port_is_reported_with_status_two() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reserved_l3_is_answered_with_unsupported() {
-    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let pair = acceptor_and_raw(NodePlan::new("server")).await;
     let conn = pair.raw.connect(pair.acceptor.id()).await;
     let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
     write_header(&mut send, &[STREAM_RESERVED_L3]).await;
@@ -814,7 +814,7 @@ async fn reserved_l3_is_answered_with_unsupported() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_stream_type_is_reset_without_panicking() {
-    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let pair = acceptor_and_raw(NodePlan::new("server")).await;
     let conn = pair.raw.connect(pair.acceptor.id()).await;
     let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
     write_header(&mut send, &[0x7f, 0x00, 0x00]).await;
@@ -828,7 +828,7 @@ async fn unknown_stream_type_is_reset_without_panicking() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_ping_header_is_reset() {
-    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let pair = acceptor_and_raw(NodePlan::new("server")).await;
     let conn = pair.raw.connect(pair.acceptor.id()).await;
     let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
     // A PING carries exactly eight nonce bytes; this one carries nine.
@@ -840,7 +840,7 @@ async fn malformed_ping_header_is_reset() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ping_stream_echoes_the_nonce() {
-    let pair = acceptor_and_raw(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1))).await;
+    let pair = acceptor_and_raw(NodePlan::new("server")).await;
     let conn = pair.raw.connect(pair.acceptor.id()).await;
     let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
     let nonce = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
@@ -858,8 +858,8 @@ async fn ping_stream_echoes_the_nonce() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_ping_round_trips_between_layers() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8003)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)).allow_out(vec![tcp(8003)]),
+        NodePlan::new("server").allow_in(vec![tcp(8003)]),
+        NodePlan::new("client").allow_out(vec![tcp(8003)]),
     )
     .await;
     timeout(STEP, pair.b.layer.ping(pair.a.id()))
@@ -888,8 +888,8 @@ async fn hundred_megabyte_transfer_hashes_identically() {
     const CHUNK: usize = 64 * 1024;
 
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8004)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(8004)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(8004)])
             .peer_services(vec![service(Proto::Tcp, 8004)]),
     )
@@ -952,8 +952,8 @@ async fn hundred_megabyte_transfer_hashes_identically() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connection_is_reused_across_dials() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8005)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(8005)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(8005)])
             .peer_services(vec![service(Proto::Tcp, 8005)]),
     )
@@ -984,8 +984,8 @@ async fn connection_is_reused_across_dials() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn netmap_change_ends_streams_that_are_no_longer_allowed() {
-    let plan_a = NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8006)]);
-    let plan_b = NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+    let plan_a = NodePlan::new("server").allow_in(vec![tcp(8006)]);
+    let plan_b = NodePlan::new("client")
         .allow_out(vec![tcp(8006)])
         .peer_services(vec![service(Proto::Tcp, 8006)]);
     let pair = start_pair(plan_a.clone(), plan_b.clone()).await;
@@ -1045,8 +1045,8 @@ async fn netmap_change_ends_streams_that_are_no_longer_allowed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn netmap_removing_a_peer_closes_the_connection() {
-    let plan_a = NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8007)]);
-    let plan_b = NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+    let plan_a = NodePlan::new("server").allow_in(vec![tcp(8007)]);
+    let plan_b = NodePlan::new("client")
         .allow_out(vec![tcp(8007)])
         .peer_services(vec![service(Proto::Tcp, 8007)]);
     let pair = start_pair(plan_a.clone(), plan_b.clone()).await;
@@ -1075,8 +1075,8 @@ async fn netmap_removing_a_peer_closes_the_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watch_channel_updates_are_applied() {
-    let plan_a = NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8008)]);
-    let plan_b = NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+    let plan_a = NodePlan::new("server").allow_in(vec![tcp(8008)]);
+    let plan_b = NodePlan::new("client")
         .allow_out(vec![tcp(8008)])
         .peer_services(vec![service(Proto::Tcp, 8008)]);
     let pair = start_pair(plan_a.clone(), plan_b.clone()).await;
@@ -1105,8 +1105,8 @@ async fn watch_channel_updates_are_applied() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_association_carries_datagrams_both_ways() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(5000)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![udp(5000)]),
+        NodePlan::new("client")
             .allow_out(vec![udp(5000)])
             .peer_services(vec![service(Proto::Udp, 5000)]),
     )
@@ -1146,8 +1146,8 @@ async fn udp_association_sends_while_a_receive_is_pending() {
     // association: a datagram client waits for the reply and sends the next
     // request from another task.
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(5001)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![udp(5001)]),
+        NodePlan::new("client")
             .allow_out(vec![udp(5001)])
             .peer_services(vec![service(Proto::Udp, 5001)]),
     )
@@ -1188,8 +1188,8 @@ async fn dial_reports_the_status_byte_of_the_destination() {
     // The dialling side believes the peer publishes the port and its own policy
     // allows the access, but the destination publishes nothing.
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8009)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(8009)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(8009)])
             .peer_services(vec![service(Proto::Tcp, 8009)]),
     )
@@ -1205,9 +1205,8 @@ async fn dial_reports_the_status_byte_of_the_destination() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_fails_fast_when_the_local_policy_denies() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8010)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
-            .peer_services(vec![service(Proto::Tcp, 8010)]),
+        NodePlan::new("server").allow_in(vec![tcp(8010)]),
+        NodePlan::new("client").peer_services(vec![service(Proto::Tcp, 8010)]),
     )
     .await;
     let error = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8010))
@@ -1221,8 +1220,8 @@ async fn dial_fails_fast_when_the_local_policy_denies() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_and_stale_maps_are_rejected_or_ignored() {
-    let plan_a = NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8011)]);
-    let plan_b = NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2));
+    let plan_a = NodePlan::new("server").allow_in(vec![tcp(8011)]);
+    let plan_b = NodePlan::new("client");
     let pair = start_pair(plan_a.clone(), plan_b.clone()).await;
 
     let mut invalid = build_map(3, pair.a.key(), &plan_a, pair.b.key(), &plan_b);
@@ -1251,11 +1250,7 @@ async fn invalid_and_stale_maps_are_rejected_or_ignored() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listening_twice_on_one_port_is_refused() {
-    let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2)),
-    )
-    .await;
+    let pair = start_pair(NodePlan::new("server"), NodePlan::new("client")).await;
     let _first = pair.a.layer.listen_tcp(8012).expect("first listen");
     let error = pair
         .a
@@ -1266,8 +1261,7 @@ async fn listening_twice_on_one_port_is_refused() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_outside_the_network_map_is_refused_at_the_handshake() {
-    let pair =
-        acceptor_and_raw_listed(NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)), false).await;
+    let pair = acceptor_and_raw_listed(NodePlan::new("server"), false).await;
     let connected = timeout(
         STEP,
         pair.raw.transport.connect(*pair.acceptor.id().as_bytes()),
@@ -1291,8 +1285,8 @@ async fn a_peer_outside_the_network_map_is_refused_at_the_handshake() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_dials_share_one_connection() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8013)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(8013)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(8013)])
             .peer_services(vec![service(Proto::Tcp, 8013)]),
     )
@@ -1321,8 +1315,8 @@ async fn concurrent_dials_share_one_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_stream_survives_the_keepalive() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(8014)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(8014)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(8014)])
             .peer_services(vec![service(Proto::Tcp, 8014)]),
     )
@@ -1371,8 +1365,8 @@ async fn shutdown_waits_for_the_peer_to_acknowledge_written_data() {
         .map(|index| (index % 251) as u8)
         .collect();
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9000)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(9000)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(9000)])
             .peer_services(vec![service(Proto::Tcp, 9000)]),
     )
@@ -1425,8 +1419,8 @@ async fn shutdown_waits_for_the_peer_to_acknowledge_written_data() {
 #[tokio::test]
 async fn shutdown_reports_undelivered_bytes_when_the_deadline_expires() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9001)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+        NodePlan::new("server").allow_in(vec![tcp(9001)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(9001)])
             .peer_services(vec![service(Proto::Tcp, 9001)]),
     )
@@ -1486,11 +1480,9 @@ async fn shutdown_reports_undelivered_bytes_when_the_deadline_expires() {
 /// close, exit" shutdown.
 #[tokio::test]
 async fn a_departed_peer_still_delivers_buffered_data_and_eof() {
-    let server_ip = Ipv4Addr::new(100, 64, 0, 1);
-    let client_ip = Ipv4Addr::new(100, 64, 0, 2);
     let pair = start_pair(
-        NodePlan::new("server", server_ip).allow_in(vec![tcp(9003)]),
-        NodePlan::new("client", client_ip)
+        NodePlan::new("server").allow_in(vec![tcp(9003)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(9003)])
             .peer_services(vec![service(Proto::Tcp, 9003)]),
     )
@@ -1528,7 +1520,7 @@ async fn a_departed_peer_still_delivers_buffered_data_and_eof() {
     // Let the echo arrive and be acknowledged without reading it: the bytes are
     // then buffered locally when the map update below removes the peer.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let removed = build_empty_map(2, pair.b.key(), &NodePlan::new("client", client_ip));
+    let removed = build_empty_map(2, pair.b.key(), &NodePlan::new("client"));
     pair.b.layer.update_netmap(&removed).expect("map update");
 
     let mut received = Vec::new();
@@ -1554,10 +1546,8 @@ async fn a_departed_peer_still_delivers_buffered_data_and_eof() {
 /// meaning: the stream fails at once instead of draining.
 #[tokio::test]
 async fn a_policy_revocation_while_the_peer_is_online_fails_at_once() {
-    let server_ip = Ipv4Addr::new(100, 64, 0, 3);
-    let client_ip = Ipv4Addr::new(100, 64, 0, 4);
-    let plan_a = NodePlan::new("server", server_ip).allow_in(vec![tcp(9004)]);
-    let plan_b = NodePlan::new("client", client_ip)
+    let plan_a = NodePlan::new("server").allow_in(vec![tcp(9004)]);
+    let plan_b = NodePlan::new("client")
         .allow_out(vec![tcp(9004)])
         .peer_services(vec![service(Proto::Tcp, 9004)]);
     let pair = start_pair(plan_a.clone(), plan_b).await;
@@ -1581,7 +1571,7 @@ async fn a_policy_revocation_while_the_peer_is_online_fails_at_once() {
 
     // The peer stays in the map but the client may no longer reach the port, so
     // the policy change is enforced immediately.
-    let restricted = NodePlan::new("client", client_ip)
+    let restricted = NodePlan::new("client")
         .allow_out(Vec::new())
         .peer_services(vec![service(Proto::Tcp, 9004)]);
     let map = build_map(2, pair.b.key(), &restricted, pair.a.key(), &plan_a);
@@ -1603,10 +1593,8 @@ async fn a_policy_revocation_while_the_peer_is_online_fails_at_once() {
 /// the reply, before the peer has read it).
 #[tokio::test]
 async fn withdrawing_a_port_does_not_cut_an_established_stream() {
-    let server_ip = Ipv4Addr::new(100, 64, 0, 5);
-    let client_ip = Ipv4Addr::new(100, 64, 0, 6);
-    let plan_a = NodePlan::new("server", server_ip).allow_in(vec![tcp(9005)]);
-    let plan_b = NodePlan::new("client", client_ip)
+    let plan_a = NodePlan::new("server").allow_in(vec![tcp(9005)]);
+    let plan_b = NodePlan::new("client")
         .allow_out(vec![tcp(9005)])
         .peer_services(vec![service(Proto::Tcp, 9005)]);
     let pair = start_pair(plan_a.clone(), plan_b).await;
@@ -1642,7 +1630,7 @@ async fn withdrawing_a_port_does_not_cut_an_established_stream() {
     // The echo arrives and is acknowledged without being read, then the
     // destination withdraws the port from its network map entry.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let withdrawn = NodePlan::new("client", client_ip)
+    let withdrawn = NodePlan::new("client")
         .allow_out(vec![tcp(9005)])
         .peer_services(Vec::new());
     let map = build_map(2, pair.b.key(), &withdrawn, pair.a.key(), &plan_a);
@@ -1670,8 +1658,8 @@ async fn withdrawing_a_port_does_not_cut_an_established_stream() {
 #[tokio::test]
 async fn closing_an_idle_connection_drops_it_and_the_next_dial_reopens_cleanly() {
     let pair = start_pair(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 7)).allow_in(vec![tcp(9006)]),
-        NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 8))
+        NodePlan::new("server").allow_in(vec![tcp(9006)]),
+        NodePlan::new("client")
             .allow_out(vec![tcp(9006)])
             .peer_services(vec![service(Proto::Tcp, 9006)]),
     )
@@ -1733,10 +1721,7 @@ async fn closing_an_idle_connection_drops_it_and_the_next_dial_reopens_cleanly()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_inbound_connection_replaces_stale_accepted_connection() {
-    let setup = acceptor_and_raw(
-        NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![tcp(9010)]),
-    )
-    .await;
+    let setup = acceptor_and_raw(NodePlan::new("server").allow_in(vec![tcp(9010)])).await;
     let echo = spawn_echo(setup.acceptor.layer.clone(), 9010);
 
     let first = setup.raw.connect(setup.acceptor.id()).await;

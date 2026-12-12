@@ -65,8 +65,9 @@ pub fn is_private(ip: Ipv4Addr) -> bool {
     PRIVATE_RANGES.iter().any(|range| range.contains(ip))
 }
 
-/// True when the address is in the overlay address range.
-pub fn is_overlay(ip: Ipv4Addr) -> bool {
+/// True when the address is inside `100.64.0.0/10`, the shared address space
+/// that route targets may not claim.
+pub fn is_shared_address_space(ip: Ipv4Addr) -> bool {
     Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10).contains(ip)
 }
 
@@ -1192,7 +1193,7 @@ mod tests {
         }
         assert!(!is_private(Ipv4Addr::new(203, 0, 113, 9)));
         assert!(!is_special(Ipv4Addr::new(203, 0, 113, 9)));
-        assert!(is_overlay(Ipv4Addr::new(100, 64, 0, 7)));
+        assert!(is_shared_address_space(Ipv4Addr::new(100, 64, 0, 7)));
     }
 
     #[test]

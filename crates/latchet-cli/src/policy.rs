@@ -977,8 +977,10 @@ mod tests {
             self_node: latchet_proto::netmap::SelfNode {
                 key: self_key,
                 name: NodeName::parse("client").unwrap(),
-                ip: std::net::Ipv4Addr::new(100, 64, 0, 2),
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(
+                    &latchet_proto::identity::NetworkId::from_bytes([9u8; 16]),
+                    &self_key,
+                ),
                 tags: Vec::new(),
                 expires_at: None,
                 routes_out: Some(vec![latchet_proto::routes::RouteOut {
@@ -992,8 +994,10 @@ mod tests {
             peers: vec![Peer {
                 key: router_key,
                 name: NodeName::parse("router").unwrap(),
-                ip: std::net::Ipv4Addr::new(100, 64, 0, 3),
-                ip6: None,
+                ip6: latchet_proto::names::node_ip6(
+                    &latchet_proto::identity::NetworkId::from_bytes([9u8; 16]),
+                    &router_key,
+                ),
                 tags: Vec::new(),
                 online: true,
                 paused: false,

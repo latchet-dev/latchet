@@ -152,7 +152,7 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
         map.self_node.name.with_suffix(suffix).to_ascii_lowercase(),
         Some(map.self_node.name.as_str().to_ascii_lowercase()),
         block.self_addr(),
-        map.self_node.ip6,
+        Some(map.self_node.ip6),
     ));
     for peer in &map.peers {
         let full = peer.name.with_suffix(suffix).to_ascii_lowercase();
@@ -161,7 +161,7 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
                 full,
                 Some(peer.name.as_str().to_ascii_lowercase()),
                 address,
-                peer.ip6,
+                Some(peer.ip6),
             ));
         }
     }
@@ -175,11 +175,11 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
             .filter_map(|target| {
                 let key = target.node();
                 if key == map.self_node.key {
-                    return Some((true, block.self_addr(), map.self_node.ip6));
+                    return Some((true, block.self_addr(), Some(map.self_node.ip6)));
                 }
                 let peer = map.peers.iter().find(|peer| peer.key == key)?;
                 let address = pinned.address_of(&peer.name.with_suffix(suffix))?;
-                Some((peer.online, address, peer.ip6))
+                Some((peer.online, address, Some(peer.ip6)))
             })
             .min_by_key(|(online, _, _)| !*online);
         if let Some((_, address, address6)) = chosen {
@@ -1064,7 +1064,7 @@ mod tests {
             "no IPv6 lines without IPv6 on the adapter: {entries:?}"
         );
         let with6 = hosts_entries(&map, block(), &pinned, true);
-        let ip6 = map.peers[0].ip6.expect("the fixture peer has IPv6");
+        let ip6 = map.peers[0].ip6;
         assert!(with6.contains(&(IpAddr::V6(ip6), map.peers[0].name.with_suffix(suffix))));
     }
 
