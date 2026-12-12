@@ -801,6 +801,13 @@ impl RewriteTerminator {
                 .copied()
             {
                 if let Some(flow) = self.tcp.get_mut(&key) {
+                    // Only the kernel listener of this flow may speak for it;
+                    // another local process sending from the same address
+                    // must not inject data into the stream.
+                    if tcp.source_port != flow.listener_port {
+                        self.dropped = self.dropped.saturating_add(1);
+                        return;
+                    }
                     flow.last_active_ms = now_ms;
                     if let Some(rewritten) =
                         rewrite_tcp(&header, &tcp, flow.remote, flow.app, tcp.payload(payload))
@@ -1526,6 +1533,13 @@ impl RewriteTerminator {
             }
         }
 
+                    // Only the kernel listener of this flow may speak for it;
+                    // another local process sending from the same address
+                    // must not inject data into the stream.
+                    if tcp.source_port != flow.listener_port {
+                        self.dropped = self.dropped.saturating_add(1);
+                        return;
+                    }
         let key = (src, dst);
         if tcp.flags & TCP_SYN != 0 && tcp.flags & TCP_ACK == 0 {
             if let Some(flow) = self.tcp.get(&key) {
@@ -3392,6 +3406,43 @@ mod tests {
         let mut engine = RewriteTerminator::new(
             config,
             Arc::clone(&host) as Arc<dyn RewriteHost>,
+    #[tokio::test]
+    async fn only_the_flows_kernel_listener_can_speak_for_it() {
+        let host = Arc::new(MockHost::default());
+        let mut engine = default_engine(Arc::clone(&host));
+        engine.ingest(&ipv4_tcp(app(), remote(), TCP_SYN, 1000, 0, &[]), 1_000);
+        let mut packets = Vec::new();
+        for _ in 0..100 {
+            packets = collect(&mut engine, 1_000);
+            if !packets.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(packets.len(), 1);
+        let (syn_header, syn_segment) = parse(&packets[0]);
+        let listener = TcpHeader::parse(&syn_segment)
+            .expect("TCP")
+            .destination_port;
+        let forged_from = |port: u16| {
+            ipv4_tcp(
+                SocketAddr::from((NIC, port)),
+                SocketAddr::from((syn_header.source, APP_PORT)),
+                TCP_ACK,
+                5000,
+                1001,
+                b"forged",
+            )
+        };
+        engine.ingest(&forged_from(listener.wrapping_add(1)), 1_001);
+        assert!(
+            collect(&mut engine, 1_001).is_empty(),
+            "another local port must not inject into the flow"
+        );
+        engine.ingest(&forged_from(listener), 1_002);
+        assert_eq!(collect(&mut engine, 1_002).len(), 1);
+    }
+
             tokio::runtime::Handle::current(),
         )
         .expect("rewrite config");
