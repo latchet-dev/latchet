@@ -6,8 +6,10 @@
 //! is rebuilt on the next free block; the blocks given up are not chosen again
 //! until the daemon restarts, so it moves at most three times. When no block is
 //! left, or the device cannot be created at all, the bridge stays off and the
-//! local proxy carries the applications instead, on loopback only. The `tun`
-//! preference is never changed here: the next start tries TUN mode again.
+//! local proxy carries the applications instead, on loopback only. A device
+//! that goes away while the bridge runs, removed by hand or by a driver, ends
+//! TUN mode the same way. The `tun` preference is never changed here: the next
+//! start tries TUN mode again.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,7 @@ use tracing::{info, warn};
 
 use latchet_core::local_proxy::LocalProxy;
 use latchet_core::node::Node;
-use latchet_proto::errors::ErrorObject;
+use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_tun::Blocked;
 
 use super::view::{AccessView, EventView, LocalDnsView, LocalProxyView, TunView};
@@ -191,8 +193,10 @@ impl Runner {
     async fn run(mut self, mut stop: watch::Receiver<bool>) {
         loop {
             let lost = self.bridge.as_ref().map(Bridge::lost);
+            let ended = self.bridge.as_ref().map(Bridge::ended);
             tokio::select! {
                 reason = block_lost(lost) => self.move_block(reason).await,
+                () = bridge_ended(ended) => self.device_lost().await,
                 changed = stop.changed() => {
                     if changed.is_err() || *stop.borrow() {
                         break;
@@ -276,13 +280,10 @@ impl Runner {
         });
     }
 
-    /// Something took the block the bridge runs on: the bridge is rebuilt on
-    /// the next free block, or TUN mode falls back to the local proxy.
-    async fn move_block(&mut self, reason: String) {
-        let Some(bridge) = self.bridge.take() else {
-            return;
-        };
-        let from = bridge.block();
+    /// Takes the bridge out of status and stops it.
+    async fn detach(&mut self) -> Option<latchet_tun::LocalBlock> {
+        let bridge = self.bridge.take()?;
+        let block = bridge.block();
         {
             let mut now = self.shared.now();
             now.tun = None;
@@ -290,6 +291,31 @@ impl Runner {
             now.names = None;
         }
         bridge.shutdown().await;
+        Some(block)
+    }
+
+    /// The bridge stopped by itself, because its device went away: the local
+    /// proxy carries the applications. The device is not created again in
+    /// this run; whoever removed it meant it to be gone.
+    async fn device_lost(&mut self) {
+        if self.detach().await.is_none() {
+            return;
+        }
+        let error = ErrorObject::new(
+            ErrorCode::IoError,
+            "The TUN device went away while the daemon ran.",
+        )
+        .with_hint("Restart the daemon to use TUN mode again.");
+        self.fall_back(&StartError::Failed(error)).await;
+        self.refresh_mode();
+    }
+
+    /// Something took the block the bridge runs on: the bridge is rebuilt on
+    /// the next free block, or TUN mode falls back to the local proxy.
+    async fn move_block(&mut self, reason: String) {
+        let Some(from) = self.detach().await else {
+            return;
+        };
         self.given_up.push(Blocked {
             block: from,
             reason,
@@ -445,6 +471,14 @@ fn move_made(given_up: &[Blocked], to: latchet_tun::LocalBlock) -> Option<BlockM
     })
 }
 
+/// Waits until the bridge stopped by itself; never returns without a bridge.
+async fn bridge_ended(ended: Option<watch::Receiver<bool>>) {
+    match ended {
+        Some(ended) => tun_bridge::wait_ended(ended).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Waits until the bridge's block is taken; never returns without a bridge.
 async fn block_lost(lost: Option<watch::Receiver<Option<String>>>) -> String {
     let Some(mut lost) = lost else {
@@ -485,7 +519,6 @@ fn placeholder_dns(listen: SocketAddrV4) -> LocalDnsView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use latchet_proto::errors::ErrorCode;
 
     #[test]
     fn a_move_while_running_names_the_block_given_up_and_why_without_saved_state() {
@@ -554,6 +587,19 @@ mod tests {
             ..AccessView::default()
         };
         assert_eq!(running.fallback_line(), None);
+    }
+
+    #[test]
+    fn a_lost_device_is_a_device_failure() {
+        let error = StartError::Failed(ErrorObject::new(
+            ErrorCode::IoError,
+            "The TUN device went away while the daemon ran.",
+        ));
+        assert_eq!(error.fallback().code(), "device_failed");
+        assert_eq!(
+            fallback_reason(&error),
+            "The TUN device went away while the daemon ran"
+        );
     }
 
     #[test]

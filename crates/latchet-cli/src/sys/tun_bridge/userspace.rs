@@ -37,6 +37,7 @@ use crate::tun_names::{lock_files, LocalNames, NameSync};
 pub struct Bridge {
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
+    ended: watch::Receiver<bool>,
     view: TunView,
     checks: SharedChecks,
     attachment: Attachment,
@@ -55,6 +56,11 @@ impl Bridge {
 
     pub(super) fn attachment(&self) -> &Attachment {
         &self.attachment
+    }
+
+    /// Becomes `true` when the bridge stopped and cleaned up.
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        self.ended.clone()
     }
 
     /// Stops the bridge and waits until the route and hosts block are gone
@@ -190,6 +196,7 @@ pub async fn start(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let (shutdown, shutdown_rx) = watch::channel(false);
+    let (ended_tx, ended) = watch::channel(false);
     let exit = exit_mark.map(|mark| ExitRules::new(bridge.device_name(), mark, &SystemRunner));
     let name_sync = NameSync::start(files, initial);
     let attachment = Attachment::new(&guard, &names);
@@ -206,10 +213,14 @@ pub async fn start(
     // The route targets are routed before the bridge counts as started.
     attached.apply_map();
     attached.guard.keep_block();
-    let task = tokio::spawn(supervise(attached, shutdown_rx));
+    let task = tokio::spawn(async move {
+        supervise(attached, shutdown_rx).await;
+        ended_tx.send_replace(true);
+    });
     Ok(Bridge {
         shutdown,
         task: Some(task),
+        ended,
         view,
         checks,
         attachment,

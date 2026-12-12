@@ -75,6 +75,15 @@ impl Bridge {
         self.attachment().guard.lost()
     }
 
+    /// Becomes `true` when the bridge stopped by itself, for instance because
+    /// the device was removed, and has cleaned up.
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        match self {
+            Bridge::Userspace(bridge) => bridge.ended(),
+            Bridge::System(bridge) => bridge.ended(),
+        }
+    }
+
     /// The peer names and their local addresses.
     pub fn names(&self) -> Arc<LocalNames> {
         Arc::clone(&self.attachment().names)
@@ -286,6 +295,18 @@ pub async fn start(
         }
     })
     .await
+}
+
+/// Waits until `ended` is true or its sender is gone.
+pub async fn wait_ended(mut ended: watch::Receiver<bool>) {
+    loop {
+        if *ended.borrow_and_update() {
+            return;
+        }
+        if ended.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// How TUN mode was asked for; the same settings start it again on another
