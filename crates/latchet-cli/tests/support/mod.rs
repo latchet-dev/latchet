@@ -17,12 +17,13 @@ pub struct TempDir {
 
 impl TempDir {
     /// Creates a fresh directory below the system temporary directory.
-    pub fn new(label: &str) -> Self {
+    ///
+    /// The name is short on purpose: the daemon socket lives inside it and
+    /// macOS caps socket paths at 104 bytes with a temp directory that is
+    /// already about 50.
+    pub fn new(_label: &str) -> Self {
         let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "latchet-cli-test-{label}-{}-{counter}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("lc{}-{counter}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create the test directory");
         Self { path }
