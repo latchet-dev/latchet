@@ -1445,6 +1445,7 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 | `join_secret_exhausted` | The join key has no uses left. | Ask an administrator for a new join key. |
 | `node_expired` | This node has expired. | Join again with a fresh join key. |
 | `node_removed` | This node was removed from the network. | Ask an administrator to re-admit the node, then join with a fresh join key. |
+| `node_limit` | This network has reached its node limit. | Remove nodes you no longer use, or ask the network's operator to raise the limit. |
 | `invalid_join_token` | The join key is not valid. | Supply the full join key with its `latchet1.` or `latchet1_` prefix intact. |
 | `server_key_changed` | The server presented a key this node does not trust after key rotation. | Obtain a new join key carrying the current server key and rejoin. |
 | `discovery_unreachable` | The discovery document for the short join key could not be downloaded. | Check that the domain serves `/.well-known/latchet-join` over HTTPS, or use a full join key. |
