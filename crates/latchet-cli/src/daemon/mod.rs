@@ -82,9 +82,9 @@ pub struct UpOptions {
     pub join_file: Option<PathBuf>,
     /// Requested node name.
     pub name: Option<String>,
-    /// Create the TUN device and answer overlay traffic from local applications.
+    /// Create the TUN device and answer traffic to the network's local addresses from local applications.
     pub tun: bool,
-    /// Answer DNS queries on the reserved overlay address for the network suffix.
+    /// Answer DNS queries on its address in the local address block for the network suffix.
     ///
     /// Only meaningful together with the TUN device: without it the host has no
     /// route to the reserved address.

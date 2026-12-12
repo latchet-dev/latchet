@@ -1826,12 +1826,12 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
             )),
             EgressState::Pending => checks.push(Check::ok(
                 "tun-egress",
-                String::from("The route check for overlay traffic has not finished yet."),
+                String::from("The route check for traffic to the local addresses has not finished yet."),
             )),
             EgressState::NotChecked => checks.push(Check::ok(
                 "tun-egress",
                 String::from(
-                    "Which interface overlay traffic leaves through was not checked on this platform.",
+                    "Which interface traffic to the local addresses leaves through was not checked on this platform.",
                 ),
             )),
             EgressState::Error => {
@@ -1845,7 +1845,7 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
                 checks.push(Check::fail_with(
                     "tun-egress",
                     ErrorCode::IoError,
-                    format!("Overlay traffic does not enter the TUN device and would leave this host without Latchet's encryption: {text}."),
+                    format!("Traffic to the local addresses does not enter the TUN device and would leave this host without Latchet's encryption: {text}."),
                     String::from("Another VPN or a policy routing rule (ip rule) takes these addresses. Remove that rule or stop the other VPN, or use the library API or the local proxy instead of TUN mode."),
                 ));
             }
