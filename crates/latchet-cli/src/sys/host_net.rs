@@ -49,7 +49,15 @@ pub fn gather(
     facts.tailscale = tailscale_marker();
     facts.routes = routes;
     facts.gateways = gateways;
-    if let Ok(text) = std::fs::read_to_string(resolv_conf) {
+    if cfg!(windows) {
+        // Windows keeps its name servers per interface, not in a file.
+        if let Ok(text) = run_tool(
+            &crate::sys::tun::netsh(),
+            &["interface", "ipv4", "show", "dnsservers"],
+        ) {
+            facts.nameservers = parse_netsh_dns_servers(&text);
+        }
+    } else if let Ok(text) = std::fs::read_to_string(resolv_conf) {
         facts.nameservers = parse_nameservers(&text);
     }
     if let Some(host) = control_host {
@@ -400,6 +408,23 @@ pub fn parse_nameservers(text: &str) -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// Parses `netsh interface ipv4 show dnsservers`: every IPv4 address in it.
+///
+/// The labels are translated on localised systems, so only the addresses are
+/// read; the output names interfaces and servers and nothing else that parses
+/// as an address.
+pub fn parse_netsh_dns_servers(text: &str) -> Vec<Ipv4Addr> {
+    let mut found: Vec<Ipv4Addr> = Vec::new();
+    for word in text.lines().take(MAX_LINES).flat_map(str::split_whitespace) {
+        if let Ok(address) = word.parse::<Ipv4Addr>() {
+            if !address.is_unspecified() && !found.contains(&address) {
+                found.push(address);
+            }
+        }
+    }
+    found
+}
+
 /// Parses the interface of `ip -4 route get` output.
 pub fn parse_route_get(text: &str) -> Option<String> {
     let first = text.lines().next()?;
@@ -657,6 +682,23 @@ mod tests {
         assert_eq!(
             parse_nameservers(text),
             vec![Ipv4Addr::new(10, 99, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
+        );
+    }
+
+    /// Windows lists its name servers per interface; every one counts, also
+    /// on a translated system.
+    #[test]
+    fn windows_name_servers_come_from_netsh() {
+        let text = "\r\nConfiguration for interface \"Ethernet\"\r\n\
+                    \x20   DNS servers configured through DHCP:  198.18.0.2\r\n\
+                    \x20                                         10.213.0.53\r\n\
+                    \x20   Register with which suffix:           Primary only\r\n\r\n\
+                    Konfiguration der Schnittstelle \"WLAN\"\r\n\
+                    \x20   Statisch konfigurierte DNS-Server:    198.18.0.2\r\n\
+                    \x20   Statically Configured DNS Servers:    None\r\n";
+        assert_eq!(
+            parse_netsh_dns_servers(text),
+            vec![Ipv4Addr::new(198, 18, 0, 2), Ipv4Addr::new(10, 213, 0, 53)]
         );
     }
 
