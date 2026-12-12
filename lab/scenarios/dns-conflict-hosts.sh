@@ -55,6 +55,7 @@ before="$(lab_compose exec -T node_a cat /etc/hosts | tr -d '\r')"
 short_line="$(lab_compose exec -T node_a grep -n '^10\.9\.9\.9 db$' /etc/hosts | cut -d: -f1 | tr -d '\r')"
 full_line="$(lab_compose exec -T node_a grep -n "^10\.9\.9\.8 cache\.$SUFFIX\$" /etc/hosts | cut -d: -f1 | tr -d '\r')"
 
+# shellcheck disable=SC2034 # read by tl_up in tun-lib.sh
 TL_ENV="RUST_LOG=warn"
 if ! tl_up node_a a "$STATE_A" --tun; then
     fail_step "start" "the TUN daemon did not start"

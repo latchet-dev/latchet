@@ -55,6 +55,7 @@ fi
 hosts_before="$(on_systemd md5sum /etc/hosts | tr -d '\r')"
 
 # 1. A resolver connection that works carries the names.
+# shellcheck disable=SC2034 # read by tl_up in tun-lib.sh
 TL_ENV="RUST_LOG=warn"
 if ! tl_up systemd a "$STATE_A" --tun --dns; then
     fail_step "resolver.start" "the TUN daemon did not start"

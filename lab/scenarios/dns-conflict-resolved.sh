@@ -63,6 +63,7 @@ if ! printf '%s' "$other_before" | grep -q "$BLACKHOLE" || ! printf '%s' "$other
     exit 1
 fi
 
+# shellcheck disable=SC2034 # read by tl_up in tun-lib.sh
 TL_ENV="RUST_LOG=warn"
 if ! tl_up systemd a "$STATE_A" --tun --dns; then
     fail_step "start" "the TUN daemon did not start"
