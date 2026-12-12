@@ -197,6 +197,14 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
     let own_full = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
     let own = names.iter().find(|name| name.0 == own_full).cloned();
     names.truncate(MAX_HOSTS_NAMES);
+    // The self-check looks this node's own name up; a cut that dropped it
+    // would report a fault that is not there.
+    if let Some(own) = &own {
+        if !names.iter().any(|name| name.0 == own.0) {
+            names.pop();
+            names.push(own.clone());
+        }
+    }
     // A custom name shares its target's address, and a reverse lookup through
     // the hosts file answers with the first name on an address: node names go
     // first so that answer is the node's full name, as the answerer's is.
@@ -1154,6 +1162,30 @@ mod tests {
         assert_eq!(full.len(), MAX_HOSTS_NAMES);
         assert!(entries.iter().any(|(_, name)| name == "n00000"));
         assert!(!entries.iter().any(|(_, name)| name == "n01009"));
+    }
+
+    /// A node whose name sorts after the cut still finds its own name in the
+    /// hosts block.
+    #[test]
+    fn the_hosts_block_keeps_the_own_name_past_the_name_limit() {
+        let mut map = map();
+        map.self_node.name = NodeName::parse("zz-self").expect("name");
+        let template = map.peers[0].clone();
+        map.peers.clear();
+        for index in 0..(MAX_HOSTS_NAMES + 10) {
+            let mut peer: Peer = template.clone();
+            peer.name = NodeName::parse(&format!("n{index:05}")).expect("name");
+            peer.key = NodeId::from_bytes([(index % 251) as u8; 32]);
+            map.peers.push(peer);
+        }
+        let names = names_for(&map);
+        let entries = hosts_entries(&map, block(), &names.pinned(), false);
+        let full = entries
+            .iter()
+            .filter(|(_, name)| name.contains('.'))
+            .count();
+        assert_eq!(full, MAX_HOSTS_NAMES);
+        assert!(entries.iter().any(|(_, name)| name == "zz-self"));
     }
 
     /// Only a change of what would be written reaches the files: a map that
