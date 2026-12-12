@@ -8,7 +8,7 @@
 # different symmetric NAT, relay path) then reach them through a forward, once
 # through a loopback port and once through a local Unix socket.
 #
-# Checks: the header carries the peer's overlay address, node name and tags on
+# Checks: the header carries the peer's ip6, node name and tags on
 # both paths; a service that does not read the header fails on it; the Unix
 # socket has mode 0600 and only its owner can create and use it; a Unix forward
 # cannot be combined with a local port or --via; and a plain loopback forward
@@ -230,13 +230,13 @@ else
     fail_step "peers-relay" "the relay daemon never saw the publisher"
 fi
 
-api_ip="$(json_field "$(lab_compose exec -T node_b "$LATCHET" status --json --state-dir /tmp/state-api 2>&1)" "['ip']")"
-c_ip="$(json_field "$(as_nobody "'$LATCHET' status --json --state-dir /tmp/state-c")" "['ip']")"
-e_ip="$(json_field "$(lab_compose exec -T node_e "$LATCHET" status --json --state-dir /tmp/state-e 2>&1)" "['ip']")"
-if [ -n "$api_ip" ] && [ -n "$c_ip" ] && [ -n "$e_ip" ]; then
-    pass_step "overlay-addresses"
+api_ip6="$(json_field "$(lab_compose exec -T node_b "$LATCHET" status --json --state-dir /tmp/state-api 2>&1)" "['ip6']")"
+c_ip6="$(json_field "$(as_nobody "'$LATCHET' status --json --state-dir /tmp/state-c")" "['ip6']")"
+e_ip6="$(json_field "$(lab_compose exec -T node_e "$LATCHET" status --json --state-dir /tmp/state-e 2>&1)" "['ip6']")"
+if [ -n "$api_ip6" ] && [ -n "$c_ip6" ] && [ -n "$e_ip6" ]; then
+    pass_step "node-ip6"
 else
-    fail_step "overlay-addresses" "api=${api_ip:-none} direct=${c_ip:-none} relay=${e_ip:-none}"
+    fail_step "node-ip6" "api=${api_ip6:-none} direct=${c_ip6:-none} relay=${e_ip6:-none}"
 fi
 
 # 8. The direct path: a loopback forward reaches the published port and the
@@ -258,7 +258,7 @@ direct*) pass_step "path-direct" ;;
 *) fail_step "path-direct" "${direct_path:-none}" ;;
 esac
 body="$(as_nobody "curl -s -m 20 http://127.0.0.1:18000/")"
-result="$(check_body "$body" "name=c" "tags=prod,web" "src=$c_ip" "dst=$api_ip" "dport=8000" "sport=0" "header_bytes=45")"
+result="$(check_body "$body" "name=c" "tags=prod,web" "src=$c_ip6" "dst=$api_ip6" "dport=8000" "sport=0" "header_bytes=69")"
 if [ "$result" = "ok" ]; then
     pass_step "proxy-header-direct"
 else
@@ -297,7 +297,7 @@ relay*) pass_step "path-relay" ;;
 *) fail_step "path-relay" "${relay_path:-none}" ;;
 esac
 relay_body="$(lab_compose exec -T node_e curl -s -m 20 http://127.0.0.1:18000/ 2>/dev/null)"
-result="$(check_body "$relay_body" "name=e" "tags=" "src=$e_ip" "dst=$api_ip" "dport=8000" "sport=0" "header_bytes=32")"
+result="$(check_body "$relay_body" "name=e" "tags=" "src=$e_ip6" "dst=$api_ip6" "dport=8000" "sport=0" "header_bytes=56")"
 if [ "$result" = "ok" ]; then
     pass_step "proxy-header-relay"
 else
