@@ -370,9 +370,9 @@ takes the first of these four that nothing else on the host uses:
 
 A block is skipped when a route that does not belong to the TUN device overlaps
 it, when an interface address of the host is inside it, or, for the first block,
-when Tailscale or another program holds addresses in `100.64.0.0/10`. The
-default gateway, the system name servers, the control server and the relays are
-never put in the block.
+when Tailscale or another program holds addresses in `100.64.0.0/10`. A block
+that contains the default gateway, a system name server, the control server or a
+relay is skipped too.
 
 Inside the block:
 
