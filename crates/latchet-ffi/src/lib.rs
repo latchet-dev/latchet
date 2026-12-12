@@ -936,7 +936,7 @@ pub unsafe extern "C" fn latchet_accept(
 
 /// Opens a TCP connection to a port another node published.
 ///
-/// The target may be a member name, a suffixed name, a node id or an overlay
+/// The target may be a member name, a suffixed name, a node id or an IPv6
 /// address. On success `out_fd` holds a close-on-exec descriptor connected to
 /// the network stream; closing it closes the stream. `out_stream` receives the
 /// stream handle for `latchet_stream_wait_closed`; pass null when the handle is
@@ -966,7 +966,7 @@ pub unsafe extern "C" fn latchet_dial(
         if target.trim().is_empty() {
             return Err(FfiError::argument(
                 "target must not be empty.",
-                "Pass a member name, a suffixed name, a node id or an overlay address.",
+                "Pass a member name, a suffixed name, a node id or an IPv6 address.",
             ));
         }
         if port == 0 {
@@ -1123,7 +1123,7 @@ pub unsafe extern "C" fn latchet_forward(
         if target.trim().is_empty() {
             return Err(FfiError::argument(
                 "target must not be empty.",
-                "Pass a member name, a suffixed name, a node id or an overlay address.",
+                "Pass a member name, a suffixed name, a node id or an IPv6 address.",
             ));
         }
         if target_port == 0 {
@@ -1349,7 +1349,7 @@ pub unsafe extern "C" fn latchet_udp_send_to(
 
 /// Opens a UDP association to a port another node published.
 ///
-/// The target may be a member name, a suffixed name, a node id or an overlay
+/// The target may be a member name, a suffixed name, a node id or an IPv6
 /// address. A port the destination does not publish is reported with the
 /// `port_not_published` code, the same code the other SDKs use. Datagrams are
 /// unreliable: a payload that is lost on the way is not reported as an error.
@@ -1375,7 +1375,7 @@ pub unsafe extern "C" fn latchet_dial_udp(
         if target.trim().is_empty() {
             return Err(FfiError::argument(
                 "target must not be empty.",
-                "Pass a member name, a suffixed name, a node id or an overlay address.",
+                "Pass a member name, a suffixed name, a node id or an IPv6 address.",
             ));
         }
         if port == 0 {

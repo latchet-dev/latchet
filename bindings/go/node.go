@@ -348,7 +348,7 @@ func (n *Node) forgetListener(listener *Listener) {
 // Dial opens a TCP connection to a port another member published.
 //
 // The target may be a member name, a name with the network suffix, a node id or
-// an overlay address. The context deadline bounds the dial; cancelling the
+// an IPv6 address. The context deadline bounds the dial; cancelling the
 // context closes the connection as soon as the dial completes.
 func (n *Node) Dial(ctx context.Context, target string, port uint16) (net.Conn, error) {
 	return n.dial(ctx, "", target, port)
@@ -377,7 +377,7 @@ func (n *Node) dial(ctx context.Context, router, target string, port uint16) (ne
 		return nil, err
 	}
 	if strings.TrimSpace(target) == "" {
-		return nil, invalidArgument("The target must not be empty.", "Pass a member name, a suffixed name, a node id or an overlay address.")
+		return nil, invalidArgument("The target must not be empty.", "Pass a member name, a suffixed name, a node id or an IPv6 address.")
 	}
 	if port == 0 {
 		return nil, invalidArgument("Port 0 is not a valid destination port.", "Pass a port between 1 and 65535.")

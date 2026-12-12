@@ -11,7 +11,7 @@ import (
 // HTTPClient returns an http.Client whose requests are dialled through the
 // node.
 //
-// The URL host is a member name, a suffixed name, a node id or an overlay
+// The URL host is a member name, a suffixed name, a node id or an IPv6
 // address, and the port is a port that member published:
 //
 //	response, err := node.HTTPClient().Get("http://db.latchet.internal:8080/")

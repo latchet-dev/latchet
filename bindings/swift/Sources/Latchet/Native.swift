@@ -59,7 +59,7 @@ func requireTarget(_ target: String) throws {
     if target.trimmingCharacters(in: .whitespaces).isEmpty {
         throw LatchetError.invalid(
             "The target must not be empty.",
-            hint: "Pass a member name, a suffixed name, a node id or an overlay address."
+            hint: "Pass a member name, a suffixed name, a node id or an IPv6 address."
         )
     }
 }
