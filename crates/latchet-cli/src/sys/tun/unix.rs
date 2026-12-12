@@ -52,11 +52,44 @@ pub const PERMISSION_HINT: &str =
 
 /// How to get TUN mode back after the daemon fell back for lack of permission.
 #[cfg(target_os = "macos")]
-pub const FALLBACK_PERMISSION_HINT: &str = "Start the daemon with sudo.";
+pub fn fallback_permission_hint() -> String {
+    String::from("Start the daemon with sudo.")
+}
+
 /// How to get TUN mode back after the daemon fell back for lack of permission.
+///
+/// The service the install script sets up has no capabilities until it is
+/// installed with `--tun`, so for that service the way back is to run the
+/// script again; anywhere else the daemon needs the capability itself.
 #[cfg(not(target_os = "macos"))]
-pub const FALLBACK_PERMISSION_HINT: &str =
-    "Start the daemon as root or with the CAP_NET_ADMIN capability.";
+pub fn fallback_permission_hint() -> String {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    permission_hint_for(
+        std::env::var_os("INVOCATION_ID").is_some(),
+        &cgroup,
+        latchet_proto::naming::download_base(),
+    )
+}
+
+/// The hint for a daemon that has (`under_systemd`) or lacks an invocation id
+/// from systemd and whose `/proc/self/cgroup` reads `cgroup`.
+#[cfg(not(target_os = "macos"))]
+fn permission_hint_for(under_systemd: bool, cgroup: &str, download_base: &str) -> String {
+    // The installer's system unit is the only latchet.service outside a user
+    // slice; the installer cannot give a user unit the capability.
+    let installed_service = under_systemd
+        && cgroup.lines().any(|line| {
+            let path = line.rsplit(':').next().unwrap_or("");
+            path.ends_with("/latchet.service") && !path.contains("/user")
+        });
+    if installed_service {
+        format!(
+            "Run the install script again with --tun: curl -fsSL {download_base} | sh -s -- --tun"
+        )
+    } else {
+        String::from("Start the daemon as root or with the CAP_NET_ADMIN capability.")
+    }
+}
 
 /// How to get TUN mode back after the device failed without a hint of its own.
 #[cfg(target_os = "macos")]
@@ -202,6 +235,30 @@ impl latchet_tun::IpPacketIo for TunDevice {}
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_installed_service_is_told_to_run_the_installer_with_tun() {
+        let service = "0::/system.slice/latchet.service\n";
+        assert_eq!(
+            super::permission_hint_for(true, service, "https://get.example"),
+            "Run the install script again with --tun: curl -fsSL https://get.example | sh -s -- --tun"
+        );
+        // Another service, a user unit, or no systemd at all: the capability.
+        let user_unit =
+            "0::/user.slice/user-1000.slice/app.slice/latchet.service\n";
+        for (systemd, cgroup) in [
+            (true, "0::/system.slice/other.service\n"),
+            (true, user_unit),
+            (false, service),
+            (true, "0::/\n"),
+        ] {
+            assert_eq!(
+                super::permission_hint_for(systemd, cgroup, "https://get.example"),
+                "Start the daemon as root or with the CAP_NET_ADMIN capability."
+            );
+        }
+    }
+
     use std::net::Ipv4Addr;
 
     use crate::tun::ResolvBlock;

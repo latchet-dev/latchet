@@ -791,6 +791,8 @@ do not reach it. `latchet status --json` has the same in `access`:
 * `no_permission`: the daemon was not started as root, without
   `CAP_NET_ADMIN`, or not as an administrator. Start it with the permission
   (`sudo latchet up --tun`).
+  If the node runs as the service the install script set up on Linux, run the
+  script again with `--tun`; the hint in `status` and `doctor` has the command.
 * `no_free_block`: all four blocks of local addresses are in use by other
   software on this host. `access.blocked` lists each block and what holds it. Stop
   that program, or remove its route or interface.

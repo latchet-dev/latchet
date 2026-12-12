@@ -872,10 +872,12 @@ system_set tun on >/dev/null
 wait_until access_is local-proxy
 [ "$(access_field wanted)" = tun ]
 [ "$(access_field reason_code)" = no_permission ]
-# The hint is about getting the permission, never about starting without TUN,
-# and doctor gives the same one.
+# The service the installer set up gets the installer's way back, never a hint
+# about starting without TUN, and doctor gives the same one.
 hint="$(access_field hint)"
-grep -Fq 'CAP_NET_ADMIN' <<<"$hint"
+grep -Fq 'Run the install script again with --tun: curl -fsSL ' <<<"$hint"
+grep -Fq -- '| sh -s -- --tun' <<<"$hint"
+not grep -Fq 'CAP_NET_ADMIN' <<<"$hint"
 not grep -Fq 'without --tun' <<<"$hint"
 grep -Fq -- "$hint" <<<"$(lab_compose exec -T systemd latchet doctor --json --state-dir /var/lib/latchet)"
 [ "$(wait_identity "${system_status[@]}")" = "$settings_identity" ]

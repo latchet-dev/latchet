@@ -41,8 +41,9 @@ pub const PERMISSION_HINT: &str =
     "Run the command from a PowerShell opened as Administrator, or start the daemon without --tun.";
 
 /// How to get TUN mode back after the daemon fell back for lack of permission.
-pub const FALLBACK_PERMISSION_HINT: &str =
-    "Start the daemon from a PowerShell opened as Administrator.";
+pub fn fallback_permission_hint() -> String {
+    String::from("Start the daemon from a PowerShell opened as Administrator.")
+}
 
 /// How to get TUN mode back after the device failed without a hint of its own.
 pub const FALLBACK_DEVICE_HINT: &str =

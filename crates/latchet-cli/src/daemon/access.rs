@@ -624,7 +624,7 @@ fn fallback_reason(error: &StartError) -> String {
 /// starting without it.
 fn fallback_hint(error: &StartError, blocked: &[String]) -> String {
     match error.fallback() {
-        Fallback::NoPermission => String::from(crate::sys::tun::FALLBACK_PERMISSION_HINT),
+        Fallback::NoPermission => crate::sys::tun::fallback_permission_hint(),
         Fallback::NoFreeBlock => format!(
             "Stop the program that takes one of these blocks, or remove its route or interface: {}.",
             blocked.join("; ")
@@ -803,7 +803,7 @@ mod tests {
         );
         let hint = fallback_hint(&denied, &[]);
         assert!(!hint.contains("without --tun"), "{hint}");
-        assert_eq!(hint, crate::sys::tun::FALLBACK_PERMISSION_HINT);
+        assert_eq!(hint, crate::sys::tun::fallback_permission_hint());
         // Only this system's way, as doctor shows it.
         for other in ["Linux", "macOS", "Windows"] {
             assert!(!hint.contains(other), "{hint}");
