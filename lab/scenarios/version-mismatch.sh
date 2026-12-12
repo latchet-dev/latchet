@@ -14,9 +14,15 @@
 #     stops with version_unsupported and the hint says to upgrade the control
 #     plane to the node's release.
 #
+#   * The published 0.1.1 CLI joins this control plane: it is refused with
+#     version_unsupported and the hint carries the upgrade command.
+#
 # The newer peers are the lab's evil-server: as a client it sends one register
 # the way a newer node would, and as a server it answers with the error the
 # product's own code builds for a control plane one version ahead.
+#
+# The 0.1.1 CLI is downloaded from the release site once (see lab_old_node_binary
+# in lab/lib.sh); OLD_NODE_BINARY points at a local copy instead.
 #
 # Usage: lab/scenarios/version-mismatch.sh
 set -uo pipefail
@@ -99,10 +105,10 @@ sys.exit(0 if ok else 1)' "$code" "$hint" "$@" 2>/dev/null; then
 # --- 1. A newer node against the real control plane --------------------------
 lab_compose exec -T node_a sh -c 'cat /lab-secrets/join.token > /tmp/vm-join.token'
 answer="$(lab_compose exec -T node_a "$EVIL" register-probe --input /tmp/vm-join.token \
-    --protocol 2 --release "$NEWER_RELEASE" 2>&1 | tail -1)"
+    --protocol 3 --release "$NEWER_RELEASE" 2>&1 | tail -1)"
 check_answer newer-node-rejected "$answer" version_unsupported \
     "$(control_plane_hint "$NEWER_RELEASE" "$STAGING_DOCS")" \
-    "This node runs Latchet $NEWER_RELEASE (protocol 2)." "Latchet $current (${build_part}protocol 1)." \
+    "This node runs Latchet $NEWER_RELEASE (protocol 3)." "Latchet $current (${build_part}protocol 2)." \
     "The control plane is older than this node."
 
 # A control plane configured with staging sites names those and never the
@@ -120,12 +126,12 @@ older="$(lab_compose exec -T node_a "$EVIL" register-probe --input /tmp/vm-join.
     --protocol 0 --release "$current" 2>&1 | tail -1)"
 check_answer same-version-older-build "$older" version_unsupported \
     "$(node_hint "$current")" \
-    "Both are version $current, but they are different builds." "The control plane runs Latchet $current (${build_part}protocol 1)."
+    "Both are version $current, but they are different builds." "The control plane runs Latchet $current (${build_part}protocol 2)."
 
 # The same probe at this build's own version is admitted, so the rejection above
 # is the version and nothing else.
 same="$(lab_compose exec -T node_a "$EVIL" register-probe --input /tmp/vm-join.token \
-    --protocol 1 --release "$current" 2>&1 | tail -1)"
+    --protocol 2 --release "$current" 2>&1 | tail -1)"
 if printf '%s' "$same" | grep -q 'unknown member\|invalid_params'; then
     pass_step "same-version-reaches-the-schema"
 else
@@ -166,6 +172,27 @@ check_cli() { # STEP OUTPUT HINT
         fail_step "$step" "$(printf '%s' "$output" | tail -5 | tr '\n' ' ' | head -c 400)"
     fi
 }
+
+# --- 2b. The published 0.1.1 CLI against this control plane -------------------
+# 0.1.1 speaks protocol 1. It is refused at register, and what it prints is the
+# error the control plane built: the side to upgrade, the release and the
+# command that installs it.
+if old_binary="$(lab_old_node_binary)" && [ -x "$old_binary" ] \
+    && docker cp "$old_binary" "${LATCHET_LAB_PROJECT}-node-a:/tmp/latchet-0.1.1" >/dev/null 2>&1 \
+    && lab_compose exec -T node_a chmod 0755 /tmp/latchet-0.1.1; then
+    old_output="$(lab_compose exec -T node_a sh -c "
+        LATCHET_JOIN=\$(cat /tmp/vm-join.token) timeout 40 /tmp/latchet-0.1.1 up --state-dir /tmp/vm-state-old >/tmp/vm-old.out 2>/tmp/vm-old.err
+        echo \"exit=\$?\"
+        cat /tmp/vm-old.err")"
+    check_cli old-release-told-to-upgrade "$old_output" "$(node_hint "$current")"
+    if lab_compose exec -T node_a sh -c 'test ! -e /tmp/vm-state-old/state.json'; then
+        pass_step "old-release-left-no-state"
+    else
+        fail_step old-release-left-no-state "a refused join wrote a state file"
+    fi
+else
+    fail_step old-release-told-to-upgrade "the 0.1.1 binary could not be fetched; set OLD_NODE_BINARY"
+fi
 
 # --- 3. This node against a control plane one version ahead -------------------
 lab_compose exec -T node_wan sh -c 'head -c 32 /dev/urandom > /lab-secrets/vm-newer.seed'
