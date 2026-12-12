@@ -284,8 +284,9 @@ async fn serve_dns_on(
                 listeners.push(tokio::spawn(serve_dns(socket, Arc::clone(responder))));
             }
             Err(error) => {
-                for listener in &listeners {
+                for listener in listeners {
                     listener.abort();
+                    let _ = listener.await;
                 }
                 return Err(ErrorObject::new(
                     latchet_proto::errors::ErrorCode::IoError,

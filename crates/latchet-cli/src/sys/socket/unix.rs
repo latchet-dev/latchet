@@ -21,9 +21,23 @@ pub fn socket_path(state_dir: &Path) -> PathBuf {
 /// Longest socket path the platform accepts, in bytes. `sun_path` is 104 bytes
 /// on macOS and the BSDs and 108 on Linux, and the kernel needs one for the
 /// terminating NUL.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
 const PATH_LIMIT: usize = 103;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
 const PATH_LIMIT: usize = 107;
 
 /// The path limit when the socket of `state_dir` would exceed it. Such a

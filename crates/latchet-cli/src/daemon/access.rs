@@ -27,6 +27,7 @@ use super::EventBus;
 use crate::sys::local_dns::LocalDns;
 use crate::sys::tun_bridge::{self, Bridge, Fallback, StartError, TunSettings};
 use crate::tun_check::SharedChecks;
+use crate::tun_guard::BlockMove;
 use crate::tun_names::LocalNames;
 
 /// Where the local proxy listens when TUN mode falls back and none was
@@ -159,7 +160,10 @@ pub async fn start(
     let mut failed = None;
     if let Some(settings) = runner.tun.clone() {
         match tun_bridge::start(node.clone(), &settings, &[]).await {
-            Ok(bridge) => runner.attach(bridge),
+            Ok(bridge) => {
+                let moved = bridge.moved();
+                runner.attach(bridge, moved);
+            }
             Err(error) => failed = Some(error),
         }
     }
@@ -207,8 +211,9 @@ impl Runner {
         }
     }
 
-    /// Takes a started bridge: status shows it and its move, if it made one.
-    fn attach(&mut self, bridge: Bridge) {
+    /// Takes a started bridge: status shows it and the move that led to it,
+    /// if there was one.
+    fn attach(&mut self, bridge: Bridge, moved: Option<BlockMove>) {
         let view = bridge.view().clone();
         if self.json {
             println!(
@@ -225,7 +230,6 @@ impl Runner {
                 view.hosts_file
             );
         }
-        let moved = bridge.moved();
         {
             let mut now = self.shared.now();
             now.tun = Some(view);
@@ -294,7 +298,13 @@ impl Runner {
             return;
         };
         match tun_bridge::start(self.node.clone(), &settings, &self.given_up).await {
-            Ok(bridge) => self.attach(bridge),
+            Ok(bridge) => {
+                // Built here, not read from the new bridge: what it knows of
+                // the old block comes from the saved preferences, which are
+                // missing when the node keeps no state or could not write them.
+                let moved = move_made(&self.given_up, bridge.block());
+                self.attach(bridge, moved);
+            }
             Err(error) => self.fall_back(&error).await,
         }
         self.refresh_mode();
@@ -424,6 +434,17 @@ fn free_loopback_port() -> Option<u16> {
     None
 }
 
+/// The move to `to` after the block given up last, with the reason it was
+/// given up for.
+fn move_made(given_up: &[Blocked], to: latchet_tun::LocalBlock) -> Option<BlockMove> {
+    let last = given_up.last()?;
+    Some(BlockMove {
+        from: last.block,
+        to,
+        reason: last.reason.clone(),
+    })
+}
+
 /// Waits until the bridge's block is taken; never returns without a bridge.
 async fn block_lost(lost: Option<watch::Receiver<Option<String>>>) -> String {
     let Some(mut lost) = lost else {
@@ -465,6 +486,33 @@ fn placeholder_dns(listen: SocketAddrV4) -> LocalDnsView {
 mod tests {
     use super::*;
     use latchet_proto::errors::ErrorCode;
+
+    #[test]
+    fn a_move_while_running_names_the_block_given_up_and_why_without_saved_state() {
+        let all = latchet_tun::LocalBlock::candidates();
+        let mut given_up = Vec::new();
+        assert_eq!(move_made(&given_up, all[1]), None);
+        given_up.push(Blocked {
+            block: all[0],
+            reason: String::from("eth1 routes it"),
+        });
+        let first = move_made(&given_up, all[1]).expect("first move");
+        assert_eq!((first.from, first.to), (all[0], all[1]));
+        assert_eq!(first.reason, "eth1 routes it");
+        given_up.push(Blocked {
+            block: all[1],
+            reason: String::from("tun7 owns an address in it"),
+        });
+        let second = move_made(&given_up, all[2]).expect("second move");
+        assert_eq!((second.from, second.to), (all[1], all[2]));
+        assert_eq!(
+            second.text(),
+            format!(
+                "Local addresses moved from {} to {} because tun7 owns an address in it.",
+                all[1], all[2]
+            )
+        );
+    }
 
     #[test]
     fn each_start_failure_has_its_reason_code() {

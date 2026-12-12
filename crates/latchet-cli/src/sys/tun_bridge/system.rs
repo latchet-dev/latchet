@@ -211,7 +211,12 @@ pub async fn start_system(
         if let Some(v6) = map.self_node.ip6 {
             let prefix_bytes = network_prefix(&map.network.id);
             let net6 = tun::overlay_v6_network(prefix_bytes);
-            match tun::configure_ipv6_address(runner.as_ref(), &device_name, v6, 48) {
+            match tun::configure_ipv6_address(
+                runner.as_ref(),
+                &device_name,
+                v6,
+                tun::OVERLAY_V6_PREFIX,
+            ) {
                 Ok(()) => {
                     address_v6 = Some(v6);
                     overlay6_cidr = Some(format!("{net6}/48"));
@@ -290,14 +295,10 @@ pub async fn start_system(
             "the DNS answerer is connected to the system resolver"
         );
     }
+    // A resolver that refuses the write does not stop the device: the hosts
+    // file still names the peers, and the failure is published as a note.
     if let Err(error) = lock_files(&files).write(&initial) {
-        let _ = lock_files(&files).close();
-        resources_cleanup(&routes, runner.as_ref());
-        return Err(ErrorObject::new(
-            ErrorCode::PermissionDenied,
-            format!("The system resolver could not be updated: {error}."),
-        )
-        .into());
+        warn!(%error, "the system resolver could not be updated");
     }
     let listeners = if dns {
         match super::serve_dns_on(&settings, &responder).await {
@@ -326,8 +327,9 @@ pub async fn start_system(
     let engine = match RewriteTerminator::new(config, host, tokio::runtime::Handle::current()) {
         Ok(engine) => engine,
         Err(error) => {
-            for listener in &listeners {
+            for listener in listeners {
                 listener.abort();
+                let _ = listener.await;
             }
             let _ = lock_files(&files).close();
             resources_cleanup(&routes, runner.as_ref());
@@ -359,9 +361,9 @@ pub async fn start_system(
         moves: Vec::new(),
     };
     let checks = guard.checks();
+    lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(node.clone());
     let exit = exit_mark.map(|mark| ExitRules::new(&device_name, mark, runner.as_ref()));
-    lock_files(&files).set_checks(Arc::clone(&checks));
     let name_sync = NameSync::start(Arc::clone(&files), initial);
     let attachment = Attachment::new(&guard, &names);
     let mut resources = Resources {
@@ -407,6 +409,7 @@ async fn run(
 ) {
     let (mut reader, mut writer) = tokio::io::split(device);
     let mut events = node.events();
+    let mut lost6 = resources.guard.lost6();
     let mut buffer = vec![0u8; engine.mtu() + 4];
     loop {
         let tick = if engine.has_pending_work() {
@@ -437,6 +440,15 @@ async fn run(
                 Some(_) => {}
                 None => break,
             },
+            changed = lost6.changed() => {
+                if changed.is_ok() {
+                    let reason = lost6.borrow_and_update().clone();
+                    if let Some(reason) = reason {
+                        withdraw_ipv6(&node, &responder, &mut resources, &reason);
+                        pump(&mut engine, &mut writer).await;
+                    }
+                }
+            }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -445,6 +457,43 @@ async fn run(
         }
     }
     resources.cleanup();
+    // The answerer's sockets are closed only when the aborted tasks are gone;
+    // a bridge started next on the same address would otherwise find it taken.
+    for listener in std::mem::take(&mut resources.listeners) {
+        let _ = listener.await;
+    }
+}
+
+/// Takes IPv6 off the device after the guard found its overlay leaking: the
+/// address and the IPv6 routes go, and the names stop carrying IPv6 addresses.
+fn withdraw_ipv6(
+    node: &Node,
+    responder: &Arc<Mutex<Responder>>,
+    resources: &mut Resources,
+    reason: &str,
+) {
+    let address = node.netmap().and_then(|map| map.self_node.ip6);
+    resources.routes.retain(|plan| {
+        if plan.is_v6() {
+            if let Err(error) = plan.remove(resources.runner.as_ref()) {
+                warn!(route = %plan.cidr(), %error, "an IPv6 route could not be removed");
+            }
+            false
+        } else {
+            true
+        }
+    });
+    if let Some(address) = address {
+        tun::remove_ipv6_address(
+            resources.runner.as_ref(),
+            &resources.device,
+            address,
+            tun::OVERLAY_V6_PREFIX,
+        );
+    }
+    resources.names.withdraw_ipv6();
+    lock_files(&resources.files).withdraw_ipv6(reason);
+    apply_map(node, responder, resources);
 }
 
 /// Applies a network map: the pinned table and the answerer records here, the
