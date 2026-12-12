@@ -207,7 +207,15 @@ pub async fn start_system(
     let map = node.netmap();
     let mut address_v6 = None;
     let mut overlay6_cidr = None;
-    if let Some(map) = &map {
+    let owner = tun::reserved_ipv6_owner(&device_name);
+    if let Some(owner) = &owner {
+        warn!(
+            device = %device_name,
+            %owner,
+            "another TUN device on this host already routes the reserved IPv6 range; continuing with IPv4 only"
+        );
+    }
+    if let Some(map) = map.as_ref().filter(|_| owner.is_none()) {
         {
             let v6 = map.self_node.ip6;
             let prefix_bytes = network_prefix(&map.network.id);

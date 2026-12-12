@@ -153,6 +153,45 @@ pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
     Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
 }
 
+/// The interface of the route for exactly `network/prefix`, when the main
+/// table has one.
+///
+/// Linux reads it with `ip -6 route show exact`, macOS with `route -n get`,
+/// which answers for the route that matches and names its destination.
+/// Elsewhere the answer is `Unsupported`.
+pub fn route_device_v6(network: Ipv6Addr, prefix: u8) -> io::Result<Option<String>> {
+    if cfg!(target_os = "macos") {
+        let text = run_tool("route", &["-n", "get", "-inet6", &network.to_string()]);
+        return Ok(text.ok().and_then(|text| exact_bsd_route(&text, network)));
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let text = run_ip(&[
+        "-6",
+        "route",
+        "show",
+        "exact",
+        &format!("{network}/{prefix}"),
+    ])?;
+    Ok(text.lines().find_map(parse_route_get))
+}
+
+/// The interface of a `route -n get` answer whose destination is `network`
+/// itself, not a wider route such as the default one.
+fn exact_bsd_route(text: &str, network: Ipv6Addr) -> Option<String> {
+    let route = BsdRoute::parse(text)?;
+    let destination = route
+        .destination
+        .split('%')
+        .next()?
+        .parse::<Ipv6Addr>()
+        .ok()?;
+    (destination == network)
+        .then_some(route.interface)
+        .flatten()
+}
+
 /// Reports whether IPv6 is disabled on this Linux host (or on `device` if given).
 ///
 /// Returns `None` on non-Linux platforms where `/proc/sys/net/ipv6` does not apply.
@@ -700,6 +739,15 @@ mod tests {
             parse_netsh_dns_servers(text),
             vec![Ipv4Addr::new(198, 18, 0, 2), Ipv4Addr::new(10, 213, 0, 53)]
         );
+    }
+
+    #[test]
+    fn a_macos_route_counts_only_for_its_own_destination() {
+        let network: Ipv6Addr = "fd81:a0f3:8d5a:1::".parse().unwrap();
+        let exact = "   route to: fd81:a0f3:8d5a:1::\ndestination: fd81:a0f3:8d5a:1::\n       mask: ffff:ffff:ffff:ffff::\n  interface: utun7\n";
+        assert_eq!(exact_bsd_route(exact, network), Some(String::from("utun7")));
+        let default = "   route to: fd81:a0f3:8d5a:1::\ndestination: default\n       mask: default\n    gateway: fe80::1%en0\n  interface: en0\n";
+        assert_eq!(exact_bsd_route(default, network), None);
     }
 
     #[test]
