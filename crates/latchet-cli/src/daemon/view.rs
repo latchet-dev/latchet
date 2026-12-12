@@ -111,8 +111,10 @@ impl ControlView {
 pub struct TunView {
     /// Interface name the kernel assigned.
     pub device: String,
-    /// Overlay subnet in CIDR form.
-    pub overlay: String,
+    /// The local address block names resolve into, in CIDR form.
+    pub local_block: String,
+    /// The address of the DNS answerer in the block.
+    pub dns_address: String,
     /// IPv6 overlay /48 prefix in CIDR form, when active on the TUN device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay6: Option<String>,
@@ -128,6 +130,9 @@ pub struct TunView {
     pub dns_listen: Option<String>,
     /// Address conflicts found on this host and where overlay traffic goes.
     pub checks: TunChecks,
+    /// The block moves of this run, oldest first, each as one line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<String>,
 }
 
 /// A snapshot of the running node.
@@ -181,6 +186,10 @@ pub struct StatusView {
     /// TUN bridge details, when --tun is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tun: Option<TunView>,
+    /// How applications on this host reach the network, and why that differs
+    /// from what was asked for.
+    #[serde(default)]
+    pub access: AccessView,
     /// Ports and forwards the expose and forward commands saved, which the
     /// next start restores.
     #[serde(default, skip_serializing_if = "SavedPublications::is_empty")]
@@ -188,6 +197,45 @@ pub struct StatusView {
     /// The settings `latchet set` changes, once the node runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<crate::daemon::settings::SettingsView>,
+}
+
+/// How applications on this host reach the network.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccessView {
+    /// What runs: `tun`, `local-proxy` or `none`.
+    pub mode: String,
+    /// What was asked for, in the same words.
+    pub wanted: String,
+    /// Why `mode` is not `wanted`: `no_free_block`, `no_permission` or
+    /// `device_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    /// The same reason as one sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The local proxy address applications use, when it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_proxy: Option<String>,
+    /// With `no_free_block`: each candidate block and what takes it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<String>,
+    /// What the user can do about the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+impl AccessView {
+    /// The line status shows when TUN mode was asked for and is off.
+    pub fn fallback_line(&self) -> Option<String> {
+        let reason = self.reason.as_deref()?;
+        let reason = reason.trim_end_matches('.');
+        Some(match &self.local_proxy {
+            Some(address) if self.mode == "local-proxy" => format!(
+                "TUN is off: {reason}. Apps reach the network through the local proxy at {address}."
+            ),
+            _ => format!("TUN is off: {reason}."),
+        })
+    }
 }
 
 /// One published port.
@@ -223,6 +271,9 @@ pub struct PeerView {
     pub name: String,
     /// Peer overlay IPv6 address.
     pub ip6: String,
+    /// The local address this host gives the peer's name while TUN mode runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_addr: Option<String>,
     /// Tags the network granted the peer.
     pub tags: Vec<String>,
     /// Whether the peer holds a control connection.
@@ -441,6 +492,9 @@ pub struct EventView {
     /// Public source address, for an ingress event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// What happened, for an event of this host's TUN mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// The answer of the events command.
@@ -605,13 +659,15 @@ pub fn status_view(
             .map(|route| route.name)
             .collect(),
         tun: tun.cloned(),
+        access: AccessView::default(),
         saved: publications.saved().clone(),
         settings: None,
     }
 }
 
-/// Builds the peer list of a running node.
-pub fn peer_views(node: &Node) -> Vec<PeerView> {
+/// Builds the peer list of a running node. `names` gives the local address of
+/// a peer's full name while TUN mode runs.
+pub fn peer_views(node: &Node, names: Option<&crate::tun_names::LocalNames>) -> Vec<PeerView> {
     let status = node.status();
     let paths: std::collections::HashMap<_, _> = status
         .peers
@@ -641,6 +697,13 @@ pub fn peer_views(node: &Node) -> Vec<PeerView> {
                     .ip6
                     .unwrap_or_else(|| node_ip6(&map.network.id, &peer.key))
                     .to_string(),
+                tun_addr: names.and_then(|names| {
+                    let full = peer
+                        .name
+                        .with_suffix(map.network.suffix.as_str())
+                        .to_ascii_lowercase();
+                    names.address_of(&full).map(|address| address.to_string())
+                }),
                 tags: peer
                     .tags
                     .iter()
@@ -665,7 +728,7 @@ pub fn peer_views(node: &Node) -> Vec<PeerView> {
 
 /// Builds the services view of a running node.
 pub fn services_view(node: &Node, publications: &Publications) -> ServicesView {
-    let peers = peer_views(node)
+    let peers = peer_views(node, None)
         .into_iter()
         .filter(|peer| !peer.services.is_empty())
         .map(|peer| PeerServicesView {
@@ -690,6 +753,7 @@ pub fn doctor_snapshot(
     socket: &str,
     publications: &Publications,
     tun: Option<&TunView>,
+    names: Option<&crate::tun_names::LocalNames>,
     started_unix: u64,
 ) -> DoctorSnapshot {
     let self_node = node.netmap().map(|map| SelfView {
@@ -747,7 +811,7 @@ pub fn doctor_snapshot(
         status: status_view(node, state_dir, socket, publications, tun, started_unix),
         self_node,
         relays,
-        peers: peer_views(node),
+        peers: peer_views(node, names),
         expose: publications.expose_views(),
         forward: publications.forward_views(),
         proxy: publications.proxy_view(),

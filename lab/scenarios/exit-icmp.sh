@@ -130,7 +130,7 @@ check_block_gap() { # LABEL
     block="$(client "$LATCHET" --json --state-dir "$CLIENT_STATE" status 2>/dev/null | tr -d '\r' \
         | python3 -c 'import json,sys
 try:
-    print((json.load(sys.stdin).get("tun") or {}).get("overlay", ""))
+    print((json.load(sys.stdin).get("tun") or {}).get("local_block", ""))
 except Exception:
     print("")')"
     prefix="${block%%.0.0/16}"
