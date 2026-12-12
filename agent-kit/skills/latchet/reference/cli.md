@@ -140,7 +140,7 @@ JSON shapes:
  "state_dir":"/var/lib/latchet","socket":"...","started_unix":1760000000,
  "router":false,"routes_waiting":["crm-db"],
  "tun":{"device":"latchet0","local_block":"100.127.0.0/16","dns_address":"100.127.255.53",
-  "overlay6":"fd66:7ced:345f::/48","hosts_file":"/etc/hosts","mode":"system-stack","dns":"off",
+  "ip6_prefix":"fd66:7ced:345f::/48","hosts_file":"/etc/hosts","mode":"system-stack","dns":"off",
   "checks":{"checked":true,"egress":{"state":"ok","checked":10,"total":10},"ipv6_disabled":false}},
  "access":{"mode":"tun","wanted":"tun"},
  "settings":{"router":false,"tun":true,"gateway":false,"local_proxy":"127.0.0.1:7378"},

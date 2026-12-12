@@ -114,9 +114,9 @@ pub struct TunView {
     pub local_block: String,
     /// The address of the DNS answerer in the block.
     pub dns_address: String,
-    /// IPv6 overlay /48 prefix in CIDR form, when active on the TUN device.
+    /// IPv6 /48 prefix of the network in CIDR form, when active on the TUN device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overlay6: Option<String>,
+    pub ip6_prefix: Option<String>,
     /// File that carries the managed hosts block.
     pub hosts_file: String,
     /// Termination mode in use: "system-stack" or "userspace".

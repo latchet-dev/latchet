@@ -346,7 +346,7 @@ pub async fn start_system(
         device: device_name.clone(),
         local_block: block.to_string(),
         dns_address: block.dns().to_string(),
-        overlay6: overlay6_cidr,
+        ip6_prefix: overlay6_cidr,
         hosts_file: options.hosts_path.display().to_string(),
         mode: String::from("system-stack"),
         dns: match (dns, dns_connection) {

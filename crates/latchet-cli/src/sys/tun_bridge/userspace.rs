@@ -160,7 +160,7 @@ pub async fn start(
         device: bridge.device_name().to_owned(),
         local_block: block.to_string(),
         dns_address: block.dns().to_string(),
-        overlay6: overlay6_cidr.filter(|_| ip6),
+        ip6_prefix: overlay6_cidr.filter(|_| ip6),
         hosts_file,
         mode: String::from("userspace"),
         dns: match (dns.enabled, bridge.dns_connection()) {
