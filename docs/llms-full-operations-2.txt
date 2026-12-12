@@ -169,7 +169,7 @@ The same address answers DNS over UDP for those names. With TUN mode and `--dns`
 the answer is the local address TUN mode gave that name. Without TUN it is
 `100.127.255.254`, an address nothing routes to: a program that connects to it by
 address reaches nothing, and the private network is reached through the proxy, by
-name. On Windows the proxy and the files work, and this DNS is not served.
+name.
 
 ## Reference: a proxy app with rules
 

@@ -48,23 +48,41 @@ type AllocateSendPacketFn = unsafe extern "system" fn(Session, u32) -> *mut u8;
 type SendPacketFn = unsafe extern "system" fn(Session, *const u8);
 type GetRunningDriverVersionFn = unsafe extern "system" fn() -> u32;
 
-/// Takes the machine-wide lock of TUN mode, for the rest of the process.
+/// The machine-wide lock of TUN mode, held while this process has the adapter.
 ///
 /// The adapter has one fixed GUID and the resolver rules one fixed comment, so
 /// a second TUN daemon could only fail to create its adapter, after it had
-/// removed the rules of the first. A mutex that this process never closes
-/// makes a second instance exit before it touches anything.
+/// removed the rules of the first. The lock makes a second instance stop
+/// before it touches anything. It goes with the adapter: a daemon whose TUN
+/// mode failed, or that fell back to the local proxy, does not keep another
+/// daemon from running TUN mode.
 ///
 /// The mutex lives in a private namespace whose boundary is the
 /// Administrators group and whose security descriptor admits only
 /// Administrators and SYSTEM. A name in the global namespace would let any
 /// local user create the mutex first, with a descriptor that denies the
 /// daemon, and keep TUN mode off for good.
-pub fn lock_instance() -> io::Result<()> {
-    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if HELD.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok(());
+pub struct InstanceLock {
+    handle: HANDLE,
+}
+
+// SAFETY: the handle is only closed, once, in `drop`; a mutex handle may be
+// closed from any thread, and a mutex never acquired has no owning thread.
+unsafe impl Send for InstanceLock {}
+// SAFETY: nothing reads or changes the handle through a shared reference.
+unsafe impl Sync for InstanceLock {}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `CreateMutexW` in `lock_instance` and
+        // is closed only here.
+        unsafe { CloseHandle(self.handle) };
     }
+}
+
+/// Takes the machine-wide lock of TUN mode; it is released when the returned
+/// lock is dropped.
+pub fn lock_instance() -> io::Result<InstanceLock> {
     open_private_namespace()?;
     let name = wide("latchet-tun-ns\\lock");
     let descriptor = security_descriptor()?;
@@ -74,8 +92,7 @@ pub fn lock_instance() -> io::Result<()> {
         bInheritHandle: 0,
     };
     // SAFETY: `name` is NUL-terminated and `attributes` points at a live
-    // descriptor; both outlive the call. The handle is deliberately never
-    // closed: the lock lasts until the process exits.
+    // descriptor; both outlive the call.
     let handle = unsafe { CreateMutexW(&attributes, BOOL::from(false), name.as_ptr()) };
     // SAFETY: reads the calling thread's last error, right after the call.
     let error = unsafe { GetLastError() };
@@ -96,8 +113,7 @@ pub fn lock_instance() -> io::Result<()> {
         unsafe { CloseHandle(handle) };
         return Err(already_running());
     }
-    HELD.store(true, std::sync::atomic::Ordering::Release);
-    Ok(())
+    Ok(InstanceLock { handle })
 }
 
 fn already_running() -> io::Error {
@@ -129,8 +145,20 @@ fn security_descriptor() -> io::Result<PSECURITY_DESCRIPTOR> {
 }
 
 /// Creates the private namespace `latchet-tun-ns`, or opens it when another
-/// process created it, and keeps it open for the rest of the process.
+/// process created it, and keeps it open for the rest of the process. The
+/// lock is taken again after every adapter, so the namespace is opened once.
 fn open_private_namespace() -> io::Result<()> {
+    static OPEN: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut open = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *open {
+        return Ok(());
+    }
+    open_private_namespace_now()?;
+    *open = true;
+    Ok(())
+}
+
+fn open_private_namespace_now() -> io::Result<()> {
     let boundary_name = wide("latchet-tun-boundary");
     let prefix = wide("latchet-tun-ns");
     let admins = wide("S-1-5-32-544");

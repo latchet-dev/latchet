@@ -354,18 +354,17 @@ impl Runner {
         warn!(reason_code = fallback.code(), %reason, "TUN mode is off; the local proxy carries the applications");
         if let Some(listen) = self.proxy_dns_on_bridge.take() {
             // The bridge answered the proxy's DNS; now the proxy answers it.
-            match crate::sys::local_dns::start(self.node.clone(), listen).await {
+            let started = match crate::sys::local_dns::start(self.node.clone(), listen).await {
                 Ok(dns) => {
-                    let started = dns.is_some();
                     self.proxy_dns = dns;
-                    if started {
-                        self.shared.now().local_proxy.dns = Some(placeholder_dns(listen));
-                    }
+                    self.proxy_dns.is_some()
                 }
                 Err(error) => {
-                    warn!(error = %error.message, "the local proxy's DNS could not be started")
+                    warn!(error = %error.message, "the local proxy's DNS could not be started");
+                    false
                 }
-            }
+            };
+            self.shared.now().local_proxy.dns = dns_after_bridge(listen, started);
         }
         if self.proxy.is_none() {
             let started = match self.start_proxy(SocketAddr::V4(DEFAULT_PROXY), None).await {
@@ -508,6 +507,12 @@ fn fallback_reason(error: &StartError) -> String {
     }
 }
 
+/// The proxy's DNS once the bridge that answered it is gone: the proxy's own
+/// answerer when it started, else nothing, never the bridge's mapped answers.
+fn dns_after_bridge(listen: SocketAddrV4, started: bool) -> Option<LocalDnsView> {
+    started.then(|| placeholder_dns(listen))
+}
+
 fn placeholder_dns(listen: SocketAddrV4) -> LocalDnsView {
     LocalDnsView {
         address: listen.to_string(),
@@ -587,6 +592,15 @@ mod tests {
             ..AccessView::default()
         };
         assert_eq!(running.fallback_line(), None);
+    }
+
+    #[test]
+    fn the_proxy_dns_is_not_shown_as_mapped_after_the_bridge_is_gone() {
+        let listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7378);
+        assert_eq!(dns_after_bridge(listen, false), None);
+        let started = dns_after_bridge(listen, true).expect("the proxy answers");
+        assert_eq!(started.answers, "placeholder");
+        assert_eq!(started.address, "127.0.0.1:7378");
     }
 
     #[test]
