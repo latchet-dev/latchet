@@ -19,7 +19,7 @@
 //! [crate::services::PROXY_HEADER_LIMIT] bytes and allocates nothing larger
 //! than the request, so it is safe to run on bytes any local process chose.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -124,6 +124,13 @@ impl LocalAccess {
         self.host.is_private(host)
     }
 
+    /// True for an address that leads back to this proxy's own listener, which
+    /// a direct connection must never dial: every such connection would take
+    /// another tunnel slot until none was left.
+    pub(crate) fn is_own_listener(&self, address: SocketAddr) -> bool {
+        address.port() == self.bound.port() && address.ip().is_loopback()
+    }
+
     pub(crate) fn parse_http(&self, head: &[u8]) -> Result<LocalRequest, ProxyReject> {
         parse_local_request(head, self.bound)
     }
@@ -223,7 +230,12 @@ pub fn host_header_allowed(value: &str, bound: SocketAddr) -> bool {
     if port.parse::<u16>() != Ok(bound.port()) {
         return false;
     }
-    name == "localhost" || name == "127.0.0.1" || name == bound.ip().to_string()
+    // An IPv6 address is written in brackets in a Host header.
+    let own = match bound.ip() {
+        IpAddr::V4(address) => address.to_string(),
+        IpAddr::V6(address) => format!("[{address}]"),
+    };
+    name == "localhost" || name == "127.0.0.1" || name == own
 }
 
 /// Parses the head of a request that reached the local proxy.
@@ -259,6 +271,14 @@ pub fn parse_local_request(head: &[u8], bound: SocketAddr) -> Result<LocalReques
         // Folded headers and lines without a name are how requests get
         // smuggled past a parser that reads them differently.
         if line[0] == b' ' || line[0] == b'\t' || headers.len() >= MAX_HEADER_LINES {
+            return Err(bad());
+        }
+        // A bare carriage return or another control character is read as a
+        // line end by some servers, which would let a header hide a second one.
+        if line
+            .iter()
+            .any(|byte| (*byte < 0x20 && *byte != b'\t') || *byte == 0x7f)
+        {
             return Err(bad());
         }
         let colon = line.iter().position(|byte| *byte == b':').ok_or_else(bad)?;
@@ -323,17 +343,30 @@ pub fn parse_local_request(head: &[u8], bound: SocketAddr) -> Result<LocalReques
         Some(_) => path.split('#').next().unwrap_or("/").to_owned(),
     };
 
-    let mut has_length = false;
+    let mut lengths = 0usize;
     let mut has_encoding = false;
-    let mut upgrade = false;
-    for (name, _) in &headers {
-        has_length |= name.eq_ignore_ascii_case(b"content-length");
+    let mut upgrade_header = false;
+    let mut connection_upgrade = false;
+    for (name, value) in &headers {
+        if name.eq_ignore_ascii_case(b"content-length") {
+            lengths += 1;
+        }
         has_encoding |= name.eq_ignore_ascii_case(b"transfer-encoding");
-        upgrade |= name.eq_ignore_ascii_case(b"upgrade");
+        upgrade_header |= name.eq_ignore_ascii_case(b"upgrade");
+        if name.eq_ignore_ascii_case(b"connection") {
+            connection_upgrade |= value
+                .split(|byte| *byte == b',')
+                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"));
+        }
     }
-    if has_length && has_encoding {
+    // Two lengths are how a request gets read as two by one party and as one
+    // by another.
+    if lengths > 1 || (lengths == 1 && has_encoding) {
         return Err(bad());
     }
+    // An upgrade is only an upgrade when the request says the connection is
+    // being upgraded; an `Upgrade` header alone must not keep it open.
+    let upgrade = upgrade_header && connection_upgrade;
 
     // The target is fixed by this first request, so the connection must not
     // carry a second one: a browser reuses its proxy connection for other
