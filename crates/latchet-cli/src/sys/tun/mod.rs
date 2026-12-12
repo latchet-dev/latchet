@@ -22,6 +22,32 @@ mod wintun;
 
 pub mod pin;
 
+/// Creates a device whose fixed identity may still be held by a device a
+/// killed run left behind: the first `AlreadyExists` is that leftover, and
+/// the system lets it go on the failed create, so one more try is made. A
+/// second `AlreadyExists` is reported as an ordinary failure, not as another
+/// running daemon, which the instance lock already ruled out.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn create_past_leftover<T>(
+    mut create: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    match create() {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            tracing::info!(%error, "a TUN adapter of an earlier run was still registered; creating it again");
+            create().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    std::io::Error::other(format!(
+                        "an adapter of an earlier run is still registered ({error})"
+                    ))
+                } else {
+                    error
+                }
+            })
+        }
+        other => other,
+    }
+}
+
 use std::path::PathBuf;
 
 /// The system directory (`System32`), where the system tools and the hosts
@@ -79,6 +105,42 @@ pub fn powershell() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_leftover_adapter_is_created_again_once() {
+        use std::io::{Error, ErrorKind};
+        let mut calls = 0;
+        let created = create_past_leftover(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(Error::from(ErrorKind::AlreadyExists))
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(created.expect("the second try works"), 2);
+
+        let mut calls = 0;
+        let failed = create_past_leftover::<()>(|| {
+            calls += 1;
+            Err(Error::from(ErrorKind::AlreadyExists))
+        })
+        .expect_err("still there");
+        assert_eq!(calls, 2);
+        assert_ne!(
+            failed.kind(),
+            ErrorKind::AlreadyExists,
+            "not reported as another running daemon"
+        );
+
+        let mut calls = 0;
+        let denied = create_past_leftover::<()>(|| {
+            calls += 1;
+            Err(Error::from(ErrorKind::PermissionDenied))
+        })
+        .expect_err("denied");
+        assert_eq!((calls, denied.kind()), (1, ErrorKind::PermissionDenied));
+    }
 
     #[test]
     fn system_tools_are_named_by_full_path_under_the_system_directory() {
