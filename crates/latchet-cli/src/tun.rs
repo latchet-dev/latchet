@@ -586,7 +586,9 @@ impl RoutePlan {
             if !self.is_selected(runner) {
                 let (program, args) = self.command_for(tool, false);
                 let _ = run_checked(runner, &program, &args);
-                return Err(io::Error::other(format!(
+                // AddrInUse marks a destination another table holds, so the
+                // caller can try another block instead of giving up.
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, format!(
                     "another routing table shadows {} and the rule that keeps it first could not be added: {error}",
                     self.cidr()
                 )));
@@ -1584,7 +1586,7 @@ impl TunBridge {
     pub async fn start(
         mut options: TunOptions,
         network: Arc<dyn PeerNetwork>,
-    ) -> Result<Self, ErrorObject> {
+    ) -> Result<Self, BridgeStartError> {
         let device = TunDevice::open(&TunConfig {
             name: options.device_name.clone(),
             address: options.block.self_addr(),
@@ -1778,6 +1780,41 @@ impl Drop for TunBridge {
     }
 }
 
+/// Why a TUN bridge did not start.
+#[derive(Debug)]
+pub enum BridgeStartError {
+    /// The route for the block could not be installed because another routing
+    /// table holds the block; another block may work.
+    BlockTaken(String),
+    /// Anything else.
+    Failed(ErrorObject),
+}
+
+impl std::fmt::Display for BridgeStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BridgeStartError::BlockTaken(reason) => f.write_str(reason),
+            BridgeStartError::Failed(error) => f.write_str(&error.message),
+        }
+    }
+}
+
+impl From<ErrorObject> for BridgeStartError {
+    fn from(error: ErrorObject) -> Self {
+        BridgeStartError::Failed(error)
+    }
+}
+
+/// The start error of a block route that could not be added.
+pub fn block_route_failure(error: io::Error) -> BridgeStartError {
+    if error.kind() == io::ErrorKind::AddrInUse {
+        return BridgeStartError::BlockTaken(error.to_string());
+    }
+    BridgeStartError::Failed(io_failure(format!(
+        "The local address route could not be added: {error}."
+    )))
+}
+
 /// Starts the bridge over an arbitrary packet interface.
 ///
 /// Tests use this with an in-memory pair; [TunBridge::start] passes the real
@@ -1788,7 +1825,7 @@ async fn start_with_io<IO: IpPacketIo + 'static>(
     options: TunOptions,
     network: Arc<dyn PeerNetwork>,
     runner: Arc<dyn CommandRunner>,
-) -> Result<TunBridge, ErrorObject> {
+) -> Result<TunBridge, BridgeStartError> {
     start_with_io_and_resolver(io, device_name, options, network, runner, None).await
 }
 
@@ -1799,14 +1836,10 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     network: Arc<dyn PeerNetwork>,
     runner: Arc<dyn CommandRunner>,
     resolver: Option<Resolver>,
-) -> Result<TunBridge, ErrorObject> {
+) -> Result<TunBridge, BridgeStartError> {
     let block = options.block;
     let route = RoutePlan::block(block, device_name.clone())?;
-    route.add(runner.as_ref()).map_err(|error| {
-        io_failure(format!(
-            "The local address route could not be added: {error}."
-        ))
-    })?;
+    route.add(runner.as_ref()).map_err(block_route_failure)?;
     let hosts = HostsBlock::new(options.hosts_path.clone()).with_instance(&options.instance);
     // Writing an empty block first removes a block left behind by a previous
     // run that did not shut down cleanly.
@@ -1835,7 +1868,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         Err(error) => {
             let _ = hosts.remove();
             let _ = route.remove(runner.as_ref());
-            return Err(stack_failure(error));
+            return Err(stack_failure(error).into());
         }
     };
     let (Some(responder), mapping) = (stack.responder(), stack.mapping()) else {
@@ -1843,7 +1876,8 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         let _ = route.remove(runner.as_ref());
         return Err(io_failure(String::from(
             "The TUN packet stack started without its DNS answerer.",
-        )));
+        ))
+        .into());
     };
     let files = Arc::new(Mutex::new(NameFiles::new(Some(hosts), resolv, block.dns())));
     // The mapped IPv6 names live outside the block; the host has to route them
@@ -4218,5 +4252,44 @@ options edns0
             }
         }
         let _ = std::fs::remove_dir_all(&test.dir);
+    }
+
+    /// A block route another table shadows, whose rule cannot be added, is a
+    /// taken block, so the caller can try the next one.
+    #[tokio::test]
+    async fn a_shadowed_block_route_is_reported_as_a_taken_block() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("hosts file");
+        let (io, _app) = packet_pair();
+        let (network, _dials, _targets, _udp) = fake_network();
+        let runner = Arc::new(NoRuleRunner {
+            selected: "100.127.0.0 dev tailscale0 table 52",
+            calls: Mutex::default(),
+        });
+        let mut options = TunOptions::new(test_block());
+        options.hosts_path = hosts_path;
+        let result = start_with_io(
+            io,
+            String::from("test0"),
+            options,
+            network,
+            runner as Arc<dyn CommandRunner>,
+        )
+        .await;
+        if crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
+            match result {
+                Err(BridgeStartError::BlockTaken(reason)) => {
+                    assert!(reason.contains("shadows"), "{reason}")
+                }
+                Err(other) => panic!("expected a taken block, got {other}"),
+                Ok(_) => panic!("a shadowed block route must not start"),
+            }
+        }
+        assert!(matches!(
+            block_route_failure(io::Error::other("no ip")),
+            BridgeStartError::Failed(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

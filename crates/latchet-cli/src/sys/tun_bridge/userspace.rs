@@ -23,11 +23,11 @@ use latchet_tun::{lock_responder, LocalBlock};
 
 use super::exit::ExitRules;
 use super::system::{block_target, block_target_in, peer_route_for, ping_for};
-use super::{Attachment, StartError, TunSettings};
+use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::tun::{
-    self, PeerFuture, PeerNetwork, PeerStream, SystemRunner, TunBridge, TunOptions, UdpPipes,
-    UDP_QUEUE,
+    self, BridgeStartError, PeerFuture, PeerNetwork, PeerStream, SystemRunner, TunBridge,
+    TunOptions, UdpPipes, UDP_QUEUE,
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
@@ -80,7 +80,7 @@ pub async fn start(
     node: Node,
     settings: TunSettings,
     given_up: &[latchet_tun::Blocked],
-) -> Result<Bridge, StartError> {
+) -> Result<Bridge, StartFailure> {
     let TunSettings {
         dns,
         control_host,
@@ -121,7 +121,17 @@ pub async fn start(
         block,
         names: OnceLock::new(),
     });
-    let bridge = TunBridge::start(options, Arc::clone(&network) as Arc<dyn PeerNetwork>).await?;
+    let bridge = match TunBridge::start(options, Arc::clone(&network) as Arc<dyn PeerNetwork>).await
+    {
+        Ok(bridge) => bridge,
+        Err(BridgeStartError::BlockTaken(reason)) => {
+            return Err(StartFailure::BlockTaken(latchet_tun::Blocked {
+                block,
+                reason,
+            }))
+        }
+        Err(BridgeStartError::Failed(error)) => return Err(error.into()),
+    };
     let ip6 = overlay6_cidr.is_some()
         && crate::sys::host_net::ipv6_disabled(Some(bridge.device_name())) != Some(true);
     let names = Arc::new(LocalNames::new(
@@ -195,6 +205,7 @@ pub async fn start(
     };
     // The route targets are routed before the bridge counts as started.
     attached.apply_map();
+    attached.guard.keep_block();
     let task = tokio::spawn(supervise(attached, shutdown_rx));
     Ok(Bridge {
         shutdown,
