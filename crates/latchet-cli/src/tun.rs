@@ -1339,6 +1339,23 @@ impl Resolver {
         }
     }
 
+    /// Where another program kept the network's domain for itself, so the
+    /// last write did not connect the answerer for it, when that happened.
+    ///
+    /// Only connections that step aside for another program's configuration
+    /// say so: the NRPT rules, the resolver files and the resolver file
+    /// block. The others are connected per link next to whatever else is
+    /// there. Reading it costs no command.
+    pub fn left_to_others(&self, domains: &Domains) -> Option<String> {
+        let conflicts = match self {
+            Resolver::Managed(block) => block.conflict().into_iter().collect(),
+            Resolver::Directory(files) => files.conflicts(domains),
+            Resolver::Nrpt(rules) => rules.conflicts(),
+            _ => Vec::new(),
+        };
+        conflicts.into_iter().next().map(|conflict| conflict.place)
+    }
+
     /// Restores the resolver configuration this process found.
     pub fn remove(&self) -> io::Result<()> {
         match self {

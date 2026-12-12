@@ -170,6 +170,10 @@ pub struct TunChecks {
     /// Whether IPv6 is disabled on this host, when the platform can report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6_disabled: Option<bool>,
+    /// Why the DNS answerer is not connected to the system resolver although
+    /// the host has a way to connect it, and what names the peers instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_unused: Option<String>,
 }
 
 /// The checks one bridge keeps current for status and doctor.
