@@ -66,6 +66,8 @@ pub struct TunGuard {
     active: Mutex<Vec<Ipv4Addr>>,
     /// The block given up for this one when this start had to move.
     moved: Option<BlockMove>,
+    /// Whether the block and the seed may be written to the preferences.
+    keepable: bool,
     /// Set once, with the reason, when something took the block while the
     /// bridge runs; the owner of the bridge then moves to another block.
     lost: watch::Sender<Option<String>>,
@@ -106,14 +108,19 @@ struct Chosen {
     block: LocalBlock,
     seed: [u8; 16],
     moved: Option<BlockMove>,
+    /// False when the preferences could not be read: the seed is a new one
+    /// and the file is not written over.
+    keepable: bool,
 }
 
-/// Chooses the block against `host` and keeps it, with the address seed, in
-/// the node preferences at `location`.
+/// Chooses the block against `host` and reads the address seed from the node
+/// preferences at `location`.
 ///
-/// When no block is left nothing is written: the preferences, `tun` among
-/// them, stay as they were, so the next start tries TUN mode again.
-fn choose_and_keep(
+/// Nothing is written here: the block is kept only once the bridge runs on it
+/// ([keep_chosen]), so a start that fails later, for lack of permission or
+/// because the block's route cannot go in, leaves the preferences, `tun`
+/// among them, as they were.
+fn choose_block(
     location: Option<&StateLocation>,
     host: &latchet_tun::HostFacts,
     given_up: &[Blocked],
@@ -154,19 +161,24 @@ fn choose_and_keep(
     if let Some(moved) = &moved {
         info!("{}", moved.text());
     }
-    let kept = latchet_core::state::keep_local_block(
-        location.unwrap_or(&StateLocation::Memory),
-        block.network(),
-    )
-    .map_err(StartError::Failed)?;
-    if let Some(error) = kept.not_kept {
-        warn!(error = %error.message, "the chosen local address block could not be saved; it may change after a restart");
+    let read = latchet_core::state::local_addr_seed(location.unwrap_or(&StateLocation::Memory))
+        .map_err(StartError::Failed)?;
+    if let Some(error) = &read.not_kept {
+        warn!(error = %error.message, "the chosen local address block cannot be saved; it may change after a restart");
     }
     Ok(Chosen {
         block,
-        seed: kept.seed,
+        seed: read.seed,
         moved,
+        keepable: read.not_kept.is_none(),
     })
+}
+
+/// Keeps the chosen block and the seed in the node preferences at `location`.
+fn keep_chosen(location: &StateLocation, block: LocalBlock, seed: [u8; 16]) {
+    if let Some(error) = latchet_core::state::save_local_block(location, block.network(), seed) {
+        warn!(error = %error.message, "the chosen local address block could not be saved; it may change after a restart");
+    }
 }
 
 /// The candidates still open: every one this run did not give up.
@@ -219,7 +231,12 @@ impl TunGuard {
             .as_ref()
             .map(|facts| block_facts(facts, "", &relays, &targets))
             .unwrap_or_default();
-        let Chosen { block, seed, moved } = choose_and_keep(location.as_ref(), &host, given_up)?;
+        let Chosen {
+            block,
+            seed,
+            moved,
+            keepable,
+        } = choose_block(location.as_ref(), &host, given_up)?;
         let checks = TunChecks {
             checked: facts.is_some(),
             ipv6_disabled: host_net::ipv6_disabled(None),
@@ -239,6 +256,7 @@ impl TunGuard {
             seed,
             active: Mutex::new(Vec::new()),
             moved,
+            keepable,
             lost,
             lost6,
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
@@ -257,6 +275,14 @@ impl TunGuard {
     fn checks6(&self) -> bool {
         self.ipv6_on.load(std::sync::atomic::Ordering::Acquire)
             && !self.ipv6_off.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Keeps the block and the address seed in the node preferences. Called
+    /// once the bridge runs on the block, so the next start begins there.
+    pub fn keep_block(&self) {
+        if self.keepable {
+            keep_chosen(&self.state_location(), self.block, self.seed);
+        }
     }
 
     /// The block given up for this one when this start had to move.
@@ -777,6 +803,7 @@ mod tests {
             seed: [0; 16],
             active: Mutex::new(Vec::new()),
             moved: None,
+            keepable: false,
             lost,
             lost6,
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
@@ -930,12 +957,12 @@ mod tests {
             from: all[0],
             to: all[1],
             reason: String::from(
-                "interface eth1 has a route to 100.127.64.0/18 that overlaps 100.127.0.0/16",
+                "interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16",
             ),
         };
         assert_eq!(
             moved.text(),
-            "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because interface eth1 has a route to 100.127.64.0/18 that overlaps 100.127.0.0/16."
+            "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16."
         );
     }
 
@@ -960,17 +987,43 @@ mod tests {
         preferences.local_addr_seed = Some([5; 16]);
         latchet_core::state::save_preferences(&location, &preferences).expect("save");
         let gone = [given_up(0)];
-        let chosen = choose_and_keep(Some(&location), &latchet_tun::HostFacts::default(), &gone)
+        let chosen = choose_block(Some(&location), &latchet_tun::HostFacts::default(), &gone)
             .unwrap_or_else(|_| panic!("a block is left"));
         assert_eq!(chosen.block, all[1]);
         assert_eq!(chosen.seed, [5; 16]);
+        assert!(chosen.keepable);
         assert_eq!(
             chosen.moved.map(|moved| (moved.from, moved.reason)),
             Some((all[0], String::from("reason 0")))
         );
+        // Choosing alone writes nothing: a start that fails after this must
+        // leave the block of the last run that worked.
+        assert_eq!(
+            latchet_core::state::load_preferences(&location)
+                .expect("load")
+                .local_block,
+            Some(all[0].network())
+        );
+        keep_chosen(&location, chosen.block, chosen.seed);
         let after = latchet_core::state::load_preferences(&location).expect("load");
         assert_eq!(after.local_block, Some(all[1].network()));
         assert!(after.tun);
+        std::fs::remove_dir_all(&directory).expect("remove the state directory");
+    }
+
+    #[test]
+    fn a_first_start_writes_no_block_before_the_bridge_runs() {
+        let all = candidates();
+        let directory = temp_state("unkept");
+        let location = StateLocation::directory(directory.clone());
+        let chosen = choose_block(Some(&location), &latchet_tun::HostFacts::default(), &[])
+            .unwrap_or_else(|_| panic!("a block is free"));
+        assert_eq!(chosen.block, all[0]);
+        assert!(!directory.join("node-config.json").exists());
+        keep_chosen(&location, chosen.block, chosen.seed);
+        let kept = latchet_core::state::load_preferences(&location).expect("load");
+        assert_eq!(kept.local_block, Some(all[0].network()));
+        assert_eq!(kept.local_addr_seed, Some(chosen.seed));
         std::fs::remove_dir_all(&directory).expect("remove the state directory");
     }
 
@@ -989,7 +1042,7 @@ mod tests {
         let file = directory.join("node-config.json");
         let before = std::fs::read(&file).expect("read");
         let gone: Vec<Blocked> = (0..all.len()).map(given_up).collect();
-        let result = choose_and_keep(Some(&location), &latchet_tun::HostFacts::default(), &gone);
+        let result = choose_block(Some(&location), &latchet_tun::HostFacts::default(), &gone);
         match result {
             Err(StartError::NoFreeBlock(blocked)) => assert_eq!(blocked.len(), all.len()),
             _ => panic!("no block may be left"),

@@ -40,6 +40,14 @@ pub const RESOLVER_FILE: bool = false;
 pub const PERMISSION_HINT: &str =
     "Run the command from a PowerShell opened as Administrator, or start the daemon without --tun.";
 
+/// How to get TUN mode back after the daemon fell back for lack of permission.
+pub const FALLBACK_PERMISSION_HINT: &str =
+    "Start the daemon from a PowerShell opened as Administrator.";
+
+/// How to get TUN mode back after the device failed without a hint of its own.
+pub const FALLBACK_DEVICE_HINT: &str =
+    "Run the installer again with -Tun. It puts a checked wintun.dll next to latchet.exe.";
+
 /// The adapter keeps one GUID, so Windows sees the same network every time
 /// instead of adding a new network profile at each start.
 const ADAPTER_GUID: GUID = GUID {
@@ -59,6 +67,16 @@ const RING_CAPACITY: u32 = 0x10_0000;
 
 /// Packets queued between the reader thread and the packet loop.
 const READ_QUEUE: usize = 256;
+
+/// Creates `path` for writing, and fails when anything is already there, a
+/// link included. The new file inherits the directory's access list, which is
+/// what the system's own hosts file has.
+pub fn create_world_readable(path: &std::path::Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
 
 /// The hosts file whose managed block names the peers.
 pub fn default_hosts_path() -> PathBuf {
@@ -94,6 +112,13 @@ pub fn open_failure(error: &io::Error) -> ErrorObject {
     .with_hint("Check that no other program holds a network adapter named latchet0, then start the daemon again.")
 }
 
+/// Whether the adapter `name` still exists, when this system can tell. A
+/// removed or disabled Wintun adapter ends the reader thread, which ends the
+/// packet loop by itself.
+pub fn device_present(_name: &str) -> Option<bool> {
+    None
+}
+
 /// How to create the TUN device.
 #[derive(Debug, Clone)]
 pub struct TunConfig {
@@ -121,8 +146,12 @@ impl TunConfig {
 pub struct TunDevice {
     packets: mpsc::Receiver<Vec<u8>>,
     reader: Option<std::thread::JoinHandle<()>>,
-    // Dropped last: the reader must be gone before the session ends.
+    // Dropped after the reader: the reader must be gone before the session
+    // ends.
     device: Arc<wintun::Device>,
+    // Dropped last: another daemon may create the adapter only once this one
+    // has closed it.
+    _lock: wintun::InstanceLock,
 }
 
 impl TunDevice {
@@ -132,16 +161,21 @@ impl TunDevice {
     /// `NotFound`, a refused adapter as `PermissionDenied`.
     pub fn open(config: &TunConfig) -> io::Result<Self> {
         // Another TUN daemon owns the adapter and its resolver rule; cleaning
-        // up here would take its name resolution away.
-        wintun::lock_instance()?;
+        // up here would take its name resolution away. A failure below drops
+        // the lock again.
+        let lock = wintun::lock_instance()?;
         // A run that was killed leaves its resolver rule behind (the adapter,
         // its routes and its suffix went with the process). Remove it before
         // anything else, so a start that fails below still cleans up.
         if let Err(error) = crate::sys::nrpt::remove_stale(&SystemRunner, &super::powershell()) {
             warn!(%error, "a resolver rule of an earlier run could not be removed");
         }
-        let device =
-            wintun::Device::create(&config.name, TUNNEL_TYPE, &ADAPTER_GUID, RING_CAPACITY)?;
+        // With the lock held no other daemon has the adapter: one that still
+        // exists was left by a run that was killed. Windows keeps it until it
+        // is asked for again, and the failed create removes it.
+        let device = super::create_past_leftover(|| {
+            wintun::Device::create(&config.name, TUNNEL_TYPE, &ADAPTER_GUID, RING_CAPACITY)
+        })?;
         info!(
             adapter = %device.alias(),
             index = device.index(),
@@ -159,6 +193,7 @@ impl TunDevice {
             packets,
             reader: Some(reader),
             device,
+            _lock: lock,
         })
     }
 

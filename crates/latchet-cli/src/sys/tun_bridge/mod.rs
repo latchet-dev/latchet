@@ -75,6 +75,15 @@ impl Bridge {
         self.attachment().guard.lost()
     }
 
+    /// Becomes `true` when the bridge stopped by itself, for instance because
+    /// the device was removed, and has cleaned up.
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        match self {
+            Bridge::Userspace(bridge) => bridge.ended(),
+            Bridge::System(bridge) => bridge.ended(),
+        }
+    }
+
     /// The peer names and their local addresses.
     pub fn names(&self) -> Arc<LocalNames> {
         Arc::clone(&self.attachment().names)
@@ -186,6 +195,56 @@ impl From<ErrorObject> for StartError {
     }
 }
 
+/// Why one start on one block did not run.
+enum StartFailure {
+    /// The block turned out to be taken only when its route went in; the
+    /// next free block may work.
+    BlockTaken(Blocked),
+    /// Anything else, which another block would not change.
+    Failed(StartError),
+}
+
+impl From<StartError> for StartFailure {
+    fn from(error: StartError) -> Self {
+        StartFailure::Failed(error)
+    }
+}
+
+impl From<ErrorObject> for StartFailure {
+    fn from(error: ErrorObject) -> Self {
+        StartFailure::Failed(StartError::Failed(error))
+    }
+}
+
+/// Starts on the first block that works: a block whose route turns out to be
+/// taken is given up for this start, and the next free one is tried. Ends,
+/// at the latest, when every candidate is given up and the choice fails.
+async fn first_block_that_starts<T, F, Started>(
+    given_up: &[Blocked],
+    mut attempt: F,
+) -> Result<T, StartError>
+where
+    F: FnMut(Vec<Blocked>) -> Started,
+    Started: std::future::Future<Output = Result<T, StartFailure>>,
+{
+    let mut given_up = given_up.to_vec();
+    loop {
+        match attempt(given_up.clone()).await {
+            Ok(started) => return Ok(started),
+            Err(StartFailure::Failed(error)) => return Err(error),
+            Err(StartFailure::BlockTaken(blocked)) => {
+                tracing::warn!(block = %blocked.block, reason = %blocked.reason, "a local address block is in use on this host");
+                if given_up.iter().any(|gone| gone.block == blocked.block) {
+                    // The choice never returns a block given up; this only
+                    // guards the loop.
+                    return Err(StartError::NoFreeBlock(given_up));
+                }
+                given_up.push(blocked);
+            }
+        }
+    }
+}
+
 impl From<StartError> for ErrorObject {
     fn from(error: StartError) -> Self {
         match error {
@@ -220,15 +279,51 @@ pub async fn start(
     settings: &TunSettings,
     given_up: &[Blocked],
 ) -> Result<Bridge, StartError> {
-    let settings = settings.clone();
-    if settings.system_stack && system_stack_available() {
-        system::start_system(node, settings, given_up)
-            .await
-            .map(|bridge| Bridge::System(Box::new(bridge)))
-    } else {
-        userspace::start(node, settings, given_up)
-            .await
-            .map(|bridge| Bridge::Userspace(Box::new(bridge)))
+    first_block_that_starts(given_up, |given_up| {
+        let node = node.clone();
+        let settings = settings.clone();
+        async move {
+            if settings.system_stack && system_stack_available() {
+                system::start_system(node, settings, &given_up)
+                    .await
+                    .map(|bridge| Bridge::System(Box::new(bridge)))
+            } else {
+                userspace::start(node, settings, &given_up)
+                    .await
+                    .map(|bridge| Bridge::Userspace(Box::new(bridge)))
+            }
+        }
+    })
+    .await
+}
+
+/// How often a bridge checks that its device still exists.
+const DEVICE_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Returns once the device `name` is gone from the host; never where the
+/// system cannot tell, and the device's own end of file ends the bridge.
+async fn device_removed(name: String) {
+    if crate::sys::tun::device_present(&name).is_none() {
+        return std::future::pending().await;
+    }
+    loop {
+        tokio::time::sleep(DEVICE_CHECK).await;
+        if crate::sys::tun::device_present(&name) == Some(false) {
+            tracing::warn!(device = %name, "the TUN device was removed while the bridge ran");
+            return;
+        }
+    }
+}
+
+/// Waits until `ended` is true or its sender is gone.
+pub async fn wait_ended(mut ended: watch::Receiver<bool>) {
+    loop {
+        if *ended.borrow_and_update() {
+            return;
+        }
+        if ended.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -409,5 +504,76 @@ mod tests {
         for listener in listeners {
             listener.abort();
         }
+    }
+
+    fn taken(block: LocalBlock) -> Blocked {
+        Blocked {
+            block,
+            reason: format!("a table shadows {block}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_whose_route_is_taken_is_skipped_for_the_next() {
+        let all = LocalBlock::candidates();
+        let mut tried = Vec::new();
+        let started = first_block_that_starts(&[], |given_up| {
+            // What the choice does: the first candidate not given up.
+            let block = all
+                .iter()
+                .copied()
+                .find(|block| given_up.iter().all(|gone| gone.block != *block));
+            tried.push(block);
+            let first = all[0];
+            async move {
+                match block {
+                    Some(block) if block == first => Err(StartFailure::BlockTaken(taken(block))),
+                    Some(block) => Ok((block, given_up)),
+                    None => Err(StartError::NoFreeBlock(given_up).into()),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the second block starts"));
+        assert_eq!(started.0, all[1]);
+        assert_eq!(started.1, vec![taken(all[0])]);
+        assert_eq!(tried, vec![Some(all[0]), Some(all[1])]);
+    }
+
+    #[tokio::test]
+    async fn every_block_taken_ends_without_a_free_block() {
+        let all = LocalBlock::candidates();
+        let mut attempts = 0;
+        let result: Result<(), StartError> = first_block_that_starts(&[], |given_up| {
+            attempts += 1;
+            let block = all
+                .iter()
+                .copied()
+                .find(|block| given_up.iter().all(|gone| gone.block != *block));
+            async move {
+                match block {
+                    Some(block) => Err(StartFailure::BlockTaken(taken(block))),
+                    None => Err(StartError::NoFreeBlock(given_up).into()),
+                }
+            }
+        })
+        .await;
+        match result {
+            Err(StartError::NoFreeBlock(blocked)) => assert_eq!(blocked.len(), all.len()),
+            _ => panic!("no block may be left"),
+        }
+        assert_eq!(attempts, all.len() + 1);
+    }
+
+    #[tokio::test]
+    async fn any_other_failure_is_not_tried_on_another_block() {
+        let mut attempts = 0;
+        let result: Result<(), StartError> = first_block_that_starts(&[], |_| {
+            attempts += 1;
+            async { Err(ErrorObject::new(ErrorCode::PermissionDenied, "no permission").into()) }
+        })
+        .await;
+        assert!(matches!(result, Err(StartError::Failed(_))));
+        assert_eq!(attempts, 1);
     }
 }

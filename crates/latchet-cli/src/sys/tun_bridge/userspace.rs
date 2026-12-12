@@ -23,11 +23,11 @@ use latchet_tun::{lock_responder, LocalBlock};
 
 use super::exit::ExitRules;
 use super::system::{block_target, block_target_in, peer_route_for, ping_for};
-use super::{Attachment, StartError, TunSettings};
+use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::tun::{
-    self, PeerFuture, PeerNetwork, PeerStream, SystemRunner, TunBridge, TunOptions, UdpPipes,
-    UDP_QUEUE,
+    self, BridgeStartError, PeerFuture, PeerNetwork, PeerStream, SystemRunner, TunBridge,
+    TunOptions, UdpPipes, UDP_QUEUE,
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
@@ -37,6 +37,7 @@ use crate::tun_names::{lock_files, LocalNames, NameSync};
 pub struct Bridge {
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
+    ended: watch::Receiver<bool>,
     view: TunView,
     checks: SharedChecks,
     attachment: Attachment,
@@ -57,7 +58,13 @@ impl Bridge {
         &self.attachment
     }
 
-    /// Stops the bridge and waits until the route and hosts block are gone.
+    /// Becomes `true` when the bridge stopped and cleaned up.
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        self.ended.clone()
+    }
+
+    /// Stops the bridge and waits until the route and hosts block are gone
+    /// and the device is closed.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
         if let Some(task) = self.task.take() {
@@ -79,7 +86,7 @@ pub async fn start(
     node: Node,
     settings: TunSettings,
     given_up: &[latchet_tun::Blocked],
-) -> Result<Bridge, StartError> {
+) -> Result<Bridge, StartFailure> {
     let TunSettings {
         dns,
         control_host,
@@ -120,7 +127,17 @@ pub async fn start(
         block,
         names: OnceLock::new(),
     });
-    let bridge = TunBridge::start(options, Arc::clone(&network) as Arc<dyn PeerNetwork>).await?;
+    let bridge = match TunBridge::start(options, Arc::clone(&network) as Arc<dyn PeerNetwork>).await
+    {
+        Ok(bridge) => bridge,
+        Err(BridgeStartError::BlockTaken(reason)) => {
+            return Err(StartFailure::BlockTaken(latchet_tun::Blocked {
+                block,
+                reason,
+            }))
+        }
+        Err(BridgeStartError::Failed(error)) => return Err(error.into()),
+    };
     // The bridge drops IPv6 when the device refuses the address; the names
     // and the leak check follow what the device really carries.
     let ip6 = bridge.has_ipv6()
@@ -152,7 +169,7 @@ pub async fn start(
         match super::serve_dns_on(&dns, &responder).await {
             Ok(listeners) => listeners,
             Err(error) => {
-                let _ = bridge.shutdown();
+                let _ = bridge.shutdown().await;
                 return Err(error.into());
             }
         }
@@ -182,6 +199,7 @@ pub async fn start(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let (shutdown, shutdown_rx) = watch::channel(false);
+    let (ended_tx, ended) = watch::channel(false);
     let exit = exit_mark.map(|mark| ExitRules::new(bridge.device_name(), mark, &SystemRunner));
     let name_sync = NameSync::start(files, initial);
     let attachment = Attachment::new(&guard, &names);
@@ -197,10 +215,15 @@ pub async fn start(
     };
     // The route targets are routed before the bridge counts as started.
     attached.apply_map();
-    let task = tokio::spawn(supervise(attached, shutdown_rx));
+    attached.guard.keep_block();
+    let task = tokio::spawn(async move {
+        supervise(attached, shutdown_rx).await;
+        ended_tx.send_replace(true);
+    });
     Ok(Bridge {
         shutdown,
         task: Some(task),
+        ended,
         view,
         checks,
         attachment,
@@ -266,9 +289,12 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     attached.apply_exit();
     let mut events = attached.node.events();
     let mut lost6 = attached.guard.lost6();
+    let removed = super::device_removed(attached.bridge.device_name().to_owned());
+    tokio::pin!(removed);
     loop {
         tokio::select! {
             _ = attached.bridge.closed() => break,
+            () = &mut removed => break,
             changed = lost6.changed() => {
                 if changed.is_ok() {
                     let reason = lost6.borrow_and_update().clone();
@@ -305,7 +331,9 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     if let Some(exit) = attached.exit.as_mut() {
         exit.set(false, &[], &SystemRunner);
     }
-    let _ = attached.bridge.shutdown();
+    if let Err(error) = attached.bridge.shutdown().await {
+        warn!(error = %error.message, "TUN mode cleanup failed");
+    }
 }
 
 /// Answers flows with ordinary peer sessions.

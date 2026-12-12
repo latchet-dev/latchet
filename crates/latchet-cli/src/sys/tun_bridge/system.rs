@@ -38,7 +38,7 @@ use latchet_tun::{
 };
 
 use super::exit::ExitRules;
-use super::{Attachment, StartError, TunSettings};
+use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::sys::tun::{TunConfig, TunDevice};
 use crate::tun::{
@@ -57,6 +57,7 @@ const IDLE_TICK_MS: u64 = 250;
 pub struct SystemBridge {
     shutdown: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
+    ended: watch::Receiver<bool>,
     view: TunView,
     checks: SharedChecks,
     attachment: Attachment,
@@ -75,6 +76,11 @@ impl SystemBridge {
 
     pub(super) fn attachment(&self) -> &Attachment {
         &self.attachment
+    }
+
+    /// Becomes `true` when the packet loop stopped and cleaned up.
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        self.ended.clone()
     }
 
     /// Stops the bridge, waits for the packet loop and lets it clean up.
@@ -145,7 +151,7 @@ pub async fn start_system(
     node: Node,
     tun_settings: TunSettings,
     given_up: &[latchet_tun::Blocked],
-) -> Result<SystemBridge, StartError> {
+) -> Result<SystemBridge, StartFailure> {
     let TunSettings {
         dns: settings,
         control_host,
@@ -200,9 +206,15 @@ pub async fn start_system(
     // mapped names, the identities the kernel replies to, the relay hops and the
     // answerer. Nothing outside it is taken over.
     let block_route = RoutePlan::block(block, device_name.clone())?;
-    block_route
-        .add(runner.as_ref())
-        .map_err(|error| route_error("install the local address route", error))?;
+    if let Err(error) = block_route.add(runner.as_ref()) {
+        if error.kind() == io::ErrorKind::AddrInUse {
+            return Err(StartFailure::BlockTaken(latchet_tun::Blocked {
+                block,
+                reason: error.to_string(),
+            }));
+        }
+        return Err(route_error("install the local address route", error).into());
+    }
     routes.push(block_route);
     let map = node.netmap();
     let mut address_v6 = None;
@@ -391,11 +403,17 @@ pub async fn start_system(
     };
     // The route targets are routed before the bridge counts as started.
     apply_map(&node, &responder, &mut resources);
+    resources.guard.keep_block();
     let (shutdown, shutdown_rx) = watch::channel(false);
-    let task = tokio::spawn(run(node, device, engine, responder, resources, shutdown_rx));
+    let (ended_tx, ended) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        run(node, device, engine, responder, resources, shutdown_rx).await;
+        ended_tx.send_replace(true);
+    });
     Ok(SystemBridge {
         shutdown,
         task: Mutex::new(Some(task)),
+        ended,
         view,
         checks,
         attachment,
@@ -421,6 +439,8 @@ async fn run(
     let mut events = node.events();
     let mut lost6 = resources.guard.lost6();
     let mut buffer = vec![0u8; engine.mtu() + 4];
+    let removed = super::device_removed(resources.device.clone());
+    tokio::pin!(removed);
     loop {
         let tick = if engine.has_pending_work() {
             POLL_TICK_MS
@@ -428,6 +448,7 @@ async fn run(
             IDLE_TICK_MS
         };
         tokio::select! {
+            () = &mut removed => break,
             read = reader.read(&mut buffer) => match read {
                 Ok(0) => break,
                 Ok(count) => {

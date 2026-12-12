@@ -6,8 +6,10 @@
 //! is rebuilt on the next free block; the blocks given up are not chosen again
 //! until the daemon restarts, so it moves at most three times. When no block is
 //! left, or the device cannot be created at all, the bridge stays off and the
-//! local proxy carries the applications instead, on loopback only. The `tun`
-//! preference is never changed here: the next start tries TUN mode again.
+//! local proxy carries the applications instead, on loopback only. A device
+//! that goes away while the bridge runs, removed by hand or by a driver, ends
+//! TUN mode the same way. The `tun` preference is never changed here: the next
+//! start tries TUN mode again.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
@@ -19,7 +21,7 @@ use tracing::{info, warn};
 
 use latchet_core::local_proxy::LocalProxy;
 use latchet_core::node::Node;
-use latchet_proto::errors::ErrorObject;
+use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_tun::Blocked;
 
 use super::view::{AccessView, EventView, LocalDnsView, LocalProxyView, TunView};
@@ -163,6 +165,7 @@ pub async fn start(
     };
     let mut failed = None;
     if let Some(settings) = runner.tun.clone() {
+        remove_stale_names(&crate::sys::tun::default_hosts_path(), &settings);
         match tun_bridge::start(node.clone(), &settings, &[]).await {
             Ok(bridge) => {
                 let moved = bridge.moved();
@@ -195,8 +198,10 @@ impl Runner {
     async fn run(mut self, mut stop: watch::Receiver<bool>) {
         loop {
             let lost = self.bridge.as_ref().map(Bridge::lost);
+            let ended = self.bridge.as_ref().map(Bridge::ended);
             tokio::select! {
                 reason = block_lost(lost) => self.move_block(reason).await,
+                () = bridge_ended(ended) => self.device_lost().await,
                 changed = stop.changed() => {
                     if changed.is_err() || *stop.borrow() {
                         break;
@@ -212,6 +217,9 @@ impl Runner {
         self.proxy_dns = None;
         if let Some(bridge) = self.bridge.take() {
             bridge.shutdown().await;
+        }
+        if let Some(settings) = &self.tun {
+            remove_stale_names(&crate::sys::tun::default_hosts_path(), settings);
         }
     }
 
@@ -280,13 +288,10 @@ impl Runner {
         });
     }
 
-    /// Something took the block the bridge runs on: the bridge is rebuilt on
-    /// the next free block, or TUN mode falls back to the local proxy.
-    async fn move_block(&mut self, reason: String) {
-        let Some(bridge) = self.bridge.take() else {
-            return;
-        };
-        let from = bridge.block();
+    /// Takes the bridge out of status and stops it.
+    async fn detach(&mut self) -> Option<latchet_tun::LocalBlock> {
+        let bridge = self.bridge.take()?;
+        let block = bridge.block();
         {
             let mut now = self.shared.now();
             now.tun = None;
@@ -294,6 +299,31 @@ impl Runner {
             now.names = None;
         }
         bridge.shutdown().await;
+        Some(block)
+    }
+
+    /// The bridge stopped by itself, because its device went away: the local
+    /// proxy carries the applications. The device is not created again in
+    /// this run; whoever removed it meant it to be gone.
+    async fn device_lost(&mut self) {
+        if self.detach().await.is_none() {
+            return;
+        }
+        let error = ErrorObject::new(
+            ErrorCode::IoError,
+            "The TUN device went away while the daemon ran.",
+        )
+        .with_hint("Restart the daemon to use TUN mode again.");
+        self.fall_back(&StartError::Failed(error)).await;
+        self.refresh_mode();
+    }
+
+    /// Something took the block the bridge runs on: the bridge is rebuilt on
+    /// the next free block, or TUN mode falls back to the local proxy.
+    async fn move_block(&mut self, reason: String) {
+        let Some(from) = self.detach().await else {
+            return;
+        };
         self.given_up.push(Blocked {
             block: from,
             reason,
@@ -325,25 +355,21 @@ impl Runner {
                 .collect(),
             StartError::Failed(_) => Vec::new(),
         };
-        let hint = match error {
-            StartError::Failed(error) => Some(error.hint.clone()).filter(|hint| !hint.is_empty()),
-            StartError::NoFreeBlock(_) => None,
-        };
+        let hint = Some(fallback_hint(error, &blocked));
         warn!(reason_code = fallback.code(), %reason, "TUN mode is off; the local proxy carries the applications");
         if let Some(listen) = self.proxy_dns_on_bridge.take() {
             // The bridge answered the proxy's DNS; now the proxy answers it.
-            match crate::sys::local_dns::start(self.node.clone(), listen).await {
+            let started = match crate::sys::local_dns::start(self.node.clone(), listen).await {
                 Ok(dns) => {
-                    let started = dns.is_some();
                     self.proxy_dns = dns;
-                    if started {
-                        self.shared.now().local_proxy.dns = Some(placeholder_dns(listen));
-                    }
+                    self.proxy_dns.is_some()
                 }
                 Err(error) => {
-                    warn!(error = %error.message, "the local proxy's DNS could not be started")
+                    warn!(error = %error.message, "the local proxy's DNS could not be started");
+                    false
                 }
-            }
+            };
+            self.shared.now().local_proxy.dns = dns_after_bridge(listen, started);
         }
         if self.proxy.is_none() {
             let started = match self.start_proxy(SocketAddr::V4(DEFAULT_PROXY), None).await {
@@ -424,6 +450,34 @@ impl Runner {
     }
 }
 
+/// Removes the hosts block of this node that a run killed before it could
+/// clean up left behind. A bridge that starts rewrites the block anyway; this
+/// covers a start that falls back to the local proxy, and the stop after it,
+/// so the names stop pointing at addresses nothing answers.
+///
+/// A node without a state directory shares its tag with every other such
+/// node, one of which may be running, so its block is left alone.
+fn remove_stale_names(hosts: &std::path::Path, settings: &TunSettings) {
+    let Some(directory) = &settings.state_dir else {
+        return;
+    };
+    let tag = crate::tun::instance_tag(&latchet_core::state::StateLocation::directory(
+        directory.clone(),
+    ));
+    match crate::tun::HostsBlock::new(hosts.to_path_buf())
+        .with_instance(&tag)
+        .remove()
+    {
+        Ok(true) => {
+            info!(hosts = %hosts.display(), "removed the host names an earlier run left behind")
+        }
+        Ok(false) => {}
+        Err(error) => {
+            warn!(hosts = %hosts.display(), %error, "the host names an earlier run left behind could not be removed")
+        }
+    }
+}
+
 /// A port of `ip` that is free for TCP and UDP now. The proxy takes it a
 /// moment later; another program that grabs it in between makes the start
 /// fail like any taken port.
@@ -463,6 +517,14 @@ fn move_made(given_up: &[Blocked], to: latchet_tun::LocalBlock) -> Option<BlockM
     })
 }
 
+/// Waits until the bridge stopped by itself; never returns without a bridge.
+async fn bridge_ended(ended: Option<watch::Receiver<bool>>) {
+    match ended {
+        Some(ended) => tun_bridge::wait_ended(ended).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Waits until the bridge's block is taken; never returns without a bridge.
 async fn block_lost(lost: Option<watch::Receiver<Option<String>>>) -> String {
     let Some(mut lost) = lost else {
@@ -492,6 +554,30 @@ fn fallback_reason(error: &StartError) -> String {
     }
 }
 
+/// What the user can do about TUN mode being off, for this system; status
+/// and doctor show the same. The local proxy already carries the
+/// applications, so the hint is about getting TUN mode back, never about
+/// starting without it.
+fn fallback_hint(error: &StartError, blocked: &[String]) -> String {
+    match error.fallback() {
+        Fallback::NoPermission => String::from(crate::sys::tun::FALLBACK_PERMISSION_HINT),
+        Fallback::NoFreeBlock => format!(
+            "Stop the program that takes one of these blocks, or remove its route or interface: {}.",
+            blocked.join("; ")
+        ),
+        Fallback::DeviceFailed => match error {
+            StartError::Failed(error) if !error.hint.is_empty() => error.hint.clone(),
+            _ => String::from(crate::sys::tun::FALLBACK_DEVICE_HINT),
+        },
+    }
+}
+
+/// The proxy's DNS once the bridge that answered it is gone: the proxy's own
+/// answerer when it started, else nothing, never the bridge's mapped answers.
+fn dns_after_bridge(listen: SocketAddrV4, started: bool) -> Option<LocalDnsView> {
+    started.then(|| placeholder_dns(listen))
+}
+
 fn placeholder_dns(listen: SocketAddrV4) -> LocalDnsView {
     LocalDnsView {
         address: listen.to_string(),
@@ -503,7 +589,6 @@ fn placeholder_dns(listen: SocketAddrV4) -> LocalDnsView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use latchet_proto::errors::ErrorCode;
 
     /// A proxy asked for on any port gets one port for TCP and UDP alike.
     #[test]
@@ -617,6 +702,104 @@ mod tests {
             ..AccessView::default()
         };
         assert_eq!(running.fallback_line(), None);
+    }
+
+    #[test]
+    fn the_proxy_dns_is_not_shown_as_mapped_after_the_bridge_is_gone() {
+        let listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7378);
+        assert_eq!(dns_after_bridge(listen, false), None);
+        let started = dns_after_bridge(listen, true).expect("the proxy answers");
+        assert_eq!(started.answers, "placeholder");
+        assert_eq!(started.address, "127.0.0.1:7378");
+    }
+
+    #[test]
+    fn a_lost_device_is_a_device_failure() {
+        let error = StartError::Failed(ErrorObject::new(
+            ErrorCode::IoError,
+            "The TUN device went away while the daemon ran.",
+        ));
+        assert_eq!(error.fallback().code(), "device_failed");
+        assert_eq!(
+            fallback_reason(&error),
+            "The TUN device went away while the daemon ran"
+        );
+    }
+
+    #[test]
+    fn the_hint_is_about_getting_tun_mode_back_not_about_leaving_it_off() {
+        let denied = StartError::Failed(
+            ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                "Starting TUN mode needs permission to create the TUN device: Operation not permitted.",
+            )
+            .with_hint(
+                "Run the command as root, or start the daemon without --tun to use the library API instead.",
+            ),
+        );
+        let hint = fallback_hint(&denied, &[]);
+        assert!(!hint.contains("without --tun"), "{hint}");
+        assert_eq!(hint, crate::sys::tun::FALLBACK_PERMISSION_HINT);
+        // Only this system's way, as doctor shows it.
+        for other in ["Linux", "macOS", "Windows"] {
+            assert!(!hint.contains(other), "{hint}");
+        }
+        let blocked = vec![String::from("100.127.0.0/16: tun9 routes it")];
+        assert!(
+            fallback_hint(&StartError::NoFreeBlock(Vec::new()), &blocked)
+                .ends_with("100.127.0.0/16: tun9 routes it.")
+        );
+        let lost = StartError::Failed(
+            ErrorObject::new(
+                ErrorCode::IoError,
+                "The TUN device went away while the daemon ran.",
+            )
+            .with_hint("Restart the daemon to use TUN mode again."),
+        );
+        assert_eq!(
+            fallback_hint(&lost, &[]),
+            "Restart the daemon to use TUN mode again."
+        );
+    }
+
+    #[test]
+    fn the_names_a_killed_run_left_are_removed_and_no_others() {
+        use std::net::IpAddr;
+        let dir = std::env::temp_dir().join(format!("latchet-access-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ours = dir.join("ours");
+        let theirs = dir.join("theirs");
+        std::fs::create_dir_all(&ours).expect("state directory");
+        std::fs::create_dir_all(&theirs).expect("state directory");
+        let hosts = dir.join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 localhost\n").expect("hosts file");
+        let tag = |path: &std::path::Path| {
+            crate::tun::instance_tag(&latchet_core::state::StateLocation::directory(
+                path.to_path_buf(),
+            ))
+        };
+        for (state, name) in [(&ours, "b.example"), (&theirs, "c.example")] {
+            crate::tun::HostsBlock::new(hosts.clone())
+                .with_instance(tag(state))
+                .write(&[(IpAddr::from([100, 127, 64, 9]), String::from(name))])
+                .expect("hosts block");
+        }
+        let settings = |state: Option<std::path::PathBuf>| TunSettings {
+            dns: Default::default(),
+            system_stack: false,
+            control_host: None,
+            exit_mark: None,
+            state_dir: state,
+        };
+        remove_stale_names(&hosts, &settings(None));
+        let text = std::fs::read_to_string(&hosts).expect("hosts file");
+        assert!(text.contains("b.example") && text.contains("c.example"));
+        remove_stale_names(&hosts, &settings(Some(ours.clone())));
+        let text = std::fs::read_to_string(&hosts).expect("hosts file");
+        assert!(!text.contains("b.example"), "{text}");
+        assert!(text.contains("c.example"), "{text}");
+        assert!(text.starts_with("127.0.0.1 localhost\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

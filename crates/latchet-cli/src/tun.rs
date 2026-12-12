@@ -586,7 +586,9 @@ impl RoutePlan {
             if !self.is_selected(runner) {
                 let (program, args) = self.command_for(tool, false);
                 let _ = run_checked(runner, &program, &args);
-                return Err(io::Error::other(format!(
+                // AddrInUse marks a destination another table holds, so the
+                // caller can try another block instead of giving up.
+                return Err(io::Error::new(io::ErrorKind::AddrInUse, format!(
                     "another routing table shadows {} and the rule that keeps it first could not be added: {error}",
                     self.cidr()
                 )));
@@ -952,7 +954,18 @@ impl HostsBlock {
             .as_ref()
             .is_some_and(|metadata| metadata.file_type().is_symlink())
         {
-            // A symlinked hosts file must keep being a symlink.
+            // A symlinked hosts file must keep being a symlink. A link to
+            // nothing is not followed: writing would create a file wherever
+            // it points.
+            if std::fs::metadata(&self.path).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "{} is a link to a file that does not exist",
+                        self.path.display()
+                    ),
+                ));
+            }
             std::fs::write(&self.path, next)?;
             return Ok(true);
         }
@@ -968,18 +981,24 @@ impl HostsBlock {
             .unwrap_or("hosts");
         let temporary = parent.join(temporary_name(name, &self.instance));
         let _ = std::fs::remove_file(&temporary);
-        let prepared = std::fs::write(&temporary, next).and_then(|()| {
+        let prepared = crate::sys::tun::create_world_readable(&temporary).and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(next.as_bytes())?;
             if let Some(metadata) = metadata.as_ref() {
-                // A hosts file is world readable; the replacement must keep
-                // whatever permissions this machine gave it.
-                std::fs::set_permissions(&temporary, metadata.permissions())?;
+                // The replacement keeps whatever permissions this machine
+                // gave its hosts file; a new one stays world readable.
+                file.set_permissions(metadata.permissions())?;
             }
             Ok(())
         });
-        if prepared.is_ok() && std::fs::rename(&temporary, &self.path).is_ok() {
+        let renamed = prepared.and_then(|()| std::fs::rename(&temporary, &self.path));
+        let Err(error) = renamed else {
             return Ok(true);
-        }
+        };
         let _ = std::fs::remove_file(&temporary);
+        if metadata.is_none() {
+            return Err(error);
+        }
         // A hosts file that is a mount point (a container, for example) cannot
         // be replaced by a rename, so the block is rewritten in place as a
         // fallback.
@@ -1692,7 +1711,7 @@ impl TunBridge {
     pub async fn start(
         mut options: TunOptions,
         network: Arc<dyn PeerNetwork>,
-    ) -> Result<Self, ErrorObject> {
+    ) -> Result<Self, BridgeStartError> {
         let device = TunDevice::open(&TunConfig {
             name: options.device_name.clone(),
             address: options.block.self_addr(),
@@ -1816,33 +1835,44 @@ impl TunBridge {
         self.block
     }
 
-    /// Stops the bridge and removes the route and the managed hosts block.
-    pub fn shutdown(self) -> Result<(), ErrorObject> {
-        self.cleanup()
-            .map_err(|error| io_failure(format!("The TUN mode cleanup failed: {error}.")))
+    /// Stops the bridge, removes the route and the managed hosts block, and
+    /// waits until the packet loop has let go of the device.
+    ///
+    /// The device is closed when this returns: a Wintun adapter with the same
+    /// fixed GUID, or a device with the same name and address, can be created
+    /// again at once.
+    pub async fn shutdown(self) -> Result<(), ErrorObject> {
+        let result = self.release();
+        for task in self.take_tasks() {
+            task.abort();
+            let _ = task.await;
+        }
+        result.map_err(|error| io_failure(format!("The TUN mode cleanup failed: {error}.")))
     }
 
-    fn cleanup(&self) -> io::Result<()> {
+    fn take_tasks(&self) -> Vec<JoinHandle<()>> {
+        self.tasks
+            .lock()
+            .map(|mut tasks| std::mem::take(&mut *tasks))
+            .unwrap_or_default()
+    }
+
+    /// Removes the routes and the name files, once.
+    fn release(&self) -> io::Result<()> {
         self.shutdown.send_replace(true);
         let first = !self.cleaned.swap(true, Ordering::AcqRel);
         let mut result = Ok(());
         if first {
             // Remove the routes first: after this the kernel stops handing
             // overlay and routed packets to the device, so the file edits that
-            // follow cannot race new flows.
+            // follow cannot race new flows. The fixed routes are among the
+            // installed ones; a fixed route that failed to install is not.
             if let Ok(mut routes) = self.extra_routes.lock() {
                 for plan in routes.drain(..) {
                     if let Err(error) = plan.remove(self.runner.as_ref()) {
                         if result.is_ok() {
                             result = Err(error);
                         }
-                    }
-                }
-            }
-            for plan in self.fixed_routes().iter() {
-                if let Err(error) = plan.remove(self.runner.as_ref()) {
-                    if result.is_ok() {
-                        result = Err(error);
                     }
                 }
             }
@@ -1855,21 +1885,56 @@ impl TunBridge {
                 }
             }
         }
-        if let Ok(mut tasks) = self.tasks.lock() {
-            for task in tasks.drain(..) {
-                task.abort();
-            }
-        }
         result
     }
 }
 
 impl Drop for TunBridge {
     fn drop(&mut self) {
-        if let Err(error) = self.cleanup() {
+        if let Err(error) = self.release() {
             warn!(%error, "TUN mode cleanup failed");
         }
+        // Without an await the device closes a moment later, when the
+        // runtime drops the aborted packet loop.
+        for task in self.take_tasks() {
+            task.abort();
+        }
     }
+}
+
+/// Why a TUN bridge did not start.
+#[derive(Debug)]
+pub enum BridgeStartError {
+    /// The route for the block could not be installed because another routing
+    /// table holds the block; another block may work.
+    BlockTaken(String),
+    /// Anything else.
+    Failed(ErrorObject),
+}
+
+impl std::fmt::Display for BridgeStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BridgeStartError::BlockTaken(reason) => f.write_str(reason),
+            BridgeStartError::Failed(error) => f.write_str(&error.message),
+        }
+    }
+}
+
+impl From<ErrorObject> for BridgeStartError {
+    fn from(error: ErrorObject) -> Self {
+        BridgeStartError::Failed(error)
+    }
+}
+
+/// The start error of a block route that could not be added.
+pub fn block_route_failure(error: io::Error) -> BridgeStartError {
+    if error.kind() == io::ErrorKind::AddrInUse {
+        return BridgeStartError::BlockTaken(error.to_string());
+    }
+    BridgeStartError::Failed(io_failure(format!(
+        "The local address route could not be added: {error}."
+    )))
 }
 
 /// Starts the bridge over an arbitrary packet interface.
@@ -1929,7 +1994,7 @@ async fn start_with_io<IO: IpPacketIo + 'static>(
     options: TunOptions,
     network: Arc<dyn PeerNetwork>,
     runner: Arc<dyn CommandRunner>,
-) -> Result<TunBridge, ErrorObject> {
+) -> Result<TunBridge, BridgeStartError> {
     start_with_io_and_resolver(io, device_name, options, network, runner, None).await
 }
 
@@ -1940,14 +2005,10 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     network: Arc<dyn PeerNetwork>,
     runner: Arc<dyn CommandRunner>,
     resolver: Option<Resolver>,
-) -> Result<TunBridge, ErrorObject> {
+) -> Result<TunBridge, BridgeStartError> {
     let block = options.block;
     let route = RoutePlan::block(block, device_name.clone())?;
-    route.add(runner.as_ref()).map_err(|error| {
-        io_failure(format!(
-            "The local address route could not be added: {error}."
-        ))
-    })?;
+    route.add(runner.as_ref()).map_err(block_route_failure)?;
     let hosts = HostsBlock::new(options.hosts_path.clone()).with_instance(&options.instance);
     // Writing an empty block first removes a block left behind by a previous
     // run that did not shut down cleanly.
@@ -1976,7 +2037,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         Err(error) => {
             let _ = hosts.remove();
             let _ = route.remove(runner.as_ref());
-            return Err(stack_failure(error));
+            return Err(stack_failure(error).into());
         }
     };
     let (Some(responder), mapping) = (stack.responder(), stack.mapping()) else {
@@ -1984,7 +2045,8 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         let _ = route.remove(runner.as_ref());
         return Err(io_failure(String::from(
             "The TUN packet stack started without its DNS answerer.",
-        )));
+        ))
+        .into());
     };
     let files = Arc::new(Mutex::new(NameFiles::new(Some(hosts), resolv, block.dns())));
     // The mapped IPv6 names live outside the block; the host has to route them
@@ -3942,7 +4004,7 @@ mod tests {
                 .await
                 .expect("bridge");
             assert_eq!(bridge.has_ipv6(), !refused, "refused: {refused}");
-            let _ = bridge.shutdown();
+            bridge.shutdown().await.expect("shutdown");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -4012,8 +4074,8 @@ mod tests {
     }
 
     impl TestBridge {
-        fn finish(self) {
-            self.bridge.shutdown().expect("shutdown");
+        async fn finish(self) {
+            self.bridge.shutdown().await.expect("shutdown");
             let written = std::fs::read_to_string(&self.hosts_path).expect("hosts file");
             assert!(
                 !written.contains(HOSTS_BEGIN),
@@ -4068,7 +4130,7 @@ mod tests {
         let reply = test.app.expect_tcp(|info| info.payload == b"pong").await;
         assert_eq!(reply.src_port, 8000);
         assert_eq!(reply.dst_port, 20_000);
-        test.finish();
+        test.finish().await;
     }
 
     /// A packet the kernel routes into the device for a route's target is a
@@ -4106,7 +4168,7 @@ mod tests {
             .expect("the peer did not receive the payload")
             .expect("the peer read failed");
         assert_eq!(&buffer[..read], b"ping");
-        test.finish();
+        test.finish().await;
     }
 
     #[tokio::test]
@@ -4123,7 +4185,7 @@ mod tests {
             .expect_tcp(|info| info.control == TcpControl::Rst)
             .await;
         assert_eq!(reset.dst_port, 20_000);
-        test.finish();
+        test.finish().await;
     }
 
     #[tokio::test]
@@ -4152,7 +4214,7 @@ mod tests {
         assert_eq!(reply.payload, b"pong");
         assert_eq!(reply.src_port, 9_000);
         assert_eq!(reply.dst_port, 5_000);
-        test.finish();
+        test.finish().await;
     }
 
     #[test]
@@ -4228,7 +4290,7 @@ mod tests {
             .expect("the TUN exchange failed");
             assert_eq!(exchanged, expected);
 
-            bridge.shutdown().expect("shutdown");
+            bridge.shutdown().await.expect("shutdown");
             let after = std::fs::read_to_string(&hosts_path).expect("hosts file");
             assert!(!after.contains(HOSTS_BEGIN));
             echo.abort();
@@ -4344,7 +4406,7 @@ options edns0
                 .contains(RESOLV_BEGIN),
             "no managed block may be written when systemd-resolved is running"
         );
-        bridge.shutdown().expect("shutdown");
+        bridge.shutdown().await.expect("shutdown");
         assert_eq!(
             std::fs::read_to_string(&resolv_path).expect("resolver file"),
             original
@@ -4456,5 +4518,140 @@ options edns0
                 "nodad",
             ])
         );
+    }
+
+    /// A routing table: it keeps the routes and rules it was asked to add and
+    /// refuses to remove one it does not have, as `ip route del` does.
+    #[derive(Default)]
+    struct RouteTable {
+        entries: Mutex<Vec<String>>,
+        refused: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for RouteTable {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            let action = args
+                .iter()
+                .position(|word| ["replace", "add", "del", "delete"].contains(&word.as_str()));
+            let mut success = true;
+            if let Some(at) = action {
+                let mut key: Vec<String> = args.to_vec();
+                key[at] = String::from("*");
+                let key = format!("{program} {}", key.join(" "));
+                let mut entries = self.entries.lock().expect("table lock");
+                if matches!(args[at].as_str(), "replace" | "add") {
+                    if !entries.contains(&key) {
+                        entries.push(key);
+                    }
+                } else if let Some(index) = entries.iter().position(|entry| *entry == key) {
+                    entries.remove(index);
+                } else {
+                    success = false;
+                    if !args.iter().any(|word| word == "rule") {
+                        self.refused.lock().expect("table lock").push(key);
+                    }
+                }
+            }
+            Ok(CommandOutput {
+                success,
+                stdout: String::new(),
+                stderr: String::from("RTNETLINK answers: No such process"),
+            })
+        }
+    }
+
+    /// The fixed IPv6 route is one of the installed routes; the cleanup must
+    /// remove it once, or the second removal fails and the whole shutdown
+    /// reports an error.
+    #[tokio::test]
+    async fn each_route_is_removed_once_with_the_ipv6_mapping() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("hosts file");
+        let (io, _app) = packet_pair();
+        let (network, _dials, _targets, _udp) = fake_network();
+        let table = Arc::new(RouteTable::default());
+        let mut options = TunOptions::new(test_block());
+        options.hosts_path = hosts_path;
+        options.overlay_v6 = Some((
+            overlay_v6_network([0xfd, 0x12, 0x34, 0x56, 0x78, 0x9a]),
+            OVERLAY_V6_PREFIX,
+        ));
+        let bridge = start_with_io(
+            io,
+            String::from("test0"),
+            options,
+            network,
+            table.clone() as Arc<dyn CommandRunner>,
+        )
+        .await
+        .expect("bridge");
+        let installed = table.entries.lock().expect("table lock").len();
+        assert!(installed >= 2, "the block route and the IPv6 route");
+        bridge
+            .shutdown()
+            .await
+            .expect("every route is removed exactly once");
+        assert!(table.refused.lock().expect("table lock").is_empty());
+        assert!(table.entries.lock().expect("table lock").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When shutdown returns, the packet loop has dropped the device: a new
+    /// device with the same name, address or fixed Wintun GUID can be created
+    /// at once.
+    #[tokio::test]
+    async fn shutdown_returns_after_the_device_is_closed() {
+        let mut test = test_bridge().await;
+        test.bridge.shutdown().await.expect("shutdown");
+        loop {
+            match test.app.from_bridge.try_recv() {
+                Ok(_) => continue,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    panic!("the packet loop still holds the device after shutdown")
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&test.dir);
+    }
+
+    /// A block route another table shadows, whose rule cannot be added, is a
+    /// taken block, so the caller can try the next one.
+    #[tokio::test]
+    async fn a_shadowed_block_route_is_reported_as_a_taken_block() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "127.0.0.1 localhost\n").expect("hosts file");
+        let (io, _app) = packet_pair();
+        let (network, _dials, _targets, _udp) = fake_network();
+        let runner = Arc::new(NoRuleRunner {
+            selected: "100.127.0.0 dev tailscale0 table 52",
+            calls: Mutex::default(),
+        });
+        let mut options = TunOptions::new(test_block());
+        options.hosts_path = hosts_path;
+        let result = start_with_io(
+            io,
+            String::from("test0"),
+            options,
+            network,
+            runner as Arc<dyn CommandRunner>,
+        )
+        .await;
+        if crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
+            match result {
+                Err(BridgeStartError::BlockTaken(reason)) => {
+                    assert!(reason.contains("shadows"), "{reason}")
+                }
+                Err(other) => panic!("expected a taken block, got {other}"),
+                Ok(_) => panic!("a shadowed block route must not start"),
+            }
+        }
+        assert!(matches!(
+            block_route_failure(io::Error::other("no ip")),
+            BridgeStartError::Failed(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
