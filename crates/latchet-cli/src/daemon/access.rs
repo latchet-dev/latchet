@@ -347,10 +347,7 @@ impl Runner {
                 .collect(),
             StartError::Failed(_) => Vec::new(),
         };
-        let hint = match error {
-            StartError::Failed(error) => Some(error.hint.clone()).filter(|hint| !hint.is_empty()),
-            StartError::NoFreeBlock(_) => None,
-        };
+        let hint = Some(fallback_hint(error, &blocked));
         warn!(reason_code = fallback.code(), %reason, "TUN mode is off; the local proxy carries the applications");
         if let Some(listen) = self.proxy_dns_on_bridge.take() {
             // The bridge answered the proxy's DNS; now the proxy answers it.
@@ -507,6 +504,29 @@ fn fallback_reason(error: &StartError) -> String {
     }
 }
 
+/// What the user can do about TUN mode being off; status and doctor show the
+/// same. The local proxy already carries the applications, so the hint is
+/// about getting TUN mode back, never about starting without it.
+pub fn fallback_hint(error: &StartError, blocked: &[String]) -> String {
+    match error.fallback() {
+        Fallback::NoPermission => String::from(
+            "Start the daemon as root or with the CAP_NET_ADMIN capability on Linux, with sudo on macOS, or as an administrator on Windows.",
+        ),
+        Fallback::NoFreeBlock => format!(
+            "Stop the program that takes one of these blocks, or remove its route or interface: {}.",
+            blocked.join("; ")
+        ),
+        Fallback::DeviceFailed => match error {
+            StartError::Failed(error) if !error.hint.is_empty() => error.hint.clone(),
+            _ => String::from(DEVICE_HINT),
+        },
+    }
+}
+
+/// The hint of a device failure that came without one.
+pub const DEVICE_HINT: &str =
+    "Check that this system provides a TUN device: /dev/net/tun on Linux, the Wintun driver on Windows.";
+
 /// The proxy's DNS once the bridge that answered it is gone: the proxy's own
 /// answerer when it started, else nothing, never the bridge's mapped answers.
 fn dns_after_bridge(listen: SocketAddrV4, started: bool) -> Option<LocalDnsView> {
@@ -613,6 +633,38 @@ mod tests {
         assert_eq!(
             fallback_reason(&error),
             "The TUN device went away while the daemon ran"
+        );
+    }
+
+    #[test]
+    fn the_hint_is_about_getting_tun_mode_back_not_about_leaving_it_off() {
+        let denied = StartError::Failed(
+            ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                "Starting TUN mode needs permission to create the TUN device: Operation not permitted.",
+            )
+            .with_hint(
+                "Run the command as root, or start the daemon without --tun to use the library API instead.",
+            ),
+        );
+        let hint = fallback_hint(&denied, &[]);
+        assert!(!hint.contains("without --tun"), "{hint}");
+        assert!(hint.contains("root"), "{hint}");
+        let blocked = vec![String::from("100.127.0.0/16: tun9 routes it")];
+        assert!(
+            fallback_hint(&StartError::NoFreeBlock(Vec::new()), &blocked)
+                .ends_with("100.127.0.0/16: tun9 routes it.")
+        );
+        let lost = StartError::Failed(
+            ErrorObject::new(
+                ErrorCode::IoError,
+                "The TUN device went away while the daemon ran.",
+            )
+            .with_hint("Restart the daemon to use TUN mode again."),
+        );
+        assert_eq!(
+            fallback_hint(&lost, &[]),
+            "Restart the daemon to use TUN mode again."
         );
     }
 

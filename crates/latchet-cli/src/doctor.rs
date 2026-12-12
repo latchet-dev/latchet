@@ -1701,20 +1701,11 @@ fn access_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
     let mut checks = Vec::new();
     let access = &snapshot.status.access;
     if let Some(line) = access.fallback_line() {
-        let hint = match access.reason_code.as_deref() {
-            Some("no_permission") => String::from(
-                "Start the daemon as root or with the CAP_NET_ADMIN capability on Linux, with sudo on macOS, or as an administrator on Windows.",
-            ),
-            Some("no_free_block") => format!(
-                "Stop the program that takes one of these blocks, or remove its route or interface: {}.",
-                access.blocked.join("; ")
-            ),
-            _ => access.hint.clone().unwrap_or_else(|| {
-                String::from(
-                    "Check that this system provides a TUN device: /dev/net/tun on Linux, the Wintun driver on Windows.",
-                )
-            }),
-        };
+        // The daemon wrote the hint status shows; doctor gives the same one.
+        let hint = access
+            .hint
+            .clone()
+            .unwrap_or_else(|| String::from(crate::daemon::access::DEVICE_HINT));
         checks.push(Check::warn(
             "tun-access",
             format!("{line} The next start tries TUN mode again."),
@@ -2641,6 +2632,33 @@ mod tests {
         assert!(names[1].message.contains("line 3"));
         assert_eq!(names[1].hint, "Delete that line.");
         assert_eq!(names[2].verdict, Verdict::Ok);
+    }
+
+    #[test]
+    fn the_fallback_check_gives_the_hint_status_shows() {
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.status.access = crate::daemon::view::AccessView {
+            mode: String::from("local-proxy"),
+            wanted: String::from("tun"),
+            reason_code: Some(String::from("no_permission")),
+            reason: Some(String::from("this process may not create a TUN device")),
+            local_proxy: Some(String::from("127.0.0.1:7378")),
+            hint: Some(String::from("Start the daemon as root.")),
+            ..Default::default()
+        };
+        let checks = access_checks(&snap);
+        let access = checks
+            .iter()
+            .find(|c| c.name == "tun-access")
+            .expect("tun-access");
+        assert_eq!(access.hint, "Start the daemon as root.");
+        snap.status.access.hint = None;
+        let checks = access_checks(&snap);
+        let access = checks
+            .iter()
+            .find(|c| c.name == "tun-access")
+            .expect("tun-access");
+        assert_eq!(access.hint, crate::daemon::access::DEVICE_HINT);
     }
 
     #[test]
