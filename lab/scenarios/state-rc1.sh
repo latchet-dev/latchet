@@ -181,6 +181,7 @@ assert "format" not in error["message"] and "missing field" not in error["messag
 lab_compose exec -T node_a sh -c 'printf "{ not json" > "$1/state.json"' sh "$STATE"
 result=0
 output="$(lab_compose exec -T node_a "$LATCHET" --json up --state-dir "$STATE" 2>&1)" || result=$?
+[ "$result" -eq 78 ]
 printf '%s' "$output" | python3 -c '
 import json, sys
 error = json.loads(sys.stdin.read().strip().splitlines()[-1])
