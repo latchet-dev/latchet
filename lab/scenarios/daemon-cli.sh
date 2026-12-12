@@ -394,7 +394,7 @@ fi
 # 6c. A command frame of the previous local protocol version gets the version
 # error, not a parse error.
 old_frame="$(raw_call '{"v": 1, "id": 1, "method": "status", "params": {}}')"
-if printf '%s' "$old_frame" | grep -q "^version_unsupported | .*different releases.* | .*latchet down"; then
+if printf '%s' "$old_frame" | grep -q "^version_unsupported | .*different releases.* | Restart the daemon.*latchet up"; then
     pass_step "old-protocol-frame-gets-version-error"
 else
     fail_step "old-protocol-frame-gets-version-error" "$(printf '%s' "$old_frame" | head -c 300 | tr '\n' ' ')"
