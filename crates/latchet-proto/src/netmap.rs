@@ -224,6 +224,27 @@ pub struct Network {
     pub suffix: String,
 }
 
+impl Network {
+    /// Reads a network object and ignores members this release does not know.
+    ///
+    /// The netmap keeps the strict form. A register result and a saved state
+    /// file use this one, so a server can add a member to the register result
+    /// and a state file written by release 0.1.1 (which also kept the address
+    /// range) still loads.
+    pub fn read_lenient<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Known {
+            id: NetworkId,
+            suffix: String,
+        }
+        let known = Known::deserialize(deserializer)?;
+        Ok(Self {
+            id: known.id,
+            suffix: known.suffix,
+        })
+    }
+}
+
 /// This node's own entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

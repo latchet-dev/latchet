@@ -131,25 +131,11 @@ pub struct NodeState {
     ///
     /// A file written by release 0.1.1 also records the network's address range;
     /// it is read and dropped, and the next write leaves it out.
-    #[serde(deserialize_with = "read_network")]
+    #[serde(deserialize_with = "Network::read_lenient")]
     pub network: Network,
     /// The identity must have a valid lock record to restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock_required: bool,
-}
-
-/// Reads the network member, ignoring members this release no longer keeps.
-fn read_network<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Network, D::Error> {
-    #[derive(Deserialize)]
-    struct Recorded {
-        id: latchet_proto::identity::NetworkId,
-        suffix: String,
-    }
-    let recorded = Recorded::deserialize(deserializer)?;
-    Ok(Network {
-        id: recorded.id,
-        suffix: recorded.suffix,
-    })
 }
 
 impl NodeState {
