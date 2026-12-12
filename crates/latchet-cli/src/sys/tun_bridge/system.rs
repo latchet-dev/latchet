@@ -38,7 +38,7 @@ use latchet_tun::{
 };
 
 use super::exit::ExitRules;
-use super::StartError;
+use super::{Attachment, StartError, TunSettings};
 use crate::daemon::view::TunView;
 use crate::sys::tun::{TunConfig, TunDevice};
 use crate::tun::{
@@ -59,6 +59,7 @@ pub struct SystemBridge {
     task: Mutex<Option<JoinHandle<()>>>,
     view: TunView,
     checks: SharedChecks,
+    attachment: Attachment,
 }
 
 impl SystemBridge {
@@ -70,6 +71,10 @@ impl SystemBridge {
     /// The conflict checks status and doctor read.
     pub fn checks(&self) -> SharedChecks {
         Arc::clone(&self.checks)
+    }
+
+    pub(super) fn attachment(&self) -> &Attachment {
+        &self.attachment
     }
 
     /// Stops the bridge, waits for the packet loop and lets it clean up.
@@ -138,11 +143,16 @@ impl Resources {
 /// datagrams in this process, so this mode needs no userspace TCP stack at all.
 pub async fn start_system(
     node: Node,
-    settings: super::DnsSettings,
-    control_host: Option<String>,
-    exit_mark: Option<u32>,
-    state_dir: Option<PathBuf>,
+    tun_settings: TunSettings,
+    given_up: &[latchet_tun::Blocked],
 ) -> Result<SystemBridge, StartError> {
+    let TunSettings {
+        dns: settings,
+        control_host,
+        exit_mark,
+        state_dir,
+        ..
+    } = tun_settings;
     let dns = settings.enabled;
     let guard = TunGuard::preflight(
         &node,
@@ -153,6 +163,7 @@ pub async fn start_system(
             dns,
             state_dir,
         },
+        given_up,
     )
     .await?;
     let block = guard.block();
@@ -254,14 +265,14 @@ pub async fn start_system(
     // The hosts block is written on every system, also next to a resolver
     // connection: it answers before any resolver does and names the peers when
     // the resolver connection does not reach the answerer.
+    // A hosts file that cannot be written now stays in the name files: every
+    // later write tries again, and its failure is what tells the user which
+    // file is in the way.
     let hosts = HostsBlock::new(options.hosts_path.clone());
-    let hosts = match hosts.write(&[]) {
-        Ok(_) => Some(hosts),
-        Err(error) => {
-            warn!(%error, "the managed hosts block could not be written");
-            None
-        }
-    };
+    if let Err(error) = hosts.write(&[]) {
+        warn!(%error, "the managed hosts block could not be written");
+    }
+    let hosts = Some(hosts);
     let files = Arc::new(Mutex::new(NameFiles::new(hosts, resolver, block.dns())));
     let initial = match &map {
         Some(map) => {
@@ -329,7 +340,8 @@ pub async fn start_system(
 
     let view = TunView {
         device: device_name.clone(),
-        overlay: block.to_string(),
+        local_block: block.to_string(),
+        dns_address: block.dns().to_string(),
         overlay6: overlay6_cidr,
         hosts_file: options.hosts_path.display().to_string(),
         mode: String::from("system-stack"),
@@ -343,11 +355,13 @@ pub async fn start_system(
             .filter(|_| dns)
             .map(|listen| listen.to_string()),
         checks: TunChecks::default(),
+        moves: Vec::new(),
     };
     let checks = guard.checks();
     let monitor = guard.spawn_monitor(node.clone());
     let exit = exit_mark.map(|mark| ExitRules::new(&device_name, mark, runner.as_ref()));
     let name_sync = NameSync::start(Arc::clone(&files), initial);
+    let attachment = Attachment::new(&guard, &names);
     let mut resources = Resources {
         routes,
         map_routes: Vec::new(),
@@ -370,6 +384,7 @@ pub async fn start_system(
         task: Mutex::new(Some(task)),
         view,
         checks,
+        attachment,
     })
 }
 

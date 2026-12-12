@@ -193,12 +193,12 @@ if ! lab_embedded_policy_apply "$SERVER" "$DATA" "$proposal_id" "${lock_args[@]}
     exit 1
 fi
 
-# The local block a TUN daemon runs on, as status shows it (tun.overlay).
+# The local block a TUN daemon runs on, as status shows it (tun.local_block).
 tun_block() { # STATE
     lab_compose exec -T node_a "$LATCHET" --json --state-dir "$1" status 2>/dev/null | tr -d '\r' \
         | python3 -c 'import json,sys
 try:
-    print((json.load(sys.stdin).get("tun") or {}).get("overlay", ""))
+    print((json.load(sys.stdin).get("tun") or {}).get("local_block", ""))
 except Exception:
     print("")'
 }

@@ -54,19 +54,27 @@ pub fn open_failure(error: &io::Error) -> ErrorObject {
 /// The name to ask the kernel for.
 ///
 /// macOS only creates `utun` devices and picks the unit number itself; the
-/// name the bridge would like is ignored there.
-fn device_name(wanted: &str) -> &str {
+/// name the bridge would like is ignored there. Linux numbers the device when
+/// the name ends in `%d`: the wanted name without its trailing digits becomes
+/// the stem, so the first daemon on a host still gets `latchet0` and a second
+/// one `latchet1` instead of failing on a name that is taken.
+fn device_name(wanted: &str) -> String {
     if cfg!(target_os = "macos") {
-        "utun"
+        String::from("utun")
     } else {
-        wanted
+        let stem = wanted.trim_end_matches(|c: char| c.is_ascii_digit());
+        if stem.is_empty() || stem.len() == wanted.len() {
+            wanted.to_owned()
+        } else {
+            format!("{stem}%d")
+        }
     }
 }
 
 /// How to create the TUN device.
 #[derive(Debug, Clone)]
 pub struct TunConfig {
-    /// Interface name. The kernel appends a number when it is taken.
+    /// Interface name. On Linux a trailing number is the first free one.
     pub name: String,
     /// The adapter address of the local address block. It is configured as a
     /// host address (`/32`), so the kernel adds no route for a subnet: the
@@ -105,7 +113,7 @@ impl TunDevice {
         let mtu = i32::try_from(config.mtu)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "MTU does not fit in i32"))?;
         let tun = Tun::builder()
-            .name(device_name(&config.name))
+            .name(&device_name(&config.name))
             .address(IpAddr::V4(config.address), 32)
             .mtu(mtu)
             .up()

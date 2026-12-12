@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # tun-leak-guard: a route that takes a pinned address away from the TUN device
-# is reported within one monitor period, without any other change.
+# is found within one monitor period, without any other change, and the daemon
+# moves to the next local address block instead of letting the traffic leave.
 #
 # node_b publishes an identity page (TCP 8000) and a UDP echo (9000). node_a
 # runs TUN mode. Once node_b's pinned address works, a host route for exactly
@@ -10,8 +11,11 @@
 # Steps:
 #   before          traffic by name works and the egress check is ok
 #   doctor-reports  within one monitor period (60 s, plus margin) the doctor's
-#                   tun-egress check fails and names the other interface
-#   status-reports  status shows the egress state as error with that address
+#                   tun-block check says the addresses moved and names the
+#                   other interface
+#   status-reports  status shows the new block, the move names that interface,
+#                   and the egress check of the new block is ok
+#   works-after     node_b's name resolves into the new block and answers
 #
 # Usage: lab/scenarios/tun-leak-guard.sh
 set -uo pipefail
@@ -31,8 +35,8 @@ cleanup() {
 }
 trap 'cleanup; tl_finish' EXIT
 
-# The doctor's verdict for the tun-egress check, and its message.
-egress_check() { # FIELD
+# The message of the doctor's tun-block check, which names the block moves.
+block_check() {
     lab_compose exec -T node_a "$LATCHET" doctor --json --state-dir "$STATE_A" 2>/dev/null | tr -d '\r' | python3 -c '
 import json, sys
 text = sys.stdin.read()
@@ -42,9 +46,9 @@ try:
 except ValueError:
     report = {}
 for check in report.get("checks", []):
-    if check.get("name") == "tun-egress" or check.get("id") == "tun-egress":
-        print(check.get(sys.argv[1], ""))
-        break' "$1"
+    if check.get("name") == "tun-block":
+        print(check.get("message", ""))
+        break'
 }
 
 egress_status() {
@@ -63,6 +67,7 @@ lab_compose exec -T node_a sh -c "rm -rf $STATE_A; ip link del leak0 2>/dev/null
 tl_up node_a a "$STATE_A" --tun || { fail_step "start" "the TUN daemon did not start"; exit 1; }
 
 address="$(tl_wait_addr node_a "b.$SUFFIX")"
+block="$(tl_block node_a "$STATE_A")"
 body="$(tl_identity node_a "b.$SUFFIX")"
 state=""
 for _ in $(seq 1 30); do
@@ -79,23 +84,36 @@ if ! lab_compose exec -T node_a sh -c "ip link add leak0 type dummy && ip link s
     exit 1
 fi
 started=$SECONDS
-verdict=""
 message=""
 while [ $((SECONDS - started)) -lt 80 ]; do
-    verdict="$(egress_check verdict)"
-    if [ "$verdict" = fail ]; then
-        message="$(egress_check message)"
-        break
-    fi
+    message="$(block_check message)"
+    [ -n "$message" ] && break
     sleep 3
 done
-if [ "$verdict" = fail ] && printf '%s' "$message" | grep -q leak0; then
+if printf '%s' "$message" | grep -q "Local addresses moved from $block to .* because .*leak0"; then
     pass_step "doctor-reports"
 else
-    fail_step "doctor-reports" "after $((SECONDS - started))s verdict=$verdict message=$message"
+    fail_step "doctor-reports" "after $((SECONDS - started))s message=$message"
 fi
-status="$(egress_status)"
-case "$status" in
-    "error "*"$address@leak0"*) pass_step "status-reports" ;;
-    *) fail_step "status-reports" "$status" ;;
-esac
+state=""
+for _ in $(seq 1 30); do
+    state="$(egress_status | awk '{print $1}')"
+    [ "$state" = ok ] && break
+    sleep 1
+done
+new_block="$(tl_block node_a "$STATE_A")"
+moves="$(lab_compose exec -T node_a "$LATCHET" --json --state-dir "$STATE_A" status 2>/dev/null | tr -d '\r' \
+    | python3 -c 'import json,sys
+print(" | ".join((json.load(sys.stdin).get("tun") or {}).get("moves", [])))' 2>/dev/null)"
+if [ -n "$new_block" ] && [ "$new_block" != "$block" ] && [ "$state" = ok ] \
+    && printf '%s' "$moves" | grep -q leak0; then
+    pass_step "status-reports"
+else
+    fail_step "status-reports" "block=$new_block egress=$state moves=$moves"
+fi
+moved_address="$(tl_wait_changed node_a "b.$SUFFIX" "$address")"
+if [ -n "$moved_address" ] && [ "$(tl_identity node_a "b.$SUFFIX")" = b ]; then
+    pass_step "works-after"
+else
+    fail_step "works-after" "address=$moved_address"
+fi

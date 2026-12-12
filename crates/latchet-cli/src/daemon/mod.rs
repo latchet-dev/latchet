@@ -10,6 +10,7 @@
 //! to stop by `latchet down` or a termination signal, then removes its socket,
 //! stops the TUN bridge and logs the node out.
 
+mod access;
 pub mod local_proxy;
 pub mod protocol;
 pub mod publications;
@@ -50,11 +51,10 @@ use crate::daemon::server::{decode, Handler, HandlerFuture};
 use crate::daemon::view::{
     doctor_snapshot, peer_views, route_views, services_view, status_view, ControlView,
     DialCheckView, EventView, EventsView, ExposeView, ForwardView, LocalDnsView, LocalProxyView,
-    PingView, StatusView, TunView,
+    PingView, StatusView,
 };
 use crate::k8s_secret::{K8sSecretStore, StateDigest};
 use crate::sys::{socket, tun_bridge};
-use crate::tun_check::SharedChecks as TunChecksHandle;
 
 /// Most connection events the daemon keeps for `latchet events`.
 pub const EVENT_BUFFER: usize = 256;
@@ -134,7 +134,6 @@ pub struct UpOptions {
 async fn start_local_proxy(
     node: &Node,
     addr: std::net::SocketAddr,
-    dns_listen: Option<std::net::SocketAddrV4>,
     dns_shared_with_tun: bool,
 ) -> Result<
     (
@@ -147,6 +146,11 @@ async fn start_local_proxy(
     let proxy = node
         .local_proxy(addr, local_proxy::DaemonLocalHost::new(node.clone()))
         .await?;
+    let addr = proxy.addr();
+    let dns_listen = match addr {
+        std::net::SocketAddr::V4(addr) => Some(addr),
+        std::net::SocketAddr::V6(_) => None,
+    };
     let mut dns = None;
     let mut dns_view = None;
     if let Some(listen) = dns_listen {
@@ -463,92 +467,45 @@ async fn run_session(
         _ => None,
     };
     let dns_shared_with_tun = options.tun && options.dns && !options.tun_userspace;
-    let bridge = if options.tun {
-        let Some(address) = node.status().ip else {
+    let bus = Arc::new(EventBus::default());
+    // TUN mode needs nothing from the node but its names: every address it
+    // hands out comes from the local block. When it cannot run, the daemon
+    // stays up and the local proxy carries the applications.
+    let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
+        dns: tun_bridge::DnsSettings {
+            enabled: options.dns,
+            resolv_conf: options.dns_resolv_conf,
+            listen: options.dns_listen,
+            local_proxy: local_v4.filter(|_| dns_shared_with_tun),
+        },
+        system_stack: !options.tun_userspace,
+        control_host: view::control_host(&state_dir),
+        exit_mark: options
+            .exit_node
+            .then_some(mark.unwrap_or(tun_bridge::EXIT_MARK)),
+        state_dir: (!options.ephemeral).then(|| state_dir.clone()),
+    });
+    let (access, access_task) = match access::start(
+        &node,
+        tun_settings,
+        local_addr,
+        Arc::clone(&bus),
+        options.json,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
             let _ = node.shutdown().await;
-            return Err(ErrorObject::new(
-                ErrorCode::Internal,
-                "The node registered without an overlay address, so TUN mode cannot start.",
-            ));
-        };
-        let control_host = view::control_host(&state_dir);
-        match tun_bridge::start(
-            node.clone(),
-            address,
-            tun_bridge::DnsSettings {
-                enabled: options.dns,
-                resolv_conf: options.dns_resolv_conf,
-                listen: options.dns_listen,
-                local_proxy: local_v4.filter(|_| dns_shared_with_tun),
-            },
-            !options.tun_userspace,
-            control_host,
-            options
-                .exit_node
-                .then_some(mark.unwrap_or(tun_bridge::EXIT_MARK)),
-            (!options.ephemeral).then(|| state_dir.clone()),
-        )
-        .await
-        .map_err(ErrorObject::from)
-        {
-            Ok(bridge) => Some(bridge),
-            Err(error) => {
-                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-                let _ = node.shutdown().await;
-                return Err(error);
-            }
+            return Err(error);
         }
-    } else {
-        None
     };
-    let tun_view = bridge.as_ref().map(|bridge| bridge.view().clone());
-    let tun_checks = bridge.as_ref().map(|bridge| bridge.checks());
-    if let Some(view) = &tun_view {
-        if options.json {
-            println!(
-                "{}",
-                json!({ "event": "tun", "device": view.device, "overlay": view.overlay, "hosts_file": view.hosts_file, "mode": view.mode })
-            );
-        } else {
-            println!(
-                "{} runs the TUN device {} for {} in {} mode (hosts file {})",
-                latchet_proto::naming::PRODUCT_NAME,
-                view.device,
-                view.overlay,
-                view.mode,
-                view.hosts_file
-            );
-        }
-    }
-
-    let mut local_proxy_handle = None;
-    let mut local_dns_handle = None;
-    let mut local_proxy_view = LocalProxyView::default();
-    if let Some(addr) = local_addr {
-        let started = start_local_proxy(&node, addr, local_v4, dns_shared_with_tun).await;
-        match started {
-            Ok((proxy, dns, view)) => {
-                local_proxy_handle = Some(proxy);
-                local_dns_handle = dns;
-                local_proxy_view = view;
-            }
-            Err(error) => {
-                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
-                if let Some(bridge) = bridge {
-                    bridge.shutdown().await;
-                }
-                let _ = node.shutdown().await;
-                return Err(error);
-            }
-        }
-    }
 
     // Free heap memory goes back to the system when traffic stops, so a daemon
     // that just moved a large transfer does not stay that big.
     tokio::spawn(crate::sys::malloc::release_when_idle());
 
-    let bus = Arc::new(EventBus::default());
     let pump = spawn_event_pump(&node, Arc::clone(&bus));
     let state = DaemonState {
         inner: Arc::new(StateInner {
@@ -558,9 +515,7 @@ async fn run_session(
             started_unix,
             publications: Mutex::new(Publications::default()),
             bus,
-            tun: tun_view,
-            tun_checks,
-            local_proxy: local_proxy_view,
+            access,
             persist: !options.ephemeral,
             declared,
             restart: Mutex::new(None),
@@ -573,9 +528,7 @@ async fn run_session(
         if let Err(error) = state.reconcile_declarative(&initial_desired, true).await {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
             pump.abort();
-            if let Some(bridge) = bridge {
-                bridge.shutdown().await;
-            }
+            access_task.stop().await;
             let _ = node.shutdown().await;
             return Err(error);
         }
@@ -591,18 +544,14 @@ async fn run_session(
         if let Err(error) = state.restore_proxy().await {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
             pump.abort();
-            if let Some(bridge) = bridge {
-                bridge.shutdown().await;
-            }
+            access_task.stop().await;
             let _ = node.shutdown().await;
             return Err(error);
         }
         if let Err(error) = state.restore_saved(&initial_desired).await {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
             pump.abort();
-            if let Some(bridge) = bridge {
-                bridge.shutdown().await;
-            }
+            access_task.stop().await;
             let _ = node.shutdown().await;
             return Err(error);
         }
@@ -649,12 +598,8 @@ async fn run_session(
     if let Some(task) = secret_watcher {
         task.abort();
     }
-    drop(local_proxy_handle);
-    drop(local_dns_handle);
     pump.abort();
-    if let Some(bridge) = bridge {
-        bridge.shutdown().await;
-    }
+    access_task.stop().await;
     let _ = node.shutdown().await;
     if let Some((store, digest)) = &secret_sync {
         let mut guard = digest.lock().await;
@@ -1067,6 +1012,7 @@ impl WaitingStatus {
             router: false,
             routes_waiting: Vec::new(),
             tun: None,
+            access: Default::default(),
             saved: Default::default(),
             settings: None,
         })
@@ -1280,6 +1226,7 @@ fn spawn_event_pump(node: &Node, bus: Arc<EventBus>) -> JoinHandle<()> {
                     result: event_result(connection.result).to_owned(),
                     ingress: None,
                     source: None,
+                    message: None,
                 }),
                 NodeEvent::UdpDrop {
                     reason,
@@ -1297,6 +1244,7 @@ fn spawn_event_pump(node: &Node, bus: Arc<EventBus>) -> JoinHandle<()> {
                     result: reason.as_str().to_owned(),
                     ingress: None,
                     source: None,
+                    message: None,
                 }),
                 NodeEvent::Ingress(ingress) => bus.push(EventView {
                     seq: 0,
@@ -1309,6 +1257,7 @@ fn spawn_event_pump(node: &Node, bus: Arc<EventBus>) -> JoinHandle<()> {
                     result: ingress.result.as_str().to_owned(),
                     ingress: Some(ingress.ingress),
                     source: Some(ingress.source.to_string()),
+                    message: None,
                 }),
                 _ => {}
             }
@@ -1339,11 +1288,9 @@ struct StateInner {
     started_unix: u64,
     publications: Mutex<Publications>,
     bus: Arc<EventBus>,
-    tun: Option<TunView>,
-    /// Live conflict checks of the TUN bridge, which keeps updating them.
-    tun_checks: Option<TunChecksHandle>,
-    /// What `--local-proxy` started, for `latchet local-proxy`.
-    local_proxy: LocalProxyView,
+    /// The TUN bridge or the local proxy, and how applications reach the
+    /// network through them.
+    access: Arc<access::Access>,
     /// Whether the node keeps state on disk, which is where the ports and
     /// forwards added by commands are saved.
     persist: bool,
@@ -1357,17 +1304,6 @@ struct StateInner {
 }
 
 impl DaemonState {
-    /// The TUN view with the conflict checks as they are now.
-    fn tun_now(&self) -> Option<TunView> {
-        let mut view = self.inner.tun.clone()?;
-        if let Some(checks) = &self.inner.tun_checks {
-            if let Ok(checks) = checks.lock() {
-                view.checks = checks.clone();
-            }
-        }
-        Some(view)
-    }
-
     fn status(&self) -> StatusView {
         let mut view = {
             let publications = self.inner.publications.lock().expect("publications");
@@ -1376,10 +1312,11 @@ impl DaemonState {
                 &self.inner.state_dir,
                 &self.inner.socket_address,
                 &publications,
-                self.tun_now().as_ref(),
+                self.inner.access.tun_view().as_ref(),
                 self.inner.started_unix,
             )
         };
+        view.access = self.inner.access.view();
         view.settings = self.settings_view().ok();
         view
     }
@@ -1571,7 +1508,10 @@ impl DaemonState {
         match method {
             Method::Status => value(self.status()),
             Method::Stats => value(self.inner.node.stats()),
-            Method::Peers => value(peer_views(&self.inner.node)),
+            Method::Peers => value(peer_views(
+                &self.inner.node,
+                self.inner.access.names().as_deref(),
+            )),
             Method::Services => {
                 let publications = self.inner.publications.lock().expect("publications");
                 value(services_view(&self.inner.node, &publications))
@@ -1626,7 +1566,7 @@ impl DaemonState {
                 let params: ProxyParams = decode(params)?;
                 self.proxy(params).await
             }
-            Method::LocalProxy => value(&self.inner.local_proxy),
+            Method::LocalProxy => value(self.inner.access.local_proxy()),
             Method::Ping => {
                 let params: PingParams = decode(params)?;
                 self.ping(params).await
@@ -1634,14 +1574,18 @@ impl DaemonState {
             Method::Down => self.down(decode(params)?).await,
             Method::Doctor => {
                 let publications = self.inner.publications.lock().expect("publications");
-                value(doctor_snapshot(
+                let names = self.inner.access.names();
+                let mut snapshot = doctor_snapshot(
                     &self.inner.node,
                     &self.inner.state_dir,
                     &self.inner.socket_address,
                     &publications,
-                    self.tun_now().as_ref(),
+                    self.inner.access.tun_view().as_ref(),
+                    names.as_deref(),
                     self.inner.started_unix,
-                ))
+                );
+                snapshot.status.access = self.inner.access.view();
+                value(snapshot)
             }
             Method::DialCheck => {
                 let params: DialCheckParams = decode(params)?;
@@ -2338,9 +2282,9 @@ impl DaemonState {
         let saved = self.saved_preferences()?;
         Ok(settings::SettingsView {
             router: self.inner.node.is_router(),
-            tun: self.inner.tun.is_some(),
+            tun: self.inner.access.wants_tun(),
             gateway: self.inner.declared.iter().any(|name| name == "gateway") || saved.gateway,
-            local_proxy: self.inner.local_proxy.address.clone(),
+            local_proxy: self.inner.access.local_proxy().address.clone(),
             declared: self.inner.declared.clone(),
             error: self
                 .inner
