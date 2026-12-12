@@ -28,6 +28,21 @@ pub fn default_hosts_path() -> PathBuf {
     PathBuf::from("/etc/hosts")
 }
 
+/// Creates `path` for writing, readable by everyone whatever the umask, and
+/// fails when anything is already there, a link included, so nothing is
+/// written through a link that appeared in between. A hosts file has to be
+/// world readable: every program resolves names through it.
+pub fn create_world_readable(path: &std::path::Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    Ok(file)
+}
+
 /// The resolver file `--dns=resolv-conf` edits exists here.
 pub const RESOLVER_FILE: bool = true;
 
@@ -191,6 +206,64 @@ mod tests {
 
     use crate::tun::ResolvBlock;
 
+    /// Runs under the umask 077 a daemon started from a private shell has: the
+    /// test starts itself again through `sh -c 'umask 077; exec ...'`.
+    #[test]
+    fn a_new_hosts_file_is_world_readable_and_a_dangling_link_is_not_followed() {
+        use std::net::IpAddr;
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "LATCHET_TEST_UMASK_CHILD";
+        const NAME: &str =
+            "sys::tun::unix::tests::a_new_hosts_file_is_world_readable_and_a_dangling_link_is_not_followed";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("umask 077 && exec \"$0\" --exact \"$1\" --test-threads=1")
+                .arg(std::env::current_exe().expect("test binary"))
+                .arg(NAME)
+                .env(CHILD, "1")
+                .status()
+                .expect("run the test under umask 077");
+            assert!(status.success(), "the test failed under umask 077");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("latchet-hosts-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("directory");
+        let entry = [(IpAddr::from([100, 127, 64, 9]), String::from("b.example"))];
+
+        let hosts = dir.join("hosts");
+        crate::tun::HostsBlock::new(hosts.clone())
+            .write(&entry)
+            .expect("a new hosts file");
+        let mode = std::fs::metadata(&hosts)
+            .expect("hosts")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+
+        let outside = dir.join("outside");
+        let link = dir.join("linked-hosts");
+        std::os::unix::fs::symlink(&outside, &link).expect("link");
+        assert!(crate::tun::HostsBlock::new(link.clone())
+            .write(&entry)
+            .is_err());
+        assert!(!outside.exists(), "nothing is created through the link");
+
+        std::fs::write(&outside, "127.0.0.1 localhost\n").expect("target");
+        crate::tun::HostsBlock::new(link.clone())
+            .write(&entry)
+            .expect("an existing link target is written through");
+        assert!(std::fs::symlink_metadata(&link)
+            .expect("link")
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::read_to_string(&outside)
+            .expect("target")
+            .contains("b.example"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn the_hosts_file_is_the_system_one() {
         assert_eq!(

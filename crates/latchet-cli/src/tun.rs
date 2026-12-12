@@ -952,7 +952,18 @@ impl HostsBlock {
             .as_ref()
             .is_some_and(|metadata| metadata.file_type().is_symlink())
         {
-            // A symlinked hosts file must keep being a symlink.
+            // A symlinked hosts file must keep being a symlink. A link to
+            // nothing is not followed: writing would create a file wherever
+            // it points.
+            if std::fs::metadata(&self.path).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "{} is a link to a file that does not exist",
+                        self.path.display()
+                    ),
+                ));
+            }
             std::fs::write(&self.path, next)?;
             return Ok(true);
         }
@@ -968,18 +979,24 @@ impl HostsBlock {
             .unwrap_or("hosts");
         let temporary = parent.join(format!(".{name}.latchet.tmp"));
         let _ = std::fs::remove_file(&temporary);
-        let prepared = std::fs::write(&temporary, next).and_then(|()| {
+        let prepared = crate::sys::tun::create_world_readable(&temporary).and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(next.as_bytes())?;
             if let Some(metadata) = metadata.as_ref() {
-                // A hosts file is world readable; the replacement must keep
-                // whatever permissions this machine gave it.
-                std::fs::set_permissions(&temporary, metadata.permissions())?;
+                // The replacement keeps whatever permissions this machine
+                // gave its hosts file; a new one stays world readable.
+                file.set_permissions(metadata.permissions())?;
             }
             Ok(())
         });
-        if prepared.is_ok() && std::fs::rename(&temporary, &self.path).is_ok() {
+        let renamed = prepared.and_then(|()| std::fs::rename(&temporary, &self.path));
+        let Err(error) = renamed else {
             return Ok(true);
-        }
+        };
         let _ = std::fs::remove_file(&temporary);
+        if metadata.is_none() {
+            return Err(error);
+        }
         // A hosts file that is a mount point (a container, for example) cannot
         // be replaced by a rename, so the block is rewritten in place as a
         // fallback.

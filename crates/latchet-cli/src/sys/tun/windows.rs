@@ -68,6 +68,16 @@ const RING_CAPACITY: u32 = 0x10_0000;
 /// Packets queued between the reader thread and the packet loop.
 const READ_QUEUE: usize = 256;
 
+/// Creates `path` for writing, and fails when anything is already there, a
+/// link included. The new file inherits the directory's access list, which is
+/// what the system's own hosts file has.
+pub fn create_world_readable(path: &std::path::Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
 /// The hosts file whose managed block names the peers.
 pub fn default_hosts_path() -> PathBuf {
     super::system_directory().join(r"drivers\etc\hosts")
