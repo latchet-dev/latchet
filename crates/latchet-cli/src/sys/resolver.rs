@@ -741,6 +741,12 @@ pub const OPENWRT_DNSMASQ_INIT: &str = "/etc/init.d/dnsmasq";
 
 const UCI_SERVER: &str = "dhcp.@dnsmasq[0].server";
 
+/// The domain and the address of a `/<domain>/<address>` server entry.
+fn split_entry(entry: &str) -> Option<(String, Ipv4Addr)> {
+    let (domain, address) = entry.strip_prefix('/')?.rsplit_once('/')?;
+    Some((domain.to_owned(), address.parse().ok()?))
+}
+
 impl DnsmasqLink {
     /// The configuration, when the machine is an OpenWrt router with `uci`.
     pub fn detect(runner: Arc<dyn CommandRunner>) -> Option<Self> {
@@ -781,7 +787,8 @@ impl DnsmasqLink {
         if *added == wanted {
             return Ok(false);
         }
-        let mut changed = self.remove_entries(resolver, &mut added)?;
+        let domains: Vec<String> = valid_domains(&domains.route).into_iter().cloned().collect();
+        let mut changed = self.remove_entries(resolver, &domains, &mut added)?;
         for entry in &wanted {
             run_checked(
                 self.runner.as_ref(),
@@ -798,17 +805,35 @@ impl DnsmasqLink {
         Ok(changed)
     }
 
-    /// Removes every entry that points at the answerer.
+    /// Removes every entry this link added, and every other one that points
+    /// at the answerer it wrote.
     pub fn revert(&self) -> io::Result<()> {
         let mut added = self.added.lock().unwrap_or_else(|p| p.into_inner());
-        let removed = self.remove_entries(latchet_proto::naming::DNS_OVERLAY_ADDR, &mut added)?;
+        let written: Vec<(String, Ipv4Addr)> = added
+            .iter()
+            .filter_map(|entry| split_entry(entry))
+            .collect();
+        let Some((_, resolver)) = written.first().cloned() else {
+            return Ok(());
+        };
+        let domains: Vec<String> = written.into_iter().map(|(domain, _)| domain).collect();
+        let removed = self.remove_entries(resolver, &domains, &mut added)?;
         if removed {
             self.commit_and_reload()?;
         }
         Ok(())
     }
 
-    fn remove_entries(&self, resolver: Ipv4Addr, added: &mut Vec<String>) -> io::Result<bool> {
+    /// Removes the entries that point at `resolver`, and those for one of
+    /// `domains` that point at the answerer of another candidate block: a run
+    /// that was killed on one block and starts on another leaves them behind.
+    /// Another daemon's entries for other domains are left alone.
+    fn remove_entries(
+        &self,
+        resolver: Ipv4Addr,
+        domains: &[String],
+        added: &mut Vec<String>,
+    ) -> io::Result<bool> {
         let listed = self.runner.run(
             &self.uci.to_string_lossy(),
             &[
@@ -817,11 +842,22 @@ impl DnsmasqLink {
                 UCI_SERVER.to_owned(),
             ],
         )?;
-        let tail = format!("/{resolver}");
+        let answerers: Vec<Ipv4Addr> = latchet_tun::LocalBlock::candidates()
+            .into_iter()
+            .map(|block| block.dns())
+            .collect();
         let mut stale: Vec<String> = listed
             .stdout
             .split_whitespace()
-            .filter(|entry| entry.starts_with('/') && entry.ends_with(&tail))
+            .filter(|entry| {
+                split_entry(entry).is_some_and(|(domain, address)| {
+                    address == resolver
+                        || (answerers.contains(&address)
+                            && domains
+                                .iter()
+                                .any(|ours| ours.eq_ignore_ascii_case(&domain)))
+                })
+            })
             .map(str::to_owned)
             .collect();
         for entry in added.drain(..) {
@@ -1390,6 +1426,65 @@ mod tests {
                 "nameserver 100.127.255.53\nsearch latchet.internal\n"
             )]
         );
+    }
+
+    /// A run killed on one block leaves entries at that block's answerer; the
+    /// next run on another block removes them for its own domains, leaves the
+    /// entries of another daemon alone, and reverts only what it wrote.
+    #[cfg(unix)]
+    #[test]
+    fn openwrt_dnsmasq_cleans_up_entries_of_another_block() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temporary("dnsmasq-blocks");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (release, uci, init) = (
+            dir.join("openwrt_release"),
+            dir.join("uci"),
+            dir.join("dnsmasq"),
+        );
+        std::fs::write(&release, "DISTRIB_ID='OpenWrt'\n").expect("release");
+        std::fs::write(&init, "#!/bin/sh\n").expect("init");
+        std::fs::write(&uci, "#!/bin/sh\n").expect("uci");
+        std::fs::set_permissions(&uci, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let recording = Arc::new(RecordingRunner::default());
+        *recording.stdout.lock().expect("runner lock") = String::from(
+            "/latchet.internal/198.19.255.53 /other.internal/100.127.255.53 /lan/203.0.113.1",
+        );
+        let link = DnsmasqLink::detect_with(
+            &release,
+            &uci,
+            &init,
+            recording.clone() as Arc<dyn CommandRunner>,
+        )
+        .expect("openwrt");
+        let deleted = |from: usize| -> Vec<String> {
+            recording.calls()[from..]
+                .iter()
+                .filter(|(_, args)| args.first().is_some_and(|arg| arg == "del_list"))
+                .map(|(_, args)| args[1].clone())
+                .collect()
+        };
+        let ours = domains(&["latchet.internal"], &["latchet.internal"]);
+        link.write(Ipv4Addr::new(198, 18, 255, 53), &ours)
+            .expect("write");
+        assert_eq!(
+            deleted(0),
+            vec![String::from(
+                "dhcp.@dnsmasq[0].server=/latchet.internal/198.19.255.53"
+            )]
+        );
+        *recording.stdout.lock().expect("runner lock") = String::from(
+            "/latchet.internal/198.18.255.53 /other.internal/100.127.255.53 /lan/203.0.113.1",
+        );
+        let before = recording.calls().len();
+        link.revert().expect("revert");
+        assert_eq!(
+            deleted(before),
+            vec![String::from(
+                "dhcp.@dnsmasq[0].server=/latchet.internal/198.18.255.53"
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Execute bits exist on Unix only, where these tools live.

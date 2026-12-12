@@ -866,6 +866,7 @@ impl HostsBlock {
     /// name are skipped: a name that is written into the hosts file must not be
     /// able to add lines of its own.
     pub fn write(&self, entries: &[(IpAddr, String)]) -> io::Result<bool> {
+        let _lock = lock_directory_of(&self.path);
         let current = self.read()?;
         let next = render(
             &current,
@@ -877,6 +878,7 @@ impl HostsBlock {
 
     /// Removes the managed block and reports whether the file changed.
     pub fn remove(&self) -> io::Result<bool> {
+        let _lock = lock_directory_of(&self.path);
         let current = self.read()?;
         let next = render(&current, None, &self.instance);
         self.rewrite(&current, &next)
@@ -964,7 +966,7 @@ impl HostsBlock {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("hosts");
-        let temporary = parent.join(format!(".{name}.latchet.tmp"));
+        let temporary = parent.join(temporary_name(name, &self.instance));
         let _ = std::fs::remove_file(&temporary);
         let prepared = std::fs::write(&temporary, next).and_then(|()| {
             if let Some(metadata) = metadata.as_ref() {
@@ -1170,8 +1172,19 @@ impl ResolvBlock {
     /// written, is left as it is: the names are then carried by the hosts
     /// file, and [ResolvBlock::conflict] says why the file was not used.
     pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
+        let _lock = lock_directory_of(&self.path);
         let reason = managed_elsewhere(&self.path)
-            .map(|target| format!("it is a link to {target}, which another program manages"));
+            .map(|target| format!("it is a link to {target}, which another program manages"))
+            .or_else(|| {
+                // Two daemons that each restore the file they found would put
+                // back each other's stale answerer; the first one keeps it.
+                read_file_or_empty(&self.path)
+                    .ok()
+                    .filter(|bytes| {
+                        other_instance_resolver(&String::from_utf8_lossy(bytes), &self.instance)
+                    })
+                    .map(|_| String::from("another Latchet daemon on this host manages it"))
+            });
         let result = match reason {
             Some(reason) => Err(io::Error::other(reason)),
             None => self.write_block(resolver, domains),
@@ -1217,12 +1230,13 @@ impl ResolvBlock {
         if current == next.as_bytes() {
             return Ok(false);
         }
-        write_file(&self.path, next.as_bytes())?;
+        write_file(&self.path, next.as_bytes(), &self.instance)?;
         Ok(true)
     }
 
     /// Restores the exact bytes the first run found and drops the backup.
     pub fn remove(&self) -> io::Result<bool> {
+        let _lock = lock_directory_of(&self.path);
         self.adopt_legacy_backup()?;
         let original = match std::fs::read(&self.backup) {
             Ok(bytes) => bytes,
@@ -1238,7 +1252,7 @@ impl ResolvBlock {
         let current = read_file_or_empty(&self.path)?;
         let changed = current != original;
         if changed {
-            write_file(&self.path, &original)?;
+            write_file(&self.path, &original, &self.instance)?;
         }
         std::fs::remove_file(&self.backup)?;
         Ok(changed)
@@ -1366,6 +1380,23 @@ impl Resolver {
         }
     }
 
+    /// Where another program kept the network's domain for itself, so the
+    /// last write did not connect the answerer for it, when that happened.
+    ///
+    /// Only connections that step aside for another program's configuration
+    /// say so: the NRPT rules, the resolver files and the resolver file
+    /// block. The others are connected per link next to whatever else is
+    /// there. Reading it costs no command.
+    pub fn left_to_others(&self, domains: &Domains) -> Option<String> {
+        let conflicts = match self {
+            Resolver::Managed(block) => block.conflict().into_iter().collect(),
+            Resolver::Directory(files) => files.conflicts(domains),
+            Resolver::Nrpt(rules) => rules.conflicts(),
+            _ => Vec::new(),
+        };
+        conflicts.into_iter().next().map(|conflict| conflict.place)
+    }
+
     /// Restores the resolver configuration this process found.
     pub fn remove(&self) -> io::Result<()> {
         match self {
@@ -1402,10 +1433,53 @@ fn managed_elsewhere(path: &Path) -> Option<String> {
     let target = std::fs::canonicalize(path)
         .or_else(|_| std::fs::read_link(path))
         .ok()?;
-    ["/run/", "/var/run/", "/usr/lib/systemd/", "/lib/systemd/"]
-        .iter()
-        .any(|prefix| target.starts_with(prefix))
-        .then(|| target.display().to_string())
+    // macOS resolves /var/run to /private/var/run.
+    [
+        "/run/",
+        "/var/run/",
+        "/private/var/run/",
+        "/usr/lib/systemd/",
+        "/lib/systemd/",
+    ]
+    .iter()
+    .any(|prefix| target.starts_with(prefix))
+    .then(|| target.display().to_string())
+}
+
+/// True when `text` holds the resolver block of another daemon than
+/// `instance`. The untagged block of an older version is every daemon's to
+/// clean up and does not count.
+fn other_instance_resolver(text: &str, instance: &str) -> bool {
+    let own = mark(instance, RESOLV_BEGIN_TEXT);
+    let tail = format!("]: {RESOLV_BEGIN_TEXT}");
+    text.lines()
+        .map(str::trim)
+        .any(|line| line != own && line.starts_with("# latchet[") && line.ends_with(&tail))
+}
+
+/// The temporary file a daemon writes before it renames it over `name`;
+/// each daemon has its own, so two never write into one.
+fn temporary_name(name: &str, instance: &str) -> String {
+    if instance.is_empty() {
+        format!(".{name}.latchet.tmp")
+    } else {
+        format!(".{name}.latchet-{instance}.tmp")
+    }
+}
+
+/// Locks the directory of a file several daemons on this host change, while
+/// one of them reads, changes and writes it back; without it each would
+/// write back what it read and drop the other's block. The lock is advisory
+/// and released when the returned handle is dropped. Where the directory
+/// cannot be locked the file is changed without it.
+fn lock_directory_of(path: &Path) -> Option<std::fs::File> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let directory = std::fs::File::open(parent).ok()?;
+    directory.lock().ok()?;
+    Some(directory)
 }
 
 fn read_file_or_empty(path: &Path) -> io::Result<Vec<u8>> {
@@ -1422,7 +1496,7 @@ fn read_file_or_empty(path: &Path) -> io::Result<Vec<u8>> {
 /// reader never sees a half written resolver file; a file that is a mount point
 /// (a container's resolver file usually is) cannot be replaced that way and is
 /// written in place instead.
-fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write_file(path: &Path, bytes: &[u8], instance: &str) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1437,7 +1511,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return std::fs::write(path, bytes);
     }
-    let temporary = parent.join(format!(".{name}.latchet.tmp"));
+    let temporary = parent.join(temporary_name(name, instance));
     let _ = std::fs::remove_file(&temporary);
     let metadata = std::fs::metadata(path).ok();
     let prepared = std::fs::write(&temporary, bytes).and_then(|()| {
@@ -1597,6 +1671,8 @@ pub struct TunBridge {
     closed: watch::Receiver<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     cleaned: AtomicBool,
+    /// True when the stack and the device were given the IPv6 overlay.
+    ipv6: bool,
 }
 
 impl std::fmt::Debug for TunBridge {
@@ -1629,23 +1705,20 @@ impl TunBridge {
         let name = device.name().to_owned();
         info!(device = %name, "TUN device created");
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
-        if let (Some(addr6), Some((_, prefix6))) = (options.address_v6, options.overlay_v6) {
-            if let Err(error) = configure_ipv6_address(runner.as_ref(), &name, addr6, prefix6) {
-                warn!(
-                    device = %name,
-                    %error,
-                    "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
-                );
-                options.address_v6 = None;
-                options.overlay_v6 = None;
-            }
-        }
+        let owner = reserved_ipv6_owner(&name);
+        give_device_ipv6(runner.as_ref(), &name, &mut options, owner);
         start_with_io(device, name, options, network, runner).await
     }
 
     /// The interface name the kernel assigned.
     pub fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    /// True when the device carries the IPv6 overlay: it was asked for and
+    /// the device accepted the address.
+    pub fn has_ipv6(&self) -> bool {
+        self.ipv6
     }
 
     /// Waits until the packet loop stopped, by itself or after [shutdown].
@@ -1803,6 +1876,53 @@ impl Drop for TunBridge {
 ///
 /// Tests use this with an in-memory pair; [TunBridge::start] passes the real
 /// device.
+/// The other device on this host that routes the reserved IPv6 range of
+/// mapped names, when there is one.
+///
+/// The range is the same for every daemon, so a second daemon that routed it
+/// too would take the first one's IPv6 connections and remove its routes on
+/// exit. The first one keeps it; the second runs IPv4 only.
+pub fn reserved_ipv6_owner(device: &str) -> Option<String> {
+    crate::sys::host_net::route_device_v6(HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX)
+        .ok()
+        .flatten()
+        .filter(|owner| owner != device)
+}
+
+/// Adds the IPv6 overlay address to the device, or drops IPv6 from `options`
+/// when the device refuses it or `owner`, another device, routes the reserved
+/// range already, so the stack, the names and the leak check carry only what
+/// the device really has.
+fn give_device_ipv6(
+    runner: &dyn CommandRunner,
+    device: &str,
+    options: &mut TunOptions,
+    owner: Option<String>,
+) {
+    let (Some(addr6), Some((_, prefix6))) = (options.address_v6, options.overlay_v6) else {
+        return;
+    };
+    if let Some(owner) = owner {
+        warn!(
+            device = %device,
+            %owner,
+            "another TUN device on this host already routes the reserved IPv6 range; continuing with IPv4 only"
+        );
+        options.address_v6 = None;
+        options.overlay_v6 = None;
+        return;
+    }
+    if let Err(error) = configure_ipv6_address(runner, device, addr6, prefix6) {
+        warn!(
+            device = %device,
+            %error,
+            "IPv6 overlay address could not be added to TUN device; continuing with IPv4 only"
+        );
+        options.address_v6 = None;
+        options.overlay_v6 = None;
+    }
+}
+
 async fn start_with_io<IO: IpPacketIo + 'static>(
     io: IO,
     device_name: String,
@@ -1918,6 +2038,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         closed,
         tasks: Mutex::new(vec![packet_loop, supervisor]),
         cleaned: AtomicBool::new(false),
+        ipv6: options.overlay_v6.is_some(),
     };
     // Install the routes the device needs before the caller treats the bridge as
     // started; a failure is logged by the route helper and does not stop the
@@ -2625,6 +2746,109 @@ mod tests {
             std::fs::read_to_string(&path).expect("hosts"),
             "127.0.0.1 localhost\n"
         );
+    }
+
+    /// A daemon that writes its hosts block while another one keeps
+    /// rewriting its own still finds its block afterwards: the other never
+    /// writes back a file it read before this write.
+    #[test]
+    fn a_hosts_block_written_while_another_daemon_writes_is_kept() {
+        let path = temp_dir().join("hosts");
+        for trial in 0..20u8 {
+            std::fs::write(&path, "127.0.0.1 localhost\n").expect("hosts");
+            let busy = HostsBlock::new(&path).with_instance("bbbbbbbb");
+            let started = Arc::new(std::sync::Barrier::new(2));
+            let writer = {
+                let started = Arc::clone(&started);
+                std::thread::spawn(move || {
+                    started.wait();
+                    for round in 0..50u8 {
+                        let entries = vec![(
+                            IpAddr::from([100, 127, 1, round]),
+                            String::from("b.two.internal"),
+                        )];
+                        busy.write(&entries).expect("write");
+                    }
+                })
+            };
+            started.wait();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let once = HostsBlock::new(&path).with_instance("aaaaaaaa");
+            once.write(&[(
+                IpAddr::from([100, 127, 0, 1]),
+                String::from("a.one.internal"),
+            )])
+            .expect("write");
+            writer.join().expect("writer");
+            let written = std::fs::read_to_string(&path).expect("hosts");
+            assert!(
+                written.contains("a.one.internal"),
+                "trial {trial}: {written}"
+            );
+            assert!(
+                written.contains("b.two.internal"),
+                "trial {trial}: {written}"
+            );
+        }
+    }
+
+    /// A second daemon with --dns=resolv-conf leaves the resolver file to the
+    /// first: restoring what each found would bring back a stale answerer.
+    #[test]
+    fn a_second_daemon_leaves_the_resolver_file_to_the_first() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        let original = "nameserver 1.1.1.1\n";
+        std::fs::write(&path, original).expect("resolver file");
+        let domains = Domains {
+            search: vec![String::from("latchet.internal")],
+            route: Vec::new(),
+        };
+        let first = ResolvBlock::new(&path).with_instance("aaaaaaaa");
+        let second = ResolvBlock::new(&path).with_instance("bbbbbbbb");
+        assert!(first
+            .write(Ipv4Addr::new(100, 127, 255, 53), &domains)
+            .expect("first"));
+        let by_first = std::fs::read_to_string(&path).expect("resolver file");
+        assert!(!second
+            .write(Ipv4Addr::new(198, 19, 255, 53), &domains)
+            .expect("second"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("resolver file"),
+            by_first
+        );
+        let conflict = second.conflict().expect("a conflict");
+        assert!(
+            conflict.place.contains("another Latchet daemon"),
+            "{conflict:?}"
+        );
+        assert!(!second.backup_path().exists());
+        second.remove().expect("second stops");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("resolver file"),
+            by_first
+        );
+        first.remove().expect("first stops");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("resolver file"),
+            original
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// macOS keeps the resolver runtime files under /private/var/run; a link
+    /// there belongs to the system.
+    #[cfg(unix)]
+    #[test]
+    fn a_resolver_file_linked_into_the_macos_run_directory_is_managed_elsewhere() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("/private/var/run/resolv.conf", &path).expect("link");
+        assert_eq!(
+            managed_elsewhere(&path).as_deref(),
+            Some("/private/var/run/resolv.conf")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3689,6 +3913,59 @@ mod tests {
             &[],
         ));
         (client_seq + 1, peer_next)
+    }
+
+    /// A device that refuses its IPv6 address leaves the bridge without IPv6,
+    /// so the names and the leak check do not count on an address the device
+    /// does not have.
+    #[tokio::test]
+    async fn a_device_that_refuses_ipv6_leaves_the_bridge_without_it() {
+        let net6: Ipv6Addr = "fd88:833a:6602::".parse().expect("prefix");
+        let own6: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128"
+            .parse()
+            .expect("address");
+        for refused in [true, false] {
+            let dir = temp_dir();
+            let hosts_path = dir.join("hosts");
+            std::fs::write(&hosts_path, "").expect("hosts file");
+            let runner = Arc::new(FakeRunner::default());
+            *runner.failing.lock().expect("runner lock") = refused;
+            let mut options = TunOptions::new(test_block());
+            options.hosts_path = hosts_path;
+            options.address_v6 = Some(own6);
+            options.overlay_v6 = Some((net6, OVERLAY_V6_PREFIX));
+            give_device_ipv6(runner.as_ref(), "test0", &mut options, None);
+            *runner.failing.lock().expect("runner lock") = false;
+            let (io, _app) = packet_pair();
+            let (network, ..) = fake_network();
+            let bridge = start_with_io(io, String::from("test0"), options, network, runner)
+                .await
+                .expect("bridge");
+            assert_eq!(bridge.has_ipv6(), !refused, "refused: {refused}");
+            let _ = bridge.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A second daemon whose reserved IPv6 range another device routes runs
+    /// IPv4 only and does not touch the device's IPv6.
+    #[test]
+    fn a_reserved_ipv6_range_routed_by_another_device_leaves_ipv6_off() {
+        let runner = FakeRunner::default();
+        let mut options = TunOptions::new(test_block());
+        options.address_v6 = Some("fd88:833a:6602::1".parse().expect("address"));
+        options.overlay_v6 = Some((
+            "fd88:833a:6602::".parse().expect("prefix"),
+            OVERLAY_V6_PREFIX,
+        ));
+        give_device_ipv6(
+            &runner,
+            "latchet1",
+            &mut options,
+            Some(String::from("latchet0")),
+        );
+        assert_eq!((options.address_v6, options.overlay_v6), (None, None));
+        assert!(runner.calls().is_empty());
     }
 
     struct TestBridge {

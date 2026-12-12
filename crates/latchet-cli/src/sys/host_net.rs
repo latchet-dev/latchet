@@ -10,6 +10,7 @@
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::Path;
+use std::time::Duration;
 
 use latchet_proto::ip::Ipv4Cidr;
 
@@ -49,13 +50,46 @@ pub fn gather(
     facts.tailscale = tailscale_marker();
     facts.routes = routes;
     facts.gateways = gateways;
-    if let Ok(text) = std::fs::read_to_string(resolv_conf) {
+    if cfg!(windows) {
+        // Windows keeps its name servers per interface, not in a file.
+        if let Ok(text) = run_tool(
+            &crate::sys::tun::netsh(),
+            &["interface", "ipv4", "show", "dnsservers"],
+        ) {
+            facts.nameservers = parse_netsh_dns_servers(&text);
+        }
+    } else if let Ok(text) = std::fs::read_to_string(resolv_conf) {
         facts.nameservers = parse_nameservers(&text);
     }
     if let Some(host) = control_host {
         facts.control = resolve_ipv4(host);
     }
+    facts.fake_ip = fake_ip_probe();
     Ok(facts)
+}
+
+/// How long the fake-ip probe waits for the system resolver. A resolver that
+/// does not answer in time is no fake-ip server as far as the block choice
+/// goes, and the start does not wait for it.
+const FAKE_IP_PROBE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Looks the public probe name up through the system resolver and returns the
+/// answer that can only be a fake-ip address, if there is one.
+///
+/// The lookup runs on its own thread so the wait is bounded; a lookup that
+/// outlasts it finishes in the background and is dropped.
+fn fake_ip_probe() -> Option<Ipv4Addr> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(String::from("fake-ip-probe"))
+        .spawn(move || {
+            // The trailing dot keeps the search domains out of the lookup.
+            let name = format!("{}.", latchet_proto::naming::FAKE_IP_PROBE_NAME);
+            let _ = sender.send(resolve_ipv4(&name));
+        })
+        .ok()?;
+    let answers = receiver.recv_timeout(FAKE_IP_PROBE_WAIT).ok()?;
+    latchet_tun::block::fake_ip_answer(&answers)
 }
 
 /// Finds Tailscale's footprint on this Linux host: its interface, or the
@@ -143,6 +177,45 @@ pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
         return Ok(None);
     }
     Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The interface of the route for exactly `network/prefix`, when the main
+/// table has one.
+///
+/// Linux reads it with `ip -6 route show exact`, macOS with `route -n get`,
+/// which answers for the route that matches and names its destination.
+/// Elsewhere the answer is `Unsupported`.
+pub fn route_device_v6(network: Ipv6Addr, prefix: u8) -> io::Result<Option<String>> {
+    if cfg!(target_os = "macos") {
+        let text = run_tool("route", &["-n", "get", "-inet6", &network.to_string()]);
+        return Ok(text.ok().and_then(|text| exact_bsd_route(&text, network)));
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let text = run_ip(&[
+        "-6",
+        "route",
+        "show",
+        "exact",
+        &format!("{network}/{prefix}"),
+    ])?;
+    Ok(text.lines().find_map(parse_route_get))
+}
+
+/// The interface of a `route -n get` answer whose destination is `network`
+/// itself, not a wider route such as the default one.
+fn exact_bsd_route(text: &str, network: Ipv6Addr) -> Option<String> {
+    let route = BsdRoute::parse(text)?;
+    let destination = route
+        .destination
+        .split('%')
+        .next()?
+        .parse::<Ipv6Addr>()
+        .ok()?;
+    (destination == network)
+        .then_some(route.interface)
+        .flatten()
 }
 
 /// Reports whether IPv6 is disabled on this Linux host (or on `device` if given).
@@ -254,22 +327,25 @@ pub fn parse_addresses(text: &str) -> Vec<Subnet> {
             continue;
         };
         let device = device.trim_end_matches(':');
-        // A point-to-point address prints "local peer remote/prefix"; the
-        // remote end is the subnet that matters.
-        let text = if first.contains('/') {
-            Some(*first)
-        } else {
-            tokens
-                .iter()
-                .position(|token| *token == "peer")
-                .and_then(|peer| tokens.get(peer + 1).copied())
-        };
-        if let Some(cidr) = text.and_then(parse_destination) {
-            subnets.push(Subnet {
-                device: device.to_owned(),
-                cidr,
-            });
+        // A point-to-point address prints "local peer remote/prefix": the
+        // remote end is the subnet, and the local end is an address of this
+        // host as well, wherever it lies.
+        if first.contains('/') {
+            if let Some(cidr) = parse_destination(first) {
+                subnets.push(Subnet {
+                    device: device.to_owned(),
+                    cidr,
+                });
+            }
+            continue;
         }
+        let remote = tokens
+            .iter()
+            .position(|token| *token == "peer")
+            .and_then(|peer| tokens.get(peer + 1).copied())
+            .and_then(parse_destination);
+        let local = first.parse::<Ipv4Addr>().ok();
+        push_point_to_point(&mut subnets, device, local, remote);
     }
     subnets
 }
@@ -397,6 +473,23 @@ pub fn parse_nameservers(text: &str) -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// Parses `netsh interface ipv4 show dnsservers`: every IPv4 address in it.
+///
+/// The labels are translated on localised systems, so only the addresses are
+/// read; the output names interfaces and servers and nothing else that parses
+/// as an address.
+pub fn parse_netsh_dns_servers(text: &str) -> Vec<Ipv4Addr> {
+    let mut found: Vec<Ipv4Addr> = Vec::new();
+    for word in text.lines().take(MAX_LINES).flat_map(str::split_whitespace) {
+        if let Ok(address) = word.parse::<Ipv4Addr>() {
+            if !address.is_unspecified() && !found.contains(&address) {
+                found.push(address);
+            }
+        }
+    }
+    found
+}
+
 /// Parses the interface of `ip -4 route get` output.
 pub fn parse_route_get(text: &str) -> Option<String> {
     let first = text.lines().next()?;
@@ -405,10 +498,33 @@ pub fn parse_route_get(text: &str) -> Option<String> {
     tokens.get(at + 1).map(|device| (*device).to_owned())
 }
 
+/// The subnet of a point-to-point address's remote end, and its local end as
+/// one address when the remote subnet does not hold it: another VPN may put
+/// its local end in a candidate block while the remote end lies elsewhere.
+fn push_point_to_point(
+    subnets: &mut Vec<Subnet>,
+    device: &str,
+    local: Option<Ipv4Addr>,
+    remote: Option<Ipv4Cidr>,
+) {
+    if let Some(cidr) = remote {
+        subnets.push(Subnet {
+            device: device.to_owned(),
+            cidr,
+        });
+    }
+    if let Some(local) = local.filter(|local| !remote.is_some_and(|cidr| cidr.contains(*local))) {
+        subnets.push(Subnet {
+            device: device.to_owned(),
+            cidr: Ipv4Cidr::new(local, 32),
+        });
+    }
+}
+
 /// Parses macOS `ifconfig`: the IPv4 subnet of every interface address.
 ///
 /// A point-to-point address (`inet A --> B netmask M`) counts as the subnet of
-/// its remote end, as on Linux.
+/// its remote end, and its local end as one address, as on Linux.
 pub fn parse_ifconfig(text: &str) -> Vec<Subnet> {
     let mut subnets = Vec::new();
     let mut device = String::new();
@@ -433,16 +549,21 @@ pub fn parse_ifconfig(text: &str) -> Vec<Subnet> {
                 .and_then(|at| tokens.get(at + 1))
                 .copied()
         };
-        let address = value_after("-->")
-            .and_then(|text| text.parse::<Ipv4Addr>().ok())
-            .unwrap_or(local);
         let Some(prefix) = value_after("netmask").and_then(parse_hex_mask) else {
             continue;
         };
-        subnets.push(Subnet {
-            device: device.clone(),
-            cidr: Ipv4Cidr::new(address, prefix),
-        });
+        match value_after("-->").and_then(|text| text.parse::<Ipv4Addr>().ok()) {
+            Some(remote) => push_point_to_point(
+                &mut subnets,
+                &device,
+                Some(local),
+                Some(Ipv4Cidr::new(remote, prefix)),
+            ),
+            None => subnets.push(Subnet {
+                device: device.clone(),
+                cidr: Ipv4Cidr::new(local, prefix),
+            }),
+        }
     }
     subnets
 }
@@ -586,10 +707,13 @@ mod tests {
                     2: eth0    inet 172.30.0.10/24 brd 172.30.0.255 scope global eth0\\       valid_lft forever\n\
                     5: ppp0    inet 10.9.0.1 peer 10.9.0.2/32 scope global ppp0\\       valid_lft forever\n";
         let subnets = parse_addresses(text);
-        assert_eq!(subnets.len(), 3);
+        assert_eq!(subnets.len(), 4);
         assert_eq!(subnets[1].device, "eth0");
         assert_eq!(subnets[1].cidr, Ipv4Cidr::parse("172.30.0.0/24").unwrap());
         assert_eq!(subnets[2].cidr, Ipv4Cidr::parse("10.9.0.2/32").unwrap());
+        // The local end of a point-to-point address is this host's too.
+        assert_eq!(subnets[3].device, "ppp0");
+        assert_eq!(subnets[3].cidr, Ipv4Cidr::parse("10.9.0.1/32").unwrap());
     }
 
     #[test]
@@ -626,6 +750,32 @@ mod tests {
         );
     }
 
+    /// Windows lists its name servers per interface; every one counts, also
+    /// on a translated system.
+    #[test]
+    fn windows_name_servers_come_from_netsh() {
+        let text = "\r\nConfiguration for interface \"Ethernet\"\r\n\
+                    \x20   DNS servers configured through DHCP:  198.18.0.2\r\n\
+                    \x20                                         10.213.0.53\r\n\
+                    \x20   Register with which suffix:           Primary only\r\n\r\n\
+                    Konfiguration der Schnittstelle \"WLAN\"\r\n\
+                    \x20   Statisch konfigurierte DNS-Server:    198.18.0.2\r\n\
+                    \x20   Statically Configured DNS Servers:    None\r\n";
+        assert_eq!(
+            parse_netsh_dns_servers(text),
+            vec![Ipv4Addr::new(198, 18, 0, 2), Ipv4Addr::new(10, 213, 0, 53)]
+        );
+    }
+
+    #[test]
+    fn a_macos_route_counts_only_for_its_own_destination() {
+        let network: Ipv6Addr = "fd81:a0f3:8d5a:1::".parse().unwrap();
+        let exact = "   route to: fd81:a0f3:8d5a:1::\ndestination: fd81:a0f3:8d5a:1::\n       mask: ffff:ffff:ffff:ffff::\n  interface: utun7\n";
+        assert_eq!(exact_bsd_route(exact, network), Some(String::from("utun7")));
+        let default = "   route to: fd81:a0f3:8d5a:1::\ndestination: default\n       mask: default\n    gateway: fe80::1%en0\n  interface: en0\n";
+        assert_eq!(exact_bsd_route(default, network), None);
+    }
+
     #[test]
     fn the_egress_device_comes_from_the_first_line() {
         assert_eq!(
@@ -648,9 +798,15 @@ mod tests {
                     \tether 00:00:5e:00:53:01\n\
                     \tinet 172.20.10.95 netmask 0xffffff00 broadcast 172.20.10.255\n\
                     utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\
-                    \tinet 10.235.0.3 --> 10.235.0.3 netmask 0xffffffff\n";
+                    \tinet 10.235.0.3 --> 10.235.0.3 netmask 0xffffffff\n\
+                    utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n\
+                    \tinet 100.127.9.9 --> 10.8.0.1 netmask 0xffffffff\n";
         let subnets = parse_ifconfig(text);
-        assert_eq!(subnets.len(), 3);
+        assert_eq!(subnets.len(), 5);
+        // A local end outside the remote subnet is an address of this host.
+        assert_eq!(subnets[3].cidr, Ipv4Cidr::parse("10.8.0.1/32").unwrap());
+        assert_eq!(subnets[4].device, "utun6");
+        assert_eq!(subnets[4].cidr, Ipv4Cidr::parse("100.127.9.9/32").unwrap());
         assert_eq!(subnets[0].cidr, Ipv4Cidr::parse("127.0.0.0/8").unwrap());
         assert_eq!(subnets[1].device, "en0");
         assert_eq!(subnets[1].cidr, Ipv4Cidr::parse("172.20.10.0/24").unwrap());

@@ -121,8 +121,11 @@ pub async fn start(
         names: OnceLock::new(),
     });
     let bridge = TunBridge::start(options, Arc::clone(&network) as Arc<dyn PeerNetwork>).await?;
-    let ip6 = overlay6_cidr.is_some()
+    // The bridge drops IPv6 when the device refuses the address; the names
+    // and the leak check follow what the device really carries.
+    let ip6 = bridge.has_ipv6()
         && crate::sys::host_net::ipv6_disabled(Some(bridge.device_name())) != Some(true);
+    guard.set_ipv6(ip6);
     let names = Arc::new(LocalNames::new(
         block,
         guard.seed(),

@@ -62,6 +62,9 @@ pub struct HostFacts {
     /// interface, which includes the replies a Latchet device receives, so no
     /// block inside that range is chosen next to it.
     pub tailscale: Option<String>,
+    /// The fake-ip address the system resolver gave for a public name, when
+    /// the DNS server hands those out.
+    pub fake_ip: Option<Ipv4Addr>,
 }
 
 /// What TUN mode takes over, as far as the conflict check is concerned.
@@ -157,6 +160,10 @@ pub struct TunChecks {
     /// Whether IPv6 is disabled on this host, when the platform can report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6_disabled: Option<bool>,
+    /// Why the DNS answerer is not connected to the system resolver although
+    /// the host has a way to connect it, and what names the peers instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_unused: Option<String>,
 }
 
 /// The checks one bridge keeps current for status and doctor.
@@ -364,6 +371,7 @@ pub fn block_facts(
         }
         out.reserved.push(HostAddress { address, owner });
     }
+    out.fake_ip = facts.fake_ip;
     out.route_targets = route_targets
         .iter()
         .filter(|(_, prefix)| *prefix != 0)
@@ -540,7 +548,7 @@ pub fn check_egress_v6(
         };
         checked += 1;
         let expected = if address == own {
-            matches!(found.as_deref(), Some("lo")) || found.as_deref() == Some(device)
+            is_loopback(found.as_deref()) || found.as_deref() == Some(device)
         } else {
             found.as_deref() == Some(device)
         };
@@ -1027,5 +1035,20 @@ mod tests {
         assert_eq!(stolen.state, EgressState::Error);
         assert_eq!(stolen.leaks.len(), 1);
         assert_eq!(stolen.leaks[0].device, "eth0");
+    }
+
+    /// macOS answers the adapter's own IPv6 address from lo0.
+    #[test]
+    fn the_own_ipv6_address_on_lo0_is_not_a_leak() {
+        let own: Ipv6Addr = "fd88:833a:6602:7b4e:61b8:69b4:5cb:a128".parse().unwrap();
+        let peer: Ipv6Addr = "fd88:833a:6602:ed53:8f7b:d3f9:387f:220e".parse().unwrap();
+        let result = check_egress_v6("utun5", own, &[peer], &|addr| {
+            Ok(Some(if addr == own {
+                String::from("lo0")
+            } else {
+                String::from("utun5")
+            }))
+        });
+        assert_eq!(result.state, EgressState::Ok, "{result:?}");
     }
 }

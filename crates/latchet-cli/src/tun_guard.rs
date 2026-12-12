@@ -74,6 +74,10 @@ pub struct TunGuard {
     lost6: watch::Sender<Option<String>>,
     /// True once IPv6 was taken off: it is not checked again in this run.
     ipv6_off: std::sync::atomic::AtomicBool,
+    /// True when the device carries the IPv6 overlay. A device that could not
+    /// be given its IPv6 address has nothing to leak, and asking the kernel
+    /// about that address would only find the host's default route.
+    ipv6_on: std::sync::atomic::AtomicBool,
 }
 
 /// A block given up for another one, and why.
@@ -238,7 +242,21 @@ impl TunGuard {
             lost,
             lost6,
             ipv6_off: std::sync::atomic::AtomicBool::new(false),
+            ipv6_on: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// Records whether the device carries the IPv6 overlay; the leak check
+    /// asks about IPv6 only when it does.
+    pub fn set_ipv6(&self, on: bool) {
+        self.ipv6_on.store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// True when the leak check asks about IPv6: the device carries it and it
+    /// was not taken off.
+    fn checks6(&self) -> bool {
+        self.ipv6_on.load(std::sync::atomic::Ordering::Acquire)
+            && !self.ipv6_off.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The block given up for this one when this start had to move.
@@ -465,7 +483,7 @@ impl TunGuard {
             takeover: takeover_for(self.block, relays.clone()),
             relays,
             resolver: own_resolver(&self.spec, self.block),
-            check6: !self.ipv6_off.load(std::sync::atomic::Ordering::Acquire),
+            check6: self.checks6(),
         }
     }
 }
@@ -503,6 +521,13 @@ struct Round {
     leak6: Option<String>,
 }
 
+/// Whether a round asks about the IPv6 overlay. Only Linux can tell that IPv6
+/// is switched off (`Some(true)`); elsewhere the answer is unknown and the
+/// check runs, since the device carries IPv6 whenever `check6` is set.
+fn checks_ipv6(check6: bool, ipv6_disabled: Option<bool>) -> bool {
+    check6 && ipv6_disabled != Some(true)
+}
+
 /// Reads the host and asks the kernel, off the async threads.
 async fn run_round(inputs: Arc<RoundInputs>) -> Option<Round> {
     tokio::task::spawn_blocking(move || round(&inputs))
@@ -521,7 +546,7 @@ fn round(inputs: &RoundInputs) -> Round {
         .first()
         .map(|leak| format!("traffic to {} leaves through {}", leak.address, leak.device));
     let mut leak6 = None;
-    if inputs.check6 && ipv6_disabled == Some(false) {
+    if checks_ipv6(inputs.check6, ipv6_disabled) {
         if let Some(own6) = inputs.own6 {
             let egress6 = check_egress_v6(
                 &inputs.device,
@@ -730,6 +755,57 @@ mod tests {
 
     fn candidates() -> Vec<LocalBlock> {
         LocalBlock::candidates()
+    }
+
+    fn bare_guard() -> TunGuard {
+        let (lost, _) = watch::channel(None);
+        let (lost6, _) = watch::channel(None);
+        TunGuard {
+            spec: GuardSpec {
+                device: String::from("latchet0"),
+                resolv_conf: PathBuf::from("/nonexistent"),
+                control_host: None,
+                dns: false,
+                state_dir: None,
+            },
+            checks: Arc::new(Mutex::new(TunChecks::default())),
+            device: Mutex::new(String::from("latchet0")),
+            facts_available: false,
+            wake: Notify::new(),
+            targets: Mutex::new(None),
+            block: candidates()[0],
+            seed: [0; 16],
+            active: Mutex::new(Vec::new()),
+            moved: None,
+            lost,
+            lost6,
+            ipv6_off: std::sync::atomic::AtomicBool::new(false),
+            ipv6_on: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// A device that could not be given its IPv6 address is not checked for
+    /// IPv6 leaks: the kernel would only show the host's default route for it.
+    #[test]
+    fn ipv6_is_checked_only_while_the_device_carries_it() {
+        let guard = bare_guard();
+        assert!(!guard.checks6());
+        guard.set_ipv6(true);
+        assert!(guard.checks6());
+        guard
+            .ipv6_off
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(!guard.checks6());
+    }
+
+    /// macOS cannot say whether IPv6 is switched off; the leak check must
+    /// still run there, and only a host that says it is off skips it.
+    #[test]
+    fn the_ipv6_leak_check_runs_where_the_ipv6_switch_cannot_be_read() {
+        assert!(checks_ipv6(true, None));
+        assert!(checks_ipv6(true, Some(false)));
+        assert!(!checks_ipv6(true, Some(true)));
+        assert!(!checks_ipv6(false, None));
     }
 
     #[test]

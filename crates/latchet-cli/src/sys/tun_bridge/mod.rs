@@ -312,24 +312,30 @@ async fn serve_dns_on(
     settings: &DnsSettings,
     responder: &Arc<Mutex<Responder>>,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, ErrorObject> {
-    let mut listeners: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-    for (listen, is_proxy) in [(settings.listen, false), (settings.local_proxy, true)]
-        .into_iter()
-        .filter_map(|(listen, is_proxy)| listen.map(|listen| (listen, is_proxy)))
-    {
-        // The proxy's address belongs to this host alone, whatever the
-        // preferences file says.
-        if is_proxy && !listen.ip().is_loopback() {
-            for listener in listeners {
-                listener.abort();
-                let _ = listener.await;
-            }
+    // The proxy's address belongs to this host alone, whatever the
+    // preferences file says.
+    if let Some(listen) = settings.local_proxy {
+        if !listen.ip().is_loopback() {
             return Err(ErrorObject::new(
                 latchet_proto::errors::ErrorCode::InvalidArgument,
                 format!("The local proxy address {listen} is not a loopback address."),
             )
             .with_hint("Set the local proxy to 127.0.0.1 or another loopback address."));
         }
+    }
+    let mut listeners: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut addresses: Vec<std::net::SocketAddrV4> = Vec::with_capacity(2);
+    // The container address and the proxy's may be the same; one socket
+    // serves both.
+    for listen in [settings.listen, settings.local_proxy]
+        .into_iter()
+        .flatten()
+    {
+        if !addresses.contains(&listen) {
+            addresses.push(listen);
+        }
+    }
+    for listen in addresses {
         match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
             Ok(socket) => {
                 tracing::info!(%listen, "the DNS answerer is also served on this address");
@@ -379,5 +385,29 @@ mod tests {
             limit.allow(std::net::IpAddr::from(number.to_be_bytes()), 1_000);
         }
         assert!(limit.windows.len() <= LIMITED_SOURCES);
+    }
+
+    /// The container address and the proxy's can be the same; serving both
+    /// must not try to bind the address twice.
+    #[tokio::test]
+    async fn the_same_address_for_containers_and_the_proxy_is_served_once() {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("free port");
+        let std::net::SocketAddr::V4(listen) = probe.local_addr().expect("address") else {
+            panic!("an IPv4 address");
+        };
+        drop(probe);
+        let block = LocalBlock::candidates()[0];
+        let responder = Arc::new(Mutex::new(Responder::for_block(block, 16, 60_000)));
+        let settings = DnsSettings {
+            enabled: true,
+            resolv_conf: false,
+            listen: Some(listen),
+            local_proxy: Some(listen),
+        };
+        let listeners = serve_dns_on(&settings, &responder).await.expect("served");
+        assert_eq!(listeners.len(), 1);
+        for listener in listeners {
+            listener.abort();
+        }
     }
 }

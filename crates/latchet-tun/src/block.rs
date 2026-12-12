@@ -30,6 +30,9 @@ pub const MIN_CONFLICTING_PREFIX: u8 = 8;
 /// The carrier-grade NAT range other overlay tools and carriers use.
 const CGNAT: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
 
+/// The range proxy tools hand out fake-ip addresses from.
+const FAKE_IP_RANGE: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(198, 18, 0, 0), 15);
+
 /// One /16 block of local-only addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LocalBlock {
@@ -177,6 +180,32 @@ pub struct HostFacts {
     pub cgnat_occupied: Option<String>,
     /// Destinations of the routes this node may use, without exit routes.
     pub route_targets: Vec<Ipv4Cidr>,
+    /// The fake-ip address the system resolver gave for a public name, when
+    /// it gave one (see [fake_ip_answer]). The DNS server's router routes
+    /// those addresses itself, without a route on this host to show it.
+    pub fake_ip: Option<Ipv4Addr>,
+}
+
+/// The answer among `answers` for a public name that can only be a fake-ip
+/// address: one in `198.18.0.0/15` or in a candidate block. No public name has
+/// an address there.
+pub fn fake_ip_answer(answers: &[Ipv4Addr]) -> Option<Ipv4Addr> {
+    answers.iter().copied().find(|address| {
+        FAKE_IP_RANGE.contains(*address)
+            || LocalBlock::candidates()
+                .iter()
+                .any(|block| block.contains(*address))
+    })
+}
+
+/// The range a fake-ip answer stands for: proxy tools take their addresses
+/// from all of `198.18.0.0/15`, anything else from the /16 around it.
+fn fake_ip_range(answer: Ipv4Addr) -> Ipv4Cidr {
+    if FAKE_IP_RANGE.contains(answer) {
+        FAKE_IP_RANGE
+    } else {
+        Ipv4Cidr::new(answer, 16)
+    }
 }
 
 /// A candidate that cannot be used, and why.
@@ -254,6 +283,14 @@ pub fn conflict(block: LocalBlock, facts: &HostFacts) -> Option<String> {
             "the {} {} is inside {block}",
             address.owner, address.address
         ));
+    }
+    if let Some(answer) = facts.fake_ip {
+        let range = fake_ip_range(answer);
+        if overlaps(range, cidr) {
+            return Some(format!(
+                "the DNS server answers public names with fake-ip addresses in {range} ({answer})"
+            ));
+        }
     }
     if let Some(target) = facts
         .route_targets
@@ -365,6 +402,43 @@ mod tests {
             choose(&candidates, Some(stray), &HostFacts::default()),
             Ok(candidates[0])
         );
+    }
+
+    /// A DNS server that hands out fake-ip addresses in 198.18.0.0/15 rules
+    /// out both blocks there, though no route on the host shows it.
+    #[test]
+    fn a_fake_ip_dns_server_rules_out_both_blocks_in_198_18() {
+        let candidates = LocalBlock::candidates();
+        let answer = fake_ip_answer(&[
+            Ipv4Addr::new(93, 184, 215, 14),
+            Ipv4Addr::new(198, 18, 61, 252),
+        ]);
+        assert_eq!(answer, Some(Ipv4Addr::new(198, 18, 61, 252)));
+        let facts = HostFacts {
+            routes: vec![route("100.127.0.0/16", "a VPN")],
+            fake_ip: answer,
+            ..HostFacts::default()
+        };
+        assert_eq!(choose(&candidates, None, &facts), Ok(candidates[3]));
+        let reason = conflict(candidates[1], &facts).expect("taken");
+        assert!(
+            reason.contains("fake-ip addresses in 198.18.0.0/15"),
+            "{reason}"
+        );
+        assert!(conflict(candidates[2], &facts).is_some());
+        // An ordinary public answer, or none, rules nothing out.
+        assert_eq!(fake_ip_answer(&[Ipv4Addr::new(93, 184, 215, 14)]), None);
+        assert_eq!(fake_ip_answer(&[]), None);
+        // A fake answer in another candidate rules out that block alone.
+        let facts = HostFacts {
+            fake_ip: fake_ip_answer(&[Ipv4Addr::new(10, 213, 9, 9)]),
+            ..HostFacts::default()
+        };
+        let free: Vec<bool> = candidates
+            .iter()
+            .map(|block| conflict(*block, &facts).is_none())
+            .collect();
+        assert_eq!(free, [true, true, true, false]);
     }
 
     #[test]

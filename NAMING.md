@@ -45,6 +45,7 @@ PyPI and npm ship alongside `v0.1.0`.
 | `RELAY_ROUTE_IPV4_CIDR` | 100.127.0.0/24 | The hop address of each relay in TUN traceroute replies, in the default local block |
 | `MAPPED_IPV4_CIDR` | 100.127.128.0/17 | Local-only addresses of TUN mode (names the resolver maps onto routes, connection identities, the resolver). In the default local block. Proxy tools use 198.18.0.0/15 for fake addresses, so TUN mode takes 198.19.0.0/16 or 198.18.0.0/16 only when nothing on the host uses it |
 | `LOCAL_BLOCK_CANDIDATES` | 100.127.0.0/16, 198.19.0.0/16, 198.18.0.0/16, 10.213.0.0/16 | Blocks TUN mode can take its local-only IPv4 addresses from, in order; a node takes the first one nothing on the host uses and keeps it |
+| `FAKE_IP_PROBE_NAME` | example.com | Public name TUN mode looks up through the system resolver; an answer in 198.18.0.0/15 means the DNS server hands out fake-ip addresses, and the blocks there are not used |
 | `LOCAL_BLOCK_SELF_HOST` | .1.1 | Host part of the TUN adapter address inside the chosen block |
 | `LOCAL_RESERVED_IPV6_CIDR` | fd81:a0f3:8d5a::/48 | Unique local IPv6 prefix kept for TUN mode's local-only use |
 | `DNS_OVERLAY_ADDR` | 100.127.255.53 | The local resolver of TUN mode, in the default local block |
