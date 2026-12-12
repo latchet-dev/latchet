@@ -820,11 +820,17 @@ impl RewriteHost for NodeRewriteHost {
 
     fn serve_udp(&self, destination: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
         let responder = lock_responder(&self.responder);
-        if destination.ip() != IpAddr::V4(responder.address()) {
+        if !is_dns_destination(responder.address(), destination) {
             return None;
         }
         responder.answer(payload, latchet_tun::now_ms())
     }
+}
+
+/// True for a datagram sent to the answerer's own address on the DNS port;
+/// any other port there is not a query and gets no answer.
+fn is_dns_destination(answerer: Ipv4Addr, destination: SocketAddr) -> bool {
+    destination.ip() == IpAddr::V4(answerer) && destination.port() == latchet_tun::dns::PORT
 }
 
 fn route_error(action: &str, error: io::Error) -> ErrorObject {
@@ -1005,6 +1011,23 @@ mod tests {
         assert!(error.message.contains("ip command"), "{}", error.message);
         assert!(error.hint.contains("iproute2"), "{}", error.hint);
         assert!(!error.message.contains("os error"), "{}", error.message);
+    }
+
+    #[test]
+    fn only_port_53_of_the_answerer_is_a_dns_destination() {
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        assert!(is_dns_destination(
+            answerer,
+            SocketAddr::from((answerer, 53))
+        ));
+        assert!(!is_dns_destination(
+            answerer,
+            SocketAddr::from((answerer, 5353))
+        ));
+        assert!(!is_dns_destination(
+            answerer,
+            SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 53))
+        ));
     }
 
     fn test_block() -> LocalBlock {

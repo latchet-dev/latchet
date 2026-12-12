@@ -11,7 +11,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -338,7 +337,10 @@ pub fn parse_route_interface(text: &str) -> Option<String> {
 }
 
 fn output(program: &str, args: &[&str]) -> Option<String> {
-    let result = Command::new(program).args(args).output().ok()?;
+    let result = crate::sys::tool::command(program)
+        .args(args)
+        .output()
+        .ok()?;
     result
         .status
         .success()

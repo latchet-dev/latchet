@@ -40,7 +40,7 @@ pub fn open(url: &str) -> bool {
             command
         }
         "windows" => {
-            let mut command = Command::new("rundll32");
+            let mut command = crate::sys::tool::command("rundll32");
             command.args(["url.dll,FileProtocolHandler", url]);
             command
         }

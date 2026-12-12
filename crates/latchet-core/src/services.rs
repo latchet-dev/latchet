@@ -1509,7 +1509,10 @@ async fn open_remote(
 ) -> Result<Box<dyn TunnelStream>, ErrorObject> {
     match access {
         ProxyAccess::Local(local) if !local.is_private(&target.host) => {
-            connect_direct(&target.host, target.port).await
+            connect_direct(&target.host, target.port, |address| {
+                local.is_own_listener(address)
+            })
+            .await
         }
         _ => Ok(Box::new(
             connect_target(services, &target.host, target.port).await?,
@@ -1518,7 +1521,11 @@ async fn open_remote(
 }
 
 /// Connects to a public destination with the system resolver.
-async fn connect_direct(host: &str, port: u16) -> Result<Box<dyn TunnelStream>, ErrorObject> {
+async fn connect_direct(
+    host: &str,
+    port: u16,
+    refused_address: impl Fn(std::net::SocketAddr) -> bool,
+) -> Result<Box<dyn TunnelStream>, ErrorObject> {
     if port == 0 {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -1538,6 +1545,9 @@ async fn connect_direct(host: &str, port: u16) -> Result<Box<dyn TunnelStream>, 
         .map_err(|_| not_found())?;
     let mut refused = None;
     for address in addresses {
+        if refused_address(address) {
+            continue;
+        }
         match tokio::net::TcpStream::connect(address).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);

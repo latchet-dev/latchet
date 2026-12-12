@@ -19,5 +19,6 @@ pub mod nrpt;
 pub mod signal;
 pub mod socket;
 pub mod state_dir;
+pub mod tool;
 pub mod tun;
 pub mod tun_bridge;

@@ -75,6 +75,14 @@ pub fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+fn create_temporary(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
 /// Replaces a file atomically: temporary file, flush, rename, flush directory.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
@@ -83,13 +91,16 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     let temporary = temporary_path(path);
     // The temporary file is created with its final mode, so the contents are
-    // never readable by other users, not even before the rename.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    // never readable by other users, not even before the rename. A leftover
+    // from a crash is removed and made again: opening it would keep whatever
+    // mode (or link) it had.
+    let mut file = match create_temporary(&temporary) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(&temporary)?;
+            create_temporary(&temporary)?
+        }
+        other => other?,
+    };
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -573,5 +584,40 @@ mod icmp_tests {
         assert!(flags
             .temporary
             .contains(&"240e:0:0:2::2".parse::<Ipv6Addr>().unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod private_write_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("latchet-atomic-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_does_not_keep_its_mode_or_link() {
+        let dir = scratch("leftover");
+        let path = dir.join("proxy.json");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"keep").expect("victim");
+        // A crash left a wide-open file, and someone put a link in its place.
+        let temporary = temporary_path(&path);
+        fs::write(&temporary, b"old").expect("leftover");
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)).expect("mode");
+        write_atomic_private(&path, b"secret").expect("first write");
+        assert_eq!(file_mode(&path).expect("mode"), Some(0o600));
+
+        fs::remove_file(&temporary).ok();
+        symlink(&victim, &temporary).expect("link");
+        write_atomic_private(&path, b"secret2").expect("second write");
+        assert_eq!(fs::read(&victim).expect("victim"), b"keep");
+        assert_eq!(fs::read(&path).expect("file"), b"secret2");
+        assert_eq!(file_mode(&path).expect("mode"), Some(0o600));
+        fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

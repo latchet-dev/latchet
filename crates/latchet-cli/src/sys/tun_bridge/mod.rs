@@ -248,18 +248,57 @@ pub struct TunSettings {
     pub state_dir: Option<PathBuf>,
 }
 
+/// Queries one source may send per second to an extra DNS address that other
+/// hosts can reach.
+const SOURCE_QUERIES_PER_SECOND: u32 = 200;
+/// Sources the limiter remembers at once.
+const LIMITED_SOURCES: usize = 1024;
+
+/// Counts the queries of each source over one-second windows.
+///
+/// The answerer's name mapping table is small, so one host asking for endless
+/// random names under a wildcard route would push the names of everyone else
+/// out of it; the limit keeps a single source from doing that.
+#[derive(Default)]
+struct SourceLimit {
+    windows: std::collections::HashMap<std::net::IpAddr, (u64, u32)>,
+}
+
+impl SourceLimit {
+    fn allow(&mut self, source: std::net::IpAddr, now_ms: u64) -> bool {
+        if self.windows.len() >= LIMITED_SOURCES && !self.windows.contains_key(&source) {
+            self.windows
+                .retain(|_, (start, _)| now_ms.saturating_sub(*start) < 1000);
+            if self.windows.len() >= LIMITED_SOURCES {
+                return false;
+            }
+        }
+        let window = self.windows.entry(source).or_insert((now_ms, 0));
+        if now_ms.saturating_sub(window.0) >= 1000 {
+            *window = (now_ms, 0);
+        }
+        window.1 += 1;
+        window.1 <= SOURCE_QUERIES_PER_SECOND
+    }
+}
+
 /// Answers the datagrams that arrive on an extra DNS address.
 ///
 /// The input is bounded by the answerer itself: a message larger than the
 /// classic DNS limit is dropped, and the answer is never larger than that limit.
-async fn serve_dns(socket: tokio::net::UdpSocket, responder: Arc<Mutex<Responder>>) {
+/// `limited` is set for an address other hosts can reach.
+async fn serve_dns(socket: tokio::net::UdpSocket, responder: Arc<Mutex<Responder>>, limited: bool) {
     let mut buffer = vec![0u8; latchet_tun::dns::MAX_MESSAGE + 1];
+    let mut limit = SourceLimit::default();
     loop {
         let Ok((length, source)) = socket.recv_from(&mut buffer).await else {
             return;
         };
-        let reply = latchet_tun::lock_responder(&responder)
-            .answer(&buffer[..length], latchet_tun::now_ms());
+        let now = latchet_tun::now_ms();
+        if limited && !limit.allow(source.ip(), now) {
+            continue;
+        }
+        let reply = latchet_tun::lock_responder(&responder).answer(&buffer[..length], now);
         if let Some(reply) = reply {
             let _ = socket.send_to(&reply, source).await;
         }
@@ -273,15 +312,32 @@ async fn serve_dns_on(
     settings: &DnsSettings,
     responder: &Arc<Mutex<Responder>>,
 ) -> Result<Vec<tokio::task::JoinHandle<()>>, ErrorObject> {
-    let mut listeners = Vec::new();
-    for listen in [settings.listen, settings.local_proxy]
+    let mut listeners: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    for (listen, is_proxy) in [(settings.listen, false), (settings.local_proxy, true)]
         .into_iter()
-        .flatten()
+        .filter_map(|(listen, is_proxy)| listen.map(|listen| (listen, is_proxy)))
     {
+        // The proxy's address belongs to this host alone, whatever the
+        // preferences file says.
+        if is_proxy && !listen.ip().is_loopback() {
+            for listener in listeners {
+                listener.abort();
+                let _ = listener.await;
+            }
+            return Err(ErrorObject::new(
+                latchet_proto::errors::ErrorCode::InvalidArgument,
+                format!("The local proxy address {listen} is not a loopback address."),
+            )
+            .with_hint("Set the local proxy to 127.0.0.1 or another loopback address."));
+        }
         match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
             Ok(socket) => {
                 tracing::info!(%listen, "the DNS answerer is also served on this address");
-                listeners.push(tokio::spawn(serve_dns(socket, Arc::clone(responder))));
+                listeners.push(tokio::spawn(serve_dns(
+                    socket,
+                    Arc::clone(responder),
+                    !listen.ip().is_loopback(),
+                )));
             }
             Err(error) => {
                 for listener in listeners {
@@ -299,4 +355,29 @@ async fn serve_dns_on(
         }
     }
     Ok(listeners)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_source_cannot_use_more_than_its_share() {
+        let mut limit = SourceLimit::default();
+        let noisy = std::net::IpAddr::from([172, 17, 0, 9]);
+        let quiet = std::net::IpAddr::from([172, 17, 0, 10]);
+        let allowed = (0..1000).filter(|_| limit.allow(noisy, 5_000)).count();
+        assert_eq!(allowed, SOURCE_QUERIES_PER_SECOND as usize);
+        assert!(limit.allow(quiet, 5_000), "other sources are not affected");
+        assert!(limit.allow(noisy, 6_000), "the next second starts afresh");
+    }
+
+    #[test]
+    fn the_limiter_remembers_a_bounded_number_of_sources() {
+        let mut limit = SourceLimit::default();
+        for number in 0..(LIMITED_SOURCES as u32 + 50) {
+            limit.allow(std::net::IpAddr::from(number.to_be_bytes()), 1_000);
+        }
+        assert!(limit.windows.len() <= LIMITED_SOURCES);
+    }
 }

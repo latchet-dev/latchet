@@ -208,8 +208,25 @@ fn parse_conflicts(output: &str, domains: &Domains) -> Vec<ResolverConflict> {
 }
 
 /// A PowerShell string literal: single quotes, with quotes inside doubled.
+///
+/// PowerShell closes a literal at the typographic single quotes as well as at
+/// `'`, and the script goes in as one line, so control characters (line breaks
+/// included) are dropped: a name that needed them would not match anything
+/// anyway, and the step fails instead of running text from the name.
 fn quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for c in text
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        out.push(c);
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// The domains a rule may list: plain DNS names only, each as the name itself
@@ -409,6 +426,17 @@ fn run(runner: &dyn CommandRunner, program: &str, script: &str) -> io::Result<St
 mod tests {
     use super::*;
     use crate::tun::CommandOutput;
+
+    #[test]
+    fn a_quoted_name_cannot_leave_its_literal() {
+        assert_eq!(quote("it's"), "'it''s'");
+        assert_eq!(
+            quote("a\u{2019}b\u{2018}"),
+            "'a\u{2019}\u{2019}b\u{2018}\u{2018}'"
+        );
+        assert_eq!(quote("a\r\nb\u{2028}c"), "'abc'");
+        assert_eq!(quote("x\u{201B}; calc"), "'x\u{201B}\u{201B}; calc'");
+    }
 
     type Call = (String, Vec<String>, String, Vec<(String, String)>);
 

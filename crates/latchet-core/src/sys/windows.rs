@@ -1,7 +1,7 @@
 //! Windows implementation: protected access control lists, no POSIX modes.
 
 use std::ffi::{c_void, OsStr};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -530,14 +530,16 @@ pub fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// as durable as the file system makes it; the data itself is flushed first.
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = temporary_path(path);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temporary)?;
+    // The temporary file gets the private access list from its first open, the
+    // same as a new key, instead of whatever the folder passes on. A leftover
+    // from a crash is removed first so it cannot keep its old access list.
+    match fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
+        write_new_private(&temporary, bytes)?;
         fs::rename(&temporary, path)?;
         Ok(())
     })();

@@ -405,6 +405,12 @@ impl PinnedNames {
 
     fn insert(&mut self, first: u16, name: String) {
         while self.slots.len() >= MAX_REMEMBERED && self.reclaim_oldest() {}
+        if self.slots.len() >= MAX_REMEMBERED {
+            // Every remembered name is live. A saved table with more than the
+            // limit would be refused as damaged on the next start and all
+            // pinned addresses lost, so this name gets no address instead.
+            return;
+        }
         let mut index = first;
         let mut probes: u16 = 0;
         let mut reclaimed = false;
@@ -593,6 +599,15 @@ mod tests {
         assert!(table
             .by_name
             .contains_key(first[MAX_REMEMBERED - 1].as_str()));
+    }
+
+    #[test]
+    fn more_live_names_than_the_limit_never_make_the_saved_table_unreadable() {
+        let all = names(MAX_REMEMBERED + 20);
+        let table = table(&all);
+        assert_eq!(table.len(), MAX_REMEMBERED);
+        let restored = PinnedNames::decode(block(0), SEED, &table.encode()).expect("restored");
+        assert_eq!(restored.len(), MAX_REMEMBERED);
     }
 
     #[test]
