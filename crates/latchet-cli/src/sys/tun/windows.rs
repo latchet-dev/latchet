@@ -102,6 +102,13 @@ pub fn open_failure(error: &io::Error) -> ErrorObject {
     .with_hint("Check that no other program holds a network adapter named latchet0, then start the daemon again.")
 }
 
+/// Whether the adapter `name` still exists, when this system can tell. A
+/// removed or disabled Wintun adapter ends the reader thread, which ends the
+/// packet loop by itself.
+pub fn device_present(_name: &str) -> Option<bool> {
+    None
+}
+
 /// How to create the TUN device.
 #[derive(Debug, Clone)]
 pub struct TunConfig {
