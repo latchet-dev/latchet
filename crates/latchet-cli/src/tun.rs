@@ -1656,7 +1656,8 @@ impl TunBridge {
         let name = device.name().to_owned();
         info!(device = %name, "TUN device created");
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
-        give_device_ipv6(runner.as_ref(), &name, &mut options);
+        let owner = reserved_ipv6_owner(&name);
+        give_device_ipv6(runner.as_ref(), &name, &mut options, owner);
         start_with_io(device, name, options, network, runner).await
     }
 
@@ -1826,13 +1827,42 @@ impl Drop for TunBridge {
 ///
 /// Tests use this with an in-memory pair; [TunBridge::start] passes the real
 /// device.
+/// The other device on this host that routes the reserved IPv6 range of
+/// mapped names, when there is one.
+///
+/// The range is the same for every daemon, so a second daemon that routed it
+/// too would take the first one's IPv6 connections and remove its routes on
+/// exit. The first one keeps it; the second runs IPv4 only.
+pub fn reserved_ipv6_owner(device: &str) -> Option<String> {
+    crate::sys::host_net::route_device_v6(HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX)
+        .ok()
+        .flatten()
+        .filter(|owner| owner != device)
+}
+
 /// Adds the IPv6 overlay address to the device, or drops IPv6 from `options`
-/// when the device refuses it, so the stack, the names and the leak check
-/// carry only what the device really has.
-fn give_device_ipv6(runner: &dyn CommandRunner, device: &str, options: &mut TunOptions) {
+/// when the device refuses it or `owner`, another device, routes the reserved
+/// range already, so the stack, the names and the leak check carry only what
+/// the device really has.
+fn give_device_ipv6(
+    runner: &dyn CommandRunner,
+    device: &str,
+    options: &mut TunOptions,
+    owner: Option<String>,
+) {
     let (Some(addr6), Some((_, prefix6))) = (options.address_v6, options.overlay_v6) else {
         return;
     };
+    if let Some(owner) = owner {
+        warn!(
+            device = %device,
+            %owner,
+            "another TUN device on this host already routes the reserved IPv6 range; continuing with IPv4 only"
+        );
+        options.address_v6 = None;
+        options.overlay_v6 = None;
+        return;
+    }
     if let Err(error) = configure_ipv6_address(runner, device, addr6, prefix6) {
         warn!(
             device = %device,
@@ -3819,7 +3849,7 @@ mod tests {
             options.hosts_path = hosts_path;
             options.address_v6 = Some(own6);
             options.overlay_v6 = Some((net6, OVERLAY_V6_PREFIX));
-            give_device_ipv6(runner.as_ref(), "test0", &mut options);
+            give_device_ipv6(runner.as_ref(), "test0", &mut options, None);
             *runner.failing.lock().expect("runner lock") = false;
             let (io, _app) = packet_pair();
             let (network, ..) = fake_network();
@@ -3830,6 +3860,27 @@ mod tests {
             let _ = bridge.shutdown();
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A second daemon whose reserved IPv6 range another device routes runs
+    /// IPv4 only and does not touch the device's IPv6.
+    #[test]
+    fn a_reserved_ipv6_range_routed_by_another_device_leaves_ipv6_off() {
+        let runner = FakeRunner::default();
+        let mut options = TunOptions::new(test_block());
+        options.address_v6 = Some("fd88:833a:6602::1".parse().expect("address"));
+        options.overlay_v6 = Some((
+            "fd88:833a:6602::".parse().expect("prefix"),
+            OVERLAY_V6_PREFIX,
+        ));
+        give_device_ipv6(
+            &runner,
+            "latchet1",
+            &mut options,
+            Some(String::from("latchet0")),
+        );
+        assert_eq!((options.address_v6, options.overlay_v6), (None, None));
+        assert!(runner.calls().is_empty());
     }
 
     struct TestBridge {
