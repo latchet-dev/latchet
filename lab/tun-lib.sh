@@ -199,23 +199,33 @@ tl_stop_services() { # SERVICE
     lab_compose exec -T "$1" sh -c "pkill -9 -f '[i]dentity_http.py' >/dev/null 2>&1; pkill -9 -f '[u]dp_echo.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
 }
 
-# The notes name resolution left for the user, one "level|place" per line:
-# from the status of the daemon and from the log line it writes when they
-# change.
-tl_notes() { # SERVICE STATE LOGFILE
-    { lab_compose exec -T "$1" "$LATCHET" --json --state-dir "$2" status 2>/dev/null; \
-      echo "--log--"; lab_compose exec -T "$1" cat "$3" 2>/dev/null; } | tr -d '\r' | python3 -c '
-import json, re, sys
+# The notes name resolution left for the user, one "level|place" per line,
+# read from the status of the daemon only so that a note that never reaches
+# status fails the scenario. The log argument is kept for the callers.
+tl_notes() { # SERVICE STATE [LOGFILE]
+    lab_compose exec -T "$1" "$LATCHET" --json --state-dir "$2" status 2>/dev/null | tr -d '\r' | python3 -c '
+import json, sys
 text = sys.stdin.read()
-status, _, log = text.partition("--log--")
-log = re.sub(r"\x1b\[[0-9;]*m", "", log)
 seen = []
 try:
-    for note in (json.loads(status).get("tun") or {}).get("checks", {}).get("notes", []):
+    status = json.JSONDecoder().raw_decode(text[text.find("{"):])[0]
+    for note in (status.get("tun") or {}).get("checks", {}).get("notes", []):
         seen.append("%s|%s" % (note.get("level", "hint"), note["place"]))
 except ValueError:
     pass
-for match in re.finditer(r"level=(Hint|Error) place=(.*?) did=", log):
-    seen.append("%s|%s" % (match.group(1).lower(), match.group(2)))
 print("\n".join(dict.fromkeys(seen)))'
+}
+
+# What doctor says about name resolution, one "verdict|message" per line.
+tl_doctor_names() { # SERVICE STATE
+    lab_compose exec -T "$1" "$LATCHET" doctor --json --state-dir "$2" 2>/dev/null | tr -d '\r' | python3 -c '
+import json, sys
+text = sys.stdin.read()
+try:
+    report = json.JSONDecoder().raw_decode(text[text.find("{"):])[0]
+except ValueError:
+    raise SystemExit
+for check in report.get("checks", []):
+    if check.get("name") == "tun-names":
+        print("%s|%s" % (check.get("verdict", ""), check.get("message", "")))'
 }

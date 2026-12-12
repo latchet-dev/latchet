@@ -360,6 +360,7 @@ pub async fn start_system(
     let checks = guard.checks();
     let monitor = guard.spawn_monitor(node.clone());
     let exit = exit_mark.map(|mark| ExitRules::new(&device_name, mark, runner.as_ref()));
+    lock_files(&files).set_checks(Arc::clone(&checks));
     let name_sync = NameSync::start(Arc::clone(&files), initial);
     let attachment = Attachment::new(&guard, &names);
     let mut resources = Resources {

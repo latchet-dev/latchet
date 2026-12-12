@@ -2713,7 +2713,10 @@ fn print_status(json: bool, status: &StatusView) {
 
 /// One name resolution note as a line: where, what was done, what is left.
 pub(crate) fn note_text(note: &crate::tun_names::Note) -> String {
-    let mut line = format!("{}: {}", note.place, note.did);
+    let mut line = match note.level {
+        crate::tun_names::NoteLevel::Error => format!("names broken: {}: {}", note.place, note.did),
+        crate::tun_names::NoteLevel::Hint => format!("{}: {}", note.place, note.did),
+    };
     if !note.todo.is_empty() {
         line.push_str("; ");
         line.push_str(&note.todo);
@@ -3069,6 +3072,25 @@ fn print_json<T: serde::Serialize>(value: &T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_note_says_when_names_are_broken() {
+        use crate::tun_names::{Note, NoteLevel};
+        let note = |level| Note {
+            place: String::from("hosts, line 3"),
+            did: String::from("left alone."),
+            todo: String::from("Delete that line."),
+            level,
+        };
+        assert_eq!(
+            note_text(&note(NoteLevel::Hint)),
+            "hosts, line 3: left alone.; Delete that line."
+        );
+        assert_eq!(
+            note_text(&note(NoteLevel::Error)),
+            "names broken: hosts, line 3: left alone.; Delete that line."
+        );
+    }
 
     /// The human line and the JSON state use the same word for every state
     /// the daemon reports, and `ready` is set only for a registered node.
