@@ -17,6 +17,7 @@
 # Usage: lab/scenarios/tun-custom-names.sh
 set -uo pipefail
 source "$(dirname "$0")/../lib.sh"
+# shellcheck disable=SC2034 # read by tl_finish in tun-lib.sh
 SCENARIO="tun-custom-names"
 source "$(dirname "$0")/../tun-lib.sh"
 

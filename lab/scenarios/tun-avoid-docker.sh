@@ -17,6 +17,7 @@
 # Usage: lab/scenarios/tun-avoid-docker.sh
 set -uo pipefail
 source "$(dirname "$0")/../lib.sh"
+# shellcheck disable=SC2034 # read by tl_finish in tun-lib.sh
 SCENARIO="tun-avoid-docker"
 source "$(dirname "$0")/../tun-lib.sh"
 

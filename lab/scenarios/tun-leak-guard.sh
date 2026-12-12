@@ -16,6 +16,7 @@
 # Usage: lab/scenarios/tun-leak-guard.sh
 set -uo pipefail
 source "$(dirname "$0")/../lib.sh"
+# shellcheck disable=SC2034 # read by tl_finish in tun-lib.sh
 SCENARIO="tun-leak-guard"
 source "$(dirname "$0")/../tun-lib.sh"
 
