@@ -325,22 +325,15 @@ jobs:
             sed -n '/^# latchet:/,$p' /etc/hosts | head -20
             echo "::error::the hosts block is left"; exit 1
           fi
-          dscacheutil -flushcache || true
+          # The daemon flushes the system resolver cache itself when it removes
+          # its files, so the name must stop resolving at once.
           if scutil --dns | grep -q "$SUFFIX"; then
             scutil --dns | grep -n "$SUFFIX"
             echo "::error::the suffix is still in the resolver configuration"; exit 1
           fi
-          # The system resolver cache may take a moment to notice the removed
-          # hosts block; the files themselves were checked above.
-          gone=0
-          for _ in $(seq 1 20); do
-            dscacheutil -flushcache || true
-            if ! dscacheutil -q host -a name db | grep -q '^ip_address:'; then gone=1; break; fi
-            sleep 1
-          done
-          if [ "$gone" != 1 ]; then
+          if dscacheutil -q host -a name db | grep -q '^ip_address:'; then
             dscacheutil -q host -a name db
             grep -n 'db' /etc/hosts || true
-            echo "::error::db still resolves 20 s after the daemon stopped"; exit 1
+            echo "::error::db still resolves right after the daemon stopped"; exit 1
           fi
           echo "resolver configuration is clean"
