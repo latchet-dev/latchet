@@ -1697,6 +1697,7 @@ fn route_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
 /// Whether TUN mode runs as asked, the block moves of this run and the name
 /// resolution notes.
 fn access_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
+    use crate::tun_names::NoteLevel;
     let mut checks = Vec::new();
     let access = &snapshot.status.access;
     if let Some(line) = access.fallback_line() {
@@ -1726,10 +1727,19 @@ fn access_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
         }
         for note in &tun.checks.notes {
             let text = crate::cli::note_text(note);
-            checks.push(if note.todo.is_empty() {
-                Check::ok("tun-names", text)
-            } else {
-                Check::warn("tun-names", text, note.todo.clone())
+            checks.push(match note.level {
+                NoteLevel::Error => Check::fail_with(
+                    "tun-names",
+                    ErrorCode::IoError,
+                    text,
+                    if note.todo.is_empty() {
+                        String::from("Check the hosts file and the DNS settings of this machine.")
+                    } else {
+                        note.todo.clone()
+                    },
+                ),
+                NoteLevel::Hint if note.todo.is_empty() => Check::ok("tun-names", text),
+                NoteLevel::Hint => Check::warn("tun-names", text, note.todo.clone()),
             });
         }
     }
@@ -2601,6 +2611,36 @@ mod tests {
         assert_eq!(egress.verdict, Verdict::Fail);
         assert!(egress.message.contains("100.64.0.6 leaves through wg0"));
         assert!(!egress.hint.is_empty());
+    }
+
+    #[test]
+    fn name_notes_are_errors_or_warnings_by_level() {
+        use crate::tun_check::TunChecks;
+        use crate::tun_names::{Note, NoteLevel};
+        let note = |level, place: &str, todo: &str| Note {
+            place: place.to_owned(),
+            did: String::from("did"),
+            todo: todo.to_owned(),
+            level,
+        };
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        snap.status.tun = Some(tun_view(TunChecks {
+            notes: vec![
+                note(NoteLevel::Hint, "hosts, line 2", "Use the full name."),
+                note(NoteLevel::Error, "hosts, line 3", "Delete that line."),
+                note(NoteLevel::Hint, "hosts, line 4", ""),
+            ],
+            ..TunChecks::default()
+        }));
+        let checks = access_checks(&snap);
+        let names: Vec<_> = checks.iter().filter(|c| c.name == "tun-names").collect();
+        assert_eq!(names.len(), 3);
+        assert_eq!(names[0].verdict, Verdict::Warn);
+        assert!(names[0].message.contains("line 2"));
+        assert_eq!(names[1].verdict, Verdict::Fail);
+        assert!(names[1].message.contains("line 3"));
+        assert_eq!(names[1].hint, "Delete that line.");
+        assert_eq!(names[2].verdict, Verdict::Ok);
     }
 
     #[test]

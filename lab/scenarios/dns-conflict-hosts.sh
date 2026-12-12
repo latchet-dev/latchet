@@ -15,11 +15,14 @@
 #   full-name       TCP to db.<suffix> reaches node_b
 #   short-hint      a hint names the hosts file and the line of the short name
 #   full-error      an error names the hosts file and the line of the full name
+#   doctor-hint     doctor warns about the line of the short name
+#   doctor-error    doctor fails on the line of the full name
 #   cleanup         after `latchet down` the file is byte for byte what it was
 #                   before the daemon started
 #
-# The notes are read from `latchet status --json` (tun.checks.notes) and, for
-# the log line the daemon writes whenever they change, from its log.
+# The notes are read from `latchet status --json` (tun.checks.notes), and
+# `latchet doctor --json` must report the same two lines, the short name as a
+# warning and the full name as a failure.
 #
 # Usage: lab/scenarios/dns-conflict-hosts.sh
 set -uo pipefail
@@ -86,6 +89,18 @@ if printf '%s' "$notes" | grep -q "^error|.*/etc/hosts, line $full_line\$"; then
     pass_step "full-error"
 else
     fail_step "full-error" "no error names line $full_line: $(printf '%s' "$notes" | tr '\n' ' ')"
+fi
+
+doctor_names="$(tl_doctor_names node_a "$STATE_A")"
+if printf '%s' "$doctor_names" | grep -q "^warn|.*/etc/hosts, line $short_line:"; then
+    pass_step "doctor-hint"
+else
+    fail_step "doctor-hint" "no warning names line $short_line: $(printf '%s' "$doctor_names" | tr '\n' ' ')"
+fi
+if printf '%s' "$doctor_names" | grep -q "^fail|.*/etc/hosts, line $full_line:"; then
+    pass_step "doctor-error"
+else
+    fail_step "doctor-error" "no failure names line $full_line: $(printf '%s' "$doctor_names" | tr '\n' ' ')"
 fi
 
 tl_down node_a "$STATE_A"

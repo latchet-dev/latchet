@@ -182,6 +182,7 @@ pub async fn start(
     let checks = guard.checks();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let exit = exit_mark.map(|mark| ExitRules::new(bridge.device_name(), mark, &SystemRunner));
+    lock_files(&files).set_checks(Arc::clone(&checks));
     let name_sync = NameSync::start(files, initial);
     let attachment = Attachment::new(&guard, &names);
     let attached = Attached {
