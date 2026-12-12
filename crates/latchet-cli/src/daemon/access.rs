@@ -161,6 +161,7 @@ pub async fn start(
     };
     let mut failed = None;
     if let Some(settings) = runner.tun.clone() {
+        remove_stale_names(&crate::sys::tun::default_hosts_path(), &settings);
         match tun_bridge::start(node.clone(), &settings, &[]).await {
             Ok(bridge) => {
                 let moved = bridge.moved();
@@ -212,6 +213,9 @@ impl Runner {
         self.proxy_dns = None;
         if let Some(bridge) = self.bridge.take() {
             bridge.shutdown().await;
+        }
+        if let Some(settings) = &self.tun {
+            remove_stale_names(&crate::sys::tun::default_hosts_path(), settings);
         }
     }
 
@@ -442,6 +446,34 @@ impl Runner {
     }
 }
 
+/// Removes the hosts block of this node that a run killed before it could
+/// clean up left behind. A bridge that starts rewrites the block anyway; this
+/// covers a start that falls back to the local proxy, and the stop after it,
+/// so the names stop pointing at addresses nothing answers.
+///
+/// A node without a state directory shares its tag with every other such
+/// node, one of which may be running, so its block is left alone.
+fn remove_stale_names(hosts: &std::path::Path, settings: &TunSettings) {
+    let Some(directory) = &settings.state_dir else {
+        return;
+    };
+    let tag = crate::tun::instance_tag(&latchet_core::state::StateLocation::directory(
+        directory.clone(),
+    ));
+    match crate::tun::HostsBlock::new(hosts.to_path_buf())
+        .with_instance(&tag)
+        .remove()
+    {
+        Ok(true) => {
+            info!(hosts = %hosts.display(), "removed the host names an earlier run left behind")
+        }
+        Ok(false) => {}
+        Err(error) => {
+            warn!(hosts = %hosts.display(), %error, "the host names an earlier run left behind could not be removed")
+        }
+    }
+}
+
 /// A loopback port that is free for TCP and UDP now. The proxy takes it a
 /// moment later; another program that grabs it in between makes the start
 /// fail like any taken port.
@@ -666,6 +698,46 @@ mod tests {
             fallback_hint(&lost, &[]),
             "Restart the daemon to use TUN mode again."
         );
+    }
+
+    #[test]
+    fn the_names_a_killed_run_left_are_removed_and_no_others() {
+        use std::net::IpAddr;
+        let dir = std::env::temp_dir().join(format!("latchet-access-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ours = dir.join("ours");
+        let theirs = dir.join("theirs");
+        std::fs::create_dir_all(&ours).expect("state directory");
+        std::fs::create_dir_all(&theirs).expect("state directory");
+        let hosts = dir.join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 localhost\n").expect("hosts file");
+        let tag = |path: &std::path::Path| {
+            crate::tun::instance_tag(&latchet_core::state::StateLocation::directory(
+                path.to_path_buf(),
+            ))
+        };
+        for (state, name) in [(&ours, "b.example"), (&theirs, "c.example")] {
+            crate::tun::HostsBlock::new(hosts.clone())
+                .with_instance(tag(state))
+                .write(&[(IpAddr::from([100, 127, 64, 9]), String::from(name))])
+                .expect("hosts block");
+        }
+        let settings = |state: Option<std::path::PathBuf>| TunSettings {
+            dns: Default::default(),
+            system_stack: false,
+            control_host: None,
+            exit_mark: None,
+            state_dir: state,
+        };
+        remove_stale_names(&hosts, &settings(None));
+        let text = std::fs::read_to_string(&hosts).expect("hosts file");
+        assert!(text.contains("b.example") && text.contains("c.example"));
+        remove_stale_names(&hosts, &settings(Some(ours.clone())));
+        let text = std::fs::read_to_string(&hosts).expect("hosts file");
+        assert!(!text.contains("b.example"), "{text}");
+        assert!(text.contains("c.example"), "{text}");
+        assert!(text.starts_with("127.0.0.1 localhost\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

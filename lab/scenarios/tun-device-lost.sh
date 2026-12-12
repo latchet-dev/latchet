@@ -29,6 +29,9 @@
 #                node-config.json holds no local_block, and the hint in status
 #                and doctor is the same and asks for the permission
 #   saved        the next start that runs TUN mode keeps its block
+#   stale-hosts  that daemon is killed with SIGKILL, so its hosts block stays;
+#                a start without CAP_NET_ADMIN, which falls back, removes it,
+#                and it stays gone after `latchet down`
 #
 # Usage: lab/scenarios/tun-device-lost.sh
 set -uo pipefail
@@ -213,4 +216,22 @@ if start_a "" --tun; then
 else
     fail_step "saved" "the daemon did not start"
 fi
-stop_a
+
+hosts_block() { lab_compose exec -T node_a grep -c 'managed host names below' /etc/hosts 2>/dev/null | tr -d '\r\n'; }
+tl_wait_addr node_a "b.$SUFFIX" 30 >/dev/null 2>&1 || true
+lab_compose exec -T node_a sh -c "pkill -9 -x latchet" >/dev/null 2>&1
+lab_wait_for_text node_a /tmp/tdl-a.rc . 20 >/dev/null 2>&1 || true
+left="$(hosts_block)"
+if [ "${left:-0}" -ge 1 ] && start_a "setpriv --bounding-set -net_admin --" --tun; then
+    after_start="$(hosts_block)"
+    stop_a
+    after_down="$(hosts_block)"
+    if [ "${after_start:-0}" = 0 ] && [ "${after_down:-0}" = 0 ]; then
+        pass_step "stale-hosts"
+    else
+        fail_step "stale-hosts" "left=$left after-start=$after_start after-down=$after_down"
+    fi
+else
+    fail_step "stale-hosts" "left=$left (the killed daemon left no block, or the next start failed)"
+    stop_a
+fi
