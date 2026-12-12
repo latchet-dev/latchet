@@ -57,7 +57,8 @@ impl Bridge {
         &self.attachment
     }
 
-    /// Stops the bridge and waits until the route and hosts block are gone.
+    /// Stops the bridge and waits until the route and hosts block are gone
+    /// and the device is closed.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown.send(true);
         if let Some(task) = self.task.take() {
@@ -149,7 +150,7 @@ pub async fn start(
         match super::serve_dns_on(&dns, &responder).await {
             Ok(listeners) => listeners,
             Err(error) => {
-                let _ = bridge.shutdown();
+                let _ = bridge.shutdown().await;
                 return Err(error.into());
             }
         }
@@ -302,7 +303,9 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
     if let Some(exit) = attached.exit.as_mut() {
         exit.set(false, &[], &SystemRunner);
     }
-    let _ = attached.bridge.shutdown();
+    if let Err(error) = attached.bridge.shutdown().await {
+        warn!(error = %error.message, "TUN mode cleanup failed");
+    }
 }
 
 /// Answers flows with ordinary peer sessions.
