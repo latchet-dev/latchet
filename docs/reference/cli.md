@@ -118,7 +118,9 @@ keep the node key in memory.
 
 `up` runs in the foreground (run it under systemd, launchd, or a process
 manager). Non-TUN mode needs no root; `--tun` requires root on Linux and macOS
-and an Administrator PowerShell on Windows. Pass `--dns` with `--tun` to answer
+and an Administrator PowerShell on Windows. When TUN mode cannot start, for
+example for lack of permission or of a free address block, the node stays online
+and opens the local proxy instead; `latchet status` says why. Pass `--dns` with `--tun` to answer
 private DNS names (`--dns=resolv-conf` where split DNS is unavailable,
 `--dns-listen ADDRESS:PORT` for containers on the host; neither on Windows),
 `--tun-userspace` for the userspace packet stack (always used on Windows), and
@@ -131,17 +133,23 @@ JSON shapes:
 
 ```json
 // status
-{"version":"<version>","commit":"<commit>","node":"<hex>","name":"api","ip":"100.64.0.5",
+{"version":"<version>","commit":"<commit>","node":"<hex>","name":"api",
+ "ip6":"fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
  "network":{"id":"...","suffix":"latchet.internal"},
  "control":{"state":"registered"},"control_kx":"X25519MLKEM768",
  "ready":true,"map_version":12,"peers":2,"published":1,
  "state_dir":"/var/lib/latchet","socket":"...","started_unix":1760000000,
  "router":false,"routes_waiting":["crm-db"],
- "settings":{"router":false,"tun":false,"gateway":false,"local_proxy":"127.0.0.1:7378"},
+ "tun":{"device":"latchet0","local_block":"100.127.0.0/16","dns_address":"100.127.255.53",
+  "overlay6":"fd66:7ced:345f::/48","hosts_file":"/etc/hosts","mode":"system-stack","dns":"off",
+  "checks":{"checked":true,"egress":{"state":"ok","checked":10,"total":10},"ipv6_disabled":false}},
+ "access":{"mode":"tun","wanted":"tun"},
+ "settings":{"router":false,"tun":true,"gateway":false,"local_proxy":"127.0.0.1:7378"},
  "saved":{"expose":[{"proto":"tcp","overlay_port":8000,"local":"127.0.0.1:8080"}],
   "forward":[{"local":"127.0.0.1:18000","node":"api","port":8000}]}}
 // peers
-{"peers":[{"key":"<hex>","name":"db","ip":"100.64.0.7","tags":["db"],
+{"peers":[{"key":"<hex>","name":"db","ip6":"fd66:7ced:345f:79e4:ca67:f502:90aa:a342",
+ "tun_addr":"100.127.86.240","tags":["db"],
  "online":true,"path":"direct","rtt_ms":3,"kx":"X25519MLKEM768","allow_in":["tcp:8000"],
  "allow_out":["tcp:5432"],"services":[{"proto":"tcp","port":5432}]}]}
 ```
@@ -163,6 +171,20 @@ exits 0 under the same condition). `routes_waiting` names routes whose router ha
 (see [Saved ports and forwards](#saved-ports-and-forwards); omitted when empty). A command against a stopped daemon fails with
 `not_running`.
 
+Nodes have no IPv4 address on the network: a node is known by its name, its
+node ID and `ip6`. `tun` is present while TUN mode runs. `tun.local_block` is the
+block of local IPv4 addresses this machine uses for peer names, `tun.dns_address`
+is the DNS answerer inside it, `tun.moves` lists the times this run moved to
+another block and why, and `tun.checks.notes` lists name resolution problems
+(each with `place`, `did`, `todo` and a `level` of `hint` or `error`). A peer's
+`tun_addr` is the address in that block that stands for it on this machine only;
+it is absent without TUN mode and not stable across machines or blocks. `access`
+says how apps reach the network: `mode` is `tun`, `local-proxy` or `none`,
+`wanted` is what was asked for, and when they differ `reason_code`
+(`no_free_block`, `no_permission` or `device_failed`), `reason`, `local_proxy` and
+`hint` say why. See
+[TUN, DNS and declarative node config](../operator/node-networking.md#the-local-address-block).
+
 ## Publish, forward, proxy
 
 These examples use the default state directory; pass `--state-dir` if needed.
@@ -177,7 +199,7 @@ latchet expose add 8000 --target 127.0.0.1:8080 --proxy-protocol --json
 Without a target the service is `127.0.0.1` on the same port. The target is the
 second argument or `--target`; `--target` accepts `HOST:PORT` (DNS names are resolved per new TCP connection;
 UDP requires an IP address). `--proxy-protocol` (TCP only, incompatible with
-`--udp`) sends a PROXY protocol v2 header carrying peer node name and tags; see
+`--udp`) sends a PROXY protocol v2 header carrying the peer's `ip6`, node name and tags; see
 [Recipe: pass Latchet identity to an HTTP proxy](recipe-proxy-protocol.md).
 
 On a client node:

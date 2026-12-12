@@ -122,8 +122,7 @@ Private destinations go through Latchet:
 - the nodes you can see, by short name (`db`) or full domain name (`db.<network suffix>`);
 - every other name under the network's suffix (the network refuses names that are no node);
 - custom names the network gives you (`wiki.example.com`);
-- host names and networks of the routes you may use;
-- the Latchet IP of each node.
+- host names and networks of the routes you may use.
 
 Everything else is connected directly from this machine, by its own DNS and its own
 network, as if there were no proxy. A private DNS name is never looked up in the
@@ -162,7 +161,7 @@ The rule files answer only when the `Host` header names the listener
 name that points at your machine.
 
 The same address answers DNS over UDP for those names. With TUN mode and `--dns`
-the answer is the mapped address TUN mode uses. Without TUN it is
+the answer is the local address TUN mode gave that name. Without TUN it is
 `100.127.255.254`, an address nothing routes to: a program that connects to it by
 address reaches nothing, and the private network is reached through the proxy, by
 name. On Windows the proxy and the files work, and this DNS is not served.
@@ -278,10 +277,10 @@ sing-box) sends the Latchet process around the app. On Windows the process is
 `latchet.exe`. `latchet doctor` tells you when another program's tunnel carries the
 default route.
 
-If you also run Latchet's own TUN mode, keep the addresses Latchet routes out of
-the app's TUN routes: the Latchet IP of each node and Latchet's reserved
-block `100.127.0.0/16`. The rule sets above list the node addresses, so a rule
-that sends them to Latchet's proxy covers them.
+If you also run Latchet's own TUN mode, keep the address block Latchet uses out of
+the app's TUN routes. `latchet status` shows it as `tun.local_block` (for
+example `100.127.0.0/16`). The rule sets above list names and routed networks, not
+node addresses, so they do not cover it.
 
 ## See what this machine does
 

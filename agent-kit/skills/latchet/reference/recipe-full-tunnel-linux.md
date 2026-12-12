@@ -14,7 +14,7 @@ through a router, give them the URL of `latchet proxy` instead (see
 - A policy route to it whose targets contain `0.0.0.0/0`, whose `ports` list the
   ports you want (for example `tcp:80`, `tcp:443`, `udp:53`) and whose `src`
   names this machine. An exit route is a widening change and needs a person's
-  approval. Private, loopback, link-local, multicast and Latchet IPs stay
+  approval. Private, loopback, link-local, multicast and shared-address (`100.64.0.0/10`) ranges stay
   refused under an exit route.
 - Root on this machine, for TUN mode.
 
@@ -51,7 +51,7 @@ curl https://example.com/             # the router's address, not yours
 ```
 
 `latchet status` shows the active path to the router, and `latchet doctor`
-checks that overlay traffic enters the TUN device.
+checks that traffic to the network enters the TUN device.
 
 ## Other VPNs and proxy apps
 

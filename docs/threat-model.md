@@ -227,6 +227,15 @@ child it created.
   network stack. Any local process that can read the interface, and anyone with
   root on that host, sees the traffic. TUN mode is a convenience for tools that
   cannot import a library; it is not a way to protect a host from itself.
+- **Local addresses.** The IPv4 addresses TUN mode gives to peer names exist only
+  on this machine. No other node, the server or a relay sees them, and they carry
+  no authority: a program that copies one to another machine reaches nothing or a
+  different peer. Each machine picks its block of addresses from a fixed list and
+  moves to another block when other software takes it.
+- **When TUN mode cannot start.** Without permission, a free block of addresses
+  or a TUN device, the node does not exit: it opens the local proxy on a loopback
+  address and stays online. Policy applies the same way, the proxy accepts only
+  loopback connections (section 12), and the node does not widen access by itself.
 - **What a compromised local process cannot do**: change policy, create join
   keys, create public ingress entries or remove nodes. Those operations exist
   only on the control plane's local admin socket, which the client does not
@@ -247,7 +256,7 @@ source address in its connection events.
 
 ## 9. Known limitations
 
-- Overlay node addresses, TUN ping/traceroute, and DNS answers support IPv4 and derived IPv6 (`fd00::/8`); off-network routed targets and TUN exit routes are IPv4-only. Control and relay endpoints support IPv4 and IPv6.
+- Node names, TUN ping/traceroute, and DNS answers support IPv4 (the local addresses of TUN mode) and derived IPv6 (`fd00::/8`); off-network routed targets and TUN exit routes are IPv4-only. Control and relay endpoints support IPv4 and IPv6.
 - An outbound proxy sees destination, timing and traffic volume; pinned TLS excludes proxies that terminate TLS.
 - The control plane sees network metadata, and the relay sees transport metadata; neither sees application payload.
 - Network lock is experimental and off by default; see [network lock](#10-when-the-network-lock-is-enabled) before relying on it.
@@ -307,13 +316,13 @@ two things: **who is a member** and **what the policy is**.
   computes the allow lists, routes and public ingress itself instead of using
   the ones the server compiled. Before dialling, it requires that its own
   computed allow list permits the port.
-- **Addresses are not part of the lock.** The Latchet IP stays
-  server-assigned and is not signed. Access control in a locked network never
-  relies on an IP: selectors match names and tags from signed objects, and the
-  dial gate uses the locally computed allow list. In the system-level access
-  mode the application sees the source IP the operating system and the server
-  produce, so that address is server-determined and must not be used for
-  authentication.
+- **Addresses are not part of the lock.** A node's `ip6` is derived from its
+  public key and the network, and the IPv4 addresses of TUN mode are chosen by
+  each machine; neither is signed or assigned by the server. Access control in a
+  locked network never relies on an IP: selectors match names and tags from
+  signed objects, and the dial gate uses the locally computed allow list. In
+  the system-level access mode the application sees source addresses the
+  operating system produces, so they must not be used for authentication.
 
 A compromised server can still, by design:
 
@@ -387,7 +396,7 @@ records what the server did, while the lock decides what a node accepts
 With `--dns`, TUN mode points the host's name resolution at the in-network
 answerer for the names the network owns: the network suffix, the custom names an
 administrator added that this node can see, the host names of its routes, and the
-reverse zones of the overlay and mapped ranges.
+reverse zone of the local address block.
 
 - **With a per-domain resolver**, the daemon connects the device to it with that
   resolver's own commands: systemd-resolved (`resolvectl dns`, `domain` and
@@ -453,8 +462,8 @@ node sees is decided by the server's visibility rule, never by the node.
 
 With `--dns-listen`, the same answerer also answers on one local address for the
 containers of the host. Anything that can send a datagram to that address can ask
-for the node names, their Latchet IPs and the custom names of this node, and
-can open connections through the mapped addresses it gets as this node. The address
+for the node names, their local addresses and the custom names of this node, and
+can open connections through the local addresses it gets as this node. The address
 is meant to be a bridge address that only the host's own containers reach; the
 option is off by default and refuses `0.0.0.0`.
 
@@ -462,7 +471,7 @@ With `--local-proxy`, the node also listens on one loopback address for HTTP and
 SOCKS5, with no password, and for DNS. Any program of the machine can use it, and
 the listener refuses any address that is not loopback. The nodes the map shows, the
 custom names, every name under the network suffix, the host names and networks of
-the node's routes and the overlay range go through the network, and an exit route
+and the node's routes go through the network, and an exit route
 does not widen that. Every other destination is connected directly from this
 machine, which any local program could do without the proxy. Through the network it
 reaches nothing the node could not reach with `--tun`, and a policy that allows less

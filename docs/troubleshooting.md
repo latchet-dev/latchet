@@ -51,6 +51,91 @@ Relayed traffic is still end-to-end encrypted. Staying on a relay usually means
 a firewall or symmetric NAT blocks UDP hole punching. Allowing outbound UDP and
 avoiding double NAT lets Latchet upgrade to `direct`.
 
+### A name does not resolve
+
+Check these in order, on the machine that cannot resolve the name:
+
+1. `latchet status`. A line that starts with `tun` and says `TUN is off` means
+   no TUN device exists; the node uses the local proxy and system programs do
+   not see names. See [TUN is off](#tun-is-off-and-the-node-uses-the-local-proxy).
+2. `latchet peers`. The peer must be listed and `online`. A peer that policy does
+   not allow you to reach is not in the list.
+3. `latchet doctor`. Read the `tun-names` and `tun-dns` lines (`warn` is a hint,
+   `fail` means a name goes to the wrong place now). Each says which
+   file or setting it found, what Latchet did and what you can do. Typical
+   cases: a line in `/etc/hosts` that someone else wrote and that names the same
+   host (the doctor gives the file and the line number; delete the line or use
+   the full name), a per-domain resolver rule owned by another program, or a
+   hosts file the daemon may not write.
+4. Use the full name, `db.<suffix>`. A short name works only where the machine
+   completes it with the network suffix.
+5. Test with a program that uses the system resolver, such as
+   `getent hosts db.<suffix>` or `ping db.<suffix>`, not with `dig`
+   (next section).
+
+The daemon first tries to fix conflicts itself: it keeps going when the resolver
+cannot be configured, writes the hosts file when the resolver is not available,
+and never changes lines it did not write. It reports only what it could not solve.
+
+### `dig` or `nslookup` finds nothing
+
+This is normal. `dig`, `nslookup`, `host` and Node.js `dns.resolve4` send DNS
+packets themselves. They do not read the hosts file and may not use the
+per-domain resolver Latchet configured, so they can say `NXDOMAIN` for a name that
+works in every other program. Check with a program that uses the system
+resolver (`getent hosts db.<suffix>`, `ping`, `curl`). To ask Latchet's answerer
+directly, use the address from `latchet status --json` (`tun.dns_address`):
+
+```sh
+dig @100.127.255.53 db.<suffix> +short
+```
+
+### TUN is off and the node uses the local proxy
+
+`latchet status` shows a line such as:
+
+```text
+tun      TUN is off: this process may not create a TUN device. Apps reach the network through the local proxy at 127.0.0.1:7378.
+```
+
+The node is online. Programs on this machine reach the network through the local
+proxy, by name, and policy applies as usual; programs that do not support a proxy
+do not reach it. `latchet status --json` has the same in `access`:
+`reason_code` is one of (`latchet doctor` shows the same as a `tun-access` line):
+
+* `no_permission`: the daemon was not started as root, without
+  `CAP_NET_ADMIN`, or not as an administrator. Start it with the permission
+  (`sudo latchet up --tun`).
+* `no_free_block`: all four blocks of local addresses are in use by other
+  software on this host. `access.blocked` lists each block and what holds it. Stop
+  that program, or remove its route or interface.
+* `device_failed`: the TUN device could not be created. On Linux check that
+  `/dev/net/tun` exists; on Windows run the installer with `-Tun` again.
+
+The next start tries TUN mode again; the node does not switch back by itself in
+the same run. When something cannot be changed, use the proxy on purpose: see
+[Local proxy](operator/local-proxy.md).
+
+### Docker, WSL and Clash
+
+* **Docker.** Containers do not use the host's resolver rules. Start the daemon
+  with `--dns --dns-listen <bridge address>:53` and give the containers that
+  address as their DNS server (see [tun-dns-containers](#tun-dns-containers)).
+  The address of the DNS answerer inside the block can change; the
+  `--dns-listen` address does not. A Docker network that covers one of the four
+  blocks makes Latchet take the next block, and your containers keep their
+  routes.
+* **WSL.** The daemon runs inside the Linux distribution and changes only that
+  distribution. Windows programs do not see the names. To use names from Windows
+  programs, run Latchet on Windows.
+* **Clash, mihomo, Surge, sing-box.** These apps send their fake-ip range
+  `198.18.0.0/15` into their own device, and Latchet skips the two blocks inside
+  it (`198.19.0.0/16`, `198.18.0.0/16`). If the app runs its own TUN
+  mode, make it send Latchet's own process direct and keep the local block out of
+  its routes; see [Local proxy](operator/local-proxy.md#when-the-app-runs-its-own-tun-mode).
+  If the app answers DNS with fake addresses, let the network suffix go to the
+  system resolver or use the local proxy.
+
 ### Permission denied
 
 Connections require both an allow rule and a published port on the target node.
@@ -91,7 +176,7 @@ Pass a path to override the default `latchet-doctor-report.json` (for example
 `latchet doctor --report /tmp/latchet-diag.json`).
 
 * **Includes:** CLI and daemon versions, OS and architecture, control and peer
-  path state (Latchet IPs and RTT), doctor check verdicts/codes/hints, and
+  path state (peer names and RTT), doctor check verdicts/codes/hints, and
   recent non-allowed error codes.
 * **Excludes:** private keys, join keys (`latchet1.` / `latchet1_`), API tokens
   (`lct_`), PEM blocks, URL passwords, and home directory usernames.
@@ -487,8 +572,7 @@ tunnel to get around it.
 ### `ambiguous_route`
 
 **When it appears.** An IP-only dial matched routes through two different
-connectors (or an overlay peer and a connector at once), so sending it to either
-one could reach the wrong private service.
+connectors, so sending it to either one could reach the wrong private service.
 
 **How to confirm.** The error is returned before a connection is opened. Run
 `latchet routes --json` and look for the destination address under more than one
@@ -1019,40 +1103,33 @@ meant to be a connector, or ask the administrator to change the policy if it is 
 
 ### tun-addr
 
-**When it appears.** On Linux and macOS hosts, every run. It compares the
-reserved ranges TUN mode routes for mapped names with the interfaces and routes
-of this host, and checks that none of them holds the control plane, a relay,
-the default gateway or a system name server. Peer addresses get one host route
-each, which wins over any wider local network, so they are judged under
-`tun-routes` instead.
+**When it appears.** On Linux and macOS hosts, every run. It compares the local
+address blocks TUN mode can use with the interfaces and routes of this host, and
+checks that at least one of them is free of the control plane, a relay, the
+default gateway, a system name server and any other software's addresses.
 
 **How to confirm.** Run `latchet doctor --json`. Without `--tun` a `warn` means
-the daemon would refuse to start TUN mode. With `--tun` running, a `fail` means
-an address on this host now overlaps one that TUN mode uses. A note about
-`100.100.0.0/16` is only a reminder: some cloud providers keep their metadata
-service and internal DNS there, and a peer address in that range takes that one
-address. On Linux, a running Tailscale also shows up here: its firewall drops
-every packet from `100.64.0.0/10` that does not arrive through its own
-interface, so the replies of a Latchet device never reach the host. The check
-looks for the `tailscale0` interface (when it is up) or the `ts-input` firewall
-chain.
+the node would fall back to the local proxy because every block is taken. With
+`--tun` running, a `fail` means the block in use now overlaps an address on this
+host. A note about `100.100.0.0/16` is only a reminder: some cloud providers keep
+their metadata service and internal DNS there.
 
-**What to do.** First choice: use the library API or the local proxy instead of
-`--tun`; neither is affected by address conflicts. With the daemon already
-running, that is `latchet set tun off` and `latchet set local-proxy on`. Second
-choice: ask the administrator to give the network another address range.
+**What to do.** Nothing in the usual case: when Tailscale, a proxy app's fake-ip
+range, Docker or a VPN holds a block, Latchet takes the next one by itself and
+`latchet doctor` reports the move in a `tun-block` line ("Local addresses moved
+from 100.127.0.0/16 to 198.19.0.0/16 because ..."). Applications that cached an
+old address can fail to connect for up to 60 seconds and then recover. When all four are taken, the node uses the local proxy
+(see [TUN is off](#tun-is-off-and-the-node-uses-the-local-proxy)); stop the program that holds a block, or keep using the proxy.
 
 ### tun-routes
 
 **When it appears.** When a route target of this node overlaps one of the host's
-own interfaces or routes, when the host already has a route or address for
-exactly a peer's Latchet IP (another VPN, for example), or when either
-holds the address of the control plane, a relay, the default gateway or a name
-server.
+own interfaces or routes, or holds the address of the control plane, a relay, the
+default gateway or a name server.
 
 **How to confirm.** Run `latchet doctor --json` or `latchet status --json`; the
-`tun.checks.skipped_routes` list names each skipped target or peer address and
-what it clashes with. Only those are skipped; the rest keep working.
+`tun.checks.skipped_routes` list names each skipped target and what it clashes
+with. Only those are skipped; the rest keep working.
 
 **What to do.** Ask the administrator to choose targets that do not overlap this
 host's own networks, or reach those targets through the local proxy.
@@ -1061,12 +1138,13 @@ host's own networks, or reach those targets through the local proxy.
 
 **When it appears.** While TUN mode runs. After the routes are installed, and
 again whenever the network map changes, the daemon asks the kernel which
-interface carries traffic to this node's Latchet IP and to its peers.
+interface carries traffic to a sample of the local addresses of the block.
 
-**How to confirm.** A `fail` lists the Latchet IPs that leave through
+**How to confirm.** A `fail` lists the local addresses that leave through
 another interface. This happens when another VPN or a policy routing rule
-(`ip rule`) with a higher priority takes the overlay range: that traffic would
-leave this host without Latchet's encryption. The daemon also logs it.
+(`ip rule`) with a higher priority takes the block: that traffic would
+leave this host without Latchet's encryption. The daemon also logs it, and moves
+to another block when it can.
 
 **What to do.** Remove the rule or stop the other VPN, then wait for the next map
 update or restart the daemon.

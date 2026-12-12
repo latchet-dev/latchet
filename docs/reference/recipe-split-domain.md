@@ -58,8 +58,9 @@ curl https://api.example.com/     # the same certificate as on the internet
 talking to `api.example.com`: the name, the certificate and the port are the same,
 only the path to the machine is private.
 
-The mapped address printed by `getent` is local to this host; do not copy it to
-another machine.
+The address printed by `getent` is local to this host; do not copy it to
+another machine. `dig` and `nslookup` may not see the name; ask the system with `getent`
+or `curl`.
 
 ## Things that surprise people
 
