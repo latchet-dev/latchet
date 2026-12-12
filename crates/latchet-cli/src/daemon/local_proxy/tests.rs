@@ -12,8 +12,10 @@ fn peer(name: &str, last: u8) -> Peer {
     Peer {
         key: NodeId::from_bytes([last; 32]),
         name: NodeName::parse(name).expect("name"),
-        ip: Ipv4Addr::new(100, 64, 0, last),
-        ip6: None,
+        ip6: latchet_proto::names::node_ip6(
+            &NetworkId::from_bytes([7; 16]),
+            &NodeId::from_bytes([last; 32]),
+        ),
         tags: Vec::new(),
         online: true,
         paused: false,
@@ -51,8 +53,10 @@ fn map() -> Netmap {
         self_node: SelfNode {
             key: NodeId::from_bytes([1; 32]),
             name: NodeName::parse("me").expect("name"),
-            ip: Ipv4Addr::new(100, 64, 0, 1),
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::from_bytes([7; 16]),
+                &NodeId::from_bytes([1; 32]),
+            ),
             tags: Vec::new(),
             expires_at: None,
             routes_out: Some(vec![

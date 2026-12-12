@@ -103,12 +103,10 @@ impl Handler for TestHandler {
         }
         Ok(RegisterResult {
             name: NodeName::parse("node-a").unwrap(),
-            ip: "100.64.0.5".parse().unwrap(),
             tags: vec![],
-            network: latchet_proto::control::NetworkInfo {
+            network: latchet_proto::netmap::Network {
                 id: network,
                 suffix: SUFFIX.to_owned(),
-                range: "100.64.0.0/24".parse().unwrap(),
             },
             expires_at: None,
             notice: None,
@@ -285,12 +283,11 @@ fn make_netmap_in(version: u64, key: NodeKey, network: NetworkId) -> Netmap {
         self_node: SelfNode {
             key: NodeId::from_slice(&key).unwrap(),
             name: NodeName::parse("node-a").unwrap(),
-            ip: "100.64.0.5".parse().unwrap(),
             tags: vec![Tag::parse("svc").unwrap()],
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&network, &NodeId::from_slice(&key).unwrap()),
         },
         peers: vec![],
         relays: vec![],
@@ -540,7 +537,7 @@ impl Client {
             arch: "x86_64".to_owned(),
             version: "0.1.0".to_owned(),
             ephemeral: None,
-            protocol: 1,
+            protocol: latchet_proto::naming::PROTOCOL_VERSION,
             lock: None,
         }
     }
@@ -606,7 +603,7 @@ async fn a_register_of_another_protocol_version_says_which_side_to_upgrade() {
     // A newer node sends its own protocol number and a member this version
     // does not know; it still learns which side to upgrade.
     let mut params = serde_json::to_value(Client::register_params()).unwrap();
-    params["protocol"] = 2.into();
+    params["protocol"] = 3.into();
     params["version"] = "0.9.0".into();
     params["new_member"] = true.into();
     client.send(1, Method::Register, params).await;

@@ -147,7 +147,7 @@ uniform jitter, capped at 60 s. Backoff resets after a successful `register`.
 The version is checked during `register`:
 
 * `protocol` is a required integer: the one protocol version the client speaks
-  (`1` for this specification).
+  (`2` for this specification).
 * The server reads `protocol` and `version` before it validates the other
   parameters. Unless `protocol` equals its own version, it responds with
   `version_unsupported`, whose `message` names both releases and whose `hint`
@@ -171,16 +171,15 @@ Parameters:
 | `arch` | string | required | Recommended `x86_64`, `aarch64`, `armv7`, `x86`, `other`, 1..32 printable ASCII, informational |
 | `version` | string | required | Client software version, 1..64 printable ASCII, informational |
 | `ephemeral` | bool | optional | Advisory; the server determines ephemerality from the join key |
-| `protocol` | integer | required | The protocol version the client speaks; `1` |
+| `protocol` | integer | required | The protocol version the client speaks; `2` |
 
 Result:
 
 | Member | Type | Meaning |
 |---|---|---|
 | `name` | string | Assigned node name |
-| `ip` | string | Assigned overlay IPv4 address |
 | `tags` | array of string | Granted tags, sorted and unique |
-| `network` | object | `{"id": <22 base64url chars>, "suffix": <string>, "range": <string>}`, all required; `range` is the IPv4 range the server allocates overlay addresses from, in CIDR form with no host bits (`"10.235.0.0/24"`). It is informational: a node shows it and routes nothing by it |
+| `network` | object | `{"id": <22 base64url chars>, "suffix": <string>}`, both required |
 | `expires_at` | integer or null | UNIX seconds of node expiry, or null |
 | `notice` | string | Optional. One line for the person who runs the node, for example that the node's protocol version will stop being supported. A node shows it in `latchet status` (the `notice` member of `--json`). At most 512 bytes of printable characters: a notice that is longer, or contains a control character (a line break, an escape sequence), is dropped whole and shown as nothing. A self-hosted server leaves it out |
 | `control_endpoints` | array of string | Optional. The control endpoints (`host:port`, validated like `u` in [Identity and credentials](identity.md) section 6.1) the node keeps for reconnecting, in the order to try them. `1..5` entries; a list that is empty, too long or has an invalid entry is ignored whole |

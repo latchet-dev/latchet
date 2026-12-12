@@ -13,8 +13,8 @@ const PACKETS: usize = 131_072;
 async fn throughput() {
     for size in [64, 512] {
         let pair = start_pair(
-            NodePlan::new("server", Ipv4Addr::new(100, 64, 0, 1)).allow_in(vec![udp(5000)]),
-            NodePlan::new("client", Ipv4Addr::new(100, 64, 0, 2))
+            NodePlan::new("server").allow_in(vec![udp(5000)]),
+            NodePlan::new("client")
                 .allow_out(vec![udp(5000)])
                 .peer_services(vec![service(Proto::Udp, 5000)]),
         )

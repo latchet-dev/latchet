@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io;
-use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use latchet_policy::{CompiledPolicy, PolicyError};
@@ -45,7 +44,6 @@ pub struct NodeRecord<'a> {
     pub id: NodeId,
     pub name: &'a NodeName,
     pub tags: &'a [Tag],
-    pub ip: Ipv4Addr,
     pub expires_at: Option<u64>,
     pub endpoints: &'a [Endpoint],
     pub home_relay: Option<&'a RelayId>,
@@ -230,8 +228,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
         Some(Peer {
             key: peer.id,
             name: peer.name.clone(),
-            ip: peer.ip,
-            ip6: Some(node_ip6(&self.inputs.network.id, &peer.id)),
+            ip6: node_ip6(&self.inputs.network.id, &peer.id),
             tags,
             online: peer.online,
             endpoints,
@@ -310,8 +307,7 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             self_node: SelfNode {
                 key: self_node.id,
                 name: self_node.name.clone(),
-                ip: self_node.ip,
-                ip6: Some(node_ip6(&self.inputs.network.id, &self_node.id)),
+                ip6: node_ip6(&self.inputs.network.id, &self_node.id),
                 tags: self_tags,
                 expires_at: self_node.expires_at,
                 routes_out: (!routes_out.is_empty()).then_some(routes_out),
@@ -809,7 +805,6 @@ fn worst_case_map_bound<N: NodeSource>(records: &[N], compiled: &CompiledPolicy)
         .min(proto_limits::MAX_ALLOW_ENTRIES);
     let per_peer = 64 // key text
         + name_len
-        + 15 // ip text
         + tags_len
         + 8 // online
         + endpoints_len

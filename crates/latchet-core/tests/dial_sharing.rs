@@ -5,7 +5,6 @@
 //! session layer. It counts the connection attempts, so the tests can tell one
 //! shared attempt round from one round per caller.
 
-use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -96,18 +95,22 @@ fn map(self_key: [u8; 32], peer_key: [u8; 32]) -> Netmap {
         self_node: SelfNode {
             key: NodeId::from_bytes(self_key),
             name: NodeName::parse("client").expect("name"),
-            ip: Ipv4Addr::new(100, 64, 0, 2),
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(self_key),
+            ),
         },
         peers: vec![Peer {
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(peer_key),
+            ),
             key: NodeId::from_bytes(peer_key),
             name: NodeName::parse("offline").expect("peer name"),
-            ip: Ipv4Addr::new(100, 64, 0, 1),
             tags: Vec::new(),
             online: true,
             paused: false,

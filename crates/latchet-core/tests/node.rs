@@ -4,13 +4,12 @@
 //! in the network lab; these tests only use local files and in-memory protocol
 //! values, so they run on every machine and inside the Windows cross build.
 
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use latchet_core::node::{Node, NodeConfig, Target};
 use latchet_core::state::{self, NodeState, StateLocation, NODE_KEY_FILE, STATE_FILE};
-use latchet_proto::control::{NetworkInfo, RegisterResult};
+use latchet_proto::control::RegisterResult;
 use latchet_proto::errors::ErrorCode;
 use latchet_proto::identity::{
     ControlEndpoint, JoinSecret, JoinToken, NetworkId, NodeId, NodeName,
@@ -53,18 +52,16 @@ fn node_id(byte: u8) -> NodeId {
     NodeId::from_bytes([byte; 32])
 }
 
-fn network() -> NetworkInfo {
-    NetworkInfo {
+fn network() -> Network {
+    Network {
         id: NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"),
         suffix: "latchet.internal".to_owned(),
-        range: "100.64.0.0/24".parse().expect("range"),
     }
 }
 
-fn registration(name: &str, ip: &str) -> RegisterResult {
+fn registration(name: &str) -> RegisterResult {
     RegisterResult {
         name: NodeName::parse(name).expect("node name"),
-        ip: ip.parse().expect("overlay address"),
         tags: Vec::new(),
         network: network(),
         expires_at: None,
@@ -86,12 +83,7 @@ fn token(secret: &str) -> JoinToken {
 }
 
 fn sample_state() -> NodeState {
-    NodeState::from_registration(
-        node_id(1),
-        node_id(7),
-        &registration("api", "100.64.0.5"),
-        &[endpoint()],
-    )
+    NodeState::from_registration(node_id(1), node_id(7), &registration("api"), &[endpoint()])
 }
 
 #[test]
@@ -320,14 +312,10 @@ async fn start_reports_a_state_file_from_another_release_as_old_not_damaged() {
     let dir = TempDir::new("old-release");
     let location = StateLocation::directory(dir.path());
     state::load_or_create_identity(&location).expect("create identity");
-    // What release 0.1.0 wrote: format 1, a network without its range.
+    // A format older than the first one this release reads.
     let mut document: serde_json::Value =
         serde_json::to_value(sample_state()).expect("encode state");
-    document["version"] = 1.into();
-    document["network"]
-        .as_object_mut()
-        .expect("network")
-        .remove("range");
+    document["version"] = 0.into();
     std::fs::write(
         dir.path().join(STATE_FILE),
         serde_json::to_vec(&document).expect("encode"),
@@ -350,18 +338,22 @@ fn sample_netmap() -> Netmap {
         self_node: SelfNode {
             key: node_id(1),
             name: NodeName::parse("self").expect("name"),
-            ip: "100.64.0.2".parse().expect("address"),
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"),
+                &node_id(1),
+            ),
         },
         peers: vec![Peer {
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"),
+                &node_id(2),
+            ),
             key: node_id(2),
             name: NodeName::parse("db").expect("name"),
-            ip: "100.64.0.7".parse().expect("address"),
             tags: Vec::new(),
             online: true,
             paused: false,
@@ -388,7 +380,7 @@ fn sample_netmap() -> Netmap {
 }
 
 #[test]
-fn a_target_resolves_by_name_suffix_node_id_and_overlay_address() {
+fn a_target_resolves_by_name_suffix_and_node_id() {
     let netmap = sample_netmap();
     let expected = node_id(2);
 
@@ -407,23 +399,17 @@ fn a_target_resolves_by_name_suffix_node_id_and_overlay_address() {
         Ok(expected),
         "a 64 character hexadecimal NodeId is a key target"
     );
-    assert_eq!(
-        Target::from("100.64.0.7")
-            .resolve(&netmap)
-            .expect("by address"),
-        expected
+    assert!(
+        Target::from("100.64.0.7").resolve(&netmap).is_err(),
+        "an address is not a target"
     );
     assert_eq!(Target::from(node_id(2)).resolve(&netmap), Ok(expected));
-    assert_eq!(
-        Target::from(Ipv4Addr::new(100, 64, 0, 7)).resolve(&netmap),
-        Ok(expected)
-    );
 }
 
 #[test]
 fn an_unknown_target_is_reported_as_not_found() {
     let netmap = sample_netmap();
-    for text in ["nope", "nope.latchet.internal", "100.64.0.9"] {
+    for text in ["nope", "nope.latchet.internal"] {
         let error = Target::from(text)
             .resolve(&netmap)
             .expect_err("must not resolve");
@@ -436,7 +422,7 @@ fn an_unknown_target_is_reported_as_not_found() {
 }
 
 #[test]
-fn a_target_that_is_not_a_name_key_or_address_is_invalid_name() {
+fn a_target_that_is_not_a_name_or_key_is_invalid_name() {
     let netmap = sample_netmap();
     let error = Target::from("Not_A_Name")
         .resolve(&netmap)
@@ -445,6 +431,10 @@ fn a_target_that_is_not_a_name_key_or_address_is_invalid_name() {
     let error = Target::from("db.other.example")
         .resolve(&netmap)
         .expect_err("a foreign suffix does not resolve");
+    assert_eq!(error.code, ErrorCode::InvalidName);
+    let error = Target::from("100.64.0.7")
+        .resolve(&netmap)
+        .expect_err("an address is not a target");
     assert_eq!(error.code, ErrorCode::InvalidName);
 }
 

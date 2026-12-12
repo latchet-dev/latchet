@@ -16,8 +16,15 @@ use latchet_proto::limits::{
     MAX_ALLOW_ENTRIES, MAX_CONTROL_FRAME, MAX_NETMAP_PEERS, MAX_SERVICES_PER_NODE,
     MAX_TAGS_PER_NODE,
 };
+use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{Netmap, Network, Peer, SelfNode, Service};
 use latchet_proto::policy::{AllowList, PortSpec, Proto};
+
+fn test_network() -> NetworkId {
+    let mut network = [0u8; 16];
+    network[..8].copy_from_slice(&0x0102030405060708u64.to_be_bytes());
+    NetworkId::from_bytes(network)
+}
 
 fn node_id(index: usize) -> NodeId {
     let mut bytes = [0u8; 32];
@@ -90,10 +97,9 @@ fn ticket_payload() -> Vec<u8> {
 fn realistic_peer(index: usize) -> Peer {
     // Fixed-width names keep the list sorted by name bytes, as the map requires.
     Peer {
-        ip6: None,
+        ip6: node_ip6(&test_network(), &node_id(index)),
         key: node_id(index),
         name: NodeName::parse(&format!("node-{:07}", index)).expect("test name is valid"),
-        ip: "10.20.30.40".parse().expect("ip"),
         tags: vec![],
         online: index % 2 == 0,
         endpoints: Vec::new(),
@@ -128,12 +134,11 @@ fn a_realistic_map_at_the_peer_cap_fits_one_frame() {
         self_node: SelfNode {
             key: node_id(0),
             name: NodeName::parse(&"n".repeat(63)).expect("name"),
-            ip: "10.10.10.1".parse().expect("ip"),
             tags: widest_tags(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: node_ip6(&test_network(), &node_id(0)),
         },
         peers,
         relays: Vec::new(),
@@ -164,10 +169,9 @@ fn the_widest_possible_peer_exceeds_the_frame_and_the_count_bound_decides() {
     let mut network = [0u8; 16];
     network[..8].copy_from_slice(&0x0102030405060708u64.to_be_bytes());
     let widest = Peer {
-        ip6: None,
+        ip6: node_ip6(&test_network(), &node_id(1)),
         key: node_id(1),
         name: NodeName::parse(&format!("n-{}", "x".repeat(50))).expect("test name is valid"),
-        ip: "10.20.30.40".parse().expect("ip"),
         tags: widest_tags(),
         online: true,
         endpoints: Vec::new(),

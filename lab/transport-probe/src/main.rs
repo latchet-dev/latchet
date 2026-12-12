@@ -811,7 +811,7 @@ async fn run_probe(cli: &Cli) -> ExitCode {
     let peer_deadline = Instant::now() + Duration::from_secs(wait_peer_secs);
     let peer_key = loop {
         if let Some(p) = node.peers().into_iter().find(|p| {
-            p.name.as_str() == target || p.key.to_hex() == target || p.ip.to_string() == target
+            p.name.as_str() == target || p.key.to_hex() == target
         }) {
             break p.key;
         }

@@ -113,10 +113,12 @@ fn manual(text: &str) -> Endpoint {
 
 fn peer_entry(index: usize, node: &Node, endpoints: &[Endpoint], home_relay: Option<&str>) -> Peer {
     Peer {
-        ip6: None,
+        ip6: latchet_proto::names::node_ip6(
+            &NetworkId::parse(NETWORK_ID).expect("network id"),
+            &node.id,
+        ),
         key: node.id,
         name: NodeName::parse(&format!("peer{index}")).expect("name"),
-        ip: std::net::Ipv4Addr::new(100, 64, 0, index as u8 + 2),
         tags: Vec::new(),
         online: true,
         paused: false,
@@ -144,12 +146,14 @@ fn netmap(me: &Node, peers: Vec<Peer>) -> Netmap {
         self_node: SelfNode {
             key: me.id,
             name: NodeName::parse("me").expect("name"),
-            ip: std::net::Ipv4Addr::new(100, 64, 0, 1),
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &me.id,
+            ),
         },
         peers,
         relays: Vec::new(),

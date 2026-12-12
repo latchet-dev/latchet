@@ -72,7 +72,7 @@ mod imp {
             if let Some(map) = node.netmap() {
                 if map.version != version {
                     version = map.version;
-                    responder.set_records(Records::from_netmap(&map));
+                    responder.set_records(Records::from_netmap_names(&map));
                 }
             }
             if let Some(reply) = responder.answer(&buffer[..length], latchet_tun::now_ms()) {

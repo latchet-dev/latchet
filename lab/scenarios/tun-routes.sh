@@ -34,7 +34,6 @@ SCENARIO="tun-routes"
 LATCHET="$(lab_binary latchet)"
 SERVER="$(lab_binary latchet-server)"
 DATA="$LATCHET_LAB_DATA"
-OVERLAY=10.235.0.0/24
 STATE=/tmp/tr-state
 
 detail=""
@@ -123,7 +122,7 @@ route_of() { # ADDRESS -> the line `ip route show ADDRESS/32` prints
 }
 
 lab_reset
-if ! lab_network_init --overlay "$OVERLAY" || ! lab_server_start; then
+if ! lab_network_init || ! lab_server_start; then
     lab_result "$SCENARIO" false "the control plane did not start"
     trap - EXIT
     exit 1
@@ -169,7 +168,7 @@ case "$block" in
     */16) block_ok=true ;;
     *) block_ok=false ;;
 esac
-if [ "$block_ok" = true ] && [ "$block" != "$OVERLAY" ] && printf '%s' "$human" | grep -q "for $block\($\|,\)"; then
+if [ "$block_ok" = true ] && printf '%s' "$human" | grep -q "for $block\($\|,\)"; then
     pass_step "status-range"
 else
     fail_step "status-range" "json=[$block] human=[$human]"
@@ -179,7 +178,7 @@ wait_name "trb.$SUFFIX" present
 through="$(a sh -c 'ip -4 route show table all dev latchet0' 2>/dev/null | tr -d '\r' | awk '{print $1}' | grep -v '^local$\|^broadcast$')"
 others="$(printf '%s\n' "$through" | grep -v -x -e "$block" -e "$prefix.1.1" | grep . | tr '\n' ' ')"
 ranges="$(a sh -c 'ip -4 route show table all' 2>/dev/null | tr -d '\r' | awk '{print $1}' \
-    | grep -x -e '10.192.0.0/10' -e '10.235.0.0/24' -e '100.64.0.0/10' | tr '\n' ' ')"
+    | grep -x -e '10.192.0.0/10' -e '100.64.0.0/10' | tr '\n' ' ')"
 if printf '%s\n' "$through" | grep -qx "$block" && [ -z "$others" ] && [ -z "$ranges" ]; then pass_step "no-range-route"; else
     fail_step "no-range-route" "through latchet0: [$(printf '%s' "$through" | tr '\n' ' ')] ranges: [$ranges]"
 fi

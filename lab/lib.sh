@@ -218,6 +218,32 @@ lab_apply_nft() {
         "$LAB_DIR/nft/${file}" | lab_compose exec -T "$service" nft -f -
 }
 
+# Host path of the 0.1.1 release CLI, for scenarios that check how this build
+# treats what that release wrote or how it is treated by this control plane.
+# OLD_NODE_BINARY names a binary to use instead; otherwise the published linux
+# archive is downloaded once into target/old-release and checked against the
+# release's SHA256SUMS. Nothing is published or installed.
+lab_old_node_binary() {
+    if [ -n "${OLD_NODE_BINARY:-}" ]; then
+        printf '%s' "$OLD_NODE_BINARY"
+        return 0
+    fi
+    local dir="$ROOT_DIR/target/old-release/0.1.1"
+    local base="${LATCHET_DOWNLOAD_BASE:-https://get.latchet.dev}/0.1.1"
+    local archive=latchet-linux-amd64.tar.gz
+    if [ ! -x "$dir/latchet" ]; then
+        mkdir -p "$dir" || return 1
+        curl -fsSL "$base/$archive" -o "$dir/$archive" || return 1
+        curl -fsSL "$base/SHA256SUMS" -o "$dir/SHA256SUMS" || return 1
+        local expected actual
+        expected="$(awk -v name="$archive" '$2 == name {print $1}' "$dir/SHA256SUMS")"
+        actual="$(sha256sum "$dir/$archive" | awk '{print $1}')"
+        [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "the 0.1.1 archive did not match its checksum" >&2; return 1; }
+        tar -xzf "$dir/$archive" -C "$dir" latchet || return 1
+    fi
+    printf '%s' "$dir/latchet"
+}
+
 # Where the build of the current tree is mounted inside every container.
 LAB_TARGET_DIR="${LAB_TARGET_DIR:-/latchet-target/x86_64-unknown-linux-gnu/release}"
 # Per-role binary directories, so a measurement can run another build of one
