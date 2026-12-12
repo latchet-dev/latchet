@@ -23,7 +23,6 @@ source "$(dirname "$0")/../tun-lib.sh"
 STATE_A=/tmp/tardl-a
 STATE_B=/tmp/tardl-b
 BRIDGE_ADDR=172.30.0.1
-BRIDGE_NET=172.30.0.0/16
 
 cleanup() {
     tl_down node_a "$STATE_A"
