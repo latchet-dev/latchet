@@ -137,8 +137,8 @@ sys.exit(not any(
     [ "$SECONDS" -lt "$deadline" ] || { echo "up-client did not discover up-host's ports" >&2; exit 1; }
     sleep 0.5
 done
-cli node_a2 forward add 18701 up-host >/dev/null
-cli node_a2 forward add 18711 up-host --udp >/dev/null
+cli node_a2 forward add 18701 up-host:18701 >/dev/null
+cli node_a2 forward add 18711 up-host:18711 --udp >/dev/null
 
 step=tcp-round-trip
 lab_compose_timeout 15 exec -T node_a2 python3 -c '
