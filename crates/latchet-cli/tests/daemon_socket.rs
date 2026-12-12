@@ -104,7 +104,7 @@ async fn a_command_from_another_release_gets_a_clear_error() {
             "{}",
             error.message
         );
-        assert!(error.hint.contains("latchet down"), "{}", error.hint);
+        assert!(error.hint.contains("latchet up"), "{}", error.hint);
     }
     // The daemon is still there and serves this version.
     let mut client = Client::connect(directory.path())
