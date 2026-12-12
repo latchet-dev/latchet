@@ -23,7 +23,7 @@ use latchet_tun::{lock_responder, LocalBlock};
 
 use super::exit::ExitRules;
 use super::system::{block_target, block_target_in, peer_route_for, ping_for};
-use super::StartError;
+use super::{Attachment, StartError, TunSettings};
 use crate::daemon::view::TunView;
 use crate::tun::{
     self, PeerFuture, PeerNetwork, PeerStream, SystemRunner, TunBridge, TunOptions, UdpPipes,
@@ -39,6 +39,7 @@ pub struct Bridge {
     task: Option<JoinHandle<()>>,
     view: TunView,
     checks: SharedChecks,
+    attachment: Attachment,
 }
 
 impl Bridge {
@@ -50,6 +51,10 @@ impl Bridge {
     /// The conflict checks status and doctor read.
     pub fn checks(&self) -> SharedChecks {
         std::sync::Arc::clone(&self.checks)
+    }
+
+    pub(super) fn attachment(&self) -> &Attachment {
+        &self.attachment
     }
 
     /// Stops the bridge and waits until the route and hosts block are gone.
@@ -72,11 +77,16 @@ impl Drop for Bridge {
 /// Starts the bridge for a node that is already registered.
 pub async fn start(
     node: Node,
-    dns: super::DnsSettings,
-    control_host: Option<String>,
-    exit_mark: Option<u32>,
-    state_dir: Option<PathBuf>,
+    settings: TunSettings,
+    given_up: &[latchet_tun::Blocked],
 ) -> Result<Bridge, StartError> {
+    let TunSettings {
+        dns,
+        control_host,
+        exit_mark,
+        state_dir,
+        ..
+    } = settings;
     let guard = TunGuard::preflight(
         &node,
         GuardSpec {
@@ -86,6 +96,7 @@ pub async fn start(
             dns: dns.enabled,
             state_dir,
         },
+        given_up,
     )
     .await?;
     let block = guard.block();
@@ -150,7 +161,8 @@ pub async fn start(
     };
     let view = TunView {
         device: bridge.device_name().to_owned(),
-        overlay: block.to_string(),
+        local_block: block.to_string(),
+        dns_address: block.dns().to_string(),
         overlay6: overlay6_cidr.filter(|_| ip6),
         hosts_file,
         mode: String::from("userspace"),
@@ -164,12 +176,14 @@ pub async fn start(
             .filter(|_| dns.enabled)
             .map(|listen| listen.to_string()),
         checks: TunChecks::default(),
+        moves: Vec::new(),
     };
     guard.set_device(bridge.device_name());
     let checks = guard.checks();
     let (shutdown, shutdown_rx) = watch::channel(false);
     let exit = exit_mark.map(|mark| ExitRules::new(bridge.device_name(), mark, &SystemRunner));
     let name_sync = NameSync::start(files, initial);
+    let attachment = Attachment::new(&guard, &names);
     let attached = Attached {
         node: node.clone(),
         bridge,
@@ -188,6 +202,7 @@ pub async fn start(
         task: Some(task),
         view,
         checks,
+        attachment,
     })
 }
 

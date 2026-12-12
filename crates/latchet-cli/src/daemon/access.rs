@@ -1,0 +1,519 @@
+//! How applications on this host reach the network: the TUN bridge, or the
+//! local proxy when TUN mode cannot run.
+//!
+//! A daemon asked for TUN mode stays online whatever the host does to it. When
+//! something takes the local address block while the bridge runs, the bridge
+//! is rebuilt on the next free block; the blocks given up are not chosen again
+//! until the daemon restarts, so it moves at most three times. When no block is
+//! left, or the device cannot be created at all, the bridge stays off and the
+//! local proxy carries the applications instead, on loopback only. The `tun`
+//! preference is never changed here: the next start tries TUN mode again.
+
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use latchet_core::local_proxy::LocalProxy;
+use latchet_core::node::Node;
+use latchet_proto::errors::ErrorObject;
+use latchet_tun::Blocked;
+
+use super::view::{AccessView, EventView, LocalDnsView, LocalProxyView, TunView};
+use super::EventBus;
+use crate::sys::local_dns::LocalDns;
+use crate::sys::tun_bridge::{self, Bridge, Fallback, StartError, TunSettings};
+use crate::tun_check::SharedChecks;
+use crate::tun_names::LocalNames;
+
+/// Where the local proxy listens when TUN mode falls back and none was
+/// configured.
+const DEFAULT_PROXY: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7378);
+
+/// What status, doctor and the commands read about access, kept current by
+/// the task that owns the bridge and the proxy.
+#[derive(Default)]
+pub struct Access {
+    now: Mutex<AccessNow>,
+}
+
+#[derive(Default)]
+struct AccessNow {
+    tun: Option<TunView>,
+    checks: Option<SharedChecks>,
+    names: Option<Arc<LocalNames>>,
+    moves: Vec<String>,
+    view: AccessView,
+    local_proxy: LocalProxyView,
+}
+
+impl Access {
+    fn now(&self) -> std::sync::MutexGuard<'_, AccessNow> {
+        self.now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The TUN view with the conflict checks as they are now, while the bridge
+    /// runs.
+    pub fn tun_view(&self) -> Option<TunView> {
+        let now = self.now();
+        let mut view = now.tun.clone()?;
+        if let Some(checks) = &now.checks {
+            if let Ok(checks) = checks.lock() {
+                view.checks = checks.clone();
+            }
+        }
+        view.moves = now.moves.clone();
+        Some(view)
+    }
+
+    /// The peer names and their local addresses, while the bridge runs.
+    pub fn names(&self) -> Option<Arc<LocalNames>> {
+        self.now().names.clone()
+    }
+
+    /// How applications reach the network now.
+    pub fn view(&self) -> AccessView {
+        self.now().view.clone()
+    }
+
+    /// The local proxy, when it runs.
+    pub fn local_proxy(&self) -> LocalProxyView {
+        self.now().local_proxy.clone()
+    }
+
+    /// True when TUN mode was asked for, whether or not it runs.
+    pub fn wants_tun(&self) -> bool {
+        self.now().view.wanted == "tun"
+    }
+}
+
+/// The task that owns the bridge and the proxy, and how to stop it.
+pub struct AccessTask {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl AccessTask {
+    /// Stops the bridge and the proxy and waits until the bridge cleaned up.
+    pub async fn stop(self) {
+        let _ = self.stop.send(true);
+        let _ = self.task.await;
+    }
+}
+
+/// Owns the bridge and the proxy.
+struct Runner {
+    node: Node,
+    tun: Option<TunSettings>,
+    shared: Arc<Access>,
+    bus: Arc<EventBus>,
+    json: bool,
+    bridge: Option<Bridge>,
+    given_up: Vec<Blocked>,
+    proxy: Option<LocalProxy>,
+    proxy_dns: Option<LocalDns>,
+    /// The proxy's address is served by the bridge's answerer, which goes away
+    /// with the bridge.
+    proxy_dns_on_bridge: Option<SocketAddrV4>,
+}
+
+/// Starts TUN mode when it is asked for and the local proxy when it is
+/// configured or TUN mode cannot run, then keeps both current.
+///
+/// Fails only when the configured local proxy cannot start; TUN mode that
+/// cannot start falls back to the local proxy instead.
+pub async fn start(
+    node: &Node,
+    tun: Option<TunSettings>,
+    proxy_address: Option<SocketAddr>,
+    bus: Arc<EventBus>,
+    json: bool,
+) -> Result<(Arc<Access>, AccessTask), ErrorObject> {
+    let shared = Arc::new(Access::default());
+    {
+        let mut now = shared.now();
+        now.view.wanted = String::from(match (&tun, proxy_address) {
+            (Some(_), _) => "tun",
+            (None, Some(_)) => "local-proxy",
+            (None, None) => "none",
+        });
+        now.view.mode = String::from("none");
+    }
+    let mut runner = Runner {
+        node: node.clone(),
+        tun,
+        shared: Arc::clone(&shared),
+        bus,
+        json,
+        bridge: None,
+        given_up: Vec::new(),
+        proxy: None,
+        proxy_dns: None,
+        proxy_dns_on_bridge: None,
+    };
+    let mut failed = None;
+    if let Some(settings) = runner.tun.clone() {
+        match tun_bridge::start(node.clone(), &settings, &[]).await {
+            Ok(bridge) => runner.attach(bridge),
+            Err(error) => failed = Some(error),
+        }
+    }
+    if let Some(address) = proxy_address {
+        let shared_dns = runner
+            .tun
+            .as_ref()
+            .and_then(|settings| settings.dns.local_proxy)
+            .filter(|_| runner.bridge.is_some());
+        if let Err(error) = runner.start_proxy(address, shared_dns).await {
+            runner.shut_down().await;
+            return Err(error);
+        }
+    }
+    if let Some(error) = failed {
+        runner.fall_back(&error).await;
+    }
+    runner.refresh_mode();
+    let (stop, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(runner.run(stop_rx));
+    Ok((shared, AccessTask { stop, task }))
+}
+
+impl Runner {
+    async fn run(mut self, mut stop: watch::Receiver<bool>) {
+        loop {
+            let lost = self.bridge.as_ref().map(Bridge::lost);
+            tokio::select! {
+                reason = block_lost(lost) => self.move_block(reason).await,
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.shut_down().await;
+    }
+
+    async fn shut_down(&mut self) {
+        self.proxy = None;
+        self.proxy_dns = None;
+        if let Some(bridge) = self.bridge.take() {
+            bridge.shutdown().await;
+        }
+    }
+
+    /// Takes a started bridge: status shows it and its move, if it made one.
+    fn attach(&mut self, bridge: Bridge) {
+        let view = bridge.view().clone();
+        if self.json {
+            println!(
+                "{}",
+                json!({ "event": "tun", "device": view.device, "local_block": view.local_block, "hosts_file": view.hosts_file, "mode": view.mode })
+            );
+        } else {
+            println!(
+                "{} runs the TUN device {} for the local addresses {} in {} mode (hosts file {})",
+                latchet_proto::naming::PRODUCT_NAME,
+                view.device,
+                view.local_block,
+                view.mode,
+                view.hosts_file
+            );
+        }
+        let moved = bridge.moved();
+        {
+            let mut now = self.shared.now();
+            now.tun = Some(view);
+            now.checks = Some(bridge.checks());
+            now.names = Some(bridge.names());
+        }
+        if let Some(moved) = moved {
+            self.announce_move(&moved.text(), moved.from, moved.to);
+        }
+        self.bridge = Some(bridge);
+    }
+
+    fn announce_move(
+        &self,
+        text: &str,
+        from: latchet_tun::LocalBlock,
+        to: latchet_tun::LocalBlock,
+    ) {
+        self.shared.now().moves.push(text.to_owned());
+        self.event("moved", text);
+        if self.json {
+            println!(
+                "{}",
+                json!({ "event": "local_block_moved", "from": from.to_string(), "to": to.to_string(), "message": text })
+            );
+        } else {
+            println!("{text}");
+        }
+    }
+
+    fn event(&self, result: &str, message: &str) {
+        self.bus.push(EventView {
+            seq: 0,
+            ts: super::unix_now(),
+            kind: String::from("tun"),
+            node: None,
+            name: None,
+            proto: String::new(),
+            port: None,
+            result: result.to_owned(),
+            ingress: None,
+            source: None,
+            message: Some(message.to_owned()),
+        });
+    }
+
+    /// Something took the block the bridge runs on: the bridge is rebuilt on
+    /// the next free block, or TUN mode falls back to the local proxy.
+    async fn move_block(&mut self, reason: String) {
+        let Some(bridge) = self.bridge.take() else {
+            return;
+        };
+        let from = bridge.block();
+        {
+            let mut now = self.shared.now();
+            now.tun = None;
+            now.checks = None;
+            now.names = None;
+        }
+        bridge.shutdown().await;
+        self.given_up.push(Blocked {
+            block: from,
+            reason,
+        });
+        let Some(settings) = self.tun.clone() else {
+            return;
+        };
+        match tun_bridge::start(self.node.clone(), &settings, &self.given_up).await {
+            Ok(bridge) => self.attach(bridge),
+            Err(error) => self.fall_back(&error).await,
+        }
+        self.refresh_mode();
+    }
+
+    /// TUN mode cannot run: the local proxy carries the applications.
+    async fn fall_back(&mut self, error: &StartError) {
+        let fallback = error.fallback();
+        let reason = fallback_reason(error);
+        let blocked = match error {
+            StartError::NoFreeBlock(blocked) => blocked
+                .iter()
+                .map(|blocked| format!("{}: {}", blocked.block, blocked.reason))
+                .collect(),
+            StartError::Failed(_) => Vec::new(),
+        };
+        let hint = match error {
+            StartError::Failed(error) => Some(error.hint.clone()).filter(|hint| !hint.is_empty()),
+            StartError::NoFreeBlock(_) => None,
+        };
+        warn!(reason_code = fallback.code(), %reason, "TUN mode is off; the local proxy carries the applications");
+        if let Some(listen) = self.proxy_dns_on_bridge.take() {
+            // The bridge answered the proxy's DNS; now the proxy answers it.
+            match crate::sys::local_dns::start(self.node.clone(), listen).await {
+                Ok(dns) => {
+                    let started = dns.is_some();
+                    self.proxy_dns = dns;
+                    if started {
+                        self.shared.now().local_proxy.dns = Some(placeholder_dns(listen));
+                    }
+                }
+                Err(error) => {
+                    warn!(error = %error.message, "the local proxy's DNS could not be started")
+                }
+            }
+        }
+        if self.proxy.is_none() {
+            let started = match self.start_proxy(SocketAddr::V4(DEFAULT_PROXY), None).await {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    info!(error = %error.message, "the default local proxy address is taken; a free port is used");
+                    match free_loopback_port() {
+                        Some(port) => {
+                            self.start_proxy(
+                                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+                                None,
+                            )
+                            .await
+                        }
+                        None => Err(error),
+                    }
+                }
+            };
+            if let Err(error) = started {
+                warn!(error = %error.message, "the local proxy could not be started either");
+            }
+        }
+        {
+            let mut now = self.shared.now();
+            now.view.reason_code = Some(fallback.code().to_owned());
+            now.view.reason = Some(reason);
+            now.view.blocked = blocked;
+            now.view.hint = hint;
+        }
+        self.refresh_mode();
+        let line = self
+            .shared
+            .view()
+            .fallback_line()
+            .unwrap_or_else(|| String::from("TUN is off."));
+        self.event("local_proxy", &line);
+        if self.json {
+            let view = self.shared.view();
+            println!(
+                "{}",
+                json!({ "event": "tun_off", "reason_code": view.reason_code, "reason": view.reason, "local_proxy": view.local_proxy })
+            );
+        } else {
+            println!("{line}");
+        }
+    }
+
+    async fn start_proxy(
+        &mut self,
+        address: SocketAddr,
+        dns_on_bridge: Option<SocketAddrV4>,
+    ) -> Result<(), ErrorObject> {
+        let (proxy, dns, view) =
+            super::start_local_proxy(&self.node, address, dns_on_bridge.is_some()).await?;
+        self.proxy = Some(proxy);
+        self.proxy_dns = dns;
+        self.proxy_dns_on_bridge = dns_on_bridge;
+        self.shared.now().local_proxy = view;
+        Ok(())
+    }
+
+    fn refresh_mode(&self) {
+        let mut now = self.shared.now();
+        now.view.local_proxy = now.local_proxy.address.clone();
+        now.view.mode = String::from(if self.bridge.is_some() {
+            "tun"
+        } else if self.proxy.is_some() {
+            "local-proxy"
+        } else {
+            "none"
+        });
+        if self.bridge.is_some() {
+            now.view.reason_code = None;
+            now.view.reason = None;
+            now.view.blocked = Vec::new();
+            now.view.hint = None;
+        }
+    }
+}
+
+/// A loopback port that is free for TCP and UDP now. The proxy takes it a
+/// moment later; another program that grabs it in between makes the start
+/// fail like any taken port.
+fn free_loopback_port() -> Option<u16> {
+    for _ in 0..8 {
+        let tcp = std::net::TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).ok()?;
+        let port = tcp.local_addr().ok()?.port();
+        if std::net::UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// Waits until the bridge's block is taken; never returns without a bridge.
+async fn block_lost(lost: Option<watch::Receiver<Option<String>>>) -> String {
+    let Some(mut lost) = lost else {
+        return std::future::pending().await;
+    };
+    loop {
+        if let Some(reason) = lost.borrow_and_update().clone() {
+            return reason;
+        }
+        if lost.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// The reason TUN mode is off, as one clause.
+fn fallback_reason(error: &StartError) -> String {
+    match error.fallback() {
+        Fallback::NoFreeBlock => {
+            String::from("every local address block TUN mode can use is taken on this host")
+        }
+        Fallback::NoPermission => String::from("this process may not create a TUN device"),
+        Fallback::DeviceFailed => match error {
+            StartError::Failed(error) => error.message.trim_end_matches('.').to_owned(),
+            StartError::NoFreeBlock(_) => String::new(),
+        },
+    }
+}
+
+fn placeholder_dns(listen: SocketAddrV4) -> LocalDnsView {
+    LocalDnsView {
+        address: listen.to_string(),
+        answers: String::from("placeholder"),
+        placeholder: Some(latchet_proto::naming::LOCAL_PROXY_PLACEHOLDER_ADDR.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latchet_proto::errors::ErrorCode;
+
+    #[test]
+    fn each_start_failure_has_its_reason_code() {
+        let blocked = StartError::NoFreeBlock(Vec::new());
+        assert_eq!(blocked.fallback().code(), "no_free_block");
+        let denied = StartError::Failed(ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            "Starting TUN mode needs permission to create the TUN device: Operation not permitted.",
+        ));
+        assert_eq!(denied.fallback().code(), "no_permission");
+        let missing = StartError::Failed(ErrorObject::new(
+            ErrorCode::IoError,
+            "The TUN device could not be created: No such file or directory (os error 2).",
+        ));
+        assert_eq!(missing.fallback().code(), "device_failed");
+        assert_eq!(
+            fallback_reason(&missing),
+            "The TUN device could not be created: No such file or directory (os error 2)"
+        );
+    }
+
+    #[test]
+    fn the_fallback_line_names_the_reason_and_the_proxy() {
+        let view = AccessView {
+            mode: String::from("local-proxy"),
+            wanted: String::from("tun"),
+            reason_code: Some(String::from("no_permission")),
+            reason: Some(String::from("this process may not create a TUN device")),
+            local_proxy: Some(String::from("127.0.0.1:7378")),
+            ..AccessView::default()
+        };
+        assert_eq!(
+            view.fallback_line().as_deref(),
+            Some("TUN is off: this process may not create a TUN device. Apps reach the network through the local proxy at 127.0.0.1:7378.")
+        );
+        let running = AccessView {
+            mode: String::from("tun"),
+            wanted: String::from("tun"),
+            ..AccessView::default()
+        };
+        assert_eq!(running.fallback_line(), None);
+    }
+
+    #[test]
+    fn the_default_proxy_is_loopback_only() {
+        assert!(DEFAULT_PROXY.ip().is_loopback());
+        assert_eq!(
+            DEFAULT_PROXY.to_string(),
+            crate::config::DEFAULT_LOCAL_PROXY
+        );
+    }
+}

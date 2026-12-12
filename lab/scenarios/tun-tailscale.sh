@@ -72,7 +72,7 @@ fi
 block="$(a "$LATCHET" --json --state-dir "$STATE" status 2>/dev/null | tr -d '\r' | python3 -c '
 import json, sys
 try:
-    print((json.load(sys.stdin).get("tun") or {}).get("overlay", ""))
+    print((json.load(sys.stdin).get("tun") or {}).get("local_block", ""))
 except ValueError:
     print("")' 2>/dev/null)"
 if [ "$block" = "198.19.0.0/16" ] && a grep -q 'tailscale0' /tmp/tt.log; then pass_step "avoids-its-range"; else

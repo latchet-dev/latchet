@@ -16,14 +16,17 @@ mod userspace;
 pub use system::SystemBridge;
 pub use userspace::Bridge as UserspaceBridge;
 
-use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::watch;
+
 use crate::daemon::view::TunView;
+use crate::tun_guard::{BlockMove, TunGuard};
+use crate::tun_names::LocalNames;
 use latchet_core::node::Node;
-use latchet_proto::errors::ErrorObject;
-use latchet_tun::{Blocked, Responder};
+use latchet_proto::errors::{ErrorCode, ErrorObject};
+use latchet_tun::{Blocked, LocalBlock, Responder};
 
 /// A running TUN bridge of either termination mode.
 pub enum Bridge {
@@ -50,11 +53,53 @@ impl Bridge {
         }
     }
 
+    fn attachment(&self) -> &Attachment {
+        match self {
+            Bridge::Userspace(bridge) => bridge.attachment(),
+            Bridge::System(bridge) => bridge.attachment(),
+        }
+    }
+
+    /// The local address block the bridge runs on.
+    pub fn block(&self) -> LocalBlock {
+        self.attachment().guard.block()
+    }
+
+    /// The block this start gave up for the one it runs on, if it had to.
+    pub fn moved(&self) -> Option<BlockMove> {
+        self.attachment().guard.moved().cloned()
+    }
+
+    /// Becomes `Some(reason)` when something on the host took the block.
+    pub fn lost(&self) -> watch::Receiver<Option<String>> {
+        self.attachment().guard.lost()
+    }
+
+    /// The peer names and their local addresses.
+    pub fn names(&self) -> Arc<LocalNames> {
+        Arc::clone(&self.attachment().names)
+    }
+
     /// Stops the bridge and waits for its cleanup.
     pub async fn shutdown(self) {
         match self {
             Bridge::Userspace(bridge) => bridge.shutdown().await,
             Bridge::System(bridge) => bridge.shutdown().await,
+        }
+    }
+}
+
+/// What a running bridge of either mode shares with its owner.
+pub struct Attachment {
+    guard: Arc<TunGuard>,
+    names: Arc<LocalNames>,
+}
+
+impl Attachment {
+    fn new(guard: &Arc<TunGuard>, names: &Arc<LocalNames>) -> Self {
+        Self {
+            guard: Arc::clone(guard),
+            names: Arc::clone(names),
         }
     }
 }
@@ -100,6 +145,41 @@ pub enum StartError {
     Failed(ErrorObject),
 }
 
+/// Why TUN mode is off although it was asked for, for the `access` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    /// Every candidate block is in use on this host.
+    NoFreeBlock,
+    /// The process may not create the device.
+    NoPermission,
+    /// The device or what it needs could not be set up.
+    DeviceFailed,
+}
+
+impl Fallback {
+    /// The stable code in `access.reason_code`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Fallback::NoFreeBlock => "no_free_block",
+            Fallback::NoPermission => "no_permission",
+            Fallback::DeviceFailed => "device_failed",
+        }
+    }
+}
+
+impl StartError {
+    /// Which of the fallback reasons this failure is.
+    pub fn fallback(&self) -> Fallback {
+        match self {
+            StartError::NoFreeBlock(_) => Fallback::NoFreeBlock,
+            StartError::Failed(error) if error.code == ErrorCode::PermissionDenied => {
+                Fallback::NoPermission
+            }
+            StartError::Failed(_) => Fallback::DeviceFailed,
+        }
+    }
+}
+
 impl From<ErrorObject> for StartError {
     fn from(error: ErrorObject) -> Self {
         StartError::Failed(error)
@@ -130,27 +210,42 @@ pub fn system_stack_available() -> bool {
 /// the socket mark of the daemon when the traffic no other route claims should
 /// go through an exit node. `state_dir` keeps the chosen block and the address
 /// seed across restarts; without one both are chosen anew on every start.
+/// `given_up` are the blocks this daemon already gave up while it ran; they are
+/// not chosen again.
 ///
-/// The node's own overlay address is no longer used: every address TUN mode
-/// hands out comes from the local block.
+/// Every address TUN mode hands out comes from the local block, so the bridge
+/// needs nothing from the node but its names.
 pub async fn start(
     node: Node,
-    _address: Ipv4Addr,
-    dns: DnsSettings,
-    system_stack: bool,
-    control_host: Option<String>,
-    exit_mark: Option<u32>,
-    state_dir: Option<PathBuf>,
+    settings: &TunSettings,
+    given_up: &[Blocked],
 ) -> Result<Bridge, StartError> {
-    if system_stack && system_stack_available() {
-        system::start_system(node, dns, control_host, exit_mark, state_dir)
+    let settings = settings.clone();
+    if settings.system_stack && system_stack_available() {
+        system::start_system(node, settings, given_up)
             .await
             .map(|bridge| Bridge::System(Box::new(bridge)))
     } else {
-        userspace::start(node, dns, control_host, exit_mark, state_dir)
+        userspace::start(node, settings, given_up)
             .await
             .map(|bridge| Bridge::Userspace(Box::new(bridge)))
     }
+}
+
+/// How TUN mode was asked for; the same settings start it again on another
+/// block.
+#[derive(Debug, Clone)]
+pub struct TunSettings {
+    /// The answerer and its connection to the system resolver.
+    pub dns: DnsSettings,
+    /// The rewrite mode instead of the userspace stack, where available.
+    pub system_stack: bool,
+    /// Control plane host name or address.
+    pub control_host: Option<String>,
+    /// The daemon's socket mark with an exit node.
+    pub exit_mark: Option<u32>,
+    /// Where the block and the address seed are kept.
+    pub state_dir: Option<PathBuf>,
 }
 
 /// Answers the datagrams that arrive on an extra DNS address.

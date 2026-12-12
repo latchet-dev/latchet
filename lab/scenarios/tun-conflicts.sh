@@ -13,10 +13,11 @@
 #   route-skipped        a route target equals node_a's own LAN, so only that
 #                        route is skipped, status and doctor name it, and the
 #                        overlay and the other route keep working
-#   egress-error         a higher priority policy rule sends block traffic out
-#                        through another interface, so status, doctor and the
-#                        log report an error; once the rule is gone and the
-#                        network map changes, the error clears
+#   egress-error         a higher priority policy rule sends the traffic of
+#                        every block out through another interface: the
+#                        daemon gives each block up, the local proxy carries
+#                        the applications, and status, doctor and the log say
+#                        so; with the rule gone the next start runs TUN mode
 #
 # Usage: lab/scenarios/tun-conflicts.sh
 set -uo pipefail
@@ -158,7 +159,6 @@ apply_policy() { # NAME
     [ -n "$id" ] && lab_embedded_policy_apply "$SERVER" "$DATA" "$id" "${lock_args[@]}" >/dev/null 2>&1
 }
 write_policy tc-policy-1 ""
-write_policy tc-policy-2 ', "tcp:8001"'
 if ! apply_policy tc-policy-1; then
     detail="policy:FAIL;"
     ok=false
@@ -183,7 +183,7 @@ else
     # that network keeps its interface.
     if start_a --tun; then
         pass_step "overlay.starts"
-        block="$(status_field tun.overlay | tr -d '"')"
+        block="$(status_field tun.local_block | tr -d '"')"
         peer_route=""
         for _ in $(seq 1 30); do
             peer_ip="$(lab_compose exec -T node_a getent ahostsv4 "$PEER" 2>/dev/null | tr -d '\r' | awk 'NR==1 {print $1}')"
@@ -201,7 +201,7 @@ else
         fi
         report="$(lab_compose exec -T node_a "$LATCHET" doctor --json --state-dir "$STATE_A" 2>&1)"
         if [ "$(report_field "$report" tun-egress verdict)" = ok ] \
-            && ! printf '%s' "$report" | grep -q 'would be refused'; then
+            && ! printf '%s' "$report" | grep -q 'would fall back to the local proxy'; then
             pass_step "overlay.doctor"
         else
             fail_step "overlay.doctor" "$(printf '%s' "$report" | head -c 300 | tr '\n' ' ')"
@@ -280,21 +280,26 @@ elif ! start_a --tun; then
     fail_step "egress.start" "the daemon did not start with --tun"
 else
     pass_step "egress.start"
-    state=""
-    for _ in $(seq 1 30); do
-        state="$(status_field tun.checks.egress.state)"
-        [ "$state" = '"error"' ] && break
+    # Every block leaks, so the daemon gives each up in turn and then lets the
+    # local proxy carry the applications; it stays registered.
+    mode=""
+    for _ in $(seq 1 60); do
+        mode="$(status_field access.mode | tr -d '"')"
+        [ "$mode" = local-proxy ] && break
         sleep 1
     done
-    if [ "$state" = '"error"' ] && status_field tun.checks.egress.leaks | grep -q cfl0; then
+    reason="$(status_field access.reason_code | tr -d '"')"
+    blocked="$(status_field access.blocked)"
+    if [ "$mode" = local-proxy ] && [ "$reason" = no_free_block ] \
+        && printf '%s' "$blocked" | grep -q cfl0 && [ "$(status_field tun)" = null ]; then
         pass_step "egress.status"
     else
-        fail_step "egress.status" "state=$state"
+        fail_step "egress.status" "mode=$mode reason=$reason blocked=$blocked"
     fi
     report="$(lab_compose exec -T node_a "$LATCHET" doctor --json --state-dir "$STATE_A" 2>&1)"
-    if [ "$(report_field "$report" tun-egress verdict)" = fail ] \
-        && report_field "$report" tun-egress message | grep -q 'cfl0' \
-        && [ -n "$(report_field "$report" tun-egress hint)" ]; then
+    if [ "$(report_field "$report" tun-access verdict)" = warn ] \
+        && report_field "$report" tun-access message | grep -q 'TUN is off' \
+        && report_field "$report" tun-access hint | grep -q 'cfl0'; then
         pass_step "egress.doctor"
     else
         fail_step "egress.doctor" "$(printf '%s' "$report" | head -c 300 | tr '\n' ' ')"
@@ -304,18 +309,20 @@ else
     else
         fail_step "egress.log" "$(lab_compose exec -T node_a tail -5 /tmp/tc-a.log 2>/dev/null | head -c 300 | tr '\n' ' ')"
     fi
-    # Removing the rule and changing the network map clears the error.
+    # The next start tries TUN mode again: with the rule gone it runs.
     lab_compose exec -T node_a sh -c "ip rule del priority 100; ip route flush table 200" >/dev/null 2>&1
-    if apply_policy tc-policy-2; then
+    stop_a
+    if start_a --tun; then
         state=""
         for _ in $(seq 1 30); do
             state="$(status_field tun.checks.egress.state)"
             [ "$state" = '"ok"' ] && break
             sleep 1
         done
-        if [ "$state" = '"ok"' ]; then pass_step "egress.recheck"; else fail_step "egress.recheck" "state=$state"; fi
+        mode="$(status_field access.mode | tr -d '"')"
+        if [ "$state" = '"ok"' ] && [ "$mode" = tun ]; then pass_step "egress.recheck"; else fail_step "egress.recheck" "state=$state mode=$mode"; fi
     else
-        fail_step "egress.recheck" "the second policy was not applied"
+        fail_step "egress.recheck" "the daemon did not start again"
     fi
 fi
 stop_a

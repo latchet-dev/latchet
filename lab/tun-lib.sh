@@ -80,7 +80,7 @@ tl_block() { # SERVICE STATE
     lab_compose exec -T "$1" "$LATCHET" --json --state-dir "$2" status 2>/dev/null | tr -d '\r' \
         | python3 -c 'import json,sys
 try:
-    print((json.load(sys.stdin).get("tun") or {}).get("overlay", ""))
+    print((json.load(sys.stdin).get("tun") or {}).get("local_block", ""))
 except Exception:
     print("")'
 }

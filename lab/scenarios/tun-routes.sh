@@ -10,7 +10,7 @@
 #
 # Steps:
 #   device-host-address   latchet0 carries the block's adapter address as /32
-#   status-range          status (human and --json tun.overlay) names the local
+#   status-range          status (human and --json tun.local_block) names the local
 #                         block, not the network's range 10.235.0.0/24
 #   no-range-route        the only route through latchet0 is the block's /16:
 #                         no /32 per peer; 10.192.0.0/10, 10.235.0.0/24 and
@@ -157,7 +157,7 @@ done
 
 block="$(status_of node_a | python3 -c '
 import json, sys
-print((json.load(sys.stdin).get("tun") or {}).get("overlay", ""))' 2>/dev/null)"
+print((json.load(sys.stdin).get("tun") or {}).get("local_block", ""))' 2>/dev/null)"
 prefix="${block%%.0.0/16}"
 address="$(a ip -4 -o addr show dev latchet0 2>/dev/null | tr -d '\r')"
 if [ -n "$block" ] && printf '%s' "$address" | grep -q "inet $prefix.1.1/32 "; then pass_step "device-host-address"; else

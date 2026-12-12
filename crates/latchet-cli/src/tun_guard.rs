@@ -9,14 +9,14 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use latchet_core::node::Node;
 use latchet_core::state::StateLocation;
 use latchet_proto::netmap::Netmap;
-use latchet_tun::{choose, LocalBlock};
+use latchet_tun::{choose, Blocked, LocalBlock};
 
 use crate::sys::host_net;
 use crate::sys::tun_bridge::StartError;
@@ -64,6 +64,118 @@ pub struct TunGuard {
     seed: [u8; 16],
     /// Pinned addresses in use, sampled by the egress check.
     active: Mutex<Vec<Ipv4Addr>>,
+    /// The block given up for this one when this start had to move.
+    moved: Option<BlockMove>,
+    /// Set once, with the reason, when something took the block while the
+    /// bridge runs; the owner of the bridge then moves to another block.
+    lost: watch::Sender<Option<String>>,
+}
+
+/// A block given up for another one, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockMove {
+    /// The block given up.
+    pub from: LocalBlock,
+    /// The block used now.
+    pub to: LocalBlock,
+    /// What took the old one, as one readable clause.
+    pub reason: String,
+}
+
+impl BlockMove {
+    /// The line status, doctor and the log show.
+    pub fn text(&self) -> String {
+        format!(
+            "Local addresses moved from {} to {} because {}.",
+            self.from, self.to, self.reason
+        )
+    }
+}
+
+/// The block this start runs on, the node's address seed and the move it made.
+struct Chosen {
+    block: LocalBlock,
+    seed: [u8; 16],
+    moved: Option<BlockMove>,
+}
+
+/// Chooses the block against `host` and keeps it, with the address seed, in
+/// the node preferences at `location`.
+///
+/// When no block is left nothing is written: the preferences, `tun` among
+/// them, stay as they were, so the next start tries TUN mode again.
+fn choose_and_keep(
+    location: Option<&StateLocation>,
+    host: &latchet_tun::HostFacts,
+    given_up: &[Blocked],
+) -> Result<Chosen, StartError> {
+    let saved = location.and_then(|location| {
+        latchet_core::state::load_preferences(location)
+            .map_err(|error| warn!(error = %error.message, "the node preferences could not be read; choosing the local address block again"))
+            .ok()
+    });
+    let stored = saved
+        .and_then(|saved| saved.local_block)
+        .and_then(LocalBlock::candidate);
+    let candidates = open_candidates(given_up);
+    let block = match choose(&candidates, stored, host) {
+        Ok(block) => block,
+        Err(blocked) => {
+            let blocked = all_blocked(given_up, blocked);
+            for candidate in &blocked {
+                warn!(block = %candidate.block, reason = %candidate.reason, "a local address block is in use on this host");
+            }
+            return Err(StartError::NoFreeBlock(blocked));
+        }
+    };
+    // Only a real change is worth a line; a kept block is not news.
+    let moved = block_left(stored, &LocalBlock::candidates(), block).map(|passed| {
+        let reason = given_up
+            .iter()
+            .find(|gone| gone.block == passed)
+            .map(|gone| gone.reason.clone())
+            .or_else(|| latchet_tun::block::conflict(passed, host))
+            .unwrap_or_else(|| String::from("this host uses it"));
+        BlockMove {
+            from: passed,
+            to: block,
+            reason,
+        }
+    });
+    if let Some(moved) = &moved {
+        info!("{}", moved.text());
+    }
+    let kept = latchet_core::state::keep_local_block(
+        location.unwrap_or(&StateLocation::Memory),
+        block.network(),
+    )
+    .map_err(StartError::Failed)?;
+    if let Some(error) = kept.not_kept {
+        warn!(error = %error.message, "the chosen local address block could not be saved; it may change after a restart");
+    }
+    Ok(Chosen {
+        block,
+        seed: kept.seed,
+        moved,
+    })
+}
+
+/// The candidates still open: every one this run did not give up.
+pub fn open_candidates(given_up: &[Blocked]) -> Vec<LocalBlock> {
+    LocalBlock::candidates()
+        .into_iter()
+        .filter(|block| given_up.iter().all(|gone| gone.block != *block))
+        .collect()
+}
+
+/// Every candidate with the reason it cannot be used: the ones given up in
+/// this run and the ones the host blocks now, in candidate order.
+fn all_blocked(given_up: &[Blocked], blocked: Vec<Blocked>) -> Vec<Blocked> {
+    let mut all: Vec<Blocked> = given_up.iter().cloned().chain(blocked).collect();
+    let order = LocalBlock::candidates();
+    all.sort_by_key(|blocked| order.iter().position(|block| *block == blocked.block));
+    all.dedup_by_key(|blocked| blocked.block);
+    all
 }
 
 impl TunGuard {
@@ -71,55 +183,34 @@ impl TunGuard {
     /// address block.
     ///
     /// The block kept from an earlier run stays while it is usable; otherwise
-    /// the first candidate nothing on the host uses is taken and kept. Only
-    /// when every candidate is in use does this fail, with the reason for each.
-    /// A host that cannot be inspected is not refused: the first candidate (or
+    /// the first candidate nothing on the host uses is taken and kept. The
+    /// blocks in `given_up` were taken from this daemon while it ran and are
+    /// not chosen again before it restarts, so a block that comes and goes
+    /// cannot make the bridge move back and forth. Only when every candidate
+    /// is in use or given up does this fail, with the reason for each. A host
+    /// that cannot be inspected is not refused: the first open candidate (or
     /// the kept one) is used and the report says the host was not checked.
-    pub async fn preflight(node: &Node, spec: GuardSpec) -> Result<Arc<Self>, StartError> {
+    pub async fn preflight(
+        node: &Node,
+        spec: GuardSpec,
+        given_up: &[Blocked],
+    ) -> Result<Arc<Self>, StartError> {
         let facts = read_facts(&spec).await;
         let map = node.netmap();
         let location = spec
             .state_dir
             .as_ref()
             .map(|directory| StateLocation::directory(directory.clone()));
-        let saved = location.as_ref().and_then(|location| {
-            latchet_core::state::load_preferences(location)
-                .map_err(|error| warn!(error = %error.message, "the node preferences could not be read; choosing the local address block again"))
-                .ok()
-        });
-        let stored = saved
-            .and_then(|saved| saved.local_block)
-            .and_then(LocalBlock::candidate);
         let relays = map.as_deref().map(relay_addresses).unwrap_or_default();
         let targets = map.as_deref().map(route_targets).unwrap_or_default();
+        // The device does not exist yet, so no interface on the host is ours:
+        // a device of the same name belongs to another daemon on this host,
+        // and its block is as taken as anyone else's.
         let host = facts
             .as_ref()
-            .map(|facts| block_facts(facts, &spec.device, &relays, &targets))
+            .map(|facts| block_facts(facts, "", &relays, &targets))
             .unwrap_or_default();
-        let candidates = LocalBlock::candidates();
-        let block = match choose(&candidates, stored, &host) {
-            Ok(block) => block,
-            Err(blocked) => {
-                for candidate in &blocked {
-                    warn!(block = %candidate.block, reason = %candidate.reason, "a local address block is in use on this host");
-                }
-                return Err(StartError::NoFreeBlock(blocked));
-            }
-        };
-        // Only a real change is worth a line; a kept block is not news.
-        if let Some(passed) = block_left(stored, &candidates, block) {
-            let reason = latchet_tun::block::conflict(passed, &host).unwrap_or_default();
-            info!("Local addresses moved from {passed} to {block} because {reason}.");
-        }
-        let kept = latchet_core::state::keep_local_block(
-            location.as_ref().unwrap_or(&StateLocation::Memory),
-            block.network(),
-        )
-        .map_err(StartError::Failed)?;
-        if let Some(error) = kept.not_kept {
-            warn!(error = %error.message, "the chosen local address block could not be saved; it may change after a restart");
-        }
-        let seed = kept.seed;
+        let Chosen { block, seed, moved } = choose_and_keep(location.as_ref(), &host, given_up)?;
         let mut checks = TunChecks {
             checked: facts.is_some(),
             ipv6_disabled: host_net::ipv6_disabled(None),
@@ -127,11 +218,11 @@ impl TunGuard {
         };
         if let Some(facts) = &facts {
             let takeover = takeover_for(block, relays);
-            let (_, hints) =
-                check_takeover(&takeover, facts, &spec.device, own_resolver(&spec, block));
+            let (_, hints) = check_takeover(&takeover, facts, "", own_resolver(&spec, block));
             checks.hints = hints;
         }
         let device = spec.device.clone();
+        let (lost, _) = watch::channel(None);
         Ok(Arc::new(Self {
             spec,
             checks: Arc::new(Mutex::new(checks)),
@@ -142,7 +233,20 @@ impl TunGuard {
             block,
             seed,
             active: Mutex::new(Vec::new()),
+            moved,
+            lost,
         }))
+    }
+
+    /// The block given up for this one when this start had to move.
+    pub fn moved(&self) -> Option<&BlockMove> {
+        self.moved.as_ref()
+    }
+
+    /// Becomes `Some(reason)` when something took the block while the bridge
+    /// runs.
+    pub fn lost(&self) -> watch::Receiver<Option<String>> {
+        self.lost.subscribe()
     }
 
     /// The local address block this bridge uses.
@@ -198,8 +302,11 @@ impl TunGuard {
                 }
             }
         }
-        let Ok(facts) = host_net::gather(&self.spec.resolv_conf, self.spec.control_host.as_deref())
-        else {
+        let Ok(facts) = host_net::gather(
+            &self.spec.resolv_conf,
+            self.spec.control_host.as_deref(),
+            Some(self.block.self_addr()),
+        ) else {
             return targets.to_vec();
         };
         let relays = node
@@ -265,6 +372,8 @@ impl TunGuard {
     ///
     /// It checks that traffic to the block still enters the device, and
     /// whether something that appeared after the start now uses the block.
+    /// When either fails, the block is given up: [lost](Self::lost) names the
+    /// reason and the monitor stops, since the bridge is torn down next.
     pub fn spawn_monitor(self: &Arc<Self>, node: Node) -> JoinHandle<()> {
         let guard = Arc::clone(self);
         tokio::spawn(async move {
@@ -290,13 +399,20 @@ impl TunGuard {
                 let own6 = map.self_node.ip6;
                 let peers6: Vec<std::net::Ipv6Addr> =
                     map.peers.iter().filter_map(|peer| peer.ip6).collect();
-                let takeover = takeover_for(block, relay_addresses(&map));
+                let relays = relay_addresses(&map);
+                let targets = route_targets(&map);
+                let takeover = takeover_for(block, relays.clone());
                 let resolver = own_resolver(&guard.spec, block);
                 let probe_device = device.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     let ipv6_disabled = host_net::ipv6_disabled(Some(&probe_device));
                     let mut egress =
                         check_egress(&probe_device, own, &probes, &host_net::route_get);
+                    // Only an IPv4 leak is the block's: another block cannot
+                    // fix the IPv6 range, so that one is only reported.
+                    let leaked = egress.leaks.first().map(|leak| {
+                        format!("traffic to {} leaves through {}", leak.address, leak.device)
+                    });
                     if ipv6_disabled == Some(false) {
                         if let Some(own6) = own6 {
                             let egress6 = check_egress_v6(
@@ -315,14 +431,19 @@ impl TunGuard {
                             }
                         }
                     }
-                    let conflicts = host_net::gather(&spec_resolv, control.as_deref())
-                        .ok()
-                        .map(|facts| check_takeover(&takeover, &facts, &probe_device, resolver).0)
+                    let facts = host_net::gather(&spec_resolv, control.as_deref(), Some(own)).ok();
+                    let conflicts = facts
+                        .as_ref()
+                        .map(|facts| check_takeover(&takeover, facts, &probe_device, resolver).0)
                         .unwrap_or_default();
-                    (egress, conflicts, ipv6_disabled)
+                    let taken = facts.as_ref().and_then(|facts| {
+                        let host = block_facts(facts, &probe_device, &relays, &targets);
+                        latchet_tun::block::conflict(block, &host)
+                    });
+                    (egress, conflicts, ipv6_disabled, taken.or(leaked))
                 })
                 .await;
-                let Ok((egress, conflicts, ipv6_disabled)) = result else {
+                let Ok((egress, conflicts, ipv6_disabled, lost)) = result else {
                     continue;
                 };
                 if egress.state == EgressState::Error {
@@ -342,6 +463,11 @@ impl TunGuard {
                     checks.conflicts = conflicts;
                     checks.ipv6_disabled = ipv6_disabled;
                 }
+                if let Some(reason) = lost {
+                    warn!(block = %block, %reason, "the local address block is no longer usable on this host");
+                    guard.lost.send_replace(Some(reason));
+                    return;
+                }
             }
         })
     }
@@ -350,7 +476,7 @@ impl TunGuard {
 async fn read_facts(spec: &GuardSpec) -> Option<HostFacts> {
     let resolv = spec.resolv_conf.clone();
     let control = spec.control_host.clone();
-    tokio::task::spawn_blocking(move || host_net::gather(&resolv, control.as_deref()).ok())
+    tokio::task::spawn_blocking(move || host_net::gather(&resolv, control.as_deref(), None).ok())
         .await
         .ok()
         .flatten()
@@ -428,8 +554,10 @@ pub fn preflight_report(
     state_dir: &Path,
     _mapping: Vec<(String, latchet_proto::ip::Ipv4Cidr)>,
 ) -> TunChecks {
-    let device = "latchet0";
-    let Ok(facts) = host_net::gather(std::path::Path::new("/etc/resolv.conf"), control_host) else {
+    // TUN mode is not running, so no device on this host is this daemon's.
+    let device = "";
+    let Ok(facts) = host_net::gather(std::path::Path::new("/etc/resolv.conf"), control_host, None)
+    else {
         return TunChecks::default();
     };
     let mut checks = TunChecks {
@@ -496,6 +624,123 @@ mod tests {
         let all = candidates();
         assert_eq!(block_left(None, &all, all[0]), None);
         assert_eq!(block_left(None, &all, all[1]), Some(all[0]));
+    }
+
+    fn given_up(index: usize) -> Blocked {
+        Blocked {
+            block: candidates()[index],
+            reason: format!("reason {index}"),
+        }
+    }
+
+    #[test]
+    fn a_block_given_up_in_this_run_is_not_chosen_again() {
+        let all = candidates();
+        let gone = [given_up(0)];
+        let open = open_candidates(&gone);
+        assert!(!open.contains(&all[0]));
+        // The block came back free, and it is the kept one: still not taken.
+        let free = latchet_tun::HostFacts::default();
+        assert_eq!(choose(&open, Some(all[0]), &free), Ok(all[1]));
+        let gone = [given_up(0), given_up(1)];
+        assert_eq!(
+            choose(&open_candidates(&gone), Some(all[1]), &free),
+            Ok(all[2])
+        );
+    }
+
+    #[test]
+    fn with_every_block_given_up_each_keeps_its_reason_in_candidate_order() {
+        let all = candidates();
+        let gone: Vec<Blocked> = (0..all.len()).rev().map(given_up).collect();
+        let open = open_candidates(&gone);
+        assert!(open.is_empty());
+        let blocked =
+            choose(&open, None, &latchet_tun::HostFacts::default()).expect_err("nothing is left");
+        let blocked = all_blocked(&gone, blocked);
+        let order: Vec<LocalBlock> = blocked.iter().map(|blocked| blocked.block).collect();
+        assert_eq!(order, all);
+        assert_eq!(blocked[2].reason, "reason 2");
+    }
+
+    #[test]
+    fn a_move_names_both_blocks_and_the_reason() {
+        let all = candidates();
+        let moved = BlockMove {
+            from: all[0],
+            to: all[1],
+            reason: String::from(
+                "interface eth1 has a route to 100.127.64.0/18 that overlaps 100.127.0.0/16",
+            ),
+        };
+        assert_eq!(
+            moved.text(),
+            "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because interface eth1 has a route to 100.127.64.0/18 that overlaps 100.127.0.0/16."
+        );
+    }
+
+    fn temp_state(label: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("latchet-guard-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create the state directory");
+        directory
+    }
+
+    #[test]
+    fn a_move_keeps_the_new_block_and_the_seed_and_leaves_tun_on() {
+        let all = candidates();
+        let directory = temp_state("move");
+        let location = StateLocation::directory(directory.clone());
+        let mut preferences = latchet_core::state::NodePreferences {
+            tun: true,
+            ..Default::default()
+        };
+        preferences.local_block = Some(all[0].network());
+        preferences.local_addr_seed = Some([5; 16]);
+        latchet_core::state::save_preferences(&location, &preferences).expect("save");
+        let gone = [given_up(0)];
+        let chosen = choose_and_keep(Some(&location), &latchet_tun::HostFacts::default(), &gone)
+            .unwrap_or_else(|_| panic!("a block is left"));
+        assert_eq!(chosen.block, all[1]);
+        assert_eq!(chosen.seed, [5; 16]);
+        assert_eq!(
+            chosen.moved.map(|moved| (moved.from, moved.reason)),
+            Some((all[0], String::from("reason 0")))
+        );
+        let after = latchet_core::state::load_preferences(&location).expect("load");
+        assert_eq!(after.local_block, Some(all[1].network()));
+        assert!(after.tun);
+        std::fs::remove_dir_all(&directory).expect("remove the state directory");
+    }
+
+    #[test]
+    fn falling_back_leaves_the_preferences_and_tun_as_they_were() {
+        let all = candidates();
+        let directory = temp_state("fallback");
+        let location = StateLocation::directory(directory.clone());
+        let mut preferences = latchet_core::state::NodePreferences {
+            tun: true,
+            ..Default::default()
+        };
+        preferences.local_block = Some(all[0].network());
+        preferences.local_addr_seed = Some([5; 16]);
+        latchet_core::state::save_preferences(&location, &preferences).expect("save");
+        let file = directory.join("node-config.json");
+        let before = std::fs::read(&file).expect("read");
+        let gone: Vec<Blocked> = (0..all.len()).map(given_up).collect();
+        let result = choose_and_keep(Some(&location), &latchet_tun::HostFacts::default(), &gone);
+        match result {
+            Err(StartError::NoFreeBlock(blocked)) => assert_eq!(blocked.len(), all.len()),
+            _ => panic!("no block may be left"),
+        }
+        assert_eq!(std::fs::read(&file).expect("read"), before);
+        assert!(
+            latchet_core::state::load_preferences(&location)
+                .expect("load")
+                .tun
+        );
+        std::fs::remove_dir_all(&directory).expect("remove the state directory");
     }
 
     #[test]
