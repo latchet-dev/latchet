@@ -129,7 +129,7 @@ fn a_realistic_map_at_the_peer_cap_fits_one_frame() {
         version: 1,
         network: Network {
             id: NetworkId::from_bytes(network),
-            suffix: "s".repeat(200),
+            suffix: format!("{0}.{0}.{0}.{1}", "s".repeat(63), "s".repeat(7)),
         },
         self_node: SelfNode {
             key: node_id(0),
