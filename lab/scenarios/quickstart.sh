@@ -26,10 +26,13 @@ if [ "${LAB_LOCK_HELD:-0}" != "1" ]; then
 fi
 
 mkdir -p "$(dirname "$SCRIPT")"
+# extract_shell FILE [HEADING|N]: the sh blocks of the "## HEADING" section, or
+# of the N-th "## " section when the argument is a number, or of the whole file.
 extract_shell() {
     awk -v heading="${2:-}" '
-        BEGIN { fence = sprintf("%c%c%c", 96, 96, 96); inside = heading == "" }
-        heading != "" && $0 == "## " heading { inside = 1; next }
+        BEGIN { fence = sprintf("%c%c%c", 96, 96, 96); inside = heading == ""; numbered = heading ~ /^[0-9]+$/ }
+        /^## / { count++ }
+        heading != "" && !inside && ((numbered && /^## / && count == heading + 0) || (!numbered && $0 == "## " heading)) { inside = 1; next }
         heading != "" && inside && /^## / { exit }
         inside && $0 == fence "sh" { code = 1; seen = 1; next }
         inside && $0 == fence { code = 0; next }
@@ -42,7 +45,9 @@ if ! extract_shell "$ROOT_DIR/docs/quickstart.md" 'Run the server yourself' >"$S
     exit 1
 fi
 if [ -f "$ROOT_DIR/docs/zh/quickstart.md" ]; then
-    if ! extract_shell "$ROOT_DIR/docs/zh/quickstart.md" '自己运行服务端' >"$SCRIPT_ZH" || ! cmp -s "$SCRIPT" "$SCRIPT_ZH"; then
+    # The translated page has the same sections in the same order.
+    SECTION=$(grep '^## ' "$ROOT_DIR/docs/quickstart.md" | grep -nx '## Run the server yourself' | cut -d: -f1)
+    if ! extract_shell "$ROOT_DIR/docs/zh/quickstart.md" "$SECTION" >"$SCRIPT_ZH" || ! cmp -s "$SCRIPT" "$SCRIPT_ZH"; then
         lab_result "$SCENARIO" false 'docs/zh/quickstart.md shell example is missing or out of sync'
         exit 1
     fi
