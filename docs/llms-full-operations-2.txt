@@ -963,7 +963,10 @@ command and the daemon that differ.
 **What to do.** Follow the hint: upgrade the control plane to the release the
 node runs, or upgrade the node to the release the control plane runs. For
 a command and a daemon from different releases, restart the daemon with the
-installed binary (`latchet down`, then `latchet up`, or restart the service).
+installed binary: restart its service (for example `systemctl restart latchet`), or end the old
+`latchet` process and start it again with `latchet up`. Running the installer
+again does this too. A `latchet down` from the new binary cannot stop a daemon of
+another release.
 
 ### `frame_too_large`
 
