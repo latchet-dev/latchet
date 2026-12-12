@@ -5288,7 +5288,11 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([9; 16]), &NodeId::from_bytes([1; 32])),},
+                ip6: latchet_proto::names::node_ip6(
+                    &NetworkId::from_bytes([9; 16]),
+                    &NodeId::from_bytes([1; 32]),
+                ),
+            },
             peers: Vec::new(),
             relays: Vec::new(),
             relay_ticket: RelayTicket {
@@ -5601,7 +5605,10 @@ mod tests {
         map.peers.push(latchet_proto::netmap::Peer {
             key: peer_id,
             name: NodeName::parse("mobile").expect("name"),
-            ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::from_bytes([9; 16]), &peer_id),
+            ip6: latchet_proto::names::node_ip6(
+                &latchet_proto::identity::NetworkId::from_bytes([9; 16]),
+                &peer_id,
+            ),
             tags: Vec::new(),
             online: false,
             paused: true,
@@ -5613,7 +5620,8 @@ mod tests {
                 latchet_proto::policy::PortSpec::tcp(8080),
             ]),
             lock: None,
-            offers: Default::default(),});
+            offers: Default::default(),
+        });
         let transport = Arc::new(NeverDialTransport::default());
         let (_tx, rx) = watch::channel(Arc::new(map));
         let layer = SessionLayer::with_transport([1; 32], transport.clone(), rx).expect("layer");

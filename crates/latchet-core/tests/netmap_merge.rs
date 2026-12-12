@@ -115,7 +115,8 @@ fn peer(index: u32, name: &str) -> Peer {
         allow_in: ports.clone(),
         allow_out: ports,
         lock: None,
-        offers: Default::default(),}
+        offers: Default::default(),
+    }
 }
 
 fn name(index: u32) -> String {
@@ -137,7 +138,8 @@ fn base_map() -> Netmap {
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([9; 16]), &key(u32::MAX)),},
+            ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([9; 16]), &key(u32::MAX)),
+        },
         peers: (0..PEERS).map(|index| peer(index, &name(index))).collect(),
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(

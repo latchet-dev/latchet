@@ -2080,7 +2080,11 @@ mod tests {
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &self_id),},
+                ip6: latchet_proto::names::node_ip6(
+                    &NetworkId::parse(NETWORK_ID).expect("network id"),
+                    &self_id,
+                ),
+            },
             peers: Vec::new(),
             relays: Vec::new(),
             relay_ticket: signed_ticket(self_id, 1_760_003_600),

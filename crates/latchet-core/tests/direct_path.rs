@@ -113,7 +113,10 @@ fn manual(text: &str) -> Endpoint {
 
 fn peer_entry(index: usize, node: &Node, endpoints: &[Endpoint], home_relay: Option<&str>) -> Peer {
     Peer {
-        ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &node.id),
+        ip6: latchet_proto::names::node_ip6(
+            &NetworkId::parse(NETWORK_ID).expect("network id"),
+            &node.id,
+        ),
         key: node.id,
         name: NodeName::parse(&format!("peer{index}")).expect("name"),
         tags: Vec::new(),
@@ -125,7 +128,8 @@ fn peer_entry(index: usize, node: &Node, endpoints: &[Endpoint], home_relay: Opt
         allow_in: AllowList::canonicalise(Vec::new()),
         allow_out: AllowList::canonicalise(Vec::new()),
         lock: None,
-        offers: Default::default(),}
+        offers: Default::default(),
+    }
 }
 
 fn netmap(me: &Node, peers: Vec<Peer>) -> Netmap {
@@ -146,7 +150,11 @@ fn netmap(me: &Node, peers: Vec<Peer>) -> Netmap {
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &me.id),},
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &me.id,
+            ),
+        },
         peers,
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),

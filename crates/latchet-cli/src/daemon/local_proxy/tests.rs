@@ -12,7 +12,10 @@ fn peer(name: &str, last: u8) -> Peer {
     Peer {
         key: NodeId::from_bytes([last; 32]),
         name: NodeName::parse(name).expect("name"),
-        ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([7; 16]), &NodeId::from_bytes([last; 32])),
+        ip6: latchet_proto::names::node_ip6(
+            &NetworkId::from_bytes([7; 16]),
+            &NodeId::from_bytes([last; 32]),
+        ),
         tags: Vec::new(),
         online: true,
         paused: false,
@@ -22,7 +25,8 @@ fn peer(name: &str, last: u8) -> Peer {
         allow_in: AllowList::default(),
         allow_out: AllowList::default(),
         lock: None,
-        offers: Default::default(),}
+        offers: Default::default(),
+    }
 }
 
 fn route(name: &str, targets: &[&str]) -> RouteOut {
@@ -49,7 +53,10 @@ fn map() -> Netmap {
         self_node: SelfNode {
             key: NodeId::from_bytes([1; 32]),
             name: NodeName::parse("me").expect("name"),
-            ip6: latchet_proto::names::node_ip6(&NetworkId::from_bytes([7; 16]), &NodeId::from_bytes([1; 32])),
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::from_bytes([7; 16]),
+                &NodeId::from_bytes([1; 32]),
+            ),
             tags: Vec::new(),
             expires_at: None,
             routes_out: Some(vec![
@@ -60,7 +67,8 @@ fn map() -> Netmap {
                 route("one", &["192.0.2.7"]),
                 route("exit", &["0.0.0.0/0"]),
             ]),
-            routes_in: None,},
+            routes_in: None,
+        },
         peers: vec![peer("db", 2), peer("wiki", 3)],
         relays: Vec::new(),
         relay_ticket: RelayTicket {

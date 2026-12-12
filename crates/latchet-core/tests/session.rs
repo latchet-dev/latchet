@@ -114,9 +114,16 @@ fn build_map(
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &NodeId::from_bytes(self_key)),},
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(self_key),
+            ),
+        },
         peers: vec![Peer {
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &NodeId::from_bytes(peer_key)),
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(peer_key),
+            ),
             key: NodeId::from_bytes(peer_key),
             name: NodeName::parse(peer_plan.name).expect("peer name"),
             tags: Vec::new(),
@@ -128,7 +135,8 @@ fn build_map(
             allow_in: AllowList::canonicalise(plan.allow_in.clone()),
             allow_out: AllowList::canonicalise(plan.allow_out.clone()),
             lock: None,
-            offers: Default::default(),}],
+            offers: Default::default(),
+        }],
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
         endpoints: Vec::new(),
@@ -159,7 +167,11 @@ fn build_empty_map(version: u64, self_key: PeerKey, plan: &NodePlan) -> Netmap {
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse(NETWORK_ID).expect("network id"), &NodeId::from_bytes(self_key)),},
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse(NETWORK_ID).expect("network id"),
+                &NodeId::from_bytes(self_key),
+            ),
+        },
         peers: Vec::new(),
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(ticket.as_bytes(), &[0x44; 64]),
@@ -778,10 +790,7 @@ async fn policy_denied_is_reported_with_status_one() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpublished_port_is_reported_with_status_two() {
-    let pair = acceptor_and_raw(
-        NodePlan::new("server").allow_in(vec![tcp(9000)]),
-    )
-    .await;
+    let pair = acceptor_and_raw(NodePlan::new("server").allow_in(vec![tcp(9000)])).await;
     let mut events = pair.acceptor.layer.connection_events();
     let conn = pair.raw.connect(pair.acceptor.id()).await;
     let (mut send, mut recv) = conn.open_bi().await.expect("open stream");
@@ -1197,8 +1206,7 @@ async fn dial_reports_the_status_byte_of_the_destination() {
 async fn dial_fails_fast_when_the_local_policy_denies() {
     let pair = start_pair(
         NodePlan::new("server").allow_in(vec![tcp(8010)]),
-        NodePlan::new("client")
-            .peer_services(vec![service(Proto::Tcp, 8010)]),
+        NodePlan::new("client").peer_services(vec![service(Proto::Tcp, 8010)]),
     )
     .await;
     let error = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 8010))
@@ -1242,11 +1250,7 @@ async fn invalid_and_stale_maps_are_rejected_or_ignored() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listening_twice_on_one_port_is_refused() {
-    let pair = start_pair(
-        NodePlan::new("server"),
-        NodePlan::new("client"),
-    )
-    .await;
+    let pair = start_pair(NodePlan::new("server"), NodePlan::new("client")).await;
     let _first = pair.a.layer.listen_tcp(8012).expect("first listen");
     let error = pair
         .a
@@ -1257,8 +1261,7 @@ async fn listening_twice_on_one_port_is_refused() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_outside_the_network_map_is_refused_at_the_handshake() {
-    let pair =
-        acceptor_and_raw_listed(NodePlan::new("server"), false).await;
+    let pair = acceptor_and_raw_listed(NodePlan::new("server"), false).await;
     let connected = timeout(
         STEP,
         pair.raw.transport.connect(*pair.acceptor.id().as_bytes()),
@@ -1718,10 +1721,7 @@ async fn closing_an_idle_connection_drops_it_and_the_next_dial_reopens_cleanly()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_inbound_connection_replaces_stale_accepted_connection() {
-    let setup = acceptor_and_raw(
-        NodePlan::new("server").allow_in(vec![tcp(9010)]),
-    )
-    .await;
+    let setup = acceptor_and_raw(NodePlan::new("server").allow_in(vec![tcp(9010)])).await;
     let echo = spawn_echo(setup.acceptor.layer.clone(), 9010);
 
     let first = setup.raw.connect(setup.acceptor.id()).await;

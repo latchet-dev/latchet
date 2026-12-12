@@ -1569,7 +1569,10 @@ pub(crate) mod tests {
         use latchet_proto::netmap::Peer;
         use latchet_proto::policy::AllowList;
         Peer {
-            ip6: latchet_proto::names::node_ip6(&latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("net"), &NodeId::from_bytes([byte; 32])),
+            ip6: latchet_proto::names::node_ip6(
+                &latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("net"),
+                &NodeId::from_bytes([byte; 32]),
+            ),
             key: NodeId::from_bytes([byte; 32]),
             name: NodeName::parse(name).expect("name"),
             tags: tags
@@ -1584,7 +1587,8 @@ pub(crate) mod tests {
             allow_in: AllowList::canonicalise(vec![PortSpec::Any]),
             allow_out: AllowList::canonicalise(vec![PortSpec::Any]),
             lock: proof,
-            offers: Default::default(),}
+            offers: Default::default(),
+        }
     }
 
     fn test_map(policy: String, peers: Vec<latchet_proto::netmap::Peer>) -> Netmap {

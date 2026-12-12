@@ -1552,7 +1552,10 @@ mod tests {
         without_self["self"].as_object_mut().unwrap().remove("ip6");
         assert!(Netmap::decode(&serde_json::to_vec(&without_self).unwrap()).is_err());
         let mut without_peer = value;
-        without_peer["peers"][0].as_object_mut().unwrap().remove("ip6");
+        without_peer["peers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("ip6");
         assert!(Netmap::decode(&serde_json::to_vec(&without_peer).unwrap()).is_err());
     }
 

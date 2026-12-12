@@ -1,6 +1,5 @@
 //! How a dial target is resolved against a map that carries custom names.
 
-
 use latchet_core::node::Target;
 use latchet_proto::errors::ErrorCode;
 use latchet_proto::identity::{NetworkId, NodeId, NodeName};
@@ -26,7 +25,8 @@ fn peer(byte: u8, name: &str) -> Peer {
         allow_in: AllowList::empty(),
         allow_out: AllowList::empty(),
         lock: None,
-        offers: Default::default(),}
+        offers: Default::default(),
+    }
 }
 
 fn entry(name: &str, targets: &[u8]) -> NameEntry {
@@ -53,7 +53,8 @@ fn map() -> Netmap {
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
-            routes_in: None,},
+            routes_in: None,
+        },
         peers: vec![peer(2, "web1"), peer(3, "web2")],
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),

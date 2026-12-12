@@ -83,12 +83,7 @@ fn token(secret: &str) -> JoinToken {
 }
 
 fn sample_state() -> NodeState {
-    NodeState::from_registration(
-        node_id(1),
-        node_id(7),
-        &registration("api"),
-        &[endpoint()],
-    )
+    NodeState::from_registration(node_id(1), node_id(7), &registration("api"), &[endpoint()])
 }
 
 #[test]
@@ -347,9 +342,16 @@ fn sample_netmap() -> Netmap {
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"), &node_id(1)),},
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"),
+                &node_id(1),
+            ),
+        },
         peers: vec![Peer {
-            ip6: latchet_proto::names::node_ip6(&NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"), &node_id(2)),
+            ip6: latchet_proto::names::node_ip6(
+                &NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network id"),
+                &node_id(2),
+            ),
             key: node_id(2),
             name: NodeName::parse("db").expect("name"),
             tags: Vec::new(),
@@ -361,7 +363,8 @@ fn sample_netmap() -> Netmap {
             allow_in: AllowList::empty(),
             allow_out: AllowList::empty(),
             lock: None,
-            offers: Default::default(),}],
+            offers: Default::default(),
+        }],
         relays: Vec::new(),
         relay_ticket: RelayTicket {
             payload: "AA".to_owned(),
