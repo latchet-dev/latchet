@@ -19,9 +19,15 @@ pub enum DaemonProbe {
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{connect, probe, Listener, Stream};
+pub use unix::{connect, path_over_limit, probe, Listener, Stream};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{connect, probe, Listener, Stream};
+
+/// Named pipes have no path limit that a state directory can hit.
+#[cfg(windows)]
+pub fn path_over_limit(_state_dir: &std::path::Path) -> Option<usize> {
+    None
+}

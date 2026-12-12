@@ -385,7 +385,10 @@ fn status_names_a_state_directory_path_that_is_too_long_for_a_socket() {
         error["message"].as_str().unwrap().contains("too long"),
         "unexpected message: {error}"
     );
-    assert!(error["hint"].as_str().unwrap().contains("shorter --state-dir"));
+    assert!(error["hint"]
+        .as_str()
+        .unwrap()
+        .contains("shorter --state-dir"));
 }
 
 #[test]

@@ -18,6 +18,22 @@ pub fn socket_path(state_dir: &Path) -> PathBuf {
     state_dir.join(DAEMON_SOCKET_FILE)
 }
 
+/// Longest socket path the platform accepts, in bytes. `sun_path` is 104 bytes
+/// on macOS and the BSDs and 108 on Linux, and the kernel needs one for the
+/// terminating NUL.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+const PATH_LIMIT: usize = 103;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+const PATH_LIMIT: usize = 107;
+
+/// The path limit when the socket of `state_dir` would exceed it. Such a
+/// daemon can never run there, and bind and connect would otherwise fail with
+/// an opaque error.
+pub fn path_over_limit(state_dir: &Path) -> Option<usize> {
+    use std::os::unix::ffi::OsStrExt;
+    (socket_path(state_dir).as_os_str().as_bytes().len() > PATH_LIMIT).then_some(PATH_LIMIT)
+}
+
 /// A listening socket bound by the daemon.
 pub struct Listener {
     inner: UnixListener,
