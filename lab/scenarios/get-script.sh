@@ -841,14 +841,24 @@ wait_until listens_7378
 
 step='settings-system-no-permission'
 sleep 60
-# Without the permission the change fails, says how to grant it, and the node
-# keeps running as it was.
-result=0
-output=$(system_set tun on) || result=$?
-[ "$result" -eq 1 ]
-grep -Fq -- '--tun' <<<"$(python3 -c 'import json, sys; print(json.load(sys.stdin)["hint"])' <<<"$output")"
+# Without the permission the node does not go down and does not lose the
+# setting: it keeps running on the local proxy, status says why, and turning
+# the setting off ends the fall back.
+access_field() { # FIELD: one field of the access object of the system node
+    "${system_status[@]}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["access"].get(sys.argv[1], ""))' "$1"
+}
+access_is() { [ "$(access_field mode)" = "$1" ]; }
+tun_is_off() { [ "$(system_setting tun)" = False ] && [ -z "$(access_field reason_code)" ]; }
+system_set tun on >/dev/null
+wait_until access_is local-proxy
+[ "$(access_field wanted)" = tun ]
+[ "$(access_field reason_code)" = no_permission ]
+grep -Fq -- '--tun' <<<"$(access_field hint)$(lab_compose exec -T systemd latchet doctor --json --state-dir /var/lib/latchet)"
 [ "$(wait_identity "${system_status[@]}")" = "$settings_identity" ]
-[ "$(system_setting tun)" = False ]
+[ "$(system_setting tun)" = True ]
+wait_until listens_7378
+system_set tun off >/dev/null
+wait_until tun_is_off
 not lab_compose exec -T systemd grep -Fq '"tun":true' /var/lib/latchet/node-config.json
 wait_until listens_7378
 
