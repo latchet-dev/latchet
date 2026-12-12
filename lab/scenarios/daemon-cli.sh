@@ -589,15 +589,18 @@ fi
 # keys or join keys.
 report_out="$(as_nobody "'$LATCHET' doctor --report /tmp/state-a-report.json --state-dir /tmp/state-a" 2>&1)"
 report_body="$(lab_compose exec -T node_a cat /tmp/state-a-report.json 2>/dev/null || true)"
-node_a_key="$(lab_compose exec -T node_a python3 -c 'import json; print(json.load(open("/tmp/state-a/state.json")).get("node",""))' 2>/dev/null | tr -d '\r' || true)"
+node_a_key="$(lab_compose exec -T node_a python3 -c 'import json; print(json.load(open("/tmp/state-a/state.json"))["node_id"])' 2>/dev/null | tr -d '\r' || true)"
+node_a_seed="$(lab_compose exec -T node_a python3 -c 'print(open("/tmp/state-a/node.key", "rb").read().hex())' 2>/dev/null | tr -d '\r' || true)"
 if printf '%s' "$report_out" | grep -q 'Diagnostic report (nothing is sent automatically)' \
    && printf '%s' "$report_out" | grep -q 'Saved diagnostic report to /tmp/state-a-report.json' \
    && printf '%s' "$report_body" | python3 -c '
 import json, sys
 raw = sys.stdin.read()
-node_key, exp_tok = sys.argv[1], sys.argv[2]
+node_key, node_seed, exp_tok = sys.argv[1], sys.argv[2], sys.argv[3]
+# An empty value would make the "absent" checks below pass for nothing.
+assert len(node_key) == 64 and len(node_seed) == 64, (len(node_key), len(node_seed))
 assert len(raw.encode("utf-8")) <= 256 * 1024, len(raw)
-for forbidden in ("latchet1.", "latchet1_", "lct_", "BEGIN PRIVATE KEY", node_key, exp_tok):
+for forbidden in ("latchet1.", "latchet1_", "lct_", "BEGIN PRIVATE KEY", node_key, node_seed, exp_tok):
     if forbidden:
         assert forbidden not in raw, f"leaked {forbidden}"
 doc = json.loads(raw)
@@ -608,7 +611,7 @@ assert doc["ok"] is True, doc["ok"]
 assert len(doc["checks"]) >= 5, doc["checks"]
 assert len(doc["paths"]) >= 1, doc["paths"]
 assert all("ip" not in path and path.get("ip6") for path in doc["paths"]), doc["paths"]
-' "$node_a_key" "${expired_token:-}" 2>/dev/null; then
+' "$node_a_key" "$node_a_seed" "${expired_token:-}" 2>/dev/null; then
     pass_step "doctor-report-daemon"
 else
     fail_step "doctor-report-daemon" "$(printf '%s' "$report_out" | head -c 240 | tr '\n' ' ')"
