@@ -175,8 +175,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'expose failed' }
             $client = Start-Node 'client' @('--tun', '--dns')
             Wait-Until 'the resolver rule' { (Our-Rules).Count -eq 1 }
-            Wait-Until 'the tun view' { (Status 'client').tun.overlay }
-            $block = (Status 'client').tun.overlay
+            Wait-Until 'the tun view' { (Status 'client').tun.local_block }
+            $block = (Status 'client').tun.local_block
             Write-Output "the local address block is $block"
             Wait-Until 'the route to the address block' { Get-NetRoute -DestinationPrefix $block -InterfaceAlias 'latchet0' -ErrorAction SilentlyContinue }
             (Status 'client').tun | ConvertTo-Json -Depth 5
