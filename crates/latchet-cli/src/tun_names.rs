@@ -661,6 +661,9 @@ fn compose_notes(input: &NoteInput<'_>) -> Vec<Note> {
 
 /// What the self-check last found right, so the same files are not looked up
 /// again.
+/// The own name, the adapter address and whether a resolver connection exists.
+type AloneKey = (String, Ipv4Addr, bool);
+
 #[derive(Default)]
 pub struct Passed {
     /// The key of the last lookup that was right.
@@ -668,7 +671,7 @@ pub struct Passed {
     /// Whether the resolver connection answered alone, for one set of names
     /// over the hosts limit; the emptied-block lookup is not repeated on every
     /// update.
-    alone: Mutex<Option<((String, Ipv4Addr, bool), bool)>>,
+    alone: Mutex<Option<(AloneKey, bool)>>,
 }
 
 /// A lookup of a name that says whether it is the given adapter address.
