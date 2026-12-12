@@ -791,12 +791,13 @@ impl DnsmasqLink {
     }
 }
 
-/// Finds an executable on `PATH`.
+/// Finds a system tool, in the system directories before `PATH`.
 pub fn find_executable(program: &str) -> Option<PathBuf> {
-    find_in_path(program, env::var_os("PATH"))
+    crate::sys::tool::find(program)
 }
 
-fn find_in_path(program: &str, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+#[cfg_attr(windows, allow(dead_code))]
+pub(super) fn find_in_path(program: &str, path: Option<std::ffi::OsString>) -> Option<PathBuf> {
     if program.contains('/') {
         let candidate = PathBuf::from(program);
         return is_executable(&candidate).then_some(candidate);
