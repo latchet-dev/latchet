@@ -165,7 +165,7 @@ pub async fn start(
     };
     let mut failed = None;
     if let Some(settings) = runner.tun.clone() {
-        remove_stale_names(&crate::sys::tun::default_hosts_path(), &settings);
+        remove_stale_files(&EditedFiles::system(), &settings);
         match tun_bridge::start(node.clone(), &settings, &[]).await {
             Ok(bridge) => {
                 let moved = bridge.moved();
@@ -219,7 +219,7 @@ impl Runner {
             bridge.shutdown().await;
         }
         if let Some(settings) = &self.tun {
-            remove_stale_names(&crate::sys::tun::default_hosts_path(), settings);
+            remove_stale_files(&EditedFiles::system(), settings);
         }
     }
 
@@ -356,6 +356,9 @@ impl Runner {
             StartError::Failed(_) => Vec::new(),
         };
         let hint = Some(fallback_hint(error, &blocked));
+        if let Some(settings) = &self.tun {
+            remove_stale_resolver(settings).await;
+        }
         warn!(reason_code = fallback.code(), %reason, "TUN mode is off; the local proxy carries the applications");
         if let Some(listen) = self.proxy_dns_on_bridge.take() {
             // The bridge answered the proxy's DNS; now the proxy answers it.
@@ -450,21 +453,44 @@ impl Runner {
     }
 }
 
-/// Removes the hosts block of this node that a run killed before it could
-/// clean up left behind. A bridge that starts rewrites the block anyway; this
-/// covers a start that falls back to the local proxy, and the stop after it,
-/// so the names stop pointing at addresses nothing answers.
-///
-/// A node without a state directory shares its tag with every other such
-/// node, one of which may be running, so its block is left alone.
-fn remove_stale_names(hosts: &std::path::Path, settings: &TunSettings) {
-    let Some(directory) = &settings.state_dir else {
+/// The files a TUN run edits, so a test can point them elsewhere.
+struct EditedFiles {
+    hosts: std::path::PathBuf,
+    resolv_conf: std::path::PathBuf,
+}
+
+impl EditedFiles {
+    fn system() -> Self {
+        Self {
+            hosts: crate::sys::tun::default_hosts_path(),
+            resolv_conf: std::path::PathBuf::from(crate::tun::RESOLV_PATH),
+        }
+    }
+}
+
+/// The tag of this node in the files it shares with other daemons. A node
+/// without a state directory shares its tag with every other such node, one of
+/// which may be running, so it has no leftovers it could tell apart.
+fn own_tag(settings: &TunSettings) -> Option<String> {
+    let directory = settings.state_dir.as_ref()?;
+    Some(crate::tun::instance_tag(
+        &latchet_core::state::StateLocation::directory(directory.clone()),
+    ))
+}
+
+/// Removes what a run of this node that was killed before it could clean up
+/// left in the hosts file and the resolver file. A bridge that starts rewrites
+/// both anyway; this covers a start that falls back to the local proxy, and
+/// the stop after it, so the names stop pointing at addresses nothing answers
+/// and the host's name servers come back. The resolver file is restored from
+/// the backup this node kept of it, whatever `--dns` says now: a leftover
+/// there takes the whole host's DNS with it.
+fn remove_stale_files(files: &EditedFiles, settings: &TunSettings) {
+    let Some(tag) = own_tag(settings) else {
         return;
     };
-    let tag = crate::tun::instance_tag(&latchet_core::state::StateLocation::directory(
-        directory.clone(),
-    ));
-    match crate::tun::HostsBlock::new(hosts.to_path_buf())
+    let hosts = &files.hosts;
+    match crate::tun::HostsBlock::new(hosts.clone())
         .with_instance(&tag)
         .remove()
     {
@@ -475,6 +501,36 @@ fn remove_stale_names(hosts: &std::path::Path, settings: &TunSettings) {
         Err(error) => {
             warn!(hosts = %hosts.display(), %error, "the host names an earlier run left behind could not be removed")
         }
+    }
+    let resolv = &files.resolv_conf;
+    match crate::tun::ResolvBlock::new(resolv.clone())
+        .with_instance(&tag)
+        .remove()
+    {
+        Ok(true) => {
+            info!(file = %resolv.display(), "restored the resolver file an earlier run left changed")
+        }
+        Ok(false) => {}
+        Err(error) => {
+            warn!(file = %resolv.display(), %error, "the resolver file an earlier run left changed could not be restored")
+        }
+    }
+}
+
+/// Removes the per-domain resolver settings of this node that a killed run
+/// left behind, where the system keeps them outside a file this process edits
+/// directly. Run when TUN mode falls back: a bridge that starts replaces them.
+async fn remove_stale_resolver(settings: &TunSettings) {
+    let Some(tag) = own_tag(settings) else {
+        return;
+    };
+    match tokio::task::spawn_blocking(move || crate::sys::resolver::remove_stale_own(&tag)).await {
+        Ok(Ok(true)) => info!("removed the resolver settings an earlier run left behind"),
+        Ok(Ok(false)) => {}
+        Ok(Err(error)) => {
+            warn!(%error, "the resolver settings an earlier run left behind could not be removed")
+        }
+        Err(_) => {}
     }
 }
 
@@ -771,8 +827,12 @@ mod tests {
         let theirs = dir.join("theirs");
         std::fs::create_dir_all(&ours).expect("state directory");
         std::fs::create_dir_all(&theirs).expect("state directory");
-        let hosts = dir.join("hosts");
-        std::fs::write(&hosts, "127.0.0.1 localhost\n").expect("hosts file");
+        let files = EditedFiles {
+            hosts: dir.join("hosts"),
+            resolv_conf: dir.join("resolv.conf"),
+        };
+        let hosts = &files.hosts;
+        std::fs::write(hosts, "127.0.0.1 localhost\n").expect("hosts file");
         let tag = |path: &std::path::Path| {
             crate::tun::instance_tag(&latchet_core::state::StateLocation::directory(
                 path.to_path_buf(),
@@ -784,21 +844,88 @@ mod tests {
                 .write(&[(IpAddr::from([100, 127, 64, 9]), String::from(name))])
                 .expect("hosts block");
         }
-        let settings = |state: Option<std::path::PathBuf>| TunSettings {
+        remove_stale_files(&files, &stale_settings(None));
+        let text = std::fs::read_to_string(hosts).expect("hosts file");
+        assert!(text.contains("b.example") && text.contains("c.example"));
+        remove_stale_files(&files, &stale_settings(Some(ours.clone())));
+        let text = std::fs::read_to_string(hosts).expect("hosts file");
+        assert!(!text.contains("b.example"), "{text}");
+        assert!(text.contains("c.example"), "{text}");
+        assert!(text.starts_with("127.0.0.1 localhost\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stale_settings(state: Option<std::path::PathBuf>) -> TunSettings {
+        TunSettings {
             dns: Default::default(),
             system_stack: false,
             control_host: None,
             exit_mark: None,
             state_dir: state,
+        }
+    }
+
+    /// A killed run with `--dns=resolv-conf` leaves the host's name servers
+    /// behind the answerer that is gone. The next run of the same node puts
+    /// the original file back from its backup, whatever `--dns` it is given;
+    /// a block another daemon wrote stays.
+    #[test]
+    fn the_resolver_file_a_killed_run_left_is_restored_and_no_other() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-access-resolv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ours = dir.join("ours");
+        let theirs = dir.join("theirs");
+        std::fs::create_dir_all(&ours).expect("state directory");
+        std::fs::create_dir_all(&theirs).expect("state directory");
+        let tag = |path: &std::path::Path| {
+            crate::tun::instance_tag(&latchet_core::state::StateLocation::directory(
+                path.to_path_buf(),
+            ))
         };
-        remove_stale_names(&hosts, &settings(None));
-        let text = std::fs::read_to_string(&hosts).expect("hosts file");
-        assert!(text.contains("b.example") && text.contains("c.example"));
-        remove_stale_names(&hosts, &settings(Some(ours.clone())));
-        let text = std::fs::read_to_string(&hosts).expect("hosts file");
-        assert!(!text.contains("b.example"), "{text}");
-        assert!(text.contains("c.example"), "{text}");
-        assert!(text.starts_with("127.0.0.1 localhost\n"));
+        let original = "nameserver 192.0.2.53\nsearch lan\n";
+        let domains = latchet_tun::dns::Domains {
+            search: vec![String::from("corp.example")],
+            route: vec![String::from("corp.example")],
+        };
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        let files = |name: &str| EditedFiles {
+            hosts: dir.join(format!("hosts-{name}")),
+            resolv_conf: dir.join(format!("resolv-{name}.conf")),
+        };
+
+        // This node's leftover: restored byte for byte, backup gone.
+        let mine = files("mine");
+        std::fs::write(&mine.resolv_conf, original).expect("resolver file");
+        let block =
+            crate::tun::ResolvBlock::new(mine.resolv_conf.clone()).with_instance(tag(&ours));
+        assert!(block.write(answerer, &domains).expect("written"));
+        assert_ne!(
+            std::fs::read_to_string(&mine.resolv_conf).expect("resolver file"),
+            original
+        );
+        remove_stale_files(&mine, &stale_settings(None));
+        assert!(block.backup_path().exists(), "no state directory, no tag");
+        remove_stale_files(&mine, &stale_settings(Some(ours.clone())));
+        assert_eq!(
+            std::fs::read_to_string(&mine.resolv_conf).expect("resolver file"),
+            original
+        );
+        assert!(!block.backup_path().exists());
+
+        // Another daemon's block is not ours to restore.
+        let other = files("other");
+        std::fs::write(&other.resolv_conf, original).expect("resolver file");
+        let foreign =
+            crate::tun::ResolvBlock::new(other.resolv_conf.clone()).with_instance(tag(&theirs));
+        assert!(foreign.write(answerer, &domains).expect("written"));
+        let written = std::fs::read(&other.resolv_conf).expect("resolver file");
+        remove_stale_files(&other, &stale_settings(Some(ours.clone())));
+        assert_eq!(
+            std::fs::read(&other.resolv_conf).expect("resolver file"),
+            written
+        );
+        assert!(foreign.backup_path().exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

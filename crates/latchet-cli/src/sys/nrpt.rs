@@ -167,6 +167,43 @@ pub fn remove_stale(runner: &dyn CommandRunner, program: &str) -> io::Result<()>
     run(runner, program, &script_line(&steps)).map(|_| ())
 }
 
+/// The line a stale-rule removal prints when it found rules to remove.
+const REMOVED_MARKER: &str = "latchet-removed";
+
+/// Removes the rules one instance left behind when it was killed, and no
+/// others; reports whether there were any.
+///
+/// For a run that does not hold the adapter lock, because TUN mode fell back:
+/// another daemon may be running and own the other rules. Nothing is changed
+/// when there is nothing to remove, so a run without Administrator rights only
+/// fails when it has a leftover to clean.
+pub fn remove_stale_own(
+    runner: &dyn CommandRunner,
+    program: &str,
+    instance: &str,
+) -> io::Result<bool> {
+    if instance.is_empty() {
+        return Ok(false);
+    }
+    let output = run(runner, program, &stale_own_script(instance))?;
+    Ok(output.lines().any(|line| line.trim() == REMOVED_MARKER))
+}
+
+/// The script behind [remove_stale_own]: the rules whose comment is exactly
+/// the one this instance writes.
+fn stale_own_script(instance: &str) -> String {
+    let steps = [
+        format!(
+            "$stale = @(Get-DnsClientNrptRule | Where-Object Comment -eq {})",
+            quote(&rule_comment(instance))
+        ),
+        format!(
+            "if ($stale.Count -gt 0) {{ $stale | Remove-DnsClientNrptRule -Force; Clear-DnsClientCache; [Console]::Out.WriteLine('{REMOVED_MARKER}') }}"
+        ),
+    ];
+    script_line(&steps)
+}
+
 /// What a write script reported about rules of other programs.
 fn parse_conflicts(output: &str, domains: &Domains) -> Vec<ResolverConflict> {
     let suffix = domains
@@ -566,6 +603,56 @@ mod tests {
         assert!(script.contains(&format!("$_.Comment -eq '{RULE_COMMENT}'")));
         assert!(script.contains("StartsWith('latchet[')"));
         assert!(!script.contains("Set-DnsClient"));
+    }
+
+    /// A run that fell back removes only the rules with its own tag: not the
+    /// rules of another daemon that may be running, not untagged ones.
+    #[test]
+    fn a_fallback_removes_only_the_rules_of_its_own_instance() {
+        let script = stale_own_script("aaaaaaaa");
+        let own = "latchet[aaaaaaaa]: managed rule, removed when latchet stops";
+        assert!(script.contains(&format!("Where-Object Comment -eq '{own}'")));
+        assert!(!script.contains(RULE_COMMENT));
+        assert!(!script.contains("StartsWith"));
+        assert!(!script.contains("-ne "));
+        assert!(!script.contains("Set-DnsClient "));
+        // Removal only runs when something matched.
+        let removal = script.find("Remove-DnsClientNrptRule").expect("removal");
+        let condition = script.find("if ($stale.Count -gt 0)").expect("condition");
+        assert!(condition < removal);
+        // A node without a tag shares it with every other such node.
+        let recorder = Recorder::default();
+        assert!(!remove_stale_own(&recorder, "powershell.exe", "").expect("nothing"));
+        assert!(recorder.calls.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn a_fallback_reports_whether_it_found_rules_to_remove() {
+        struct Says(&'static str);
+        impl CommandRunner for Says {
+            fn run(&self, _: &str, _: &[String]) -> io::Result<CommandOutput> {
+                unreachable!()
+            }
+            fn run_with_input_env(
+                &self,
+                _: &str,
+                _: &[String],
+                _: &str,
+                _: &[(&str, String)],
+            ) -> io::Result<CommandOutput> {
+                Ok(CommandOutput {
+                    success: true,
+                    stdout: String::from(self.0),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let found = Says("latchet-removed\r\nlatchet-done\r\n");
+        assert!(remove_stale_own(&found, "powershell.exe", "aaaaaaaa").expect("ran"));
+        let none = Says("latchet-done\r\n");
+        assert!(!remove_stale_own(&none, "powershell.exe", "aaaaaaaa").expect("ran"));
+        let unfinished = Says("latchet-removed\r\n");
+        assert!(remove_stale_own(&unfinished, "powershell.exe", "aaaaaaaa").is_err());
     }
 
     #[test]

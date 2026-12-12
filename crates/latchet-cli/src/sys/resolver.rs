@@ -257,6 +257,26 @@ fn foreign_links(text: &str, own: &str, search: &[String]) -> Vec<ResolverConfli
     found
 }
 
+/// Removes the per-domain resolver settings a killed run of instance
+/// `instance` left behind, and nothing of another instance or program; reports
+/// whether there were any. The resolver file of `--dns=resolv-conf` is restored
+/// elsewhere, through its backup.
+pub fn remove_stale_own(instance: &str) -> io::Result<bool> {
+    if cfg!(windows) {
+        return crate::sys::nrpt::remove_stale_own(
+            &crate::tun::SystemRunner,
+            &crate::sys::tun::powershell(),
+            instance,
+        );
+    }
+    if cfg!(target_os = "macos") {
+        return ResolverDir::new(MACOS_RESOLVER_DIR)
+            .with_instance(instance)
+            .remove_stale_own();
+    }
+    Ok(false)
+}
+
 /// Picks the first connection the machine offers, in the fixed order.
 pub fn detect(
     device: &str,
@@ -390,6 +410,41 @@ impl ResolverDir {
     /// Removes every marked file.
     pub fn revert(&self) -> io::Result<()> {
         self.remove_except(&[]).map(|_| ())
+    }
+
+    /// Removes the files with this instance's own mark and no other: unlike
+    /// [ResolverDir::revert], untagged files of an older version are left too,
+    /// since a run that does not own the directory cannot tell whose they are.
+    pub fn remove_stale_own(&self) -> io::Result<bool> {
+        if self.instance.is_empty() {
+            return Ok(false);
+        }
+        let own = crate::tun::mark(&self.instance, RESOLVER_FILE_MARK);
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let mut changed = false;
+        for entry in entries.take(4 * MAX_RESOLVER_FILES).flatten() {
+            let path = entry.path();
+            // A link is somebody else's arrangement, whatever it points at.
+            if entry
+                .file_type()
+                .map(|kind| !kind.is_file())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let ours = std::fs::read_to_string(&path)
+                .map(|text| text.lines().next() == Some(own.as_str()))
+                .unwrap_or(false);
+            if ours {
+                std::fs::remove_file(&path)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     /// The files of other programs that cover one of the search domains. They
@@ -1027,6 +1082,62 @@ mod tests {
             .expect("write again");
         assert!(!outside.exists(), "nothing is created behind the link");
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// A run that fell back removes the files its killed predecessor left.
+    /// Files of another daemon or program, untagged files and links stay.
+    #[test]
+    fn a_fallback_removes_only_the_resolver_files_of_its_own_instance() {
+        let dir = resolver_dir("stale-own");
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        let ours = ResolverDir::new(&dir).with_instance("aaaaaaaa");
+        let theirs = ResolverDir::new(&dir).with_instance("bbbbbbbb");
+        ours.write(answerer, &routed(&["one.example", "three.example"]))
+            .expect("ours");
+        theirs
+            .write(answerer, &routed(&["two.example"]))
+            .expect("theirs");
+        std::fs::write(
+            dir.join("old.example"),
+            format!(
+                "{}\nnameserver 100.127.255.53\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            ),
+        )
+        .expect("legacy");
+        std::fs::write(dir.join("vpn.example"), "nameserver 10.0.0.53\n").expect("foreign");
+        // Our mark, but a mark copied into a file further down is not ours.
+        std::fs::write(
+            dir.join("copied.example"),
+            format!(
+                "nameserver 10.0.0.53\n{}\n",
+                crate::tun::mark("aaaaaaaa", RESOLVER_FILE_MARK)
+            ),
+        )
+        .expect("copied");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("one.example"), dir.join("link.example"))
+            .expect("link");
+
+        assert!(ResolverDir::new(&dir)
+            .remove_stale_own()
+            .map(|changed| !changed)
+            .expect("untagged"));
+        assert!(ours.remove_stale_own().expect("removed"));
+        assert!(!dir.join("one.example").exists());
+        assert!(!dir.join("three.example").exists());
+        for kept in [
+            "two.example",
+            "old.example",
+            "vpn.example",
+            "copied.example",
+        ] {
+            assert!(dir.join(kept).is_file(), "{kept} was removed");
+        }
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(dir.join("link.example")).is_ok());
+        assert!(!ours.remove_stale_own().expect("nothing left"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

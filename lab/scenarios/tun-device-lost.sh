@@ -32,6 +32,10 @@
 #   stale-hosts  that daemon is killed with SIGKILL, so its hosts block stays;
 #                a start without CAP_NET_ADMIN, which falls back, removes it,
 #                and it stays gone after `latchet down`
+#   stale-resolv a daemon with --dns=resolv-conf is killed with SIGKILL, so
+#                /etc/resolv.conf keeps its answerer; a start without
+#                CAP_NET_ADMIN (plain --tun), which falls back, restores the
+#                file byte for byte and drops the backup
 #
 # Usage: lab/scenarios/tun-device-lost.sh
 set -uo pipefail
@@ -51,6 +55,8 @@ stop_a() {
 
 cleanup() {
     stop_a
+    # A failed stale-resolv step must not leave the container's DNS broken.
+    lab_compose exec -T node_a sh -c '[ -f /tmp/tdl-resolv.orig ] && cat /tmp/tdl-resolv.orig >/etc/resolv.conf && rm -f /tmp/tdl-resolv.orig /etc/resolv.conf.latchet*.bak' >/dev/null 2>&1 || true
     tl_down node_b "$STATE_B"
     lab_stop_helpers node_b
 }
@@ -235,3 +241,37 @@ else
     fail_step "stale-hosts" "left=$left (the killed daemon left no block, or the next start failed)"
     stop_a
 fi
+
+resolv_sum() { lab_compose exec -T node_a md5sum /etc/resolv.conf 2>/dev/null | tr -d '\r' | cut -d' ' -f1; }
+lab_compose exec -T node_a cp /etc/resolv.conf /tmp/tdl-resolv.orig >/dev/null 2>&1
+resolv_before="$(resolv_sum)"
+left=""
+block=""
+if start_a "" --tun --dns=resolv-conf; then
+    block="$(tl_block node_a "$STATE_A")"
+    for _ in $(seq 1 40); do
+        [ "$(resolv_sum)" != "$resolv_before" ] && break
+        sleep 0.25
+    done
+    lab_compose exec -T node_a sh -c "pkill -9 -x latchet" >/dev/null 2>&1
+    lab_wait_for_text node_a /tmp/tdl-a.rc . 20 >/dev/null 2>&1 || true
+    if [ "$(resolv_sum)" != "$resolv_before" ] && lab_check node_a sh -c 'ls /etc/resolv.conf.latchet-*.bak'; then
+        left=yes
+    fi
+fi
+if [ "$left" = yes ] && start_a "setpriv --bounding-set -net_admin --" --tun; then
+    after_start="$(resolv_sum)"
+    reason="$(status_expr 'd["access"].get("reason_code", "")')"
+    stop_a
+    after_down="$(resolv_sum)"
+    if [ "$reason" = no_permission ] && [ "$after_start" = "$resolv_before" ] && [ "$after_down" = "$resolv_before" ] \
+        && ! lab_check node_a sh -c 'ls /etc/resolv.conf.latchet*.bak'; then
+        pass_step "stale-resolv"
+    else
+        fail_step "stale-resolv" "reason=$reason block=$block after-start=$after_start after-down=$after_down before=$resolv_before $(lab_compose exec -T node_a sh -c 'grep nameserver /etc/resolv.conf; ls /etc/resolv.conf*' 2>/dev/null | tr '\n' ' ')"
+    fi
+else
+    fail_step "stale-resolv" "left=$left block=$block (the killed daemon left the file unchanged, or the next start failed)"
+    stop_a
+fi
+lab_compose exec -T node_a rm -f /tmp/tdl-resolv.orig >/dev/null 2>&1 || true
