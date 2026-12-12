@@ -635,7 +635,6 @@ fn node_list(server: &Server, _params: Value) -> Result<Value, ErrorObject> {
                 "name": node.name,
                 "key": node.id,
                 "short_key": node.id.short(),
-                "ip": node.ip,
                 "tags": node.tags,
                 "ephemeral": node.ephemeral,
                 "online": node.online,
@@ -1850,7 +1849,7 @@ mod tests {
                     arch: "x86_64".to_owned(),
                     version: "0.1.0".to_owned(),
                     ephemeral: None,
-                    protocol: 1,
+                    protocol: latchet_proto::naming::PROTOCOL_VERSION,
                     lock: None,
                 },
                 "127.0.0.1:1000".parse().expect("address"),
@@ -1944,7 +1943,7 @@ mod tests {
                     arch: "x86_64".to_owned(),
                     version: "0.1.0".to_owned(),
                     ephemeral: None,
-                    protocol: 1,
+                    protocol: latchet_proto::naming::PROTOCOL_VERSION,
                     lock: None,
                 },
                 "127.0.0.1:1000".parse().expect("address"),
@@ -2241,7 +2240,7 @@ mod tests {
                 arch: "x86_64".to_owned(),
                 version: "0.1.0".to_owned(),
                 ephemeral: None,
-                protocol: 1,
+                protocol: latchet_proto::naming::PROTOCOL_VERSION,
                 lock: None,
             };
             server
@@ -2446,7 +2445,7 @@ mod tests {
                 arch: "x86_64".to_owned(),
                 version: "0.1.0".to_owned(),
                 ephemeral: None,
-                protocol: 1,
+                protocol: latchet_proto::naming::PROTOCOL_VERSION,
                 lock: None,
             };
             server

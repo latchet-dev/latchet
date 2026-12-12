@@ -18,11 +18,11 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use latchet_proto::control::{ConnectionEvent, EventResult, NetworkInfo, RegisterResult};
+use latchet_proto::control::{ConnectionEvent, EventResult, RegisterResult};
+use latchet_proto::netmap::Network;
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
-use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, Peer, RelayId, Service};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, ViaTarget};
@@ -266,12 +266,10 @@ pub struct Status {
     pub node_id: NodeId,
     /// The name the server assigned, once registered.
     pub name: Option<NodeName>,
-    /// The overlay address the server assigned, once registered.
-    pub ip: Option<Ipv4Addr>,
     /// The derived IPv6 overlay address, once a network map is applied.
     pub ip6: Option<std::net::Ipv6Addr>,
     /// The network this node joined, once registered.
-    pub network: Option<NetworkInfo>,
+    pub network: Option<Network>,
     /// Version of the network map in force, zero before the first map.
     pub map_version: u64,
     /// Key exchange group of the current control connection.
@@ -284,17 +282,14 @@ pub struct Status {
 
 /// What a dial accepts as a destination.
 ///
-/// The three forms are the ones the protocol allows a node to be addressed by:
-/// its name in the network, its NodeId, or its overlay address. A name may be
-/// written with or without the network suffix.
+/// A node is addressed by its name in the network or by its NodeId. A name may
+/// be written with or without the network suffix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// A node name, with or without the network suffix.
     Name(String),
     /// A NodeId in its 64 character hexadecimal form.
     Key(NodeId),
-    /// An overlay IPv4 address.
-    Ip(Ipv4Addr),
 }
 
 impl Target {
@@ -337,12 +332,6 @@ impl Target {
                     Err(not_visible(&key.short()))
                 }
             }
-            Target::Ip(ip) => netmap
-                .peers
-                .iter()
-                .find(|peer| peer.ip == *ip)
-                .map(|peer| vec![peer.key])
-                .ok_or_else(|| not_visible(&ip.to_string())),
             Target::Name(text) => {
                 if text.len() > MAX_TARGET_NAME {
                     return Err(invalid_name(text));
@@ -379,7 +368,6 @@ impl Target {
         match self {
             Target::Name(name) => name.clone(),
             Target::Key(key) => key.to_hex(),
-            Target::Ip(ip) => ip.to_string(),
         }
     }
 }
@@ -395,9 +383,6 @@ impl From<String> for Target {
         if let Ok(key) = NodeId::from_hex(&text) {
             return Target::Key(key);
         }
-        if let Ok(ip) = text.parse::<Ipv4Addr>() {
-            return Target::Ip(ip);
-        }
         Target::Name(text)
     }
 }
@@ -405,12 +390,6 @@ impl From<String> for Target {
 impl From<NodeId> for Target {
     fn from(key: NodeId) -> Self {
         Target::Key(key)
-    }
-}
-
-impl From<Ipv4Addr> for Target {
-    fn from(ip: Ipv4Addr) -> Self {
-        Target::Ip(ip)
     }
 }
 
@@ -430,7 +409,7 @@ fn not_visible(what: &str) -> ErrorObject {
 fn invalid_name(text: &str) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::InvalidName,
-        format!("{text} is not a node name, a NodeId or an overlay address."),
+        format!("{text} is not a node name or a NodeId."),
     )
 }
 
@@ -1315,7 +1294,7 @@ impl Node {
     }
 
     /// The network this node joined, once registered.
-    pub fn network(&self) -> Option<NetworkInfo> {
+    pub fn network(&self) -> Option<Network> {
         read(&self.inner.registered)
             .as_ref()
             .map(|result| result.network.clone())
@@ -1337,7 +1316,7 @@ impl Node {
             .map(|map| {
                 map.peers
                     .iter()
-                    .map(|peer| PeerInfo::from_peer(peer, &map.network.id))
+                    .map(PeerInfo::from_peer)
                     .collect()
             })
             .unwrap_or_default()
@@ -1398,18 +1377,14 @@ impl Node {
         let state = self.inner.connection.borrow().clone();
         let registered = read(&self.inner.registered).clone();
         let map = self.netmap();
-        let ip6 = map.as_ref().map(|map| {
-            map.self_node
-                .ip6
-                .unwrap_or_else(|| node_ip6(&map.network.id, &map.self_node.key))
-        });
+        let ip6 = map.as_ref().map(|map| map.self_node.ip6);
         let session = read(&self.inner.network).clone();
         let peers = map
             .map(|map| {
                 map.peers
                     .iter()
                     .map(|peer| PeerStatus {
-                        peer: PeerInfo::from_peer(peer, &map.network.id),
+                        peer: PeerInfo::from_peer(peer),
                         online: peer.online,
                         paused: peer.paused,
                         path: self.path_info(peer.key),
@@ -1425,7 +1400,6 @@ impl Node {
             state,
             node_id: self.inner.node_id(),
             name: registered.as_ref().map(|result| result.name.clone()),
-            ip: registered.as_ref().map(|result| result.ip),
             ip6,
             network: registered.as_ref().map(|result| result.network.clone()),
             map_version: self.map_version(),

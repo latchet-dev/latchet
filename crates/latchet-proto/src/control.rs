@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::errors::{ErrorCode, ErrorObject};
-use crate::identity::{JoinSecret, NetworkId, NodeId, NodeName, Tag};
+use crate::identity::{JoinSecret, NodeId, NodeName, Tag};
 use crate::json::{self, JsonError, MAX_JSON_SAFE_INT};
 use crate::limits::{
     MAX_CLIENT_VERSION_LEN, MAX_CONTROL_FRAME, MAX_ENDPOINTS_PER_PEER, MAX_EVENTS_PER_BATCH,
@@ -875,41 +875,15 @@ impl RegisterParams {
     }
 }
 
-/// The network identity as it appears in the register result.
-///
-/// This is the lenient form: the register result is a result object and
-/// results ignore unknown members. The network map has its own strict form.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NetworkInfo {
-    /// Network id.
-    pub id: NetworkId,
-    /// Domain suffix for managed host names.
-    pub suffix: String,
-    /// The network's overlay IPv4 range.
-    pub range: crate::ip::Ipv4Cidr,
-}
-
-impl NetworkInfo {
-    /// The strict network map form of the same network.
-    pub fn to_network(&self) -> Network {
-        Network {
-            id: self.id,
-            suffix: self.suffix.clone(),
-        }
-    }
-}
-
 /// Result of the register method.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegisterResult {
     /// Assigned node name.
     pub name: NodeName,
-    /// Assigned overlay address.
-    pub ip: Ipv4Addr,
     /// Tags granted by the join key.
     pub tags: Vec<Tag>,
     /// The network.
-    pub network: NetworkInfo,
+    pub network: Network,
     /// UNIX seconds when this node expires, or null.
     pub expires_at: Option<u64>,
     /// A line for the person running the node, such as a version that will stop
@@ -1668,7 +1642,7 @@ mod tests {
             arch: "x86_64".to_owned(),
             version: "0.1.0".to_owned(),
             ephemeral: Some(false),
-            protocol: 1,
+            protocol: naming::PROTOCOL_VERSION,
             lock: None,
         };
         good.validate().unwrap();
@@ -1676,7 +1650,7 @@ mod tests {
         bad.os = "plan9".to_owned();
         assert_eq!(bad.validate().unwrap_err().code, ErrorCode::InvalidParams);
         let mut bad = good.clone();
-        bad.protocol = 2;
+        bad.protocol = naming::PROTOCOL_VERSION + 1;
         assert_eq!(
             bad.validate().unwrap_err().code,
             ErrorCode::VersionUnsupported
@@ -1696,12 +1670,12 @@ mod tests {
             arch: "x86_64".to_owned(),
             version: "0.1.0".to_owned(),
             ephemeral: None,
-            protocol: 1,
+            protocol: 2,
             lock: None,
         };
         assert_eq!(
             serde_json::to_vec(&params).unwrap(),
-            br#"{"join_secret":null,"name":null,"hostname":"host","os":"linux","arch":"x86_64","version":"0.1.0","ephemeral":null,"protocol":1}"#.to_vec()
+            br#"{"join_secret":null,"name":null,"hostname":"host","os":"linux","arch":"x86_64","version":"0.1.0","ephemeral":null,"protocol":2}"#.to_vec()
         );
         // A range from another release is not a member this version knows.
         let mut value = serde_json::to_value(&params).unwrap();
@@ -1712,21 +1686,21 @@ mod tests {
     #[test]
     fn a_protocol_mismatch_says_which_side_to_upgrade_to_which_release() {
         let current = naming::PRODUCT_VERSION;
-        let same = serde_json::json!({"protocol": 1, "version": "9.9.9", "anything": true});
+        let same = serde_json::json!({"protocol": naming::PROTOCOL_VERSION, "version": "9.9.9", "anything": true});
         check_register_protocol(&same).unwrap();
 
         // A newer node: the control plane is the side to upgrade, to the node's
         // release, even when the node sends members this version does not know.
-        let newer = serde_json::json!({"protocol": 2, "version": "0.9.0", "new_member": [1]});
+        let newer = serde_json::json!({"protocol": 3, "version": "0.9.0", "new_member": [1]});
         let error = check_register_protocol(&newer).unwrap_err();
         assert_eq!(error.code, ErrorCode::VersionUnsupported);
         assert!(
-            error.message.contains("Latchet 0.9.0 (protocol 2)"),
+            error.message.contains("Latchet 0.9.0 (protocol 3)"),
             "{}",
             error.message
         );
         assert!(error.message.contains(&format!("Latchet {current} (")));
-        assert!(error.message.contains("protocol 1)"));
+        assert!(error.message.contains("protocol 2)"));
         assert_eq!(
             error.hint,
             format!(
@@ -1842,9 +1816,8 @@ mod tests {
     fn register_result_is_lenient_about_new_members() {
         let json = serde_json::json!({
             "name": "api",
-            "ip": "100.64.0.5",
             "tags": ["svc"],
-            "network": {"id": "u7Ql2mYb9Xe4Tz1pRc3aBw", "suffix": "latchet.internal", "range": "100.64.0.0/24", "future": 1},
+            "network": {"id": "u7Ql2mYb9Xe4Tz1pRc3aBw", "suffix": "latchet.internal"},
             "expires_at": null,
             "future_member": true
         });
@@ -1968,12 +1941,14 @@ mod tests {
             self_node: crate::netmap::SelfNode {
                 key: key(),
                 name: NodeName::parse("api").unwrap(),
-                ip: Ipv4Addr::new(100, 64, 0, 5),
                 tags: vec![Tag::parse("svc").unwrap()],
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
+                ip6: crate::names::node_ip6(
+                    &crate::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(),
+                    &key(),
+                ),
             },
             peers: vec![],
             relays: vec![],
@@ -2237,7 +2212,7 @@ mod tests {
 
     fn register_result(extra: &str) -> RegisterResult {
         let text = format!(
-            r#"{{"name":"api","ip":"100.64.0.5","tags":[],"network":{{"id":"u7Ql2mYb9Xe4Tz1pRc3aBw","suffix":"latchet.internal","range":"10.235.0.0/24"}},"expires_at":null{extra}}}"#
+            r#"{{"name":"api","tags":[],"network":{{"id":"u7Ql2mYb9Xe4Tz1pRc3aBw","suffix":"latchet.internal"}},"expires_at":null{extra}}}"#
         );
         serde_json::from_str(&text).unwrap()
     }

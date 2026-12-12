@@ -106,7 +106,8 @@ pub async fn start(
     options.dns_resolv_conf = dns.resolv_conf;
     let mut overlay6_cidr = None;
     if let Some(map) = node.netmap() {
-        if let Some(v6) = map.self_node.ip6 {
+        {
+            let v6 = map.self_node.ip6;
             let net6 = tun::overlay_v6_network(network_prefix(&map.network.id));
             options.address_v6 = Some(v6);
             options.overlay_v6 = Some((net6, tun::OVERLAY_V6_PREFIX));
@@ -238,7 +239,7 @@ impl Attached {
     /// the address and the IPv6 routes go, and the names stop carrying IPv6
     /// addresses.
     fn withdraw_ipv6(&self, reason: &str) {
-        let address = self.node.netmap().and_then(|map| map.self_node.ip6);
+        let address = self.node.netmap().map(|map| map.self_node.ip6);
         self.bridge.withdraw_ipv6(address);
         self.names.withdraw_ipv6();
         lock_files(&self.bridge.name_files()).withdraw_ipv6(reason);

@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv6Addr;
 use std::str::FromStr;
 
 use serde::de::{self, Deserializer, Visitor};
@@ -232,12 +232,9 @@ pub struct SelfNode {
     pub key: NodeId,
     /// Assigned name.
     pub name: NodeName,
-    /// Assigned overlay address.
-    pub ip: Ipv4Addr,
     /// The IPv6 overlay address derived from the network id and this node's
     /// key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ip6: Option<Ipv6Addr>,
+    pub ip6: Ipv6Addr,
     /// Tags granted at registration, sorted and unique.
     pub tags: Vec<Tag>,
     /// UNIX seconds when this node expires, or null.
@@ -261,11 +258,9 @@ pub struct Peer {
     pub key: NodeId,
     /// Peer name.
     pub name: NodeName,
-    /// Peer overlay address.
-    pub ip: Ipv4Addr,
-    /// The peer's IPv6 overlay address.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ip6: Option<Ipv6Addr>,
+    /// The peer's IPv6 overlay address, derived from the network id and its
+    /// key.
+    pub ip6: Ipv6Addr,
     /// Peer tags, for display only.
     pub tags: Vec<Tag>,
     /// Whether the peer currently holds a control connection.
@@ -307,10 +302,10 @@ impl Peer {
     /// A delta carries peer entries without the network around them, so the
     /// caller that knows the network id makes this check as well.
     pub fn validate_ip6(&self, network: &NetworkId) -> Result<(), NetmapError> {
-        match self.ip6 {
-            Some(address) if address != node_ip6(network, &self.key) => Err(NetmapError::Ip6),
-            _ => Ok(()),
+        if self.ip6 != node_ip6(network, &self.key) {
+            return Err(NetmapError::Ip6);
         }
+        Ok(())
     }
 
     /// Validates one peer entry without the map around it.
@@ -919,11 +914,7 @@ impl Netmap {
         }
         // The derived address is what makes the member trustworthy: the server
         // cannot attach an address to a key it does not belong to.
-        if self
-            .self_node
-            .ip6
-            .is_some_and(|address| address != node_ip6(&self.network.id, &self.self_node.key))
-        {
+        if self.self_node.ip6 != node_ip6(&self.network.id, &self.self_node.key) {
             return Err(NetmapError::Ip6);
         }
         for peer in &self.peers {
@@ -1434,6 +1425,10 @@ mod tests {
         NodeId::from_slice(&[byte; 32]).unwrap()
     }
 
+    fn ip6_of(node: &NodeId) -> Ipv6Addr {
+        node_ip6(&NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(), node)
+    }
+
     fn sample_map() -> Netmap {
         Netmap {
             version: 42,
@@ -1444,18 +1439,16 @@ mod tests {
             self_node: SelfNode {
                 key: key(0x11),
                 name: NodeName::parse("api").unwrap(),
-                ip: Ipv4Addr::new(100, 64, 0, 5),
                 tags: vec![Tag::parse("svc").unwrap()],
                 expires_at: None,
                 routes_out: None,
                 routes_in: None,
-                ip6: None,
+                ip6: ip6_of(&key(0x11)),
             },
             peers: vec![Peer {
-                ip6: None,
+                ip6: ip6_of(&key(0x22)),
                 key: key(0x22),
                 name: NodeName::parse("db").unwrap(),
-                ip: Ipv4Addr::new(100, 64, 0, 7),
                 tags: vec![Tag::parse("db").unwrap()],
                 online: true,
                 endpoints: vec![Endpoint {
@@ -1509,10 +1502,9 @@ mod tests {
     fn map_rejects_unsorted_peers_services_and_tags() {
         let mut map = sample_map();
         map.peers.push(Peer {
-            ip6: None,
+            ip6: ip6_of(&key(0x23)),
             key: key(0x23),
             name: NodeName::parse("aa").unwrap(),
-            ip: Ipv4Addr::new(100, 64, 0, 8),
             tags: vec![],
             online: true,
             endpoints: vec![],
@@ -1540,9 +1532,28 @@ mod tests {
     }
 
     #[test]
-    fn peer_addresses_reject_leading_zeros_in_octets() {
-        let text = r#"{"version":42,"network":{"id":"u7Ql2mYb9Xe4Tz1pRc3aBw","suffix":"latchet.internal"},"self":{"key":"1111111111111111111111111111111111111111111111111111111111111111","name":"api","ip":"100.64.0.5","tags":[],"expires_at":null},"peers":[{"key":"2222222222222222222222222222222222222222222222222222222222222222","name":"db","ip":"100.064.0.7","tags":[],"online":true,"endpoints":[],"home_relay":null,"services":[],"allow_in":[],"allow_out":[]}],"relays":[],"relay_ticket":{"payload":"e30","sig":"AAAA"},"endpoints":[],"server_time":1760000000}"#;
-        assert!(Netmap::decode(text.as_bytes()).is_err());
+    fn a_netmap_that_still_carries_ip_is_rejected() {
+        let map = sample_map();
+        let value: serde_json::Value = serde_json::from_slice(&map.encode()).unwrap();
+        assert!(Netmap::decode(&serde_json::to_vec(&value).unwrap()).is_ok());
+        let mut with_self_ip = value.clone();
+        with_self_ip["self"]["ip"] = serde_json::json!("100.64.0.5");
+        assert!(Netmap::decode(&serde_json::to_vec(&with_self_ip).unwrap()).is_err());
+        let mut with_peer_ip = value;
+        with_peer_ip["peers"][0]["ip"] = serde_json::json!("100.64.0.7");
+        assert!(Netmap::decode(&serde_json::to_vec(&with_peer_ip).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_netmap_without_ip6_is_rejected() {
+        let map = sample_map();
+        let value: serde_json::Value = serde_json::from_slice(&map.encode()).unwrap();
+        let mut without_self = value.clone();
+        without_self["self"].as_object_mut().unwrap().remove("ip6");
+        assert!(Netmap::decode(&serde_json::to_vec(&without_self).unwrap()).is_err());
+        let mut without_peer = value;
+        without_peer["peers"][0].as_object_mut().unwrap().remove("ip6");
+        assert!(Netmap::decode(&serde_json::to_vec(&without_peer).unwrap()).is_err());
     }
 
     #[test]
@@ -1595,6 +1606,7 @@ mod tests {
 
         let mut map = sample_map();
         map.peers[0].key = map.self_node.key;
+        map.peers[0].ip6 = map.self_node.ip6;
         assert_eq!(map.validate(), Err(NetmapError::SelfInPeers));
     }
 
@@ -1729,10 +1741,9 @@ mod tests {
 
     fn plain_peer(seed: u8, name: &str) -> Peer {
         Peer {
-            ip6: None,
+            ip6: ip6_of(&key(seed)),
             key: key(seed),
             name: NodeName::parse(name).unwrap(),
-            ip: Ipv4Addr::new(100, 64, 0, seed),
             tags: Vec::new(),
             online: true,
             endpoints: Vec::new(),
@@ -1851,8 +1862,9 @@ mod tests {
         // Field order, empty lists, the null relay and the hex keys are all part
         // of the wire form; two implementations must produce these bytes.
         let expected = format!(
-            r#"{{"base":7,"version":8,"upsert":[{{"key":"{}","name":"db","ip":"100.64.0.34","tags":[],"online":true,"endpoints":[],"home_relay":null,"services":[],"allow_in":[],"allow_out":[]}}],"remove":["{}"]}}"#,
+            r#"{{"base":7,"version":8,"upsert":[{{"key":"{}","name":"db","ip6":"{}","tags":[],"online":true,"endpoints":[],"home_relay":null,"services":[],"allow_in":[],"allow_out":[]}}],"remove":["{}"]}}"#,
             hex::encode([0x22u8; 32]),
+            ip6_of(&key(0x22)),
             hex::encode([0x33u8; 32]),
         );
         assert_eq!(String::from_utf8(delta.encode()).unwrap(), expected);
@@ -2073,21 +2085,16 @@ mod tests {
         let sample = sample_map();
         let network = sample.network.id;
         let mut map = sample;
-        map.self_node.ip6 = Some(crate::names::node_ip6(&network, &map.self_node.key));
+        map.self_node.ip6 = crate::names::node_ip6(&network, &map.self_node.key);
         let peer_key = map.peers[0].key;
-        map.peers[0].ip6 = Some(crate::names::node_ip6(&network, &peer_key));
+        map.peers[0].ip6 = crate::names::node_ip6(&network, &peer_key);
         assert_eq!(map.validate(), Ok(()));
         let mut forged = map.clone();
-        forged.peers[0].ip6 = Some(crate::names::node_ip6(&network, &forged.self_node.key));
+        forged.peers[0].ip6 = crate::names::node_ip6(&network, &forged.self_node.key);
         assert_eq!(forged.validate(), Err(NetmapError::Ip6));
         let mut own = map.clone();
         own.self_node.ip6 = own.peers[0].ip6;
         assert_eq!(own.validate(), Err(NetmapError::Ip6));
-        // A map without the members is accepted.
-        let mut absent = map;
-        absent.self_node.ip6 = None;
-        absent.peers[0].ip6 = None;
-        assert_eq!(absent.validate(), Ok(()));
     }
 
     #[test]

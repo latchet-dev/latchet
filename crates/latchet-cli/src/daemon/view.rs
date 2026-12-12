@@ -10,7 +10,6 @@ use std::path::Path;
 use latchet_core::node::{ConnectionState, Node};
 pub use latchet_proto::control::EventResult;
 use latchet_proto::errors::ErrorObject;
-use latchet_proto::names::node_ip6;
 use latchet_proto::netmap::{PathInfo, Peer};
 use latchet_proto::policy::Proto;
 use serde::{Deserialize, Serialize};
@@ -693,10 +692,7 @@ pub fn peer_views(node: &Node, names: Option<&crate::tun_names::LocalNames>) -> 
             PeerView {
                 key: peer.key.to_hex(),
                 name: peer.name.as_str().to_owned(),
-                ip6: peer
-                    .ip6
-                    .unwrap_or_else(|| node_ip6(&map.network.id, &peer.key))
-                    .to_string(),
+                ip6: peer.ip6.to_string(),
                 tun_addr: names.and_then(|names| {
                     let full = peer
                         .name
@@ -759,11 +755,7 @@ pub fn doctor_snapshot(
     let self_node = node.netmap().map(|map| SelfView {
         key: map.self_node.key.to_hex(),
         name: map.self_node.name.as_str().to_owned(),
-        ip6: map
-            .self_node
-            .ip6
-            .unwrap_or_else(|| node_ip6(&map.network.id, &map.self_node.key))
-            .to_string(),
+        ip6: map.self_node.ip6.to_string(),
         tags: map
             .self_node
             .tags

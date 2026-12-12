@@ -303,10 +303,7 @@ async fn a_node_registers_publishes_services_and_receives_its_map() {
     let harness = Harness::start("join").await;
     let (node, result) = Node::start(harness.config(harness.token(), node_identity())).await;
     assert!(!result.name.as_str().is_empty());
-    // The node learns the range it was allocated from, so status can show it.
-    let range = result.network.range;
-    assert_eq!(range.to_string(), latchet_proto::naming::OVERLAY_IPV4_CIDR);
-    assert!(range.contains(result.ip));
+    assert!(!result.network.suffix.is_empty());
     let mut node = node;
     node.handle
         .set_services(
@@ -321,7 +318,10 @@ async fn a_node_registers_publishes_services_and_receives_its_map() {
         .expect("set_services");
     let map = node.netmap().await;
     assert_eq!(map.self_node.name, result.name);
-    assert_eq!(map.self_node.ip, result.ip);
+    assert_eq!(
+        map.self_node.ip6,
+        latchet_proto::names::node_ip6(&result.network.id, &map.self_node.key)
+    );
     assert!(map.peers.is_empty());
     let listed = harness.admin("node.list", json!({}));
     let nodes = listed["nodes"].as_array().expect("nodes");
@@ -465,7 +465,6 @@ async fn a_reconnecting_node_keeps_its_identity_without_a_secret() {
     // A restarted node presents its stored identity and no join key.
     let (second, second_result) = Node::start(harness.reconnect_config(identity)).await;
     assert_eq!(second_result.name, first_result.name);
-    assert_eq!(second_result.ip, first_result.ip);
     let mut second = second;
     let map = second.netmap().await;
     assert_eq!(map.self_node.name, first_result.name);
@@ -713,7 +712,6 @@ async fn the_state_survives_a_server_restart() {
     // The node reconnects with its stored identity and keeps its address.
     let (reconnected, second) = Node::start(restarted.reconnect_config(identity)).await;
     assert_eq!(second.name, first.name);
-    assert_eq!(second.ip, first.ip);
     let listed = restarted.admin("node.list", json!({}));
     assert_eq!(listed["nodes"][0]["online"], true);
     let mut reconnected = reconnected;
@@ -946,7 +944,6 @@ async fn a_registered_node_reconnects_to_the_restored_second_address() {
     .await
     .expect("identity from the standby");
     assert_eq!(refreshed.name, joined.name);
-    assert_eq!(refreshed.ip, joined.ip);
     let listed = standby.admin("node.list", json!({}));
     let nodes = listed["nodes"].as_array().expect("nodes");
     assert_eq!(nodes.len(), 1);

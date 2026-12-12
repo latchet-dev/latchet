@@ -148,13 +148,11 @@ pub const CONTROL_ALPN: &[u8] = b"latchet-ctl/1";
 pub const RELAY_ALPN: &[u8] = b"latchet-relay/1";
 /// Wire protocol version. Both sides of a control connection must speak
 /// exactly this version.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Control plane TCP port.
 pub const DEFAULT_CONTROL_PORT: u16 = 7300;
 /// Relay UDP and TCP port.
 pub const DEFAULT_RELAY_PORT: u16 = 7301;
-/// Address range used for TUN mode and hosts entries.
-pub const OVERLAY_IPV4_CIDR: &str = "100.64.0.0/10";
 /// Signature context for relay authentication.
 pub const RELAY_AUTH_CONTEXT: &[u8] = b"latchet-relay-auth";
 /// Signature context for a relay authentication reply.

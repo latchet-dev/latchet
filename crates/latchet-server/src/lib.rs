@@ -24,7 +24,6 @@ mod control_tests;
 
 pub mod cross_org;
 pub mod embedded;
-pub mod ipam;
 pub mod keys;
 pub mod lock;
 pub use latchet_control::netmap as netmap_changes;

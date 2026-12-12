@@ -208,7 +208,8 @@ pub async fn start_system(
     let mut address_v6 = None;
     let mut overlay6_cidr = None;
     if let Some(map) = &map {
-        if let Some(v6) = map.self_node.ip6 {
+        {
+            let v6 = map.self_node.ip6;
             let prefix_bytes = network_prefix(&map.network.id);
             let net6 = tun::overlay_v6_network(prefix_bytes);
             match tun::configure_ipv6_address(
@@ -472,7 +473,7 @@ fn withdraw_ipv6(
     resources: &mut Resources,
     reason: &str,
 ) {
-    let address = node.netmap().and_then(|map| map.self_node.ip6);
+    let address = node.netmap().map(|map| map.self_node.ip6);
     resources.routes.retain(|plan| {
         if plan.is_v6() {
             if let Err(error) = plan.remove(resources.runner.as_ref()) {

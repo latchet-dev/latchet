@@ -8,7 +8,6 @@
 //! and feeds it in an order the fuzz bytes choose, so both rejection and
 //! completion run.
 
-use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -40,12 +39,11 @@ fn map_event_payload(self_id: NodeId, version: u64) -> Vec<u8> {
         self_node: SelfNode {
             key: self_id,
             name: NodeName::parse("node-a").expect("name"),
-            ip: Ipv4Addr::new(100, 64, 0, 1),
             tags: Vec::new(),
             expires_at: None,
             routes_out: None,
             routes_in: None,
-            ip6: None,
+            ip6: latchet_proto::names::node_ip6(&network_id(), &self_id),
         },
         peers: Vec::new(),
         relays: Vec::new(),

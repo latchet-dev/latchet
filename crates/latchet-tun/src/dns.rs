@@ -379,58 +379,24 @@ impl Records {
         Self::default()
     }
 
-    /// Builds the records from a network map.
-    pub fn from_netmap(map: &Netmap) -> Self {
-        let mut nodes: Vec<(String, Ipv4Addr)> = Vec::with_capacity(map.peers.len() + 1);
-        nodes.push((map.self_node.name.as_str().to_owned(), map.self_node.ip));
-        for peer in &map.peers {
-            nodes.push((peer.name.as_str().to_owned(), peer.ip));
-        }
+    /// Builds the records a placeholder responder consults: which names exist.
+    ///
+    /// The placeholder answers every one of them with its one fixed address, so
+    /// no per-node address is kept.
+    pub fn from_netmap_names(map: &Netmap) -> Self {
         let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
-        let mut records = Self::from_parts(&map.network.suffix, &nodes, routes);
-        if !records.suffix.is_empty() {
-            records.reverse = nodes
-                .iter()
-                .map(|(name, address)| {
-                    (
-                        *address,
-                        format!("{}.{}", name.to_ascii_lowercase(), records.suffix),
-                    )
-                })
-                .collect();
-            let mut has_v6 = false;
-            if let Some(ip6) = map.self_node.ip6 {
-                has_v6 = true;
-                let fqdn = format!(
-                    "{}.{}",
-                    map.self_node.name.as_str().to_ascii_lowercase(),
-                    records.suffix
-                );
-                if mapping::normalize(&fqdn).is_some() {
-                    records.names_v6.insert(fqdn.clone(), ip6);
-                    records.reverse_v6.insert(ip6, fqdn);
-                }
-            }
-            for peer in &map.peers {
-                if let Some(ip6) = peer.ip6 {
-                    has_v6 = true;
-                    let fqdn = format!(
-                        "{}.{}",
-                        peer.name.as_str().to_ascii_lowercase(),
-                        records.suffix
-                    );
-                    if mapping::normalize(&fqdn).is_some() {
-                        records.names_v6.insert(fqdn.clone(), ip6);
-                        records.reverse_v6.insert(ip6, fqdn);
-                    }
-                }
-            }
-            if has_v6 {
-                records.overlay_v6 = Some(network_prefix(&map.network.id));
-            }
-            records.custom = map.names.clone().unwrap_or_default();
-            records.overlay = Ipv4Cidr::parse(latchet_proto::naming::OVERLAY_IPV4_CIDR).ok();
+        let mut records = Self::from_parts(&map.network.suffix, &[], routes);
+        if records.suffix.is_empty() {
+            return records;
         }
+        let own = std::iter::once(map.self_node.name.as_str());
+        for name in own.chain(map.peers.iter().map(|peer| peer.name.as_str())) {
+            let fqdn = format!("{}.{}", name.to_ascii_lowercase(), records.suffix);
+            if mapping::normalize(&fqdn).is_some() {
+                records.names.insert(fqdn, None);
+            }
+        }
+        records.custom = map.names.clone().unwrap_or_default();
         records
     }
 
@@ -450,7 +416,6 @@ impl Records {
         records.block = Some(block);
         records.overlay = Some(block.cidr());
         records.custom = map.names.clone().unwrap_or_default();
-        let mut has_v6 = false;
         let own = (map.self_node.name.as_str(), map.self_node.ip6, true);
         let peers = map
             .peers
@@ -473,16 +438,11 @@ impl Records {
             if let Some(address) = address {
                 records.reverse.insert(address, fqdn.clone());
             }
-            if let Some(ip6) = ip6 {
-                has_v6 = true;
-                records.names_v6.insert(fqdn.clone(), ip6);
-                records.reverse_v6.insert(ip6, fqdn.clone());
-            }
+            records.names_v6.insert(fqdn.clone(), ip6);
+            records.reverse_v6.insert(ip6, fqdn.clone());
             records.names.insert(fqdn, address);
         }
-        if has_v6 {
-            records.overlay_v6 = Some(network_prefix(&map.network.id));
-        }
+        records.overlay_v6 = Some(network_prefix(&map.network.id));
         records
     }
 
@@ -497,12 +457,6 @@ impl Records {
         self.names_v6.clear();
         self.reverse_v6.clear();
         self.overlay_v6 = None;
-        self
-    }
-
-    /// Sets the overlay range whose reverse lookups are answered.
-    pub fn with_overlay(mut self, overlay: Ipv4Cidr) -> Self {
-        self.overlay = Some(overlay);
         self
     }
 
@@ -1021,7 +975,7 @@ pub fn fixture_records() -> Records {
     )]
     .into_iter()
     .collect();
-    records.overlay = Ipv4Cidr::parse(latchet_proto::naming::OVERLAY_IPV4_CIDR).ok();
+    records.overlay = Ipv4Cidr::parse("100.64.0.0/10").ok();
     let fixture_network = latchet_proto::identity::NetworkId::from_bytes([7u8; 16]);
     let fixture_node = latchet_proto::identity::NodeId::from_bytes([1u8; 32]);
     let fixture_ip6 = latchet_proto::names::node_ip6(&fixture_network, &fixture_node);
@@ -1053,11 +1007,10 @@ pub fn block_fixture() -> (LocalBlock, PinnedNames, Netmap) {
     let network = NetworkId::from_bytes([7; 16]);
     let key = |byte: u8| NodeId::from_bytes([byte; 32]);
     let name = |text: &str| NodeName::parse(text).expect("the fixture name is valid");
-    let peer = |byte: u8, text: &str, ip6: bool| Peer {
+    let peer = |byte: u8, text: &str| Peer {
         key: key(byte),
         name: name(text),
-        ip: Ipv4Addr::new(100, 64, 0, byte),
-        ip6: ip6.then(|| latchet_proto::names::node_ip6(&network, &key(byte))),
+        ip6: latchet_proto::names::node_ip6(&network, &key(byte)),
         tags: Vec::new(),
         online: true,
         paused: false,
@@ -1087,14 +1040,13 @@ pub fn block_fixture() -> (LocalBlock, PinnedNames, Netmap) {
         self_node: SelfNode {
             key: key(1),
             name: name("me"),
-            ip: Ipv4Addr::new(100, 64, 0, 1),
-            ip6: Some(latchet_proto::names::node_ip6(&network, &key(1))),
+            ip6: latchet_proto::names::node_ip6(&network, &key(1)),
             tags: Vec::new(),
             expires_at: None,
             routes_out: Some(vec![route]),
             routes_in: None,
         },
-        peers: vec![peer(2, "db", true), peer(3, "web", false)],
+        peers: vec![peer(2, "db"), peer(3, "web")],
         relays: Vec::new(),
         relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
         endpoints: Vec::new(),
@@ -1775,18 +1727,10 @@ mod tests {
         assert_eq!(rcode(&reply), RCODE_NOERROR);
         assert_eq!(answer_address(&reply), Some(db));
         assert!(block.pinned().contains(db));
-        // The server-assigned address is never used.
-        assert_ne!(Some(map.peers[0].ip), answer_address(&reply));
         let reply = responder
             .answer(&query(2, "db.latchet.internal", TYPE_AAAA), 0)
             .expect("an answer");
-        assert_eq!(answer_address_v6(&reply), map.peers[0].ip6);
-        // A peer without an IPv6 address exists but has no AAAA record.
-        let reply = responder
-            .answer(&query(3, "web.latchet.internal", TYPE_AAAA), 0)
-            .expect("an answer");
-        assert_eq!(rcode(&reply), RCODE_NOERROR);
-        assert_eq!(answer_count(&reply), 0);
+        assert_eq!(answer_address_v6(&reply), Some(map.peers[0].ip6));
         // This node's own name is the adapter address.
         let reply = responder
             .answer(&query(4, "me.latchet.internal", TYPE_A), 0)
