@@ -315,14 +315,14 @@ jobs:
           sudo "$BIN/latchet" down --state-dir "$D/client"
           "$BIN/latchet" down --state-dir "$D/db"
           for _ in $(seq 1 30); do
-            { [ -e "$FILE" ] || grep -q '^# latchet:' /etc/hosts; } || break
+            { [ -e "$FILE" ] || grep -q '^# latchet[^:]*:' /etc/hosts; } || break
             sleep 0.5
           done
-          if grep -ls '^# latchet:' /etc/resolver/* 2>/dev/null; then
+          if grep -ls '^# latchet[^:]*:' /etc/resolver/* 2>/dev/null; then
             echo "::error::a resolver file is left"; exit 1
           fi
-          if grep -q '^# latchet:' /etc/hosts; then
-            sed -n '/^# latchet:/,$p' /etc/hosts | head -20
+          if grep -q '^# latchet[^:]*:' /etc/hosts; then
+            sed -n '/^# latchet[^:]*:/,$p' /etc/hosts | head -20
             echo "::error::the hosts block is left"; exit 1
           fi
           # The daemon flushes the system resolver cache itself when it removes

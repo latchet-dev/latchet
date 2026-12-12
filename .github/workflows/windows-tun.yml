@@ -126,7 +126,8 @@ jobs:
           $D = Join-Path $env:RUNNER_TEMP 'tun'
           New-Item -ItemType Directory -Force -Path $D | Out-Null
           $suffix = 'latchet.internal'
-          $comment = 'latchet: managed rule, removed when latchet stops'
+          # The daemon tags its marker lines with its instance: latchet[<8 hex>]:.
+          $comment = 'latchet*: managed rule, removed when latchet stops'
           $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 
           function Wait-Until([string]$What, [scriptblock]$Check, [int]$Seconds = 60) {
@@ -149,8 +150,8 @@ jobs:
             Wait-Until "$Node to register" { $s = Status $Node; $s -and $s.control.state -eq 'registered' }
             return $process
           }
-          function Our-Rules { @(Get-DnsClientNrptRule | Where-Object Comment -eq $comment) }
-          function Hosts-Blocks { @(Select-String -LiteralPath $hosts -SimpleMatch '# latchet: managed host names below').Count }
+          function Our-Rules { @(Get-DnsClientNrptRule | Where-Object Comment -like $comment) }
+          function Hosts-Blocks { @(Select-String -LiteralPath $hosts -Pattern '^# latchet[^:]*: managed host names below').Count }
           function Dump {
             Get-ChildItem $D -File | Where-Object Name -match '\.(log|err)$' | ForEach-Object { "== $($_.Name)"; Get-Content $_.FullName -Tail 80 }
             Get-NetAdapter | Format-Table -AutoSize | Out-String
@@ -227,7 +228,7 @@ jobs:
             $routes = @(Get-NetRoute -DestinationPrefix $block -ErrorAction SilentlyContinue)
             if ($routes.Count -ne 0) { $routes | Format-Table | Out-String; throw 'a route to the address block is left' }
             if ((Our-Rules).Count -ne 0) { throw 'a resolver rule is left' }
-            if ((Hosts-Blocks) -ne 0 -or (Select-String -LiteralPath $hosts -SimpleMatch '# latchet:')) { throw 'the hosts block is left' }
+            if ((Hosts-Blocks) -ne 0 -or (Select-String -LiteralPath $hosts -Pattern '^# latchet[^:]*:')) { throw 'the hosts block is left' }
             Clear-DnsClientCache
             if (Resolve-DnsName "db.$suffix" -Type A -NoHostsFile -DnsOnly -ErrorAction SilentlyContinue) { throw "db.$suffix still resolves" }
             Write-Output 'adapter, routes, resolver rule and hosts block are gone'
