@@ -2094,9 +2094,10 @@ impl PathLayer {
             .map(|interfaces| {
                 interfaces
                     .into_iter()
-                    .map(|interface| match interface.addr {
-                        if_addrs::IfAddr::V4(v4) => IpAddr::V4(v4.ip),
-                        if_addrs::IfAddr::V6(v6) => IpAddr::V6(v6.ip),
+                    .filter_map(|interface| match interface.addr {
+                        if_addrs::IfAddr::V4(v4) => Some(IpAddr::V4(v4.ip)),
+                        if_addrs::IfAddr::V6(v6) => (!is_overlay_v6_interface(v6.ip, v6.prefixlen))
+                            .then_some(IpAddr::V6(v6.ip)),
                     })
                     .filter(|ip| !is_own_overlay(*ip, overlay))
                     .collect()
@@ -2462,6 +2463,17 @@ fn is_own_overlay(ip: IpAddr, own_ip6: Option<Ipv6Addr>) -> bool {
     }
 }
 
+/// The prefix length a TUN adapter gives its IPv6 overlay address.
+const OVERLAY_V6_PREFIX_LEN: u8 = 48;
+
+/// True for an IPv6 overlay address of any TUN adapter on this host: a unique
+/// local address with the network's /48. Another daemon on the same host, or
+/// this one before its map arrived, has one, and it is no direct path either.
+/// A LAN's unique local addresses come as /64 and stay candidates.
+fn is_overlay_v6_interface(ip: Ipv6Addr, prefix_len: u8) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00 && prefix_len == OVERLAY_V6_PREFIX_LEN
+}
+
 /// The adapter address inside each candidate block.
 fn local_block_self_addrs() -> impl Iterator<Item = Ipv4Addr> {
     latchet_proto::naming::LOCAL_BLOCK_CANDIDATES
@@ -2788,6 +2800,17 @@ mod tests {
             "fdaa:b2e9:7684:358e::2".parse().unwrap(),
             Some(own6)
         ));
+    }
+
+    /// The overlay address of another daemon's adapter is no direct path; a
+    /// LAN's unique local address is.
+    #[test]
+    fn overlay_ipv6_addresses_of_any_adapter_are_not_candidates() {
+        let other: std::net::Ipv6Addr = "fdaa:b2e9:7684:358e::1".parse().unwrap();
+        assert!(super::is_overlay_v6_interface(other, 48));
+        assert!(!super::is_overlay_v6_interface(other, 64));
+        let global: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert!(!super::is_overlay_v6_interface(global, 48));
     }
 
     use crate::server_key::ServerKeyTrust;
