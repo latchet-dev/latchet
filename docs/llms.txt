@@ -64,7 +64,7 @@ Measured SDK footprint on `v0.1.0` (minimal host integration delta): Rust adds 6
 ## Protocol specification
 
 - [Latchet protocol specification](spec/README.md): Protocol terminology, encoding conventions and limits.
-- [Identity and credentials](spec/identity.md): Keys, NodeId, names, tags, Latchet IPs, join keys, certificates
+- [Identity and credentials](spec/identity.md): Keys, NodeId, names, tags, the derived node address, join keys, certificates
 - [Control channel](spec/control.md): Control channel: mTLS framing, method set, events, liveness, version check
 - [Network map](spec/netmap.md): Network map: structure, minimisation, endpoints, services, relay tickets, refresh, incremental delivery
 - [Policy](spec/policy.md): Policy document, selectors, default-deny engine, compiled views, public ingress
