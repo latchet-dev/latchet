@@ -10,7 +10,7 @@
 //! to stop by `latchet down` or a termination signal, then removes its socket,
 //! stops the TUN bridge and logs the node out.
 
-pub(crate) mod access;
+mod access;
 pub mod local_proxy;
 pub mod protocol;
 pub mod publications;

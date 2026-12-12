@@ -536,28 +536,23 @@ fn fallback_reason(error: &StartError) -> String {
     }
 }
 
-/// What the user can do about TUN mode being off; status and doctor show the
-/// same. The local proxy already carries the applications, so the hint is
-/// about getting TUN mode back, never about starting without it.
-pub fn fallback_hint(error: &StartError, blocked: &[String]) -> String {
+/// What the user can do about TUN mode being off, for this system; status
+/// and doctor show the same. The local proxy already carries the
+/// applications, so the hint is about getting TUN mode back, never about
+/// starting without it.
+fn fallback_hint(error: &StartError, blocked: &[String]) -> String {
     match error.fallback() {
-        Fallback::NoPermission => String::from(
-            "Start the daemon as root or with the CAP_NET_ADMIN capability on Linux, with sudo on macOS, or as an administrator on Windows.",
-        ),
+        Fallback::NoPermission => String::from(crate::sys::tun::FALLBACK_PERMISSION_HINT),
         Fallback::NoFreeBlock => format!(
             "Stop the program that takes one of these blocks, or remove its route or interface: {}.",
             blocked.join("; ")
         ),
         Fallback::DeviceFailed => match error {
             StartError::Failed(error) if !error.hint.is_empty() => error.hint.clone(),
-            _ => String::from(DEVICE_HINT),
+            _ => String::from(crate::sys::tun::FALLBACK_DEVICE_HINT),
         },
     }
 }
-
-/// The hint of a device failure that came without one.
-pub const DEVICE_HINT: &str =
-    "Check that this system provides a TUN device: /dev/net/tun on Linux, the Wintun driver on Windows.";
 
 /// The proxy's DNS once the bridge that answered it is gone: the proxy's own
 /// answerer when it started, else nothing, never the bridge's mapped answers.
@@ -681,7 +676,11 @@ mod tests {
         );
         let hint = fallback_hint(&denied, &[]);
         assert!(!hint.contains("without --tun"), "{hint}");
-        assert!(hint.contains("root"), "{hint}");
+        assert_eq!(hint, crate::sys::tun::FALLBACK_PERMISSION_HINT);
+        // Only this system's way, as doctor shows it.
+        for other in ["Linux", "macOS", "Windows"] {
+            assert!(!hint.contains(other), "{hint}");
+        }
         let blocked = vec![String::from("100.127.0.0/16: tun9 routes it")];
         assert!(
             fallback_hint(&StartError::NoFreeBlock(Vec::new()), &blocked)

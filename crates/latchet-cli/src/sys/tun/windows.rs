@@ -40,6 +40,14 @@ pub const RESOLVER_FILE: bool = false;
 pub const PERMISSION_HINT: &str =
     "Run the command from a PowerShell opened as Administrator, or start the daemon without --tun.";
 
+/// How to get TUN mode back after the daemon fell back for lack of permission.
+pub const FALLBACK_PERMISSION_HINT: &str =
+    "Start the daemon from a PowerShell opened as Administrator.";
+
+/// How to get TUN mode back after the device failed without a hint of its own.
+pub const FALLBACK_DEVICE_HINT: &str =
+    "Run the installer again with -Tun. It puts a checked wintun.dll next to latchet.exe.";
+
 /// The adapter keeps one GUID, so Windows sees the same network every time
 /// instead of adding a new network profile at each start.
 const ADAPTER_GUID: GUID = GUID {
