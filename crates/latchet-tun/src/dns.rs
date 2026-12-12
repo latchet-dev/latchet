@@ -675,7 +675,14 @@ impl Responder {
         // proxy or a tunnel; nothing in the network owns them.
         let first_label = query.name.split('.').next().unwrap_or("");
         if latchet_proto::identity::is_reserved_label(first_label) {
-            return encode(&query, RCODE_NXDOMAIN, Answer::None);
+            // Only under a name this answerer owns; a resolver that also asks
+            // other servers must be free to find a real `wpad` of the company
+            // network elsewhere.
+            let owned = self.under_suffix(&query.name)
+                || lookup_name(&self.records.custom, &query.name).is_some()
+                || self.covers_host(&query.name);
+            let code = if owned { RCODE_NXDOMAIN } else { RCODE_REFUSED };
+            return encode(&query, code, Answer::None);
         }
         if let Some(address) = self.placeholder {
             return self.answer_placeholder(&query, address);
@@ -1682,8 +1689,6 @@ mod tests {
             "wpad.latchet.internal",
             "WPAD.latchet.internal",
             "isatap.latchet.internal",
-            "wpad",
-            "wpad.example.com",
         ] {
             for qtype in [TYPE_A, 28] {
                 let reply = responder
@@ -1706,6 +1711,20 @@ mod tests {
         if answer_count(message) != 1 {
             return None;
         }
+    /// A real proxy discovery host of another network must stay reachable
+    /// through the next resolver, so a name the answerer does not own is
+    /// refused rather than declared missing.
+    #[test]
+    fn proxy_discovery_names_of_other_networks_are_refused() {
+        let responder = responder();
+        for name in ["wpad", "wpad.corp.example", "isatap.example.com"] {
+            let reply = responder
+                .answer(&query(5, name, TYPE_A), 0)
+                .expect("an answer");
+            assert_eq!(rcode(&reply), RCODE_REFUSED, "{name}");
+        }
+    }
+
         // The answer follows the question; its data is the encoded name.
         let question_end = {
             let (_, next) = read_name(message, HEADER_LEN).ok()?;
