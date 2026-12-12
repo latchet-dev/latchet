@@ -24,6 +24,16 @@
 #   route-http            the routed service answers through the packet path
 #   route-ip-http         an address inside a routed CIDR reaches the same service
 #   malformed/oversized   bad packets are dropped or refused, the interface lives
+#   config-stable-while-attached
+#                         after an address in 100.64.0.0/10 appears on node_a,
+#                         the configuration still describes the attached block
+#                         and node-config.json is not rewritten
+#   seed-not-node-key     the address seed is random, not the node key's bytes
+#   config-rechosen-after-detach
+#                         detached, the next configuration moves off the
+#                         carrier range
+#   local-names-saved     the peer's local address is kept in the state
+#                         directory
 #
 # Usage: lab/scenarios/packet-abi.sh
 set -uo pipefail
@@ -40,6 +50,7 @@ EXAMPLE="$ROOT_DIR/examples/customer-connector"
 COMPOSE=(docker compose -p latchet-lab-customer-connector -f "$EXAMPLE/compose.yml")
 CUSTOMER_NET="latchet-lab-customer-connector_customer"
 STATE_B=/tmp/pkt-b
+STATE_A=/tmp/pkt-a
 CONNECTOR=/tmp/pkt-connector
 BINARY="$ROOT_DIR/target/packet-abi"
 
@@ -50,6 +61,7 @@ fail_step() { detail="${detail}$1:FAIL($2);"; ok=false; }
 
 cleanup() {
     lab_compose exec -T node_b sh -c "pkill -9 -f '[p]acket-abi' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
+    lab_compose exec -T node_a sh -c "ip link del pktmove0 >/dev/null 2>&1; rm -rf $STATE_A; true" >/dev/null 2>&1 || true
     lab_compose exec -T node_b "$LATCHET" down --state-dir "$STATE_B" >/dev/null 2>&1 || true
     lab_compose exec -T node_c "$LATCHET" down --state-dir "$CONNECTOR" >/dev/null 2>&1 || true
     lab_compose exec -T node_b sh -c "pkill -9 -f '[t]cp_echo.py' >/dev/null 2>&1; pkill -9 -f '[u]dp_echo.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
@@ -244,7 +256,7 @@ if [ "$customer_ready" = true ]; then pass_step "customer-service"; else
 fi
 
 lab_compose exec -T node_a sh -c \
-    "LATCHET_JOIN=\$(cat /lab-secrets/pkt-saas.token) /latchet-target/packet-abi $SUFFIX b http.corp.internal 8080 10.20.0.6" \
+    "rm -rf $STATE_A; LATCHET_PACKET_STATE_DIR=$STATE_A LATCHET_JOIN=\$(cat /lab-secrets/pkt-saas.token) /latchet-target/packet-abi $SUFFIX b http.corp.internal 8080 10.20.0.6" \
     >/tmp/pkt-abi.out 2>/tmp/pkt-abi.err
 abi_status=$?
 cat /tmp/pkt-abi.out >&2 || true
@@ -263,9 +275,15 @@ line_state() {
 }
 for step in config-no-overlay config-one-block-route attach dns-peer dns-peer-in-block tcp-handshake tcp-roundtrip malformed-accepted oversized-rejected \
     udp-roundtrip dns-routed dns-routed-reserved route-handshake route-http \
-    route-ip-handshake route-ip-http; do
+    route-ip-handshake route-ip-http move-to-carrier-network config-stable-while-attached \
+    config-file-untouched seed-not-node-key config-rechosen-after-detach; do
     line_state "$step"
 done
+if lab_compose exec -T node_a grep -qE "^L [0-9]+ b\.$SUFFIX\$" "$STATE_A/local-names.txt" 2>/dev/null; then
+    pass_step "local-names-saved"
+else
+    fail_step "local-names-saved" "$STATE_A/local-names.txt does not name b.$SUFFIX"
+fi
 if grep -q '^RESULT ok$' /tmp/pkt-abi.out && [ "$abi_status" -eq 0 ]; then
     pass_step "packet-abi-result"
 else

@@ -32,7 +32,7 @@ use crate::sys;
 use crate::tls::{Identity, TlsError};
 
 pub use latchet_proto::naming::{
-    NODE_CONFIG_FILE, NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE,
+    LOCAL_NAMES_FILE, NODE_CONFIG_FILE, NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE,
 };
 /// Schema version written to [`STATE_FILE`].
 ///
@@ -50,6 +50,10 @@ pub const SEED_LEN: usize = 32;
 /// Largest `state.json` this node accepts, so a damaged file cannot be parsed
 /// without bound.
 const MAX_STATE_BYTES: usize = 64 * 1024;
+/// Largest local names file this node reads. The TUN code writes at most
+/// 12000 names of at most 253 bytes, about 3 MiB; the parser there checks the
+/// exact layout, this only keeps a damaged file from being read without bound.
+pub const MAX_LOCAL_NAMES_BYTES: usize = 4 * 1024 * 1024;
 /// Largest `server-key-next.json` this node accepts.
 ///
 /// The file holds one key and one timestamp; the bound is generous for the
@@ -373,6 +377,164 @@ pub fn save_preferences(
     sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
 }
 
+/// The address seed of TUN mode for a chosen local address block.
+pub struct LocalBlockSeed {
+    /// The seed that spreads peer names over the block.
+    pub seed: [u8; 16],
+    /// Why the block and the seed could not be kept, when they could not; the
+    /// addresses then may change after a restart.
+    pub not_kept: Option<ErrorObject>,
+}
+
+/// Keeps `block` as the node's local address block and returns the node's
+/// address seed, making a random one the first time.
+///
+/// The seed is random and stays in `node-config.json`: anyone can know the
+/// peer names, and a seed they could compute would let them choose a name that
+/// lands on another name's slot. Without a state directory the seed is new on
+/// every call. When the preferences cannot be read the seed is new as well and
+/// nothing is written over the file.
+pub fn keep_local_block(
+    location: &StateLocation,
+    block: Ipv4Addr,
+) -> Result<LocalBlockSeed, ErrorObject> {
+    let mut preferences = match load_preferences(location) {
+        Ok(preferences) => preferences,
+        Err(error) => {
+            return Ok(LocalBlockSeed {
+                seed: random_seed()?,
+                not_kept: Some(error),
+            })
+        }
+    };
+    let seed = match preferences.local_addr_seed {
+        Some(seed) => seed,
+        None => random_seed()?,
+    };
+    let mut not_kept = None;
+    if location.path().is_some()
+        && (preferences.local_block, preferences.local_addr_seed) != (Some(block), Some(seed))
+    {
+        preferences.local_block = Some(block);
+        preferences.local_addr_seed = Some(seed);
+        not_kept = save_preferences(location, &preferences).err();
+    }
+    Ok(LocalBlockSeed { seed, not_kept })
+}
+
+fn random_seed() -> Result<[u8; 16], ErrorObject> {
+    use ring::rand::SecureRandom;
+    let mut seed = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut seed)
+        .map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "No random bytes were available for the local address seed.",
+            )
+        })?;
+    Ok(seed)
+}
+
+/// Reads the saved local names of TUN mode; `None` when there are none.
+pub fn load_local_names(location: &StateLocation) -> Result<Option<Vec<u8>>, ErrorObject> {
+    use std::io::Read;
+    let Some(directory) = location.path() else {
+        return Ok(None);
+    };
+    let path = directory.join(LOCAL_NAMES_FILE);
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_error("read", &path, error)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_LOCAL_NAMES_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_error("read", &path, error))?;
+    if bytes.len() > MAX_LOCAL_NAMES_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The local names file {} is larger than {MAX_LOCAL_NAMES_BYTES} bytes.",
+                path.display()
+            ),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Writes the local names of TUN mode atomically. Does nothing in memory-only
+/// mode.
+pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(());
+    };
+    if bytes.len() > MAX_LOCAL_NAMES_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::Internal,
+            "The local names are larger than the file may be.",
+        ));
+    }
+    sys::create_private_dir(directory)
+        .map_err(|error| io_error("create the state directory", directory, error))?;
+    let path = directory.join(LOCAL_NAMES_FILE);
+    sys::write_atomic_private(&path, bytes).map_err(|error| io_error("write", &path, error))
+}
+
+/// Writes the local names file off the caller's thread.
+///
+/// A new table arrives with every change of the peer names, and on a large
+/// network several can come in quick succession; only the latest one matters,
+/// so a table that is still waiting when a newer one arrives is skipped. The
+/// last table is on disk once the writer is dropped.
+pub struct LocalNamesWriter {
+    sender: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LocalNamesWriter {
+    /// A writer for the state directory, or `None` for a node without one.
+    pub fn start(location: &StateLocation) -> Option<Self> {
+        location.path()?;
+        let location = location.clone();
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+        let thread = std::thread::Builder::new()
+            .name("latchet-local-names".into())
+            .spawn(move || {
+                while let Ok(mut bytes) = receiver.recv() {
+                    while let Ok(newer) = receiver.try_recv() {
+                        bytes = newer;
+                    }
+                    if let Err(error) = save_local_names(&location, &bytes) {
+                        tracing::warn!(error = %error.message, "the local addresses of the peer names could not be saved; they may change after a restart");
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            sender: Some(sender),
+            thread: Some(thread),
+        })
+    }
+
+    /// Hands over the latest table.
+    pub fn save(&self, bytes: Vec<u8>) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(bytes);
+        }
+    }
+}
+
+impl Drop for LocalNamesWriter {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The announced next server key, as it is persisted.
 ///
 /// This is not part of `state.json` on purpose: it arrives after registration,
@@ -464,6 +626,7 @@ pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorOb
         NODE_KEY_FILE,
         SERVER_KEY_NEXT_FILE,
         NODE_CONFIG_FILE,
+        LOCAL_NAMES_FILE,
         latchet_proto::naming::PUBLISHED_FILE,
         latchet_proto::naming::PROXY_FILE,
         crate::lock::LOCK_STATE_FILE,
@@ -926,5 +1089,98 @@ mod tests {
         save_server_key_next(&location, &record).expect("save is a no-op");
         assert_eq!(load_server_key_next(&location).expect("load"), None);
         clear_server_key_next(&location).expect("clear is a no-op");
+    }
+
+    #[test]
+    fn the_local_address_seed_is_random_and_kept() {
+        let path = directory("local-seed");
+        let location = StateLocation::directory(&path);
+        let block: Ipv4Addr = "100.127.0.0".parse().expect("block");
+        let first = keep_local_block(&location, block).expect("seed");
+        assert!(first.not_kept.is_none());
+        assert_ne!(first.seed, [0; 16]);
+        let saved = load_preferences(&location).expect("preferences");
+        assert_eq!(saved.local_block, Some(block));
+        assert_eq!(saved.local_addr_seed, Some(first.seed));
+        // Another block keeps the seed; only the block changes.
+        let other: Ipv4Addr = "198.19.0.0".parse().expect("block");
+        let second = keep_local_block(&location, other).expect("seed");
+        assert_eq!(second.seed, first.seed);
+        assert_eq!(
+            load_preferences(&location)
+                .expect("preferences")
+                .local_block,
+            Some(other)
+        );
+        // Two directories get two seeds.
+        let elsewhere = directory("local-seed-other");
+        let third = keep_local_block(&StateLocation::directory(&elsewhere), block).expect("seed");
+        assert_ne!(third.seed, first.seed);
+        let _ = fs::remove_dir_all(&path);
+        let _ = fs::remove_dir_all(&elsewhere);
+    }
+
+    #[test]
+    fn a_damaged_preferences_file_is_not_written_over_for_the_seed() {
+        let path = directory("local-seed-damaged");
+        let location = StateLocation::directory(&path);
+        fs::write(path.join(NODE_CONFIG_FILE), b"{not json").expect("write");
+        let block: Ipv4Addr = "100.127.0.0".parse().expect("block");
+        let result = keep_local_block(&location, block).expect("seed");
+        assert!(result.not_kept.is_some());
+        assert_eq!(
+            fs::read(path.join(NODE_CONFIG_FILE)).expect("read"),
+            b"{not json"
+        );
+        let memory = keep_local_block(&StateLocation::Memory, block).expect("seed");
+        assert!(memory.not_kept.is_none());
+        assert_ne!(memory.seed, result.seed);
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_local_names_file_is_bounded_and_cleared_on_logout() {
+        let path = directory("local-names");
+        let location = StateLocation::directory(&path);
+        assert_eq!(load_local_names(&location).expect("load"), None);
+        save_local_names(&location, b"table").expect("save");
+        assert_eq!(
+            load_local_names(&location).expect("load").as_deref(),
+            Some(&b"table"[..])
+        );
+        fs::write(
+            path.join(LOCAL_NAMES_FILE),
+            vec![b'x'; MAX_LOCAL_NAMES_BYTES + 1],
+        )
+        .expect("write");
+        assert_eq!(
+            load_local_names(&location).expect_err("too large").code,
+            ErrorCode::StateCorrupt
+        );
+        assert!(save_local_names(&location, &vec![b'x'; MAX_LOCAL_NAMES_BYTES + 1]).is_err());
+        clear_registration(&location).expect("clear");
+        assert!(!path.join(LOCAL_NAMES_FILE).exists());
+        assert_eq!(
+            load_local_names(&StateLocation::Memory).expect("load"),
+            None
+        );
+        assert!(LocalNamesWriter::start(&StateLocation::Memory).is_none());
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn the_local_names_writer_leaves_the_latest_table_on_disk() {
+        let path = directory("local-names-writer");
+        let location = StateLocation::directory(&path);
+        let writer = LocalNamesWriter::start(&location).expect("a writer");
+        for round in 0..50 {
+            writer.save(format!("table {round}").into_bytes());
+        }
+        drop(writer);
+        assert_eq!(
+            load_local_names(&location).expect("load").as_deref(),
+            Some(&b"table 49"[..])
+        );
+        let _ = fs::remove_dir_all(&path);
     }
 }

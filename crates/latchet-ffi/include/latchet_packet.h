@@ -105,6 +105,11 @@ int32_t latchet_packet_detach(latchet_packet handle, char ** out_error);
  * is reached through the proxy. The routed targets come from the node's
  * current network map, so the host should call it again after the map changes.
  *
+ * While an interface is attached the block is the one it runs on: the call
+ * does not choose again and writes nothing, even when the device moved to a
+ * network whose addresses overlap the block. The block changes only when the
+ * host detaches and attaches again.
+ *
  * The string is owned by the caller and must be released with
  * latchet_string_free.
  *

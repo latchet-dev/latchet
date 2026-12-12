@@ -226,7 +226,12 @@ pub async fn start_system(
             }
         }
     }
-    let names = Arc::new(LocalNames::new(block, guard.seed(), address_v6.is_some()));
+    let names = Arc::new(LocalNames::new(
+        block,
+        guard.seed(),
+        &guard.state_location(),
+        address_v6.is_some(),
+    ));
     let responder = Arc::new(Mutex::new(Responder::for_block(
         block,
         DEFAULT_MAPPING_CAPACITY,

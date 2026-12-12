@@ -16,6 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use latchet_core::state::{LocalNamesWriter, StateLocation};
 use latchet_proto::netmap::Netmap;
 use latchet_tun::dns::{Domains, Records};
 use latchet_tun::{LocalBlock, PinnedNames};
@@ -158,21 +159,32 @@ pub fn hosts_entries(
     entries
 }
 
+/// The pinned table saved in `location` for this block and seed, or an empty
+/// one when there is none or it cannot be used.
+pub fn restore_pinned(location: &StateLocation, block: LocalBlock, seed: [u8; 16]) -> PinnedNames {
+    let saved = latchet_core::state::load_local_names(location).map_err(|error| error.message);
+    PinnedNames::restore(block, seed, saved)
+}
+
 /// The peer names of one bridge and where they point on this host.
 pub struct LocalNames {
     block: LocalBlock,
     pinned: Mutex<PinnedNames>,
     ip6: bool,
+    /// Saves the table after a change, when the node has a state directory.
+    writer: Option<LocalNamesWriter>,
 }
 
 impl LocalNames {
-    /// An empty table on `block` with the node's address seed. `ip6` says
-    /// whether the adapter carries IPv6, which decides the IPv6 hosts lines.
-    pub fn new(block: LocalBlock, seed: [u8; 16], ip6: bool) -> Self {
+    /// The table on `block` with the node's address seed, as it was saved in
+    /// `location`. `ip6` says whether the adapter carries IPv6, which decides
+    /// the IPv6 hosts lines.
+    pub fn new(block: LocalBlock, seed: [u8; 16], location: &StateLocation, ip6: bool) -> Self {
         Self {
             block,
-            pinned: Mutex::new(PinnedNames::new(block, seed)),
+            pinned: Mutex::new(restore_pinned(location, block, seed)),
             ip6,
+            writer: LocalNamesWriter::start(location),
         }
     }
 
@@ -195,6 +207,11 @@ impl LocalNames {
         let mut pinned = self.pinned();
         let names = peer_names(map);
         pinned.sync(names.iter().map(String::as_str));
+        if let Some(writer) = &self.writer {
+            if let Some(bytes) = pinned.take_unsaved() {
+                writer.save(bytes);
+            }
+        }
         let records = Records::from_block(map, self.block, &pinned);
         let set = NameSet {
             block: Some(self.block),
@@ -394,7 +411,7 @@ mod tests {
     }
 
     fn names_for(map: &Netmap) -> LocalNames {
-        let names = LocalNames::new(block(), [7; 16], true);
+        let names = LocalNames::new(block(), [7; 16], &StateLocation::Memory, true);
         names.apply(map);
         names
     }
@@ -523,7 +540,7 @@ mod tests {
             block().dns(),
         )));
         let mut map = map();
-        let names = LocalNames::new(block(), [3; 16], false);
+        let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
         let (_, first) = names.apply(&map);
         lock_files(&files).write(&first).expect("first write");
         let sync = NameSync::start(Arc::clone(&files), first);
@@ -563,6 +580,54 @@ mod tests {
         lock_files(&files).close().expect("close");
         let after = std::fs::read_to_string(&hosts_path).expect("hosts");
         assert_eq!(after, "127.0.0.1 localhost\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The table a bridge built is saved in the state directory and is what
+    /// the next bridge starts from; a damaged file only costs the old
+    /// addresses.
+    #[test]
+    fn the_pinned_table_survives_a_new_bridge_and_a_damaged_file_is_dropped() {
+        let dir = temp_dir();
+        let location = StateLocation::directory(&dir);
+        let map = map();
+        let first = LocalNames::new(block(), [5; 16], &location, false);
+        first.apply(&map);
+        let before: Vec<(String, Ipv4Addr)> = first
+            .pinned()
+            .iter()
+            .map(|(name, address)| (name.to_owned(), address))
+            .collect();
+        assert!(!before.is_empty());
+        let saved = first.pinned().encode();
+        drop(first);
+        assert_eq!(
+            std::fs::read(dir.join(latchet_core::state::LOCAL_NAMES_FILE)).expect("saved"),
+            saved
+        );
+        let restored = restore_pinned(&location, block(), [5; 16]);
+        assert_eq!(restored.encode(), saved);
+        let second = LocalNames::new(block(), [5; 16], &location, false);
+        second.apply(&map);
+        for (name, address) in &before {
+            assert_eq!(second.address_of(name), Some(*address), "{name}");
+        }
+        // Another seed does not use the saved table.
+        assert!(restore_pinned(&location, block(), [6; 16]).is_empty());
+        drop(second);
+
+        std::fs::write(
+            dir.join(latchet_core::state::LOCAL_NAMES_FILE),
+            b"latchet local-names 1\nblock 1.2.3.4\n\xff",
+        )
+        .expect("damage");
+        assert!(restore_pinned(&location, block(), [5; 16]).is_empty());
+        let third = LocalNames::new(block(), [5; 16], &location, false);
+        third.apply(&map);
+        drop(third);
+        let rewritten =
+            std::fs::read(dir.join(latchet_core::state::LOCAL_NAMES_FILE)).expect("saved");
+        assert!(PinnedNames::decode(block(), [5; 16], &rewritten).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
