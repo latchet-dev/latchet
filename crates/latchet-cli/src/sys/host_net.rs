@@ -10,6 +10,7 @@
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::Path;
+use std::time::Duration;
 
 use latchet_proto::ip::Ipv4Cidr;
 
@@ -63,7 +64,32 @@ pub fn gather(
     if let Some(host) = control_host {
         facts.control = resolve_ipv4(host);
     }
+    facts.fake_ip = fake_ip_probe();
     Ok(facts)
+}
+
+/// How long the fake-ip probe waits for the system resolver. A resolver that
+/// does not answer in time is no fake-ip server as far as the block choice
+/// goes, and the start does not wait for it.
+const FAKE_IP_PROBE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Looks the public probe name up through the system resolver and returns the
+/// answer that can only be a fake-ip address, if there is one.
+///
+/// The lookup runs on its own thread so the wait is bounded; a lookup that
+/// outlasts it finishes in the background and is dropped.
+fn fake_ip_probe() -> Option<Ipv4Addr> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(String::from("fake-ip-probe"))
+        .spawn(move || {
+            // The trailing dot keeps the search domains out of the lookup.
+            let name = format!("{}.", latchet_proto::naming::FAKE_IP_PROBE_NAME);
+            let _ = sender.send(resolve_ipv4(&name));
+        })
+        .ok()?;
+    let answers = receiver.recv_timeout(FAKE_IP_PROBE_WAIT).ok()?;
+    latchet_tun::block::fake_ip_answer(&answers)
 }
 
 /// Finds Tailscale's footprint on this Linux host: its interface, or the

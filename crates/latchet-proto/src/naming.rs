@@ -41,6 +41,12 @@ pub const LOCAL_BLOCK_CANDIDATES: [&str; 4] = [
     "10.213.0.0/16",
 ];
 
+/// The public name TUN mode looks up through the system resolver to find a DNS
+/// server that answers with fake-ip addresses: a router running a proxy tool
+/// in that mode hands out addresses in `198.18.0.0/15` for every public name
+/// and routes them itself, so a block there would take the host's traffic.
+pub const FAKE_IP_PROBE_NAME: &str = "example.com";
+
 /// Host part of the TUN adapter's own address inside the chosen local block.
 pub const LOCAL_BLOCK_SELF_HOST: [u8; 2] = [1, 1];
 
