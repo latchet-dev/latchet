@@ -380,8 +380,8 @@ export declare class Node {
   /**
    * Opens a UDP association to a port another node published.
    *
-   * The target may be a node name, a name with the network suffix, a NodeId or
-   * an overlay address. Datagrams are unreliable and unordered.
+   * The target may be a node name, a name with the network suffix or a
+   * NodeId. Datagrams are unreliable and unordered.
    */
   dialUdp(target: string, port: number): Promise<UdpSocket>
   /**
@@ -409,7 +409,7 @@ export declare class Node {
    * Opens an encrypted connection to a service another node published.
    *
    * The target may be a node name ("db"), a name with the network suffix
-   * ("db.latchet.internal"), a NodeId or an overlay address.
+   * ("db.latchet.internal") or a NodeId.
    */
   dial(target: string, port: number): Promise<PeerStream>
   /**
