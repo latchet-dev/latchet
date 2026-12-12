@@ -413,22 +413,47 @@ impl NameFiles {
         self.writes += 1;
         let mut changed = self.write_hosts(&set.hosts);
         let mut result = Ok(());
+        let mut unused = None;
         if let Some(resolver) = &self.resolver {
             match resolver.write(self.dns, &set.domains) {
                 Ok(did) => {
                     changed |= did;
                     self.resolver_failure = None;
+                    unused = resolver
+                        .left_to_others(&set.domains)
+                        .map(|place| format!("{place} keeps the network's domain"));
                 }
                 Err(error) => {
+                    unused = Some(format!("the update failed ({})", plain_reason(&error)));
                     self.resolver_failure = Some(plain_reason(&error));
                     result = Err(error);
                 }
             }
         }
+        self.publish_dns_unused(unused);
         if changed {
             crate::sys::resolver::flush_dns_cache();
         }
         result
+    }
+
+    /// Tells status and doctor whether the answerer is really connected and,
+    /// when it is not, what names the peers instead.
+    fn publish_dns_unused(&self, reason: Option<String>) {
+        let text = reason.map(|reason| match &self.hosts_failure {
+            None if self.hosts.is_some() => {
+                format!("{reason}; the hosts file names the peers")
+            }
+            Some(failure) => {
+                format!("{reason}, and the hosts file cannot be written either ({failure})")
+            }
+            None => format!("{reason}, and no hosts file is written"),
+        });
+        if let Some(checks) = &self.checks {
+            if let Ok(mut checks) = checks.lock() {
+                checks.dns_unused = text;
+            }
+        }
     }
 
     /// Writes the hosts block alone and reports whether the file changed.
@@ -1345,6 +1370,46 @@ mod tests {
                 stderr: String::new(),
             })
         }
+    }
+
+    /// A resolver file of another program for the network's domain keeps the
+    /// answerer out; status says so instead of calling it connected.
+    #[test]
+    fn a_domain_kept_by_another_resolver_file_is_reported_as_not_connected() {
+        let dir = temp_dir();
+        let hosts_path = dir.join("hosts");
+        std::fs::write(&hosts_path, "").expect("hosts");
+        let resolvers = dir.join("resolver");
+        std::fs::create_dir_all(&resolvers).expect("resolver dir");
+        let map = map();
+        let names = LocalNames::new(block(), [3; 16], &StateLocation::Memory, false);
+        let (_, set) = names.apply(&map);
+        let domain = set.domains.search[0].clone();
+        let foreign = resolvers.join(&domain);
+        std::fs::write(&foreign, "nameserver 10.0.0.53\n").expect("foreign file");
+        let resolver = Resolver::Directory(crate::sys::resolver::ResolverDir::new(&resolvers));
+        let checks: SharedChecks = Arc::new(Mutex::new(Default::default()));
+        let files = Mutex::new(NameFiles::new(
+            Some(HostsBlock::new(&hosts_path)),
+            Some(resolver),
+            block().dns(),
+        ));
+        lock_files(&files).set_checks(Arc::clone(&checks));
+        lock_files(&files).write(&set).expect("write");
+        let unused = checks
+            .lock()
+            .expect("checks")
+            .dns_unused
+            .clone()
+            .expect("not connected");
+        assert!(unused.contains(&foreign.display().to_string()), "{unused}");
+        assert!(unused.contains("hosts file names the peers"), "{unused}");
+        // Once the other file is gone the answerer is connected again.
+        std::fs::remove_file(&foreign).expect("remove");
+        let (_, set) = names.apply(&map);
+        lock_files(&files).write(&set).expect("write");
+        assert_eq!(checks.lock().expect("checks").dns_unused, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Asking the resolver for conflicts can run a slow command; the cleanup
