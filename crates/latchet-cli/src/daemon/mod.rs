@@ -469,11 +469,16 @@ async fn run_session(
         .local_proxy
         .or(initial_desired.local_proxy)
         .or(saved.local_proxy);
+    let local_addr = if options.tun {
+        access::fixed_proxy_address(local_addr)
+    } else {
+        local_addr
+    };
     let local_v4 = match local_addr {
         Some(std::net::SocketAddr::V4(addr)) => Some(addr),
         _ => None,
     };
-    let dns_shared_with_tun = options.tun && options.dns && !options.tun_userspace;
+    let dns_shared_with_tun = options.tun && options.dns;
     let bus = Arc::new(EventBus::default());
     // TUN mode needs nothing from the node but its names: every address it
     // hands out comes from the local block. When it cannot run, the daemon
