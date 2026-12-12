@@ -245,7 +245,7 @@ pub fn version_mismatch(peer: &str, theirs: Option<u32>) -> ErrorObject {
         ),
     )
     .with_hint(
-        "Restart the daemon with the installed binary: run latchet down, then latchet up (or restart the service).",
+        "Restart the daemon so it runs the installed release: restart its service (for example systemctl restart latchet), or end the old latchet process and start it again with latchet up. Running the installer again does this too.",
     )
 }
 
@@ -527,7 +527,14 @@ mod tests {
             "{}",
             error.message
         );
-        assert!(error.hint.contains("latchet down"), "{}", error.hint);
+        // The newer command cannot stop an older daemon, so the hint must not
+        // send the user to `latchet down`.
+        assert!(
+            error.hint.contains("systemctl restart latchet"),
+            "{}",
+            error.hint
+        );
+        assert!(!error.hint.contains("latchet down"), "{}", error.hint);
     }
 
     /// A daemon from before the version was stated answers without one.
