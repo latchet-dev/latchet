@@ -33,6 +33,13 @@ quoted() {
         *) printf '%s' "$1" ;;
     esac
 }
+# A value inside a double-quoted systemd word: backslash and quote are escaped,
+# and so are the specifier and variable characters systemd expands.
+unit_word() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/$$/g'; }
+# A value inside a double-quoted shell word.
+shell_word() { printf '%s' "$1" | sed -e 's/[\\"$`]/\\&/g'; }
+# A value inside an XML text node.
+xml_text() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 # A command or a link on its own line; the paragraph that follows adds the blank line after it.
 indented() { printf '\n    %s\n' "$1"; }
 
@@ -170,6 +177,10 @@ if [ "$user_mode" = false ] && [ "$root" = false ]; then
 fi
 
 if [ "$user_mode" = true ]; then
+    case "${HOME:-}" in
+        ''|*'
+'*) fail 'HOME is not set to a usable directory. Set it and run the installer again.' ;;
+    esac
     bin_dir=$HOME/.local/bin
     state_dir=$HOME/.latchet
 else
@@ -241,6 +252,16 @@ if [ -z "$base" ]; then
     base=$default_base
 fi
 base=${base%/}
+# The installer is verified against a signature fetched from the same address,
+# but a scheme curl would treat as a local file, an option or another protocol
+# has no reason to be here.
+case "$base" in
+    https://?*|http://?*) ;;
+    *) fail 'LATCHET_DOWNLOAD_BASE must be an http:// or https:// address.' ;;
+esac
+case "$base" in
+    *[[:space:]]*|*\"*|*\'*|*\\*|*\`*|*\$*) fail 'LATCHET_DOWNLOAD_BASE contains characters that cannot be part of an address.' ;;
+esac
 download_base=$base
 if [ -n "$version" ]; then
     download_base="$base/$version"
@@ -531,7 +552,7 @@ case "$mode" in
             write_bootstrap
             # A node an older installer left running in the background would
             # hold the state directory; stop it without logging out.
-            if ! systemctl --user is-active --quiet latchet.service && "$binary" --state-dir "$state_dir" status >/dev/null 2>&1; then
+            if ! systemctl --user is-active --quiet latchet.service; then
                 "$binary" --state-dir "$state_dir" down >/dev/null 2>&1 || true
             fi
             systemctl --user enable latchet.service >/dev/null 2>&1
@@ -553,15 +574,15 @@ case "$mode" in
             printf '    <key>KeepAlive</key>\n    <dict>\n        <key>SuccessfulExit</key>\n        <false/>\n    </dict>\n'
             printf '    <key>ExitTimeout</key>\n    <integer>30</integer>\n'
             printf '    <key>ThrottleInterval</key>\n    <integer>60</integer>\n'
-            printf '    <key>StandardOutPath</key>\n    <string>%s/latchet.log</string>\n' "$state_dir"
-            printf '    <key>StandardErrorPath</key>\n    <string>%s/latchet.log</string>\n' "$state_dir"
+            printf '    <key>StandardOutPath</key>\n    <string>%s/latchet.log</string>\n' "$(xml_text "$state_dir")"
+            printf '    <key>StandardErrorPath</key>\n    <string>%s/latchet.log</string>\n' "$(xml_text "$state_dir")"
             printf '</dict>\n</plist>\n'
         } > "$work/latchet-agent.plist"
         install -d -m 0700 "$state_dir"
         install -m 0644 "$work/latchet-agent.plist" "$agent_plist"
         if [ "$configured" = true ]; then
             write_bootstrap
-            if ! launchctl print "gui/$uid/$agent_label" >/dev/null 2>&1 && "$binary" --state-dir "$state_dir" status >/dev/null 2>&1; then
+            if ! launchctl print "gui/$uid/$agent_label" >/dev/null 2>&1; then
                 "$binary" --state-dir "$state_dir" down >/dev/null 2>&1 || true
             fi
             launchctl bootout "gui/$uid/$agent_label" 2>/dev/null || true
