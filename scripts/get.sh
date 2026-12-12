@@ -488,11 +488,10 @@ case "$mode" in
             printf 'DeviceAllow=\n'
             if [ "$tun" = true ]; then
                 printf 'DeviceAllow=/dev/net/tun rw\n'
-                # Without systemd-resolved the daemon keeps node names in a
-                # marked block of /etc/hosts, which the sandbox would refuse.
-                if [ "$(systemctl show -p LoadState --value systemd-resolved.service 2>/dev/null || true)" != loaded ]; then
-                    printf 'ReadWritePaths=/etc\n'
-                fi
+                # The daemon keeps node names in a marked block of /etc/hosts,
+                # whether or not systemd-resolved runs. Only that file is
+                # opened, and the daemon rewrites it in place.
+                printf 'ReadWritePaths=-/etc/hosts\n'
             fi
         } | as_root tee /etc/systemd/system/latchet.service.d/installer.conf >/dev/null
         as_root systemctl daemon-reload
@@ -565,6 +564,10 @@ case "$mode" in
             # bootstrap in that window fails; wait for it, then retry a few times.
             waited=0
             while [ "$waited" -lt 30 ] && launchctl print "gui/$uid/$agent_label" >/dev/null 2>&1; do
+            # The unit's own list names the hosts file for TUN; only what this
+            # install turns on stays writable.
+            printf 'ReadWritePaths=\n'
+            printf 'ReadWritePaths=/var/lib/latchet\n'
                 sleep 1
                 waited=$((waited + 1))
             done
