@@ -23,7 +23,7 @@ use crate::limits::{
     MAX_NETMAP_PEERS, MAX_NETMAP_REASSEMBLY, MAX_NETMAP_RELAYS, MAX_SERVICES_PER_NODE,
     MAX_TAGS_PER_NODE, MAX_TICKET_PAYLOAD,
 };
-use crate::names::{node_ip6, validate_names, NameEntry, NameError};
+use crate::names::{node_ip6, parse_suffix, validate_names, NameEntry, NameError};
 use crate::policy::{AllowList, PortSpec, Proto};
 use crate::relay::{relay_wire_id, RelayWireId};
 use crate::routes::{validate_route_list, RouteError, RouteIn, RouteOut};
@@ -917,7 +917,10 @@ impl Netmap {
         if self.version == 0 || self.version > MAX_NETMAP_VERSION {
             return Err(NetmapError::VersionOutOfRange);
         }
-        if self.network.suffix.is_empty() || self.network.suffix.len() > MAX_NETWORK_SUFFIX_LEN {
+        if self.network.suffix.is_empty()
+            || self.network.suffix.len() > MAX_NETWORK_SUFFIX_LEN
+            || parse_suffix(&self.network.suffix).is_err()
+        {
             return Err(NetmapError::NetworkSuffix);
         }
         validate_tags(&self.self_node.tags)?;
@@ -1285,7 +1288,7 @@ pub enum NetmapError {
     #[error("netmap version must be between 1 and 2^53-1")]
     VersionOutOfRange,
     /// The network suffix is empty or too long.
-    #[error("network suffix must be 1..253 characters")]
+    #[error("network suffix must be a valid domain suffix of 1..253 characters")]
     NetworkSuffix,
     /// Too many peers.
     #[error("netmap has 1000 peers or more")]
@@ -1448,6 +1451,29 @@ mod tests {
 
     fn ip6_of(node: &NodeId) -> Ipv6Addr {
         node_ip6(&NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap(), node)
+    }
+
+    #[test]
+    fn a_suffix_that_is_not_a_plain_domain_is_rejected() {
+        for bad in [
+            "a\nb.example",
+            "evil\".example.com",
+            "a b.example.com",
+            "x.example.com,DIRECT",
+            "*.example.com",
+            "com",
+            "..",
+        ] {
+            let mut map = sample_map();
+            map.network.suffix = bad.to_owned();
+            assert!(
+                matches!(map.validate(), Err(NetmapError::NetworkSuffix)),
+                "{bad:?}"
+            );
+        }
+        let mut map = sample_map();
+        map.network.suffix = "acme-1".to_owned();
+        assert!(map.validate().is_ok());
     }
 
     fn sample_map() -> Netmap {

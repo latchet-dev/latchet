@@ -801,6 +801,13 @@ impl RewriteTerminator {
                 .copied()
             {
                 if let Some(flow) = self.tcp.get_mut(&key) {
+                    // Only the kernel listener of this flow may speak for it;
+                    // another local process sending from the same address
+                    // must not inject data into the stream.
+                    if tcp.source_port != flow.listener_port {
+                        self.dropped = self.dropped.saturating_add(1);
+                        return;
+                    }
                     flow.last_active_ms = now_ms;
                     if let Some(rewritten) =
                         rewrite_tcp(&header, &tcp, flow.remote, flow.app, tcp.payload(payload))
@@ -936,14 +943,15 @@ impl RewriteTerminator {
                 Ok(listener) => listener,
                 Err(error) => {
                     debug!(%error, "the rewrite listener could not be registered");
-                    try_send_message(
+                    send_control(
                         &message_tx,
                         &dropped_messages,
                         Message::TcpDone {
                             app: src,
                             remote: dst,
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -962,18 +970,19 @@ impl RewriteTerminator {
                 Ok(Err(error)) => {
                     debug!(%error, "the rewrite flow could not reach its peer");
                     if dial_should_stay_silent(&error) {
-                        try_send_message(
+                        send_control(
                             &message_tx,
                             &dropped_messages,
                             Message::TcpDrop {
                                 app: src,
                                 remote: dst,
                             },
-                        );
+                        )
+                        .await;
                         return;
                     }
                     if let Some(reset) = reset {
-                        try_send_message(
+                        send_control(
                             &message_tx,
                             &dropped_messages,
                             Message::TcpReject {
@@ -981,16 +990,18 @@ impl RewriteTerminator {
                                 remote: dst,
                                 reset,
                             },
-                        );
+                        )
+                        .await;
                     } else {
-                        try_send_message(
+                        send_control(
                             &message_tx,
                             &dropped_messages,
                             Message::TcpDrop {
                                 app: src,
                                 remote: dst,
                             },
-                        );
+                        )
+                        .await;
                     }
                     return;
                 }
@@ -998,18 +1009,19 @@ impl RewriteTerminator {
                     // The session dial timed out. Staying silent makes the
                     // application's connect time out instead of pretending the
                     // peer refused it.
-                    try_send_message(
+                    send_control(
                         &message_tx,
                         &dropped_messages,
                         Message::TcpDrop {
                             app: src,
                             remote: dst,
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
-            if !try_send_message(
+            if !send_control(
                 &message_tx,
                 &dropped_messages,
                 Message::TcpSyn {
@@ -1017,7 +1029,9 @@ impl RewriteTerminator {
                     remote: dst,
                     syn,
                 },
-            ) {
+            )
+            .await
+            {
                 return;
             }
             // The listener is reachable by any local process, and by any host
@@ -1038,14 +1052,15 @@ impl RewriteTerminator {
                 }
             };
             let Ok((mut kernel, _)) = accepted else {
-                try_send_message(
+                send_control(
                     &message_tx,
                     &dropped_messages,
                     Message::TcpDone {
                         app: src,
                         remote: dst,
                     },
-                );
+                )
+                .await;
                 return;
             };
             // Either the copy finishes or the engine aborts the flow; in both
@@ -1055,14 +1070,15 @@ impl RewriteTerminator {
                 _ = tokio::io::copy_bidirectional(&mut kernel, &mut stream) => {}
                 _ = abort_rx.recv() => {}
             }
-            try_send_message(
+            send_control(
                 &message_tx,
                 &dropped_messages,
                 Message::TcpDone {
                     app: src,
                     remote: dst,
                 },
-            );
+            )
+            .await;
         });
         self.tcp.insert(
             (src, dst),
@@ -1136,14 +1152,15 @@ impl RewriteTerminator {
             let mut association = match association {
                 Ok(association) => association,
                 Err(_) => {
-                    try_send_message(
+                    send_control(
                         &message_tx,
                         &dropped_messages,
                         Message::UdpDone {
                             app: src,
                             remote: dst,
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -1174,14 +1191,15 @@ impl RewriteTerminator {
                     },
                 }
             }
-            try_send_message(
+            send_control(
                 &message_tx,
                 &dropped_messages,
                 Message::UdpDone {
                     app: src,
                     remote: dst,
                 },
-            );
+            )
+            .await;
         });
         if to_network.try_send(datagram).is_ok() {
             self.udp.insert(
@@ -1515,6 +1533,13 @@ impl RewriteTerminator {
                 .copied()
             {
                 if let Some(flow) = self.tcp.get_mut(&key) {
+                    // Only the kernel listener of this flow may speak for it;
+                    // another local process sending from the same address
+                    // must not inject data into the stream.
+                    if tcp.source_port != flow.listener_port {
+                        self.dropped = self.dropped.saturating_add(1);
+                        return;
+                    }
                     flow.last_active_ms = now_ms;
                     if let Some(rewritten) =
                         rewrite_tcp_v6(&header, &tcp, flow.remote, flow.app, tcp.payload(payload))
@@ -1648,14 +1673,14 @@ impl RewriteTerminator {
                 Ok(listener) => listener,
                 Err(error) => {
                     debug!(%error, "the IPv6 rewrite listener could not be registered");
-                    try_send_message(
+                    send_control(
                         &message_tx,
                         &dropped_messages,
                         Message::TcpDone {
                             app: src,
                             remote: dst,
                         },
-                    );
+                    ).await;
                     return;
                 }
             };
@@ -1671,18 +1696,18 @@ impl RewriteTerminator {
                 Ok(Err(error)) => {
                     debug!(%error, "the IPv6 rewrite flow could not reach its peer");
                     if dial_should_stay_silent(&error) {
-                        try_send_message(
+                        send_control(
                             &message_tx,
                             &dropped_messages,
                             Message::TcpDrop {
                                 app: src,
                                 remote: dst,
                             },
-                        );
+                        ).await;
                         return;
                     }
                     if let Some(reset) = reset {
-                        try_send_message(
+                        send_control(
                             &message_tx,
                             &dropped_messages,
                             Message::TcpReject {
@@ -1690,32 +1715,32 @@ impl RewriteTerminator {
                                 remote: dst,
                                 reset,
                             },
-                        );
+                        ).await;
                     } else {
-                        try_send_message(
+                        send_control(
                             &message_tx,
                             &dropped_messages,
                             Message::TcpDrop {
                                 app: src,
                                 remote: dst,
                             },
-                        );
+                        ).await;
                     }
                     return;
                 }
                 Err(_) => {
-                    try_send_message(
+                    send_control(
                         &message_tx,
                         &dropped_messages,
                         Message::TcpDrop {
                             app: src,
                             remote: dst,
                         },
-                    );
+                    ).await;
                     return;
                 }
             };
-            if !try_send_message(
+            if !send_control(
                 &message_tx,
                 &dropped_messages,
                 Message::TcpSyn {
@@ -1723,7 +1748,7 @@ impl RewriteTerminator {
                     remote: dst,
                     syn,
                 },
-            ) {
+            ).await {
                 return;
             }
             let accepted = loop {
@@ -1739,28 +1764,28 @@ impl RewriteTerminator {
                 }
             };
             let Ok((mut kernel, _)) = accepted else {
-                try_send_message(
+                send_control(
                     &message_tx,
                     &dropped_messages,
                     Message::TcpDone {
                         app: src,
                         remote: dst,
                     },
-                );
+                ).await;
                 return;
             };
             tokio::select! {
                 _ = tokio::io::copy_bidirectional(&mut kernel, &mut stream) => {}
                 _ = abort_rx.recv() => {}
             }
-            try_send_message(
+            send_control(
                 &message_tx,
                 &dropped_messages,
                 Message::TcpDone {
                     app: src,
                     remote: dst,
                 },
-            );
+            ).await;
         });
         self.tcp.insert(
             (src, dst),
@@ -1829,14 +1854,15 @@ impl RewriteTerminator {
             let mut association = match association {
                 Ok(association) => association,
                 Err(_) => {
-                    try_send_message(
+                    send_control(
                         &message_tx,
                         &dropped_messages,
                         Message::UdpDone {
                             app: src,
                             remote: dst,
                         },
-                    );
+                    )
+                    .await;
                     return;
                 }
             };
@@ -1867,14 +1893,15 @@ impl RewriteTerminator {
                     },
                 }
             }
-            try_send_message(
+            send_control(
                 &message_tx,
                 &dropped_messages,
                 Message::UdpDone {
                     app: src,
                     remote: dst,
                 },
-            );
+            )
+            .await;
         });
         if to_network.try_send(datagram).is_ok() {
             self.udp.insert(
@@ -2331,6 +2358,24 @@ pub fn dial_should_stay_silent(error: &io::Error) -> bool {
 /// Queues one message from a flow task, counting a message that does not fit.
 fn try_send_message(sender: &mpsc::Sender<Message>, dropped: &AtomicU64, message: Message) -> bool {
     if sender.try_send(message).is_ok() {
+        true
+    } else {
+        dropped.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
+/// Queues a message that ends or settles a flow, waiting for room.
+///
+/// Losing one of these would leave the flow in the engine's tables until the
+/// idle timeout, so they wait for the engine to make room; only a datagram
+/// reply may be dropped. False means the engine is gone.
+async fn send_control(
+    sender: &mpsc::Sender<Message>,
+    dropped: &AtomicU64,
+    message: Message,
+) -> bool {
+    if sender.send(message).await.is_ok() {
         true
     } else {
         dropped.fetch_add(1, Ordering::Relaxed);
@@ -3263,6 +3308,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_flow_end_is_not_lost_when_the_message_queue_is_full() {
+        #[derive(Default)]
+        struct NoUdpHost;
+        impl RewriteHost for NoUdpHost {
+            fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+                Some(RewriteTarget::Address(address))
+            }
+            fn dial_tcp(
+                &self,
+                _target: RewriteTarget,
+                _port: u16,
+            ) -> PeerFuture<Box<dyn PeerStream>> {
+                Box::pin(std::future::pending())
+            }
+            fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+                Box::pin(async { Err(io::Error::other("no UDP in this test")) })
+            }
+        }
+
+        let mut engine = RewriteTerminator::new(
+            RewriteConfig::new(NIC),
+            Arc::new(NoUdpHost) as Arc<dyn RewriteHost>,
+            tokio::runtime::Handle::current(),
+        )
+        .expect("rewrite config");
+        engine.ingest(&ipv4_udp(app(), remote(), b"x"), 1_000);
+        // The flow task has not run yet; fill the queue it will report to.
+        for _ in 0..MESSAGE_QUEUE {
+            assert!(engine.push_message(Message::UdpReply {
+                app: SocketAddr::from((Ipv4Addr::new(100, 64, 9, 9), 1)),
+                remote: remote(),
+                payload: vec![0u8; 8],
+            }));
+        }
+        assert_eq!(engine.udp.len(), 1);
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            engine.poll(1_000, &mut |_| {});
+            if engine.udp.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            engine.udp.is_empty(),
+            "the end of the flow must reach the engine once there is room"
+        );
+    }
+
+    #[tokio::test]
     async fn flows_that_share_a_source_port_on_different_addresses_stay_distinct() {
         let host = Arc::new(MockHost::default());
         let mut engine = default_engine(Arc::clone(&host));
@@ -3310,6 +3404,43 @@ mod tests {
         assert_eq!(relayed.len(), 1);
         let (header, _) = parse(&relayed[0]);
         assert_eq!(header.destination, other);
+    }
+
+    #[tokio::test]
+    async fn only_the_flows_kernel_listener_can_speak_for_it() {
+        let host = Arc::new(MockHost::default());
+        let mut engine = default_engine(Arc::clone(&host));
+        engine.ingest(&ipv4_tcp(app(), remote(), TCP_SYN, 1000, 0, &[]), 1_000);
+        let mut packets = Vec::new();
+        for _ in 0..100 {
+            packets = collect(&mut engine, 1_000);
+            if !packets.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(packets.len(), 1);
+        let (syn_header, syn_segment) = parse(&packets[0]);
+        let listener = TcpHeader::parse(&syn_segment)
+            .expect("TCP")
+            .destination_port;
+        let forged_from = |port: u16| {
+            ipv4_tcp(
+                SocketAddr::from((NIC, port)),
+                SocketAddr::from((syn_header.source, APP_PORT)),
+                TCP_ACK,
+                5000,
+                1001,
+                b"forged",
+            )
+        };
+        engine.ingest(&forged_from(listener.wrapping_add(1)), 1_001);
+        assert!(
+            collect(&mut engine, 1_001).is_empty(),
+            "another local port must not inject into the flow"
+        );
+        engine.ingest(&forged_from(listener), 1_002);
+        assert_eq!(collect(&mut engine, 1_002).len(), 1);
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 # does not turn TUN mode off.
 #
 # node_a looks like a machine with systemd-resolved (its runtime directory
-# exists), but the `resolvectl` the daemon finds first fails, as it does when
+# exists), but the `resolvectl` in the system directory fails, as it does when
 # the policy forbids the change or the resolver service is stopped. node_b
 # publishes an identity page (TCP 8000). node_a starts `latchet up --tun --dns`.
 #
@@ -28,7 +28,7 @@ FAKEBIN=/tmp/trf-bin
 cleanup() {
     tl_down node_a "$STATE_A"
     tl_down node_b "$STATE_B"
-    lab_compose exec -T node_a sh -c "rm -rf $FAKEBIN; [ -e /tmp/trf-made-run ] && rmdir /run/systemd/resolve; rm -f /tmp/trf-made-run; true" >/dev/null 2>&1 || true
+    lab_compose exec -T node_a sh -c "rm -rf $FAKEBIN; if [ -e /usr/bin/resolvectl.lab-real ]; then mv -f /usr/bin/resolvectl.lab-real /usr/bin/resolvectl; fi; [ -e /tmp/trf-made-run ] && rmdir /run/systemd/resolve; rm -f /tmp/trf-made-run; true" >/dev/null 2>&1 || true
     lab_stop_helpers node_b
 }
 trap 'cleanup; tl_finish' EXIT
@@ -50,6 +50,8 @@ lab_compose exec -T node_a sh -c "
     mkdir -p $FAKEBIN
     printf '#!/bin/sh\necho \"Failed to set DNS configuration: Access denied\" >&2\nexit 1\n' > $FAKEBIN/resolvectl
     chmod +x $FAKEBIN/resolvectl
+    [ -e /usr/bin/resolvectl.lab-real ] || mv /usr/bin/resolvectl /usr/bin/resolvectl.lab-real
+    cp $FAKEBIN/resolvectl /usr/bin/resolvectl
     [ -d /run/systemd/resolve ] || { mkdir -p /run/systemd/resolve && touch /tmp/trf-made-run; }" >/dev/null 2>&1
 
 # shellcheck disable=SC2034 # read by tl_up in tun-lib.sh

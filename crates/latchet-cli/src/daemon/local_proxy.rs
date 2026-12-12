@@ -92,8 +92,9 @@ impl PrivateNames {
     /// Reads the names from a network map.
     pub fn from_netmap(map: &Netmap) -> Self {
         let mut names = Self::default();
-        let suffix = map.network.suffix.to_ascii_lowercase();
-        if !suffix.is_empty() {
+        // The text goes into rule files of other programs, so a suffix that is
+        // not a plain domain is left out even if a map got past validation.
+        if let Ok(suffix) = latchet_proto::names::parse_suffix(&map.network.suffix) {
             names.suffixes.push(suffix);
         }
         names

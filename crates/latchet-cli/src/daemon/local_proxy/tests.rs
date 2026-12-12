@@ -125,6 +125,18 @@ fn private_names_are_private() {
 }
 
 #[test]
+fn a_suffix_that_is_not_a_domain_never_reaches_the_rule_files() {
+    let mut forged = map();
+    forged.network.suffix = String::from("x.example\n  - DOMAIN-SUFFIX,evil.test,DIRECT");
+    let names = PrivateNames::from_netmap(&forged);
+    assert!(names.suffixes.is_empty(), "{:?}", names.suffixes);
+    for path in ["/latchet/rules/clash.yaml", "/latchet/dns/surge.conf"] {
+        let text = render(path, &names, local()).expect("known path");
+        assert!(!text.contains("evil.test"), "{path}");
+    }
+}
+
+#[test]
 fn routed_addresses_are_private() {
     let map = map();
     for host in ["10.8.1.2", "192.0.2.7"] {

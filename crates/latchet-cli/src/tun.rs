@@ -294,7 +294,7 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
-        let output = std::process::Command::new(program).args(args).output()?;
+        let output = crate::sys::tool::command(program).args(args).output()?;
         Ok(CommandOutput {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -319,7 +319,7 @@ impl CommandRunner for SystemRunner {
         env: &[(&str, String)],
     ) -> io::Result<CommandOutput> {
         use std::io::Write as _;
-        let mut child = std::process::Command::new(program)
+        let mut child = crate::sys::tool::command(program)
             .args(args)
             .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(std::process::Stdio::piped())
@@ -1000,23 +1000,64 @@ fn render(current: &str, block: Option<&str>, instance: &str) -> String {
 /// Drops this instance's block and the untagged one of an older version; the
 /// blocks of other instances stay.
 fn strip_managed(current: &str, instance: &str) -> String {
-    let marks = block_marks(instance, HOSTS_BEGIN_TEXT, HOSTS_END_TEXT);
-    let mut kept = String::with_capacity(current.len());
-    let mut inside: Option<&str> = None;
-    for line in current.lines() {
+    strip_blocks(
+        current,
+        &block_marks(instance, HOSTS_BEGIN_TEXT, HOSTS_END_TEXT),
+        usize::MAX,
+        |_, line| {
+            let mut words = line.split_whitespace();
+            let address = words.next().and_then(|word| word.parse::<IpAddr>().ok());
+            address.is_some() && words.next().is_some()
+        },
+    )
+}
+
+/// Removes the blocks that start with one of the begin lines and end with the
+/// matching end line.
+///
+/// A begin line whose end line is gone (edited by hand, or cut short by a
+/// crash) must not swallow everything after it, which would include the
+/// user's own lines and the blocks of other instances. Then the begin line
+/// goes together with the lines right after it that look like the entries this
+/// program writes (`is_entry` is given each one's position, at most `max_entries` of them), and nothing
+/// else.
+fn strip_blocks(
+    text: &str,
+    marks: &[(String, String)],
+    max_entries: usize,
+    is_entry: impl Fn(usize, &str) -> bool,
+) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
         let trimmed = line.trim();
-        if let Some(end) = inside {
-            if trimmed == end {
-                inside = None;
-            }
-            continue;
-        }
         if let Some((_, end)) = marks.iter().find(|(begin, _)| trimmed == begin) {
-            inside = Some(end);
+            let closed = lines[index + 1..]
+                .iter()
+                .map(|line| line.trim())
+                .take_while(|line| !line.starts_with("# latchet") || line == end)
+                .position(|line| line == end);
+            if let Some(offset) = closed {
+                index += offset + 2;
+            } else {
+                let orphans = lines[index + 1..]
+                    .iter()
+                    .take(max_entries)
+                    .enumerate()
+                    .take_while(|(position, line)| is_entry(*position, line.trim()))
+                    .count();
+                tracing::warn!(
+                    "a block of Latchet lines has no end line; its entries were removed"
+                );
+                index += 1 + orphans;
+            }
             continue;
         }
         kept.push_str(line);
         kept.push('\n');
+        index += 1;
     }
     kept
 }
@@ -1469,25 +1510,16 @@ fn render_resolver(
 
 /// Removes a managed resolver block left in the text.
 fn strip_resolver_managed(text: &str, instance: &str) -> String {
-    let marks = block_marks(instance, RESOLV_BEGIN_TEXT, RESOLV_END_TEXT);
-    let mut kept = String::with_capacity(text.len());
-    let mut inside: Option<&str> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(end) = inside {
-            if trimmed == end {
-                inside = None;
-            }
-            continue;
-        }
-        if let Some((_, end)) = marks.iter().find(|(begin, _)| trimmed == begin) {
-            inside = Some(end);
-            continue;
-        }
-        kept.push_str(line);
-        kept.push('\n');
-    }
-    kept
+    // The block holds one nameserver line and at most one search line.
+    strip_blocks(
+        text,
+        &block_marks(instance, RESOLV_BEGIN_TEXT, RESOLV_END_TEXT),
+        2,
+        |position, line| match position {
+            0 => line.starts_with("nameserver "),
+            _ => line.starts_with("search "),
+        },
+    )
 }
 
 /// How the bridge runs.
@@ -2699,6 +2731,42 @@ mod tests {
         assert!(written.contains("127.0.0.1 localhost"));
         assert!(written.contains("100.64.0.5\tdb.latchet.internal"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_block_without_its_end_line_does_not_take_the_lines_after_it() {
+        let dir = temp_dir();
+        let path = dir.join("hosts");
+        let cut = format!(
+            "127.0.0.1 localhost\n{HOSTS_BEGIN}\n100.64.0.9\tstale.latchet.internal\n\n# mine\n10.0.0.7 printer\n"
+        );
+        std::fs::write(&path, cut).expect("hosts file");
+        HostsBlock::new(&path)
+            .write(&[entry(Ipv4Addr::new(100, 64, 0, 5), "db.latchet.internal")])
+            .expect("write");
+        let written = std::fs::read_to_string(&path).expect("read");
+        assert!(!written.contains("stale.latchet.internal"), "{written}");
+        assert!(written.contains("# mine\n10.0.0.7 printer"), "{written}");
+        assert!(written.contains("100.64.0.5\tdb.latchet.internal"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_resolver_block_without_its_end_line_keeps_the_original_nameservers() {
+        let text = format!(
+            "{}\nnameserver 100.127.255.53\nsearch latchet.internal\nnameserver 192.0.2.1\n",
+            mark("", RESOLV_BEGIN_TEXT)
+        );
+        assert_eq!(strip_resolver_managed(&text, ""), "nameserver 192.0.2.1\n");
+    }
+
+    #[test]
+    fn a_resolver_block_without_search_does_not_take_the_next_nameserver() {
+        let text = format!(
+            "{}\nnameserver 100.127.255.53\nnameserver 192.0.2.1\n",
+            mark("", RESOLV_BEGIN_TEXT)
+        );
+        assert_eq!(strip_resolver_managed(&text, ""), "nameserver 192.0.2.1\n");
     }
 
     #[test]

@@ -313,7 +313,9 @@ fn encode_name(message: &mut Vec<u8>, name: &str) -> Option<()> {
 /// The transaction id is read from the header when there is one, so a client can
 /// match the answer to its query and give up instead of retrying.
 fn format_error(message: &[u8]) -> Option<Vec<u8>> {
-    if message.len() < 4 || message.len() > MAX_MESSAGE {
+    // The answer is a header, so a shorter query would be answered with more
+    // bytes than it brought.
+    if message.len() < HEADER_LEN || message.len() > MAX_MESSAGE {
         return None;
     }
     let id = u16::from_be_bytes([message[0], message[1]]);
@@ -675,7 +677,14 @@ impl Responder {
         // proxy or a tunnel; nothing in the network owns them.
         let first_label = query.name.split('.').next().unwrap_or("");
         if latchet_proto::identity::is_reserved_label(first_label) {
-            return encode(&query, RCODE_NXDOMAIN, Answer::None);
+            // Only under a name this answerer owns; a resolver that also asks
+            // other servers must be free to find a real `wpad` of the company
+            // network elsewhere.
+            let owned = self.under_suffix(&query.name)
+                || lookup_name(&self.records.custom, &query.name).is_some()
+                || self.covers_host(&query.name);
+            let code = if owned { RCODE_NXDOMAIN } else { RCODE_REFUSED };
+            return encode(&query, code, Answer::None);
         }
         if let Some(address) = self.placeholder {
             return self.answer_placeholder(&query, address);
@@ -1243,11 +1252,20 @@ mod tests {
         let responder = responder();
         assert!(responder.answer(&[], 0).is_none());
         assert!(responder.answer(&[0x12], 0).is_none());
-        // Enough of a header to match a transaction gets a format error.
+        // A format error is a whole header, so a query shorter than that is
+        // dropped instead of being answered with more bytes than it brought.
+        for length in 4..HEADER_LEN {
+            let short = &query(1, "node.latchet.internal", TYPE_A)[..length];
+            assert!(responder.answer(short, 0).is_none(), "{length} bytes");
+        }
         let truncated = responder
-            .answer(&query(1, "node.latchet.internal", TYPE_A)[..8], 0)
+            .answer(
+                &query(1, "node.latchet.internal", TYPE_A)[..HEADER_LEN + 2],
+                0,
+            )
             .expect("a format error");
         assert_eq!(rcode(&truncated), RCODE_FORMERR);
+        assert!(truncated.len() <= HEADER_LEN + 2);
 
         // A header that announces one question but carries none.
         let mut header = vec![0u8; HEADER_LEN];
@@ -1682,8 +1700,6 @@ mod tests {
             "wpad.latchet.internal",
             "WPAD.latchet.internal",
             "isatap.latchet.internal",
-            "wpad",
-            "wpad.example.com",
         ] {
             for qtype in [TYPE_A, 28] {
                 let reply = responder
@@ -1692,6 +1708,20 @@ mod tests {
                 assert_eq!(rcode(&reply), RCODE_NXDOMAIN, "{name}");
                 assert_eq!(answer_count(&reply), 0, "{name}");
             }
+        }
+    }
+
+    /// A real proxy discovery host of another network must stay reachable
+    /// through the next resolver, so a name the answerer does not own is
+    /// refused rather than declared missing.
+    #[test]
+    fn proxy_discovery_names_of_other_networks_are_refused() {
+        let responder = responder();
+        for name in ["wpad", "wpad.corp.example", "isatap.example.com"] {
+            let reply = responder
+                .answer(&query(5, name, TYPE_A), 0)
+                .expect("an answer");
+            assert_eq!(rcode(&reply), RCODE_REFUSED, "{name}");
         }
     }
 

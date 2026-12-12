@@ -57,7 +57,7 @@ done_state_dirs() {
 cleanup() {
     # The systemd-resolved leg installs a recording resolvectl and the runtime
     # directory the daemon probes; neither may survive the scenario.
-    lab_compose exec -T node_a sh -c 'rm -f /usr/local/bin/resolvectl; rm -rf /run/systemd/resolve' >/dev/null 2>&1 || true
+    lab_compose exec -T node_a sh -c 'rm -f /usr/local/bin/resolvectl; if [ -e /usr/bin/resolvectl.lab-real ]; then mv -f /usr/bin/resolvectl.lab-real /usr/bin/resolvectl; fi; rm -rf /run/systemd/resolve' >/dev/null 2>&1 || true
     for service in node_a node_b node_c; do
         lab_compose exec -T "$service" sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     done
@@ -373,8 +373,10 @@ PY
 # --- 3b. A systemd-resolved machine: per-link configuration ---------------
 # Real systemd-resolved needs systemd as PID 1 and D-Bus, which the lab
 # containers do not run. The equivalent environment the plan allows is a
-# running resolver interface: /run/systemd/resolve exists and resolvectl is on
-# PATH. The recording resolvectl below stands in for that interface, so the
+# running resolver interface: /run/systemd/resolve exists and resolvectl is in a
+# system directory (the daemon does not look for it through PATH first, so the
+# recording one replaces the real one for the length of the leg). The
+# recording resolvectl below stands in for that interface, so the
 # branch that matters is exercised end to end: the daemon configures the link
 # and never touches /etc/resolv.conf.
 run_systemd_leg() {
@@ -385,8 +387,9 @@ run_systemd_leg() {
 
     lab_compose exec -T node_a sh -c "rm -f $calls" >/dev/null 2>&1
     if ! lab_compose exec -T node_a sh -c 'mkdir -p /run/systemd/resolve \
-        && cp /lab/resolvectl /usr/local/bin/resolvectl \
-        && chmod 755 /usr/local/bin/resolvectl'; then
+        && { [ -e /usr/bin/resolvectl.lab-real ] || mv /usr/bin/resolvectl /usr/bin/resolvectl.lab-real; } \
+        && cp /lab/resolvectl /usr/bin/resolvectl \
+        && chmod 755 /usr/bin/resolvectl'; then
         fail_step "systemd.environment" "the recording resolvectl could not be installed"
         return
     fi
@@ -451,7 +454,7 @@ run_systemd_leg() {
             fail_step "systemd.restore" "the link was not reverted or the files changed"
         fi
     fi
-    lab_compose exec -T node_a sh -c 'rm -f /usr/local/bin/resolvectl; rm -rf /run/systemd/resolve' >/dev/null 2>&1 || true
+    lab_compose exec -T node_a sh -c 'rm -f /usr/local/bin/resolvectl; if [ -e /usr/bin/resolvectl.lab-real ]; then mv -f /usr/bin/resolvectl.lab-real /usr/bin/resolvectl; fi; rm -rf /run/systemd/resolve' >/dev/null 2>&1 || true
 }
 
 # --- 4. Both termination modes --------------------------------------------

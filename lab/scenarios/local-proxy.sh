@@ -16,7 +16,9 @@
 #   proxy         HTTPS through SOCKS5 (socks5h), HTTP CONNECT and an absolute
 #                 URI request; the certificate verifies under the same hostname;
 #                 a node is reached by its name and not by its 100.64 address
-#   public        a public host (HTTP, HTTPS with certificate checks, git over
+#   public        a request to the proxy's own listener is not dialed; a header with a
+#                 bare carriage return or two Content-Length headers gets 400;
+#                 a public host (HTTP, HTTPS with certificate checks, git over
 #                 HTTPS, by address and by name) is connected directly by every
 #                 form, with the proxy set by `local-proxy --env`; a name under
 #                 the network suffix that is no node is never sent to the public
@@ -292,6 +294,18 @@ for target in "$SUFFIX" "nobody.$SUFFIX"; do
     [ "$(status_of --proxy "http://$PROXY" "http://$target:80/")" = 403 ] && pass_step "public.network-name-not-resolved-publicly($target)" || fail_step "public.network-name-not-resolved-publicly($target)" "not 403"
 done
 [ "$(status_of -x "http://$PROXY" "ftp://example.com/")" != 200 ] && pass_step "public.other-scheme" || fail_step "public.other-scheme" "answered"
+# A direct connection to the proxy's own listener would loop through one
+# more tunnel slot each time; it is refused instead of answered by the proxy.
+self_dial="$(status_of --proxy "http://$PROXY" "http://127.0.0.1:7378/latchet/proxy.pac")"
+[ "$self_dial" != 200 ] && pass_step "public.own-listener-not-dialed" || fail_step "public.own-listener-not-dialed" "status=$self_dial"
+[ "$(status_of --proxy "http://$PROXY" "$PUBLIC_URL")" = 200 ] && pass_step "public.proxy-still-serves-after-self-dial" || fail_step "public.proxy-still-serves-after-self-dial" "not 200"
+
+# Requests another reader could split differently are refused outright.
+raw_status() { # RAW-REQUEST-PRINTF-FORMAT
+    a bash -c 'exec 3<>/dev/tcp/127.0.0.1/7378; printf "$1" >&3; head -n1 <&3 | tr -d "\r"' _ "$1" 2>/dev/null
+}
+[ "$(raw_status 'POST http://lp-web:8080/ HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx')" = "HTTP/1.1 400 Bad Request" ] && pass_step "proxy.two-content-lengths-400" || fail_step "proxy.two-content-lengths-400" "$(raw_status 'POST http://lp-web:8080/ HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx')"
+[ "$(raw_status 'GET http://lp-web:8080/ HTTP/1.1\r\nA: b\rX-Hidden: 1\r\n\r\n')" = "HTTP/1.1 400 Bad Request" ] && pass_step "proxy.bare-carriage-return-400" || fail_step "proxy.bare-carriage-return-400" "not 400"
 
 # The way a person sets it up: the variables `local-proxy --env` prints, then
 # plain curl and git with nothing else configured.
@@ -324,6 +338,8 @@ ask() { a dig +time=3 +tries=1 +short -p 7378 @127.0.0.1 "$@" 2>&1 | tr -d '\r';
 status_line() { a dig +time=3 +tries=1 -p 7378 @127.0.0.1 "$@" 2>&1 | sed -n 's/.*status: \([A-Z]*\).*/\1/p' | head -1; }
 [ "$(status_line "nobody.$SUFFIX" A)" = NXDOMAIN ] && pass_step "dns.unknown-node-nxdomain" || fail_step "dns.unknown-node-nxdomain" "$(status_line "nobody.$SUFFIX" A)"
 [ "$(status_line example.com A)" = REFUSED ] && pass_step "dns.public-name-refused" || fail_step "dns.public-name-refused" "$(status_line example.com A)"
+[ "$(status_line "wpad.$SUFFIX" A)" = NXDOMAIN ] && pass_step "dns.own-wpad-nxdomain" || fail_step "dns.own-wpad-nxdomain" "$(status_line "wpad.$SUFFIX" A)"
+[ "$(status_line wpad.corp.example A)" = REFUSED ] && pass_step "dns.foreign-wpad-refused" || fail_step "dns.foreign-wpad-refused" "$(status_line wpad.corp.example A)"
 
 # ---------------------------------------------------------------- update
 admin name add late.example.test --node lp-web >/dev/null 2>&1
