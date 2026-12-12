@@ -277,8 +277,8 @@ int32_t latchet_accept(latchet_listener listener, int32_t timeout_ms, latchet_st
 /*
  * Opens a TCP connection to a port another node published.
  *
- * The target may be a member name, a suffixed name, a node id or an IPv6
- * address. On success out_fd holds a close-on-exec descriptor connected to
+ * The target may be a member name, a suffixed name or a node id. On success
+ * out_fd holds a close-on-exec descriptor connected to
  * the network stream; closing it closes the stream. out_stream receives the
  * stream handle for latchet_stream_wait_closed; pass null when the handle is
  * not needed, and release a handle that was returned with
@@ -429,8 +429,8 @@ int32_t latchet_udp_send_to(latchet_udp_listener listener, const char * peer, co
 /*
  * Opens a UDP association to a port another node published.
  *
- * The target may be a member name, a suffixed name, a node id or an IPv6
- * address. A port the destination does not publish is reported with the
+ * The target may be a member name, a suffixed name or a node id. A port the
+ * destination does not publish is reported with the
  * port_not_published code, the same code the other SDKs use. Datagrams are
  * unreliable: a payload that is lost on the way is not reported as an error.
  *
