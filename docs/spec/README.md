@@ -1,6 +1,6 @@
 # Latchet protocol specification
 
-This directory is the normative definition of the Latchet wire protocol, version 1,
+This directory is the normative definition of the Latchet wire protocol, version 2,
 for interoperable control servers, clients, and relays.
 
 The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
@@ -51,20 +51,18 @@ literally in the fields that use them.
 
 ## Protocol version
 
-The protocol version is the integer 1. It is represented on the wire in two
-places, which MUST agree:
+The protocol version is the integer 2. The `protocol` member of the `register`
+request on the control channel carries it, and the control plane refuses a node
+that sends another value ([Protocol version](compat.md)). The QUIC application
+protocol name `latchet/1` names the session framing, not the protocol version; a
+node that offers a different name MUST be refused.
 
-* the QUIC application protocol name is the ASCII string `latchet/1`; a node that
-  offers a different name MUST be refused;
-* the `protocol` member of the `register` request on the control channel carries
-  the integer 1.
-
-Overlay addresses and public ingress sources are IPv4. Peer candidates and relay
-addresses may be IPv4 or IPv6, join key control endpoints accept host names,
-IPv4 addresses and bracketed IPv6 literals, and every node
-also carries a derived IPv6 overlay address ([Identity and
-credentials](identity.md) section 5.2); the relay handshake supports both
-address families as specified in [Relay](relay.md).
+Public ingress sources are IPv4. Peer candidates and relay addresses may be
+IPv4 or IPv6, join key control endpoints accept host names, IPv4 addresses and
+bracketed IPv6 literals, and every node has one overlay address, an IPv6
+address derived from its key ([Identity and credentials](identity.md) section
+5); the relay handshake supports both address families as specified in
+[Relay](relay.md).
 
 The control channel negotiates the ALPN `latchet-ctl/1` and the relay TCP
 fallback `latchet-relay/1`; a connection that negotiates neither is closed. A
@@ -158,7 +156,7 @@ in the paragraph that defines it.
 | IPv4 address | dotted decimal, four decimal octets, no leading zeros | each octet 0..255 |
 | port | decimal | 1..65535 |
 | UDP/TCP endpoint in JSON | `<ipv4>:<port>` | address and port as above, exactly one `:` |
-| overlay address | IPv4 address inside the network's overlay range | assigned by the server |
+| overlay address | IPv6 address derived from the network id and the node key | never assigned by the server |
 
 ### Time
 
@@ -193,7 +191,7 @@ malformed input is fixed by message type, but the general rules are:
 
 ## Permitted cryptography
 
-The complete list of cryptographic primitives protocol version 1 uses:
+The complete list of cryptographic primitives protocol version 2 uses:
 
 | Purpose | Primitive | Where |
 |---|---|---|
