@@ -883,12 +883,12 @@ printf '%s\n' "$old_key" | lab_compose exec -T systemd sh -c "$install_cmd" sh "
 wait_identity "${system_status[@]}" >/dev/null
 lab_compose exec -T systemd grep -Fxq 'RestartPreventExitStatus=78' /etc/systemd/system/latchet.service
 lab_compose exec -T systemd systemctl stop latchet.service
-# The format release 0.1.0 wrote: state version 1.
+# A format older than the first one this release reads.
 lab_compose exec -T systemd python3 -c '
 import json
 path = "/var/lib/latchet/state.json"
 state = json.load(open(path))
-state["version"] = 1
+state["version"] = 0
 json.dump(state, open(path, "w"))
 '
 # The installer run that upgrades over it: the daemon cannot start, and the
