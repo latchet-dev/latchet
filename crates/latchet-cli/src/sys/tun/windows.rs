@@ -145,8 +145,12 @@ impl TunDevice {
         if let Err(error) = crate::sys::nrpt::remove_stale(&SystemRunner, &super::powershell()) {
             warn!(%error, "a resolver rule of an earlier run could not be removed");
         }
-        let device =
-            wintun::Device::create(&config.name, TUNNEL_TYPE, &ADAPTER_GUID, RING_CAPACITY)?;
+        // With the lock held no other daemon has the adapter: one that still
+        // exists was left by a run that was killed. Windows keeps it until it
+        // is asked for again, and the failed create removes it.
+        let device = super::create_past_leftover(|| {
+            wintun::Device::create(&config.name, TUNNEL_TYPE, &ADAPTER_GUID, RING_CAPACITY)
+        })?;
         info!(
             adapter = %device.alias(),
             index = device.index(),
