@@ -10,7 +10,7 @@ to be interpreted as described in RFC 2119.
 
 | Document | Contents |
 |---|---|
-| [Identity and credentials](identity.md) | Keys, NodeId, names, tags, Latchet IPs, join keys, certificates |
+| [Identity and credentials](identity.md) | Keys, NodeId, names, tags, the derived node address, join keys, certificates |
 | [Control channel](control.md) | Control channel: mTLS framing, method set, events, liveness, version check |
 | [Network map](netmap.md) | Network map: structure, minimisation, endpoints, services, relay tickets, refresh, incremental delivery |
 | [Policy](policy.md) | Policy document, selectors, default-deny engine, compiled views, public ingress |
