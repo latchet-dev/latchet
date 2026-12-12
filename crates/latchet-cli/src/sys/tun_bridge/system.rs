@@ -187,7 +187,7 @@ pub async fn start_system(
     // The whole block goes into the device in one route: the pinned peers, the
     // mapped names, the identities the kernel replies to, the relay hops and the
     // answerer. Nothing outside it is taken over.
-    let block_route = RoutePlan::new(block.network(), 16, device_name.clone())?;
+    let block_route = RoutePlan::block(block, device_name.clone())?;
     block_route
         .add(runner.as_ref())
         .map_err(|error| route_error("install the local address route", error))?;
@@ -207,7 +207,9 @@ pub async fn start_system(
                         (HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX),
                         (FLOW_IDENTITY_IPV6_NET, FLOW_IDENTITY_IPV6_PREFIX),
                     ] {
-                        if let Ok(plan) = RoutePlan::new_v6(range6, prefix6, device_name.clone()) {
+                        if let Ok(plan) = RoutePlan::new_v6(range6, prefix6, device_name.clone())
+                            .map(RoutePlan::with_bypass_rule)
+                        {
                             match plan.add(runner.as_ref()) {
                                 Ok(()) => routes.push(plan),
                                 Err(error) => {

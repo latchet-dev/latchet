@@ -407,15 +407,18 @@ async fn run_session(
             }
         };
         if let JoinCredential::Token(full) = &credential {
-            // Only a first join is probed; see `probe_first_join`. A failed probe
-            // is reported but does not stop the daemon: a control plane started
-            // alongside the node (compose, CI, a reboot) answers a moment later,
-            // and the node's own reconnect loop picks it up.
-            if matches!(latchet_core::state::load(&config.location), Ok(None)) {
-                if let Err(error) = crate::cli::probe_first_join(&full.endpoints()).await {
-                    eprintln!("latchet: {} Still trying.", error.message);
-                    eprintln!("latchet: {}", error.hint);
-                }
+            // Only a first join is probed; see `probe_first_join`. `Node::start`
+            // gives up after its own start-up timeout, so while the control
+            // plane is not reachable the daemon keeps probing here instead:
+            // one that starts alongside it (compose, CI, a reboot) must not
+            // exit before it answers, and a failed start would report a
+            // timeout where the real cause is the unreachable control plane.
+            if matches!(latchet_core::state::load(&config.location), Ok(None))
+                && !wait_for_control_plane(&full.endpoints(), options.json, shutdown_rx.clone())
+                    .await
+            {
+                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                return Ok(SessionEnd::Stopped);
             }
         }
         config = config.with_join(credential);
@@ -769,6 +772,76 @@ async fn wait_for_join_file(path: &Path, mut shutdown_rx: watch::Receiver<bool>)
             _ = tokio::time::sleep(JOIN_FILE_POLL_INTERVAL) => {}
         }
     }
+}
+
+/// How often the daemon repeats the "control plane unreachable" notice.
+const CONTROL_WAIT_NOTICE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The pause before probe number `attempt` (counted from 0): 2 s, 4 s, then 8 s
+/// at most, so a control plane that comes up is found within seconds without
+/// hammering one that stays down.
+fn control_wait_delay(attempt: u32) -> Duration {
+    Duration::from_secs(2u64 << attempt.min(2))
+}
+
+/// Probes the control plane until it accepts a connection. Returns `false`
+/// when a shutdown request arrived first.
+///
+/// The first failure and then one per [CONTROL_WAIT_NOTICE_INTERVAL] are
+/// reported: two lines on stderr, or with `json` one `waiting` event on stdout
+/// carrying the error object, so a program reading the events keeps the error
+/// code and hint.
+async fn wait_for_control_plane(
+    endpoints: &[latchet_proto::identity::ControlEndpoint],
+    json: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> bool {
+    let mut last_notice: Option<Instant> = None;
+    let mut attempt = 0u32;
+    loop {
+        // The probe is inside the select too: a stop request that arrives
+        // during a probe must not be lost between two waits.
+        let error = tokio::select! {
+            _ = crate::sys::signal::shutdown() => return false,
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+                continue;
+            }
+            probed = crate::cli::probe_first_join(endpoints) => match probed {
+                Ok(()) => return true,
+                Err(error) => error,
+            },
+        };
+        if last_notice.is_none_or(|when| when.elapsed() >= CONTROL_WAIT_NOTICE_INTERVAL) {
+            print_waiting(&error, json);
+            last_notice = Some(Instant::now());
+        }
+        let delay = control_wait_delay(attempt);
+        attempt = attempt.saturating_add(1);
+        tokio::select! {
+            _ = crate::sys::signal::shutdown() => return false,
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return false;
+                }
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+fn print_waiting(error: &ErrorObject, json_output: bool) {
+    if json_output {
+        println!(
+            "{}",
+            json!({ "event": "waiting", "phase": "waiting", "error": error })
+        );
+        return;
+    }
+    eprintln!("latchet: {} Still trying.", error.message);
+    eprintln!("latchet: {}", error.hint);
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -2650,6 +2723,15 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_control_wait_backs_off_to_a_ceiling() {
+        let seconds: Vec<u64> = (0..6)
+            .map(|attempt| super::control_wait_delay(attempt).as_secs())
+            .collect();
+        assert_eq!(seconds, [2, 4, 8, 8, 8, 8]);
+        assert_eq!(super::control_wait_delay(u32::MAX).as_secs(), 8);
+    }
+
     use super::*;
 
     /// A stop request and a finished control socket task at the same moment,
