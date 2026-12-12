@@ -516,7 +516,7 @@ See [Handling errors](reference/error-codes.md). TUN mode is not part of this SD
 # Go SDK quick reference
 
 Module: `latchet.dev/latchet` (Apache-2.0), Go 1.21 or newer, cgo enabled.
-Install per [Installing an SDK](reference/install-sdk.md): from 0.1.2, `go get latchet.dev/latchet@v0.1.2` is enough.
+Install per [Installing an SDK](reference/install-sdk.md): from 0.2.0, `go get latchet.dev/latchet@v0.2.0` is enough.
 
 <!-- sdk-footprint:go -->
 Measured footprint on Linux amd64 (`v0.1.0`): **6.6 MiB** binary increment by default (**6.0 MiB** with `go build -ldflags="-s -w"`; 7.4 MiB / 4.9 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](resource-usage.md)).
@@ -684,7 +684,7 @@ if errors.As(err, &e) && e.CodeIs("policy_denied") {
 ## Platforms
 
 Linux (`amd64`, `arm64` and `riscv64`) and macOS (`amd64` and `arm64`) are supported
-from 0.1.2, whose module carries the prebuilt library for each. The `v0.1.1` module
+from 0.2.0, whose module carries the prebuilt library for each. The `v0.1.1` module
 has no `riscv64` link settings and no library. Windows is not supported.
 
 
@@ -1662,6 +1662,29 @@ Wire protocol versioning and compatibility rules are in [Protocol version](spec/
 The hosted service supports the current and the previous protocol version.
 Before it drops a version, `latchet status` and the panel show a notice for at
 least 6 months.
+
+## Upgrading from 0.1 to 0.2.0
+
+Version 0.2.0 changes stable interfaces. Read this list before you upgrade.
+
+- **Nodes have no IPv4 address from the network.** The control plane no
+  longer hands one out, and the `ip` field is gone from the protocol and from
+  `Network`. Reach a node by its name, or by its `ip6` address. In TUN mode each
+  machine picks its own local addresses for names; they differ from host to
+  host, so never copy one to another machine. If a script or a configuration
+  file holds a node's old IPv4 address, replace it with the node's name.
+- **The protocol is version 2.** A 0.2.0 node refuses a 0.1 control plane and
+  the other way round. Upgrade the server, the relays and every node together.
+  Stop each old daemon first, then start the new one; run the install script
+  again on each machine to do both.
+- **A refused node gets the new error code `node_limit`.** A network that has
+  reached its node limit refuses further nodes with `node_limit`. Before, the
+  node saw a generic limit error. Handle the code in programs that join nodes,
+  and see the [error code table](spec/errors.md) for the hint.
+- **The C ABI version is 2.** Rebuild programs that use the C ABI, the Go SDK,
+  the Swift package or the Kotlin library against the new `latchet.h`.
+  `latchet_abi_version()` returns 2; a program built against version 1 refuses
+  to start with the new library.
 
 
 <!-- source: https://docs.latchet.dev/c-abi.md -->

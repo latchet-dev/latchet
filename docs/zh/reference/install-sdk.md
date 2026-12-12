@@ -1,4 +1,4 @@
-<!-- source-sha256: d3cdd1dcf5ae4aec9d0c9292ad0ebfe114433573235f55264fbda9bcf9530f9a -->
+<!-- source-sha256: 605771cddfb5c1ccef5d2666711dc162e4c83248bd9eaec9e2acf6e29e92936b -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。
@@ -13,7 +13,7 @@ Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Ko
 pip install latchet
 ```
 
-需要 Python 3.9 或更新。预编译的 wheel 覆盖 Linux x86_64、aarch64 和 riscv64（glibc 2.31 或更新；riscv64 从 0.1.2 起有）、macOS x86_64 和 arm64、Windows x64 和 arm64。其他平台用源码包自行编译。
+需要 Python 3.9 或更新。预编译的 wheel 覆盖 Linux x86_64、aarch64 和 riscv64（glibc 2.31 或更新；riscv64 从 0.2.0 起有）、macOS x86_64 和 arm64、Windows x64 和 arm64。其他平台用源码包自行编译。
 
 ## Node.js
 
@@ -25,7 +25,7 @@ pip install latchet
 npm install latchet
 ```
 
-需要 Node.js 22 或更新。npm 会按你的平台选对应的原生扩展：macOS x64 和 arm64、Linux x64（glibc 和 musl）、Linux arm64 和 riscv64（glibc；riscv64 从 0.1.2 起有）、Windows arm64 各是一个独立的平台包，Windows x64 的扩展直接在主包里。其他平台从源码构建。
+需要 Node.js 22 或更新。npm 会按你的平台选对应的原生扩展：macOS x64 和 arm64、Linux x64（glibc 和 musl）、Linux arm64 和 riscv64（glibc；riscv64 从 0.2.0 起有）、Windows arm64 各是一个独立的平台包，Windows x64 的扩展直接在主包里。其他平台从源码构建。
 
 ## Rust
 
@@ -66,10 +66,10 @@ cargo add latchet
 <!-- /sdk-footprint:go -->
 
 ```sh
-go get latchet.dev/latchet@v0.1.2
+go get latchet.dev/latchet@v0.2.0
 ```
 
-从 0.1.2 起，这一条命令就够了：模块里自带 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64）的预编译静态库，所以 `go build` 有 cgo（`CGO_ENABLED=1` 和 C 编译器）就行，不用 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写着它是从哪个提交编译的。不支持 Windows。`latchet_packet` 构建标签要用 packet 版的库，模块里没有，需要在源码检出里运行 `bindings/go/build.sh --packet` 自己编译。
+从 0.2.0 起，这一条命令就够了：模块里自带 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64）的预编译静态库，所以 `go build` 有 cgo（`CGO_ENABLED=1` 和 C 编译器）就行，不用 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写着它是从哪个提交编译的。不支持 Windows。`latchet_packet` 构建标签要用 packet 版的库，模块里没有，需要在源码检出里运行 `bindings/go/build.sh --packet` 自己编译。
 
 0.1.1 的模块里没有这个库：克隆 [`latchet-dev/latchet-go`](https://github.com/latchet-dev/latchet-go) 的 `v0.1.1`，运行 `make -C latchet-go build`，再在 `go.mod` 里加上 `replace latchet.dev/latchet => ./latchet-go`。
 

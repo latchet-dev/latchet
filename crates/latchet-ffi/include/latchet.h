@@ -84,7 +84,7 @@ extern "C" {
 #endif
 
 /* The ABI version this header describes; see latchet_abi_version(). */
-#define LATCHET_ABI_VERSION 1
+#define LATCHET_ABI_VERSION 2
 
 /* Status codes returned by every function that can fail. */
 #define LATCHET_OK 0

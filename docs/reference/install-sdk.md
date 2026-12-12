@@ -18,7 +18,7 @@ pip install latchet
 ```
 
 Python 3.9 or newer. The wheels cover Linux x86_64, aarch64 and riscv64 (glibc
-2.31 or newer; riscv64 from 0.1.2), macOS x86_64 and arm64, and Windows x64 and arm64. Other platforms
+2.31 or newer; riscv64 from 0.2.0), macOS x86_64 and arm64, and Windows x64 and arm64. Other platforms
 build from the source package.
 
 ## Node.js
@@ -32,7 +32,7 @@ npm install latchet
 ```
 
 Node.js 22 or newer. npm picks the native addon for your platform: macOS x64
-and arm64, Linux x64 (glibc and musl), Linux arm64 and riscv64 (glibc; riscv64 from 0.1.2) and Windows arm64
+and arm64, Linux x64 (glibc and musl), Linux arm64 and riscv64 (glibc; riscv64 from 0.2.0) and Windows arm64
 come as separate platform packages, and the Windows x64 addon is in the main
 package. Other platforms build from source.
 
@@ -75,10 +75,10 @@ Measured footprint on Linux amd64 (`v0.1.0`): **6.6 MiB** binary increment by de
 <!-- /sdk-footprint:go -->
 
 ```sh
-go get latchet.dev/latchet@v0.1.2
+go get latchet.dev/latchet@v0.2.0
 ```
 
-From 0.1.2 this is all: the module carries the prebuilt static library for
+From 0.2.0 this is all: the module carries the prebuilt static library for
 Linux (amd64, arm64, riscv64) and macOS (amd64, arm64), so `go build` needs only
 cgo (`CGO_ENABLED=1` and a C compiler) and no Rust toolchain. Check the library
 against `lib/SHA256SUMS` in the module; `lib/SOURCE` names the commit it was

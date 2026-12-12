@@ -55,3 +55,26 @@ Wire protocol versioning and compatibility rules are in [Protocol version](spec/
 The hosted service supports the current and the previous protocol version.
 Before it drops a version, `latchet status` and the panel show a notice for at
 least 6 months.
+
+## Upgrading from 0.1 to 0.2.0
+
+Version 0.2.0 changes stable interfaces. Read this list before you upgrade.
+
+- **Nodes have no IPv4 address from the network.** The control plane no
+  longer hands one out, and the `ip` field is gone from the protocol and from
+  `Network`. Reach a node by its name, or by its `ip6` address. In TUN mode each
+  machine picks its own local addresses for names; they differ from host to
+  host, so never copy one to another machine. If a script or a configuration
+  file holds a node's old IPv4 address, replace it with the node's name.
+- **The protocol is version 2.** A 0.2.0 node refuses a 0.1 control plane and
+  the other way round. Upgrade the server, the relays and every node together.
+  Stop each old daemon first, then start the new one; run the install script
+  again on each machine to do both.
+- **A refused node gets the new error code `node_limit`.** A network that has
+  reached its node limit refuses further nodes with `node_limit`. Before, the
+  node saw a generic limit error. Handle the code in programs that join nodes,
+  and see the [error code table](spec/errors.md) for the hint.
+- **The C ABI version is 2.** Rebuild programs that use the C ABI, the Go SDK,
+  the Swift package or the Kotlin library against the new `latchet.h`.
+  `latchet_abi_version()` returns 2; a program built against version 1 refuses
+  to start with the new library.

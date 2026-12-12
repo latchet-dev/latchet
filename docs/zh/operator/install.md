@@ -1,4 +1,4 @@
-<!-- source-sha256: 3cac0906f06930e3b7b3ff413bca004e9478a76d85b19769e9f1b85a41650c3c -->
+<!-- source-sha256: 81b0f28845fc49b36a3c5ca55f46cd403a97598e10c25a0b08514318b0cd0226 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -95,7 +95,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 ## Docker
 
-用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.1.2`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
+用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.2.0`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
 
 发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明：
 

@@ -81,7 +81,7 @@ use crate::handle::{registry, Entry, Incoming, ListenerState, ServiceState, Stre
 /// It changes when a function is removed or changes its signature or meaning.
 /// Adding a function, or a field at the end of [`LatchetOptions`], does not
 /// change it.
-pub const LATCHET_ABI_VERSION: u32 = 1;
+pub const LATCHET_ABI_VERSION: u32 = 2;
 
 /// `latchet_options.flags`: keep the node key in memory and write no state to
 /// disk.

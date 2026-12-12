@@ -37,7 +37,7 @@ pub use latchet_proto::naming::{
 };
 /// Schema version written to [`STATE_FILE`].
 ///
-/// From release 0.1.2 on, `state.json`, `node-config.json` and `published.json`
+/// From release 0.2.0 on, `state.json`, `node-config.json` and `published.json`
 /// change only in ways an older file still reads: a new member is optional with
 /// a serde default, and a file written before it existed is migrated in place
 /// on the next write. `state_old` is kept only for files written before release

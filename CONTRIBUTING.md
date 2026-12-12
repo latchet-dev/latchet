@@ -30,7 +30,7 @@ integration tests on every pull request.
 
 ## Changes to saved files
 
-From version 0.1.2, a change to the format of `state.json`, `node-config.json`
+From version 0.2.0, a change to the format of `state.json`, `node-config.json`
 or `published.json` must migrate existing files in place. A node that already
 joined a network must not have to join again after an upgrade.
 

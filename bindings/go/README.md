@@ -3,7 +3,7 @@
 A Go process joins a private network by importing this package. The package is a
 thin layer over the project's C ABI and uses only the Go standard library.
 
-Install the module with `go get latchet.dev/latchet@v0.1.2`. From 0.1.2 that
+Install the module with `go get latchet.dev/latchet@v0.2.0`. From 0.2.0 that
 is all: the module carries the prebuilt native library, so `go build` needs cgo
 and a C compiler but no Rust. With 0.1.1 the library has to be built first; see
 [Building](#building).
@@ -54,7 +54,7 @@ memory for a test or a short lived job. `Up` fails when neither is set.
 
 ## Building
 
-Released modules from 0.1.2 on already contain the library in `lib/`, with
+Released modules from 0.2.0 on already contain the library in `lib/`, with
 `lib/SHA256SUMS` and `lib/SOURCE` (the commit it was built from). The rest of
 this section is for a checkout, for `v0.1.1`, and for the `latchet_packet` tag,
 whose library the module does not carry.
