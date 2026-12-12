@@ -28,6 +28,11 @@
 #                   takes a block other than the first daemon's
 #   second-by-name  each daemon's DNS answerer names node_b with an address in
 #                   its own block, and TCP to each address reaches node_b
+#   second-hosts    /etc/hosts holds one block per daemon, each with node_b at
+#                   an address of its own block, and the system resolver gives
+#                   node_b's name
+#   second-stop     stopping the second daemon leaves the first daemon's block
+#                   in /etc/hosts byte for byte, and removes only its own
 #
 # Usage: lab/scenarios/tun-avoid-runtime.sh
 set -uo pipefail
@@ -190,3 +195,32 @@ for pair in "$first:$STATE_A" "$second:$STATE_C"; do
     esac
 done
 [ "$by_name_ok" = true ] && pass_step "second-by-name" || fail_step "second-by-name" "$why"
+
+# Both daemons write the same hosts file. Each keeps a block of its own: the
+# second one starting must not remove the first one's, and stopping it must
+# not either.
+hosts_text() { lab_compose exec -T node_a cat /etc/hosts 2>/dev/null | tr -d '\r'; }
+# One line per managed block of /etc/hosts, its lines joined with "|".
+hosts_blocks() {
+    hosts_text | awk '/^# latchet.*managed host names below/{inside=1} inside{printf "%s|", $0} /^# latchet.*end of managed host names/{inside=0; print ""}'
+}
+first_prefix="${first%%.0.0/16}"
+second_prefix="${second%%.0.0/16}"
+blocks="$(hosts_blocks)"
+count="$(printf '%s\n' "$blocks" | grep -c .)"
+if [ "$count" = 2 ] \
+    && printf '%s\n' "$blocks" | grep -q "|${first_prefix}\.[0-9.]*[[:space:]]b\.$SUFFIX|" \
+    && printf '%s\n' "$blocks" | grep -q "|${second_prefix}\.[0-9.]*[[:space:]]b\.$SUFFIX|" \
+    && [ -n "$(lab_compose exec -T node_a getent hosts "b.$SUFFIX" | tr -d '\r')" ]; then
+    pass_step "second-hosts"
+else
+    fail_step "second-hosts" "blocks=$count hosts=$(hosts_text | grep -n -i 'latchet\|b\.' | tr '\n' ' ' | head -c 600)"
+fi
+before_first="$(hosts_blocks | grep "|${first_prefix}\." | head -1)"
+lab_compose exec -T node_a "$LATCHET" down --state-dir "$STATE_C" >/dev/null 2>&1 || true
+after="$(hosts_blocks)"
+if [ -n "$before_first" ] && [ "$after" = "$before_first" ]; then
+    pass_step "second-stop"
+else
+    fail_step "second-stop" "before=$before_first after=$after"
+fi

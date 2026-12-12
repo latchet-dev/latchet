@@ -48,14 +48,59 @@ use tracing::{debug, info, warn};
 use crate::sys::tun::{TunConfig, TunDevice};
 use crate::tun_names::{lock_files, NameFiles};
 
-/// Marks the beginning of the block of host names this module manages.
+/// Marks the beginning of the block of host names a version without instance
+/// tags wrote; it is still recognised so that such a block is cleaned up.
 pub const HOSTS_BEGIN: &str = "# latchet: managed host names below, do not edit";
-/// Marks the end of the managed block.
+/// Marks the end of that block.
 pub const HOSTS_END: &str = "# latchet: end of managed host names";
-/// Marks the beginning of the block of resolver configuration this module manages.
+/// Marks the beginning of the resolver block a version without instance tags
+/// wrote.
 pub const RESOLV_BEGIN: &str = "# latchet: managed resolver block below, do not edit";
-/// Marks the end of the resolver block.
+/// Marks the end of that block.
 pub const RESOLV_END: &str = "# latchet: end of managed resolver block";
+/// The tag that tells two daemons on one machine apart in the files they both
+/// edit: the first eight hex digits of the SHA-256 of the state directory.
+///
+/// A node without a state directory has nothing to tell it from another such
+/// node, and gets a fixed tag.
+pub fn instance_tag(location: &latchet_core::state::StateLocation) -> String {
+    use latchet_core::state::StateLocation;
+    let StateLocation::Directory(path) = location else {
+        return String::from("00000000");
+    };
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+    let digest = ring::digest::digest(&ring::digest::SHA256, path.as_os_str().as_encoded_bytes());
+    digest.as_ref()[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A marker line of this program for the given instance. An empty instance
+/// gives the line of a version that had no tags.
+pub(crate) fn mark(instance: &str, rest: &str) -> String {
+    if instance.is_empty() {
+        format!("# latchet: {rest}")
+    } else {
+        format!("# latchet[{instance}]: {rest}")
+    }
+}
+
+/// The begin and end lines of the blocks of one instance and of the untagged
+/// kind, which every instance may clean up.
+fn block_marks(instance: &str, begin: &str, end: &str) -> Vec<(String, String)> {
+    let mut marks = vec![(mark(instance, begin), mark(instance, end))];
+    if !instance.is_empty() {
+        marks.push((mark("", begin), mark("", end)));
+    }
+    marks
+}
+
+const HOSTS_BEGIN_TEXT: &str = "managed host names below, do not edit";
+const HOSTS_END_TEXT: &str = "end of managed host names";
+const RESOLV_BEGIN_TEXT: &str = "managed resolver block below, do not edit";
+const RESOLV_END_TEXT: &str = "end of managed resolver block";
+
 /// Capacity of the channel that hands new flows from the stack to the bridge.
 const EVENT_QUEUE: usize = 32;
 /// Capacity of the pipes between one UDP flow and one network association.
@@ -734,12 +779,24 @@ pub struct HostsClaim {
 /// another one on top.
 pub struct HostsBlock {
     path: PathBuf,
+    /// Which daemon's block this is; see [instance_tag].
+    instance: String,
 }
 
 impl HostsBlock {
     /// Addresses one hosts file.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            instance: String::new(),
+        }
+    }
+
+    /// Makes the block belong to one daemon: another daemon's block in the
+    /// same file is neither rewritten nor removed.
+    pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
+        self.instance = instance.into();
+        self
     }
 
     /// The file this block lives in.
@@ -754,14 +811,18 @@ impl HostsBlock {
     /// able to add lines of its own.
     pub fn write(&self, entries: &[(IpAddr, String)]) -> io::Result<bool> {
         let current = self.read()?;
-        let next = render(&current, Some(&block(entries)));
+        let next = render(
+            &current,
+            Some(&block(&self.instance, entries)),
+            &self.instance,
+        );
         self.rewrite(&current, &next)
     }
 
     /// Removes the managed block and reports whether the file changed.
     pub fn remove(&self) -> io::Result<bool> {
         let current = self.read()?;
-        let next = render(&current, None);
+        let next = render(&current, None, &self.instance);
         self.rewrite(&current, &next)
     }
 
@@ -779,15 +840,18 @@ impl HostsBlock {
             ours.entry(name.as_str()).or_default().push(*address);
         }
         let mut found = Vec::new();
-        let mut inside = false;
+        let marks = block_marks(&self.instance, HOSTS_BEGIN_TEXT, HOSTS_END_TEXT);
+        let mut inside: Option<&str> = None;
         for (index, line) in self.read()?.lines().enumerate() {
             let trimmed = line.trim();
-            if inside {
-                inside = trimmed != HOSTS_END;
+            if let Some(end) = inside {
+                if trimmed == end {
+                    inside = None;
+                }
                 continue;
             }
-            if trimmed == HOSTS_BEGIN {
-                inside = true;
+            if let Some((_, end)) = marks.iter().find(|(begin, _)| trimmed == begin) {
+                inside = Some(end);
                 continue;
             }
             let text = trimmed.split('#').next().unwrap_or("");
@@ -866,8 +930,8 @@ impl HostsBlock {
     }
 }
 
-fn render(current: &str, block: Option<&str>) -> String {
-    let mut next = strip_managed(current);
+fn render(current: &str, block: Option<&str>, instance: &str) -> String {
+    let mut next = strip_managed(current, instance);
     if let Some(block) = block {
         if !next.is_empty() && !next.ends_with('\n') {
             next.push('\n');
@@ -877,19 +941,22 @@ fn render(current: &str, block: Option<&str>) -> String {
     next
 }
 
-fn strip_managed(current: &str) -> String {
+/// Drops this instance's block and the untagged one of an older version; the
+/// blocks of other instances stay.
+fn strip_managed(current: &str, instance: &str) -> String {
+    let marks = block_marks(instance, HOSTS_BEGIN_TEXT, HOSTS_END_TEXT);
     let mut kept = String::with_capacity(current.len());
-    let mut inside = false;
+    let mut inside: Option<&str> = None;
     for line in current.lines() {
         let trimmed = line.trim();
-        if inside {
-            if trimmed == HOSTS_END {
-                inside = false;
+        if let Some(end) = inside {
+            if trimmed == end {
+                inside = None;
             }
             continue;
         }
-        if trimmed == HOSTS_BEGIN {
-            inside = true;
+        if let Some((_, end)) = marks.iter().find(|(begin, _)| trimmed == begin) {
+            inside = Some(end);
             continue;
         }
         kept.push_str(line);
@@ -898,7 +965,7 @@ fn strip_managed(current: &str) -> String {
     kept
 }
 
-fn block(entries: &[(IpAddr, String)]) -> String {
+fn block(instance: &str, entries: &[(IpAddr, String)]) -> String {
     let mut lines: Vec<(IpAddr, &str)> = entries
         .iter()
         .filter(|(address, name)| !address.is_unspecified() && valid_host_name(name))
@@ -911,7 +978,7 @@ fn block(entries: &[(IpAddr, String)]) -> String {
     let mut seen = std::collections::HashSet::new();
     lines.retain(|line| seen.insert(*line));
     let mut out = String::new();
-    out.push_str(HOSTS_BEGIN);
+    out.push_str(&mark(instance, HOSTS_BEGIN_TEXT));
     out.push('\n');
     for (address, name) in lines {
         out.push_str(&address.to_string());
@@ -919,7 +986,7 @@ fn block(entries: &[(IpAddr, String)]) -> String {
         out.push_str(name);
         out.push('\n');
     }
-    out.push_str(HOSTS_END);
+    out.push_str(&mark(instance, HOSTS_END_TEXT));
     out.push('\n');
     out
 }
@@ -956,6 +1023,9 @@ pub(crate) fn valid_host_name(name: &str) -> bool {
 pub struct ResolvBlock {
     path: PathBuf,
     backup: PathBuf,
+    /// The backup an older version without instance tags wrote.
+    legacy_backup: PathBuf,
+    instance: String,
     /// Why the file was not changed, when it could not or should not be.
     blocked: Mutex<Option<String>>,
 }
@@ -967,9 +1037,24 @@ impl ResolvBlock {
         let backup = PathBuf::from(format!("{}.latchet.bak", path.display()));
         Self {
             path,
+            legacy_backup: backup.clone(),
             backup,
+            instance: String::new(),
             blocked: Mutex::new(None),
         }
+    }
+
+    /// Makes the block and its backup belong to one daemon.
+    pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
+        self.instance = instance.into();
+        if !self.instance.is_empty() {
+            self.backup = PathBuf::from(format!(
+                "{}.latchet-{}.bak",
+                self.path.display(),
+                self.instance
+            ));
+        }
+        self
     }
 
     /// The file the block lives in.
@@ -1030,7 +1115,7 @@ impl ResolvBlock {
         let suffixes = &domains.search;
         let original = self.original()?;
         let original = String::from_utf8_lossy(&original);
-        let next = render_resolver(&original, resolver, suffixes);
+        let next = render_resolver(&original, resolver, suffixes, &self.instance);
         let current = read_file_or_empty(&self.path)?;
         if current == next.as_bytes() {
             return Ok(false);
@@ -1041,11 +1126,18 @@ impl ResolvBlock {
 
     /// Restores the exact bytes the first run found and drops the backup.
     pub fn remove(&self) -> io::Result<bool> {
+        self.adopt_legacy_backup()?;
         let original = match std::fs::read(&self.backup) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
+        // A file that became another program's link after a crash is not ours
+        // to restore into; only the stale backup goes.
+        if managed_elsewhere(&self.path).is_some() {
+            std::fs::remove_file(&self.backup)?;
+            return Ok(false);
+        }
         let current = read_file_or_empty(&self.path)?;
         let changed = current != original;
         if changed {
@@ -1055,12 +1147,23 @@ impl ResolvBlock {
         Ok(changed)
     }
 
+    /// A backup of an older version without instance tags is the original of
+    /// the run that did not clean up; it becomes this instance's backup.
+    fn adopt_legacy_backup(&self) -> io::Result<()> {
+        if self.legacy_backup != self.backup && !self.backup.exists() && self.legacy_backup.exists()
+        {
+            std::fs::rename(&self.legacy_backup, &self.backup)?;
+        }
+        Ok(())
+    }
+
     /// The bytes the file had before this module touched it.
     ///
     /// A backup that exists belongs to a run that did not clean up; it is the
     /// original, and the file on disk is the rewritten one, so the original is
     /// used as is.
     fn original(&self) -> io::Result<Vec<u8>> {
+        self.adopt_legacy_backup()?;
         match std::fs::read(&self.backup) {
             Ok(bytes) => Ok(bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -1120,11 +1223,11 @@ impl Resolver {
             if let Some(link) = crate::sys::resolver::OpenresolvLink::detect(device, runner) {
                 return Some(Resolver::Openresolv(link));
             }
-            return Some(Resolver::Managed(ResolvBlock::new(
-                options.resolv_path.clone(),
-            )));
+            return Some(Resolver::Managed(
+                ResolvBlock::new(options.resolv_path.clone()).with_instance(&options.instance),
+            ));
         }
-        crate::sys::resolver::detect(device, runner)
+        crate::sys::resolver::detect(device, &options.instance, runner)
     }
 
     /// What the connection is called in messages.
@@ -1254,7 +1357,12 @@ fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Renders the resolver file with the managed block on top.
-fn render_resolver(original: &str, resolver: Ipv4Addr, suffixes: &[String]) -> String {
+fn render_resolver(
+    original: &str,
+    resolver: Ipv4Addr,
+    suffixes: &[String],
+    instance: &str,
+) -> String {
     let mut search: Vec<String> = Vec::new();
     for suffix in suffixes {
         if valid_host_name(suffix) && !search.contains(suffix) {
@@ -1275,9 +1383,9 @@ fn render_resolver(original: &str, resolver: Ipv4Addr, suffixes: &[String]) -> S
             }
         }
     }
-    let kept = strip_resolver_managed(original);
+    let kept = strip_resolver_managed(original, instance);
     let mut out = String::new();
-    out.push_str(RESOLV_BEGIN);
+    out.push_str(&mark(instance, RESOLV_BEGIN_TEXT));
     out.push('\n');
     out.push_str("nameserver ");
     out.push_str(&resolver.to_string());
@@ -1287,7 +1395,7 @@ fn render_resolver(original: &str, resolver: Ipv4Addr, suffixes: &[String]) -> S
         out.push_str(&search.join(" "));
         out.push('\n');
     }
-    out.push_str(RESOLV_END);
+    out.push_str(&mark(instance, RESOLV_END_TEXT));
     out.push('\n');
     // The original follows without its own search and domain directives: the
     // resolver lets the last one win, so the merged list above must be the only
@@ -1304,19 +1412,20 @@ fn render_resolver(original: &str, resolver: Ipv4Addr, suffixes: &[String]) -> S
 }
 
 /// Removes a managed resolver block left in the text.
-fn strip_resolver_managed(text: &str) -> String {
+fn strip_resolver_managed(text: &str, instance: &str) -> String {
+    let marks = block_marks(instance, RESOLV_BEGIN_TEXT, RESOLV_END_TEXT);
     let mut kept = String::with_capacity(text.len());
-    let mut inside = false;
+    let mut inside: Option<&str> = None;
     for line in text.lines() {
         let trimmed = line.trim();
-        if inside {
-            if trimmed == RESOLV_END {
-                inside = false;
+        if let Some(end) = inside {
+            if trimmed == end {
+                inside = None;
             }
             continue;
         }
-        if trimmed == RESOLV_BEGIN {
-            inside = true;
+        if let Some((_, end)) = marks.iter().find(|(begin, _)| trimmed == begin) {
+            inside = Some(end);
             continue;
         }
         kept.push_str(line);
@@ -1343,6 +1452,8 @@ pub struct TunOptions {
     pub hosts_path: PathBuf,
     /// The resolver file whose managed block sends suffix queries to the node.
     pub resolv_path: PathBuf,
+    /// The tag of this daemon in the shared files; see [instance_tag].
+    pub instance: String,
     /// Connect the answerer to the system resolver.
     pub dns: bool,
     /// Write the resolver file instead of looking for a per-domain connection.
@@ -1369,6 +1480,7 @@ impl TunOptions {
             mtu: 1280,
             hosts_path: crate::sys::tun::default_hosts_path(),
             resolv_path: PathBuf::from(RESOLV_PATH),
+            instance: String::new(),
             dns: false,
             dns_resolv_conf: false,
         }
@@ -1594,7 +1706,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
             "The local address route could not be added: {error}."
         ))
     })?;
-    let hosts = HostsBlock::new(options.hosts_path.clone());
+    let hosts = HostsBlock::new(options.hosts_path.clone()).with_instance(&options.instance);
     // Writing an empty block first removes a block left behind by a previous
     // run that did not shut down cleanly.
     // A hosts file that cannot be written does not stop TUN mode: the
@@ -2354,16 +2466,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two daemons on one machine keep separate blocks; an untagged block of
+    /// an older version is cleaned up by either.
+    #[test]
+    fn hosts_blocks_of_two_instances_do_not_touch_each_other() {
+        let path = temp_dir().join("hosts");
+        std::fs::write(
+            &path,
+            format!("127.0.0.1 localhost\n{HOSTS_BEGIN}\n100.64.0.9 old.latchet.internal\n{HOSTS_END}\n"),
+        )
+        .expect("hosts");
+        let first = HostsBlock::new(&path).with_instance("aaaaaaaa");
+        let second = HostsBlock::new(&path).with_instance("bbbbbbbb");
+        let one = vec![(
+            IpAddr::from([100, 127, 0, 1]),
+            String::from("a.one.internal"),
+        )];
+        let two = vec![(
+            IpAddr::from([100, 128, 0, 1]),
+            String::from("b.two.internal"),
+        )];
+        first.write(&one).expect("first");
+        second.write(&[]).expect("second start");
+        second.write(&two).expect("second");
+        let written = std::fs::read_to_string(&path).expect("hosts");
+        assert!(written.contains("a.one.internal"), "{written}");
+        assert!(written.contains("b.two.internal"), "{written}");
+        assert!(!written.contains("old.latchet.internal"), "{written}");
+        assert!(written.contains("127.0.0.1 localhost"));
+        second.remove().expect("second stops");
+        let written = std::fs::read_to_string(&path).expect("hosts");
+        assert!(written.contains("a.one.internal"), "{written}");
+        assert!(!written.contains("b.two.internal"), "{written}");
+        first.remove().expect("first stops");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("hosts"),
+            "127.0.0.1 localhost\n"
+        );
+    }
+
+    #[test]
+    fn the_instance_tag_follows_the_state_directory() {
+        use latchet_core::state::StateLocation;
+        let one = instance_tag(&StateLocation::directory("/nonexistent/a"));
+        let two = instance_tag(&StateLocation::directory("/nonexistent/b"));
+        assert_eq!(one.len(), 8);
+        assert_ne!(one, two);
+        assert_eq!(
+            one,
+            instance_tag(&StateLocation::directory("/nonexistent/a"))
+        );
+        assert_eq!(instance_tag(&StateLocation::Memory), "00000000");
+    }
+
+    /// The resolver file backup is per instance, and the backup of an older
+    /// version is taken over.
+    #[test]
+    fn a_resolver_backup_of_an_older_version_is_taken_over() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        std::fs::write(&path, "nameserver 10.0.0.1\n").expect("file");
+        let legacy = ResolvBlock::new(&path);
+        let legacy_backup = legacy.backup_path().to_path_buf();
+        legacy
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("older write");
+        assert!(legacy_backup.exists());
+        let block = ResolvBlock::new(&path).with_instance("aaaaaaaa");
+        assert_ne!(block.backup_path(), legacy_backup);
+        block
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write");
+        assert!(!legacy_backup.exists());
+        assert!(std::fs::read_to_string(&path)
+            .expect("file")
+            .contains("latchet[aaaaaaaa]"));
+        block.remove().expect("remove");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "nameserver 10.0.0.1\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn hosts_block_puts_the_full_name_first_on_its_address() {
         let pinned = Ipv4Addr::new(100, 127, 70, 9);
         let other = Ipv4Addr::new(100, 127, 64, 1);
-        let text = block(&[
-            entry(pinned, "web1.latchet.internal"),
-            entry(pinned, "web1"),
-            entry(other, "api.latchet.internal"),
-            entry(pinned, "web1.latchet.internal"),
-        ]);
+        let text = block(
+            "",
+            &[
+                entry(pinned, "web1.latchet.internal"),
+                entry(pinned, "web1"),
+                entry(other, "api.latchet.internal"),
+                entry(pinned, "web1.latchet.internal"),
+            ],
+        );
         let lines: Vec<&str> = text.lines().skip(1).take(3).collect();
         assert_eq!(
             lines,
@@ -2643,6 +2841,24 @@ mod tests {
             .expect("write"));
         assert!(used.conflict().is_none());
         used.remove().expect("remove");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backup left by a crashed run, with the resolver file since turned
+    /// into a link to another program's file: the backup is dropped and the
+    /// other program's file is not written.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_backup_is_not_restored_through_a_link_to_another_program() {
+        let dir = temp_dir();
+        let link = dir.join("resolv.conf");
+        std::os::unix::fs::symlink("/run/latchet-test-managed/stub-resolv.conf", &link)
+            .expect("symlink");
+        let block = ResolvBlock::new(&link);
+        std::fs::write(block.backup_path(), "nameserver 10.0.0.1\n").expect("backup");
+        assert!(!block.remove().expect("remove"));
+        assert!(!block.backup_path().exists());
+        assert!(!Path::new("/run/latchet-test-managed/stub-resolv.conf").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

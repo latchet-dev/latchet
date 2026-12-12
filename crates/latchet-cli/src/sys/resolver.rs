@@ -258,17 +258,22 @@ fn foreign_links(text: &str, own: &str, search: &[String]) -> Vec<ResolverConfli
 }
 
 /// Picks the first connection the machine offers, in the fixed order.
-pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<crate::tun::Resolver> {
+pub fn detect(
+    device: &str,
+    instance: &str,
+    runner: Arc<dyn CommandRunner>,
+) -> Option<crate::tun::Resolver> {
     use crate::tun::Resolver;
     if cfg!(windows) {
-        return Some(Resolver::Nrpt(crate::sys::nrpt::NrptRules::new(
-            device,
-            crate::sys::tun::powershell(),
-            runner,
-        )));
+        return Some(Resolver::Nrpt(
+            crate::sys::nrpt::NrptRules::new(device, crate::sys::tun::powershell(), runner)
+                .with_instance(instance),
+        ));
     }
     if cfg!(target_os = "macos") {
-        return Some(Resolver::Directory(ResolverDir::new(MACOS_RESOLVER_DIR)));
+        return Some(Resolver::Directory(
+            ResolverDir::new(MACOS_RESOLVER_DIR).with_instance(instance),
+        ));
     }
     if let Some(link) = ResolvedLink::detect(device, Arc::clone(&runner)) {
         return Some(Resolver::Resolved(link));
@@ -281,9 +286,10 @@ pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<crate::tun
 
 /// Where macOS reads per-domain resolver files.
 pub const MACOS_RESOLVER_DIR: &str = "/etc/resolver";
-/// The first line of every resolver file this process writes; files without it
-/// belong to someone else and are never changed or removed.
-const RESOLVER_FILE_MARK: &str = "# latchet: managed resolver file, removed when latchet stops";
+/// What follows the tag in the first line of every resolver file this process
+/// writes; files without it belong to someone else and are never changed or
+/// removed.
+const RESOLVER_FILE_MARK: &str = "managed resolver file, removed when latchet stops";
 /// Most resolver files written; a map with more domains is cut at this many.
 const MAX_RESOLVER_FILES: usize = 256;
 
@@ -298,12 +304,30 @@ const MAX_RESOLVER_FILES: usize = 256;
 #[derive(Debug)]
 pub struct ResolverDir {
     dir: PathBuf,
+    instance: String,
 }
 
 impl ResolverDir {
     /// The resolver files under `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            instance: String::new(),
+        }
+    }
+
+    /// Makes the files belong to one daemon: marked files of another daemon
+    /// are neither rewritten nor removed. Files of a version without tags are
+    /// still taken as this daemon's own leftovers.
+    pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
+        self.instance = instance.into();
+        self
+    }
+
+    fn is_marked(&self, text: &str) -> bool {
+        let first = text.lines().next();
+        first == Some(crate::tun::mark(&self.instance, RESOLVER_FILE_MARK).as_str())
+            || first == Some(crate::tun::mark("", RESOLVER_FILE_MARK).as_str())
     }
 
     /// Writes one file per routed domain and removes marked files of domains
@@ -330,14 +354,17 @@ impl ResolverDir {
             // single label such as `db`, the same as the Linux resolvers do.
             // It sits in the file of the domain itself, so the lookup it
             // causes is routed to the answerer and no other file is needed.
-            let mut content = format!("{RESOLVER_FILE_MARK}\nnameserver {resolver}\n");
+            let mut content = format!(
+                "{}\nnameserver {resolver}\n",
+                crate::tun::mark(&self.instance, RESOLVER_FILE_MARK)
+            );
             if searched.contains(domain) {
                 content.push_str(&format!("search {domain}\n"));
             }
             let path = self.dir.join(domain);
             match std::fs::read_to_string(&path) {
                 Ok(current) if current == content => continue,
-                Ok(current) if !is_marked(&current) => {
+                Ok(current) if !self.is_marked(&current) => {
                     tracing::warn!(file = %path.display(), "a resolver file of another program already covers this domain; it is left alone");
                     continue;
                 }
@@ -367,7 +394,7 @@ impl ResolverDir {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            if !is_marked(&text) {
+            if !self.is_marked(&text) {
                 found.push(ResolverConflict {
                     place: path.display().to_string(),
                     did: String::from(
@@ -396,7 +423,7 @@ impl ResolverDir {
             }
             let path = entry.path();
             let marked = std::fs::read_to_string(&path)
-                .map(|text| is_marked(&text))
+                .map(|text| self.is_marked(&text))
                 .unwrap_or(false);
             if marked {
                 std::fs::remove_file(&path)?;
@@ -405,10 +432,6 @@ impl ResolverDir {
         }
         Ok(changed)
     }
-}
-
-fn is_marked(text: &str) -> bool {
-    text.lines().next() == Some(RESOLVER_FILE_MARK)
 }
 
 /// The valid domains of a list, as text.
@@ -845,13 +868,19 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("corp.example")).expect("file");
         assert_eq!(
             text,
-            format!("{RESOLVER_FILE_MARK}\nnameserver 100.127.255.53\nsearch corp.example\n")
+            format!(
+                "{}\nnameserver 100.127.255.53\nsearch corp.example\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            )
         );
         // Only the search domain carries a `search` line.
         let other = std::fs::read_to_string(dir.join("db.example.org")).expect("file");
         assert_eq!(
             other,
-            format!("{RESOLVER_FILE_MARK}\nnameserver 100.127.255.53\n")
+            format!(
+                "{}\nnameserver 100.127.255.53\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            )
         );
         assert!(!files
             .write(answerer, &routed(&["corp.example", "db.example.org"]))
@@ -865,6 +894,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Two daemons on one machine: each writes and removes only its own files,
+    /// and each cleans up the untagged files of an older version.
+    #[test]
+    fn a_resolver_dir_leaves_the_files_of_another_instance_alone() {
+        let dir = resolver_dir("instances");
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+        let first = ResolverDir::new(&dir).with_instance("aaaaaaaa");
+        let second = ResolverDir::new(&dir).with_instance("bbbbbbbb");
+        first
+            .write(answerer, &routed(&["one.example"]))
+            .expect("first");
+        second
+            .write(answerer, &routed(&["two.example"]))
+            .expect("second");
+        // The second write did not remove the first one's file.
+        assert!(dir.join("one.example").is_file());
+        assert!(dir.join("two.example").is_file());
+        // A domain both want stays with the one that wrote it first.
+        second
+            .write(answerer, &routed(&["one.example"]))
+            .expect("same domain");
+        assert!(dir.join("one.example").is_file());
+        assert!(!dir.join("two.example").exists());
+        assert!(!second.conflicts(&routed(&["one.example"])).is_empty());
+        second.revert().expect("revert second");
+        assert!(dir.join("one.example").is_file());
+        // An untagged file of an older version is cleaned up by either.
+        std::fs::write(
+            dir.join("old.example"),
+            format!(
+                "{}\nnameserver 100.127.255.53\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            ),
+        )
+        .expect("legacy");
+        first.revert().expect("revert first");
+        assert!(!dir.join("one.example").exists());
+        assert!(!dir.join("old.example").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A file another program wrote for the same domain is neither replaced
     /// nor removed, and a marked file of an earlier run that did not stop is
     /// cleaned up by the next write.
@@ -875,7 +945,10 @@ mod tests {
         std::fs::write(dir.join("corp.example"), "nameserver 10.0.0.53\n").expect("foreign");
         std::fs::write(
             dir.join("old.example"),
-            format!("{RESOLVER_FILE_MARK}\nnameserver 100.127.255.53\n"),
+            format!(
+                "{}\nnameserver 100.127.255.53\n",
+                crate::tun::mark("", RESOLVER_FILE_MARK)
+            ),
         )
         .expect("leftover");
         let files = ResolverDir::new(&dir);
@@ -1388,7 +1461,7 @@ mod tests {
             foreign
         );
         let reverse = std::fs::read_to_string(dir.join("127.100.in-addr.arpa")).expect("reverse");
-        assert!(is_marked(&reverse), "{reverse}");
+        assert!(files.is_marked(&reverse), "{reverse}");
         let found = files.conflicts(&routed);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].place.ends_with("latchet.internal"), "{found:?}");

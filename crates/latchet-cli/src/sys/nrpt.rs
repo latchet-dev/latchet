@@ -6,7 +6,8 @@
 //! completed through the connection-specific suffix of the TUN adapter, which
 //! Windows appends to bare names like the suffixes of its other adapters.
 //!
-//! The rule carries a fixed comment. Rules with that comment belong to this
+//! The rule carries a comment that names the daemon's instance. Rules with that
+//! comment, or with the untagged comment of an older version, belong to this
 //! program: every write replaces them, and a rule left by a run that was
 //! killed is removed when TUN mode starts again. The suffix lives on the
 //! adapter and goes away with it.
@@ -29,8 +30,17 @@ use latchet_tun::dns::Domains;
 use crate::sys::resolver::ResolverConflict;
 use crate::tun::CommandRunner;
 
-/// The comment of every rule this program writes.
+/// The comment of a rule written by a version without instance tags.
 pub const RULE_COMMENT: &str = "latchet: managed rule, removed when latchet stops";
+
+/// The comment of the rules one instance writes.
+fn rule_comment(instance: &str) -> String {
+    if instance.is_empty() {
+        String::from(RULE_COMMENT)
+    } else {
+        format!("latchet[{instance}]: managed rule, removed when latchet stops")
+    }
+}
 
 /// The line a script prints when every step ran.
 const DONE_MARKER: &str = "latchet-done";
@@ -46,6 +56,7 @@ const MAX_DOMAINS: usize = 256;
 pub struct NrptRules {
     device: String,
     program: String,
+    instance: String,
     runner: Arc<dyn CommandRunner>,
     /// What the last successful write set, so an unchanged map costs nothing.
     written: Mutex<Option<(Ipv4Addr, Domains)>>,
@@ -72,10 +83,18 @@ impl NrptRules {
         Self {
             device: device.into(),
             program: program.into(),
+            instance: String::new(),
             runner,
             written: Mutex::new(None),
             conflicts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Makes the rules belong to one daemon: rules of another daemon are never
+    /// replaced or removed.
+    pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
+        self.instance = instance.into();
+        self
     }
 
     /// Sends the domains to the answerer and makes the search domain the
@@ -94,7 +113,7 @@ impl NrptRules {
         let output = run(
             self.runner.as_ref(),
             &self.program,
-            &write_script(&self.device, resolver, domains),
+            &write_script(&self.device, &self.instance, resolver, domains),
         )?;
         *self
             .conflicts
@@ -122,7 +141,7 @@ impl NrptRules {
         run(
             self.runner.as_ref(),
             &self.program,
-            &remove_script(Some(&self.device)),
+            &remove_script(&self.instance, Some(&self.device)),
         )?;
         *written = None;
         Ok(())
@@ -130,8 +149,8 @@ impl NrptRules {
 }
 
 /// Removes the rules a previous run left behind.
-pub fn remove_stale(runner: &dyn CommandRunner, program: &str) -> io::Result<()> {
-    run(runner, program, &remove_script(None)).map(|_| ())
+pub fn remove_stale(runner: &dyn CommandRunner, program: &str, instance: &str) -> io::Result<()> {
+    run(runner, program, &remove_script(instance, None)).map(|_| ())
 }
 
 /// What a write script reported about rules of other programs.
@@ -222,10 +241,28 @@ fn module_path() -> String {
         .to_string()
 }
 
-fn remove_rules() -> String {
+/// The rule filter for the rules of one instance, or for all the others.
+fn comment_filter(instance: &str, own: bool) -> String {
+    let current = quote(&rule_comment(instance));
+    if instance.is_empty() {
+        return if own {
+            format!("Where-Object Comment -eq {current}")
+        } else {
+            format!("Where-Object {{ $_.Comment -ne {current} }}")
+        };
+    }
+    let legacy = quote(RULE_COMMENT);
+    if own {
+        format!("Where-Object {{ $_.Comment -eq {current} -or $_.Comment -eq {legacy} }}")
+    } else {
+        format!("Where-Object {{ $_.Comment -ne {current} -and $_.Comment -ne {legacy} }}")
+    }
+}
+
+fn remove_rules(instance: &str) -> String {
     format!(
-        "Get-DnsClientNrptRule | Where-Object Comment -eq {} | Remove-DnsClientNrptRule -Force",
-        quote(RULE_COMMENT)
+        "Get-DnsClientNrptRule | {} | Remove-DnsClientNrptRule -Force",
+        comment_filter(instance, true)
     )
 }
 
@@ -233,7 +270,7 @@ fn remove_rules() -> String {
 ///
 /// The adapter does not register its address in DNS: the overlay address means
 /// nothing to the name servers of the other networks.
-pub fn write_script(device: &str, resolver: Ipv4Addr, domains: &Domains) -> String {
+pub fn write_script(device: &str, instance: &str, resolver: Ipv4Addr, domains: &Domains) -> String {
     let names = namespaces(domains);
     let suffix = domains
         .search
@@ -245,8 +282,8 @@ pub fn write_script(device: &str, resolver: Ipv4Addr, domains: &Domains) -> Stri
     // rules count for nothing.
     let mut steps = vec![
         format!(
-            "$foreign = @(Get-DnsClientNrptRule | Where-Object {{ $_.Comment -ne {} }} | ForEach-Object {{ $_.Namespace }})",
-            quote(RULE_COMMENT)
+            "$foreign = @(Get-DnsClientNrptRule | {} | ForEach-Object {{ $_.Namespace }})",
+            comment_filter(instance, false)
         ),
         String::from("$policy = @(); try { $local = @(Get-DnsClientNrptRule | ForEach-Object { $_.Namespace }); $policy = @(Get-DnsClientNrptPolicy -Effective | ForEach-Object { $_.Namespace } | Where-Object { $local -notcontains $_ }) } catch { }"),
     ];
@@ -263,14 +300,14 @@ pub fn write_script(device: &str, resolver: Ipv4Addr, domains: &Domains) -> Stri
     steps.push(format!(
         "if ($policy.Count -gt 0) {{ [Console]::Out.WriteLine('{CONFLICT_MARKER} policy') }}"
     ));
-    steps.push(remove_rules());
+    steps.push(remove_rules(instance));
     if !names.is_empty() {
         let list: Vec<String> = names.iter().map(|name| quote(name)).collect();
         steps.push(format!(
             "if ($taken.Count -eq 0 -and $policy.Count -eq 0) {{ Add-DnsClientNrptRule -Namespace @({}) -NameServers {} -Comment {} }}",
             list.join(","),
             quote(&resolver.to_string()),
-            quote(RULE_COMMENT)
+            quote(&rule_comment(instance))
         ));
     }
     steps.push(match suffix {
@@ -289,8 +326,8 @@ pub fn write_script(device: &str, resolver: Ipv4Addr, domains: &Domains) -> Stri
 }
 
 /// The script that removes the rules and, for a running adapter, its suffix.
-pub fn remove_script(device: Option<&str>) -> String {
-    let mut steps = vec![remove_rules()];
+pub fn remove_script(instance: &str, device: Option<&str>) -> String {
+    let mut steps = vec![remove_rules(instance)];
     if let Some(device) = device {
         // The adapter may already be gone, and with it the suffix.
         steps.push(format!(
@@ -406,7 +443,7 @@ mod tests {
 
     #[test]
     fn the_rule_lists_each_domain_and_its_subdomains() {
-        let script = write_script("latchet0", Ipv4Addr::new(100, 127, 255, 53), &domains());
+        let script = write_script("latchet0", "", Ipv4Addr::new(100, 127, 255, 53), &domains());
         assert!(script.contains(
             "Add-DnsClientNrptRule -Namespace @('.latchet.internal','latchet.internal','.64.100.in-addr.arpa','64.100.in-addr.arpa') -NameServers '100.127.255.53'"
         ));
@@ -428,7 +465,7 @@ mod tests {
                 String::from("a b"),
             ],
         };
-        let script = write_script("latchet0", Ipv4Addr::new(100, 127, 255, 53), &hostile);
+        let script = write_script("latchet0", "", Ipv4Addr::new(100, 127, 255, 53), &hostile);
         assert!(!script.contains("Remove-Item"));
         assert!(!script.contains("bad"));
         assert!(script.contains("'ok.internal'"));
@@ -437,7 +474,7 @@ mod tests {
 
     #[test]
     fn the_adapter_alias_is_quoted() {
-        let script = remove_script(Some("it's 2"));
+        let script = remove_script("", Some("it's 2"));
         assert!(script.contains("-InterfaceAlias 'it''s 2'"));
     }
 
@@ -457,10 +494,31 @@ mod tests {
         assert!(!reverted.contains("Add-DnsClientNrptRule"));
     }
 
+    /// A daemon removes the rules of its own instance and of an older version,
+    /// and treats the rules of another instance as foreign ones.
+    #[test]
+    fn rules_of_another_instance_are_neither_removed_nor_replaced() {
+        let script = write_script(
+            "latchet0",
+            "aaaaaaaa",
+            Ipv4Addr::new(100, 127, 255, 53),
+            &domains(),
+        );
+        let own = "latchet[aaaaaaaa]: managed rule, removed when latchet stops";
+        assert!(script.contains(&format!(
+            "Where-Object {{ $_.Comment -eq '{own}' -or $_.Comment -eq '{RULE_COMMENT}' }} | Remove-DnsClientNrptRule"
+        )));
+        assert!(script.contains(&format!(
+            "$_.Comment -ne '{own}' -and $_.Comment -ne '{RULE_COMMENT}'"
+        )));
+        assert!(script.contains(&format!("-Comment '{own}'")));
+        assert!(!script.contains("bbbbbbbb"));
+    }
+
     #[test]
     fn stale_rules_are_found_by_their_comment() {
         let recorder = Recorder::default();
-        remove_stale(&recorder, "powershell.exe").expect("remove");
+        remove_stale(&recorder, "powershell.exe", "").expect("remove");
         let calls = recorder.calls.lock().expect("lock");
         let script = calls[0].2.clone();
         assert!(script.contains(&format!("Where-Object Comment -eq '{RULE_COMMENT}'")));
@@ -470,7 +528,7 @@ mod tests {
     #[test]
     fn the_script_goes_in_through_standard_input_with_a_system_only_module_path() {
         let recorder = Recorder::default();
-        remove_stale(&recorder, "powershell.exe").expect("remove");
+        remove_stale(&recorder, "powershell.exe", "").expect("remove");
         let calls = recorder.calls.lock().expect("lock");
         let (_, args, script, env) = &calls[0];
         assert_eq!(args.last().map(String::as_str), Some("-"));
@@ -488,9 +546,9 @@ mod tests {
 
     #[test]
     fn every_script_is_one_line_because_powershell_runs_standard_input_line_by_line() {
-        let write = write_script("latchet0", Ipv4Addr::new(100, 127, 255, 53), &domains());
-        let remove = remove_script(Some("latchet0"));
-        for script in [write, remove, remove_script(None)] {
+        let write = write_script("latchet0", "", Ipv4Addr::new(100, 127, 255, 53), &domains());
+        let remove = remove_script("", Some("latchet0"));
+        for script in [write, remove, remove_script("", None)] {
             assert_eq!(script.matches('\n').count(), 1, "{script}");
             assert!(script.ends_with("exit 0\n"));
             assert!(script.starts_with("try { $ErrorActionPreference = 'Stop';"));
@@ -546,12 +604,12 @@ mod tests {
                 })
             }
         }
-        assert!(remove_stale(&Silent, "powershell.exe").is_err());
+        assert!(remove_stale(&Silent, "powershell.exe", "").is_err());
     }
 
     #[test]
     fn every_script_prints_the_marker_last_inside_the_try() {
-        let script = remove_script(None);
+        let script = remove_script("", None);
         assert!(script.contains(&format!(
             "; [Console]::Out.WriteLine('{DONE_MARKER}') }} catch"
         )));
@@ -562,7 +620,7 @@ mod tests {
     /// it. Only rules with our comment are ever removed.
     #[test]
     fn the_script_leaves_other_rules_alone_and_adds_ours_only_when_free() {
-        let script = write_script("latchet0", Ipv4Addr::new(100, 127, 255, 53), &domains());
+        let script = write_script("latchet0", "", Ipv4Addr::new(100, 127, 255, 53), &domains());
         let foreign = script.find("$_.Comment -ne '").expect("foreign read");
         let removed = script.find("Remove-DnsClientNrptRule").expect("remove");
         let added = script.find("Add-DnsClientNrptRule").expect("add");
@@ -571,7 +629,7 @@ mod tests {
         assert!(script
             .contains("if ($taken.Count -eq 0 -and $policy.Count -eq 0) { Add-DnsClientNrptRule"));
         // The removal filter is the comment of our rule and nothing else.
-        let removal = remove_rules();
+        let removal = remove_rules("");
         assert!(removal.contains(&format!("Where-Object Comment -eq '{RULE_COMMENT}'")));
         assert_eq!(script.matches("Remove-DnsClientNrptRule").count(), 1);
     }
