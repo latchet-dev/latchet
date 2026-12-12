@@ -313,7 +313,9 @@ fn encode_name(message: &mut Vec<u8>, name: &str) -> Option<()> {
 /// The transaction id is read from the header when there is one, so a client can
 /// match the answer to its query and give up instead of retrying.
 fn format_error(message: &[u8]) -> Option<Vec<u8>> {
-    if message.len() < 4 || message.len() > MAX_MESSAGE {
+    // The answer is a header, so a shorter query would be answered with more
+    // bytes than it brought.
+    if message.len() < HEADER_LEN || message.len() > MAX_MESSAGE {
         return None;
     }
     let id = u16::from_be_bytes([message[0], message[1]]);
@@ -1250,11 +1252,20 @@ mod tests {
         let responder = responder();
         assert!(responder.answer(&[], 0).is_none());
         assert!(responder.answer(&[0x12], 0).is_none());
-        // Enough of a header to match a transaction gets a format error.
+        // A format error is a whole header, so a query shorter than that is
+        // dropped instead of being answered with more bytes than it brought.
+        for length in 4..HEADER_LEN {
+            let short = &query(1, "node.latchet.internal", TYPE_A)[..length];
+            assert!(responder.answer(short, 0).is_none(), "{length} bytes");
+        }
         let truncated = responder
-            .answer(&query(1, "node.latchet.internal", TYPE_A)[..8], 0)
+            .answer(
+                &query(1, "node.latchet.internal", TYPE_A)[..HEADER_LEN + 2],
+                0,
+            )
             .expect("a format error");
         assert_eq!(rcode(&truncated), RCODE_FORMERR);
+        assert!(truncated.len() <= HEADER_LEN + 2);
 
         // A header that announces one question but carries none.
         let mut header = vec![0u8; HEADER_LEN];
@@ -1700,17 +1711,6 @@ mod tests {
         }
     }
 
-    fn block_responder() -> (Responder, LocalBlock, PinnedNames, Netmap) {
-        let (block, pinned, map) = block_fixture();
-        let mut responder = Responder::for_block(block, 8, 60_000);
-        responder.set_records(Records::from_block(&map, block, &pinned));
-        (responder, block, pinned, map)
-    }
-
-    fn answer_ptr(message: &[u8]) -> Option<String> {
-        if answer_count(message) != 1 {
-            return None;
-        }
     /// A real proxy discovery host of another network must stay reachable
     /// through the next resolver, so a name the answerer does not own is
     /// refused rather than declared missing.
@@ -1725,6 +1725,17 @@ mod tests {
         }
     }
 
+    fn block_responder() -> (Responder, LocalBlock, PinnedNames, Netmap) {
+        let (block, pinned, map) = block_fixture();
+        let mut responder = Responder::for_block(block, 8, 60_000);
+        responder.set_records(Records::from_block(&map, block, &pinned));
+        (responder, block, pinned, map)
+    }
+
+    fn answer_ptr(message: &[u8]) -> Option<String> {
+        if answer_count(message) != 1 {
+            return None;
+        }
         // The answer follows the question; its data is the encoded name.
         let question_end = {
             let (_, next) = read_name(message, HEADER_LEN).ok()?;
