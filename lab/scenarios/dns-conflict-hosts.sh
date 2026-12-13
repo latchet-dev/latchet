@@ -40,6 +40,7 @@ cleanup() {
     tl_down node_a "$STATE_A"
     tl_down node_b "$STATE_B"
     tl_down node_c "$STATE_C"
+    lab_stop_helpers node_wan
     # The hosts file is a bind mount; it can be rewritten but not replaced.
     lab_compose exec -T node_a sh -c "[ -f $ORIGINAL ] && cat $ORIGINAL > /etc/hosts; true" >/dev/null 2>&1 || true
 }

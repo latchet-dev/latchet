@@ -24,6 +24,7 @@ STATE_B=/tmp/tnd-b
 cleanup() {
     tl_down node_a "$STATE_A"
     tl_down node_b "$STATE_B"
+    lab_stop_helpers node_wan
 }
 trap 'cleanup; tl_finish' EXIT
 

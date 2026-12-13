@@ -33,6 +33,7 @@ cleanup() {
     tl_down systemd "$STATE_A"
     tl_down systemd "$STATE_P"
     tl_down node_b "$STATE_B"
+    lab_stop_helpers node_wan
     on_systemd sh -c "umount /etc/hosts >/dev/null 2>&1; rm -f /tmp/dcro-hosts; true" >/dev/null 2>&1 || true
 }
 trap 'cleanup; tl_finish' EXIT
