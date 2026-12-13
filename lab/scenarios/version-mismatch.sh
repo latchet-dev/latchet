@@ -211,7 +211,9 @@ for line in sys.stdin.read().splitlines():
         doc = json.loads(line)
         if doc.get("event") == "error" and doc.get("code") == "version_unsupported" and doc.get("hint") == hint:
             sys.exit(0)
-sys.exit(1)' "$upgrade_node" 2>/dev/null; then
+sys.exit(1)' "$upgrade_node" 2>/dev/null \
+   && ! printf '%s' "$sdk" | grep -Eq 'exit=(0|124)$'; then
+    # 124 is the timeout: the SDK must report the refusal and stop by itself.
     pass_step "sdk-older-node-told-to-upgrade"
 else
     fail_step sdk-older-node-told-to-upgrade "$(printf '%s' "$sdk" | tail -3 | tr '\n' ' ' | head -c 400)"
