@@ -51,6 +51,8 @@ dup_state=/tmp/topology-dup
 cleanup() {
     for node in node_a node_b; do
         lab_compose exec -T "$node" "$LATCHET" --state-dir "$dup_state" down >/dev/null 2>&1 || true
+        # The identity must not stay behind for scenarios that look for state files.
+        lab_compose exec -T "$node" rm -rf "$dup_state" "$dup_state.log" >/dev/null 2>&1 || true
     done
     lab_stop_helpers node_wan
 }
