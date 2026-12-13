@@ -94,6 +94,9 @@ pub async fn start(
         state_dir,
         ..
     } = settings;
+    if let Some(state_dir) = state_dir.as_deref().filter(|_| dns.enabled) {
+        crate::sys::resolver::note_settings(state_dir);
+    }
     let guard = TunGuard::preflight(
         &node,
         GuardSpec {

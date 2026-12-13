@@ -286,16 +286,20 @@ const SETTINGS_MARK: &str = "resolver-settings";
 /// settings, before it sets any, so a start without TUN after a killed run
 /// knows to look for them.
 pub fn note_settings(state_dir: &Path) {
-    if cfg!(windows) {
+    write_mark(cfg!(windows), state_dir);
+}
+
+fn write_mark(needs_mark: bool, state_dir: &Path) {
+    if needs_mark {
         let _ = std::fs::write(state_dir.join(SETTINGS_MARK), b"");
     }
 }
 
-/// For a start without TUN mode: removes the per-domain resolver settings of
+/// For any start: removes the per-domain resolver settings of
 /// instance `instance` a killed TUN run left behind, and reports whether there
-/// were any. macOS reads its resolver directory, which costs nothing; Windows
+/// were any, whether or not this run uses TUN. macOS reads its resolver directory, which costs nothing; Windows
 /// looks only when the state directory says a TUN run set rules.
-pub fn remove_stale_own_without_tun(instance: &str, state_dir: &Path) -> io::Result<bool> {
+pub fn remove_stale_own_at_start(instance: &str, state_dir: &Path) -> io::Result<bool> {
     stale_own_after_mark(cfg!(windows), state_dir, || remove_stale_own(instance))
 }
 
@@ -1054,6 +1058,20 @@ mod tests {
         // Where looking is cheap, it does not wait for a mark.
         assert!(stale_own_after_mark(false, &dir, look).expect("looked"));
         assert_eq!(looked.get(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The mark is on disk before the first rule is written, so a run killed
+    /// right after that write is still looked for at the next start.
+    #[test]
+    fn the_settings_mark_is_written_where_looking_needs_it() {
+        let dir = std::env::temp_dir().join(format!("latchet-mark-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("state directory");
+        write_mark(false, &dir);
+        assert!(!dir.join(SETTINGS_MARK).exists());
+        write_mark(true, &dir);
+        assert!(dir.join(SETTINGS_MARK).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
     use std::sync::Mutex;
