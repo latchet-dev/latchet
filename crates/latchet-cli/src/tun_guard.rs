@@ -360,11 +360,14 @@ impl TunGuard {
                 }
             }
         }
+        // The route targets are checked against the host's routes and
+        // addresses only; the fake-ip answer plays no part, and its lookup
+        // could hold this thread up to the probe's wait.
         let Ok(facts) = host_net::gather(
             &self.spec.resolv_conf,
             self.spec.control_host.as_deref(),
             Some(self.block.self_addr()),
-            Some(&self.fake_ip),
+            host_net::FakeIp::Skip,
         ) else {
             return targets.to_vec();
         };
@@ -448,6 +451,9 @@ impl TunGuard {
                 let first = run_round(Arc::clone(&inputs)).await;
                 let Some(round) = confirmed_round(first, CONFIRM_DELAY, || {
                     let inputs = Arc::clone(&inputs);
+                    // The confirming round asks the resolver again instead of
+                    // repeating the answer that led to the finding.
+                    inputs.fake_ip.forget();
                     async move { run_round(inputs).await }
                 })
                 .await
@@ -605,7 +611,7 @@ fn round(inputs: &RoundInputs) -> Round {
         &inputs.resolv_conf,
         inputs.control_host.as_deref(),
         Some(own),
-        Some(&inputs.fake_ip),
+        host_net::FakeIp::Remembered(&inputs.fake_ip),
     )
     .ok();
     let conflicts = facts
@@ -666,7 +672,13 @@ async fn read_facts(spec: &GuardSpec, fake_ip: Arc<host_net::FakeIpProbe>) -> Op
     let resolv = spec.resolv_conf.clone();
     let control = spec.control_host.clone();
     tokio::task::spawn_blocking(move || {
-        host_net::gather(&resolv, control.as_deref(), None, Some(&fake_ip)).ok()
+        host_net::gather(
+            &resolv,
+            control.as_deref(),
+            None,
+            host_net::FakeIp::Remembered(&fake_ip),
+        )
+        .ok()
     })
     .await
     .ok()
@@ -750,7 +762,7 @@ pub fn preflight_report(
         std::path::Path::new("/etc/resolv.conf"),
         control_host,
         None,
-        None,
+        host_net::FakeIp::Probe,
     ) else {
         return TunChecks::default();
     };
