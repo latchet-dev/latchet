@@ -345,7 +345,7 @@ async fn run_session(
     }
     let listener = socket::Listener::bind(&state_dir).map_err(|error| bind_error(&error))?;
     if !options.ephemeral {
-        access::remove_leftovers(&state_dir);
+        access::remove_leftovers(&state_dir, options.tun).await;
     }
     let socket_address = listener.address();
     let started_unix = unix_now();

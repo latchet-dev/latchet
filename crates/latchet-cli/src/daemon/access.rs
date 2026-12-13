@@ -225,6 +225,11 @@ impl Runner {
     /// Takes a started bridge: status shows it and the move that led to it,
     /// if there was one.
     fn attach(&mut self, bridge: Bridge, moved: Option<BlockMove>) {
+        if let Some(settings) = self.tun.as_ref().filter(|settings| settings.dns.enabled) {
+            if let Some(state_dir) = &settings.state_dir {
+                crate::sys::resolver::note_settings(state_dir);
+            }
+        }
         let view = bridge.view().clone();
         if self.json {
             println!(
@@ -485,8 +490,31 @@ fn own_tag(state_dir: Option<&std::path::Path>) -> Option<String> {
 /// DNS to an answerer that is gone, and the control plane's name would not
 /// resolve. Holding the state directory is what makes the leftovers of this
 /// tag this node's own.
-pub fn remove_leftovers(state_dir: &std::path::Path) {
+///
+/// Without TUN mode it also removes the per-domain resolver settings such a
+/// run left (macOS resolver files, Windows NRPT rules): the network's domain
+/// would otherwise keep going to an answerer that is gone. With TUN mode the
+/// bridge replaces them, or the fall back removes them.
+pub async fn remove_leftovers(state_dir: &std::path::Path, tun: bool) {
     remove_stale_files(&EditedFiles::system(), Some(state_dir));
+    if tun {
+        return;
+    }
+    let Some(tag) = own_tag(Some(state_dir)) else {
+        return;
+    };
+    let state_dir = state_dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || {
+        crate::sys::resolver::remove_stale_own_without_tun(&tag, &state_dir)
+    })
+    .await
+    {
+        Ok(Ok(true)) => info!("removed the resolver settings an earlier run left behind"),
+        Ok(Ok(false)) | Err(_) => {}
+        Ok(Err(error)) => {
+            warn!(%error, "the resolver settings an earlier run left behind could not be removed")
+        }
+    }
 }
 
 /// Removes what a run of this node that was killed before it could clean up
