@@ -1541,21 +1541,39 @@ fn write_file(path: &Path, bytes: &[u8], instance: &str) -> io::Result<()> {
     // must stay one: a rename would replace the link with a plain file, and the
     // machine would keep stale name servers after this process restored it.
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        // A link to nothing is not followed: writing would create a file
+        // wherever it points.
+        if std::fs::metadata(path).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is a link to a file that does not exist", path.display()),
+            ));
+        }
         return std::fs::write(path, bytes);
     }
     let temporary = parent.join(temporary_name(name, instance));
     let _ = std::fs::remove_file(&temporary);
     let metadata = std::fs::metadata(path).ok();
-    let prepared = std::fs::write(&temporary, bytes).and_then(|()| {
+    // Every program reads the resolver file; a new one must not inherit the
+    // daemon's umask.
+    let prepared = crate::sys::tun::create_world_readable(&temporary).and_then(|mut file| {
+        use std::io::Write as _;
+        file.write_all(bytes)?;
         if let Some(metadata) = metadata.as_ref() {
-            std::fs::set_permissions(&temporary, metadata.permissions())?;
+            file.set_permissions(metadata.permissions())?;
         }
         Ok(())
     });
-    if prepared.is_ok() && std::fs::rename(&temporary, path).is_ok() {
+    let renamed = prepared.and_then(|()| std::fs::rename(&temporary, path));
+    let Err(error) = renamed else {
         return Ok(());
-    }
+    };
     let _ = std::fs::remove_file(&temporary);
+    // Only a file that exists can be a mount point a rename cannot replace;
+    // writing in place there keeps its permissions.
+    if metadata.is_none() {
+        return Err(error);
+    }
     std::fs::write(path, bytes)
 }
 

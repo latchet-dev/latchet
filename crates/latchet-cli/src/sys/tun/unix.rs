@@ -320,6 +320,58 @@ mod tests {
             .contains("b.example"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// The resolver file follows the same rules as the hosts file: a new one
+    /// is world readable under umask 077, and a dangling link is not followed.
+    #[test]
+    fn a_new_resolver_file_is_world_readable_and_a_dangling_link_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "LATCHET_TEST_UMASK_CHILD";
+        const NAME: &str =
+            "sys::tun::unix::tests::a_new_resolver_file_is_world_readable_and_a_dangling_link_is_not_followed";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("umask 077 && exec \"$0\" --exact \"$1\" --test-threads=1")
+                .arg(std::env::current_exe().expect("test binary"))
+                .arg(NAME)
+                .env(CHILD, "1")
+                .status()
+                .expect("run the test under umask 077");
+            assert!(status.success(), "the test failed under umask 077");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("latchet-resolv-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("directory");
+        let domains = latchet_tun::dns::Domains {
+            search: vec![String::from("latchet.internal")],
+            route: Vec::new(),
+        };
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+
+        let resolv = dir.join("resolv.conf");
+        let block = ResolvBlock::new(&resolv).with_instance("aaaaaaaa");
+        assert!(block
+            .write(answerer, &domains)
+            .expect("a new resolver file"));
+        let mode = std::fs::metadata(&resolv)
+            .expect("resolver file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+
+        let outside = dir.join("outside");
+        let link = dir.join("linked-resolv.conf");
+        std::os::unix::fs::symlink(&outside, &link).expect("link");
+        let linked = ResolvBlock::new(&link).with_instance("aaaaaaaa");
+        assert!(!linked.write(answerer, &domains).expect("left alone"));
+        assert!(linked.conflict().is_some());
+        assert!(!outside.exists(), "nothing is created through the link");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_hosts_file_is_the_system_one() {
         assert_eq!(
