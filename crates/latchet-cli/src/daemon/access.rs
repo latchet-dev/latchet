@@ -165,7 +165,6 @@ pub async fn start(
     };
     let mut failed = None;
     if let Some(settings) = runner.tun.clone() {
-        remove_stale_files(&EditedFiles::system(), settings.state_dir.as_deref());
         match tun_bridge::start(node.clone(), &settings, &[]).await {
             Ok(bridge) => {
                 let moved = bridge.moved();
@@ -478,21 +477,24 @@ fn own_tag(state_dir: Option<&std::path::Path>) -> Option<String> {
     ))
 }
 
-/// For a daemon started without TUN mode: removes what a killed TUN run of
-/// this node left in the hosts file and the resolver file. Only those files:
-/// they are cheap to check, and a leftover in the resolver file takes the
-/// whole host's DNS with it.
-pub fn remove_leftovers_without_tun(state_dir: &std::path::Path) {
+/// Removes what a killed TUN run of this node left in the hosts file and the
+/// resolver file, with or without TUN mode now.
+///
+/// Called as soon as the daemon holds its state directory, before anything
+/// resolves a name: a leftover in the resolver file sends the whole host's
+/// DNS to an answerer that is gone, and the control plane's name would not
+/// resolve. Holding the state directory is what makes the leftovers of this
+/// tag this node's own.
+pub fn remove_leftovers(state_dir: &std::path::Path) {
     remove_stale_files(&EditedFiles::system(), Some(state_dir));
 }
 
 /// Removes what a run of this node that was killed before it could clean up
-/// left in the hosts file and the resolver file. A bridge that starts rewrites
-/// both anyway; this covers a start that falls back to the local proxy, and
-/// the stop after it, so the names stop pointing at addresses nothing answers
-/// and the host's name servers come back. The resolver file is restored from
-/// the backup this node kept of it, whatever `--dns` says now: a leftover
-/// there takes the whole host's DNS with it.
+/// left in the hosts file and the resolver file, so the names stop pointing at
+/// addresses nothing answers and the host's name servers come back. The
+/// resolver file is restored from the backup this node kept of it, whatever
+/// `--dns` says now, unless the file was rewritten since. Also run after a
+/// stop that fell back to the local proxy.
 fn remove_stale_files(files: &EditedFiles, state_dir: Option<&std::path::Path>) {
     let Some(tag) = own_tag(state_dir) else {
         return;

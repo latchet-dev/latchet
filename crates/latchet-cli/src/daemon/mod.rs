@@ -344,6 +344,9 @@ async fn run_session(
         ));
     }
     let listener = socket::Listener::bind(&state_dir).map_err(|error| bind_error(&error))?;
+    if !options.ephemeral {
+        access::remove_leftovers(&state_dir);
+    }
     let socket_address = listener.address();
     let started_unix = unix_now();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -482,9 +485,6 @@ async fn run_session(
     // TUN mode needs nothing from the node but its names: every address it
     // hands out comes from the local block. When it cannot run, the daemon
     // stays up and the local proxy carries the applications.
-    if !options.tun && !options.ephemeral {
-        access::remove_leftovers_without_tun(&state_dir);
-    }
     let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
         dns: tun_bridge::DnsSettings {
             enabled: options.dns,
