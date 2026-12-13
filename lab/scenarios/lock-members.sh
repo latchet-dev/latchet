@@ -234,7 +234,7 @@ wait_until "$expires"
 # Publishing a port refreshes the map without changing the signed policy.
 lab_compose_timeout 8 exec -T -d node_a socat TCP-LISTEN:18800,bind=127.0.0.1,reuseaddr,fork EXEC:cat
 wait_for 6 exec_in 3 node_a grep -qF :4970 /proc/net/tcp
-cli node_a "$FIRST" expose 18800 --as 8800 >/dev/null
+cli node_a "$FIRST" expose add 18800 --as 8800 >/dev/null
 wait_for 15 peers_are node_a2 "$OBSERVER" "first=$first_key"
 [ "$(cli node_a2 "$OBSERVER" status | json_field map_version)" -gt "$observed_map" ]
 [ "$(policy_version)" = "$initial_policy" ]
