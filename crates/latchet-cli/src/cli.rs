@@ -1994,7 +1994,8 @@ fn classify_start_failure(state: TokenState, used_token: bool, error: &ErrorObje
         | ErrorCode::JoinSecretRevoked
         | ErrorCode::JoinSecretExhausted
         | ErrorCode::NodeExpired
-        | ErrorCode::NodeRemoved => TokenState::Rejected {
+        | ErrorCode::NodeRemoved
+        | ErrorCode::NodeLimit => TokenState::Rejected {
             code: error.code.as_str().to_owned(),
             message: error.message.clone(),
         },
@@ -3073,6 +3074,21 @@ fn print_json<T: serde::Serialize>(value: &T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A full network turns the join away for good; doctor says so instead
+    /// of calling the key unverified.
+    #[test]
+    fn a_full_network_is_a_rejected_join_in_doctor() {
+        let error = ErrorObject::new(ErrorCode::NodeLimit, "The network is full.");
+        match classify_start_failure(TokenState::Unverified, true, &error) {
+            TokenState::Rejected { code, .. } => assert_eq!(code, "node_limit"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            classify_start_failure(TokenState::Unverified, false, &error),
+            TokenState::Unverified
+        ));
+    }
 
     #[test]
     fn a_name_note_says_when_names_are_broken() {
