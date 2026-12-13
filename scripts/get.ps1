@@ -422,8 +422,12 @@ function Write-LatchetResult {
 # version of the local protocol, so this release's `down` cannot ask it to stop.
 function Stop-LatchetDaemonsOf {
     param([string]$State)
+    # The directory must be the whole value of --state-dir: a sibling that only
+    # starts with the same text (.latchet and .latchet2) is another node.
+    $dir = [regex]::Escape($State.TrimEnd('\', '/'))
+    $given = '--state-dir(\s+|=)"?' + $dir + '[\\/]?"?(\s|$)'
     $found = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'latchet.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($State, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -match '\sup(\s|$)' })
+        Where-Object { $_.CommandLine -and $_.CommandLine -match $given -and $_.CommandLine -match '\sup(\s|$)' })
     foreach ($daemon in $found) { Stop-Process -Id $daemon.ProcessId -Force -ErrorAction SilentlyContinue }
     $found | ForEach-Object { Wait-Process -Id $_.ProcessId -Timeout 30 -ErrorAction SilentlyContinue }
     $found.Count
@@ -577,10 +581,7 @@ switch ($Operation) {
             # A node of an older release cannot be asked to stop by this release's command.
             # The task goes first, or its launcher starts the node again.
             Stop-ScheduledTask -TaskName 'Latchet' -TaskPath '\' -ErrorAction SilentlyContinue
-            $daemons = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'latchet.exe'" |
-                Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($state, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -match '\sup(\s|$)' })
-            foreach ($daemon in $daemons) { Stop-Process -Id $daemon.ProcessId -Force -ErrorAction SilentlyContinue }
-            $stopped = ($daemons.Count -gt 0)
+            $stopped = ((Stop-LatchetDaemonsOf $state) -gt 0)
         }
         $ErrorActionPreference = 'Stop'
         $result = @{ stopped = $stopped } | ConvertTo-Json -Compress

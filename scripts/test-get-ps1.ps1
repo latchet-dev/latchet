@@ -55,6 +55,24 @@ $fakeDll = Join-Path $root 'wintun.dll'
 $refused = $false
 try { Expand-LatchetWintun -Zip $fakeZip -Architecture 'amd64' -Destination $fakeDll } catch { $refused = $_.Exception.Message -like '*SHA-256*' }
 if ($refused -and -not (Test-Path -LiteralPath $fakeDll)) { Write-Output 'PASS a Wintun archive with another checksum is refused' } else { Write-Output 'FAIL a Wintun archive with another checksum was accepted'; $failures++ }
+# Only the daemons of the given state directory are ended, not those of a
+# directory that starts with the same text.
+$stopStart = $text.IndexOf('function Stop-LatchetDaemonsOf')
+$stopEnd = $text.IndexOf('function Wait-LatchetStatus')
+if ($stopStart -lt 0 -or $stopEnd -le $stopStart) { throw 'get.ps1 no longer has Stop-LatchetDaemonsOf this test reads.' }
+$script:fakeProcesses = @(
+    [pscustomobject]@{ ProcessId = 1; CommandLine = '"C:\Program Files\Latchet\latchet.exe" --json up --state-dir "C:\Users\u\.latchet"' },
+    [pscustomobject]@{ ProcessId = 2; CommandLine = '"C:\Program Files\Latchet\latchet.exe" --json up --state-dir "C:\Users\u\.latchet2"' },
+    [pscustomobject]@{ ProcessId = 3; CommandLine = 'latchet.exe up --state-dir=C:\Users\u\.latchet --json' },
+    [pscustomobject]@{ ProcessId = 4; CommandLine = 'latchet.exe up --state-dir C:\Users\u\.latchet\' }
+)
+$script:stopped = @()
+function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) $script:fakeProcesses }
+function Stop-Process { param($Id, [switch]$Force, $ErrorAction) $script:stopped += $Id }
+function Wait-Process { param($Id, $Timeout, $ErrorAction) }
+. ([scriptblock]::Create($text.Substring($stopStart, $stopEnd - $stopStart)))
+$count = Stop-LatchetDaemonsOf 'C:\Users\u\.latchet'
+if ($count -eq 3 -and (($script:stopped | Sort-Object) -join ',') -eq '1,3,4') { Write-Output 'PASS a daemon of a directory with the same prefix is left running' } else { Write-Output ('FAIL stopped ' + ($script:stopped -join ',') + ' count ' + $count); $failures++ }
 # The release signature: keys the local ssh-keygen cannot read (OpenSSH before
 # 8.2 and the ED25519-SK release key) fall back to the checksum alone, but a
 # downloaded signature never decides that. Needs a Unix shell for the stand-in.
