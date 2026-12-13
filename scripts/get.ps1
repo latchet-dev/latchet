@@ -418,6 +418,17 @@ function Write-LatchetResult {
     Write-LatchetProxyHint
 }
 
+# Ends the daemons that hold a state directory. An older release speaks another
+# version of the local protocol, so this release's `down` cannot ask it to stop.
+function Stop-LatchetDaemonsOf {
+    param([string]$State)
+    $found = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'latchet.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($State, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -match '\sup(\s|$)' })
+    foreach ($daemon in $found) { Stop-Process -Id $daemon.ProcessId -Force -ErrorAction SilentlyContinue }
+    $found | ForEach-Object { Wait-Process -Id $_.ProcessId -Timeout 30 -ErrorAction SilentlyContinue }
+    $found.Count
+}
+
 function Wait-LatchetStatus {
     param([string]$Executable, [string]$State, [Diagnostics.Process]$Daemon)
     # Windows PowerShell may wrap a native program's redirected stderr in error records.
@@ -560,9 +571,19 @@ switch ($Operation) {
     }
     'Stop' {
         $ErrorActionPreference = 'Continue'
-        & $exe down --state-dir $state --json 2>$null | Out-Null
+        $downOutput = & $exe down --state-dir $state --json 2>&1 | Out-String
+        $stopped = ($LASTEXITCODE -eq 0)
+        if (-not $stopped -and $downOutput -match 'version_unsupported') {
+            # A node of an older release cannot be asked to stop by this release's command.
+            # The task goes first, or its launcher starts the node again.
+            Stop-ScheduledTask -TaskName 'Latchet' -TaskPath '\' -ErrorAction SilentlyContinue
+            $daemons = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'latchet.exe'" |
+                Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($state, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -match '\sup(\s|$)' })
+            foreach ($daemon in $daemons) { Stop-Process -Id $daemon.ProcessId -Force -ErrorAction SilentlyContinue }
+            $stopped = ($daemons.Count -gt 0)
+        }
         $ErrorActionPreference = 'Stop'
-        $result = @{ stopped = ($LASTEXITCODE -eq 0) } | ConvertTo-Json -Compress
+        $result = @{ stopped = $stopped } | ConvertTo-Json -Compress
     }
     'Status' {
         if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json')) -and
@@ -738,9 +759,14 @@ try {
         [void][IO.Directory]::CreateDirectory($installDir)
         $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object Path -EQ $exe)
         if ($running) {
-            & $exe down --state-dir $state --json 2>$null | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw 'Latchet could not stop. Stop it before running the installer again.' }
-            $running | Wait-Process -Timeout 30
+            $downOutput = & $exe down --state-dir $state --json 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) {
+                # A node of an older release, whose binary was already replaced, cannot be asked to stop.
+                if ($downOutput -notmatch 'version_unsupported' -or (Stop-LatchetDaemonsOf $state) -eq 0) {
+                    throw 'Latchet could not stop. Stop it before running the installer again.'
+                }
+            }
+            $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
         }
         Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
         Set-LatchetSettings

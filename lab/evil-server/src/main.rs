@@ -1237,6 +1237,9 @@ fn build_maps(
             // attacker holds: the declaration still names the member's key.
             let mut peer = peer_with_proof(network_key, "db", &["svc"], &["svc"], 0x22)?;
             peer.key = NodeId::from_bytes([0x66; 32]);
+            // The map must stay well formed, or the node rejects it before the
+            // proof check this attack is about: the address follows the new key.
+            peer.ip6 = latchet_proto::names::node_ip6(&network_id, &peer.key);
             peers.push(peer);
         }
         "name-rewrite-policy" => {

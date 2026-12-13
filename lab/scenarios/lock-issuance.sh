@@ -169,7 +169,7 @@ pass
 step=established-session-before-expiry
 lab_exec_detached node_a socat TCP-LISTEN:18800,bind=127.0.0.1,reuseaddr,fork EXEC:cat
 lab_wait_for_text node_a /proc/net/tcp ':4970' 6
-cli node_a "$MEMBER" expose 18800 --as 8800 >/dev/null
+cli node_a "$MEMBER" expose add 18800 --as 8800 >/dev/null
 lab_exec_detached node_a2 sh -ec '
     LATCHET_JOIN=$(cat "$1"); export LATCHET_JOIN
     exec "$2" --name anchor --target timed --port 8800 --bytes 1048576 \

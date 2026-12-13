@@ -16,8 +16,10 @@ nodes publish; no root and no public port.
 ## Rules
 
 - A port that is not published is unreachable. Who can reach a published port
-  is set by the policy; a new network starts with a rule that lets every node
-  reach every other node.
+  is set by the policy. A network from `latchet-server init`, and the first
+  network the hosted panel creates, start with a rule that lets every node reach
+  every other node. A network created through the hosted API starts with no
+  rule.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 - Keys and join keys never go into code, logs, commits or reports.
@@ -74,8 +76,10 @@ nodes publish; no root and no public port.
 ## Rules
 
 - A port that is not published is unreachable. Who can reach a published port
-  is set by the policy; a new network starts with a rule that lets every node
-  reach every other node.
+  is set by the policy. A network from `latchet-server init`, and the first
+  network the hosted panel creates, start with a rule that lets every node reach
+  every other node. A network created through the hosted API starts with no
+  rule.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 
@@ -614,9 +618,10 @@ You need Python 3.9 or newer and an email address.
 ## 1. Open your network
 
 1. Open <https://app.latchet.dev> and sign in with your email address.
-2. The panel creates your first network on the first sign-in. Open it. A new
-   network allows every node to reach every other node;
-   [policy rules](reference/policy-guide.md) narrow that later.
+2. The panel creates your first network on the first sign-in. Open it. This
+   first network allows every node to reach every other node;
+   [policy rules](reference/policy-guide.md) narrow that later. A network
+   created through the API starts with no rule.
 
 ## 2. Create two join keys
 

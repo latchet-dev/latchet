@@ -104,4 +104,27 @@ hint_check 'server without TUN, system install' 'Publish a port so others can re
 hint_check 'server without TUN, root' 'Publish a port so others can reach it: latchet expose add PORT' work="$work" user_mode=false root=true ephemeral=false tun=false local_proxy=false node_kind=server latchet_cmd=latchet state_dir=/var/lib/latchet
 hint_check 'ephemeral, state directory' 'latchet forward add 8080 NODE:8080 --state-dir /tmp/latchet-node.abc' work="$work" user_mode=false root=false ephemeral=true tun=false local_proxy=false latchet_cmd=latchet state_dir=/tmp/latchet-node.abc
 hint_check 'ephemeral, local proxy' 'eval "$(latchet local-proxy --env --state-dir /tmp/latchet-node.abc)"' work="$work" user_mode=false root=false ephemeral=true tun=false local_proxy=true latchet_cmd=latchet state_dir=/tmp/latchet-node.abc
+# Finding the daemons of a state directory in the process list: the program
+# path or the state directory may hold spaces, and global options may come
+# before the up subcommand.
+{
+    sed -n '/^daemon_pids() {/,/^}/p' "$here/get.sh"
+} > "$work/pids.sh"
+cat > "$work/bin/ps" <<'PS'
+#!/bin/sh
+printf '%s\n' "$FAKE_PS"
+PS
+chmod +x "$work/bin/ps"
+pid_check() {
+    label=$1; want=$2; dir=$3; list=$4
+    got=$(env PATH="$work/bin:$PATH" FAKE_PS="$list" state_dir="$dir" work="$work" sh -c '. "$work/pids.sh"; daemon_pids' | tr '\n' ' ')
+    if [ "$got" = "$want" ]; then echo "PASS pids: $label"; else echo "FAIL pids: $label: got '$got', expected '$want'"; failures=$((failures + 1)); fi
+}
+pid_check 'plain' '11 ' /h/.latchet '  11 /h/.local/bin/latchet up --name n --state-dir /h/.latchet --json'
+pid_check 'state directory before the subcommand' '12 ' /h/.latchet ' 12 latchet --state-dir /h/.latchet up'
+pid_check 'state directory with an equals sign' '13 ' /h/.latchet ' 13 /usr/bin/latchet --state-dir=/h/.latchet up --tun'
+pid_check 'spaces in the program path and the directory' '14 ' '/home/a b/.latchet' ' 14 /home/a b/.local/bin/latchet --json up --state-dir /home/a b/.latchet'
+pid_check 'another state directory' '' /h/.latchet ' 15 /h/.local/bin/latchet up --state-dir /h/.latchet2'
+pid_check 'a command that is not up' '' /h/.latchet ' 16 /h/.local/bin/latchet status --state-dir /h/.latchet'
+pid_check 'another program' '' /h/.latchet ' 17 /usr/bin/vim up --state-dir /h/.latchet'
 [ "$failures" -eq 0 ] && echo 'get.sh signature tests passed'

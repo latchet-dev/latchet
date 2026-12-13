@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Latchet 给应用和 AI agent 提供私有网络。在进程里引入 SDK 或运行本机守护进程，就能加入网络，节点之间端到端加密。没发布的端口访问不到。已发布的端口谁能访问由访问规则决定，新网络的初始规则允许网络内所有节点互相访问。SDK 和守护进程的回环模式都不需要 root、虚拟网卡或公网端口。
+Latchet 给应用和 AI agent 提供私有网络。在进程里引入 SDK 或运行本机守护进程，就能加入网络，节点之间端到端加密。没发布的端口访问不到。已发布的端口谁能访问由访问规则决定，用 `latchet-server init` 建的网络和托管面板创建的第一个网络，初始规则允许网络内所有节点互相访问；通过托管 API 创建的网络一开始没有任何规则。SDK 和守护进程的回环模式都不需要 root、虚拟网卡或公网端口。
 
 SDK 支持 Rust、Python、Node.js 和 Go，可以从各自的包管理器安装。Android 和 iOS 用 Kotlin 和 Swift 绑定，需要从源码构建。也可以直接用 CLI 发布现有服务，不用改应用代码。想自己运行网络的话，控制服务器和中继也在这个仓库里。
 
@@ -34,9 +34,9 @@ latchet-server --data /var/lib/latchet run
 
 ## 文档
 
-在线文档（含中文和日文译文）位于 [docs.latchet.dev/zh/](https://docs.latchet.dev/zh/)。仓库内源文件：
+在线文档（含中文译文）位于 [docs.latchet.dev/zh/](https://docs.latchet.dev/zh/)。仓库内源文件：
 
-- [本机快速开始](docs/quickstart.md)：起两个节点，发布并访问一个服务。
+- [快速开始](docs/quickstart.md)：把两个 Python 进程接入托管网络，让一个访问另一个提供的 HTTP 服务。
 - [安装 SDK](docs/reference/install-sdk.md) 与 [CLI 参考](docs/reference/cli.md)。
 - [coding agent 接入指南](docs/AGENT.md)：接入应用，并起草待审批的策略。
 - [校验发行包](docs/verify.md)、[校验审批日志](docs/audit.md)、[排查连接问题](docs/troubleshooting.md)与[威胁模型](docs/threat-model.md)。
@@ -48,7 +48,7 @@ latchet-server --data /var/lib/latchet run
 |---|---|---|
 | `crates/` | Rust crate：协议、节点运行时、SDK、C ABI、CLI 和守护进程 | Apache-2.0 |
 | `crates/latchet-server/`、`crates/latchet-relay/` | 控制服务器和中继 | AGPL-3.0-only |
-| `bindings/` | 基于 C ABI 的 Python、Node.js、Go、Kotlin、Swift SDK | Apache-2.0 |
+| `bindings/` | Python 和 Node.js SDK（建在 Rust SDK 上的原生扩展），以及走 C ABI 的 Go、Kotlin、Swift SDK | Apache-2.0 |
 | `docs/`、`site/` | 指南、参考、协议规格和文档站 | Apache-2.0 |
 | `agent-kit/` | 给 coding agent 的指南和 skill | Apache-2.0 |
 | `lab/` | 用真实节点、中继和服务器搭的容器网络实验环境，以及基准测试 | Apache-2.0；`lab/evil-server/` 为 AGPL-3.0-only |

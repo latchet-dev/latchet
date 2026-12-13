@@ -9,9 +9,10 @@ You need Python 3.9 or newer and an email address.
 ## 1. Open your network
 
 1. Open <https://app.latchet.dev> and sign in with your email address.
-2. The panel creates your first network on the first sign-in. Open it. A new
-   network allows every node to reach every other node;
-   [policy rules](reference/policy-guide.md) narrow that later.
+2. The panel creates your first network on the first sign-in. Open it. This
+   first network allows every node to reach every other node;
+   [policy rules](reference/policy-guide.md) narrow that later. A network
+   created through the API starts with no rule.
 
 ## 2. Create two join keys
 

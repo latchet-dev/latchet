@@ -148,7 +148,11 @@ check_block_gap() { # LABEL
         fail_step "$label" "no local block in status: [$old]"
         return
     fi
-    if ! apply_policy '{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"exit","via":"node:exiexit","targets":["0.0.0.0/0","'"$old"'"],"ports":["tcp:443","icmp"],"src":["tag:client"]}]}'; then
+    # The first block stays named, or the bridge would move back to it: the exit
+    # node refuses that range anyway, so the silence below would prove nothing.
+    named='"100.127.0.0/16"'
+    [ "$old" = "100.127.0.0/16" ] || named="$named"',"'"$old"'"'
+    if ! apply_policy '{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"exit","via":"node:exiexit","targets":["0.0.0.0/0",'"$named"'],"ports":["tcp:443","icmp"],"src":["tag:client"]}]}'; then
         fail_step "$label" "failed to apply the route naming the block"
         return
     fi
@@ -165,7 +169,7 @@ try:
 except Exception:
     print("")')"
     prefix="${block%%.0.0/16}"
-    if [ "$block" = "$old" ] || [ "$prefix" = "$block" ] || ! printf '%s' "$moves" | grep -q "leads to $old"; then
+    if [ "$block" = "$old" ] || [ "$block" = "100.127.0.0/16" ] || [ "$prefix" = "$block" ] || ! printf '%s' "$moves" | grep -q "leads to $old"; then
         fail_step "$label" "the bridge did not move off $old: block=[$block] moves=[$moves]"
         return
     fi

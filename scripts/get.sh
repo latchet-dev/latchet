@@ -392,14 +392,27 @@ daemon_pids() {
             pid = $1
             line = $0
             sub(/^[ \t]*[0-9]+[ \t]+/, "", line)
-            split(line, word, " ")
-            n = split(word[1], part, "/")
-            if (part[n] != "latchet" || word[2] != "up") next
-            target = "--state-dir " dir
-            at = index(line, target)
-            if (at == 0) next
-            rest = substr(line, at + length(target), 1)
-            if (rest == "" || rest == " ") print pid
+            # The program is the first "latchet" path component; directories
+            # before it may hold spaces.
+            if (substr(line, 1, 8) == "latchet ") {
+                rest = substr(line, 9)
+            } else {
+                at = index(line, "/latchet ")
+                if (at == 0) next
+                rest = substr(line, at + 9)
+            }
+            rest = " " rest " "
+            # The state directory may come before or after the subcommand, so it
+            # is cut out first and what is left is searched for the up subcommand.
+            found = 0
+            for (form = 0; form < 2 && !found; form++) {
+                target = (form == 0 ? "--state-dir " : "--state-dir=") dir
+                at = index(rest, target)
+                if (at == 0 || substr(rest, at + length(target), 1) != " ") continue
+                rest = substr(rest, 1, at - 1) " " substr(rest, at + length(target))
+                found = 1
+            }
+            if (found && index(rest, " up ") > 0) print pid
         }'
 }
 # Stops what runs in the state directory, so the binary can be replaced and a

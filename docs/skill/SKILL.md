@@ -12,8 +12,10 @@ nodes publish; no root and no public port.
 ## Rules
 
 - A port that is not published is unreachable. Who can reach a published port
-  is set by the policy; a new network starts with a rule that lets every node
-  reach every other node.
+  is set by the policy. A network from `latchet-server init`, and the first
+  network the hosted panel creates, start with a rule that lets every node reach
+  every other node. A network created through the hosted API starts with no
+  rule.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 

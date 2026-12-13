@@ -13,6 +13,9 @@
 #                 with the identity it had, and only one daemon holds the state
 #                 directory. The daemon runs with a umask other programs can
 #                 read files created under.
+#   global-flags  the same, for a node started by hand with the global options
+#                 before the subcommand (`latchet --state-dir DIR up`): the
+#                 installer finds it in the process list and replaces it.
 #   usersystemd   the same node, but the user has a service manager now: the
 #                 installer stops the background node and the user service
 #                 takes over.
@@ -48,7 +51,7 @@ cleanup() {
     lab_stop_helpers node_wan
     if [ -n "$work" ]; then rm -r -- "$work"; fi
     if [ "$result" -eq 0 ]; then
-        lab_result "$SCENARIO" true 'background and user-service upgrades from 0.1.1, odd home, bad address'
+        lab_result "$SCENARIO" true 'background, global-flag and user-service upgrades from 0.1.1, odd home, bad address'
     else
         lab_result "$SCENARIO" false "failed at $step"
     fi
@@ -108,8 +111,8 @@ sysx chmod 0755 /var/tmp/latchet-0.1.1
 
 # Put the 0.1.1 CLI where its installer left it and start its node in the
 # background, as that installer did when no user service was there.
-start_old_node() { # HOME NAME
-    local home=$1 name=$2
+start_old_node() { # HOME NAME [global]
+    local home=$1 name=$2 style=${3:-plain}
     sysx sh -c '
         rm -rf "$1/.latchet" "$1/.local/bin/latchet"
         install -d -o installer -g installer -m 0755 "$1/.local" "$1/.local/bin"
@@ -118,8 +121,11 @@ start_old_node() { # HOME NAME
     ' sh "$home"
     lab_compose exec -T -d -u installer -e "HOME=$home" systemd sh -c '
         export LATCHET_JOIN=$(cat /var/tmp/upgrade.join)
+        if [ "$3" = global ]; then
+            exec "$1/.local/bin/latchet" --state-dir "$1/.latchet" --json up --name "$2" >"$1/.latchet/latchet.log" 2>&1
+        fi
         exec "$1/.local/bin/latchet" up --name "$2" --state-dir "$1/.latchet" --json >"$1/.latchet/latchet.log" 2>&1
-    ' sh "$home" "$name"
+    ' sh "$home" "$name" "$style"
     local deadline=$((SECONDS + 40))
     until old_status "$home" | grep -q registered; do
         [ "$SECONDS" -lt "$deadline" ] || { sysx cat "$home/.latchet/latchet.log" >&2 || true; return 1; }
@@ -130,11 +136,13 @@ old_status() { # HOME
     lab_compose exec -T -u installer systemd "$1/.local/bin/latchet" --json --state-dir "$1/.latchet" status 2>/dev/null |
         python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["control"]["state"], s["node"], s["name"])' 2>/dev/null || true
 }
+# A daemon holds the state directory when "up" and the directory are both on
+# its command line, in either order.
 daemon_count() { # HOME: processes that hold the state directory
-    sysx sh -c 'pgrep -u installer -fc "latchet.* up .*--state-dir $1/.latchet( |\$)" || true' sh "$1" | tr -d '\r'
+    sysx sh -c 'pgrep -u installer -fc "latchet.*( up .*--state-dir $1/.latchet( |\$)|--state-dir $1/.latchet .*up )" || true' sh "$1" | tr -d '\r'
 }
 daemon_pid() { # HOME
-    sysx sh -c 'pgrep -u installer -f "latchet.* up .*--state-dir $1/.latchet( |\$)" | head -n 1' sh "$1" | tr -d '\r'
+    sysx sh -c 'pgrep -u installer -f "latchet.*( up .*--state-dir $1/.latchet( |\$)|--state-dir $1/.latchet .*up )" | head -n 1' sh "$1" | tr -d '\r'
 }
 # The control plane that goes with the new release takes over the data of the
 # old one, as an operator's upgrade does.
@@ -179,6 +187,35 @@ status=$(old_status "$HOME_DIR")
 [ "${status#registered }" = "${before#registered }" ]
 # A daemon started by the installer keeps the files it creates readable by others.
 sysx grep -q '^Umask:[[:space:]]*0022$' "/proc/$new_pid/status"
+lab_compose exec -T -u installer systemd "$BIN" --state-dir "$STATE" down >/dev/null
+for _ in $(seq 1 30); do
+    [ -z "$(daemon_pid "$HOME_DIR")" ] && break
+    sleep 1
+done
+[ -z "$(daemon_pid "$HOME_DIR")" ]
+
+step=global-flags
+# The state directory comes before the subcommand on the command line.
+old_network
+start_old_node "$HOME_DIR" upg-gf global
+before=$(old_status "$HOME_DIR")
+old_pid=$(daemon_pid "$HOME_DIR")
+[ -n "$old_pid" ]
+sysx sh -c 'tr "\0" " " < "/proc/$1/cmdline"' sh "$old_pid" | grep -Fq -- "latchet --state-dir $STATE --json up "
+switch_control_plane
+result=0
+output=$(lab_compose exec -T -u installer -e "HOME=$HOME_DIR" systemd sh -c "$install_cmd" sh "$wan_base/real" --user 2>&1 </dev/null) || result=$?
+printf '%s\n' "$output" >&2
+[ "$result" -eq 0 ]
+grep -Eq '^Upgraded Latchet from 0\.1\.1 to [0-9][^ ]*\.$' <<<"$output"
+grep -Eq '^Connected as upg-gf\.$' <<<"$output"
+not grep -Fq 'already' <<<"$output"
+new_pid=$(daemon_pid "$HOME_DIR")
+[ -n "$new_pid" ] && [ "$new_pid" != "$old_pid" ]
+not sysx kill -0 "$old_pid"
+[ "$(daemon_count "$HOME_DIR")" = 1 ]
+status=$(old_status "$HOME_DIR")
+[ "${status#registered }" = "${before#registered }" ]
 lab_compose exec -T -u installer systemd "$BIN" --state-dir "$STATE" down >/dev/null
 for _ in $(seq 1 30); do
     [ -z "$(daemon_pid "$HOME_DIR")" ] && break
