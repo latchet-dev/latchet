@@ -3189,6 +3189,22 @@ mod tests {
             callmes, 0,
             "the CALLME schedule counted from before the host read"
         );
+        // Once the interval since the end of the read has passed, the
+        // CALLME must really go out; otherwise the check above would also
+        // pass when nothing was scheduled at all.
+        let due = start + std::time::Duration::from_millis(600) + direct::CALLME_FAST_INTERVAL;
+        let callmes = layer
+            .direct
+            .lock()
+            .expect("direct path")
+            .tick(due + std::time::Duration::from_secs(1))
+            .into_iter()
+            .filter(|out| matches!(out, direct::Outbound::Relay { .. }))
+            .count();
+        assert!(
+            callmes >= 1,
+            "no CALLME was sent once the interval after the host read had passed"
+        );
     }
 
     #[tokio::test]
