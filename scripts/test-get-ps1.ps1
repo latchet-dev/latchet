@@ -58,7 +58,7 @@ if ($refused -and -not (Test-Path -LiteralPath $fakeDll)) { Write-Output 'PASS a
 # Only the daemons of the given state directory are ended, not those of a
 # directory that starts with the same text.
 $stopStart = $text.IndexOf('function Stop-LatchetDaemonsOf')
-$stopEnd = $text.IndexOf('function Wait-LatchetStatus')
+$stopEnd = $text.IndexOf("'@", $stopStart)
 if ($stopStart -lt 0 -or $stopEnd -le $stopStart) { throw 'get.ps1 no longer has Stop-LatchetDaemonsOf this test reads.' }
 $script:fakeProcesses = @(
     [pscustomobject]@{ ProcessId = 1; CommandLine = '"C:\Program Files\Latchet\latchet.exe" --json up --state-dir "C:\Users\u\.latchet"' },
@@ -73,6 +73,45 @@ function Wait-Process { param($Id, $Timeout, $ErrorAction) }
 . ([scriptblock]::Create($text.Substring($stopStart, $stopEnd - $stopStart)))
 $count = Stop-LatchetDaemonsOf 'C:\Users\u\.latchet'
 if ($count -eq 3 -and (($script:stopped | Sort-Object) -join ',') -eq '1,3,4') { Write-Output 'PASS a daemon of a directory with the same prefix is left running' } else { Write-Output ('FAIL stopped ' + ($script:stopped -join ',') + ' count ' + $count); $failures++ }
+# The launcher written as daemon.ps1 runs alone: its Stop operation, after a
+# `down` the old node cannot answer, ends only the daemons of its own state
+# directory and reports it. Fakes stand in for latchet and the process tools.
+$lsStart = $text.IndexOf('$stopFunctionSource = @''')
+$lsEnd = $text.IndexOf('# The release build fills in the site')
+if ($lsStart -lt 0 -or $lsEnd -le $lsStart) { throw 'get.ps1 no longer has the launcher this test reads.' }
+$launcherSource = & ([scriptblock]::Create($text.Substring($lsStart, $lsEnd - $lsStart) + "`n`$launcherSource"))
+$launcherDir = Join-Path $root 'launcher'
+[void][IO.Directory]::CreateDirectory($launcherDir)
+$launcherFile = Join-Path $launcherDir 'daemon.ps1'
+[IO.File]::WriteAllText($launcherFile, $launcherSource)
+$launcherState = Join-Path $launcherDir 'state'
+$fakeDown = Join-Path $launcherDir 'fake-down.ps1'
+$harness = Join-Path $launcherDir 'harness.ps1'
+$fakeProcs = @(
+    @{ ProcessId = 11; CommandLine = ('latchet.exe --json up --state-dir "' + $launcherState + '"') },
+    @{ ProcessId = 12; CommandLine = ('latchet.exe --json up --state-dir "' + $launcherState + '2"') }
+) | ConvertTo-Json -Compress
+$harnessText = @"
+function Get-CimInstance { param(`$ClassName, `$Filter, `$ErrorAction) ('$($fakeProcs -replace "'", "''")' | ConvertFrom-Json) }
+function Stop-Process { param(`$Id, [switch]`$Force, `$ErrorAction) Add-Content -LiteralPath '$launcherDir/stopped' -Value `$Id }
+function Wait-Process { param(`$Id, `$Timeout, `$ErrorAction) }
+function Stop-ScheduledTask { param(`$TaskName, `$TaskPath, `$ErrorAction) }
+& '$launcherFile' -Operation Stop -ResultPath '$launcherDir/result.json'
+"@
+[IO.File]::WriteAllText($harness, $harnessText)
+# The launcher runs `latchet.exe` from its own folder; a stub that answers like an old node.
+[IO.File]::WriteAllText((Join-Path $launcherDir 'latchet.exe'), "#!/bin/sh`necho '{""error"":{""code"":""version_unsupported""}}'`nexit 1`n")
+$launcherOk = $false
+if ($IsWindows -eq $false) {
+    & chmod +x (Join-Path $launcherDir 'latchet.exe')
+    & (Get-Process -Id $PID).Path -NoProfile -File $harness | Out-Null
+    $resultText = if (Test-Path -LiteralPath "$launcherDir/result.json") { (Get-Content -LiteralPath "$launcherDir/result.json" -Raw).Trim() } else { '' }
+    $stoppedIds = if (Test-Path -LiteralPath "$launcherDir/stopped") { (Get-Content -LiteralPath "$launcherDir/stopped") -join ',' } else { '' }
+    $launcherOk = ($resultText -eq '{"stopped":true}' -and $stoppedIds -eq '11')
+    if ($launcherOk) { Write-Output 'PASS the written launcher stops an old node by itself' } else { Write-Output "FAIL launcher stop: result '$resultText' stopped '$stoppedIds'"; $failures++ }
+} else {
+    Write-Output 'SKIP the launcher stop test needs a Unix shell for the latchet stand-in'
+}
 # The release signature: keys the local ssh-keygen cannot read (OpenSSH before
 # 8.2 and the ED25519-SK release key) fall back to the checksum alone, but a
 # downloaded signature never decides that. Needs a Unix shell for the stand-in.

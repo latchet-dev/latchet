@@ -418,6 +418,9 @@ function Write-LatchetResult {
     Write-LatchetProxyHint
 }
 
+# One copy of the function serves the installer and the launcher it writes
+# (daemon.ps1 runs alone, so it cannot reach anything defined here).
+$stopFunctionSource = @'
 # Ends the daemons that hold a state directory. An older release speaks another
 # version of the local protocol, so this release's `down` cannot ask it to stop.
 function Stop-LatchetDaemonsOf {
@@ -432,6 +435,8 @@ function Stop-LatchetDaemonsOf {
     $found | ForEach-Object { Wait-Process -Id $_.ProcessId -Timeout 30 -ErrorAction SilentlyContinue }
     $found.Count
 }
+'@
+. ([scriptblock]::Create($stopFunctionSource))
 
 function Wait-LatchetStatus {
     param([string]$Executable, [string]$State, [Diagnostics.Process]$Daemon)
@@ -529,6 +534,7 @@ function Get-LatchetRestartDelay {
     if ($RanSeconds -ge 60) { return 2 }
     [Math]::Min($Previous * 2, 60)
 }
+#STOP_FUNCTION#
 Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
 switch ($Operation) {
     'Start' {
@@ -614,7 +620,7 @@ switch ($Operation) {
 }
 [IO.File]::WriteAllText("$ResultPath.tmp", $result)
 [IO.File]::Move("$ResultPath.tmp", $ResultPath)
-'@
+'@.Replace('#STOP_FUNCTION#', $stopFunctionSource)
 
 # The release build fills in the site this copy was published on.
 $defaultBase = '@LATCHET_DOWNLOAD_BASE@'
