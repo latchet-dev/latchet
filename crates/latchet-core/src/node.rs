@@ -2599,6 +2599,16 @@ impl Node {
         if let Some(handle) = handle {
             handle.shutdown();
         }
+        // The node's own loops end before the path closes: the endpoint
+        // publisher reads the host through the path, and a read that finished
+        // after close() would look like a network change and start the relay
+        // clients again. The session has drained and the control connection
+        // has shut down above, so these loops have no work left that matters
+        // after the stop.
+        let tasks: Vec<JoinHandle<()>> = lock(&self.inner.tasks).drain(..).collect();
+        for task in tasks {
+            task.abort();
+        }
         let path_shutdown = read(&self.inner.path_shutdown).clone();
         if let Some(shutdown) = path_shutdown.as_ref() {
             shutdown.send_replace(true);
@@ -2618,10 +2628,6 @@ impl Node {
             gateway.shutdown();
         }
         self.inner.connection.send_replace(ConnectionState::Stopped);
-        let tasks: Vec<JoinHandle<()>> = lock(&self.inner.tasks).drain(..).collect();
-        for task in tasks {
-            task.abort();
-        }
         if logout {
             logout_result
         } else {
