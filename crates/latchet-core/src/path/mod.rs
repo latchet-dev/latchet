@@ -385,6 +385,11 @@ pub struct PathLayer {
     runtime: OnceLock<tokio::runtime::Handle>,
     /// The layer itself, for tasks that must not keep it alive.
     this: OnceLock<Weak<PathLayer>>,
+    /// Lets one host read and its outcome finish before the next starts, so
+    /// an older read can never be applied over a newer one.
+    host_read: tokio::sync::Mutex<()>,
+    /// Reads the host; [read_host] unless a test installs a slow one.
+    host_reader: OnceLock<HostReader>,
     #[cfg(feature = "transport-probe")]
     probe_transport: ProbeTransportMode,
 }
@@ -816,6 +821,8 @@ impl PathLayer {
             multihop_has_flows: AtomicBool::new(false),
             runtime: OnceLock::new(),
             this: OnceLock::new(),
+            host_read: tokio::sync::Mutex::new(()),
+            host_reader: OnceLock::new(),
             #[cfg(feature = "transport-probe")]
             probe_transport,
         });
@@ -946,8 +953,8 @@ impl PathLayer {
     }
 
     /// Our own candidate addresses: host interfaces plus addresses relays saw.
-    pub fn candidates(&self) -> Vec<Endpoint> {
-        self.refresh_candidates();
+    pub async fn candidates(&self) -> Vec<Endpoint> {
+        self.refresh_candidates().await;
         self.candidates.read().expect("candidates").clone()
     }
 
@@ -1777,7 +1784,7 @@ impl PathLayer {
                     .lock()
                     .expect("network change time")
                     .is_some_and(|at| at.elapsed() < NETWORK_SETTLING);
-                self.check_network(reported, settling);
+                self.check_network(reported, settling).await;
             }
             let mut best: Option<(RelayId, Duration)> = None;
             let mut observed = HashMap::new();
@@ -1854,7 +1861,7 @@ impl PathLayer {
                 };
                 if announce {
                     self.announce_pending.store(false, Ordering::Release);
-                    self.refresh_candidates();
+                    self.refresh_candidates().await;
                     last_candidates = now;
                     let mut direct = self.direct.lock().expect("direct path");
                     out.extend(direct.announce_change(now));
@@ -1869,7 +1876,7 @@ impl PathLayer {
             }
             if last_candidates.elapsed() >= CANDIDATE_REFRESH {
                 last_candidates = std::time::Instant::now();
-                self.refresh_candidates();
+                self.refresh_candidates().await;
             }
             if last_trim.elapsed() >= HOME_RELAY_TICK {
                 last_trim = std::time::Instant::now();
@@ -1971,11 +1978,11 @@ impl PathLayer {
 
     /// Rebuilds the candidate list from interfaces and relay observations,
     /// and handles a network change when there was one.
-    fn refresh_candidates(&self) {
+    async fn refresh_candidates(&self) {
         if self.is_paused() {
             return;
         }
-        self.check_network(false, false);
+        self.check_network(false, false).await;
     }
 
     /// Looks at the host's addresses and routes and reacts to a change.
@@ -1985,26 +1992,35 @@ impl PathLayer {
     /// change even when nothing looks different. Only a reported or a visible
     /// change starts a new settling period, so a stream of unrelated
     /// notifications cannot keep the node re-registering.
-    fn check_network(&self, reported: bool, settling: bool) {
-        let (candidates, hosts, temporary_v6) = self.collect_candidates();
-        let routes: Vec<(SocketAddr, Option<IpAddr>)> = {
-            let mut relays: Vec<SocketAddr> = {
-                self.relay_sources
-                    .read()
-                    .expect("relay sources")
-                    .iter()
-                    .map(|(_, addr)| *addr)
-                    .collect()
-            };
+    ///
+    /// The host is read on the blocking pool: see [read_host] for why.
+    async fn check_network(&self, reported: bool, settling: bool) {
+        let _one_read = self.host_read.lock().await;
+        let relays: Vec<SocketAddr> = {
+            let mut relays: Vec<SocketAddr> = self
+                .relay_sources
+                .read()
+                .expect("relay sources")
+                .iter()
+                .map(|(_, addr)| *addr)
+                .collect();
             relays.sort();
             relays.dedup();
             relays.truncate(MAX_ROUTE_CHECKS);
             relays
-                .into_iter()
-                .map(|relay| (relay, route_source(relay)))
-                .collect()
         };
-        let snapshot = NetworkSnapshot { hosts, routes };
+        let reader = *self.host_reader.get_or_init(|| read_host);
+        // Without a read there is nothing to compare; the next check tries
+        // again, and an empty list must not pass for a network change.
+        let Ok(host) = tokio::task::spawn_blocking(move || reader(relays)).await else {
+            return;
+        };
+        let (candidates, hosts, temporary_v6) =
+            self.collect_candidates(host.interfaces, host.v6_flags);
+        let snapshot = NetworkSnapshot {
+            hosts,
+            routes: host.routes,
+        };
         let previous = self
             .network
             .lock()
@@ -2081,29 +2097,27 @@ impl PathLayer {
 
     /// The candidate list from interfaces and relay observations, the sorted
     /// host addresses, and the temporary IPv6 set.
-    fn collect_candidates(&self) -> (Vec<Endpoint>, Vec<EndpointAddr>, HashSet<Ipv6Addr>) {
+    fn collect_candidates(
+        &self,
+        interfaces: Vec<(IpAddr, u8)>,
+        v6_flags: crate::sys::Ipv6AddressFlags,
+    ) -> (Vec<Endpoint>, Vec<EndpointAddr>, HashSet<Ipv6Addr>) {
         let port = self.udp.local_addr().map(|addr| addr.port()).unwrap_or(0);
-        let v6_flags = crate::sys::ipv6_address_flags();
         let overlay = self
             .netmap
             .read()
             .expect("netmap")
             .as_ref()
             .map(|map| map.self_node.ip6);
-        let host_ips: Vec<IpAddr> = if_addrs::get_if_addrs()
-            .map(|interfaces| {
-                interfaces
-                    .into_iter()
-                    .filter_map(|interface| match interface.addr {
-                        if_addrs::IfAddr::V4(v4) => (!is_overlay_v4_interface(v4.ip, v4.prefixlen))
-                            .then_some(IpAddr::V4(v4.ip)),
-                        if_addrs::IfAddr::V6(v6) => (!is_overlay_v6_interface(v6.ip, v6.prefixlen))
-                            .then_some(IpAddr::V6(v6.ip)),
-                    })
-                    .filter(|ip| !is_own_overlay(*ip, overlay))
-                    .collect()
+        let host_ips: Vec<IpAddr> = interfaces
+            .into_iter()
+            .filter(|(ip, prefix_len)| match ip {
+                IpAddr::V4(v4) => !is_overlay_v4_interface(*v4, *prefix_len),
+                IpAddr::V6(v6) => !is_overlay_v6_interface(*v6, *prefix_len),
             })
-            .unwrap_or_default();
+            .map(|(ip, _)| ip)
+            .filter(|ip| !is_own_overlay(*ip, overlay))
+            .collect();
         let observed = self.observed.lock().expect("observed");
         let (candidates, hosts) =
             build_local_candidates(host_ips, port, observed.values().copied(), &v6_flags);
@@ -2397,6 +2411,47 @@ async fn next_network_change(monitor: &mut Option<crate::sys::NetworkMonitor>) -
     match monitor {
         Some(monitor) => monitor.changed().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Reads the host's interface addresses for [read_host].
+type HostReader = fn(Vec<SocketAddr>) -> HostRead;
+
+/// The host's addresses and relay routes at one moment.
+struct HostRead {
+    /// Each interface address with its prefix length.
+    interfaces: Vec<(IpAddr, u8)>,
+    v6_flags: crate::sys::Ipv6AddressFlags,
+    /// Local address the host routes each relay address from.
+    routes: Vec<(SocketAddr, Option<IpAddr>)>,
+}
+
+/// Reads the interface addresses and how each relay is routed.
+///
+/// Listing the interfaces is a netlink dump on Linux, and every dump waits for
+/// the kernel's one routing lock. A host where containers or other network
+/// namespaces come and go holds that lock for a second or more at a time, so
+/// this runs on the blocking pool: on a runtime thread the wait stalls every
+/// packet that thread would have carried.
+fn read_host(relays: Vec<SocketAddr>) -> HostRead {
+    let interfaces = if_addrs::get_if_addrs()
+        .map(|interfaces| {
+            interfaces
+                .into_iter()
+                .map(|interface| match interface.addr {
+                    if_addrs::IfAddr::V4(v4) => (IpAddr::V4(v4.ip), v4.prefixlen),
+                    if_addrs::IfAddr::V6(v6) => (IpAddr::V6(v6.ip), v6.prefixlen),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    HostRead {
+        interfaces,
+        v6_flags: crate::sys::ipv6_address_flags(),
+        routes: relays
+            .into_iter()
+            .map(|relay| (relay, route_source(relay)))
+            .collect(),
     }
 }
 
@@ -2926,6 +2981,51 @@ mod tests {
         );
         assert_eq!(early.take(&peer).len(), EARLY_DATAGRAMS_PER_PEER);
         assert!(early.take(&peer).is_empty());
+    }
+
+    /// A host read that waits like a netlink dump behind a routing lock that
+    /// another network namespace holds.
+    fn slow_host_read(relays: Vec<SocketAddr>) -> super::HostRead {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        super::HostRead {
+            interfaces: vec![(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), 24)],
+            v6_flags: Default::default(),
+            routes: relays.into_iter().map(|relay| (relay, None)).collect(),
+        }
+    }
+
+    // One runtime thread carries both the refresh and the packets here, as the
+    // data plane thread does; a read on that thread would stop the packets for
+    // as long as the kernel makes it wait.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_host_read_does_not_hold_up_the_runtime() {
+        let identity = Arc::new(Identity::from_seed(&[1; 32]).expect("identity"));
+        let server = Identity::from_seed(&[2; 32]).expect("server identity");
+        let trust = ServerKeyTrust::new(NodeId::from_bytes(server.node_key()), None);
+        let layer = PathLayer::bind(identity, trust, Config::default()).expect("path layer");
+        assert!(layer.host_reader.set(slow_host_read).is_ok());
+        let refresh = tokio::spawn({
+            let layer = layer.clone();
+            async move { layer.candidates().await }
+        });
+        let mut longest = std::time::Duration::ZERO;
+        let mut last = std::time::Instant::now();
+        while !refresh.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            longest = longest.max(last.elapsed());
+            last = std::time::Instant::now();
+        }
+        let candidates = refresh.await.expect("refresh");
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.addr.ip() == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+            "the slow read still lands: {candidates:?}"
+        );
+        assert!(
+            longest < std::time::Duration::from_millis(300),
+            "the runtime stood still for {longest:?} while the host was read"
+        );
     }
 
     #[tokio::test]

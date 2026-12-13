@@ -1763,7 +1763,7 @@ impl Node {
                 if let Some(lock) = write(&inner.lock).as_mut() {
                     lock.warn_if_policy_expiring(unix_now());
                 }
-                let snapshot = (path.candidates(), path.home_relay());
+                let snapshot = (path.candidates().await, path.home_relay());
                 if published.as_ref() != Some(&snapshot) {
                     if let Some(handle) = inner.control_handle() {
                         match handle
