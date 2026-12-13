@@ -8,10 +8,12 @@
 # changes: no network map update, no restart.
 #
 # Steps:
-#   before    b.<suffix> has an IPv6 address and TCP over IPv6 works
+#   before    b.<suffix> has an IPv6 address, TCP over IPv6 works, and status
+#             --json shows the overlay's /48 as tun.ip6_prefix
 #   withdrawn within one monitor period (60 s, plus margin) the device has no
-#             IPv6 address and no route of the overlay, and the TUN device
-#             stays up with the same IPv4 block
+#             IPv6 address and no route of the overlay, status --json shows no
+#             tun.ip6_prefix any more, and the TUN device stays up with the
+#             same IPv4 block
 #   names     the name no longer resolves to an IPv6 address (hosts file and
 #             answerer), and TCP by name over IPv4 still reaches node_b
 #   status    status --json carries the note that says IPv6 is off
@@ -65,8 +67,9 @@ for _ in $(seq 1 20); do
     [ "$code" = 200 ] && break
     sleep 1
 done
-if [ -n "$b_ip6" ] && [ "$v6" = "$b_ip6" ] && [ "$code" = 200 ]; then pass_step "before"; else
-    fail_step "before" "b_ip6=$b_ip6 resolved=$v6 http=$code"
+prefix6="$(status_expr 'd["tun"].get("ip6_prefix")')"
+if [ -n "$b_ip6" ] && [ "$v6" = "$b_ip6" ] && [ "$code" = 200 ] && [ "${prefix6%/48}" != "$prefix6" ]; then pass_step "before"; else
+    fail_step "before" "b_ip6=$b_ip6 resolved=$v6 http=$code ip6_prefix=$prefix6"
     exit 1
 fi
 
@@ -86,10 +89,11 @@ done
 routes6="$(lab_compose exec -T node_a ip -6 route show dev latchet0 2>/dev/null | tr -d '\r' | grep -v '^fe80::/64' | tr '\n' ' ')"
 still="$(tl_block node_a "$STATE_A")"
 mode="$(status_expr 'd["access"]["mode"]')"
-if [ "$off" = true ] && [ -z "$routes6" ] && [ "$still" = "$block" ] && [ "$mode" = tun ]; then
+prefix6="$(status_expr 'd["tun"].get("ip6_prefix")')"
+if [ "$off" = true ] && [ -z "$routes6" ] && [ "$still" = "$block" ] && [ "$mode" = tun ] && [ "$prefix6" = None ]; then
     pass_step "withdrawn"
 else
-    fail_step "withdrawn" "off=$off after $((SECONDS - started))s routes6=$routes6 block=$still mode=$mode"
+    fail_step "withdrawn" "off=$off after $((SECONDS - started))s routes6=$routes6 block=$still mode=$mode ip6_prefix=$prefix6"
 fi
 
 v6=""
