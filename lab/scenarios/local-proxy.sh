@@ -299,7 +299,12 @@ done
 # A direct connection to the proxy's own listener would loop through one
 # more tunnel slot each time; it is refused instead of answered by the proxy.
 self_dial="$(status_of --proxy "http://$PROXY" "http://127.0.0.1:7378/latchet/proxy.pac")"
-[ "$self_dial" != 200 ] && pass_step "public.own-listener-not-dialed" || fail_step "public.own-listener-not-dialed" "status=$self_dial"
+[ "$self_dial" = 404 ] && pass_step "public.own-listener-not-dialed" || fail_step "public.own-listener-not-dialed" "status=$self_dial"
+# The same through a CONNECT tunnel and a SOCKS5 request: both are refused, not served.
+self_connect="$(printf 'CONNECT 127.0.0.1:7378 HTTP/1.1\r\nHost: x\r\n\r\n' | a nc -w 3 127.0.0.1 7378 | head -1 | tr -d '\r')"
+[ "$self_connect" = "HTTP/1.1 404 Not Found" ] && pass_step "public.own-listener-not-tunneled" || fail_step "public.own-listener-not-tunneled" "$self_connect"
+self_socks="$(status_of --proxy "socks5h://$PROXY" "http://127.0.0.1:7378/latchet/proxy.pac")"
+[ "$self_socks" = 000 ] && pass_step "public.own-listener-not-dialed-socks5h" || fail_step "public.own-listener-not-dialed-socks5h" "status=$self_socks"
 [ "$(status_of --proxy "http://$PROXY" "$PUBLIC_URL")" = 200 ] && pass_step "public.proxy-still-serves-after-self-dial" || fail_step "public.proxy-still-serves-after-self-dial" "not 200"
 
 # Requests another reader could split differently are refused outright.
