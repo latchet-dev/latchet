@@ -1848,7 +1848,7 @@ impl PathLayer {
                     .is_some_and(|handle| handle.is_ready());
             // Keep the direct-path state machine ticking once per second even when
             // multihop sub-ticks run every 250 ms.
-            let now = std::time::Instant::now();
+            let mut now = std::time::Instant::now();
             if now >= next_direct_tick || announce {
                 next_direct_tick = now + HOME_RELAY_TICK;
                 let flowing = self.flowing_peers();
@@ -1858,7 +1858,7 @@ impl PathLayer {
                     .expect("direct path")
                     .peers_to_authenticate(now);
                 self.read_quic_authenticated(&authenticate);
-                let mut out = {
+                let out = {
                     let mut direct = self.direct.lock().expect("direct path");
                     direct.set_observed_ips(now, observed_ips);
                     let mut out = Vec::new();
@@ -1868,15 +1868,11 @@ impl PathLayer {
                     out.extend(direct.tick(now));
                     out
                 };
-                if announce {
-                    self.announce_pending.store(false, Ordering::Release);
-                    self.refresh_candidates().await;
-                    last_candidates = now;
-                    let mut direct = self.direct.lock().expect("direct path");
-                    out.extend(direct.announce_change(now));
-                    out.extend(direct.tick(now));
-                }
                 self.dispatch_path_messages(out);
+                if announce {
+                    now = self.announce_network_change().await;
+                    last_candidates = now;
+                }
             }
             if self.multihop_active_map.load(Ordering::Relaxed)
                 || self.multihop_has_flows.load(Ordering::Relaxed)
@@ -1892,6 +1888,27 @@ impl PathLayer {
                 self.socket().trim_idle_buffers();
             }
         }
+    }
+
+    /// Refreshes the candidates and sends the CALLMEs that announce a
+    /// network change. Returns the time they were sent at: the host read
+    /// before them can take seconds, and the CALLME schedule and the next
+    /// candidate refresh count from when they actually went out.
+    async fn announce_network_change(&self) -> std::time::Instant {
+        self.announce_pending.store(false, Ordering::Release);
+        self.refresh_candidates().await;
+        let now = std::time::Instant::now();
+        if self.is_inactive() {
+            return now;
+        }
+        let out = {
+            let mut direct = self.direct.lock().expect("direct path");
+            let mut out = direct.announce_change(now);
+            out.extend(direct.tick(now));
+            out
+        };
+        self.dispatch_path_messages(out);
+        now
     }
 
     /// Evaluates active multihop flows and candidate upgrades against current relay
@@ -3146,6 +3163,32 @@ mod tests {
         // A map that arrives late must not start one either.
         layer.update_netmap(netmap_with_one_relay());
         assert!(layer.relay_handle(&RelayId::parse("r1").unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_callmes_announcing_a_change_are_scheduled_from_after_the_host_read() {
+        let layer = layer_with_candidates();
+        assert!(layer.host_reader.set(slow_host_read).is_ok());
+        let (netmap, keys) = many_peers(1);
+        layer.update_netmap(netmap);
+        let _connection = layer.socket().hold(*keys[0].as_bytes());
+        let start = std::time::Instant::now();
+        layer.announce_network_change().await;
+        // The read took 600 ms, so the next CALLME is not due yet 300 ms
+        // before the fast interval has passed since it ended.
+        let at = start + direct::CALLME_FAST_INTERVAL + std::time::Duration::from_millis(300);
+        let callmes = layer
+            .direct
+            .lock()
+            .expect("direct path")
+            .tick(at)
+            .into_iter()
+            .filter(|out| matches!(out, direct::Outbound::Relay { .. }))
+            .count();
+        assert_eq!(
+            callmes, 0,
+            "the CALLME schedule counted from before the host read"
+        );
     }
 
     #[tokio::test]
