@@ -49,7 +49,7 @@ PyPI and npm ship alongside `v0.1.0`.
 | `LOCAL_BLOCK_SELF_HOST` | .1.1 | Host part of the TUN adapter address inside the chosen block |
 | `LOCAL_RESERVED_IPV6_CIDR` | fd81:a0f3:8d5a::/48 | Unique local IPv6 prefix kept for TUN mode's local-only use |
 | `DNS_OVERLAY_ADDR` | 100.127.255.53 | The local resolver of TUN mode, in the default local block |
-| `LOCAL_PROXY_PLACEHOLDER_ADDR` | 100.127.255.254 | Reserved: the DNS answer of `--local-proxy` for a private name when TUN mode is off; nothing routes to it |
+| `LOCAL_PROXY_PLACEHOLDER_ADDR` | 100.127.255.254 | Reserved: the DNS answer of `--local-proxy` for a private DNS name when TUN mode is off; nothing routes to it |
 | `RELAY_AUTH_CONTEXT` | latchet-relay-auth | Signature context for relay authentication |
 | `NODE_KEY_FILE` | node.key | Node private key file name |
 | `STATE_FILE` | state.json | Node state file name |

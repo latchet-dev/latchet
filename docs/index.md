@@ -5,8 +5,10 @@ library joins your network and can reach the services you allow on other
 machines. It runs as a normal user and opens no port to the internet.
 Traffic is end-to-end encrypted with a post-quantum hybrid key exchange
 (X25519 plus ML-KEM-768). A port that is not published is unreachable. Who can
-reach a published port is set by the access rules, and a new network starts
-with a rule that lets every node reach every other node.
+reach a published port is set by the access rules. A network from
+`latchet-server init`, and the first network the hosted panel creates, start with
+a rule that lets every node reach every other node. A network created through
+the hosted API starts with no rule.
 
 ## Connect a machine
 
