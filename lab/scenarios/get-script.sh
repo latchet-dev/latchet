@@ -158,7 +158,11 @@ docker run --rm --name "${LATCHET_LAB_PROJECT}-get-stage" \
         printf x >> /fixture/http/bad/latchet-linux-amd64.tar.gz
         printf x >> /fixture/http/bad/latchet-linux-amd64-musl.tar.gz
         cp /fixture/http/real/* /fixture/http/badsig/
-        sed -i "1s/^./0/" /fixture/http/badsig/SHA256SUMS
+        # Change the first digit of the first checksum to a different one: the
+        # hash starts with 0 in one run of sixteen, and writing 0 over it would
+        # leave the list as signed.
+        sed -i "1{s/^0/1/;t;s/^./0/}" /fixture/http/badsig/SHA256SUMS
+        if cmp -s /fixture/http/real/SHA256SUMS /fixture/http/badsig/SHA256SUMS; then exit 1; fi
         chmod 0644 /fixture/http/real/* /fixture/http/bad/* /fixture/http/badsig/*
     ' >/dev/null
 # shellcheck disable=SC2016
@@ -176,9 +180,14 @@ install_cmd='IFS= read -r LATCHET_JOIN; export LATCHET_JOIN; export LATCHET_DOWN
 # before anything is unpacked.
 if printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/badsig" --name get-badsig >"$work/badsig.log" 2>&1; then
     echo 'The installer accepted a checksum list the signature does not cover.' >&2
+    cat "$work/badsig.log" >&2
     exit 1
 fi
-grep -q 'release signature did not match' "$work/badsig.log"
+if ! grep -q 'release signature did not match' "$work/badsig.log"; then
+    echo 'The installer rejected the changed checksum list for another reason:' >&2
+    cat "$work/badsig.log" >&2
+    exit 1
+fi
 record 'A checksum list the signature does not cover' "$(cat "$work/badsig.log")"
 lab_compose exec -T systemd test ! -e /usr/local/bin/latchet
 result=0
