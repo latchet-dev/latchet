@@ -29,11 +29,15 @@ pub fn command(program: &str) -> Command {
     Command::new(resolve(program))
 }
 
-/// The full path of a system tool. A name that cannot be found is returned as
-/// it is, so the caller sees the ordinary "not found" error when it starts it.
+/// The full path of a system tool. A tool that cannot be found becomes a path
+/// that does not exist, so starting it fails with "not found" and never falls
+/// back to `execvp` searching `PATH`, which a privileged process must not do.
 pub fn resolve(program: &str) -> PathBuf {
-    find(program).unwrap_or_else(|| PathBuf::from(program))
+    find(program).unwrap_or_else(|| PathBuf::from(MISSING_DIRECTORY).join(program))
 }
+
+/// A directory that does not exist, to hold the path of a tool that is missing.
+const MISSING_DIRECTORY: &str = "/nonexistent-latchet-tool-directory";
 
 /// Looks for a tool in the trusted directories. Only when none of them has it
 /// and this process has no rights beyond its user's is `PATH` used, with a
@@ -156,7 +160,10 @@ mod tests {
         let planted = find(PLANTED);
         if privileged() {
             assert_eq!(planted, None);
-            assert_eq!(resolve(PLANTED), PathBuf::from(PLANTED));
+            assert_eq!(
+                command(PLANTED).output().expect_err("must not run").kind(),
+                std::io::ErrorKind::NotFound
+            );
         } else {
             assert_eq!(planted, Some(dir.join(PLANTED)));
         }
@@ -184,10 +191,15 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_tool_keeps_its_name() {
+    fn a_missing_tool_resolves_to_a_path_that_does_not_exist() {
+        let path = resolve("latchet-no-such-tool");
+        assert!(path.is_absolute() && !path.exists(), "{path:?}");
         assert_eq!(
-            resolve("latchet-no-such-tool"),
-            PathBuf::from("latchet-no-such-tool")
+            command("latchet-no-such-tool")
+                .output()
+                .expect_err("must not run")
+                .kind(),
+            std::io::ErrorKind::NotFound
         );
     }
 }
