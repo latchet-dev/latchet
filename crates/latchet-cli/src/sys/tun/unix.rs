@@ -64,23 +64,44 @@ pub fn fallback_permission_hint() -> String {
 #[cfg(not(target_os = "macos"))]
 pub fn fallback_permission_hint() -> String {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let drop_in = std::fs::read_to_string(INSTALLER_DROP_IN).unwrap_or_default();
     permission_hint_for(
         std::env::var_os("INVOCATION_ID").is_some(),
         &cgroup,
+        &drop_in,
         latchet_proto::naming::download_base(),
     )
 }
 
-/// The hint for a daemon that has (`under_systemd`) or lacks an invocation id
-/// from systemd and whose `/proc/self/cgroup` reads `cgroup`.
+/// The drop-in the install script writes for its system unit.
 #[cfg(not(target_os = "macos"))]
-fn permission_hint_for(under_systemd: bool, cgroup: &str, download_base: &str) -> String {
-    // The installer's system unit is the only latchet.service outside a user
-    // slice; the installer cannot give a user unit the capability.
+const INSTALLER_DROP_IN: &str = "/etc/systemd/system/latchet.service.d/installer.conf";
+
+/// The first words of the line the install script puts at the top of its
+/// drop-in; `scripts/get.sh` writes the same line.
+#[cfg(not(target_os = "macos"))]
+const INSTALLER_MARK: &str = "# Written by the Latchet install script";
+
+/// The hint for a daemon that has (`under_systemd`) or lacks an invocation id
+/// from systemd, whose `/proc/self/cgroup` reads `cgroup`, and whose unit has
+/// the drop-in `drop_in`.
+#[cfg(not(target_os = "macos"))]
+fn permission_hint_for(
+    under_systemd: bool,
+    cgroup: &str,
+    drop_in: &str,
+    download_base: &str,
+) -> String {
+    // Running the script again replaces the unit and the binary, so only a
+    // unit it wrote is sent there; a hand-written or packaged one is not.
+    // The script cannot give a user unit the capability.
     let installed_service = under_systemd
+        && drop_in.lines().any(|line| line.starts_with(INSTALLER_MARK))
         && cgroup.lines().any(|line| {
             let path = line.rsplit(':').next().unwrap_or("");
-            path.ends_with("/latchet.service") && !path.contains("/user")
+            path.ends_with("/latchet.service")
+                && !path.contains("/user.slice/")
+                && !path.contains("/user@")
         });
     if installed_service {
         format!(
@@ -118,13 +139,20 @@ pub fn open_failure(error: &io::Error) -> ErrorObject {
 ///
 /// A Linux TUN device removed under an open descriptor does not wake a reader
 /// waiting on it, so the bridge asks the kernel's interface list instead. macOS
-/// does not let another program remove a utun device.
+/// does not let another program remove a utun device. Without sysfs (a
+/// minimal container or chroot) there is no list to ask, and a healthy device
+/// must not count as gone.
 pub fn device_present(name: &str) -> Option<bool> {
     if cfg!(target_os = "linux") {
-        Some(std::path::Path::new("/sys/class/net").join(name).exists())
+        device_listed(std::path::Path::new("/sys/class/net"), name)
     } else {
         None
     }
+}
+
+/// Whether `name` is in the interface list `net`, when the list is there.
+fn device_listed(net: &std::path::Path, name: &str) -> Option<bool> {
+    net.is_dir().then(|| net.join(name).exists())
 }
 
 /// The name to ask the kernel for.
@@ -239,20 +267,47 @@ mod tests {
     #[test]
     fn the_installed_service_is_told_to_run_the_installer_with_tun() {
         let service = "0::/system.slice/latchet.service\n";
+        let installed =
+            "# Written by the Latchet install script; it replaces this file.\n[Service]\n";
+        let script = "Run the install script again with --tun: curl -fsSL https://get.example | sh -s -- --tun";
         assert_eq!(
-            super::permission_hint_for(true, service, "https://get.example"),
-            "Run the install script again with --tun: curl -fsSL https://get.example | sh -s -- --tun"
+            super::permission_hint_for(true, service, installed, "https://get.example"),
+            script
         );
-        // Another service, a user unit, or no systemd at all: the capability.
-        let user_unit = "0::/user.slice/user-1000.slice/app.slice/latchet.service\n";
-        for (systemd, cgroup) in [
-            (true, "0::/system.slice/other.service\n"),
-            (true, user_unit),
-            (false, service),
-            (true, "0::/\n"),
+        // A custom slice whose name merely starts with "user" is still the
+        // system unit.
+        assert_eq!(
+            super::permission_hint_for(
+                true,
+                "0::/users.slice/latchet.service\n",
+                installed,
+                "https://get.example"
+            ),
+            script
+        );
+        // Another service, a user unit, a unit the script did not write, or
+        // no systemd at all: the capability.
+        // The user manager's unit name is split so it does not read as a
+        // mail address.
+        let user_unit = concat!(
+            "0::/user.slice/user-1000.slice/user",
+            "@1000.service/app.slice/latchet.service\n"
+        );
+        for (systemd, cgroup, drop_in) in [
+            (true, "0::/system.slice/other.service\n", installed),
+            (true, user_unit, installed),
+            (
+                true,
+                concat!("0::/user", "@1000.service/latchet.service\n"),
+                installed,
+            ),
+            (false, service, installed),
+            (true, "0::/\n", installed),
+            (true, service, ""),
+            (true, service, "[Service]\nExecStart=/usr/bin/latchet up\n"),
         ] {
             assert_eq!(
-                super::permission_hint_for(systemd, cgroup, "https://get.example"),
+                super::permission_hint_for(systemd, cgroup, drop_in, "https://get.example"),
                 "Start the daemon as root or with the CAP_NET_ADMIN capability."
             );
         }
@@ -320,6 +375,69 @@ mod tests {
             .contains("b.example"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// The resolver file follows the same rules as the hosts file: a new one
+    /// is world readable under umask 077, and a dangling link is not followed.
+    #[test]
+    fn a_new_resolver_file_is_world_readable_and_a_dangling_link_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "LATCHET_TEST_UMASK_CHILD";
+        const NAME: &str =
+            "sys::tun::unix::tests::a_new_resolver_file_is_world_readable_and_a_dangling_link_is_not_followed";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("umask 077 && exec \"$0\" --exact \"$1\" --test-threads=1")
+                .arg(std::env::current_exe().expect("test binary"))
+                .arg(NAME)
+                .env(CHILD, "1")
+                .status()
+                .expect("run the test under umask 077");
+            assert!(status.success(), "the test failed under umask 077");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("latchet-resolv-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("directory");
+        let domains = latchet_tun::dns::Domains {
+            search: vec![String::from("latchet.internal")],
+            route: Vec::new(),
+        };
+        let answerer = Ipv4Addr::new(100, 127, 255, 53);
+
+        let resolv = dir.join("resolv.conf");
+        let block = ResolvBlock::new(&resolv).with_instance("aaaaaaaa");
+        assert!(block
+            .write(answerer, &domains)
+            .expect("a new resolver file"));
+        let mode = std::fs::metadata(&resolv)
+            .expect("resolver file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o644);
+
+        let outside = dir.join("outside");
+        let link = dir.join("linked-resolv.conf");
+        std::os::unix::fs::symlink(&outside, &link).expect("link");
+        let linked = ResolvBlock::new(&link).with_instance("aaaaaaaa");
+        assert!(!linked.write(answerer, &domains).expect("left alone"));
+        assert!(linked.conflict().is_some());
+        assert!(!outside.exists(), "nothing is created through the link");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_device_is_not_reported_gone_without_an_interface_list() {
+        let dir = std::env::temp_dir().join(format!("latchet-sysfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(super::device_listed(&dir, "latchet0"), None);
+        std::fs::create_dir_all(dir.join("latchet0")).expect("interface");
+        assert_eq!(super::device_listed(&dir, "latchet0"), Some(true));
+        assert_eq!(super::device_listed(&dir, "latchet1"), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_hosts_file_is_the_system_one() {
         assert_eq!(

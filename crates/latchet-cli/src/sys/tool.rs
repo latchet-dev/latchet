@@ -7,16 +7,21 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Directories only an administrator can write to, searched in order. The
-/// last two are where NixOS keeps its system tools and setuid wrappers.
+/// Directories only an administrator can write to, searched in order. After
+/// the usual four: where NixOS keeps its system tools and setuid wrappers,
+/// the default Nix profile of other distributions, and the system profile of
+/// Guix.
 #[cfg(not(windows))]
-const TRUSTED_DIRECTORIES: [&str; 6] = [
+const TRUSTED_DIRECTORIES: [&str; 9] = [
     "/usr/sbin",
     "/sbin",
     "/usr/bin",
     "/bin",
     "/run/current-system/sw/bin",
     "/run/wrappers/bin",
+    "/nix/var/nix/profiles/default/bin",
+    "/run/current-system/profile/sbin",
+    "/run/current-system/profile/bin",
 ];
 
 /// A command for a system tool, started by its full path where one is known.
@@ -30,8 +35,11 @@ pub fn resolve(program: &str) -> PathBuf {
     find(program).unwrap_or_else(|| PathBuf::from(program))
 }
 
-/// Looks for a tool in the trusted directories first. Only when none of them
-/// has it (a distribution with tools elsewhere) is `PATH` used, with a warning.
+/// Looks for a tool in the trusted directories. Only when none of them has it
+/// and this process has no rights beyond its user's is `PATH` used, with a
+/// warning: a privileged process that took `PATH` from whoever started it
+/// (`sudo -E`, for one) would otherwise run whatever that user put there under
+/// the name of a tool the machine does not have.
 #[cfg(not(windows))]
 pub fn find(program: &str) -> Option<PathBuf> {
     use super::resolver::find_in_path;
@@ -43,6 +51,9 @@ pub fn find(program: &str) -> Option<PathBuf> {
     if let Some(found) = find_in_path(program, trusted) {
         return Some(found);
     }
+    if privileged() {
+        return None;
+    }
     let found = find_in_path(program, std::env::var_os("PATH"))?;
     tracing::warn!(
         program,
@@ -50,6 +61,34 @@ pub fn find(program: &str) -> Option<PathBuf> {
         "the tool is not in a system directory, so the one found on PATH is used"
     );
     Some(found)
+}
+
+/// True when this process runs as root or holds any capability. Where that
+/// cannot be read (no /proc), it counts as privileged.
+#[cfg(not(windows))]
+fn privileged() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|status| privileged_status(&status))
+        .unwrap_or(true)
+}
+
+/// Reads [privileged] from the text of `/proc/self/status`: the effective user
+/// id is the second field of `Uid:`, the effective capabilities `CapEff:`.
+#[cfg(not(windows))]
+fn privileged_status(status: &str) -> bool {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::split_whitespace)
+    };
+    let root = field("Uid:")
+        .and_then(|mut ids| ids.nth(1))
+        .is_none_or(|id| id == "0");
+    let capable = field("CapEff:")
+        .and_then(|mut caps| caps.next())
+        .is_none_or(|caps| !caps.trim_start_matches('0').is_empty());
+    root || capable
 }
 
 /// On Windows the tools come from the system directory only, never from
@@ -82,24 +121,66 @@ mod tests {
         );
     }
 
+    /// Runs `find` with `PATH` naming a directory of planted tools: one with
+    /// the name of a system tool, and one the system does not have. The test
+    /// starts itself again with that `PATH`, since `PATH` is the process's.
     #[test]
-    fn a_planted_tool_on_path_does_not_shadow_the_system_one() {
-        let dir = std::env::temp_dir().join(format!("latchet-tool-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fake = dir.join("sh");
-        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fn a_planted_tool_on_path_is_never_used_over_a_system_one_or_when_privileged() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "LATCHET_TEST_PLANTED_PATH";
+        const NAME: &str = "sys::tool::tests::a_planted_tool_on_path_is_never_used_over_a_system_one_or_when_privileged";
+        const PLANTED: &str = "latchet-planted-tool";
+        let Some(dir) = std::env::var_os(CHILD) else {
+            let dir = std::env::temp_dir().join(format!("latchet-tool-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("directory");
+            for name in ["sh", PLANTED] {
+                let fake = dir.join(name);
+                std::fs::write(&fake, "#!/bin/sh\n").expect("tool");
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+                    .expect("mode");
+            }
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(CHILD, &dir)
+                .env("PATH", &dir)
+                .status()
+                .expect("run the test with the planted PATH");
+            std::fs::remove_dir_all(&dir).expect("clean up");
+            assert!(status.success(), "the test failed with the planted PATH");
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let system = find("sh").expect("a system shell");
+        assert!(!system.starts_with(&dir), "{system:?}");
+        assert_eq!(resolve("sh"), system);
+        let planted = find(PLANTED);
+        if privileged() {
+            assert_eq!(planted, None);
+            assert_eq!(resolve(PLANTED), PathBuf::from(PLANTED));
+        } else {
+            assert_eq!(planted, Some(dir.join(PLANTED)));
         }
-        let trusted = std::env::join_paths(TRUSTED_DIRECTORIES).unwrap();
-        let path = std::env::join_paths([dir.as_path()]).unwrap();
-        let found = super::super::resolver::find_in_path("sh", Some(trusted.clone()));
-        assert!(found.is_some_and(|found| !found.starts_with(&dir)));
-        // PATH alone would have picked the planted file.
-        let shadow = super::super::resolver::find_in_path("sh", Some(path));
-        assert_eq!(shadow, Some(fake));
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn root_or_any_capability_is_privileged() {
+        let status = |uid: &str, caps: &str| {
+            format!("Name:\tlatchet\nUid:\t{uid}\nGid:\t0\t0\t0\t0\nCapEff:\t{caps}\n")
+        };
+        assert!(privileged_status(&status("0\t0\t0\t0", "0000000000000000")));
+        assert!(privileged_status(&status(
+            "1000\t0\t0\t0",
+            "0000000000000000"
+        )));
+        assert!(privileged_status(&status(
+            "1000\t1000\t1000\t1000",
+            "0000000000001000"
+        )));
+        assert!(!privileged_status(&status(
+            "1000\t1000\t1000\t1000",
+            "0000000000000000"
+        )));
+        assert!(privileged_status("Name:\tlatchet\n"));
     }
 
     #[test]

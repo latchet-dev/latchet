@@ -1135,14 +1135,14 @@ pub(crate) fn valid_host_name(name: &str) -> bool {
 /// The file is restored to the exact bytes it had before the first write. The
 /// original is copied to a backup file before the first write, so a process that
 /// is killed without running its cleanup still restores the file on the next
-/// start. Every write goes through a temporary file and a rename, and falls back
+/// start, as long as the file still carries this daemon's block: one that was
+/// rewritten since (by DHCP, an administrator or another daemon) is newer than
+/// the backup and is kept. Every write goes through a temporary file and a rename, and falls back
 /// to an in-place write for a resolver file that is a mount point, as in a
 /// container.
 pub struct ResolvBlock {
     path: PathBuf,
     backup: PathBuf,
-    /// The backup an older version without instance tags wrote.
-    legacy_backup: PathBuf,
     instance: String,
     /// Why the file was not changed, when it could not or should not be.
     blocked: Mutex<Option<String>>,
@@ -1155,7 +1155,6 @@ impl ResolvBlock {
         let backup = PathBuf::from(format!("{}.latchet.bak", path.display()));
         Self {
             path,
-            legacy_backup: backup.clone(),
             backup,
             instance: String::new(),
             blocked: Mutex::new(None),
@@ -1254,21 +1253,25 @@ impl ResolvBlock {
     }
 
     /// Restores the exact bytes the first run found and drops the backup.
+    ///
+    /// The backup is written back only while the file still carries this
+    /// daemon's block and no other daemon's. A file someone rewrote after a
+    /// crash holds newer settings than the backup; putting the backup back
+    /// would undo them, so only the stale backup goes.
     pub fn remove(&self) -> io::Result<bool> {
         let _lock = lock_directory_of(&self.path);
-        self.adopt_legacy_backup()?;
         let original = match std::fs::read(&self.backup) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error),
         };
+        let current = read_file_or_empty(&self.path)?;
         // A file that became another program's link after a crash is not ours
-        // to restore into; only the stale backup goes.
-        if managed_elsewhere(&self.path).is_some() {
+        // to restore into either.
+        if managed_elsewhere(&self.path).is_some() || !self.holds_own_block(&current) {
             std::fs::remove_file(&self.backup)?;
             return Ok(false);
         }
-        let current = read_file_or_empty(&self.path)?;
         let changed = current != original;
         if changed {
             write_file(&self.path, &original, &self.instance)?;
@@ -1277,34 +1280,44 @@ impl ResolvBlock {
         Ok(changed)
     }
 
-    /// A backup of an older version without instance tags is the original of
-    /// the run that did not clean up; it becomes this instance's backup.
-    fn adopt_legacy_backup(&self) -> io::Result<()> {
-        if self.legacy_backup != self.backup && !self.backup.exists() && self.legacy_backup.exists()
-        {
-            std::fs::rename(&self.legacy_backup, &self.backup)?;
-        }
-        Ok(())
+    /// True when `current` is still the file this daemon wrote: its block is
+    /// there and no other daemon's is.
+    fn holds_own_block(&self, current: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(current);
+        let own = mark(&self.instance, RESOLV_BEGIN_TEXT);
+        text.lines().any(|line| line.trim() == own)
+            && !other_instance_resolver(&text, &self.instance)
     }
 
     /// The bytes the file had before this module touched it.
     ///
-    /// A backup that exists belongs to a run that did not clean up; it is the
-    /// original, and the file on disk is the rewritten one, so the original is
-    /// used as is.
+    /// A backup that exists while the file still carries this daemon's block
+    /// belongs to a run that did not clean up; it is the original, and the
+    /// file on disk is the rewritten one. A backup next to a file without the
+    /// block is older than the file and is replaced. A block an older version
+    /// without tags left is not part of the original: its answerer is gone.
+    /// The backup of such a version is not taken over, since nothing tells
+    /// whose it is.
     fn original(&self) -> io::Result<Vec<u8>> {
-        self.adopt_legacy_backup()?;
-        match std::fs::read(&self.backup) {
-            Ok(bytes) => Ok(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let current = read_file_or_empty(&self.path)?;
-                // The backup is written before the file is touched, so a crash
-                // after this point can still restore the original.
-                latchet_core::sys::write_atomic_private(&self.backup, &current)?;
-                Ok(current)
+        let current = read_file_or_empty(&self.path)?;
+        if self.holds_own_block(&current) {
+            match std::fs::read(&self.backup) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
         }
+        let text = String::from_utf8_lossy(&current);
+        let stripped = strip_resolver_managed(&text, &self.instance);
+        let original = if stripped == text {
+            current
+        } else {
+            stripped.into_bytes()
+        };
+        // The backup is written before the file is touched, so a crash after
+        // this point can still restore the original.
+        latchet_core::sys::write_atomic_private(&self.backup, &original)?;
+        Ok(original)
     }
 }
 
@@ -1528,21 +1541,39 @@ fn write_file(path: &Path, bytes: &[u8], instance: &str) -> io::Result<()> {
     // must stay one: a rename would replace the link with a plain file, and the
     // machine would keep stale name servers after this process restored it.
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        // A link to nothing is not followed: writing would create a file
+        // wherever it points.
+        if std::fs::metadata(path).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is a link to a file that does not exist", path.display()),
+            ));
+        }
         return std::fs::write(path, bytes);
     }
     let temporary = parent.join(temporary_name(name, instance));
     let _ = std::fs::remove_file(&temporary);
     let metadata = std::fs::metadata(path).ok();
-    let prepared = std::fs::write(&temporary, bytes).and_then(|()| {
+    // Every program reads the resolver file; a new one must not inherit the
+    // daemon's umask.
+    let prepared = crate::sys::tun::create_world_readable(&temporary).and_then(|mut file| {
+        use std::io::Write as _;
+        file.write_all(bytes)?;
         if let Some(metadata) = metadata.as_ref() {
-            std::fs::set_permissions(&temporary, metadata.permissions())?;
+            file.set_permissions(metadata.permissions())?;
         }
         Ok(())
     });
-    if prepared.is_ok() && std::fs::rename(&temporary, path).is_ok() {
+    let renamed = prepared.and_then(|()| std::fs::rename(&temporary, path));
+    let Err(error) = renamed else {
         return Ok(());
-    }
+    };
     let _ = std::fs::remove_file(&temporary);
+    // Only a file that exists can be a mount point a rename cannot replace;
+    // writing in place there keeps its permissions.
+    if metadata.is_none() {
+        return Err(error);
+    }
     std::fs::write(path, bytes)
 }
 
@@ -2927,10 +2958,11 @@ mod tests {
         assert_eq!(instance_tag(&StateLocation::Memory), "00000000");
     }
 
-    /// The resolver file backup is per instance, and the backup of an older
-    /// version is taken over.
+    /// The resolver file backup is per instance. The untagged backup of an
+    /// older version is not taken over, since nothing tells whose it is, but
+    /// the untagged block it left is not restored either.
     #[test]
-    fn a_resolver_backup_of_an_older_version_is_taken_over() {
+    fn an_untagged_resolver_backup_is_not_taken_over() {
         let dir = temp_dir();
         let path = dir.join("resolv.conf");
         std::fs::write(&path, "nameserver 10.0.0.1\n").expect("file");
@@ -2942,17 +2974,89 @@ mod tests {
         assert!(legacy_backup.exists());
         let block = ResolvBlock::new(&path).with_instance("aaaaaaaa");
         assert_ne!(block.backup_path(), legacy_backup);
+        // A cleanup of this instance leaves the untagged file and backup alone.
+        let before = std::fs::read(&path).expect("file");
+        assert!(!block.remove().expect("nothing of ours"));
+        assert_eq!(std::fs::read(&path).expect("file"), before);
+        assert!(legacy_backup.exists());
         block
             .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
             .expect("write");
-        assert!(!legacy_backup.exists());
-        assert!(std::fs::read_to_string(&path)
-            .expect("file")
-            .contains("latchet[aaaaaaaa]"));
+        assert!(legacy_backup.exists());
+        let text = std::fs::read_to_string(&path).expect("file");
+        assert!(text.contains("latchet[aaaaaaaa]"), "{text}");
+        assert!(!text.contains("# latchet: "), "{text}");
         block.remove().expect("remove");
         assert_eq!(
             std::fs::read_to_string(&path).expect("file"),
             "nameserver 10.0.0.1\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A resolver file rewritten after a crash (by DHCP, an administrator)
+    /// is newer than the backup the killed run kept: the cleanup keeps it and
+    /// drops the backup, and the next write starts from it.
+    #[test]
+    fn a_resolver_file_rewritten_after_a_crash_is_not_restored_over() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        std::fs::write(&path, "nameserver 10.0.0.1\n").expect("file");
+        let block = ResolvBlock::new(&path).with_instance("aaaaaaaa");
+        block
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write");
+        assert!(block.backup_path().exists());
+        // Killed here; DHCP writes the file anew.
+        std::fs::write(&path, "nameserver 10.0.0.2\n").expect("dhcp");
+        assert!(!block.remove().expect("stale backup"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "nameserver 10.0.0.2\n"
+        );
+        assert!(!block.backup_path().exists());
+
+        // The same with the next start writing before any cleanup ran.
+        block
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write");
+        std::fs::write(&path, "nameserver 10.0.0.3\n").expect("dhcp");
+        block
+            .write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write again");
+        block.remove().expect("remove");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "nameserver 10.0.0.3\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cleanup of one daemon does not touch a file another daemon on the
+    /// host has its block in.
+    #[test]
+    fn a_resolver_file_of_another_daemon_is_not_restored_over() {
+        let dir = temp_dir();
+        let path = dir.join("resolv.conf");
+        std::fs::write(&path, "nameserver 10.0.0.1\n").expect("file");
+        let mine = ResolvBlock::new(&path).with_instance("aaaaaaaa");
+        mine.write(Ipv4Addr::new(100, 127, 255, 53), &resolver_domains())
+            .expect("write");
+        // Killed; the file is rewritten, and another daemon takes it.
+        std::fs::write(&path, "nameserver 10.0.0.2\n").expect("dhcp");
+        let theirs = ResolvBlock::new(&path).with_instance("bbbbbbbb");
+        theirs
+            .write(Ipv4Addr::new(198, 19, 255, 53), &resolver_domains())
+            .expect("theirs");
+        let by_them = std::fs::read(&path).expect("file");
+        assert!(!mine.remove().expect("not ours"));
+        assert_eq!(std::fs::read(&path).expect("file"), by_them);
+        assert!(!mine.backup_path().exists());
+        assert!(theirs.backup_path().exists());
+        theirs.remove().expect("theirs stops");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "nameserver 10.0.0.2\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

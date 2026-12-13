@@ -2095,7 +2095,8 @@ impl PathLayer {
                 interfaces
                     .into_iter()
                     .filter_map(|interface| match interface.addr {
-                        if_addrs::IfAddr::V4(v4) => Some(IpAddr::V4(v4.ip)),
+                        if_addrs::IfAddr::V4(v4) => (!is_overlay_v4_interface(v4.ip, v4.prefixlen))
+                            .then_some(IpAddr::V4(v4.ip)),
                         if_addrs::IfAddr::V6(v6) => (!is_overlay_v6_interface(v6.ip, v6.prefixlen))
                             .then_some(IpAddr::V6(v6.ip)),
                     })
@@ -2446,21 +2447,30 @@ fn udp_error(error: latchet_sys::UdpError) -> io::Error {
     }
 }
 
-/// True for an address a peer must never probe: the TUN adapter's own
-/// addresses.
+/// True for an address a peer must never probe: the TUN adapter's own IPv6
+/// addresses. The IPv4 one is told by its interface; see
+/// [is_overlay_v4_interface].
 ///
 /// A probe sent to one would enter that peer's own adapter and travel the
 /// overlay as an application datagram instead of reaching the path socket, so
 /// it can never be a direct path and only shows up as a refused UDP stream.
-/// The adapter's IPv4 address is the `.1.1` of whichever candidate block the
-/// node chose, and the choice is not in the network map, so all candidates'
-/// addresses are filtered, whether or not the map has arrived. Only these
-/// single addresses are filtered: a candidate block can be a real LAN.
 fn is_own_overlay(ip: IpAddr, own_ip6: Option<Ipv6Addr>) -> bool {
     match ip {
-        IpAddr::V4(v4) => local_block_self_addrs().any(|own| own == v4),
+        IpAddr::V4(_) => false,
         IpAddr::V6(v6) => own_ip6 == Some(v6) || in_reserved_ipv6(v6),
     }
+}
+
+/// True for the IPv4 address of any TUN adapter on this host, which is no
+/// direct path for the reason given at [is_own_overlay].
+///
+/// The adapter's address is the `.1.1` of whichever candidate block its
+/// daemon chose, and the choice is not in the network map, so every
+/// candidate's `.1.1` counts, whether or not the map has arrived. The adapter
+/// carries it as a host address (`/32`); a candidate block can be a real LAN,
+/// where the same address comes with its subnet and stays a candidate.
+fn is_overlay_v4_interface(ip: Ipv4Addr, prefix_len: u8) -> bool {
+    prefix_len == 32 && local_block_self_addrs().any(|own| own == ip)
 }
 
 /// The prefix length a TUN adapter gives its IPv6 overlay address.
@@ -2773,9 +2783,18 @@ mod tests {
         // Without a map, every block's adapter address and the reserved IPv6
         // prefix are already filtered.
         for own in ["100.127.1.1", "198.19.1.1", "198.18.1.1", "10.213.1.1"] {
-            let ip: IpAddr = own.parse().unwrap();
-            assert!(super::is_own_overlay(ip, None), "{own}");
+            let ip: Ipv4Addr = own.parse().unwrap();
+            assert!(super::is_overlay_v4_interface(ip, 32), "{own}");
+            // The same address on a LAN interface, with its subnet, is the
+            // host's real address (a router at 10.213.1.1, say).
+            assert!(!super::is_overlay_v4_interface(ip, 24), "{own}");
+            assert!(!super::is_overlay_v4_interface(ip, 16), "{own}");
+            assert!(!super::is_own_overlay(IpAddr::V4(ip), None), "{own}");
         }
+        assert!(!super::is_overlay_v4_interface(
+            "10.213.4.4".parse().unwrap(),
+            32
+        ));
         for reserved in ["fd81:a0f3:8d5a::1", "fd81:a0f3:8d5a:ffff::7"] {
             let ip: IpAddr = reserved.parse().unwrap();
             assert!(super::is_own_overlay(ip, None), "{reserved}");

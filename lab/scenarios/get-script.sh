@@ -220,6 +220,8 @@ system_setting() { # NAME: what the running node reports (True, False, an addres
 # runs the plain start command.
 check_plain_unit() {
     lab_compose exec -T systemd grep -Fxq 'ExecStart=/usr/local/bin/latchet up --state-dir /var/lib/latchet --json' "$system_unit"
+    # The daemon tells the script's unit apart by this line.
+    lab_compose exec -T systemd grep -q '^# Written by the Latchet install script' "$system_unit"
 }
 check_system_router() {
     [ "$(system_pid)" -gt 0 ]

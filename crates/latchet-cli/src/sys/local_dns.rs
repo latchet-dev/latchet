@@ -10,7 +10,7 @@ use std::net::SocketAddrV4;
 
 use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_tun::dns::{Records, Responder, MAX_MESSAGE};
+use latchet_tun::dns::{Records, Responder};
 use tokio::task::JoinHandle;
 
 /// A running answerer. Dropping it stops it.
@@ -41,12 +41,14 @@ pub async fn start(node: Node, listen: SocketAddrV4) -> Result<Option<LocalDns>,
     }))
 }
 
-/// Receives the next datagram; `None` once the socket is unusable.
+/// The size of the buffer a DNS socket receives into.
 ///
-/// Windows reports an earlier answer that found no listener as an error of the
-/// next receive. The socket itself is fine, so that error is skipped; ending
-/// the loop on it would let any client that closes its port before the answer
-/// arrives switch the answerer off.
+/// Larger than any message the answerer takes, so an oversized datagram
+/// arrives whole and is dropped by the answerer instead of failing the
+/// receive: Windows reports a datagram larger than the buffer as an error.
+pub(super) const RECEIVE_BUFFER: usize = 4096;
+
+/// Receives the next datagram; `None` once the socket is unusable.
 pub(super) async fn receive(
     socket: &tokio::net::UdpSocket,
     buffer: &mut [u8],
@@ -54,10 +56,27 @@ pub(super) async fn receive(
     loop {
         match socket.recv_from(buffer).await {
             Ok(received) => return Some(received),
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
+            Err(error) if passing(&error) => continue,
             Err(_) => return None,
         }
     }
+}
+
+/// Windows' "message too long": a datagram larger than the buffer.
+const WSAEMSGSIZE: i32 = 10040;
+
+/// True for a receive error that says nothing about the socket, which is
+/// still fine; ending the loop on one would let any client switch the
+/// answerer off.
+///
+/// Windows reports an earlier answer that found no listener as an error of
+/// the next receive, and a datagram too large for the buffer as one; a
+/// signal can interrupt any receive.
+fn passing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
+    ) || (cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE))
 }
 
 /// Answers datagrams, following the network map of the node.
@@ -65,7 +84,7 @@ pub(super) async fn receive(
 /// The input is bounded by the answerer itself: a message larger than the
 /// classic DNS limit is dropped, and an answer is never larger than that.
 async fn serve(node: Node, socket: tokio::net::UdpSocket, mut responder: Responder) {
-    let mut buffer = vec![0u8; MAX_MESSAGE + 1];
+    let mut buffer = vec![0u8; RECEIVE_BUFFER];
     let mut version = 0u64;
     loop {
         let Some((length, source)) = receive(&socket, &mut buffer).await else {
@@ -80,5 +99,43 @@ async fn serve(node: Node, socket: tokio::net::UdpSocket, mut responder: Respond
         if let Some(reply) = responder.answer(&buffer[..length], latchet_tun::now_ms()) {
             let _ = socket.send_to(&reply, source).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_that_leave_the_socket_usable_do_not_end_the_answerer() {
+        use std::io::{Error, ErrorKind};
+        assert!(passing(&Error::from(ErrorKind::ConnectionReset)));
+        assert!(passing(&Error::from(ErrorKind::Interrupted)));
+        assert_eq!(
+            passing(&Error::from_raw_os_error(WSAEMSGSIZE)),
+            cfg!(windows)
+        );
+        assert!(!passing(&Error::from(ErrorKind::PermissionDenied)));
+    }
+
+    /// An oversized datagram is dropped and the next query still answered.
+    #[tokio::test]
+    async fn an_oversized_datagram_does_not_stop_the_answerer() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = socket.local_addr().expect("address");
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        client.send_to(&[0u8; 1400], address).await.expect("send");
+        let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(b"\x01a\x00\x00\x01\x00\x01");
+        client.send_to(&query, address).await.expect("send");
+        let mut buffer = vec![0u8; RECEIVE_BUFFER];
+        let (length, _) = receive(&socket, &mut buffer).await.expect("first");
+        assert_eq!(length, 1400, "the whole datagram arrives");
+        let (length, _) = receive(&socket, &mut buffer).await.expect("second");
+        assert_eq!(&buffer[..length], &query[..]);
     }
 }

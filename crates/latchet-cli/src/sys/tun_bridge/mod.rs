@@ -383,7 +383,7 @@ impl SourceLimit {
 /// classic DNS limit is dropped, and the answer is never larger than that limit.
 /// `limited` is set for an address other hosts can reach.
 async fn serve_dns(socket: tokio::net::UdpSocket, responder: Arc<Mutex<Responder>>, limited: bool) {
-    let mut buffer = vec![0u8; latchet_tun::dns::MAX_MESSAGE + 1];
+    let mut buffer = vec![0u8; crate::sys::local_dns::RECEIVE_BUFFER];
     let mut limit = SourceLimit::default();
     loop {
         let Some((length, source)) = crate::sys::local_dns::receive(&socket, &mut buffer).await

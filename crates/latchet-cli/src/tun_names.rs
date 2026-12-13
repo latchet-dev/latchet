@@ -355,6 +355,9 @@ pub struct NameFiles {
     checks: Option<SharedChecks>,
     /// The notes the last self-check gave.
     notes: Vec<Note>,
+    /// What the last write said about the answerer being unused, kept for a
+    /// self-check that is connected after the first write.
+    dns_unused: Option<String>,
 }
 
 impl NameFiles {
@@ -372,11 +375,19 @@ impl NameFiles {
             claims: Vec::new(),
             checks: None,
             notes: Vec::new(),
+            dns_unused: None,
         }
     }
 
     /// Where the self-check publishes its notes for `status` and `doctor`.
+    ///
+    /// The bridge writes the files once before the self-check exists; what
+    /// that write found is handed over here, since a later write of the same
+    /// names is skipped and would never report it.
     pub fn set_checks(&mut self, checks: SharedChecks) {
+        if let Ok(mut shared) = checks.lock() {
+            shared.dns_unused = self.dns_unused.clone();
+        }
         self.checks = Some(checks);
     }
 
@@ -439,7 +450,7 @@ impl NameFiles {
 
     /// Tells status and doctor whether the answerer is really connected and,
     /// when it is not, what names the peers instead.
-    fn publish_dns_unused(&self, reason: Option<String>) {
+    fn publish_dns_unused(&mut self, reason: Option<String>) {
         let text = reason.map(|reason| match &self.hosts_failure {
             None if self.hosts.is_some() => {
                 format!("{reason}; the hosts file names the peers")
@@ -451,9 +462,10 @@ impl NameFiles {
         });
         if let Some(checks) = &self.checks {
             if let Ok(mut checks) = checks.lock() {
-                checks.dns_unused = text;
+                checks.dns_unused = text.clone();
             }
         }
+        self.dns_unused = text;
     }
 
     /// Writes the hosts block alone and reports whether the file changed.
@@ -1813,6 +1825,34 @@ mod tests {
         );
         let text = std::fs::read_to_string(&path).expect("hosts");
         assert!(text.contains(&set.own_name), "{text}");
+    }
+
+    /// The bridge writes the files before the self-check is connected; a
+    /// resolver the first write could not use must still reach doctor, since
+    /// the next write of the same names is skipped.
+    #[test]
+    fn a_resolver_failure_of_the_first_write_reaches_checks_connected_later() {
+        let (set, files, _path, _map) = set_with_file("");
+        struct Refusing;
+        impl crate::tun::CommandRunner for Refusing {
+            fn run(&self, _: &str, _: &[String]) -> io::Result<crate::tun::CommandOutput> {
+                Ok(crate::tun::CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: String::from("Failed to set DNS configuration"),
+                })
+            }
+        }
+        let link =
+            crate::sys::resolver::ResolvedLink::new("resolvectl", "latchet0", Arc::new(Refusing));
+        lock_files(&files).resolver = Some(Arc::new(Resolver::Resolved(link)));
+        assert!(lock_files(&files).write(&set).is_err());
+        let checks: SharedChecks = Default::default();
+        lock_files(&files).set_checks(Arc::clone(&checks));
+        let unused = checks.lock().expect("checks").dns_unused.clone();
+        let unused = unused.expect("the first write's failure is kept");
+        assert!(unused.contains("the update failed"), "{unused}");
+        assert!(unused.contains("hosts file names the peers"), "{unused}");
     }
 
     /// The task looks the name up once at the start and again after a write,

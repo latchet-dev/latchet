@@ -555,6 +555,9 @@ case "$mode" in
         fi
         as_root install -d -m 0755 /etc/systemd/system/latchet.service.d
         {
+            # The daemon reads this line to tell its own unit from a hand-written
+            # or packaged one before it suggests running this script again.
+            printf '# Written by the Latchet install script; it replaces this file.\n'
             printf '[Service]\n'
             printf 'ExecStart=\n'
             printf 'ExecStart=/usr/local/bin/latchet up --state-dir /var/lib/latchet --json\n'

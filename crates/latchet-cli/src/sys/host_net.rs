@@ -26,16 +26,14 @@ const MAX_LINES: usize = 4096;
 /// exists. Windows names the interface of a route by its address, so that is
 /// how its rows are told apart there; elsewhere the device name does it.
 ///
-/// `probe` keeps the last fake-ip probe of a running bridge, which is asked
-/// again only when the name servers or the default gateways changed; without
-/// it the probe always runs.
+/// `probe` says whether and how the fake-ip probe runs; see [FakeIp].
 ///
 /// An error means the host cannot be inspected here.
 pub fn gather(
     resolv_conf: &Path,
     control_host: Option<&str>,
     own_adapter: Option<Ipv4Addr>,
-    probe: Option<&FakeIpProbe>,
+    probe: FakeIp<'_>,
 ) -> io::Result<HostFacts> {
     let (interfaces, (routes, gateways)) = if cfg!(target_os = "macos") {
         let addresses = run_tool("ifconfig", &[])?;
@@ -70,19 +68,43 @@ pub fn gather(
         facts.control = resolve_ipv4(host);
     }
     facts.fake_ip = match probe {
-        Some(probe) => probe.answer(&facts.nameservers, &facts.gateways, fake_ip_probe),
-        None => fake_ip_probe(),
+        FakeIp::Probe => fake_ip_probe().flatten(),
+        FakeIp::Remembered(probe) => probe.answer(
+            &facts.nameservers,
+            &facts.gateways,
+            std::time::Instant::now(),
+            fake_ip_probe,
+        ),
+        FakeIp::Skip => None,
     };
     Ok(facts)
+}
+
+/// How a reading of the host learns whether the system resolver hands out
+/// fake-ip addresses.
+#[derive(Clone, Copy)]
+pub enum FakeIp<'a> {
+    /// Asks the resolver now.
+    Probe,
+    /// Uses the last answer of a running bridge while it still stands; see
+    /// [FakeIpProbe].
+    Remembered(&'a FakeIpProbe),
+    /// Does not ask: the caller does not look at the answer, and the lookup
+    /// may wait for a slow resolver.
+    Skip,
 }
 
 /// The last fake-ip probe and the name servers and default gateways it was
 /// made under.
 ///
-/// A fake-ip DNS server comes with a change of the host's name servers or of
-/// the router it sits on, so the probe, a lookup through the system resolver
-/// that may wait for a slow server, is not repeated every monitor round while
-/// neither changed.
+/// A fake-ip DNS server usually comes with a change of the host's name servers
+/// or of the router it sits on, so the probe, a lookup through the system
+/// resolver that may wait for a slow server, is not repeated every monitor
+/// round while neither changed. Not always: behind systemd-resolved the name
+/// server stays 127.0.0.53, and a router can switch fake-ip on in place. So an
+/// answer stands for [FAKE_IP_PROBE_KEEP] at most, and a lookup that did not
+/// finish (no network yet at boot, a resolver that does not answer) is not
+/// remembered at all.
 #[derive(Default)]
 pub struct FakeIpProbe {
     last: std::sync::Mutex<Option<ProbeRecord>>,
@@ -91,34 +113,58 @@ pub struct FakeIpProbe {
 struct ProbeRecord {
     nameservers: Vec<Ipv4Addr>,
     gateways: Vec<Ipv4Addr>,
+    at: std::time::Instant,
     answer: Option<Ipv4Addr>,
 }
 
+/// How long a fake-ip probe answer stands while the name servers and the
+/// gateways stay the same.
+pub const FAKE_IP_PROBE_KEEP: Duration = Duration::from_secs(300);
+
 impl FakeIpProbe {
-    /// The fake-ip answer under these name servers and gateways: the last one
-    /// when neither changed since, otherwise a new `probe`.
+    /// The fake-ip answer under these name servers and gateways at `now`: the
+    /// last one when neither changed and it is recent, otherwise a new
+    /// `probe`. The probe gives `None` when the lookup did not finish, and
+    /// `Some` of its answer otherwise.
     pub fn answer(
         &self,
         nameservers: &[Ipv4Addr],
         gateways: &[Ipv4Addr],
-        probe: impl FnOnce() -> Option<Ipv4Addr>,
+        now: std::time::Instant,
+        probe: impl FnOnce() -> Option<Option<Ipv4Addr>>,
     ) -> Option<Ipv4Addr> {
         let mut last = self
             .last
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(record) = last.as_ref() {
-            if record.nameservers == nameservers && record.gateways == gateways {
+            if record.nameservers == nameservers
+                && record.gateways == gateways
+                && now.saturating_duration_since(record.at) < FAKE_IP_PROBE_KEEP
+            {
                 return record.answer;
             }
         }
-        let answer = probe();
+        let Some(answer) = probe() else {
+            *last = None;
+            return None;
+        };
         *last = Some(ProbeRecord {
             nameservers: nameservers.to_vec(),
             gateways: gateways.to_vec(),
+            at: now,
             answer,
         });
         answer
+    }
+
+    /// Drops the remembered answer, so the next reading asks again: a finding
+    /// that must be confirmed is not confirmed by the answer that led to it.
+    pub fn forget(&self) {
+        *self
+            .last
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -128,11 +174,12 @@ impl FakeIpProbe {
 const FAKE_IP_PROBE_WAIT: Duration = Duration::from_millis(1500);
 
 /// Looks the public probe name up through the system resolver and returns the
-/// answer that can only be a fake-ip address, if there is one.
+/// answer that can only be a fake-ip address, if there is one, or `None` when
+/// the lookup did not finish with an answer.
 ///
 /// The lookup runs on its own thread so the wait is bounded; a lookup that
 /// outlasts it finishes in the background and is dropped.
-fn fake_ip_probe() -> Option<Ipv4Addr> {
+fn fake_ip_probe() -> Option<Option<Ipv4Addr>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name(String::from("fake-ip-probe"))
@@ -143,7 +190,11 @@ fn fake_ip_probe() -> Option<Ipv4Addr> {
         })
         .ok()?;
     let answers = receiver.recv_timeout(FAKE_IP_PROBE_WAIT).ok()?;
-    latchet_tun::block::fake_ip_answer(&answers)
+    if answers.is_empty() {
+        // The name always resolves somewhere; no address is a failed lookup.
+        return None;
+    }
+    Some(latchet_tun::block::fake_ip_answer(&answers))
 }
 
 /// Finds Tailscale's footprint on this Linux host: its interface, or the
@@ -756,18 +807,25 @@ mod tests {
     use super::*;
 
     /// The probe runs at the first reading and again only after the name
-    /// servers or the default gateways changed; in between the last answer
-    /// stands.
+    /// servers or the default gateways changed, or the answer got old; in
+    /// between the last answer stands.
     #[test]
-    fn the_fake_ip_probe_runs_again_only_when_dns_or_gateway_changed() {
+    fn the_fake_ip_probe_runs_again_only_when_dns_or_gateway_changed_or_it_aged() {
         let probe = FakeIpProbe::default();
         let runs = std::cell::Cell::new(0);
+        let start = std::time::Instant::now();
         let fake = Some(Ipv4Addr::new(198, 18, 61, 252));
-        let ask = |servers: &[Ipv4Addr], gateways: &[Ipv4Addr], says: Option<Ipv4Addr>| {
-            probe.answer(servers, gateways, || {
+        let ask_at = |servers: &[Ipv4Addr],
+                      gateways: &[Ipv4Addr],
+                      at: std::time::Instant,
+                      says: Option<Option<Ipv4Addr>>| {
+            probe.answer(servers, gateways, at, || {
                 runs.set(runs.get() + 1);
                 says
             })
+        };
+        let ask = |servers: &[Ipv4Addr], gateways: &[Ipv4Addr], says: Option<Ipv4Addr>| {
+            ask_at(servers, gateways, start, Some(says))
         };
         let plain = [Ipv4Addr::new(192, 168, 1, 1)];
         let router = [Ipv4Addr::new(192, 168, 1, 1)];
@@ -787,6 +845,39 @@ mod tests {
         let moved = [Ipv4Addr::new(10, 0, 0, 1)];
         assert_eq!(ask(&other, &moved, None), None);
         assert_eq!(runs.get(), 3);
+        // The same name server and router (127.0.0.53 behind
+        // systemd-resolved) after a while: asked again.
+        let later = start + FAKE_IP_PROBE_KEEP;
+        assert_eq!(ask_at(&other, &moved, later, Some(fake)), fake);
+        assert_eq!(runs.get(), 4);
+        // Forgotten: asked again at once.
+        probe.forget();
+        assert_eq!(ask_at(&other, &moved, later, Some(None)), None);
+        assert_eq!(runs.get(), 5);
+    }
+
+    /// A lookup that did not finish (no network yet at boot) is not taken for
+    /// a resolver without fake-ip: the next reading asks again and sees the
+    /// fake-ip answer the router gives once it is up.
+    #[test]
+    fn a_fake_ip_probe_that_did_not_finish_is_not_remembered() {
+        let probe = FakeIpProbe::default();
+        let runs = std::cell::Cell::new(0);
+        let now = std::time::Instant::now();
+        let servers = [Ipv4Addr::new(127, 0, 0, 53)];
+        let router = [Ipv4Addr::new(192, 168, 1, 1)];
+        let fake = Some(Ipv4Addr::new(198, 18, 0, 7));
+        let ask = |says: Option<Option<Ipv4Addr>>| {
+            probe.answer(&servers, &router, now, || {
+                runs.set(runs.get() + 1);
+                says
+            })
+        };
+        assert_eq!(ask(None), None);
+        assert_eq!(ask(Some(fake)), fake);
+        assert_eq!(runs.get(), 2);
+        assert_eq!(ask(None), fake);
+        assert_eq!(runs.get(), 2);
     }
 
     #[test]

@@ -277,6 +277,42 @@ pub fn remove_stale_own(instance: &str) -> io::Result<bool> {
     Ok(false)
 }
 
+/// The file in the state directory that says a TUN run of this node may have
+/// set resolver settings that only a command can read back: the NRPT rules of
+/// Windows, where looking for them starts PowerShell.
+const SETTINGS_MARK: &str = "resolver-settings";
+
+/// Notes in the state directory that a TUN run sets per-domain resolver
+/// settings, before it sets any, so a start without TUN after a killed run
+/// knows to look for them.
+pub fn note_settings(state_dir: &Path) {
+    if cfg!(windows) {
+        let _ = std::fs::write(state_dir.join(SETTINGS_MARK), b"");
+    }
+}
+
+/// For a start without TUN mode: removes the per-domain resolver settings of
+/// instance `instance` a killed TUN run left behind, and reports whether there
+/// were any. macOS reads its resolver directory, which costs nothing; Windows
+/// looks only when the state directory says a TUN run set rules.
+pub fn remove_stale_own_without_tun(instance: &str, state_dir: &Path) -> io::Result<bool> {
+    stale_own_after_mark(cfg!(windows), state_dir, || remove_stale_own(instance))
+}
+
+fn stale_own_after_mark(
+    needs_mark: bool,
+    state_dir: &Path,
+    remove: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    let mark = state_dir.join(SETTINGS_MARK);
+    if needs_mark && !mark.exists() {
+        return Ok(false);
+    }
+    let removed = remove()?;
+    let _ = std::fs::remove_file(mark);
+    Ok(removed)
+}
+
 /// Picks the first connection the machine offers, in the fixed order.
 pub fn detect(
     device: &str,
@@ -990,6 +1026,36 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where looking costs a PowerShell run, the leftovers of a killed TUN
+    /// run are looked for only after a TUN run noted that it set some.
+    #[test]
+    fn stale_resolver_settings_are_looked_for_only_after_a_noted_run() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-settings-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("state directory");
+        let looked = std::cell::Cell::new(0);
+        let look = || {
+            looked.set(looked.get() + 1);
+            Ok(true)
+        };
+        assert!(!stale_own_after_mark(true, &dir, look).expect("not looked"));
+        assert_eq!(looked.get(), 0);
+        std::fs::write(dir.join(SETTINGS_MARK), b"").expect("mark");
+        assert!(stale_own_after_mark(true, &dir, look).expect("looked"));
+        assert_eq!(looked.get(), 1);
+        assert!(
+            !dir.join(SETTINGS_MARK).exists(),
+            "the mark goes with the leftovers"
+        );
+        assert!(!stale_own_after_mark(true, &dir, look).expect("not again"));
+        assert_eq!(looked.get(), 1);
+        // Where looking is cheap, it does not wait for a mark.
+        assert!(stale_own_after_mark(false, &dir, look).expect("looked"));
+        assert_eq!(looked.get(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::sync::Mutex;
 
     fn resolver_dir(tag: &str) -> PathBuf {
