@@ -118,13 +118,20 @@ pub fn open_failure(error: &io::Error) -> ErrorObject {
 ///
 /// A Linux TUN device removed under an open descriptor does not wake a reader
 /// waiting on it, so the bridge asks the kernel's interface list instead. macOS
-/// does not let another program remove a utun device.
+/// does not let another program remove a utun device. Without sysfs (a
+/// minimal container or chroot) there is no list to ask, and a healthy device
+/// must not count as gone.
 pub fn device_present(name: &str) -> Option<bool> {
     if cfg!(target_os = "linux") {
-        Some(std::path::Path::new("/sys/class/net").join(name).exists())
+        device_listed(std::path::Path::new("/sys/class/net"), name)
     } else {
         None
     }
+}
+
+/// Whether `name` is in the interface list `net`, when the list is there.
+fn device_listed(net: &std::path::Path, name: &str) -> Option<bool> {
+    net.is_dir().then(|| net.join(name).exists())
 }
 
 /// The name to ask the kernel for.
@@ -369,6 +376,17 @@ mod tests {
         assert!(!linked.write(answerer, &domains).expect("left alone"));
         assert!(linked.conflict().is_some());
         assert!(!outside.exists(), "nothing is created through the link");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_device_is_not_reported_gone_without_an_interface_list() {
+        let dir = std::env::temp_dir().join(format!("latchet-sysfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(super::device_listed(&dir, "latchet0"), None);
+        std::fs::create_dir_all(dir.join("latchet0")).expect("interface");
+        assert_eq!(super::device_listed(&dir, "latchet0"), Some(true));
+        assert_eq!(super::device_listed(&dir, "latchet1"), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
