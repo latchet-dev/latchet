@@ -567,6 +567,9 @@ case "$mode" in
             systemd_caps="${systemd_caps:+$systemd_caps }CAP_NET_BIND_SERVICE"
         fi
         as_root install -d -m 0755 /etc/systemd/system/latchet.service.d
+        # Written to a file first and installed readable by everyone, like the
+        # unit it amends, so `systemctl cat` works without root; the umask
+        # above would otherwise make it private.
         {
             # The daemon reads this line to tell its own unit from a hand-written
             # or packaged one before it suggests running this script again.
@@ -592,7 +595,8 @@ case "$mode" in
                 # opened, and the daemon rewrites it in place.
                 printf 'ReadWritePaths=-/etc/hosts\n'
             fi
-        } | as_root tee /etc/systemd/system/latchet.service.d/installer.conf >/dev/null
+        } >"$work/installer.conf"
+        as_root install -m 0644 "$work/installer.conf" /etc/systemd/system/latchet.service.d/installer.conf
         as_root systemctl daemon-reload
         if [ "$configured" = true ]; then
             write_bootstrap

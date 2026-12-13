@@ -77,5 +77,5 @@ or `curl`.
   `forward api.example.com 172.17.0.1`. A program inside the container that uses
   the library or the proxy needs none of this.
 - Browsers that use their own DNS over HTTPS ("secure DNS") skip the system
-  resolver and cannot see the private name. Turn that setting off for the browser.
+  resolver and cannot see the private DNS name. Turn that setting off for the browser.
 - If a name is also a host name a route covers, the name wins.
