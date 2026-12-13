@@ -103,11 +103,14 @@ pub struct UpArgs {
     ///
     /// Needs --tun: the answerer listens on an address in the local address
     /// block (it ends in .255.53) that is routed into the TUN device. Plain
-    /// --dns connects it to the system resolver per domain (systemd-resolved,
-    /// NetworkManager in its dnsmasq mode, or the dnsmasq of an OpenWrt
-    /// router) and writes only the hosts file when the machine has none of them. --dns=resolv-conf puts the
-    /// answerer among the machine's servers instead (through openresolv, or
-    /// by editing the resolver file), where it sees every query.
+    /// --dns connects it to the system resolver for the network's domains
+    /// only: through files in /etc/resolver on macOS, rules of the Name
+    /// Resolution Policy Table on Windows, and on Linux through
+    /// systemd-resolved, NetworkManager in its dnsmasq mode or the dnsmasq of
+    /// an OpenWrt router. A Linux machine with none of them gets only the
+    /// hosts file. --dns=resolv-conf puts the answerer among the
+    /// machine's servers instead (through openresolv, or by editing the
+    /// resolver file), where it sees every query.
     #[arg(
         long,
         value_enum,
@@ -308,7 +311,7 @@ pub enum Command {
         #[arg(long)]
         new: bool,
     },
-    /// Show the browser and system proxy: no password, only private DNS names go through Latchet.
+    /// Show the browser and system proxy: no password, only private DNS names and routed addresses go through Latchet.
     ///
     /// It also reports what this machine already does about proxies.
     ///
@@ -319,8 +322,9 @@ pub enum Command {
     ///
     /// With --env it prints the environment variables that make curl, git and
     /// most command line programs use the proxy (PowerShell syntax on Windows):
-    /// `eval "$(latchet local-proxy --env)"`. Private DNS names go through
-    /// Latchet; every other address is connected directly.
+    /// `eval "$(latchet local-proxy --env)"`. Private DNS names and the
+    /// addresses of the routes this node may use go through Latchet; every
+    /// other address is connected directly.
     LocalProxy {
         /// Print the proxy environment variables instead of the report.
         #[arg(long)]
@@ -3074,6 +3078,33 @@ fn print_json<T: serde::Serialize>(value: &T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The help of --dns names how each system is connected, and the help
+    /// of local-proxy says that routed addresses go through it too.
+    #[test]
+    fn the_help_names_every_system_and_what_the_local_proxy_carries() {
+        use clap::CommandFactory as _;
+        let mut command = Cli::command();
+        command.build();
+        let up = command.find_subcommand("up").expect("up");
+        let dns = up
+            .get_arguments()
+            .find(|argument| argument.get_id() == "dns")
+            .and_then(|argument| argument.get_long_help())
+            .expect("dns help")
+            .to_string();
+        for system in ["macOS", "Windows", "Linux"] {
+            assert!(dns.contains(system), "{system}: {dns}");
+        }
+        let proxy = command.find_subcommand("local-proxy").expect("local-proxy");
+        let about = format!(
+            "{} {}",
+            proxy.get_about().expect("about"),
+            proxy.get_long_about().expect("long about")
+        );
+        assert!(about.contains("routed addresses"), "{about}");
+        assert!(about.contains("routes this node may use"), "{about}");
+    }
 
     /// A full network turns the join away for good; doctor says so instead
     /// of calling the key unverified.
