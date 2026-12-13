@@ -64,23 +64,44 @@ pub fn fallback_permission_hint() -> String {
 #[cfg(not(target_os = "macos"))]
 pub fn fallback_permission_hint() -> String {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let drop_in = std::fs::read_to_string(INSTALLER_DROP_IN).unwrap_or_default();
     permission_hint_for(
         std::env::var_os("INVOCATION_ID").is_some(),
         &cgroup,
+        &drop_in,
         latchet_proto::naming::download_base(),
     )
 }
 
-/// The hint for a daemon that has (`under_systemd`) or lacks an invocation id
-/// from systemd and whose `/proc/self/cgroup` reads `cgroup`.
+/// The drop-in the install script writes for its system unit.
 #[cfg(not(target_os = "macos"))]
-fn permission_hint_for(under_systemd: bool, cgroup: &str, download_base: &str) -> String {
-    // The installer's system unit is the only latchet.service outside a user
-    // slice; the installer cannot give a user unit the capability.
+const INSTALLER_DROP_IN: &str = "/etc/systemd/system/latchet.service.d/installer.conf";
+
+/// The first words of the line the install script puts at the top of its
+/// drop-in; `scripts/get.sh` writes the same line.
+#[cfg(not(target_os = "macos"))]
+const INSTALLER_MARK: &str = "# Written by the Latchet install script";
+
+/// The hint for a daemon that has (`under_systemd`) or lacks an invocation id
+/// from systemd, whose `/proc/self/cgroup` reads `cgroup`, and whose unit has
+/// the drop-in `drop_in`.
+#[cfg(not(target_os = "macos"))]
+fn permission_hint_for(
+    under_systemd: bool,
+    cgroup: &str,
+    drop_in: &str,
+    download_base: &str,
+) -> String {
+    // Running the script again replaces the unit and the binary, so only a
+    // unit it wrote is sent there; a hand-written or packaged one is not.
+    // The script cannot give a user unit the capability.
     let installed_service = under_systemd
+        && drop_in.lines().any(|line| line.starts_with(INSTALLER_MARK))
         && cgroup.lines().any(|line| {
             let path = line.rsplit(':').next().unwrap_or("");
-            path.ends_with("/latchet.service") && !path.contains("/user")
+            path.ends_with("/latchet.service")
+                && !path.contains("/user.slice/")
+                && !path.contains("/user@")
         });
     if installed_service {
         format!(
@@ -246,20 +267,47 @@ mod tests {
     #[test]
     fn the_installed_service_is_told_to_run_the_installer_with_tun() {
         let service = "0::/system.slice/latchet.service\n";
+        let installed =
+            "# Written by the Latchet install script; it replaces this file.\n[Service]\n";
+        let script = "Run the install script again with --tun: curl -fsSL https://get.example | sh -s -- --tun";
         assert_eq!(
-            super::permission_hint_for(true, service, "https://get.example"),
-            "Run the install script again with --tun: curl -fsSL https://get.example | sh -s -- --tun"
+            super::permission_hint_for(true, service, installed, "https://get.example"),
+            script
         );
-        // Another service, a user unit, or no systemd at all: the capability.
-        let user_unit = "0::/user.slice/user-1000.slice/app.slice/latchet.service\n";
-        for (systemd, cgroup) in [
-            (true, "0::/system.slice/other.service\n"),
-            (true, user_unit),
-            (false, service),
-            (true, "0::/\n"),
+        // A custom slice whose name merely starts with "user" is still the
+        // system unit.
+        assert_eq!(
+            super::permission_hint_for(
+                true,
+                "0::/users.slice/latchet.service\n",
+                installed,
+                "https://get.example"
+            ),
+            script
+        );
+        // Another service, a user unit, a unit the script did not write, or
+        // no systemd at all: the capability.
+        // The user manager's unit name is split so it does not read as a
+        // mail address.
+        let user_unit = concat!(
+            "0::/user.slice/user-1000.slice/user",
+            "@1000.service/app.slice/latchet.service\n"
+        );
+        for (systemd, cgroup, drop_in) in [
+            (true, "0::/system.slice/other.service\n", installed),
+            (true, user_unit, installed),
+            (
+                true,
+                concat!("0::/user", "@1000.service/latchet.service\n"),
+                installed,
+            ),
+            (false, service, installed),
+            (true, "0::/\n", installed),
+            (true, service, ""),
+            (true, service, "[Service]\nExecStart=/usr/bin/latchet up\n"),
         ] {
             assert_eq!(
-                super::permission_hint_for(systemd, cgroup, "https://get.example"),
+                super::permission_hint_for(systemd, cgroup, drop_in, "https://get.example"),
                 "Start the daemon as root or with the CAP_NET_ADMIN capability."
             );
         }
