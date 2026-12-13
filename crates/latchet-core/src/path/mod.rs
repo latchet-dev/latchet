@@ -364,6 +364,8 @@ pub struct PathLayer {
     power: Mutex<Option<PowerMode>>,
     /// True while silent mode has paused all path, relay and probe activity.
     paused: AtomicBool,
+    /// Set by close(); nothing may start relay clients or measurements after.
+    closed: AtomicBool,
     /// Wakes loops immediately when paused or resumed.
     power_notify: Arc<Notify>,
     /// The relay keepalive interval the node chose, shared with every relay
@@ -811,6 +813,7 @@ impl PathLayer {
             sends: SendCounters::default(),
             power: Mutex::new(None),
             paused: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             power_notify: Arc::new(Notify::new()),
             keepalive_secs: Arc::new(AtomicU64::new(0)),
             nat: Mutex::new(NatState::default()),
@@ -1146,6 +1149,12 @@ impl PathLayer {
 
     fn ensure_relays(&self, netmap: &Netmap) {
         let mut relays = self.relays.lock().expect("relay table");
+        // Checked under the table lock: pause() and close() set their flag
+        // before they clear the table, so a client started here is either
+        // cleared by them or never started.
+        if self.is_paused() || self.closed.load(Ordering::Acquire) {
+            return;
+        }
         for relay in &netmap.relays {
             if relays.contains_key(&relay.id) {
                 continue;
@@ -1995,7 +2004,16 @@ impl PathLayer {
     ///
     /// The host is read on the blocking pool: see [read_host] for why.
     async fn check_network(&self, reported: bool, settling: bool) {
+        if self.is_inactive() {
+            return;
+        }
         let _one_read = self.host_read.lock().await;
+        // Silent mode or a stop can begin while this check waits for the lock
+        // or for the read; reacting to a network change then would bring the
+        // relays and the NAT measurement back.
+        if self.is_inactive() {
+            return;
+        }
         let relays: Vec<SocketAddr> = {
             let mut relays: Vec<SocketAddr> = self
                 .relay_sources
@@ -2015,6 +2033,9 @@ impl PathLayer {
         let Ok(host) = tokio::task::spawn_blocking(move || reader(relays)).await else {
             return;
         };
+        if self.is_inactive() {
+            return;
+        }
         let (candidates, hosts, temporary_v6) =
             self.collect_candidates(host.interfaces, host.v6_flags);
         let snapshot = NetworkSnapshot {
@@ -2090,7 +2111,11 @@ impl PathLayer {
             let nat = self.nat.lock().expect("nat state");
             nat.measurement.is_some() || nat.task.is_some()
         };
-        if self.power_mode().is_some() && (old_hosts != new_hosts || !measured) {
+        if matches!(
+            self.power_mode(),
+            Some(PowerMode::Foreground | PowerMode::Background)
+        ) && (old_hosts != new_hosts || !measured)
+        {
             self.start_measurement();
         }
     }
@@ -2189,6 +2214,18 @@ impl PathLayer {
     /// True while silent mode has paused all relay and direct probing activity.
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+
+    /// True while nothing may react to the network: silent mode, including
+    /// the quiet period before the pause, or a stop.
+    fn is_inactive(&self) -> bool {
+        self.is_paused()
+            || self.closed.load(Ordering::Acquire)
+            || self.power_mode() == Some(PowerMode::Silent)
+            || self
+                .shutdown
+                .get()
+                .is_some_and(|shutdown| *shutdown.borrow())
     }
 
     fn pause(&self) {
@@ -2303,15 +2340,19 @@ impl PathLayer {
         };
         let this = this.clone();
         let node = NodeId::from_bytes(self.local);
-        {
-            let mut nat = self.nat.lock().expect("nat state");
-            if let Some(task) = nat.task.take() {
-                task.abort();
-            }
-            nat.measurement = None;
+        // The lock is held until the task is stored. pause(),
+        // quiesce_for_pause() and close() set their state and then take the
+        // task under it, so a measurement is either aborted by them or never
+        // started.
+        let mut nat = self.nat.lock().expect("nat state");
+        if self.is_inactive() {
+            return;
         }
-        self.apply_keepalive();
-        let task = runtime.spawn(async move {
+        if let Some(task) = nat.task.take() {
+            task.abort();
+        }
+        nat.measurement = None;
+        nat.task = Some(runtime.spawn(async move {
             let deadline = tokio::time::Instant::now() + MEASUREMENT_RELAY_WAIT;
             let relay = loop {
                 let Some(layer) = this.upgrade() else {
@@ -2342,8 +2383,9 @@ impl PathLayer {
             );
             layer.nat.lock().expect("nat state").measurement = Some(measurement);
             layer.apply_keepalive();
-        });
-        self.nat.lock().expect("nat state").task = Some(task);
+        }));
+        drop(nat);
+        self.apply_keepalive();
     }
 
     /// The UDP address of the home relay once its session is ready over UDP.
@@ -2372,6 +2414,7 @@ impl PathLayer {
     /// Asks every relay client to stop, and ends the loops of the layer's own
     /// data plane when there is one.
     pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         if let Some(task) = self.nat.lock().expect("nat state").task.take() {
             task.abort();
         }
@@ -3026,6 +3069,83 @@ mod tests {
             longest < std::time::Duration::from_millis(300),
             "the runtime stood still for {longest:?} while the host was read"
         );
+    }
+
+    /// A layer in a power mode with a relay client and a NAT measurement
+    /// running, whose host reads are slow.
+    fn measuring_layer_with_slow_reads() -> Arc<PathLayer> {
+        let layer = layer_with_candidates();
+        let _ = layer.runtime.set(tokio::runtime::Handle::current());
+        assert!(layer.host_reader.set(slow_host_read).is_ok());
+        layer.update_netmap(netmap_with_one_relay());
+        layer.set_power_mode(super::PowerMode::Foreground);
+        assert!(layer.relay_handle(&RelayId::parse("r1").unwrap()).is_some());
+        assert!(layer.power_status().measuring);
+        layer
+    }
+
+    /// Runs a network check the host reported, and `interrupt` while its
+    /// host read is under way.
+    async fn interrupt_a_network_check(layer: &Arc<PathLayer>, interrupt: impl FnOnce(&PathLayer)) {
+        let check = tokio::spawn({
+            let layer = layer.clone();
+            async move { layer.check_network(true, false).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!check.is_finished(), "the host read is still under way");
+        interrupt(layer);
+        check.await.expect("network check");
+    }
+
+    #[tokio::test]
+    async fn silent_mode_during_a_host_read_keeps_the_relays_and_the_measurement_stopped() {
+        let layer = measuring_layer_with_slow_reads();
+        interrupt_a_network_check(&layer, |layer| {
+            layer.set_power_mode(super::PowerMode::Silent)
+        })
+        .await;
+        assert!(
+            layer.relay_handle(&RelayId::parse("r1").unwrap()).is_none(),
+            "a read that finished in silent mode started a relay client"
+        );
+        assert!(
+            !layer.power_status().measuring,
+            "a read that finished in silent mode started a NAT measurement"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_quiet_period_before_a_pause_does_not_start_a_measurement_after_a_host_read() {
+        let layer = measuring_layer_with_slow_reads();
+        let relay = RelayId::parse("r1").unwrap();
+        let before = layer.relay_handle(&relay).expect("relay client");
+        interrupt_a_network_check(&layer, PathLayer::quiesce_for_pause).await;
+        assert!(
+            !layer.power_status().measuring,
+            "a read that finished while pausing started a NAT measurement"
+        );
+        let after = layer.relay_handle(&relay).expect("relay client");
+        assert!(
+            before.actions.same_channel(&after.actions),
+            "a read that finished while pausing restarted the relay clients"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_read_that_finishes_after_close_starts_nothing() {
+        let layer = measuring_layer_with_slow_reads();
+        interrupt_a_network_check(&layer, PathLayer::close).await;
+        assert!(
+            layer.relay_handle(&RelayId::parse("r1").unwrap()).is_none(),
+            "a read that finished after close started a relay client"
+        );
+        assert!(
+            !layer.power_status().measuring,
+            "a read that finished after close started a NAT measurement"
+        );
+        // A map that arrives late must not start one either.
+        layer.update_netmap(netmap_with_one_relay());
+        assert!(layer.relay_handle(&RelayId::parse("r1").unwrap()).is_none());
     }
 
     #[tokio::test]
