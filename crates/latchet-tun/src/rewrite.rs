@@ -3356,6 +3356,69 @@ mod tests {
         );
     }
 
+    /// A TCP flow whose peer refused it while the message queue was full
+    /// still ends in the engine once there is room: its entry and fake
+    /// identity are released and the application gets its reset.
+    #[tokio::test]
+    async fn a_tcp_flow_end_is_not_lost_when_the_message_queue_is_full() {
+        struct RefusingHost;
+        impl RewriteHost for RefusingHost {
+            fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+                Some(RewriteTarget::Address(address))
+            }
+            fn dial_tcp(
+                &self,
+                _target: RewriteTarget,
+                _port: u16,
+            ) -> PeerFuture<Box<dyn PeerStream>> {
+                Box::pin(async { Err(io::Error::from(io::ErrorKind::ConnectionRefused)) })
+            }
+            fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+                Box::pin(async { Err(io::Error::other("no UDP in this test")) })
+            }
+        }
+
+        let mut config = RewriteConfig::new(NIC);
+        config.listen_address = Ipv4Addr::LOCALHOST;
+        let mut engine = RewriteTerminator::new(
+            config,
+            Arc::new(RefusingHost) as Arc<dyn RewriteHost>,
+            tokio::runtime::Handle::current(),
+        )
+        .expect("rewrite config");
+        engine.ingest(&ipv4_tcp(app(), remote(), TCP_SYN, 1000, 0, &[]), 1_000);
+        // The flow task has not run yet; fill the queue it will report to.
+        for _ in 0..MESSAGE_QUEUE {
+            assert!(engine.push_message(Message::UdpReply {
+                app: SocketAddr::from((Ipv4Addr::new(100, 64, 9, 9), 1)),
+                remote: remote(),
+                payload: vec![0u8; 8],
+            }));
+        }
+        assert_eq!(engine.tcp.len(), 1);
+        assert_eq!(engine.tcp_by_identity.len(), 1);
+        let mut reset = false;
+        for _ in 0..100 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            engine.poll(1_000, &mut |packet| {
+                if Ipv4Header::parse(packet).is_some_and(|header| header.protocol == IPPROTO_TCP) {
+                    reset |= TcpHeader::parse(&packet[IPV4_HEADER_LEN..])
+                        .is_some_and(|tcp| tcp.flags & TCP_RST != 0);
+                }
+            });
+            if engine.tcp.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            engine.tcp.is_empty(),
+            "the end of the flow must reach the engine once there is room"
+        );
+        assert!(engine.tcp_by_identity.is_empty());
+        assert!(engine.used_identities.is_empty());
+        assert!(reset, "the application is reset");
+    }
+
     #[tokio::test]
     async fn flows_that_share_a_source_port_on_different_addresses_stay_distinct() {
         let host = Arc::new(MockHost::default());
@@ -3755,6 +3818,40 @@ mod tests {
         assert_eq!(r_tcp.source_port, REMOTE_PORT);
         assert_eq!(r_tcp.destination_port, APP_PORT);
         assert_eq!(r_tcp.flags, TCP_SYN | TCP_ACK);
+    }
+
+    /// The IPv6 path checks the source port too: only the kernel listener of
+    /// a flow may speak for it.
+    #[tokio::test]
+    async fn only_the_flows_kernel_listener_can_speak_for_it_over_ipv6() {
+        let host = Arc::new(MockHost::default());
+        let mut engine = dual_engine(Arc::clone(&host));
+        engine.ingest(&ipv6_tcp(app6(), remote6(), TCP_SYN, 1000, 0, &[]), 1_000);
+        let injected = wait_for_echo(&mut engine).await;
+        assert_eq!(injected.len(), 1);
+        let (syn_header, syn_segment) = parse_v6(&injected[0]);
+        let listener = TcpHeader::parse(&syn_segment)
+            .expect("TCP")
+            .destination_port;
+        let forged_from = |port: u16| {
+            ipv6_tcp(
+                SocketAddr::from((NIC6, port)),
+                SocketAddr::from((syn_header.source, APP_PORT)),
+                TCP_ACK,
+                5000,
+                1001,
+                b"forged",
+            )
+        };
+        let dropped = engine.dropped;
+        engine.ingest(&forged_from(listener.wrapping_add(1)), 1_001);
+        assert!(
+            collect(&mut engine, 1_001).is_empty(),
+            "another local port must not inject into the flow"
+        );
+        assert_eq!(engine.dropped, dropped + 1);
+        engine.ingest(&forged_from(listener), 1_002);
+        assert_eq!(collect(&mut engine, 1_002).len(), 1);
     }
 
     #[tokio::test]
