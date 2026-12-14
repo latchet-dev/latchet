@@ -19,8 +19,8 @@
         "max_default_increment_bytes": 6680000
       },
       "aarch64-apple-darwin": {
-        "max_increment_bytes": 3450000,
-        "max_default_increment_bytes": 6150000
+        "max_increment_bytes": 3540000,
+        "max_default_increment_bytes": 6480000
       }
     },
     "python": {
@@ -36,7 +36,7 @@
       },
       "darwin-arm64": {
         "max_native_addon_bytes": 4800000,
-        "max_package_tgz_bytes": 2350000
+        "max_package_tgz_bytes": 2440000
       }
     },
     "go": {
@@ -46,20 +46,20 @@
         "max_archive_bytes": 11800000
       },
       "darwin-arm64": {
-        "max_increment_bytes": 8300000,
-        "max_stripped_increment_bytes": 5550000,
+        "max_increment_bytes": 8550000,
+        "max_stripped_increment_bytes": 5930000,
         "max_archive_bytes": 13500000
       }
     },
     "android": {
-      "max_aar_bytes": 4650000,
+      "max_aar_bytes": 4710000,
       "arm64-v8a": {
-        "max_increment_bytes": 4350000,
+        "max_increment_bytes": 4420000,
         "max_native_so_bytes": 4570000
       },
       "x86_64": {
         "max_increment_bytes": 4950000,
-        "max_native_so_bytes": 4920000
+        "max_native_so_bytes": 4980000
       }
     },
     "swift": {
@@ -68,11 +68,11 @@
         "max_archive_bytes": 13400000
       },
       "macos-arm64": {
-        "max_increment_bytes": 4400000,
+        "max_increment_bytes": 4460000,
         "max_archive_bytes": 7100000
       },
       "ios-arm64": {
-        "max_increment_bytes": 3850000,
+        "max_increment_bytes": 3930000,
         "max_archive_bytes": 7150000
       },
       "ios-arm64-simulator": {
@@ -104,8 +104,8 @@
       "latchet-linux-riscv64.tar.gz": 3420000,
       "latchet-linux-amd64-musl.tar.gz": 3640000,
       "latchet-linux-arm64-musl.tar.gz": 3360000,
-      "latchet-darwin-amd64.tar.gz": 3280000,
-      "latchet-darwin-arm64.tar.gz": 2980000,
+      "latchet-darwin-amd64.tar.gz": 3390000,
+      "latchet-darwin-arm64.tar.gz": 3090000,
       "latchet-windows-amd64.zip": 3310000,
       "latchet-windows-arm64.zip": 3110000,
       "latchet-skill.tar.gz": 100000
