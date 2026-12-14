@@ -767,9 +767,14 @@ Behaviour:
   node of its network (registered, not removed, not expired; the TLS handshake
   has proved the key). Nodes behind one address can therefore all reconnect at
   once after a control plane restart. Each such node reconnects free at most
-  30 times per minute; past that, and whenever the server refuses the
-  reconnect, the attempt counts toward the source IP like any other. A
+  30 times per minute; past that the attempt counts toward the source IP like
+  any other. When the server refuses such a reconnect, the attempt counts
+  toward the source IP and the key reconnects free no more for one minute. A
   `register` with `join_secret` always counts.
+* The server looks a key up for this only while the key still has free
+  reconnects in the minute. A source IP may cause at most 30 lookups per minute
+  that find no current node; after that, every `register` from it counts
+  without a lookup until the minute is over.
 
 Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,
 `join_secret_revoked`, `join_secret_exhausted`, `node_removed`,
@@ -1024,7 +1029,7 @@ event payload (at most 32 MiB). Out-of-order, interrupted, >32 MiB, or timed-out
 | liveness idle timeout (no received frame) | 90 s |
 | reconnect delay | 0–5 s initial random, then 1, 2, 4, 8, 16, 32, 60 s (±20% jitter, max 60 s) |
 | ephemeral disconnect grace (non-paused) | 60 s |
-| registration rate limits | 1 per 5 s per connection; 10 per minute per source IP, not counting up to 30 reconnects per minute of each current node |
+| registration rate limits | 1 per 5 s per connection; 10 per minute per source IP, not counting up to 30 reconnects per minute of each current node; at most 30 lookups per minute per source IP that find no current node |
 | maximum candidates / services per node | 16 / 256 |
 | maximum events per `report_events` batch | 500 |
 | `netmap_resync` rate limit | 1 per second |

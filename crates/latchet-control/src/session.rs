@@ -369,8 +369,10 @@ impl<H: Handler> ControlServer<H> {
         // keep a whole site behind one address offline for minutes after a
         // control plane restart. A register with a join key is a join whatever
         // the key, and the server's word, not the client's, decides "current".
-        let reconnect = !carries_join_secret(&request.params)
-            && self.handler.is_current_node(session.key).await
+        // Asking the server costs a lookup, so it is only asked while the key
+        // has free reconnects left and the address has misses left.
+        let reconnect = self.may_be_reconnect(&request.params, session.key, ip)
+            && self.is_current_node(session.key, ip).await
             && self.take_node_reconnect(session.key);
         if !reconnect {
             if let Err(error) = self.check_registration_rate(ip) {
@@ -386,11 +388,56 @@ impl<H: Handler> ControlServer<H> {
         if reconnect && result.is_err() {
             // A reconnect the server then refused (the node was removed in the
             // meantime, its lock grant lapsed, it holds too many connections)
-            // was not a current node's after all, so it costs like any other
-            // attempt and a refused key cannot retry for free.
+            // was not a current node's after all: it costs like any other
+            // attempt, and the key loses its free reconnects for a minute so
+            // its retries are charged before they reach the server again.
             let _ = self.check_registration_rate(ip);
+            self.node_reconnects.lock().unwrap().insert(
+                session.key,
+                (super::limits::NODE_RECONNECTS_PER_MINUTE, Instant::now()),
+            );
         }
         result
+    }
+
+    /// Whether a register may be a free reconnect, decided from what the
+    /// listener already holds, before anything asks the server.
+    ///
+    /// Malformed parameters and a join key are never reconnects. A key that
+    /// used up its free reconnects, or was refused within the minute, would be
+    /// charged whatever the server says. An address whose keys the server
+    /// keeps answering "not current" for is probing with keys it does not
+    /// hold; past its misses its registers are charged without a lookup, so
+    /// one address cannot turn a stream of connections into server lookups.
+    fn may_be_reconnect(
+        &self,
+        params: &serde_json::Value,
+        key: NodeKey,
+        ip: std::net::IpAddr,
+    ) -> bool {
+        params.is_object()
+            && !carries_join_secret(params)
+            && under_per_minute(
+                &self.node_reconnects.lock().unwrap(),
+                &key,
+                super::limits::NODE_RECONNECTS_PER_MINUTE,
+            )
+            && under_per_minute(
+                &self.current_misses.lock().unwrap(),
+                &ip,
+                super::limits::CURRENT_MISSES_PER_MINUTE,
+            )
+    }
+
+    /// Asks the server whether `key` is current, counting a "no" against the
+    /// source address's misses.
+    async fn is_current_node(&self, key: NodeKey, ip: std::net::IpAddr) -> bool {
+        let current = self.handler.is_current_node(key).await;
+        if !current {
+            let mut map = self.current_misses.lock().unwrap();
+            count_per_minute(&mut map, ip, u32::MAX);
+        }
+        current
     }
 
     async fn register_session(
@@ -868,6 +915,18 @@ pub(super) enum ConnectionError {
 ///
 /// The map holds one entry per key seen in the last minute and is cleared of
 /// stale entries before it can grow past a fixed bound.
+/// Whether `key` has used fewer than `limit` within its current minute,
+/// without using one.
+fn under_per_minute<K: std::hash::Hash + Eq>(
+    map: &std::collections::HashMap<K, (u32, Instant)>,
+    key: &K,
+    limit: u32,
+) -> bool {
+    map.get(key).is_none_or(|(count, started)| {
+        *count < limit || started.elapsed() >= Duration::from_secs(60)
+    })
+}
+
 fn count_per_minute<K: std::hash::Hash + Eq>(
     map: &mut std::collections::HashMap<K, (u32, Instant)>,
     key: K,

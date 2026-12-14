@@ -63,6 +63,10 @@ struct TestHandler {
     /// Keys the handler still reports as current but whose next register it
     /// refuses, as when a lock grant lapsed between the two checks.
     refuse_register: Arc<Mutex<HashSet<NodeKey>>>,
+    /// Calls of `is_current_node`, which on a real server are store lookups.
+    current_checks: Arc<AtomicUsize>,
+    /// Calls of `register`, refused ones included.
+    register_calls: Arc<AtomicUsize>,
 }
 
 impl TestHandler {
@@ -89,6 +93,7 @@ impl Handler for TestHandler {
     }
 
     async fn is_current_node(&self, key: NodeKey) -> bool {
+        self.current_checks.fetch_add(1, Ordering::Relaxed);
         self.state.lock().unwrap().registered.contains(&key)
             && !self.removed.lock().unwrap().contains_key(&key)
     }
@@ -99,6 +104,7 @@ impl Handler for TestHandler {
         params: RegisterParams,
         _peer: SocketAddr,
     ) -> Result<RegisterResult, ErrorObject> {
+        self.register_calls.fetch_add(1, Ordering::Relaxed);
         params.validate()?;
         if let Some(code) = self.removed.lock().unwrap().get(&key) {
             return Err(ErrorObject::from_code(*code));
@@ -1350,7 +1356,7 @@ async fn a_removed_node_is_charged_like_a_new_one() {
 #[tokio::test]
 async fn a_refused_reconnect_is_charged_after_the_fact() {
     let config = Config {
-        registration_attempts_per_minute: 2,
+        registration_attempts_per_minute: 3,
         ..Config::default()
     };
     let server = TestServer::start(config).await;
@@ -1363,11 +1369,103 @@ async fn a_refused_reconnect_is_charged_after_the_fact() {
         register_refused(&server, seed, false).await,
         ErrorCode::Unauthorized
     );
-    // That refusal used the budget's second attempt, so a new key is refused.
+    let checks = server.handler.current_checks.load(Ordering::Relaxed);
+    let calls = server.handler.register_calls.load(Ordering::Relaxed);
+    // The refused key has lost its free reconnects: its retry is charged
+    // like a new node's (the budget's third attempt) without asking the
+    // handler whether it is current.
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::Unauthorized
+    );
+    assert_eq!(
+        server.handler.current_checks.load(Ordering::Relaxed),
+        checks
+    );
+    assert_eq!(
+        server.handler.register_calls.load(Ordering::Relaxed),
+        calls + 1
+    );
+    // With the budget used up, the same key is refused before the handler.
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::RateLimited
+    );
+    assert_eq!(
+        server.handler.current_checks.load(Ordering::Relaxed),
+        checks
+    );
+    assert_eq!(
+        server.handler.register_calls.load(Ordering::Relaxed),
+        calls + 1
+    );
+    // And so is a new key from the address.
     assert_eq!(
         register_refused(&server, [45u8; 32], false).await,
         ErrorCode::RateLimited
     );
+}
+
+#[tokio::test]
+async fn a_refused_reconnect_cannot_retry_past_a_spent_budget() {
+    let config = Config {
+        registration_attempts_per_minute: 2,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let seed = [47u8; 32];
+    register_and_close(&server, seed).await;
+    let key = Identity::from_seed(&seed).unwrap().node_key();
+    server.handler.refuse_register.lock().unwrap().insert(key);
+    assert_eq!(
+        register_refused(&server, seed, false).await,
+        ErrorCode::Unauthorized
+    );
+    // The refusal took the budget's second attempt, so the same key's next
+    // attempts are answered rate_limited and never reach the handler, though
+    // the handler still calls the key current.
+    let calls = server.handler.register_calls.load(Ordering::Relaxed);
+    for _ in 0..5 {
+        assert_eq!(
+            register_refused(&server, seed, false).await,
+            ErrorCode::RateLimited
+        );
+    }
+    assert_eq!(server.handler.register_calls.load(Ordering::Relaxed), calls);
+}
+
+#[tokio::test]
+async fn unknown_keys_from_one_address_cause_a_bounded_number_of_lookups() {
+    let config = Config {
+        registration_attempts_per_minute: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    // A join key is a join: the handler is not asked about it.
+    let mut joining = server.connect().await;
+    let mut params = serde_json::to_value(Client::register_params()).unwrap();
+    params["join_secret"] = serde_json::Value::String("secret".to_owned());
+    joining.send(1, Method::Register, params).await;
+    joining.next().await;
+    drop(joining);
+    assert_eq!(server.handler.current_checks.load(Ordering::Relaxed), 0);
+    let calls = server.handler.register_calls.load(Ordering::Relaxed);
+    // The address is over its budget. Keys the handler does not know are
+    // looked up until the address has used its misses, then no longer.
+    let misses = crate::limits::CURRENT_MISSES_PER_MINUTE;
+    for round in 0..misses + 10 {
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&(round + 1000).to_be_bytes());
+        assert_eq!(
+            register_refused(&server, seed, false).await,
+            ErrorCode::RateLimited
+        );
+    }
+    assert_eq!(
+        server.handler.current_checks.load(Ordering::Relaxed),
+        misses as usize
+    );
+    assert_eq!(server.handler.register_calls.load(Ordering::Relaxed), calls);
 }
 
 #[tokio::test]
@@ -1383,10 +1481,15 @@ async fn free_reconnects_of_one_node_are_bounded() {
         register_and_close(&server, seed).await;
     }
     // Past its free reconnects the node is charged to the address, whose
-    // budget its join already used.
+    // budget its join already used, and the handler is not asked again.
+    let checks = server.handler.current_checks.load(Ordering::Relaxed);
     assert_eq!(
         register_refused(&server, seed, false).await,
         ErrorCode::RateLimited
+    );
+    assert_eq!(
+        server.handler.current_checks.load(Ordering::Relaxed),
+        checks
     );
 }
 

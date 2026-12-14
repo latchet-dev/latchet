@@ -59,6 +59,17 @@ pub mod limits {
     /// Reconnects per minute one current node makes without touching its
     /// address's budget. Beyond it the node's attempts count like a new one's.
     pub const NODE_RECONNECTS_PER_MINUTE: u32 = 30;
+    /// Registers per source address per minute that the server may be asked
+    /// about and answer "not current" for. Past it the address's registers
+    /// without a join key are charged without asking.
+    ///
+    /// Current nodes do not use it, so a site of hundreds of nodes behind one
+    /// address all come back after a restart. The ones that do are removed
+    /// nodes trying once and keys the server never saw; at one every two
+    /// seconds an address cannot turn connections into a load on the server's
+    /// store, and a few stale nodes at a shared address do not hide the
+    /// current ones.
+    pub const CURRENT_MISSES_PER_MINUTE: u32 = 30;
     /// Minimum spacing between two event report batches.
     pub const REPORT_INTERVAL: Duration = Duration::from_secs(5);
     /// How long map changes are collected before one push is sent.
@@ -129,9 +140,13 @@ pub trait Handler: Send + Sync + 'static {
     /// the source address's budget, so a node behind a shared address can
     /// reconnect after a restart without waiting for that budget. The TLS
     /// handshake has already proved the key, so the answer must come from
-    /// server state alone. It runs for every such register before any rate
-    /// limit, so it must be a cheap lookup. The default treats every key as
-    /// new, which charges every register.
+    /// server state alone. The listener only asks while the key has free
+    /// reconnects left and the source address has not used up its "not
+    /// current" answers for the minute, but it asks before the address's
+    /// budget is checked, so it must be a cheap lookup. A key it reports
+    /// current whose register then fails is charged and loses its free
+    /// reconnects for a minute. The default treats every key as new, which
+    /// charges every register.
     fn is_current_node(&self, _key: NodeKey) -> impl Future<Output = bool> + Send {
         async { false }
     }
@@ -318,7 +333,8 @@ pub struct Config {
     ///
     /// A register from a node the handler reports as current does not count,
     /// up to [`limits::NODE_RECONNECTS_PER_MINUTE`] per node; a refused one
-    /// counts after the fact.
+    /// counts after the fact and takes the node's free reconnects for a
+    /// minute.
     pub registration_attempts_per_minute: u32,
     /// Minimum spacing between two event report batches.
     pub report_interval: Duration,
@@ -420,6 +436,8 @@ pub struct ControlServer<H: Handler> {
     connections: Arc<std::sync::Mutex<HashMap<NodeKey, u32>>>,
     registration_attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
     node_reconnects: Arc<std::sync::Mutex<HashMap<NodeKey, (u32, Instant)>>>,
+    /// Registers per source address the handler answered "not current" for.
+    current_misses: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
 }
 
 impl<H: Handler> ControlServer<H> {
@@ -438,6 +456,7 @@ impl<H: Handler> ControlServer<H> {
             connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registration_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             node_reconnects: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            current_misses: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
