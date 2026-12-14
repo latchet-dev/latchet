@@ -1516,6 +1516,7 @@ mod tests {
 
     /// Debian's cloud image: the resolver file lists the uplink servers and
     /// nsswitch has no `resolve`, so the C library never asks resolved.
+    #[cfg(unix)]
     #[test]
     fn the_c_library_reaches_resolved_through_the_stub_or_nss() {
         let dir = temporary("libc");
