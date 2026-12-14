@@ -104,7 +104,7 @@ pub async fn start(
             resolv_conf: PathBuf::from(tun::RESOLV_PATH),
             control_host,
             dns: dns.enabled,
-            state_dir,
+            state_dir: state_dir.clone(),
         },
         given_up,
     )
@@ -114,6 +114,7 @@ pub async fn start(
     options.instance = tun::instance_tag(&guard.state_location());
     options.dns = dns.enabled;
     options.dns_resolv_conf = dns.resolv_conf;
+    options.state_dir = state_dir;
     let mut overlay6_cidr = None;
     if let Some(map) = node.netmap() {
         {

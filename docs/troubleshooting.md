@@ -1141,9 +1141,11 @@ software. See [TUN is off](#tun-is-off-and-the-node-uses-the-local-proxy).
 ### tun-block
 
 **When it appears.** While TUN mode runs, when the node did not use the first local
-address block and moved to the next free one.
+address block. A node that never ran before says which block it picked; a node that
+had a block, or that had to leave one while running, says it moved to the next free one.
 
-**How to confirm.** The message names both blocks and what held the first one, for
+**How to confirm.** The message names what held the first block. A first start reads
+"Local addresses use 198.19.0.0/16 because ..."; a real move names both blocks, for
 example "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because ...". The
 check is `ok`: nothing is broken.
 
@@ -1165,8 +1167,9 @@ host.
 
 **What to do.** Nothing in the usual case: when Tailscale, a proxy app's fake-ip
 range, Docker or a VPN holds a block, Latchet takes the next one by itself and
-`latchet doctor` reports the move in a `tun-block` line ("Local addresses moved
-from 100.127.0.0/16 to 198.19.0.0/16 because ..."). Applications that cached an
+`latchet doctor` reports it in a `tun-block` line ("Local addresses use
+198.19.0.0/16 because ..." on a first start, "Local addresses moved from
+100.127.0.0/16 to 198.19.0.0/16 because ..." when a block in use was left). Applications that cached an
 old address can fail to connect for up to 60 seconds and then recover. The node
 keeps the block it moved to. When all four are taken, the node uses the local proxy
 (see [TUN is off](#tun-is-off-and-the-node-uses-the-local-proxy)); stop the program

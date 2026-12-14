@@ -100,7 +100,10 @@ Applications that cached the old address can fail to connect for up to 60
 seconds, the DNS lifetime of the answers, and recover on their own after that.
 
 `latchet status` says what happened, and `tun.moves` in `--json` holds the same
-sentence:
+sentence. A node that never ran before has no block to leave, so it says "Local
+addresses use 198.19.0.0/16 because ..." instead of "moved from". The event stream
+of `latchet up --json` has `local_block_moved` for a move and `local_block_chosen`
+for that first choice.
 
 ```text
 tun      Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because the interface tailscale0 uses 100.64.0.0/10, which contains 100.127.0.0/16.

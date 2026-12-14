@@ -351,6 +351,8 @@ pub struct NameFiles {
     ipv6_off: Option<String>,
     /// Lines of other programs in the hosts file that take one of our names.
     claims: Vec<HostsClaim>,
+    /// Another daemon on this machine writes names of this network too.
+    shared_hosts: bool,
     /// Where the notes of the self-check go.
     checks: Option<SharedChecks>,
     /// The notes the last self-check gave.
@@ -358,6 +360,8 @@ pub struct NameFiles {
     /// What the last write said about the answerer being unused, kept for a
     /// self-check that is connected after the first write.
     dns_unused: Option<String>,
+    /// See [TunChecks::libc_skips_resolver].
+    libc_skips_resolver: bool,
 }
 
 impl NameFiles {
@@ -373,9 +377,11 @@ impl NameFiles {
             resolver_failure: None,
             ipv6_off: None,
             claims: Vec::new(),
+            shared_hosts: false,
             checks: None,
             notes: Vec::new(),
             dns_unused: None,
+            libc_skips_resolver: false,
         }
     }
 
@@ -387,6 +393,7 @@ impl NameFiles {
     pub fn set_checks(&mut self, checks: SharedChecks) {
         if let Ok(mut shared) = checks.lock() {
             shared.dns_unused = self.dns_unused.clone();
+            shared.libc_skips_resolver = self.libc_skips_resolver;
         }
         self.checks = Some(checks);
     }
@@ -442,10 +449,26 @@ impl NameFiles {
             }
         }
         self.publish_dns_unused(unused);
+        self.publish_libc_skips(
+            self.resolver
+                .as_deref()
+                .is_some_and(Resolver::libc_bypasses_resolver),
+        );
         if changed {
             crate::sys::resolver::flush_dns_cache();
         }
         result
+    }
+
+    /// Tells status and doctor whether this machine's C library lookups skip
+    /// the resolver the answerer is connected to.
+    fn publish_libc_skips(&mut self, skips: bool) {
+        if let Some(checks) = &self.checks {
+            if let Ok(mut checks) = checks.lock() {
+                checks.libc_skips_resolver = skips;
+            }
+        }
+        self.libc_skips_resolver = skips;
     }
 
     /// Tells status and doctor whether the answerer is really connected and,
@@ -490,6 +513,7 @@ impl NameFiles {
             }
         };
         self.claims = hosts.claims(entries).unwrap_or_default();
+        self.shared_hosts = hosts.shares_names_with_other_instance(entries);
         changed
     }
 
@@ -636,6 +660,7 @@ struct NoteInput<'a> {
     hosts_failure: Option<&'a str>,
     entries: &'a [(IpAddr, String)],
     claims: &'a [HostsClaim],
+    shared_hosts: bool,
     resolver_conflicts: &'a [ResolverConflict],
     proxy: Option<&'a SystemProxy>,
     cut: bool,
@@ -682,6 +707,16 @@ fn compose_notes(input: &NoteInput<'_>) -> Vec<Note> {
                 format!("Use the full name {full} for the Latchet node."),
             ));
         }
+    }
+    if input.shared_hosts {
+        notes.push(Note::new(
+            NoteLevel::Hint,
+            file.to_owned(),
+            String::from(
+                "Another Latchet on this machine also writes names for this network; the block that comes first in the file decides where a name goes.",
+            ),
+            String::new(),
+        ));
     }
     if input.cut {
         notes.push(Note::new(
@@ -854,7 +889,7 @@ fn settle(
             crate::sys::resolver::flush_dns_cache();
         }
     }
-    let (hosts_file, hosts_failure, claims, has_resolver) = {
+    let (hosts_file, hosts_failure, claims, shared_hosts, has_resolver) = {
         let locked = lock_files(files);
         (
             locked
@@ -863,6 +898,7 @@ fn settle(
                 .map(|hosts| hosts.path().display().to_string()),
             locked.hosts_failure.clone(),
             locked.claims.clone(),
+            locked.shared_hosts,
             locked.resolver.is_some(),
         )
     };
@@ -911,6 +947,7 @@ fn settle(
         hosts_failure: hosts_failure.as_deref(),
         entries: &set.hosts,
         claims: &claims,
+        shared_hosts,
         resolver_conflicts: &resolver_conflicts,
         proxy: proxy.as_ref().filter(|proxy| proxy.set),
         cut,
@@ -1578,6 +1615,7 @@ mod tests {
             hosts_failure: None,
             entries: &[],
             claims: &[],
+            shared_hosts: false,
             resolver_conflicts: conflicts,
             proxy: None,
             cut: false,
@@ -1598,6 +1636,19 @@ mod tests {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].place, "link corp0");
         assert_eq!(notes[0].level, NoteLevel::Error);
+    }
+
+    /// Names another daemon wrote are told as a plain fact, never as a line to
+    /// delete.
+    #[test]
+    fn names_shared_with_another_daemon_are_a_hint_without_a_todo() {
+        let mut shared = input(&Probe::Right, &[]);
+        shared.shared_hosts = true;
+        let notes = compose_notes(&shared);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].level, NoteLevel::Hint);
+        assert!(notes[0].todo.is_empty());
+        assert!(!notes[0].did.contains("Delete"));
     }
 
     #[test]

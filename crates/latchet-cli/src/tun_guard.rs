@@ -94,11 +94,17 @@ pub struct BlockMove {
     pub to: LocalBlock,
     /// What took the old one, as one readable clause.
     pub reason: String,
+    /// True when no block was kept from an earlier run: the preferred block
+    /// was never in use, so nothing moved, a different one was picked.
+    pub first_choice: bool,
 }
 
 impl BlockMove {
     /// The line status, doctor and the log show.
     pub fn text(&self) -> String {
+        if self.first_choice {
+            return format!("Local addresses use {} because {}.", self.to, self.reason);
+        }
         format!(
             "Local addresses moved from {} to {} because {}.",
             self.from, self.to, self.reason
@@ -159,6 +165,7 @@ fn choose_block(
             from: passed,
             to: block,
             reason,
+            first_choice: stored.is_none(),
         }
     });
     if let Some(moved) = &moved {
@@ -987,10 +994,19 @@ mod tests {
             reason: String::from(
                 "interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16",
             ),
+            first_choice: false,
         };
         assert_eq!(
             moved.text(),
             "Local addresses moved from 100.127.0.0/16 to 198.19.0.0/16 because interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16."
+        );
+        let first = BlockMove {
+            first_choice: true,
+            ..moved
+        };
+        assert_eq!(
+            first.text(),
+            "Local addresses use 198.19.0.0/16 because interface eth1 has a route to 100.127.64.0/18, which overlaps 100.127.0.0/16."
         );
     }
 

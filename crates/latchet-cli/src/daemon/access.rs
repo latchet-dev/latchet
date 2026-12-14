@@ -249,24 +249,26 @@ impl Runner {
             now.names = Some(bridge.names());
         }
         if let Some(moved) = moved {
-            self.announce_move(&moved.text(), moved.from, moved.to);
+            self.announce_move(&moved);
         }
         self.bridge = Some(bridge);
     }
 
-    fn announce_move(
-        &self,
-        text: &str,
-        from: latchet_tun::LocalBlock,
-        to: latchet_tun::LocalBlock,
-    ) {
-        self.shared.now().moves.push(text.to_owned());
-        self.event("moved", text);
+    /// Says which block the addresses are on now: `local_block_moved` when a
+    /// block that was in use had to be left, `local_block_chosen` when the
+    /// first choice of a node without an earlier block was not the preferred
+    /// one, where nothing moved.
+    fn announce_move(&self, made: &BlockMove) {
+        let text = made.text();
+        self.shared.now().moves.push(text.clone());
+        self.event(if made.first_choice { "chosen" } else { "moved" }, &text);
         if self.json {
-            println!(
-                "{}",
-                json!({ "event": "local_block_moved", "from": from.to_string(), "to": to.to_string(), "message": text })
-            );
+            let line = if made.first_choice {
+                json!({ "event": "local_block_chosen", "to": made.to.to_string(), "message": text })
+            } else {
+                json!({ "event": "local_block_moved", "from": made.from.to_string(), "to": made.to.to_string(), "message": text })
+            };
+            println!("{line}");
         } else {
             println!("{text}");
         }
@@ -487,6 +489,10 @@ fn own_tag(state_dir: Option<&std::path::Path>) -> Option<String> {
 /// resolve. Holding the state directory is what makes the leftovers of this
 /// tag this node's own.
 ///
+/// It also removes the routing rules the run noted in the state directory:
+/// they would keep sending the old block's traffic around other tools'
+/// tables, and a start that picks another block never replaces them.
+///
 /// It also removes the per-domain resolver settings such a run left (macOS
 /// resolver files, Windows NRPT rules), whatever the mode now: the network's
 /// domain would otherwise keep going to an answerer that is gone, and a start
@@ -494,6 +500,13 @@ fn own_tag(state_dir: Option<&std::path::Path>) -> Option<String> {
 /// them. A TUN run with DNS writes its own settings afterwards.
 pub async fn remove_leftovers(state_dir: &std::path::Path) {
     remove_stale_files(&EditedFiles::system(), Some(state_dir));
+    {
+        let state_dir = state_dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::tun::remove_recorded_rules(&state_dir, &crate::tun::SystemRunner)
+        })
+        .await;
+    }
     let Some(tag) = own_tag(Some(state_dir)) else {
         return;
     };
@@ -602,6 +615,7 @@ fn move_made(given_up: &[Blocked], to: latchet_tun::LocalBlock) -> Option<BlockM
         from: last.block,
         to,
         reason: last.reason.clone(),
+        first_choice: false,
     })
 }
 

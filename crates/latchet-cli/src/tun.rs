@@ -357,6 +357,104 @@ pub const ROUTE_METRIC: u32 = 1024;
 /// moves our block ahead of Tailscale and nothing else.
 pub const BYPASS_RULE_PRIORITY: u32 = 5200;
 
+fn rule_command_for(cidr: &str, add: bool) -> (String, Vec<String>) {
+    let mut args = Vec::with_capacity(8);
+    if cidr.contains(':') {
+        args.push(String::from("-6"));
+    }
+    args.extend(
+        ["rule", if add { "add" } else { "del" }, "to"]
+            .iter()
+            .map(|word| word.to_string()),
+    );
+    args.push(cidr.to_owned());
+    args.push(String::from("lookup"));
+    args.push(String::from("main"));
+    args.push(String::from("pref"));
+    args.push(BYPASS_RULE_PRIORITY.to_string());
+    (String::from("ip"), args)
+}
+
+/// The file in the state directory that lists the destinations of the bypass
+/// rules this node wrote. The kernel rule cannot carry a mark of its own, so a
+/// killed run is recognised by this list: it is written before the rule, and
+/// only what it names is ever removed at the next start.
+pub const RULE_RECORD_FILE: &str = "bypass-rules";
+
+static RULE_RECORD_LOCK: Mutex<()> = Mutex::new(());
+
+fn read_rule_record(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn write_rule_record(path: &Path, entries: &[String]) -> io::Result<()> {
+    if entries.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    let mut text = entries.join("\n");
+    text.push('\n');
+    std::fs::write(path, text)
+}
+
+fn change_rule_record(path: &Path, cidr: &str, add: bool) -> io::Result<()> {
+    let _guard = RULE_RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = read_rule_record(path);
+    let present = entries.iter().any(|entry| entry == cidr);
+    if add == present {
+        return Ok(());
+    }
+    if add {
+        entries.push(cidr.to_owned());
+    } else {
+        entries.retain(|entry| entry != cidr);
+    }
+    write_rule_record(path, &entries)
+}
+
+/// Removes the bypass rules a killed run of this node left, whatever the
+/// block of this run is, and nothing else: only the destinations the state
+/// directory's record names, one rule each, at the one priority this program
+/// uses. A rule that cannot be removed for lack of permission stays on the
+/// list for a start that has it.
+pub fn remove_recorded_rules(state_dir: &Path, runner: &dyn CommandRunner) {
+    remove_recorded_rules_with(crate::sys::tun::ROUTE_TOOL, state_dir, runner);
+}
+
+fn remove_recorded_rules_with(tool: RouteTool, state_dir: &Path, runner: &dyn CommandRunner) {
+    let path = state_dir.join(RULE_RECORD_FILE);
+    let _guard = RULE_RECORD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = read_rule_record(&path);
+    if entries.is_empty() {
+        return;
+    }
+    let mut kept = Vec::new();
+    if tool == RouteTool::Ip {
+        for cidr in entries {
+            let (program, args) = rule_command_for(&cidr, false);
+            match runner.run(&program, &args) {
+                Ok(output) if output.success => {
+                    info!(destination = %cidr, "removed the routing rule an earlier run left behind");
+                }
+                Ok(output) if output.stderr.contains("not permitted") => kept.push(cidr),
+                Err(_) => kept.push(cidr),
+                Ok(_) => {}
+            }
+        }
+    }
+    if let Err(error) = write_rule_record(&path, &kept) {
+        warn!(%error, "the list of routing rules could not be updated");
+    }
+}
+
 /// One route installed while the bridge runs (IPv4 or IPv6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutePlan {
@@ -366,6 +464,9 @@ pub struct RoutePlan {
     /// Also keep the route ahead of other tools' routing tables (see
     /// [BYPASS_RULE_PRIORITY]); only the `ip` tool has such rules.
     bypass_rule: bool,
+    /// The state-directory file that lists the bypass rules this node wrote,
+    /// so a start after a killed run can remove them; see [remove_recorded_rules].
+    rule_record: Option<PathBuf>,
 }
 
 impl RoutePlan {
@@ -398,6 +499,7 @@ impl RoutePlan {
             prefix_len,
             device,
             bypass_rule: false,
+            rule_record: None,
         })
     }
 
@@ -430,6 +532,7 @@ impl RoutePlan {
             prefix_len,
             device,
             bypass_rule: false,
+            rule_record: None,
         })
     }
 
@@ -445,6 +548,13 @@ impl RoutePlan {
         self
     }
 
+    /// Records the bypass rule in the state directory before it is written,
+    /// and forgets it once removed. Without a state directory nothing is kept.
+    pub fn with_rule_record(mut self, state_dir: Option<&Path>) -> Self {
+        self.rule_record = state_dir.map(|dir| dir.join(RULE_RECORD_FILE));
+        self
+    }
+
     /// The `ip rule` command that adds or removes the bypass rule, if this
     /// route has one with `tool`. It matches on priority and destination only,
     /// so it removes nothing but the rule this route added.
@@ -452,21 +562,7 @@ impl RoutePlan {
         if !self.bypass_rule || tool != RouteTool::Ip {
             return None;
         }
-        let mut args = Vec::with_capacity(8);
-        if self.network.is_ipv6() {
-            args.push(String::from("-6"));
-        }
-        args.extend(
-            ["rule", if add { "add" } else { "del" }, "to"]
-                .iter()
-                .map(|word| word.to_string()),
-        );
-        args.push(self.cidr());
-        args.push(String::from("lookup"));
-        args.push(String::from("main"));
-        args.push(String::from("pref"));
-        args.push(BYPASS_RULE_PRIORITY.to_string());
-        Some((String::from("ip"), args))
+        Some(rule_command_for(&self.cidr(), add))
     }
 
     /// The overlay network in CIDR form.
@@ -573,6 +669,13 @@ impl RoutePlan {
         // Rules a crashed run left behind are removed first, or the new one
         // would stack on top of them.
         self.delete_rules(tool, runner);
+        if let (Some(path), true) = (&self.rule_record, self.rule_command(tool, true).is_some()) {
+            // Noted before the rule exists: a kill between the two steps then
+            // leaves a note without a rule, never a rule without a note.
+            if let Err(error) = change_rule_record(path, &self.cidr(), true) {
+                warn!(%error, "the routing rule could not be noted in the state directory");
+            }
+        }
         let rule_error = match self.rule_command(tool, true) {
             Some((program, args)) => run_checked(runner, &program, &args).err(),
             None => None,
@@ -617,6 +720,9 @@ impl RoutePlan {
 
     fn remove_with(&self, tool: RouteTool, runner: &dyn CommandRunner) -> io::Result<()> {
         self.delete_rules(tool, runner);
+        if let (Some(path), true) = (&self.rule_record, self.rule_command(tool, true).is_some()) {
+            let _ = change_rule_record(path, &self.cidr(), false);
+        }
         let (program, args) = self.command_for(tool, false);
         run_checked(runner, &program, &args)
     }
@@ -902,7 +1008,12 @@ impl HostsBlock {
         let mut found = Vec::new();
         let marks = block_marks(&self.instance, HOSTS_BEGIN_TEXT, HOSTS_END_TEXT);
         let mut inside: Option<&str> = None;
-        for (index, line) in self.read()?.lines().enumerate() {
+        let text = self.read()?;
+        let others = other_instance_lines(&text, &self.instance);
+        for (index, line) in text.lines().enumerate() {
+            if others.contains(&index) {
+                continue;
+            }
             let trimmed = line.trim();
             if let Some(end) = inside {
                 if trimmed == end {
@@ -935,6 +1046,31 @@ impl HostsBlock {
             }
         }
         Ok(found)
+    }
+
+    /// Whether the managed block of another daemon on this machine names one
+    /// of `entries`: both daemons are in the same network, and the hosts file
+    /// answers with whichever block comes first.
+    pub fn shares_names_with_other_instance(&self, entries: &[(IpAddr, String)]) -> bool {
+        let Ok(text) = self.read() else {
+            return false;
+        };
+        let others = other_instance_lines(&text, &self.instance);
+        text.lines()
+            .enumerate()
+            .filter(|(index, _)| others.contains(index))
+            .any(|(_, line)| {
+                line.split('#')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .skip(1)
+                    .any(|name| {
+                        entries
+                            .iter()
+                            .any(|(_, ours)| ours.eq_ignore_ascii_case(name))
+                    })
+            })
     }
 
     fn read(&self) -> io::Result<String> {
@@ -1005,6 +1141,41 @@ impl HostsBlock {
         std::fs::write(&self.path, next)?;
         Ok(true)
     }
+}
+
+/// The indexes of the lines inside the managed host name blocks of daemons
+/// other than `instance`, found by their `# latchet[<tag>]:` markers. A block
+/// without an end line runs up to the next marker line, like [strip_blocks].
+fn other_instance_lines(text: &str, instance: &str) -> std::collections::HashSet<usize> {
+    let begin_suffix = format!("]: {HOSTS_BEGIN_TEXT}");
+    let mut found = std::collections::HashSet::new();
+    let mut inside: Option<String> = None;
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(end) = &inside {
+            if trimmed == end {
+                found.insert(index);
+                inside = None;
+                continue;
+            }
+            if !trimmed.starts_with("# latchet") {
+                found.insert(index);
+                continue;
+            }
+            inside = None;
+        }
+        let Some(tag) = trimmed
+            .strip_prefix("# latchet[")
+            .and_then(|rest| rest.strip_suffix(begin_suffix.as_str()))
+        else {
+            continue;
+        };
+        if tag != instance && !tag.is_empty() {
+            inside = Some(mark(tag, HOSTS_END_TEXT));
+            found.insert(index);
+        }
+    }
+    found
 }
 
 fn render(current: &str, block: Option<&str>, instance: &str) -> String {
@@ -1429,6 +1600,17 @@ impl Resolver {
         conflicts.into_iter().next().map(|conflict| conflict.place)
     }
 
+    /// True when the connection is systemd-resolved and the C library of this
+    /// machine does not go through it, so only programs that ask resolved
+    /// directly get the per-domain settings.
+    pub fn libc_bypasses_resolver(&self) -> bool {
+        matches!(self, Resolver::Resolved(_))
+            && !crate::sys::resolver::libc_reaches_resolved(
+                Path::new(RESOLV_PATH),
+                Path::new(crate::sys::resolver::NSSWITCH_PATH),
+            )
+    }
+
     /// Restores the resolver configuration this process found.
     pub fn remove(&self) -> io::Result<()> {
         match self {
@@ -1670,6 +1852,9 @@ pub struct TunOptions {
     pub dns: bool,
     /// Write the resolver file instead of looking for a per-domain connection.
     pub dns_resolv_conf: bool,
+    /// The node's state directory, where the routing rules it writes are
+    /// noted so that a killed run's rules can be removed at the next start.
+    pub state_dir: Option<PathBuf>,
 }
 
 /// The interface name the bridge asks for.
@@ -1695,6 +1880,7 @@ impl TunOptions {
             instance: String::new(),
             dns: false,
             dns_resolv_conf: false,
+            state_dir: None,
         }
     }
 }
@@ -2038,7 +2224,8 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     resolver: Option<Resolver>,
 ) -> Result<TunBridge, BridgeStartError> {
     let block = options.block;
-    let route = RoutePlan::block(block, device_name.clone())?;
+    let route = RoutePlan::block(block, device_name.clone())?
+        .with_rule_record(options.state_dir.as_deref());
     route.add(runner.as_ref()).map_err(block_route_failure)?;
     let hosts = HostsBlock::new(options.hosts_path.clone()).with_instance(&options.instance);
     // Writing an empty block first removes a block left behind by a previous
@@ -2090,7 +2277,10 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
             HOST_MAPPING_IPV6_PREFIX,
             device_name.clone(),
         ) {
-            fixed_routes.push(plan.with_bypass_rule());
+            fixed_routes.push(
+                plan.with_bypass_rule()
+                    .with_rule_record(options.state_dir.as_deref()),
+            );
         }
     }
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
@@ -3440,6 +3630,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
     }
 
+    /// The block of another daemon on the machine is not a foreign line, and
+    /// the daemon that comes second can tell the names are shared.
+    #[test]
+    fn another_daemons_block_is_not_a_claim() {
+        let path = temp_dir().join("hosts");
+        std::fs::write(&path, "127.0.0.1 localhost\n").expect("hosts");
+        let first = HostsBlock::new(&path).with_instance("aaaa1111");
+        let second = HostsBlock::new(&path).with_instance("bbbb2222");
+        first
+            .write(&[entry([198, 19, 0, 2], "db.latchet.internal")])
+            .expect("first");
+        let ours = vec![entry([100, 127, 0, 2], "db.latchet.internal")];
+        second.write(&ours).expect("second");
+        assert!(second.claims(&ours).expect("claims").is_empty());
+        assert!(second.shares_names_with_other_instance(&ours));
+        assert!(first.shares_names_with_other_instance(&ours));
+        // A line outside any block is still a claim.
+        let mut text = std::fs::read_to_string(&path).expect("read");
+        text.push_str("10.9.9.9 db.latchet.internal\n");
+        std::fs::write(&path, text).expect("write");
+        let claims = second.claims(&ours).expect("claims");
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].address, IpAddr::from([10, 9, 9, 9]));
+        // Removing one block leaves the other.
+        first.remove().expect("remove");
+        assert!(!second.shares_names_with_other_instance(&ours));
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
+    }
+
     #[test]
     fn route_plan_masks_the_network_address() {
         let plan = RoutePlan::new(Ipv4Addr::new(100, 64, 0, 5), 10, "latchet0").expect("plan");
@@ -3657,6 +3876,88 @@ mod tests {
             .rule_command(RouteTool::Ip, true)
             .is_none());
         assert!(plan.rule_command(RouteTool::Bsd, true).is_none());
+    }
+
+    /// Answers `ip rule del` like the kernel: the rules in `present` exist
+    /// once, every other deletion finds nothing.
+    struct RuleTable {
+        present: Mutex<Vec<String>>,
+        permitted: bool,
+    }
+
+    impl CommandRunner for RuleTable {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            let line = format!("{program} {}", args.join(" "));
+            let mut present = self.present.lock().expect("runner lock");
+            let (success, stderr) = if !self.permitted {
+                (false, "RTNETLINK answers: Operation not permitted")
+            } else if let Some(at) = present.iter().position(|rule| *rule == line) {
+                present.remove(at);
+                (true, "")
+            } else {
+                (false, "RTNETLINK answers: No such file or directory")
+            };
+            Ok(CommandOutput {
+                success,
+                stdout: String::new(),
+                stderr: stderr.to_owned(),
+            })
+        }
+    }
+
+    /// A killed run's rule is removed by the next start even when that start
+    /// has another block, and a similar rule of someone else stays.
+    #[test]
+    fn a_killed_runs_bypass_rule_is_removed_at_the_next_start() {
+        let dir = temp_dir();
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0")
+            .expect("plan")
+            .with_rule_record(Some(&dir));
+        let ours = "ip rule del to 100.127.0.0/16 lookup main pref 5200";
+        let table = RuleTable {
+            present: Mutex::new(vec![
+                ours.to_owned(),
+                "ip rule del to 100.127.0.0/16 lookup main pref 5300".to_owned(),
+                "ip rule del to 198.19.0.0/16 lookup main pref 5200".to_owned(),
+            ]),
+            permitted: true,
+        };
+        plan.add_with(RouteTool::Ip, &FakeRunner::default())
+            .expect("add");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(RULE_RECORD_FILE)).expect("record"),
+            "100.127.0.0/16\n"
+        );
+        // The run is killed here: the record stays. The next start removes it.
+        remove_recorded_rules_with(RouteTool::Ip, &dir, &table);
+        let left = table.present.lock().expect("runner lock").clone();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(!left.iter().any(|rule| rule == ours));
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
+    }
+
+    #[test]
+    fn a_clean_removal_forgets_the_rule_and_a_denied_one_is_kept() {
+        let dir = temp_dir();
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0")
+            .expect("plan")
+            .with_rule_record(Some(&dir));
+        plan.add_with(RouteTool::Ip, &FakeRunner::default())
+            .expect("add");
+        let denied = RuleTable {
+            present: Mutex::default(),
+            permitted: false,
+        };
+        remove_recorded_rules_with(RouteTool::Ip, &dir, &denied);
+        assert!(
+            dir.join(RULE_RECORD_FILE).exists(),
+            "kept for a start that may"
+        );
+        plan.remove_with(RouteTool::Ip, &FakeRunner::default())
+            .expect("remove");
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
     }
 
     /// Rule additions fail; `ip route get` answers with `selected`.

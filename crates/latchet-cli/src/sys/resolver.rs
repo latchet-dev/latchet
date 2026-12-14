@@ -97,22 +97,35 @@ impl std::fmt::Debug for ResolvedLink {
 impl ResolvedLink {
     /// The per-link resolver for `device`, when systemd-resolved is running.
     ///
-    /// The check is the one the plan names: the resolved runtime directory
-    /// exists and `resolvectl` is an executable on `PATH`. Nothing else is
-    /// probed and no D-Bus library is linked; `resolvectl` is the interface.
+    /// The resolved runtime directory exists, `resolvectl` is an executable on
+    /// `PATH`, and a `systemd-resolved` process is running.
+    ///
+    /// The directory and the command outlive a stopped service, and
+    /// `resolvectl` would start it through D-Bus activation, so neither says
+    /// the service runs. Its sockets are no proof either: newer systemd
+    /// versions create them ahead of the service, and connecting to one
+    /// activates it. The process list is the one source that is the same on
+    /// every version and that reading cannot change.
     pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<Self> {
         let program = find_executable("resolvectl")?;
-        Self::detect_with(Path::new(RESOLVED_RUN_DIR), &program, device, runner)
+        Self::detect_with(
+            Path::new(RESOLVED_RUN_DIR),
+            Path::new("/proc"),
+            &program,
+            device,
+            runner,
+        )
     }
 
     /// Detection with explicit paths, so a test can build both outcomes.
     pub fn detect_with(
         run_dir: &Path,
+        proc_dir: &Path,
         program: &Path,
         device: &str,
         runner: Arc<dyn CommandRunner>,
     ) -> Option<Self> {
-        if !run_dir.is_dir() || !is_executable(program) {
+        if !run_dir.is_dir() || !is_executable(program) || !resolved_running(proc_dir) {
             return None;
         }
         Some(Self {
@@ -315,6 +328,58 @@ fn stale_own_after_mark(
     let removed = remove()?;
     let _ = std::fs::remove_file(mark);
     Ok(removed)
+}
+
+/// Whether a `systemd-resolved` process exists, from the process list under
+/// `proc_dir`. The kernel cuts a process name at 15 characters, so the name
+/// reads `systemd-resolve`.
+pub fn resolved_running(proc_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc_dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        .any(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|name| name.trim_end() == "systemd-resolve")
+        })
+}
+
+/// Where the C library reads the order of its name sources.
+pub const NSSWITCH_PATH: &str = "/etc/nsswitch.conf";
+/// The address of systemd-resolved's stub listener.
+const RESOLVED_STUB: &str = "127.0.0.53";
+
+/// Whether programs that use the C library's name lookup reach systemd-resolved
+/// on this machine: the resolver file points at the stub listener, or the
+/// `hosts` line of `nsswitch.conf` has the `resolve` module. A resolver file
+/// that lists the upstream servers directly (the one resolved keeps for
+/// programs that read it themselves) does neither, and such programs never see
+/// the per-domain settings. A file that cannot be read is not held against the
+/// machine.
+pub fn libc_reaches_resolved(resolv_conf: &Path, nsswitch: &Path) -> bool {
+    let Ok(resolv) = std::fs::read_to_string(resolv_conf) else {
+        return true;
+    };
+    let stub = resolv.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("nameserver") && words.next() == Some(RESOLVED_STUB)
+    });
+    if stub {
+        return true;
+    }
+    std::fs::read_to_string(nsswitch)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split('#').next())
+        .filter_map(|line| line.trim().strip_prefix("hosts:"))
+        .any(|sources| sources.split_whitespace().any(|word| word == "resolve"))
 }
 
 /// Picks the first connection the machine offers, in the fixed order.
@@ -1367,6 +1432,40 @@ mod tests {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
 
+    /// Debian's cloud image: the resolver file lists the uplink servers and
+    /// nsswitch has no `resolve`, so the C library never asks resolved.
+    #[test]
+    fn the_c_library_reaches_resolved_through_the_stub_or_nss() {
+        let dir = temporary("libc");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let resolv = dir.join("resolv.conf");
+        let nss = dir.join("nsswitch.conf");
+        std::fs::write(&nss, "hosts: files myhostname dns\n").expect("nss");
+        std::fs::write(&resolv, "# uplink\nnameserver 10.0.2.3\nsearch lan\n").expect("resolv");
+        assert!(!libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 127.0.0.53\noptions edns0\n").expect("resolv");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv");
+        std::fs::write(
+            &nss,
+            "passwd: files\nhosts: mymachines resolve [!UNAVAIL=return] files dns\n",
+        )
+        .expect("nss");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        // A comment or another database does not count.
+        std::fs::write(
+            &nss,
+            "# hosts: resolve\nnetworks: resolve\nhosts: files dns\n",
+        )
+        .expect("nss");
+        assert!(!libc_reaches_resolved(&resolv, &nss));
+        // No nsswitch.conf: the library's default is files then dns.
+        assert!(!libc_reaches_resolved(&resolv, &dir.join("missing")));
+        // An unreadable resolver file is not held against the machine.
+        assert!(libc_reaches_resolved(&dir.join("missing"), &nss));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Execute bits exist on Unix only, where these tools live.
     #[cfg(unix)]
     #[test]
@@ -1376,18 +1475,27 @@ mod tests {
         let program = dir.join("resolvectl");
         let runner: Arc<dyn CommandRunner> = Arc::new(RecordingRunner::default());
 
+        let proc_dir = dir.join("proc");
+        std::fs::create_dir_all(proc_dir.join("4242")).expect("proc");
+        std::fs::write(proc_dir.join("4242").join("comm"), "systemd-resolve\n").expect("comm");
         // No run directory yet.
         assert!(ResolvedLink::detect_with(
             &dir.join("missing"),
+            &proc_dir,
             &program,
             "latchet0",
             Arc::clone(&runner)
         )
         .is_none());
         // The directory exists but resolvectl is missing.
-        assert!(
-            ResolvedLink::detect_with(&dir, &program, "latchet0", Arc::clone(&runner)).is_none()
-        );
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_none());
         // A plain file is not executable.
         std::fs::write(
             &program,
@@ -1395,15 +1503,33 @@ mod tests {
 ",
         )
         .expect("program");
-        assert!(
-            ResolvedLink::detect_with(&dir, &program, "latchet0", Arc::clone(&runner)).is_none()
-        );
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_none());
         // An executable in the directory is detected.
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        let detected = ResolvedLink::detect_with(&dir, &program, "latchet0", Arc::clone(&runner))
-            .expect("detect");
+        let detected =
+            ResolvedLink::detect_with(&dir, &proc_dir, &program, "latchet0", Arc::clone(&runner))
+                .expect("detect");
         assert_eq!(detected.device(), "latchet0");
+        // The directory and the command are there but the service is stopped,
+        // as after `systemctl stop systemd-resolved`.
+        std::fs::write(proc_dir.join("4242").join("comm"), "sshd\n").expect("comm");
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_none());
+        assert!(!resolved_running(&dir.join("missing")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

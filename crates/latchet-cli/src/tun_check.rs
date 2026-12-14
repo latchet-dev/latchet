@@ -164,6 +164,11 @@ pub struct TunChecks {
     /// the host has a way to connect it, and what names the peers instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_unused: Option<String>,
+    /// True when the answerer is connected to systemd-resolved but the C
+    /// library of this host does not use it: only programs that ask resolved
+    /// themselves get every name, the others get the hosts file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub libc_skips_resolver: bool,
 }
 
 /// The checks one bridge keeps current for status and doctor.

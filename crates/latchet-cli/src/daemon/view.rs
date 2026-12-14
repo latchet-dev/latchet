@@ -137,10 +137,14 @@ pub struct TunView {
 
 impl TunView {
     /// Reports "hosts" when the connection left the network's domain to
-    /// another program's entry, so status says the same as doctor: only the
-    /// hosts file names the peers.
+    /// another program's entry, or when the machine's own programs do not go
+    /// through the resolver it is connected to, so status says the same as
+    /// doctor: for those programs only the hosts file names the peers.
     pub fn settle_dns(&mut self) {
-        if self.dns != "off" && self.dns != "hosts" && self.checks.dns_unused.is_some() {
+        if self.dns != "off"
+            && self.dns != "hosts"
+            && (self.checks.dns_unused.is_some() || self.checks.libc_skips_resolver)
+        {
             self.dns = String::from("hosts");
         }
     }
@@ -917,5 +921,10 @@ mod dns_tests {
         let mut off = view("off", None);
         off.settle_dns();
         assert_eq!(off.dns, "off");
+        // Connected to systemd-resolved, which the C library does not ask.
+        let mut skipped = view("systemd-resolved", None);
+        skipped.checks.libc_skips_resolver = true;
+        skipped.settle_dns();
+        assert_eq!(skipped.dns, "hosts");
     }
 }

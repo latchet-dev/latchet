@@ -1743,6 +1743,15 @@ fn access_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
 /// doctor says what enabling TUN mode would run into, as a warning because
 /// nothing is broken yet.
 fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
+    tun_checks_with(snapshot, &crate::sys::host_net::ipv6_disabled)
+}
+
+/// [tun_checks] with the live IPv6 state of the host given by `ipv6_now`,
+/// which gets the TUN device's name when a bridge runs.
+fn tun_checks_with(
+    snapshot: &DoctorSnapshot,
+    ipv6_now: &dyn Fn(Option<&str>) -> Option<bool>,
+) -> Vec<Check> {
     let mut checks = Vec::new();
     let (active, found) = match (&snapshot.status.tun, &snapshot.tun_check) {
         (Some(tun), _) => (true, &tun.checks),
@@ -1842,16 +1851,35 @@ fn tun_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
             }
         }
     }
-    match found.ipv6_disabled {
+    // IPv6 is read now, not from the daemon's last look: it can be switched
+    // off or on while the daemon runs, and the daemon only has the IPv6
+    // address it was started with.
+    let running = snapshot.status.tun.as_ref();
+    let ipv6_disabled = match running {
+        Some(tun) => ipv6_now(Some(&tun.device)).or(found.ipv6_disabled),
+        None => found.ipv6_disabled,
+    };
+    match ipv6_disabled {
         Some(true) => checks.push(Check::warn(
             "tun-ipv6",
             String::from(
                 "IPv6 is disabled on this host, so the IPv6 addresses of other nodes cannot be routed through the TUN device.",
             ),
             String::from(
-                "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) to reach nodes by their IPv6 address. Names work without it.",
+                "Enable IPv6 (net.ipv6.conf.all.disable_ipv6=0 and net.ipv6.conf.default.disable_ipv6=0) to reach nodes by their IPv6 address, then restart the daemon: it takes its IPv6 address only when it starts. Names work without it.",
             ),
         )),
+        Some(false) if running.is_some_and(|tun| tun.ip6_prefix.is_none()) => {
+            checks.push(Check::warn(
+                "tun-ipv6",
+                String::from(
+                    "IPv6 is enabled on this host, but this run has no IPv6 address on the TUN device, so the IPv6 addresses of other nodes are not reachable.",
+                ),
+                String::from(
+                    "Restart the daemon: it takes its IPv6 address only when it starts. Names and IPv4 work without it.",
+                ),
+            ))
+        }
         Some(false) => checks.push(Check::ok(
             "tun-ipv6",
             String::from("IPv6 is enabled on this host for the IPv6 addresses of other nodes."),
@@ -1895,6 +1923,14 @@ fn dns_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
                 "tun-dns",
                 format!("The DNS answerer is not connected to the system resolver: {reason}."),
                 String::from("Remove the other program's entry for the network's domain, then restart the daemon; see the tun-names line for the file or rule."),
+            ));
+        }
+        // Connected to systemd-resolved, but the C library does not ask it.
+        "hosts" if tun.checks.libc_skips_resolver => {
+            checks.push(Check::warn(
+                "tun-dns",
+                String::from("The DNS answerer is connected to systemd-resolved, but programs on this machine that use the C library (curl, ssh, browsers and most others) do not ask systemd-resolved, so for them only the hosts file names the peers. Programs that ask systemd-resolved (resolvectl, systemd services) get every name."),
+                String::from("Link /etc/resolv.conf to the stub file (ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf), or add resolve to the hosts line of /etc/nsswitch.conf; then every program gets every name."),
             ));
         }
         "off" | "" => {
@@ -2716,33 +2752,64 @@ mod tests {
     #[test]
     fn doctor_reports_whether_host_ipv6_is_disabled() {
         use crate::tun_check::TunChecks;
+        let ipv6 = |snap: &DoctorSnapshot, now: Option<bool>| {
+            tun_checks_with(snap, &move |_| now)
+                .into_iter()
+                .find(|c| c.name == "tun-ipv6")
+        };
         let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        let checked = |ipv6_disabled| TunChecks {
+            checked: true,
+            ipv6_disabled,
+            ..TunChecks::default()
+        };
+        snap.status.tun = Some(tun_view(checked(Some(true))));
+        let found = ipv6(&snap, Some(true)).expect("tun-ipv6 check");
+        assert_eq!(found.verdict, Verdict::Warn);
+        assert!(found.message.contains("IPv6 is disabled"));
+        assert!(found.hint.contains("restart"), "{}", found.hint);
+
+        let mut view = tun_view(checked(Some(false)));
+        view.ip6_prefix = Some(String::from("fd00::/48"));
+        snap.status.tun = Some(view);
+        let found = ipv6(&snap, Some(false)).expect("tun-ipv6 check");
+        assert_eq!(found.verdict, Verdict::Ok);
+        assert!(found.message.contains("enabled"));
+    }
+
+    /// IPv6 switched off while the daemon runs, and on again after it started
+    /// without, are both seen at once: the daemon's own last look is stale.
+    #[test]
+    fn the_ipv6_check_follows_the_host_now() {
+        use crate::tun_check::TunChecks;
+        let ipv6 = |snap: &DoctorSnapshot, now: Option<bool>| {
+            tun_checks_with(snap, &move |_| now)
+                .into_iter()
+                .find(|c| c.name == "tun-ipv6")
+                .expect("tun-ipv6 check")
+        };
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        // Started with IPv6 (the daemon last saw it on), then it was switched off.
+        let mut view = tun_view(TunChecks {
+            checked: true,
+            ipv6_disabled: Some(false),
+            ..TunChecks::default()
+        });
+        view.ip6_prefix = Some(String::from("fd00::/48"));
+        snap.status.tun = Some(view);
+        let off = ipv6(&snap, Some(true));
+        assert_eq!(off.verdict, Verdict::Warn);
+        assert!(off.hint.contains("restart"), "{}", off.hint);
+        // Started without IPv6, then it was switched on: no address yet.
         snap.status.tun = Some(tun_view(TunChecks {
             checked: true,
             ipv6_disabled: Some(true),
             ..TunChecks::default()
         }));
-        let checks = tun_checks(&snap);
-        let ipv6 = checks
-            .iter()
-            .find(|c| c.name == "tun-ipv6")
-            .expect("tun-ipv6 check");
-        assert_eq!(ipv6.verdict, Verdict::Warn);
-        assert!(ipv6.message.contains("IPv6 is disabled"));
-        assert!(!ipv6.hint.is_empty());
-
-        snap.status.tun = Some(tun_view(TunChecks {
-            checked: true,
-            ipv6_disabled: Some(false),
-            ..TunChecks::default()
-        }));
-        let checks = tun_checks(&snap);
-        let ipv6 = checks
-            .iter()
-            .find(|c| c.name == "tun-ipv6")
-            .expect("tun-ipv6 check");
-        assert_eq!(ipv6.verdict, Verdict::Ok);
-        assert!(ipv6.message.contains("enabled"));
+        let on = ipv6(&snap, Some(false));
+        assert_eq!(on.verdict, Verdict::Warn);
+        assert!(on.message.contains("no IPv6 address"), "{}", on.message);
+        assert!(on.hint.contains("Restart"), "{}", on.hint);
     }
 
     #[test]
@@ -2826,6 +2893,34 @@ mod tests {
         );
         assert!(dns.message.contains("NRPT rule"), "{}", dns.message);
         assert!(dns.message.contains("hosts file"), "{}", dns.message);
+    }
+
+    /// Connected to systemd-resolved while the C library reads the uplink
+    /// servers: doctor says which programs get the names and how to fix it.
+    #[test]
+    fn an_answerer_the_c_library_does_not_reach_is_explained() {
+        use crate::tun_check::TunChecks;
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        let mut view = tun_view(TunChecks {
+            libc_skips_resolver: true,
+            ..TunChecks::default()
+        });
+        view.dns = String::from("hosts");
+        snap.status.tun = Some(view);
+        let checks = dns_checks(&snap);
+        let dns = checks
+            .iter()
+            .find(|c| c.name == "tun-dns")
+            .expect("dns check");
+        assert_eq!(dns.verdict, Verdict::Warn);
+        assert!(dns.message.contains("resolvectl"), "{}", dns.message);
+        assert!(dns.message.contains("hosts file"), "{}", dns.message);
+        assert!(dns.hint.contains("stub-resolv.conf"), "{}", dns.hint);
+        assert!(
+            !dns.message.contains("no per-domain resolver"),
+            "{}",
+            dns.message
+        );
     }
 
     #[test]

@@ -170,7 +170,7 @@ pub async fn start_system(
             resolv_conf: PathBuf::from(tun::RESOLV_PATH),
             control_host,
             dns,
-            state_dir,
+            state_dir: state_dir.clone(),
         },
         given_up,
     )
@@ -180,6 +180,7 @@ pub async fn start_system(
     options.instance = tun::instance_tag(&guard.state_location());
     options.dns = settings.enabled;
     options.dns_resolv_conf = settings.resolv_conf;
+    options.state_dir = state_dir;
     let device = TunDevice::open(&TunConfig {
         name: options.device_name.clone(),
         address: block.self_addr(),
@@ -208,7 +209,8 @@ pub async fn start_system(
     // The whole block goes into the device in one route: the pinned peers, the
     // mapped names, the identities the kernel replies to, the relay hops and the
     // answerer. Nothing outside it is taken over.
-    let block_route = RoutePlan::block(block, device_name.clone())?;
+    let block_route = RoutePlan::block(block, device_name.clone())?
+        .with_rule_record(options.state_dir.as_deref());
     if let Err(error) = block_route.add(runner.as_ref()) {
         if error.kind() == io::ErrorKind::AddrInUse {
             return Err(StartFailure::BlockTaken(latchet_tun::Blocked {
@@ -251,6 +253,7 @@ pub async fn start_system(
                     ] {
                         if let Ok(plan) = RoutePlan::new_v6(range6, prefix6, device_name.clone())
                             .map(RoutePlan::with_bypass_rule)
+                            .map(|plan| plan.with_rule_record(options.state_dir.as_deref()))
                         {
                             match plan.add(runner.as_ref()) {
                                 Ok(()) => routes.push(plan),
