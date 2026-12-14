@@ -122,7 +122,8 @@ pub struct TunView {
     /// Termination mode in use: "system-stack" or "userspace".
     pub mode: String,
     /// How the DNS answerer is connected: "off", "hosts" when the machine has
-    /// no per-domain resolver, otherwise the name of the connection.
+    /// no per-domain resolver or another program's entry keeps the network's
+    /// domain, otherwise the name of the connection.
     pub dns: String,
     /// The extra address the answerer is served on, for containers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,6 +133,17 @@ pub struct TunView {
     /// The block moves of this run, oldest first, each as one line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<String>,
+}
+
+impl TunView {
+    /// Reports "hosts" when the connection left the network's domain to
+    /// another program's entry, so status says the same as doctor: only the
+    /// hosts file names the peers.
+    pub fn settle_dns(&mut self) {
+        if self.dns != "off" && self.dns != "hosts" && self.checks.dns_unused.is_some() {
+            self.dns = String::from("hosts");
+        }
+    }
 }
 
 /// A snapshot of the running node.
@@ -865,4 +877,45 @@ fn allow_list(list: &latchet_proto::policy::AllowList) -> Vec<String> {
         .iter()
         .map(|spec| spec.to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    fn view(dns: &str, unused: Option<&str>) -> TunView {
+        let block = latchet_tun::LocalBlock::candidates()[0];
+        let mut view = TunView {
+            device: String::from("latchet0"),
+            local_block: block.to_string(),
+            dns_address: block.dns().to_string(),
+            ip6_prefix: None,
+            hosts_file: String::new(),
+            mode: String::from("system-stack"),
+            dns: dns.to_owned(),
+            dns_listen: None,
+            checks: Default::default(),
+            moves: Vec::new(),
+        };
+        view.checks.dns_unused = unused.map(str::to_owned);
+        view
+    }
+
+    /// A connection that another program's rule keeps out of the network's
+    /// domain is not reported as the connection.
+    #[test]
+    fn a_connection_left_out_by_another_rule_reads_as_hosts() {
+        let mut left_out = view(
+            "NRPT",
+            Some("NRPT rule .latchet.internal (local) keeps the network's domain"),
+        );
+        left_out.settle_dns();
+        assert_eq!(left_out.dns, "hosts");
+        let mut connected = view("NRPT", None);
+        connected.settle_dns();
+        assert_eq!(connected.dns, "NRPT");
+        let mut off = view("off", None);
+        off.settle_dns();
+        assert_eq!(off.dns, "off");
+    }
 }

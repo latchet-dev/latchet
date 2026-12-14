@@ -70,6 +70,7 @@ impl Access {
                 view.checks = checks.clone();
             }
         }
+        view.settle_dns();
         // IPv6 can be taken off the device while the bridge runs.
         if now.names.as_ref().is_some_and(|names| !names.has_ipv6()) {
             view.ip6_prefix = None;
