@@ -90,6 +90,21 @@ directly, use the address from `latchet status --json` (`tun.dns_address`):
 dig @100.127.255.53 db.<suffix> +short
 ```
 
+### Every lookup waits about 5 seconds after the daemon was killed
+
+This happens with `--dns=resolv-conf` when the daemon ended without cleaning up
+(`kill -9`, a crash, a power cut). `/etc/resolv.conf` still starts with the
+address of the answerer, and nothing answers there any more, so every name lookup on
+the machine waits about 5 seconds for it before it tries the next server. It lasts
+until the next start of the daemon, which restores the file first. A daemon
+installed as a service restarts by itself and fixes this.
+
+To fix it by hand, start `latchet up` again (or run `latchet down`), or put the
+saved copy back: `sudo cp /etc/resolv.conf.latchet*.bak /etc/resolv.conf` (the
+backup sits next to the file and is named `resolv.conf.latchet.bak` or
+`resolv.conf.latchet-<instance>.bak`). Plain `--dns` leaves this file alone and is not
+affected.
+
 ### TUN is off and the node uses the local proxy
 
 `latchet status` shows a line such as:
