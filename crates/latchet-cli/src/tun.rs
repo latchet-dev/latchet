@@ -4053,7 +4053,7 @@ mod tests {
     fn only_a_missing_rule_forgets_the_note() {
         for (denial, kept) in [
             ("RTNETLINK answers: Operation not permitted", true),
-            ("RTNETLINK answers: 不允许的操作", true),
+            ("RTNETLINK answers: Operation nicht erlaubt", true),
             ("Permission denied", true),
             ("RTNETLINK answers: No such file or directory", false),
         ] {
