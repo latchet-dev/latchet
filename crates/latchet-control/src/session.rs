@@ -385,7 +385,7 @@ impl<H: Handler> ControlServer<H> {
             }
         }
         let result = self.register_session(session, request, pending).await;
-        if reconnect && result.is_err() {
+        if charges_reconnect_budget(reconnect, session.registered, result.is_err()) {
             // A reconnect the server then refused (the node was removed in the
             // meantime, its lock grant lapsed, it holds too many connections)
             // was not a current node's after all: it costs like any other
@@ -976,4 +976,30 @@ fn carries_join_secret(params: &serde_json::Value) -> bool {
         params.get("join_secret"),
         None | Some(serde_json::Value::Null)
     )
+}
+
+/// Whether a failed register also costs the key its free-reconnect budget.
+///
+/// Only a refusal the server itself made does: once `registered` is true the
+/// handler has already accepted the node, and a later error only means the
+/// reply afterward did not reach it (a dropped connection, not a refusal), so
+/// it must not be charged.
+fn charges_reconnect_budget(reconnect: bool, registered: bool, result_is_err: bool) -> bool {
+    reconnect && result_is_err && !registered
+}
+
+#[cfg(test)]
+mod reconnect_budget_tests {
+    use super::charges_reconnect_budget;
+
+    #[test]
+    fn only_a_refusal_before_registration_charges_the_budget() {
+        assert!(charges_reconnect_budget(true, false, true));
+        assert!(
+            !charges_reconnect_budget(true, true, true),
+            "a reply that failed to reach an already-registered node is not a refusal"
+        );
+        assert!(!charges_reconnect_budget(true, false, false));
+        assert!(!charges_reconnect_budget(false, false, true));
+    }
 }
