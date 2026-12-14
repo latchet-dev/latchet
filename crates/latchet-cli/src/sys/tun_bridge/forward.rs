@@ -207,10 +207,10 @@ mod tests {
             Ipv4Addr::new(172, 17, 0, 1),
             Ipv4Addr::new(100, 64, 255, 53),
         ];
-        let text = "nameserver 100.64.255.53\nnameserver 172.17.0.1\nnameserver 192.168.1.1\nnameserver 127.0.0.53\nnameserver ::1\n";
+        let text = "nameserver 100.64.255.53\nnameserver 172.17.0.1\nnameserver 10.0.0.1\nnameserver 127.0.0.53\nnameserver ::1\n";
         assert_eq!(
             filter_upstreams(parse_nameservers(text), &own),
-            [Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(127, 0, 0, 53)]
+            [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(127, 0, 0, 53)]
         );
     }
 
@@ -225,7 +225,7 @@ mod tests {
         for yes in [
             "172.17.0.2",
             "10.1.1.1",
-            "192.168.0.5",
+            "172.20.0.5",
             "127.0.0.1",
             "100.100.1.1",
         ] {
