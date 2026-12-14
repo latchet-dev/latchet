@@ -70,6 +70,7 @@ impl Access {
                 view.checks = checks.clone();
             }
         }
+        view.recheck_libc(&crate::sys::resolver::libc_reaches_resolved_now);
         view.settle_dns();
         // IPv6 can be taken off the device while the bridge runs.
         if now.names.as_ref().is_some_and(|names| !names.has_ipv6()) {

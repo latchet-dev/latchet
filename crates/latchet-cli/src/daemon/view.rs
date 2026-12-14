@@ -136,6 +136,16 @@ pub struct TunView {
 }
 
 impl TunView {
+    /// Looks again at whether the C library reaches systemd-resolved, when the
+    /// answerer is connected to it. The answer is read from the host files at
+    /// each status, not at the last name update, so a user who fixes the
+    /// resolver file sees it at once. Call before [settle_dns](Self::settle_dns).
+    pub fn recheck_libc(&mut self, reaches_resolved: &dyn Fn() -> bool) {
+        if self.dns == "systemd-resolved" {
+            self.checks.libc_skips_resolver = !reaches_resolved();
+        }
+    }
+
     /// Reports "hosts" when the connection left the network's domain to
     /// another program's entry, or when the machine's own programs do not go
     /// through the resolver it is connected to, so status says the same as
@@ -926,5 +936,23 @@ mod dns_tests {
         skipped.checks.libc_skips_resolver = true;
         skipped.settle_dns();
         assert_eq!(skipped.dns, "hosts");
+        // The user fixed the resolver file after the last name update: the
+        // next look says so without a restart.
+        let mut fixed = view("systemd-resolved", None);
+        fixed.checks.libc_skips_resolver = true;
+        fixed.recheck_libc(&|| true);
+        fixed.settle_dns();
+        assert_eq!(fixed.dns, "systemd-resolved");
+        assert!(!fixed.checks.libc_skips_resolver);
+        // And the other way: it broke while the daemon ran.
+        let mut broken = view("systemd-resolved", None);
+        broken.recheck_libc(&|| false);
+        broken.settle_dns();
+        assert_eq!(broken.dns, "hosts");
+        // Another connection is not looked at.
+        let mut other = view("NRPT", None);
+        other.recheck_libc(&|| false);
+        other.settle_dns();
+        assert_eq!(other.dns, "NRPT");
     }
 }

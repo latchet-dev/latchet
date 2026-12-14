@@ -10,6 +10,9 @@
 #   uplink-hosts       with systemd-resolved running but /etc/resolv.conf listing
 #                      the uplink servers (no stub, no `resolve` in nsswitch),
 #                      tun.dns is "hosts" too
+#   uplink-fixed       after the resolver file is pointed at the stub, with no
+#                      restart, status reports systemd-resolved and doctor's
+#                      tun-dns warning is gone
 #   uplink-doctor      doctor's tun-dns check says only programs that ask
 #                      systemd-resolved get every name, and how to fix it
 #
@@ -97,3 +100,26 @@ case "$report" in
 *resolvectl*stub-resolv.conf*) pass_step "uplink-doctor" ;;
 *) fail_step "uplink-doctor" "$report" ;;
 esac
+
+# The user follows the hint and fixes the resolver file: no restart is needed.
+on_systemd sh -c "printf 'nameserver 127.0.0.53\n' > /etc/resolv.conf" >/dev/null 2>&1
+dns=""
+for _ in $(seq 1 10); do
+    dns="$(tun_dns)"
+    [ "$dns" = systemd-resolved ] && break
+    sleep 1
+done
+fixed="$(on_systemd "$LATCHET" doctor --json --state-dir "$STATE_A" 2>/dev/null | tr -d '\r' | python3 -c '
+import json, sys
+text = sys.stdin.read()
+try:
+    report = json.JSONDecoder().raw_decode(text[text.find("{"):])[0]
+except ValueError:
+    raise SystemExit
+for check in report.get("checks", []):
+    if check.get("name") == "tun-dns":
+        print(check.get("verdict", ""))
+')"
+if [ "$dns" = systemd-resolved ] && [ "$fixed" = ok ]; then pass_step "uplink-fixed"; else
+    fail_step "uplink-fixed" "tun.dns=$dns doctor=$fixed"
+fi

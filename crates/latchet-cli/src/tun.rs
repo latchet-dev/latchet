@@ -1669,11 +1669,7 @@ impl Resolver {
     /// machine does not go through it, so only programs that ask resolved
     /// directly get the per-domain settings.
     pub fn libc_bypasses_resolver(&self) -> bool {
-        matches!(self, Resolver::Resolved(_))
-            && !crate::sys::resolver::libc_reaches_resolved(
-                Path::new(RESOLV_PATH),
-                Path::new(crate::sys::resolver::NSSWITCH_PATH),
-            )
+        matches!(self, Resolver::Resolved(_)) && !crate::sys::resolver::libc_reaches_resolved_now()
     }
 
     /// Restores the resolver configuration this process found.

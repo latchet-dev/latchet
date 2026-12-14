@@ -98,34 +98,36 @@ impl ResolvedLink {
     /// The per-link resolver for `device`, when systemd-resolved is running.
     ///
     /// The resolved runtime directory exists, `resolvectl` is an executable on
-    /// `PATH`, and a `systemd-resolved` process is running.
+    /// `PATH`, and the service runs (see [resolved_running]).
     ///
     /// The directory and the command outlive a stopped service, and
     /// `resolvectl` would start it through D-Bus activation, so neither says
     /// the service runs. Its sockets are no proof either: newer systemd
     /// versions create them ahead of the service, and connecting to one
-    /// activates it. The process list is the one source that is the same on
-    /// every version and that reading cannot change.
+    /// activates it.
     pub fn detect(device: &str, runner: Arc<dyn CommandRunner>) -> Option<Self> {
         let program = find_executable("resolvectl")?;
         Self::detect_with(
             Path::new(RESOLVED_RUN_DIR),
             Path::new("/proc"),
+            &resolved_service_state,
             &program,
             device,
             runner,
         )
     }
 
-    /// Detection with explicit paths, so a test can build both outcomes.
+    /// Detection with explicit paths and service state, so a test can build
+    /// every outcome.
     pub fn detect_with(
         run_dir: &Path,
         proc_dir: &Path,
+        service: &dyn Fn() -> Option<bool>,
         program: &Path,
         device: &str,
         runner: Arc<dyn CommandRunner>,
     ) -> Option<Self> {
-        if !run_dir.is_dir() || !is_executable(program) || !resolved_running(proc_dir) {
+        if !run_dir.is_dir() || !is_executable(program) || !resolved_running(service, proc_dir) {
             return None;
         }
         Some(Self {
@@ -330,13 +332,55 @@ fn stale_own_after_mark(
     Ok(removed)
 }
 
-/// Whether a `systemd-resolved` process exists, from the process list under
-/// `proc_dir`. The kernel cuts a process name at 15 characters, so the name
-/// reads `systemd-resolve`.
-pub fn resolved_running(proc_dir: &Path) -> bool {
+/// What the service manager says about `systemd-resolved.service`: `Some` when
+/// it answered, `None` when it cannot be asked (no `systemctl`, or systemd is
+/// not this machine's init, as in many containers).
+///
+/// `is-active` only reads the manager's state, so unlike `resolvectl` or a
+/// connection to a resolved socket it cannot start the service.
+pub fn resolved_service_state() -> Option<bool> {
+    let status = crate::sys::tool::command("systemctl")
+        .args(["is-active", "--quiet", "systemd-resolved.service"])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    service_state_from_code(status.code())
+}
+
+/// 0 is active; 3 (inactive, failed) and 4 (no such unit) say it does not run.
+/// Anything else, including "cannot connect to the manager", is no answer.
+fn service_state_from_code(code: Option<i32>) -> Option<bool> {
+    match code? {
+        0 => Some(true),
+        3 | 4 => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `systemd-resolved` runs on this machine.
+///
+/// The service manager is asked first (`service`). Without an answer the
+/// process list under `proc_dir` decides, counting only processes of this
+/// process's own PID namespace that are not zombies: a container's resolved is
+/// visible in the host's `/proc` and is not the host's. Where `/proc` cannot be
+/// read, or hides the resolved user's processes (`hidepid`), the answer is
+/// "not running", so the hosts file names the peers rather than a resolver
+/// that may not be there being started.
+pub fn resolved_running(service: &dyn Fn() -> Option<bool>, proc_dir: &Path) -> bool {
+    service().unwrap_or_else(|| resolved_process_running(proc_dir))
+}
+
+/// Whether a `systemd-resolved` process of this PID namespace exists, from the
+/// process list under `proc_dir`. The kernel cuts a process name at 15
+/// characters, so the name reads `systemd-resolve`.
+fn resolved_process_running(proc_dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(proc_dir) else {
         return false;
     };
+    let own_namespace = std::fs::read_link(proc_dir.join("self/ns/pid")).ok();
     entries
         .flatten()
         .filter(|entry| {
@@ -345,41 +389,79 @@ pub fn resolved_running(proc_dir: &Path) -> bool {
                 .to_str()
                 .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_digit()))
         })
-        .any(|entry| {
+        .filter(|entry| {
             std::fs::read_to_string(entry.path().join("comm"))
                 .is_ok_and(|name| name.trim_end() == "systemd-resolve")
         })
+        .filter(|entry| {
+            // A namespace that cannot be read on either side is not held
+            // against the process.
+            match (
+                &own_namespace,
+                std::fs::read_link(entry.path().join("ns/pid")).ok(),
+            ) {
+                (Some(own), Some(theirs)) => *own == theirs,
+                _ => true,
+            }
+        })
+        .any(|entry| {
+            std::fs::read_to_string(entry.path().join("stat"))
+                .map(|stat| process_state(&stat) != Some('Z'))
+                .unwrap_or(true)
+        })
+}
+
+/// The state letter of `/proc/<pid>/stat`: the field after the command name,
+/// which is in parentheses and may itself contain parentheses.
+fn process_state(stat: &str) -> Option<char> {
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
 }
 
 /// Where the C library reads the order of its name sources.
 pub const NSSWITCH_PATH: &str = "/etc/nsswitch.conf";
-/// The address of systemd-resolved's stub listener.
-const RESOLVED_STUB: &str = "127.0.0.53";
+/// The addresses of systemd-resolved's stub listeners: the one that answers
+/// and, since systemd 253, the one that passes queries on unchanged.
+const RESOLVED_STUBS: [&str; 2] = ["127.0.0.53", "127.0.0.54"];
 
 /// Whether programs that use the C library's name lookup reach systemd-resolved
-/// on this machine: the resolver file points at the stub listener, or the
-/// `hosts` line of `nsswitch.conf` has the `resolve` module. A resolver file
-/// that lists the upstream servers directly (the one resolved keeps for
-/// programs that read it themselves) does neither, and such programs never see
-/// the per-domain settings. A file that cannot be read is not held against the
-/// machine.
+/// on this machine: the first server in the resolver file is a stub listener,
+/// or the `hosts` line of `nsswitch.conf` has the `resolve` module. A resolver
+/// file that lists the upstream servers directly (the one resolved keeps for
+/// programs that read it themselves), or lists one before the stub, does
+/// neither: the library asks the first server that answers, and such programs
+/// never see the per-domain settings. A file that cannot be read is not held
+/// against the machine.
 pub fn libc_reaches_resolved(resolv_conf: &Path, nsswitch: &Path) -> bool {
     let Ok(resolv) = std::fs::read_to_string(resolv_conf) else {
         return true;
     };
-    let stub = resolv.lines().any(|line| {
+    let first_server = resolv.lines().find_map(|line| {
         let mut words = line.split_whitespace();
-        words.next() == Some("nameserver") && words.next() == Some(RESOLVED_STUB)
+        if words.next() == Some("nameserver") {
+            words.next()
+        } else {
+            None
+        }
     });
-    if stub {
+    if first_server.is_some_and(|server| RESOLVED_STUBS.contains(&server)) {
         return true;
     }
-    std::fs::read_to_string(nsswitch)
-        .unwrap_or_default()
+    let text = std::fs::read_to_string(nsswitch).unwrap_or_default();
+    // A trailing backslash continues the line.
+    text.replace("\\\n", " ")
         .lines()
         .filter_map(|line| line.split('#').next())
         .filter_map(|line| line.trim().strip_prefix("hosts:"))
-        .any(|sources| sources.split_whitespace().any(|word| word == "resolve"))
+        .any(|sources| {
+            sources
+                .split_whitespace()
+                .any(|word| word == "resolve" || word.starts_with("resolve["))
+        })
+}
+
+/// [libc_reaches_resolved] for the files of this machine.
+pub fn libc_reaches_resolved_now() -> bool {
+    libc_reaches_resolved(Path::new(crate::tun::RESOLV_PATH), Path::new(NSSWITCH_PATH))
 }
 
 /// Picks the first connection the machine offers, in the fixed order.
@@ -1459,6 +1541,23 @@ mod tests {
         )
         .expect("nss");
         assert!(!libc_reaches_resolved(&resolv, &nss));
+        // The stub of systemd 253 and later, and the bracket written tight.
+        std::fs::write(&resolv, "nameserver 127.0.0.54\n").expect("resolv");
+        std::fs::write(&nss, "hosts: files dns\n").expect("nss");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv");
+        std::fs::write(&nss, "hosts: files resolve[!UNAVAIL=return] dns\n").expect("nss");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        // A continued line.
+        std::fs::write(&nss, "hosts: files \\\n    resolve [!UNAVAIL=return] dns\n").expect("nss");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        // A server before the stub is asked first.
+        std::fs::write(&nss, "hosts: files dns\n").expect("nss");
+        std::fs::write(&resolv, "nameserver 10.0.2.3\nnameserver 127.0.0.53\n").expect("resolv");
+        assert!(!libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 127.0.0.53\nnameserver 10.0.2.3\n").expect("resolv");
+        assert!(libc_reaches_resolved(&resolv, &nss));
+        std::fs::write(&resolv, "nameserver 10.0.2.3\n").expect("resolv");
         // No nsswitch.conf: the library's default is files then dns.
         assert!(!libc_reaches_resolved(&resolv, &dir.join("missing")));
         // An unreadable resolver file is not held against the machine.
@@ -1482,6 +1581,7 @@ mod tests {
         assert!(ResolvedLink::detect_with(
             &dir.join("missing"),
             &proc_dir,
+            &|| None,
             &program,
             "latchet0",
             Arc::clone(&runner)
@@ -1491,6 +1591,7 @@ mod tests {
         assert!(ResolvedLink::detect_with(
             &dir,
             &proc_dir,
+            &|| None,
             &program,
             "latchet0",
             Arc::clone(&runner)
@@ -1506,6 +1607,7 @@ mod tests {
         assert!(ResolvedLink::detect_with(
             &dir,
             &proc_dir,
+            &|| None,
             &program,
             "latchet0",
             Arc::clone(&runner)
@@ -1514,9 +1616,15 @@ mod tests {
         // An executable in the directory is detected.
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        let detected =
-            ResolvedLink::detect_with(&dir, &proc_dir, &program, "latchet0", Arc::clone(&runner))
-                .expect("detect");
+        let detected = ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &|| None,
+            &program,
+            "latchet0",
+            Arc::clone(&runner),
+        )
+        .expect("detect");
         assert_eq!(detected.device(), "latchet0");
         // The directory and the command are there but the service is stopped,
         // as after `systemctl stop systemd-resolved`.
@@ -1524,12 +1632,70 @@ mod tests {
         assert!(ResolvedLink::detect_with(
             &dir,
             &proc_dir,
+            &|| None,
             &program,
             "latchet0",
             Arc::clone(&runner)
         )
         .is_none());
-        assert!(!resolved_running(&dir.join("missing")));
+        assert!(!resolved_running(&|| None, &dir.join("missing")));
+        // The manager's answer wins over the process list in both directions.
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &|| Some(true),
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_some());
+        std::fs::write(proc_dir.join("4242").join("comm"), "systemd-resolve\n").expect("comm");
+        assert!(ResolvedLink::detect_with(
+            &dir,
+            &proc_dir,
+            &|| Some(false),
+            &program,
+            "latchet0",
+            Arc::clone(&runner)
+        )
+        .is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_service_manager_exit_codes_mean_what_they_say() {
+        assert_eq!(service_state_from_code(Some(0)), Some(true));
+        assert_eq!(service_state_from_code(Some(3)), Some(false));
+        assert_eq!(service_state_from_code(Some(4)), Some(false));
+        // Cannot reach the manager (1), killed by a signal: no answer.
+        assert_eq!(service_state_from_code(Some(1)), None);
+        assert_eq!(service_state_from_code(None), None);
+    }
+
+    // Symlinks need Unix, where /proc is.
+    #[cfg(unix)]
+    #[test]
+    fn the_process_list_skips_zombies_and_other_pid_namespaces() {
+        let dir = temporary("procscan");
+        let proc_dir = dir.join("proc");
+        let process = |pid: &str, comm: &str, state: &str, ns: &str| {
+            let at = proc_dir.join(pid);
+            std::fs::create_dir_all(at.join("ns")).expect("proc");
+            std::fs::write(at.join("comm"), format!("{comm}\n")).expect("comm");
+            std::fs::write(at.join("stat"), format!("{pid} ({comm} (x)) {state} 1 1 1"))
+                .expect("stat");
+            std::os::unix::fs::symlink(ns, at.join("ns/pid")).expect("ns");
+        };
+        std::fs::create_dir_all(proc_dir.join("self/ns")).expect("self");
+        std::os::unix::fs::symlink("pid:[100]", proc_dir.join("self/ns/pid")).expect("link");
+        // A container's resolved, a zombie, and another program.
+        process("10", "systemd-resolve", "S", "pid:[200]");
+        process("11", "systemd-resolve", "Z", "pid:[100]");
+        process("12", "sshd", "S", "pid:[100]");
+        assert!(!resolved_running(&|| None, &proc_dir));
+        process("13", "systemd-resolve", "S", "pid:[100]");
+        assert!(resolved_running(&|| None, &proc_dir));
+        assert_eq!(process_state("13 (a) b) S 1"), Some('S'));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

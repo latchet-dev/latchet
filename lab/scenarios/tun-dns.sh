@@ -381,10 +381,12 @@ PY
 # branch that matters is exercised end to end: the daemon configures the link
 # and never touches /etc/resolv.conf.
 #
-# The daemon also wants a process named systemd-resolved: the runtime directory
-# and resolvectl outlive a stopped service, so they do not show it runs. A copy
-# of sleep under that name is the stand-in process (the kernel takes the process
-# name from the executable's file name).
+# The daemon also wants proof that the service runs: the runtime directory and
+# resolvectl outlive a stopped service, so they do not show it. It asks the
+# service manager first, which these containers do not have (systemctl cannot
+# connect, so it gives no answer), and then reads the process list. A copy of
+# sleep under that name, in the same PID namespace, is the stand-in process
+# (the kernel takes the process name from the executable's file name).
 stand_in_resolved_stop() {
     lab_compose exec -T node_a sh -c 'pkill -9 -x systemd-resolve >/dev/null 2>&1; rm -f /tmp/systemd-resolved; true' >/dev/null 2>&1 || true
 }
