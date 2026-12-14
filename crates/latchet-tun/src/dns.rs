@@ -857,23 +857,36 @@ impl Responder {
         {
             return true;
         }
-        let mut zones = self.records.domains().route;
+        // Forward names are fully decided above: reusing the routed domain
+        // list here (which also carries custom/route host names in apex
+        // form) would misclassify an unrelated public name as owned whenever
+        // it happens to share a suffix with one of those entries. Only the
+        // reverse zones are left to check, and only when the name can be one.
+        if !(name.ends_with(".in-addr.arpa") || name.ends_with(".ip6.arpa")) {
+            return false;
+        }
+        let mut zones = Vec::new();
+        if let Some(overlay) = self.records.overlay {
+            zones.extend(reverse_domains(overlay));
+        }
         zones.extend(reverse_domains(self.mapping.range()));
         if self.records.block.is_none() {
             zones.extend(reverse_domains(mapping::MAPPED_RANGES_CIDR));
         }
+        if let Some(prefix) = self.records.overlay_v6 {
+            zones.push(reverse_domain_v6_48(prefix));
+            zones.push(reverse_domain_v6_64(mapping::HOST_MAPPING_IPV6_NET));
+        }
         // A reverse name above a served zone (a partial name) is also kept
         // back: answering it publicly would reveal the zone.
-        let arpa = name.ends_with(".in-addr.arpa") || name.ends_with(".ip6.arpa");
         zones.iter().any(|zone| {
             name == zone
                 || name
                     .strip_suffix(zone.as_str())
                     .is_some_and(|rest| rest.ends_with('.'))
-                || (arpa
-                    && zone
-                        .strip_suffix(name)
-                        .is_some_and(|rest| rest.ends_with('.')))
+                || zone
+                    .strip_suffix(name)
+                    .is_some_and(|rest| rest.ends_with('.'))
         })
     }
 
@@ -1341,6 +1354,49 @@ mod tests {
         let reply = responder().answer(&request, 0).expect("an answer");
         assert_eq!(rcode(&reply), RCODE_REFUSED);
         assert_eq!(answer_count(&reply), 0);
+    }
+
+    /// A bare name sharing its suffix with a wildcard custom/route name, and
+    /// a subdomain of an exact one, are still public names: the answerer must
+    /// refuse them (so a forwarder sends them elsewhere) rather than treat
+    /// them as owned just because `owns` used to reuse the routed-domain list.
+    #[test]
+    fn a_relative_of_a_custom_or_route_name_is_not_owned() {
+        let mut records = fixture_records();
+        records.custom.push(NameEntry {
+            name: String::from("api.example.com"),
+            targets: vec![latchet_proto::names::NameTarget::Node {
+                key: latchet_proto::identity::NodeId::from_bytes([2; 32]),
+            }],
+        });
+        let table = Arc::new(MappingTable::new(HOST_MAPPING_CIDR, 8, 60_000));
+        let mut responder = Responder::new(RESOLVER, table);
+        responder.set_records(records);
+
+        // "*.app.example.org" is a wildcard custom name: its own apex is not
+        // covered. "*.corp.internal" is a wildcard route host: likewise.
+        // "api.example.com" is an exact custom name: a subdomain of it is a
+        // different, public name.
+        let outside = ["app.example.org", "corp.internal", "v2.api.example.com"];
+        for name in outside {
+            assert!(!responder.owns(name), "{name}");
+            let reply = responder
+                .answer(&query(1, name, TYPE_A), 0)
+                .expect("answer");
+            assert_eq!(rcode(&reply), RCODE_REFUSED, "{name}");
+            // A non-IN class must not be reported as unsupported for a name
+            // the answerer does not own either: that too would tell a
+            // forwarder to stop at this server.
+            let other_class = responder
+                .answer(&with_class(query(2, name, TYPE_A), 3), 0)
+                .expect("answer");
+            assert_eq!(rcode(&other_class), RCODE_REFUSED, "{name} other class");
+        }
+
+        // The names actually covered are unaffected.
+        for name in ["x.app.example.org", "db.corp.internal", "api.example.com"] {
+            assert!(responder.owns(name), "{name}");
+        }
     }
 
     /// A question type the answerer does not carry is not answered with an A
