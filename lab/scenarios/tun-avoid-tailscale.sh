@@ -11,6 +11,8 @@
 # Steps:
 #   starts             `latchet up --tun` starts and creates latchet0
 #   avoids-cgnat       the block is 198.19.0.0/16 and node-config.json keeps it
+#   first-choice-wording status says "Local addresses use 198.19.0.0/16 because ...",
+#                      not "moved", on a first start
 #   tcp / udp / ping   TCP, UDP and ICMP echo by name reach node_b
 #   restart-same       after a restart the block is still 198.19.0.0/16
 #   kept-after-gone    with tailscale0 and the chain removed, a restart keeps
@@ -87,6 +89,16 @@ saved="$(tl_saved_block node_a "$STATE_A")"
 if [ "$block" = "$WANT" ] && [ "$saved" = "${WANT%/16}" ]; then pass_step "avoids-cgnat"; else
     fail_step "avoids-cgnat" "block=$block saved=$saved"
 fi
+# Nothing was left on a first start, so status says the block was chosen.
+moves="$(lab_compose exec -T node_a "$LATCHET" --json --state-dir "$STATE_A" status 2>/dev/null | tr -d '\r' | python3 -c 'import json,sys
+try:
+    print(" ".join((json.load(sys.stdin).get("tun") or {}).get("moves", [])))
+except Exception:
+    print("")')"
+case "$moves" in
+"Local addresses use $WANT because "*) pass_step "first-choice-wording" ;;
+*) fail_step "first-choice-wording" "moves=$moves" ;;
+esac
 [ "$(tl_identity node_a "b.$SUFFIX")" = b ] && pass_step "tcp" || fail_step "tcp" "no answer by name"
 tl_udp node_a "b.$SUFFIX" && pass_step "udp" || fail_step "udp" "no echo"
 tl_ping node_a "b.$SUFFIX" && pass_step "ping" || fail_step "ping" "no reply"
