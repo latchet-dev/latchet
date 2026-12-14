@@ -58,6 +58,7 @@ cleanup() {
     # The systemd-resolved leg installs a recording resolvectl and the runtime
     # directory the daemon probes; neither may survive the scenario.
     lab_compose exec -T node_a sh -c 'rm -f /usr/local/bin/resolvectl; if [ -e /usr/bin/resolvectl.lab-real ]; then mv -f /usr/bin/resolvectl.lab-real /usr/bin/resolvectl; fi; rm -rf /run/systemd/resolve' >/dev/null 2>&1 || true
+    ! declare -F stand_in_resolved_stop >/dev/null || stand_in_resolved_stop
     for service in node_a node_b node_c; do
         lab_compose exec -T "$service" sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     done
@@ -379,6 +380,15 @@ PY
 # recording resolvectl below stands in for that interface, so the
 # branch that matters is exercised end to end: the daemon configures the link
 # and never touches /etc/resolv.conf.
+#
+# The daemon also wants a process named systemd-resolved: the runtime directory
+# and resolvectl outlive a stopped service, so they do not show it runs. A copy
+# of sleep under that name is the stand-in process (the kernel takes the process
+# name from the executable's file name).
+stand_in_resolved_stop() {
+    lab_compose exec -T node_a sh -c 'pkill -9 -x systemd-resolve >/dev/null 2>&1; rm -f /tmp/systemd-resolved; true' >/dev/null 2>&1 || true
+}
+
 run_systemd_leg() {
     local state="/tmp/dns-a-systemd"
     local out="/tmp/dns-a-systemd.out"
@@ -386,11 +396,19 @@ run_systemd_leg() {
     local calls="/tmp/resolvectl.log"
 
     lab_compose exec -T node_a sh -c "rm -f $calls" >/dev/null 2>&1
+    if ! lab_compose exec -T node_a sh -c 'cp "$(command -v sleep)" /tmp/systemd-resolved' >/dev/null 2>&1 \
+        || ! lab_exec_detached node_a /tmp/systemd-resolved 3600 \
+        || ! lab_compose exec -T node_a sh -c 'sleep 0.5; pgrep -x systemd-resolve >/dev/null'; then
+        fail_step "systemd.environment" "the stand-in systemd-resolved process could not be started"
+        stand_in_resolved_stop
+        return
+    fi
     if ! lab_compose exec -T node_a sh -c 'mkdir -p /run/systemd/resolve \
         && { [ -e /usr/bin/resolvectl.lab-real ] || mv /usr/bin/resolvectl /usr/bin/resolvectl.lab-real; } \
         && cp /lab/resolvectl /usr/bin/resolvectl \
         && chmod 755 /usr/bin/resolvectl'; then
         fail_step "systemd.environment" "the recording resolvectl could not be installed"
+        stand_in_resolved_stop
         return
     fi
 
@@ -455,6 +473,7 @@ run_systemd_leg() {
         fi
     fi
     lab_compose exec -T node_a sh -c 'rm -f /usr/local/bin/resolvectl; if [ -e /usr/bin/resolvectl.lab-real ]; then mv -f /usr/bin/resolvectl.lab-real /usr/bin/resolvectl; fi; rm -rf /run/systemd/resolve' >/dev/null 2>&1 || true
+    stand_in_resolved_stop
 }
 
 # --- 4. Both termination modes --------------------------------------------
