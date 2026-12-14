@@ -362,7 +362,14 @@ impl<H: Handler> ControlServer<H> {
         request: Request,
         pending: &mut PendingRegistration<H>,
     ) -> Result<NetworkId, ConnectionError> {
-        self.check_registration_rate(session.peer.ip())?;
+        if let Err(error) = self.check_registration_rate(session.peer.ip()) {
+            // Answering lets the node report why it cannot register; a bare
+            // close looks like a network fault and leaves nothing in its log.
+            let _ = session
+                .respond_error(request.id, ErrorObject::from_code(ErrorCode::RateLimited))
+                .await;
+            return Err(error);
+        }
         // The version comes first: a client of another protocol version may send
         // members this schema rejects, and it has to learn which side to
         // upgrade instead of reading that its parameters are invalid.

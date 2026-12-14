@@ -1212,6 +1212,15 @@ async fn registration_attempts_are_limited_per_source_address() {
             serde_json::to_value(Client::register_params()).unwrap(),
         )
         .await;
+    // The refused node is told why, so it can say so instead of retrying in
+    // silence until its start-up deadline.
+    match second.next().await {
+        Message::Response(Response::Err { id, error }) => {
+            assert_eq!(id, 1);
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!("expected rate_limited, got {}", describe(other)),
+    }
     assert!(matches!(second.next().await, Message::Closed));
     assert_eq!(server.handler.state.lock().unwrap().registered.len(), 1);
 }

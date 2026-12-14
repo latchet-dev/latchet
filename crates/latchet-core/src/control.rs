@@ -35,7 +35,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::netmap_view::{MapView, ResyncReason, ViewOutcome};
 use crate::proxy::{ProxySettings, TargetAddr};
@@ -1138,6 +1138,12 @@ impl ControlClient {
             Err(error) => {
                 if is_permanent(error.code) {
                     return Ok(Attempt::Permanent(error));
+                }
+                if error.code == ErrorCode::RateLimited {
+                    // Every retry inside the server's window is refused too, so
+                    // a start can wait out its whole deadline here; without a
+                    // line at the default level that wait is silent.
+                    warn!("the control plane refused this registration: too many came from this address in the last minute; retrying");
                 }
                 return Ok(Attempt::Transient {
                     registered: false,

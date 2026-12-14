@@ -1247,7 +1247,8 @@ impl Node {
         ];
         lock(&node.inner.tasks).extend(tasks);
 
-        match tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready()).await {
+        let mut refused = None;
+        match tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready(&mut refused)).await {
             Ok(Ok(())) => match node.start_network() {
                 Ok(()) => match node.start_gateway_if(wants_gateway) {
                     Ok(()) => Ok(node),
@@ -1267,16 +1268,7 @@ impl Node {
             }
             Err(_) => {
                 let _ = node.shutdown().await;
-                Err(ErrorObject::new(
-                    ErrorCode::Timeout,
-                    format!(
-                        "The node did not register within {} seconds.",
-                        STARTUP_TIMEOUT.as_secs()
-                    ),
-                )
-                .with_hint(
-                    "Check that the join key's control endpoint is reachable and that the key has not expired, then start the node again.",
-                ))
+                Err(startup_timeout_error(refused))
             }
         }
     }
@@ -2636,7 +2628,10 @@ impl Node {
     }
 
     /// Waits until the node is registered and a network map is in force.
-    async fn wait_ready(&self) -> Result<(), ErrorObject> {
+    /// Waits until the node registered and applied its first map. `refused`
+    /// keeps the code the control plane gave for the last refused attempt, so a
+    /// start that runs out of time can say why.
+    async fn wait_ready(&self, refused: &mut Option<ErrorCode>) -> Result<(), ErrorObject> {
         let mut states = self.inner.connection.subscribe();
         loop {
             let state = states.borrow_and_update().clone();
@@ -2644,9 +2639,8 @@ impl Node {
                 ConnectionState::Registered => break,
                 ConnectionState::Failed(error) => return Err(error),
                 ConnectionState::Stopped => return Err(stopped_before_ready()),
-                ConnectionState::Connecting
-                | ConnectionState::Reconnecting { .. }
-                | ConnectionState::Paused => {}
+                ConnectionState::Reconnecting { code, .. } => *refused = code,
+                ConnectionState::Connecting | ConnectionState::Paused => {}
             }
             if states.changed().await.is_err() {
                 return Err(stopped_before_ready());
@@ -2666,6 +2660,35 @@ impl Node {
             }
         }
     }
+}
+
+/// The error a start reports when the node did not register in time, given
+/// the code of the last attempt that failed.
+///
+/// A refusal the control plane reported says more than the deadline: a
+/// registration refused for the rate of its source address needs waiting, not
+/// a check of the join key or the network.
+fn startup_timeout_error(last: Option<ErrorCode>) -> ErrorObject {
+    if last == Some(ErrorCode::RateLimited) {
+        return ErrorObject::new(
+            ErrorCode::RateLimited,
+            format!(
+                "The node did not register within {} seconds: the control plane refused it because too many registrations came from this address in the last minute.",
+                STARTUP_TIMEOUT.as_secs()
+            ),
+        )
+        .with_hint("Wait a minute and start the node again.");
+    }
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        format!(
+            "The node did not register within {} seconds.",
+            STARTUP_TIMEOUT.as_secs()
+        ),
+    )
+    .with_hint(
+        "Check that the join key's control endpoint is reachable and that the key has not expired, then start the node again.",
+    )
 }
 
 fn stopped_before_ready() -> ErrorObject {
@@ -3235,6 +3258,17 @@ mod tests {
         // An address the list does not know is not added by a registration.
         join.promote(&endpoint("z.example:7300"));
         assert_eq!(order(&join).len(), 3);
+    }
+
+    #[test]
+    fn a_start_refused_for_the_registration_rate_says_so() {
+        let refused = startup_timeout_error(Some(ErrorCode::RateLimited));
+        assert_eq!(refused.code, ErrorCode::RateLimited);
+        assert!(refused.message.contains("too many registrations"));
+        assert!(!refused.hint.contains("join key"));
+        for other in [None, Some(ErrorCode::ControlUnavailable)] {
+            assert_eq!(startup_timeout_error(other).code, ErrorCode::Timeout);
+        }
     }
 
     #[test]

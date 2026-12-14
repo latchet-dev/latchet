@@ -309,8 +309,9 @@ datagram inside the limit.
 **When it appears.** One source address sent too many registrations or requests
 in a short time.
 
-**How to confirm.** Run `latchet doctor --json` and check the control check, then
-read the server log around the same time.
+**How to confirm.** For a registration, the node's log says the control plane
+refused it because too many came from this address. Otherwise run
+`latchet doctor --json` and check the control check.
 
 **What to do.** Wait a moment and retry; the client backs off automatically. Do
 not restart in a loop, which only extends the wait.
