@@ -119,8 +119,8 @@ keep the node key in memory.
 manager). Non-TUN mode needs no root; `--tun` requires root on Linux and macOS
 and an Administrator PowerShell on Windows. When TUN mode cannot start, for
 example for lack of permission or of a free address block, the node stays online
-and opens the local proxy instead; `latchet status` says why. Pass `--dns` with `--tun` to answer
-private DNS names (`--dns=resolv-conf` where split DNS is unavailable,
+and opens the local proxy instead; `latchet status` says why. Pass `--dns` with `--tun` to connect the
+DNS answerer to the system, so every program resolves the network's names (`--dns=resolv-conf` where split DNS is unavailable,
 `--dns-listen ADDRESS:PORT` for containers on the host; neither on Windows),
 `--tun-userspace` for the userspace packet stack (always used on Windows), and
 `--exit-node` (Linux and macOS) to send the traffic no more specific route claims

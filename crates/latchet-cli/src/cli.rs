@@ -99,10 +99,11 @@ pub struct UpArgs {
     /// Create a TUN device so local applications reach the network by name.
     #[arg(long)]
     pub tun: bool,
-    /// Answer DNS for the network's names instead of relying on the hosts file.
+    /// Connect the DNS answerer to the system instead of relying on the hosts file.
     ///
     /// Needs --tun: the answerer listens on an address in the local address
-    /// block (it ends in .255.53) that is routed into the TUN device. Plain
+    /// block (it ends in .255.53) that is routed into the TUN device, whether
+    /// or not --dns is given. Plain
     /// --dns connects it to the system resolver for the network's domains
     /// only: through files in /etc/resolver on macOS, rules of the Name
     /// Resolution Policy Table on Windows, and on Linux through

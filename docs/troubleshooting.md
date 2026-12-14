@@ -1226,7 +1226,7 @@ connected to the machine: to systemd-resolved, NetworkManager in its dnsmasq mod
 or the dnsmasq of an OpenWrt router (`ok`), to openresolv or the resolver file
 with `--dns=resolv-conf`, or not at all because the machine has none
 of them or another program's entry keeps the network's domain
-(a `warn`, "hosts"; `status` shows the same), or not started because `--dns` was not given.
+(a `warn`, "hosts"; `status` shows the same), or not connected to the system because `--dns` was not given (the answerer itself runs whenever TUN mode does).
 
 **How to confirm.** Run `latchet doctor --json`. The message names the connection.
 With a `warn` it also lists the names that cannot resolve on this machine: wildcard

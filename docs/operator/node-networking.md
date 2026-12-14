@@ -161,9 +161,11 @@ inside the block that no name was given is refused at once.
 
 ## TUN DNS integration
 
-With `--tun --dns`, the node answers DNS queries for the network on the `.255.53`
+While TUN mode runs, the node answers DNS queries for the network on the `.255.53`
 address of the local address block, routed into the TUN device. `latchet status`
-shows the address as `tun.dns_address` in `--json`.
+shows the address as `tun.dns_address` in `--json`. `--dns` decides whether the
+answerer is also connected to the system resolver; without it, only the hosts file
+names the peers, and the answerer can be asked directly (see below).
 
 ### Query answers
 
