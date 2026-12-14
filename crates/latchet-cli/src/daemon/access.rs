@@ -63,20 +63,35 @@ impl Access {
     /// The TUN view with the conflict checks as they are now, while the bridge
     /// runs.
     pub fn tun_view(&self) -> Option<TunView> {
-        let now = self.now();
-        let mut view = now.tun.clone()?;
-        if let Some(checks) = &now.checks {
-            if let Ok(checks) = checks.lock() {
-                view.checks = checks.clone();
+        self.tun_view_with(&crate::sys::resolver::libc_reaches_resolved_now)
+    }
+
+    /// `tun_view`, with the libc recheck's I/O taken from `reaches_resolved`
+    /// so a test can stand in for the real file reads.
+    fn tun_view_with(&self, reaches_resolved: &dyn Fn() -> bool) -> Option<TunView> {
+        // Everything held under the lock is copied out before `recheck_libc`
+        // runs: that reads files under `/etc`, and doing so while other
+        // callers (a status or doctor request, the task that owns the
+        // bridge) wait on this same mutex would stall them on disk I/O that
+        // has nothing to do with the state they want.
+        let (mut view, has_ipv6, moves) = {
+            let now = self.now();
+            let mut view = now.tun.clone()?;
+            if let Some(checks) = &now.checks {
+                if let Ok(checks) = checks.lock() {
+                    view.checks = checks.clone();
+                }
             }
-        }
-        view.recheck_libc(&crate::sys::resolver::libc_reaches_resolved_now);
+            let has_ipv6 = now.names.as_ref().is_none_or(|names| names.has_ipv6());
+            (view, has_ipv6, now.moves.clone())
+        };
+        view.recheck_libc(reaches_resolved);
         view.settle_dns();
         // IPv6 can be taken off the device while the bridge runs.
-        if now.names.as_ref().is_some_and(|names| !names.has_ipv6()) {
+        if !has_ipv6 {
             view.ip6_prefix = None;
         }
-        view.moves = now.moves.clone();
+        view.moves = moves;
         Some(view)
     }
 
@@ -766,6 +781,73 @@ mod tests {
         assert_eq!(shown.as_deref(), Some("fd88:833a:6602::/48"));
         names.withdraw_ipv6();
         assert_eq!(access.tun_view().expect("view").ip6_prefix, None);
+    }
+
+    /// `tun_view` must not still hold the `Access` lock while the libc
+    /// recheck runs: a slow stand-in for it is blocked until this test says
+    /// so, and meanwhile the lock has to be free for another caller.
+    #[test]
+    fn tun_view_releases_the_lock_before_the_libc_recheck_runs() {
+        let block = latchet_tun::LocalBlock::candidates()[0];
+        let access = Arc::new(Access::default());
+        {
+            let mut now = access.now();
+            now.tun = Some(TunView {
+                device: String::from("latchet0"),
+                local_block: block.to_string(),
+                dns_address: block.dns().to_string(),
+                ip6_prefix: None,
+                hosts_file: String::from("/etc/hosts"),
+                mode: String::from("system-stack"),
+                dns: String::from("systemd-resolved"),
+                dns_listen: None,
+                checks: Default::default(),
+                moves: Vec::new(),
+            });
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_in_closure = Arc::clone(&release);
+        let access_in_thread = Arc::clone(&access);
+        let handle = std::thread::spawn(move || {
+            access_in_thread.tun_view_with(&move || {
+                entered_tx.send(()).unwrap();
+                let (lock, cvar) = &*release_in_closure;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cvar.wait(done).unwrap();
+                }
+                true
+            })
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the recheck started");
+        // The recheck is still blocked in the spawned thread, so if the lock
+        // were held across it, a try_lock from here would keep failing.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        let freed = loop {
+            if access.now.try_lock().is_ok() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::yield_now();
+        };
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let view = handle.join().unwrap();
+        assert!(
+            freed,
+            "tun_view held the Access lock across the libc recheck"
+        );
+        assert!(view.is_some());
     }
 
     #[test]
