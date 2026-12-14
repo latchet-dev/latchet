@@ -997,7 +997,8 @@ event payload (at most 32 MiB). Out-of-order, interrupted, >32 MiB, or timed-out
 | pre-`register` method other than `register` | `unauthorized`, then close |
 | `register.protocol` differs from the server's version | `version_unsupported` naming the side to upgrade, then close |
 | connection negotiated no `latchet-ctl/1` | close after the TLS handshake without a frame |
-| rate limit exceeded | `rate_limited`, connection stays open |
+| `register` over its source address's limit | `rate_limited`, then close |
+| rate limit exceeded for any other request | `rate_limited`, connection stays open |
 | internal server error | `internal` |
 | client sends response or event frame | close connection |
 
