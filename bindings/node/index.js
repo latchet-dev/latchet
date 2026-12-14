@@ -425,6 +425,7 @@ class Node {
   #udpListeners
   #udpSockets
   #closed
+  #shutdownPromise
 
   constructor(nativeNode) {
     this.#native = nativeNode
@@ -435,6 +436,7 @@ class Node {
     this.#udpListeners = new Set()
     this.#udpSockets = new Set()
     this.#closed = false
+    this.#shutdownPromise = null
   }
 
   /** This node's NodeId, 64 lowercase hexadecimal characters. */
@@ -785,38 +787,41 @@ class Node {
    * never carried data returns immediately.
    */
   async shutdown() {
-    if (this.#closed) {
-      return
+    if (this.#shutdownPromise) {
+      return this.#shutdownPromise
     }
     this.#closed = true
-    for (const server of [...this.#servers]) {
-      await server.close().catch(() => {})
-    }
-    for (const service of [...this.#services]) {
-      service.close()
-    }
-    for (const proxy of this.#proxies) {
-      try {
-        proxy.close()
-      } catch {
-        // The proxy is already gone; shutdown must still finish.
+    this.#shutdownPromise = (async () => {
+      for (const server of [...this.#servers]) {
+        await server.close().catch(() => {})
       }
-    }
-    this.#proxies.clear()
-    for (const socket of [...this.#udpSockets]) {
-      await socket.close().catch(() => {})
-    }
-    for (const listener of [...this.#udpListeners]) {
-      await listener.close().catch(() => {})
-    }
-    // The node handle owns the event broadcast, so a pending next() would not
-    // resolve by itself after the node stops. Closing the subscriptions first
-    // wakes every iterator and lets shutdown finish.
-    await Promise.all(
-      [...this.#eventStreams].map((events) => events.close().catch(() => {})),
-    )
-    this.#eventStreams.clear()
-    await settle(this.#native.shutdown())
+      for (const service of [...this.#services]) {
+        service.close()
+      }
+      for (const proxy of this.#proxies) {
+        try {
+          proxy.close()
+        } catch {
+          // The proxy is already gone; shutdown must still finish.
+        }
+      }
+      this.#proxies.clear()
+      for (const socket of [...this.#udpSockets]) {
+        await socket.close().catch(() => {})
+      }
+      for (const listener of [...this.#udpListeners]) {
+        await listener.close().catch(() => {})
+      }
+      // The node handle owns the event broadcast, so a pending next() would not
+      // resolve by itself after the node stops. Closing the subscriptions first
+      // wakes every iterator and lets shutdown finish.
+      await Promise.all(
+        [...this.#eventStreams].map((events) => events.close().catch(() => {})),
+      )
+      this.#eventStreams.clear()
+      await settle(this.#native.shutdown())
+    })()
+    return this.#shutdownPromise
   }
 }
 

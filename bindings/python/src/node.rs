@@ -36,15 +36,26 @@ pub fn up(
     shutdown_timeout: Option<f64>,
 ) -> PyResult<Bound<'_, PyAny>> {
     validate_location(ephemeral, &state_dir)?;
-    if let Some(timeout) = shutdown_timeout {
-        if !timeout.is_finite() || timeout <= 0.0 {
-            return Err(local_error(
-                "invalid_argument",
-                "shutdown_timeout must be a positive number of seconds",
-                "Pass the seconds to wait for the peer to acknowledge in-flight data, for example 2.0.",
-            ));
+    let shutdown_duration = match shutdown_timeout {
+        Some(timeout) => {
+            if !timeout.is_finite() || timeout <= 0.0 {
+                return Err(local_error(
+                    "invalid_argument",
+                    "shutdown_timeout must be a positive number of seconds",
+                    "Pass the seconds to wait for the peer to acknowledge in-flight data, for example 2.0.",
+                ));
+            }
+            let duration = std::time::Duration::try_from_secs_f64(timeout).map_err(|_| {
+                local_error(
+                    "invalid_argument",
+                    "shutdown_timeout is out of range",
+                    "Pass a reasonable number of seconds, for example 2.0.",
+                )
+            })?;
+            Some(duration)
         }
-    }
+        None => None,
+    };
     py_future(py, async move {
         let mut builder = latchet::Node::builder();
         builder = match join {
@@ -58,8 +69,8 @@ pub fn up(
             Some(directory) => builder.state_dir(directory),
             None => builder.ephemeral(),
         };
-        if let Some(timeout) = shutdown_timeout {
-            builder = builder.shutdown_timeout(std::time::Duration::from_secs_f64(timeout));
+        if let Some(duration) = shutdown_duration {
+            builder = builder.shutdown_timeout(duration);
         }
         let node = builder.build().await.map_err(from_error)?;
         Ok(Node::new(node))

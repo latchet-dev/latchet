@@ -434,7 +434,16 @@ impl NativeNode {
                     "Pass the milliseconds to wait for the peer to acknowledge in-flight data, for example 2000.",
                 ))
             }
-            Some(milliseconds) => Some(std::time::Duration::from_secs_f64(milliseconds / 1000.0)),
+            Some(milliseconds) => {
+                let duration =
+                    std::time::Duration::try_from_secs_f64(milliseconds / 1000.0).map_err(|_| {
+                        argument_error(
+                            "shutdownTimeoutMs is out of range.",
+                            "Pass a reasonable number of milliseconds, for example 2000.",
+                        )
+                    })?;
+                Some(duration)
+            }
             None => None,
         };
         let ephemeral = match (options.ephemeral, state_dir.is_some()) {
@@ -584,12 +593,16 @@ impl NativeNode {
         if port == 0 {
             return Err(port_error(port));
         }
-        let address: SocketAddr = format!("{host}:{port}").parse().map_err(|_| {
-            argument_error(
-                &format!("{host}:{port} is not a usable address."),
-                "Pass the source address the local service saw, for example 127.0.0.1 and 53122.",
-            )
-        })?;
+        let address: SocketAddr = host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| SocketAddr::new(ip, port))
+            .or_else(|_| format!("{host}:{port}").parse())
+            .map_err(|_| {
+                argument_error(
+                    &format!("{host}:{port} is not a usable address."),
+                    "Pass the source address the local service saw, for example 127.0.0.1 and 53122.",
+                )
+            })?;
         let peer = self
             .node
             .whois(address)

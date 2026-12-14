@@ -498,11 +498,22 @@ pub async fn login_command(
         kind,
     } = options;
     if join.is_some() || args.join_file.is_some() {
+        let hint = if join.is_some()
+            && std::env::var_os("LATCHET_JOIN").is_some_and(|v| !v.is_empty())
+        {
+            if crate::sys::proxy_detect::powershell_default() {
+                "LATCHET_JOIN is set in your environment. Unset it (`Remove-Item Env:LATCHET_JOIN`) to sign in with a browser, or use `latchet up` with the key."
+            } else {
+                "LATCHET_JOIN is set in your environment. Unset it (`unset LATCHET_JOIN`) to sign in with a browser, or use `latchet up` with the key."
+            }
+        } else {
+            "Use latchet up with the key, or leave the key out to sign in."
+        };
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
             "latchet login signs in with your account, so it takes no join key.",
         )
-        .with_hint("Use latchet up with the key, or leave the key out to sign in."));
+        .with_hint(hint));
     }
     let server = Server::parse(server).map_err(|reason| {
         ErrorObject::new(

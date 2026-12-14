@@ -360,7 +360,7 @@ impl Publications {
                 ErrorCode::NotFound,
                 format!("No forward from {local} runs on this node."),
             )
-            .with_hint("Run latchet services to see what this node forwards.")),
+            .with_hint("Run latchet forward list to see what this node forwards.")),
             Some(true) => Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
                 format!("The forward from {local} is declared with --forward or a config file, so it comes back at every start."),

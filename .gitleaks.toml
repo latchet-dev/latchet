@@ -21,13 +21,6 @@ regexTarget = "secret"
 regexes = ['^6bffa5b9e5b0c957f982e52486d500c1a50a0027ad4aafbfeb8e54a1be0382b3$']
 
 [[rules.allowlists]]
-description = "The transport lab report stores the public NodeId of probe-dst, not a secret."
-condition = "AND"
-paths = ['^reports/transport-data/lab-results\.jsonl$']
-regexTarget = "secret"
-regexes = ['^60ceba142bd218ac4ff1469dd81acf9d2cbd053214b4453295e8cf1152980b30$']
-
-[[rules.allowlists]]
 description = "The installer smoke test joins with the published example key of a domain that does not resolve."
 condition = "AND"
 paths = ['^\.github/workflows/ci\.yml$']

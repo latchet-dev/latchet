@@ -320,7 +320,8 @@ fn read_impl<'py>(inner: Arc<ConnInner>, py: Python<'py>, n: i64) -> PyResult<Bo
 }
 
 async fn read_chunk(inner: Arc<ConnInner>, limit: usize) -> PyResult<Vec<u8>> {
-    let mut buffer = vec![0u8; limit.max(1)];
+    // Cap a single chunk allocation so `read(large_n)` cannot OOM before any bytes arrive.
+    let mut buffer = vec![0u8; limit.clamp(1, 64 * 1024)];
     let mut reader = inner.reader.lock().await;
     let read = reader.read(&mut buffer).await.map_err(io_error)?;
     if read == 0 {

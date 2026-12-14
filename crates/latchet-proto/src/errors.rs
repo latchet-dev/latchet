@@ -412,7 +412,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "Check the name or id and try again.",
             ErrorCode::AmbiguousRoute => "Choose a router explicitly with dial_via or dial_udp_via, or ask an administrator to adjust the routes.",
             ErrorCode::NameTaken => "Pick another name that is not in use.",
-            ErrorCode::JoinSecretRequired => "Ask an administrator for a join key and set LATCHET_JOIN, or pass the join key explicitly.",
+            ErrorCode::JoinSecretRequired => "Run latchet login to sign in with your account, or ask an administrator for a join key and set LATCHET_JOIN.",
             ErrorCode::JoinSecretInvalid => "Copy the join key again; it may be mistyped or truncated.",
             ErrorCode::JoinSecretExpired => "Ask an administrator for a new join key.",
             ErrorCode::JoinSecretRevoked => "Ask an administrator for a new join key.",

@@ -71,7 +71,7 @@ RULES = {
     ),
     "staging URL or marker": re.compile(r"(?i)\bst[a]ging[.]"),
     "retired organization": re.compile(r"(?i)s[u]zuka[a](?:[-]a)?"),
-    "development version": re.compile(r"0[.]4[.]0[-]d[e]v"),
+    "development version": re.compile(r"0[.]\d+[.]\d+[-]d[e]v"),
 }
 LICENSE_FILES = {"LICENSE-APACHE", "LICENSE-AGPL", "NOTICE"}
 # Vendored upstream source and its patches are third-party text: only the rules

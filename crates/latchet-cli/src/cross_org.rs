@@ -335,24 +335,14 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(),
 }
 
 /// Narrows a private key file to its owner.
-///
-/// Windows keeps the file inside the user profile, where the default ACL is
-/// already user-scoped; Unix gets an explicit 0600.
-#[cfg(unix)]
 fn restrict_to_owner(path: &Path) -> Result<(), ErrorObject> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+    crate::sys::private_file::restrict_to_owner(path).map_err(|error| {
         ErrorObject::new(
             ErrorCode::IoError,
             format!("The key file's permissions could not be set: {error}."),
         )
         .with_hint("Make the file readable only by your user; it holds a private key.")
     })
-}
-
-#[cfg(not(unix))]
-fn restrict_to_owner(_path: &Path) -> Result<(), ErrorObject> {
-    Ok(())
 }
 
 #[cfg(test)]

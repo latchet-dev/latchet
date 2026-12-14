@@ -20,6 +20,19 @@ pub fn write_new(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     file.flush()
 }
 
+/// Restricts an existing file to owner-only permissions (0600 on Unix; no-op on
+/// Windows where files inside the user profile inherit the user's ACL).
+pub fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

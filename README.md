@@ -28,6 +28,12 @@ Add a Linux, macOS, or Windows host to the hosted service at
 curl -fsSL https://get.latchet.dev | sh
 ```
 
+Windows (PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
+```
+
 The installer prints a link; confirm in the browser that this machine may join.
 A join key is only for unattended installs (CI, containers, Kubernetes, bulk
 rollouts); see the [node installer](docs/operator/install.md).

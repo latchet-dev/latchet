@@ -1042,7 +1042,17 @@ async fn forward_loop_via(
 async fn bind_forward(listen: SocketAddr) -> Result<tokio::net::TcpListener, ErrorObject> {
     tokio::net::TcpListener::bind(listen)
         .await
-        .map_err(|error| local_io_error("bind the local forward address", error))
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AddrInUse {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("Local port {} is already in use.", listen.port()),
+                )
+                .with_hint("Pick another local port, or stop the program already listening on it.")
+            } else {
+                local_io_error("bind the local forward address", error)
+            }
+        })
 }
 
 fn local_forward_addr(listener: &tokio::net::TcpListener) -> Result<SocketAddr, ErrorObject> {

@@ -817,7 +817,7 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     for (node, port) in &inputs.targets {
         checks.push(connect_check(node, *port, prober).await);
     }
-    checks.extend(route_checks(&inputs.snapshot));
+    checks.extend(route_checks(&inputs.snapshot, registered));
     checks.extend(access_checks(&inputs.snapshot));
     checks.extend(tun_checks(&inputs.snapshot));
     checks.extend(dns_checks(&inputs.snapshot));
@@ -847,7 +847,9 @@ fn token_check(inputs: &Inputs) -> Check {
             "token",
             ErrorCode::JoinSecretRequired,
             String::from("No join key or saved identity."),
-            String::from("Set LATCHET_JOIN or pass --join, then retry."),
+            String::from(
+                "Run latchet login to sign in with your account, or set LATCHET_JOIN / pass --join.",
+            ),
         ),
         TokenState::Invalid => Check::fail(
             "token",
@@ -1189,8 +1191,10 @@ fn policy_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
         return Check::fail_with(
             "policy",
             ErrorCode::PolicyDenied,
-            String::from("No policy rule includes this node."),
-            String::from("Add an allow rule for this node, then retry."),
+            String::from("No other nodes are visible to this node."),
+            String::from(
+                "If this is the first node in the network, add a second one; otherwise check that a policy rule allows this node, then retry.",
+            ),
         );
     }
     let peer_phrase = if snapshot.peers.len() == 1 {
@@ -1609,7 +1613,21 @@ async fn proxy_check(snapshot: &DoctorSnapshot, settings: &ProxySettings) -> Che
 /// nothing through a router. The dangerous state is a node the policy routes
 /// connections through that was started without the router role, because every
 /// such request is refused and nothing else in the output says why.
-fn route_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
+fn route_checks(snapshot: &DoctorSnapshot, registered: bool) -> Vec<Check> {
+    if !registered {
+        return vec![
+            Check::warn(
+                "routes",
+                String::from("Skipped: the node has no network map."),
+                String::from("Fix the control plane check above first."),
+            ),
+            Check::warn(
+                "router",
+                String::from("Skipped: the node has no network map."),
+                String::from("Fix the control plane check above first."),
+            ),
+        ];
+    }
     let mut checks = Vec::new();
     if snapshot.routes.is_empty() {
         checks.push(Check::ok(
@@ -2386,7 +2404,7 @@ mod tests {
             "{:?}",
             find(&result, "token")
         );
-        for name in ["relay", "path", "policy", "services"] {
+        for name in ["relay", "path", "policy", "services", "routes", "router"] {
             let check = find(&result, name);
             assert!(
                 check.hint.contains("above first"),
@@ -2988,7 +3006,7 @@ mod tests {
                 "Run: sudo sysctl -w net.ipv4.ping_group_range=\"0 2147483647\"",
             )),
         });
-        let checks = route_checks(&snap);
+        let checks = route_checks(&snap, true);
         let icmp = checks
             .iter()
             .find(|c| c.name == "router-icmp")
@@ -3002,7 +3020,7 @@ mod tests {
             reason: None,
             fix_hint: None,
         });
-        let checks = route_checks(&snap);
+        let checks = route_checks(&snap, true);
         let icmp = checks
             .iter()
             .find(|c| c.name == "router-icmp")

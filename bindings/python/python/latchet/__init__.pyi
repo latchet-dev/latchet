@@ -10,6 +10,7 @@ from ._latchet import (
     ForwardHandle as ForwardHandle,
     Listener as Listener,
     Node as Node,
+    NodeStats as NodeStats,
     PeerInfo as PeerInfo,
     PeerStatus as PeerStatus,
     Status as Status,

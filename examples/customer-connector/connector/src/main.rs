@@ -469,9 +469,15 @@ fn main() -> ExitCode {
     for extra in &options.extra {
         command.arg(extra);
     }
+    let args: Vec<_> = command
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    // Never debug-format `command`: that prints `.env("LATCHET_JOIN", ...)` in plaintext.
     println!(
-        "starting the connector daemon: {:?}",
-        command
+        "starting the connector daemon: {} {}",
+        command.get_program().to_string_lossy(),
+        args.join(" ")
     );
     match command.status() {
         Ok(status) if status.success() => ExitCode::SUCCESS,

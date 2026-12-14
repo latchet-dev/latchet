@@ -16,7 +16,13 @@ SDK 和 CLI 使用 Apache-2.0，服务端和中继使用 AGPL-3.0。
 curl -fsSL https://get.latchet.dev | sh
 ```
 
-脚本会打印一个链接，在浏览器里确认这台机器可以加入就行。加入密钥只用在无人值守的场合（CI、容器、Kubernetes、批量部署），见[节点安装脚本](docs/operator/install.md)；Docker 和 Kubernetes 用环境变量、Helm chart 和 `ConfigMap` 声明节点配置。
+Windows（PowerShell）：
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
+```
+
+脚本会打印一个链接，在浏览器里确认这台机器可以加入就行。加入密钥只用在无人值守的场合（CI、容器、Kubernetes、批量部署），见[节点安装脚本](docs/zh/operator/install.md)；Docker 和 Kubernetes 用环境变量、Helm chart 和 `ConfigMap` 声明节点配置。
 
 应用里用 SDK 的话，从包管理器安装：`pip install latchet`、`npm install latchet`、`cargo add latchet` 或 `go get latchet.dev/latchet`（见[安装 SDK](docs/reference/install-sdk.md)）。
 
@@ -36,7 +42,7 @@ latchet-server --data /var/lib/latchet run
 
 在线文档（含中文译文）位于 [docs.latchet.dev/zh/](https://docs.latchet.dev/zh/)。仓库内源文件：
 
-- [快速开始](docs/quickstart.md)：把两个 Python 进程接入托管网络，让一个访问另一个提供的 HTTP 服务。
+- [快速开始](docs/zh/quickstart.md)：把两个 Python 进程接入托管网络，让一个访问另一个提供的 HTTP 服务。
 - [安装 SDK](docs/reference/install-sdk.md) 与 [CLI 参考](docs/reference/cli.md)。
 - [coding agent 接入指南](docs/AGENT.md)：接入应用，并起草待审批的策略。
 - [校验发行包](docs/verify.md)、[校验审批日志](docs/audit.md)、[排查连接问题](docs/troubleshooting.md)与[威胁模型](docs/threat-model.md)。

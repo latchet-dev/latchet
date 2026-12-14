@@ -489,10 +489,14 @@ fn permission_denied_error(state_dir: &Path, system_dir: Option<&Path>) -> Error
 
 fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> ErrorObject {
     let message = format!("No daemon is running for {}.", state_dir.display());
+    let has_identity = state_dir.join("node.key").exists() || state_dir.join("state.json").exists();
     let hint = match system_dir {
         Some(sys) if state_dir != sys && crate::sys::state_dir::has_daemon_socket(sys) => format!(
             "Start one with latchet up, or omit --state-dir to use the system daemon at {}.",
             sys.display()
+        ),
+        _ if !has_identity => String::from(
+            "Run latchet login to sign in and start the node, or latchet up if you already have a join key.",
         ),
         _ => ErrorCode::NotRunning.hint().to_owned(),
     };
