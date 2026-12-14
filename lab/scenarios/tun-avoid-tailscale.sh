@@ -13,6 +13,8 @@
 #   avoids-cgnat       the block is 198.19.0.0/16 and node-config.json keeps it
 #   first-choice-wording status says "Local addresses use 198.19.0.0/16 because ...",
 #                      not "moved", on a first start
+#   chosen-event       `latchet up --json` printed a local_block_chosen event
+#                      for 198.19.0.0/16 (no `from`)
 #   tcp / udp / ping   TCP, UDP and ICMP echo by name reach node_b
 #   restart-same       after a restart the block is still 198.19.0.0/16
 #   kept-after-gone    with tailscale0 and the chain removed, a restart keeps
@@ -99,6 +101,16 @@ case "$moves" in
 "Local addresses use $WANT because "*) pass_step "first-choice-wording" ;;
 *) fail_step "first-choice-wording" "moves=$moves" ;;
 esac
+# The same choice reaches `latchet up --json` as an event of its own.
+event="$(lab_compose exec -T node_a cat /tmp/daemon-a.out 2>/dev/null | tr -d '\r' | python3 -c 'import json,sys
+for line in sys.stdin:
+    try:
+        item = json.loads(line)
+    except ValueError:
+        continue
+    if item.get("event") == "local_block_chosen":
+        print(item.get("to", ""), "from" in item)')"
+[ "$event" = "$WANT False" ] && pass_step "chosen-event" || fail_step "chosen-event" "event=[$event]"
 [ "$(tl_identity node_a "b.$SUFFIX")" = b ] && pass_step "tcp" || fail_step "tcp" "no answer by name"
 tl_udp node_a "b.$SUFFIX" && pass_step "udp" || fail_step "udp" "no echo"
 tl_ping node_a "b.$SUFFIX" && pass_step "ping" || fail_step "ping" "no reply"

@@ -264,12 +264,7 @@ impl Runner {
         self.shared.now().moves.push(text.clone());
         self.event(if made.first_choice { "chosen" } else { "moved" }, &text);
         if self.json {
-            let line = if made.first_choice {
-                json!({ "event": "local_block_chosen", "to": made.to.to_string(), "message": text })
-            } else {
-                json!({ "event": "local_block_moved", "from": made.from.to_string(), "to": made.to.to_string(), "message": text })
-            };
-            println!("{line}");
+            println!("{}", block_event(made));
         } else {
             println!("{text}");
         }
@@ -689,9 +684,44 @@ fn placeholder_dns(listen: SocketAddrV4) -> LocalDnsView {
     }
 }
 
+/// The `latchet up --json` line for a block change.
+fn block_event(made: &BlockMove) -> serde_json::Value {
+    let text = made.text();
+    if made.first_choice {
+        json!({ "event": "local_block_chosen", "to": made.to.to_string(), "message": text })
+    } else {
+        json!({ "event": "local_block_moved", "from": made.from.to_string(), "to": made.to.to_string(), "message": text })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A first choice that is not the preferred block reads `local_block_chosen`
+    /// (no `from`); a block given up reads `local_block_moved`.
+    #[test]
+    fn the_json_line_says_chosen_or_moved() {
+        let [first, second, ..] = latchet_tun::LocalBlock::candidates()[..] else {
+            panic!("two candidates");
+        };
+        let mut made = BlockMove {
+            from: first,
+            to: second,
+            reason: String::from("Tailscale uses 100.64.0.0/10"),
+            first_choice: true,
+        };
+        let line = block_event(&made);
+        assert_eq!(line["event"], "local_block_chosen");
+        assert_eq!(line["to"], second.to_string());
+        assert!(line.get("from").is_none());
+        assert_eq!(line["message"], made.text());
+        made.first_choice = false;
+        let line = block_event(&made);
+        assert_eq!(line["event"], "local_block_moved");
+        assert_eq!(line["from"], first.to_string());
+        assert_eq!(line["to"], second.to_string());
+    }
 
     /// A proxy asked for on any port gets one port for TCP and UDP alike.
     #[test]
