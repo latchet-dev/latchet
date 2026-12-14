@@ -25,9 +25,10 @@ latchet local-proxy --json
 ```
 
 - `enabled: false`: the proxy is off. Run `latchet set local-proxy on`; it restarts
-  the node inside the daemon and keeps the setting. If `latchet set` says the start
-  command declares it, tell the user to add `--local-proxy` (or `LATCHET_LOCAL_PROXY=on`)
-  there and restart the service.
+  the node inside the daemon, keeps the setting, and sets the current user's
+  automatic proxy URL (PAC) when no other proxy is in use. If `latchet set` says
+  the start command declares it, tell the user to add `--local-proxy` (or
+  `LATCHET_LOCAL_PROXY=on`) there and restart the service.
   Do not go on until `enabled` is `true`.
 - `address`, `http_url`, `endpoints`: where the proxy, the script and the name
   lists are. Use these URLs, not the defaults, in everything you write.
@@ -51,11 +52,13 @@ the proxy serves contain only names and networks.
    `latchet local-proxy --env` and use its output as it is: in the current shell
    with `eval "$(latchet local-proxy --env)"`, or as a line in the shell's startup
    file once the user says yes. Do not retype the variables.
-3. **Nothing of the sort, and the user wants the browser to use it.** Either a
-   manual HTTP proxy at the `address`, or the system's automatic proxy URL set to
-   the script (`endpoints.pac`), one command per system on the docs page. Say
-   first which command you will run and which network service or setting it
-   changes, and wait for the user's yes.
+3. **Nothing of the sort, and the user wants the browser to use it.** On macOS,
+   Windows, GNOME and KDE, turning `local-proxy` on already sets the current
+   user's automatic proxy URL to `endpoints.pac` (`system_proxy_is_latchet: true`).
+   On another desktop or a browser with its own setting (such as Firefox), set
+   either a manual HTTP proxy at `address` or the automatic proxy URL to
+   `endpoints.pac`, using the command on the docs page. Say first which command
+   you will run and wait for the user's yes.
 4. **A browser extension is in use** (SwitchyOmega or similar): tell the user to add
    a PAC profile with the `endpoints.pac` address. You cannot do this for them.
 5. **The machine must send public traffic through a company proxy.** Send only the
@@ -111,10 +114,9 @@ means this machine cannot reach it, with or without the proxy. Run `latchet doct
 
 ## Rules
 
-- Ask before changing any file or setting outside the project. Say what you will
-  change first.
-- Latchet never changes the system's proxy setting, and neither do you without the
-  user's yes.
+- Ask before changing any file or setting outside the project (Latchet itself
+  only sets the current user's automatic proxy URL when no other proxy is active
+  and restores it on shutdown). Say what you will change first.
 - Do not make the local proxy listen on anything but a loopback address, and do
   not publish its port: it asks for no password.
 - Leave everything you did not add exactly as it was, and tell the user how to
@@ -1352,12 +1354,16 @@ does not widen that. Every other destination is connected directly from this
 machine, which any local program could do without the proxy. Through the network it
 reaches nothing the node could not reach with `--tun`, and a policy that allows less
 on this node allows less through the proxy. A web page gains nothing from it: the
-browser sends the page's requests through the proxy only when the user set the
-proxy, and then they go where they would have gone without it. A plain request to
-the port is answered only for the documents it serves. Those carry names and
-networks only, and answer only when the `Host` header names the listener, so a name
-that an attacker points at the loopback address cannot read them. The node never
-changes the system's proxy or DNS setting.
+browser sends only private DNS names and routed addresses through the proxy (and
+only when the local proxy is enabled and either Latchet configured the current
+user's automatic proxy URL or the user set the proxy), and public requests go
+direct. A plain request to the port is answered only for the documents it serves.
+Those carry names and networks only, and answer only when the `Host` header names
+the listener, so a name that an attacker points at the loopback address cannot
+read them. When no other system proxy is active in the desktop session, Latchet
+sets only the current user's automatic proxy URL (PAC) and restores the previous
+setting on stop; an existing system proxy is never overwritten, and the local
+proxy never changes the system's DNS setting.
 
 ## 13. What this model does not cover
 
@@ -1434,10 +1440,12 @@ needs root, so `--tun` always installs system-wide and cannot be combined with
 
 Pass `--local-proxy` to also turn on the local HTTP proxy (see
 [Userspace or TUN](operator/install.md#userspace-or-tun)). The service starts with it, and it
-combines with every other option, `--user` and `--ephemeral` included. When the
-install finishes, run `eval "$(latchet local-proxy --env)"` to point the
-current shell at it. A node installed without the option can turn it on later
-with `latchet set local-proxy on`.
+combines with every other option, `--user` and `--ephemeral` included. Latchet
+points the current user's system automatic proxy (PAC) at it so browsers open
+private DNS names directly; if another system proxy is already configured, Latchet
+leaves it unchanged and says so. Command line tools like `curl` and `git` can
+optionally use `eval "$(latchet local-proxy --env)"`. A node installed without
+the option can turn it on later with `latchet set local-proxy on`.
 
 Use `--name NAME` to set the node name, `--router` to let this node forward traffic for routes the policy allows,
 `--gateway` when serving public ingress on ports below 1024, or `--ephemeral`
@@ -1495,7 +1503,7 @@ from the declaration at every start instead; see
 
 A node gives the programs on its machine access to the network in one of three ways:
 
-- **HTTP proxy** (`--local-proxy`): no root and no change to system settings. Programs that use proxy settings, such as browsers, `curl` and `git`, reach private DNS names through `127.0.0.1:7378`; all other traffic goes out directly. See [Use private DNS names from a browser, curl and git](operator/local-proxy.md).
+- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. Latchet sets the current user's automatic proxy URL (PAC) when no other proxy is in use, so browsers open private DNS names directly while all other traffic goes out directly; command line tools like `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](operator/local-proxy.md).
 - **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
 - **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](operator/node-networking.md#tun-dns-integration).
 
@@ -1536,9 +1544,11 @@ Pass `-User` to install under `%LOCALAPPDATA%\Latchet` without Administrator
 rights, or `-Ephemeral` for a temporary in-memory node. In CI, set
 `LATCHET_JOIN` and omit `-Key`.
 
-Pass `-LocalProxy` to also turn on the local HTTP proxy. Afterwards, run
-`latchet local-proxy --env | Invoke-Expression` to point the current PowerShell
-at it; the installer prints the exact command, with the state folder.
+Pass `-LocalProxy` to also turn on the local HTTP proxy. Latchet sets the
+current user's automatic proxy URL (PAC) when no other system proxy is active,
+so browsers open private DNS names directly without Administrator rights. To also
+point a PowerShell session at it for `curl` or `git`, run
+`latchet local-proxy --env | Invoke-Expression`.
 
 Pass `-Tun` to turn on TUN, so every program reaches other nodes by name, for
 example `ping NAME`. TUN needs Administrator rights, so `-Tun` installs for the
@@ -1632,6 +1642,7 @@ Stops the node, removes its service, and deletes the binary and local state.
 System install (omit `sudo` if already root):
 
 ```sh
+latchet local-proxy --restore-system-proxy 2>/dev/null || true
 sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     sudo systemctl disable --now latchet.service 2>/dev/null || true
@@ -1681,6 +1692,7 @@ System install (in an elevated PowerShell):
 ```powershell
 $exe = "$env:ProgramFiles\Latchet\latchet.exe"
 if (Test-Path $exe) {
+    & $exe local-proxy --restore-system-proxy 2>$null
     & $exe logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
 }
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue

@@ -258,12 +258,12 @@ Layout 'key install, system service' @(
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+function Get-LatchetProxyNote { 'Browsers on this machine can now open private DNS names through the local proxy.' }
 $oldVersion = '0.1.0-rc.1'; $newVersion = '0.1.0-rc.2'
 $networkName = 'staging'; $nodeName = 'desk'; $proxyHint = $true
 Layout 'account login, name taken, local proxy' @(
     'Upgraded Latchet from 0.1.0-rc.1 to 0.1.0-rc.2.', 'Connected to staging as laptop.', 'The name desk was taken, so this node got laptop.', '',
-    'In a PowerShell window opened as administrator, point it at the local proxy:', '',
-    '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --env --state-dir "C:\Program Files\Latchet\state" | Invoke-Expression', '',
+    'Browsers on this machine can now open private DNS names through the local proxy.', '',
     'The node runs in the background. To stop it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
     Write-LatchetResult $status
@@ -292,10 +292,16 @@ Layout 'server install without TUN publishes a port' @(
 }
 $Kind = ''
 $tunOn = $false; $proxyHint = $true; $User = $true; $oldVersion = ''; $newVersion = '0.1.0'
-Layout 'user install, local proxy needs no administrator window' @(
+Layout 'user install, local proxy reports browser readiness' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
-    'Point this PowerShell at the local proxy:', '',
-    '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --env --state-dir "C:\Program Files\Latchet\state" | Invoke-Expression') {
+    'Browsers on this machine can now open private DNS names through the local proxy.') {
+    Write-LatchetResult $status
+}
+function Get-LatchetProxyNote { '' }
+Layout 'local proxy fallback when note is unavailable' @(
+    'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
+    'Check browser proxy status and addresses:', '',
+    '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --state-dir "C:\Program Files\Latchet\state"') {
     Write-LatchetResult $status
 }
 $User = $false; $proxyHint = $false

@@ -453,11 +453,14 @@ pub struct LocalProxyView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socks5_url: Option<String>,
     /// The documents of the port, by name.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub endpoints: std::collections::BTreeMap<String, String>,
     /// The DNS on the same address, when it runs.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<LocalDnsView>,
+    /// Outcome of configuring the current user's system PAC URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_proxy: Option<crate::sys::system_proxy::SystemProxyOutcome>,
 }
 
 /// The DNS of the local proxy.

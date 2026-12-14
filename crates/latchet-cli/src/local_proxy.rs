@@ -57,10 +57,26 @@ fn points_to_latchet(proxy: &SystemProxy, view: &LocalProxyView) -> bool {
     let Some(address) = view.address.as_deref() else {
         return false;
     };
-    proxy
-        .settings
-        .iter()
-        .any(|setting| setting.contains(address))
+    !proxy.settings.is_empty()
+        && proxy
+            .settings
+            .iter()
+            .all(|setting| setting_points_to_address(setting, address))
+}
+
+fn setting_points_to_address(setting: &str, address: &str) -> bool {
+    let Some((kind, target)) = setting.split_once(' ') else {
+        return false;
+    };
+    let target = target.trim();
+    if kind == "pac" {
+        return target == format!("http://{address}/latchet/proxy.pac");
+    }
+    target == address
+        || target == format!("http://{address}")
+        || target == format!("https://{address}")
+        || target == format!("socks5://{address}")
+        || target == format!("socks5h://{address}")
 }
 
 /// Builds the report from the daemon's view and what was detected.
@@ -116,6 +132,17 @@ pub fn render_env(vars: &BTreeMap<String, String>, powershell: bool) -> String {
 /// Prints the report for a person.
 pub fn print(report: &LocalProxyReport) {
     let view = &report.view;
+    let pac_url = view
+        .endpoints
+        .get("pac")
+        .cloned()
+        .or_else(|| {
+            view.address
+                .as_deref()
+                .map(|addr| format!("http://{addr}/latchet/proxy.pac"))
+        })
+        .unwrap_or_else(|| String::from("http://127.0.0.1:7378/latchet/proxy.pac"));
+
     if !view.enabled {
         println!("The local proxy is off.");
         if let Some(hint) = &report.hint {
@@ -126,6 +153,7 @@ pub fn print(report: &LocalProxyReport) {
             "local proxy   {}",
             view.address.as_deref().unwrap_or_default()
         );
+        println!("pac url       {pac_url}");
         println!(
             "http proxy    {}",
             view.http_url.as_deref().unwrap_or_default()
@@ -134,9 +162,6 @@ pub fn print(report: &LocalProxyReport) {
             "socks5 proxy  {}",
             view.socks5_url.as_deref().unwrap_or_default()
         );
-        for (name, url) in &view.endpoints {
-            println!("{name:<16}{url}");
-        }
         match &view.dns {
             Some(dns) if dns.answers == "mapped" => {
                 println!(
@@ -145,13 +170,19 @@ pub fn print(report: &LocalProxyReport) {
                 );
             }
             Some(dns) => println!(
-                "dns           udp {} (private DNS names resolve to {})",
+                "dns           udp {} (placeholder {} for proxy apps; connect by name through the proxy)",
                 dns.address,
                 dns.placeholder.as_deref().unwrap_or_default()
             ),
             None => println!("dns           not served on this platform"),
         }
+        if proxy_detect::powershell_default() {
+            println!("shell env     latchet local-proxy --env | Invoke-Expression");
+        } else {
+            println!("shell env     eval \"$(latchet local-proxy --env)\"");
+        }
     }
+
     let detected = &report.detected;
     if detected.system_proxy.set {
         let target = if detected.system_proxy_is_latchet {
@@ -167,6 +198,13 @@ pub fn print(report: &LocalProxyReport) {
     } else {
         println!("system proxy  not set");
     }
+    if view.enabled && !detected.system_proxy_is_latchet {
+        if let Some(outcome) = &view.system_proxy {
+            if !outcome.is_active() {
+                println!("{}", outcome.inline_summary(&pac_url));
+            }
+        }
+    }
     if let Some(route) = &detected.default_route {
         let note = if route.other_tun {
             " (another program's tunnel)"
@@ -177,6 +215,19 @@ pub fn print(report: &LocalProxyReport) {
     }
     for app in &detected.proxy_apps {
         println!("proxy app     {}  {}", app.app, app.config);
+    }
+    if view.enabled {
+        let extra: Vec<(&String, &String)> = view
+            .endpoints
+            .iter()
+            .filter(|(name, _)| name.as_str() != "pac")
+            .collect();
+        if !extra.is_empty() {
+            println!("rule files for proxy apps:");
+            for (name, url) in extra {
+                println!("  {name:<16}{url}");
+            }
+        }
     }
 }
 
@@ -271,6 +322,7 @@ mod tests {
             socks5_url: Some(String::from("socks5h://127.0.0.1:7378")),
             endpoints: BTreeMap::new(),
             dns: None,
+            system_proxy: None,
         }
     }
 
@@ -336,6 +388,35 @@ mod tests {
         assert!(found.system_proxy_is_latchet);
         let checks = checks(&view(), &found, Some(true));
         assert!(checks.iter().all(|check| check.verdict == Verdict::Ok));
+
+        let kde = SystemProxy {
+            set: true,
+            source: String::from("kde"),
+            settings: vec![String::from("pac http://127.0.0.1:7378/latchet/proxy.pac")],
+        };
+        let found_kde = detected(kde, None);
+        assert!(found_kde.system_proxy_is_latchet);
+
+        // Substring collisions or mixed system proxies must not count as Latchet-only.
+        assert!(!detected(system(&["http 127.0.0.1:73780"]), None).system_proxy_is_latchet);
+        assert!(
+            !detected(
+                system(&[
+                    "http 127.0.0.1:7890",
+                    "pac http://127.0.0.1:7378/latchet/proxy.pac"
+                ]),
+                None
+            )
+            .system_proxy_is_latchet
+        );
+    }
+
+    #[test]
+    fn disabled_local_proxy_view_roundtrips_through_json() {
+        let disabled = LocalProxyView::default();
+        let encoded = serde_json::to_string(&disabled).expect("serialize");
+        let decoded: LocalProxyView = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, disabled);
     }
 
     #[test]

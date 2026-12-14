@@ -375,13 +375,37 @@ function Write-LatchetCommand {
     Write-Output ('    ' + $Command)
 }
 
+function Get-LatchetProxyNote {
+    $proxyNote = ''
+    $ErrorActionPreference = 'Continue'
+    if ($User) {
+        $proxyNote = (& $exe local-proxy --state-dir $state --summary 2>$null | Out-String).Trim()
+    } else {
+        # The system task runs as SYSTEM and cannot write this user's HKCU
+        # Internet Settings, so the installer applies the user's PAC here.
+        $pacUrl = 'http://127.0.0.1:7378/latchet/proxy.pac'
+        try {
+            $lpJson = & $exe --json local-proxy --state-dir $state 2>$null | Out-String | ConvertFrom-Json
+            if ($lpJson.endpoints.pac) { $pacUrl = [string]$lpJson.endpoints.pac }
+        } catch { }
+        $proxyNote = (& $exe local-proxy --apply-system-proxy $pacUrl 2>$null | Out-String).Trim()
+    }
+    $ErrorActionPreference = 'Stop'
+    return $proxyNote
+}
+
 function Write-LatchetProxyHint {
     # The state folder of a system install is readable only by administrators,
     # so the commands below need an administrator window.
     $as = if ($User) { '' } else { 'In a PowerShell window opened as administrator, ' }
     if ($proxyHint) {
-        Write-LatchetParagraph ($(if ($User) { 'Point this PowerShell at the local proxy:' } else { $as + 'point it at the local proxy:' }))
-        Write-LatchetCommand ('& "{0}" local-proxy --env --state-dir "{1}" | Invoke-Expression' -f $exe, $state)
+        $proxyNote = Get-LatchetProxyNote
+        if ($proxyNote) {
+            Write-LatchetParagraph $proxyNote
+        } else {
+            Write-LatchetParagraph 'Check browser proxy status and addresses:'
+            Write-LatchetCommand ('& "{0}" local-proxy --state-dir "{1}"' -f $exe, $state)
+        }
     }
     if ($tunOn) {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'

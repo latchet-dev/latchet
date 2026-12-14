@@ -1,13 +1,14 @@
 //! What this machine already does about proxies.
 //!
-//! `latchet local-proxy` and `latchet doctor` need to know three things before
-//! they tell anyone to change a setting: whether the operating system's proxy
-//! setting is in use and where it points, whether the default route leaves
-//! through another program's tunnel, and which proxy applications have a
-//! configuration on this machine. Everything here only reads: Latchet never
-//! changes a proxy setting. The readers run the system's own tools (`scutil`,
-//! `gsettings`, `reg`, `ip`, `route`) and parse their text; a tool that is not
-//! there means "not detected", never an error.
+//! `latchet local-proxy` and `latchet doctor` need to know three things:
+//! whether the operating system's proxy setting is in use and where it points,
+//! whether the default route leaves through another program's tunnel, and which
+//! proxy applications have a configuration on this machine. Everything here
+//! only reads; changing the current user's automatic proxy setting lives in
+//! `system_proxy`. The readers run the system's own tools (`scutil`,
+//! `gsettings`, `reg`, `ip`, `route`) or read KDE's `kioslaverc` and parse
+//! their text; a tool or file that is not there means "not detected", never an
+//! error.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 pub struct SystemProxy {
     /// True when some proxy setting is switched on.
     pub set: bool,
-    /// Where the setting was read: `macos`, `gnome`, `windows` or `environment`.
+    /// Where the setting was read: `macos`, `gnome`, `kde`, `windows` or `environment`.
     pub source: String,
     /// What is set, one entry per protocol, for example `http 127.0.0.1:7890`.
     /// URLs carry no user name or password.
@@ -186,7 +187,7 @@ pub fn looks_like_tunnel(interface: &str) -> bool {
 pub fn without_credentials(text: &str) -> String {
     match text.split_once("://") {
         Some((scheme, rest)) => {
-            let authority_end = rest.find('/').unwrap_or(rest.len());
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
             let (authority, tail) = rest.split_at(authority_end);
             let authority = authority
                 .rsplit_once('@')
@@ -270,11 +271,11 @@ pub fn parse_reg(text: &str) -> SystemProxy {
             .map(|(_, rest)| rest.trim())
             .unwrap_or_default();
         match (name, kind) {
-            ("ProxyEnable", "REG_DWORD") => enabled = value == "0x1",
-            ("ProxyServer", "REG_SZ") if !value.is_empty() => {
+            ("ProxyEnable", "REG_DWORD") => enabled = is_reg_dword_nonzero(value),
+            ("ProxyServer", "REG_SZ" | "REG_EXPAND_SZ") if !value.is_empty() => {
                 settings.push(format!("manual {}", without_credentials(value)));
             }
-            ("AutoConfigURL", "REG_SZ") if !value.is_empty() => {
+            ("AutoConfigURL", "REG_SZ" | "REG_EXPAND_SZ") if !value.is_empty() => {
                 settings.push(format!("pac {}", without_credentials(value)));
             }
             _ => {}
@@ -288,6 +289,19 @@ pub fn parse_reg(text: &str) -> SystemProxy {
         set: !settings.is_empty(),
         source: String::from("windows"),
         settings,
+    }
+}
+
+/// True when a `reg query` REG_DWORD value represents a non-zero integer.
+pub(crate) fn is_reg_dword_nonzero(value: &str) -> bool {
+    let trimmed = value.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).is_ok_and(|n| n != 0)
+    } else {
+        trimmed.parse::<u32>().is_ok_and(|n| n != 0)
     }
 }
 
@@ -315,6 +329,58 @@ pub fn parse_gsettings(mode: &str, http: &str, https: &str, socks: &str, pac: &s
     SystemProxy {
         set: !settings.is_empty(),
         source: String::from("gnome"),
+        settings,
+    }
+}
+
+/// Parses KDE's `kioslaverc` `[Proxy Settings]` section.
+pub fn parse_kioslaverc(text: &str) -> SystemProxy {
+    let mut in_proxy = false;
+    let mut proxy_type = String::new();
+    let mut entries = BTreeMap::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_proxy = line == "[Proxy Settings]";
+            continue;
+        }
+        if !in_proxy || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if key == "ProxyType" {
+                proxy_type = value.to_owned();
+            } else if !value.is_empty() {
+                entries.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+    let mut settings = Vec::new();
+    match proxy_type.as_str() {
+        "1" => {
+            for (label, key) in [
+                ("http", "httpProxy"),
+                ("https", "httpsProxy"),
+                ("socks", "socksProxy"),
+            ] {
+                if let Some(value) = entries.get(key) {
+                    settings.push(format!("{label} {}", without_credentials(value)));
+                }
+            }
+        }
+        "2" => {
+            if let Some(url) = entries.get("Proxy Config Script") {
+                settings.push(format!("pac {}", without_credentials(url)));
+            }
+        }
+        "3" => settings.push(String::from("wpad")),
+        _ => {}
+    }
+    SystemProxy {
+        set: !settings.is_empty(),
+        source: String::from("kde"),
         settings,
     }
 }
@@ -348,10 +414,15 @@ fn output(program: &str, args: &[&str]) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_system_proxy() -> SystemProxy {
+pub(crate) fn macos_scutil_proxy() -> SystemProxy {
     output("scutil", &["--proxy"])
         .map(|text| parse_scutil(&text))
         .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn platform_system_proxy() -> SystemProxy {
+    macos_scutil_proxy()
 }
 
 #[cfg(target_os = "windows")]
@@ -369,6 +440,49 @@ fn platform_system_proxy() -> SystemProxy {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn platform_system_proxy() -> SystemProxy {
+    let kde_preferred = std::env::var("KDE_FULL_SESSION").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|v| v.to_ascii_lowercase().contains("kde"))
+            .unwrap_or(false);
+    if kde_preferred {
+        let kde = read_kde_proxy();
+        if kde.set {
+            return kde;
+        }
+    }
+    let gnome = read_gnome_proxy();
+    if gnome.set {
+        return gnome;
+    }
+    if !kde_preferred {
+        let kde = read_kde_proxy();
+        if kde.set {
+            return kde;
+        }
+    }
+    gnome
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn read_kde_proxy() -> SystemProxy {
+    let path = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|xdg| PathBuf::from(xdg).join("kioslaverc"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".config").join("kioslaverc"))
+        });
+    let Some(path) = path else {
+        return SystemProxy::default();
+    };
+    std::fs::read_to_string(path)
+        .map(|text| parse_kioslaverc(&text))
+        .unwrap_or_default()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn read_gnome_proxy() -> SystemProxy {
     let get = |schema: &str, key: &str| output("gsettings", &["get", schema, key]);
     let Some(mode) = get("org.gnome.system.proxy", "mode") else {
         return SystemProxy::default();
@@ -525,8 +639,30 @@ mod tests {
     }
 
     #[test]
+    fn kde_kioslaverc_is_read_by_proxy_type() {
+        let pac = "[Proxy Settings]\nProxyType=2\nProxy Config Script=http://u:p@127.0.0.1:7378/latchet/proxy.pac\n";
+        let parsed = parse_kioslaverc(pac);
+        assert!(parsed.set);
+        assert_eq!(parsed.source, "kde");
+        assert_eq!(
+            parsed.settings,
+            ["pac http://127.0.0.1:7378/latchet/proxy.pac"]
+        );
+        let manual = "[Proxy Settings]\nProxyType=1\nhttpProxy=http://127.0.0.1 7890\n";
+        assert_eq!(
+            parse_kioslaverc(manual).settings,
+            ["http http://127.0.0.1 7890"]
+        );
+        assert!(!parse_kioslaverc("[Proxy Settings]\nProxyType=0\n").set);
+    }
+
+    #[test]
     fn credentials_never_survive() {
         assert_eq!(without_credentials("http://a:b@h:1/x"), "http://h:1/x");
+        assert_eq!(
+            without_credentials("http://evil.com?@127.0.0.1:7378/latchet/proxy.pac"),
+            "http://evil.com?@127.0.0.1:7378/latchet/proxy.pac"
+        );
         assert_eq!(without_credentials("a:b@h:1"), "h:1");
         assert_eq!(without_credentials("h:1"), "h:1");
     }

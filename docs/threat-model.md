@@ -485,12 +485,16 @@ does not widen that. Every other destination is connected directly from this
 machine, which any local program could do without the proxy. Through the network it
 reaches nothing the node could not reach with `--tun`, and a policy that allows less
 on this node allows less through the proxy. A web page gains nothing from it: the
-browser sends the page's requests through the proxy only when the user set the
-proxy, and then they go where they would have gone without it. A plain request to
-the port is answered only for the documents it serves. Those carry names and
-networks only, and answer only when the `Host` header names the listener, so a name
-that an attacker points at the loopback address cannot read them. The node never
-changes the system's proxy or DNS setting.
+browser sends only private DNS names and routed addresses through the proxy (and
+only when the local proxy is enabled and either Latchet configured the current
+user's automatic proxy URL or the user set the proxy), and public requests go
+direct. A plain request to the port is answered only for the documents it serves.
+Those carry names and networks only, and answer only when the `Host` header names
+the listener, so a name that an attacker points at the loopback address cannot
+read them. When no other system proxy is active in the desktop session, Latchet
+sets only the current user's automatic proxy URL (PAC) and restores the previous
+setting on stop; an existing system proxy is never overwritten, and the local
+proxy never changes the system's DNS setting.
 
 ## 13. What this model does not cover
 

@@ -748,7 +748,7 @@ fn compose_notes(input: &NoteInput<'_>) -> Vec<Note> {
             notes.push(Note::new(
                 NoteLevel::Error,
                 format!("the system proxy ({})", proxy.source),
-                String::from("Latchet does not change proxy settings."),
+                String::from("Latchet does not overwrite an existing system proxy."),
                 format!(
                     "Add {} and {} to the direct rules of the proxy.",
                     input.suffix, input.block

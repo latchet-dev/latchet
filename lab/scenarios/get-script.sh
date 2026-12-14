@@ -791,7 +791,8 @@ step='local-proxy-system'
 lp_system_key=$(key)
 output=$(printf '%s\n' "$lp_system_key" | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" --local-proxy --name get-lp-system 2>&1)
 check_secret "$lp_system_key" "$output"
-check_block "$output" 'Point this shell at the local proxy:' 'eval "$(latchet local-proxy --env)"'
+grep -Fq 'http://127.0.0.1:7378/latchet/proxy.pac' <<<"$output"
+not grep -Fq 'eval "$(latchet local-proxy --env)"' <<<"$output"
 record 'Debian with systemd, --local-proxy' "$output"
 check_plain_unit
 not lab_compose exec -T systemd grep -Fq -- 'net/tun' "$system_unit"
@@ -1047,7 +1048,8 @@ step='local-proxy-user'
 lp_key=$(key)
 output=$(printf '%s\n' "$lp_key" | docker exec -i -u installer -e HOME=/home/installer -e SHELL=/bin/zsh "$alpine" sh -c "$install_cmd" sh "$wan_base/real" --user --local-proxy --name get-lp-user 2>&1)
 check_secret "$lp_key" "$output"
-check_block "$output" 'Point this shell at the local proxy:' 'eval "$(/home/installer/.local/bin/latchet local-proxy --env)"'
+grep -Fq 'http://127.0.0.1:7378/latchet/proxy.pac' <<<"$output"
+not grep -Fq 'local-proxy --env' <<<"$output"
 lp_user_cli=(docker exec -u installer -e HOME=/home/installer "$alpine")
 wait_identity "${lp_user_cli[@]}" /home/installer/.local/bin/latchet status --json >/dev/null
 reaches_peer "${lp_user_cli[@]}"
@@ -1088,7 +1090,8 @@ bg_identity=$(wait_identity "${bg_cli[@]}" "$bg_latchet" status --json)
 not grep -Fq -- ' --gateway' <<<"$(bg_args)"
 not bg_wait_until bg_listens_7378
 output=$(printf '\n' | docker exec -i -u installer -e HOME=/home/installer "$alpine" sh -c "$install_cmd" sh "$wan_base/real" --user --local-proxy 2>&1)
-check_block "$output" 'Point this shell at the local proxy:' 'eval "$(/home/installer/.local/bin/latchet local-proxy --env)"'
+grep -Fq 'http://127.0.0.1:7378/latchet/proxy.pac' <<<"$output"
+not grep -Fq 'local-proxy --env' <<<"$output"
 [ "$(wait_identity "${bg_cli[@]}" "$bg_latchet" status --json)" = "$bg_identity" ]
 bg_wait_until bg_listens_7378
 [ "$(bg_setting gateway)" = True ]
@@ -1103,7 +1106,8 @@ step='local-proxy-ephemeral'
 eph_key=$(key --ephemeral)
 output=$(printf '%s\n' "$eph_key" | docker exec -i -u installer -e HOME=/home/installer "$alpine" sh -c "$install_cmd" sh "$wan_base/real" --user --ephemeral --local-proxy --name get-lp-eph 2>&1)
 check_secret "$eph_key" "$output"
-grep -Fq 'eval "$(' <<<"$output"
+grep -Fq 'http://127.0.0.1:7378/latchet/proxy.pac' <<<"$output"
+not grep -Fq 'local-proxy --env' <<<"$output"
 reaches_peer "${lp_user_cli[@]}"
 docker exec -u installer "$alpine" /home/installer/.local/bin/latchet down >/dev/null 2>&1 || true
 

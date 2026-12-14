@@ -95,7 +95,9 @@ hint_check() {
         *) echo "FAIL hints: $label: got: $got"; failures=$((failures + 1)) ;;
     esac
 }
-hint_check 'system install, local proxy' 'eval "$(sudo latchet local-proxy --env)"' work="$work" user_mode=false root=false ephemeral=false tun=false local_proxy=true latchet_cmd=latchet state_dir=/var/lib/latchet
+hint_check 'system install, local proxy' 'Check browser proxy status and addresses: sudo latchet local-proxy' work="$work" user_mode=false root=false ephemeral=false tun=false local_proxy=true latchet_cmd=latchet state_dir=/var/lib/latchet
+hint_check 'local proxy ready note' 'Browsers on this machine can now open private DNS names through the local proxy.' work="$work" user_mode=true root=false ephemeral=false tun=false local_proxy=true proxy_note='Browsers on this machine can now open private DNS names through the local proxy.' latchet_cmd=latchet state_dir=/h/.latchet
+hint_check 'local proxy conflict note' 'Your system already uses a proxy (http 127.0.0.1:7890), so Latchet left it unchanged.' work="$work" user_mode=true root=false ephemeral=false tun=false local_proxy=true proxy_note='Your system already uses a proxy (http 127.0.0.1:7890), so Latchet left it unchanged.' latchet_cmd=latchet state_dir=/h/.latchet
 hint_check 'system install, expose' 'sudo latchet expose add PORT' work="$work" user_mode=false root=false ephemeral=false tun=true local_proxy=false latchet_cmd=latchet state_dir=/var/lib/latchet
 hint_check 'system install, forward' 'sudo latchet forward add 8080 NODE:8080' work="$work" user_mode=false root=false ephemeral=false tun=false local_proxy=false latchet_cmd=latchet state_dir=/var/lib/latchet
 hint_check 'root install, no sudo' ' latchet forward add 8080 NODE:8080 ' work="$work" user_mode=false root=true ephemeral=false tun=false local_proxy=false latchet_cmd=latchet state_dir=/var/lib/latchet
@@ -103,7 +105,7 @@ hint_check 'user install, no sudo' ' /h/.local/bin/latchet expose add PORT ' wor
 hint_check 'server without TUN, system install' 'Publish a port so others can reach it: sudo latchet expose add PORT' work="$work" user_mode=false root=false ephemeral=false tun=false local_proxy=false node_kind=server latchet_cmd=latchet state_dir=/var/lib/latchet
 hint_check 'server without TUN, root' 'Publish a port so others can reach it: latchet expose add PORT' work="$work" user_mode=false root=true ephemeral=false tun=false local_proxy=false node_kind=server latchet_cmd=latchet state_dir=/var/lib/latchet
 hint_check 'ephemeral, state directory' 'latchet forward add 8080 NODE:8080 --state-dir /tmp/latchet-node.abc' work="$work" user_mode=false root=false ephemeral=true tun=false local_proxy=false latchet_cmd=latchet state_dir=/tmp/latchet-node.abc
-hint_check 'ephemeral, local proxy' 'eval "$(latchet local-proxy --env --state-dir /tmp/latchet-node.abc)"' work="$work" user_mode=false root=false ephemeral=true tun=false local_proxy=true latchet_cmd=latchet state_dir=/tmp/latchet-node.abc
+hint_check 'ephemeral, local proxy' 'latchet peers --state-dir /tmp/latchet-node.abc' work="$work" user_mode=false root=false ephemeral=true tun=false local_proxy=true latchet_cmd=latchet state_dir=/tmp/latchet-node.abc
 # Finding the daemons of a state directory in the process list: the program
 # path or the state directory may hold spaces, and global options may come
 # before the up subcommand.

@@ -140,8 +140,10 @@ pub struct UpArgs {
     /// port serves a proxy auto-configuration script and name lists for Clash,
     /// Mihomo, sing-box and Surge; run `latchet local-proxy` for the addresses.
     /// It takes no password, so every program on this machine can reach
-    /// whatever this node can reach, as with --tun. Latchet
-    /// never changes the system's proxy setting.
+    /// whatever this node can reach, as with --tun. When no other system proxy
+    /// is active, Latchet points the current user's automatic proxy setting
+    /// (PAC) at it and restores the previous setting on stop; an existing
+    /// system proxy is left unchanged.
     #[arg(
         long,
         env = "LATCHET_LOCAL_PROXY",
@@ -313,14 +315,14 @@ pub enum Command {
         #[arg(long)]
         new: bool,
     },
-    /// Show the browser and system proxy: no password, only private DNS names and routed addresses go through Latchet.
+    /// Show or switch the browser and system proxy: no password, only private DNS names and routed addresses go through Latchet.
     ///
-    /// It also reports what this machine already does about proxies.
-    ///
-    /// Needs local-proxy on (latchet set local-proxy on). Prints the proxy, the script
-    /// and the name lists it serves, whether the system proxy is set and to what,
-    /// whether another program's tunnel carries the default route, and the proxy
-    /// applications whose configuration is here. Nothing is changed.
+    /// Pass `on`, `off`, or a loopback `ADDRESS:PORT` to turn it on or off
+    /// (same as `latchet set local-proxy ...`). With no argument, reports the
+    /// proxy, the script and name lists it serves, whether the system proxy is
+    /// set and to what, whether another program's tunnel carries the default
+    /// route, and the proxy applications whose configuration is here. Nothing
+    /// is changed when no argument is given.
     ///
     /// With --env it prints the environment variables that make curl, git and
     /// most command line programs use the proxy (PowerShell syntax on Windows):
@@ -328,9 +330,21 @@ pub enum Command {
     /// addresses of the routes this node may use go through Latchet; every
     /// other address is connected directly.
     LocalProxy {
+        /// Optional: on, off, or a loopback ADDRESS:PORT (same as `latchet set local-proxy ...`).
+        #[arg(value_name = "on|off", conflicts_with_all = ["env", "apply_system_proxy", "restore_system_proxy", "summary"])]
+        action: Option<String>,
         /// Print the proxy environment variables instead of the report.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["apply_system_proxy", "restore_system_proxy", "summary"])]
         env: bool,
+        /// Internal: point the current user's automatic proxy setting at Latchet's PAC URL.
+        #[arg(long, hide = true, value_name = "URL", conflicts_with_all = ["restore_system_proxy", "summary"])]
+        apply_system_proxy: Option<String>,
+        /// Internal: restore the current user's previous automatic proxy setting.
+        #[arg(long, hide = true, conflicts_with = "summary")]
+        restore_system_proxy: bool,
+        /// Internal: print one human sentence summarizing whether browsers can use the local proxy.
+        #[arg(long, hide = true)]
+        summary: bool,
     },
     /// Measure the round trip to a peer over an encrypted session.
     Ping {
@@ -338,6 +352,9 @@ pub enum Command {
         node: String,
     },
     /// Log out of the network, delete the saved identity and stop the daemon.
+    ///
+    /// Ephemeral nodes are removed from the server immediately; permanent nodes
+    /// stay listed as offline in the network until an admin removes them.
     Logout,
     /// Stop the daemon of this state directory; the node stays registered.
     Down,
@@ -1207,7 +1224,81 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
-        Command::LocalProxy { env: true } => {
+        Command::LocalProxy {
+            apply_system_proxy: Some(url),
+            ..
+        } => {
+            if !crate::sys::system_proxy::is_latchet_pac_url(&url) {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "The proxy script URL must be a loopback Latchet PAC address.",
+                )
+                .with_hint("Use the PAC URL reported by latchet local-proxy."));
+            }
+            let pac_url = url.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::sys::system_proxy::apply_user_scoped(&pac_url)
+            })
+            .await
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::Internal,
+                    format!("The system proxy setup did not finish: {error}."),
+                )
+            })?;
+            if json {
+                print_json(&outcome);
+            } else {
+                println!("{}", outcome.summary_line(&url));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::LocalProxy {
+            restore_system_proxy: true,
+            ..
+        } => {
+            let restored =
+                tokio::task::spawn_blocking(crate::sys::system_proxy::restore_user_scoped)
+                    .await
+                    .unwrap_or(false);
+            if json {
+                print_json(&json!({ "restored": restored }));
+            } else if restored {
+                println!("System proxy setting restored.");
+            } else {
+                println!("No saved Latchet system proxy setting to restore.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::LocalProxy { summary: true, .. } => {
+            let view: LocalProxyView =
+                protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
+            if view.enabled {
+                let pac = view
+                    .endpoints
+                    .get("pac")
+                    .cloned()
+                    .or_else(|| {
+                        view.address
+                            .as_deref()
+                            .map(|addr| format!("http://{addr}/latchet/proxy.pac"))
+                    })
+                    .unwrap_or_else(|| String::from("http://127.0.0.1:7378/latchet/proxy.pac"));
+                if let Some(outcome) = &view.system_proxy {
+                    println!("{}", outcome.summary_line(&pac));
+                } else {
+                    println!(
+                        "Run `latchet local-proxy` to check browser proxy status and addresses."
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::LocalProxy {
+            action: Some(value),
+            ..
+        } => set_command(&state_dir, "local-proxy", &value, json).await,
+        Command::LocalProxy { env: true, .. } => {
             let view: LocalProxyView =
                 protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
             let vars = crate::local_proxy::env_vars(&view).ok_or_else(|| {
@@ -1227,7 +1318,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::LocalProxy { env: false } => {
+        Command::LocalProxy { env: false, .. } => {
             let view: LocalProxyView =
                 protocol::call_typed_once(&state_dir, Method::LocalProxy, json!({})).await?;
             let own_tun =
@@ -1275,10 +1366,17 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 json!({})
             };
             let result = protocol::call_once(&state_dir, Method::Down, params).await;
-            let removed = match result {
-                Ok(_) => false,
-                Err(error) if logout && error.code == ErrorCode::NotFound => true,
+            let (removed, was_running) = match result {
+                Ok(_) => (false, true),
+                Err(error) if logout && error.code == ErrorCode::NotFound => (true, true),
                 Err(error) if logout && error.code == ErrorCode::NotRunning => {
+                    // Always restore any saved system proxy even if offline logout fails.
+                    let dir = state_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::sys::system_proxy::restore(Some(&dir), None);
+                        let _ = crate::sys::system_proxy::restore_user_scoped();
+                    })
+                    .await;
                     // The daemon is gone; the saved identity can still log out.
                     let outcome = latchet_core::control::logout_saved(&StateLocation::directory(
                         state_dir.clone(),
@@ -1293,12 +1391,23 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                             }
                             return Ok(ExitCode::SUCCESS);
                         }
-                        latchet_core::control::SavedLogout::LoggedOut => false,
-                        latchet_core::control::SavedLogout::Removed => true,
+                        latchet_core::control::SavedLogout::LoggedOut => (false, false),
+                        latchet_core::control::SavedLogout::Removed => (true, false),
                     }
+                }
+                Err(error) if !logout && error.code == ErrorCode::NotRunning => {
+                    let dir = state_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = crate::sys::system_proxy::restore(Some(&dir), None);
+                        let _ = crate::sys::system_proxy::restore_user_scoped();
+                    })
+                    .await;
+                    return Err(error.with_hint("The daemon is already stopped."));
                 }
                 Err(error) => return Err(error),
             };
+            let _ =
+                tokio::task::spawn_blocking(crate::sys::system_proxy::restore_user_scoped).await;
             if json {
                 let mut value = json!({ "stopped": true });
                 if removed {
@@ -1307,6 +1416,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 println!("{value}");
             } else if removed {
                 println!("node already removed on server; local registration cleared");
+            } else if logout {
+                if was_running {
+                    println!("logged out; local identity removed and daemon stopped");
+                } else {
+                    println!("logged out; local identity removed");
+                }
+                println!("(permanent nodes stay listed as offline until removed by an admin)");
             } else {
                 println!("daemon stopped");
             }
@@ -2544,12 +2660,70 @@ async fn set_command(
     }
     let settings: crate::daemon::settings::SettingsView =
         protocol::call_typed_once(state_dir, Method::Settings, json!({})).await?;
+    let mut proxy_note: Option<String> = None;
+    if name == "local-proxy" {
+        if settings.local_proxy.is_some() {
+            if let Ok(view) = protocol::call_typed_once::<LocalProxyView>(
+                state_dir,
+                Method::LocalProxy,
+                json!({}),
+            )
+            .await
+            {
+                let pac_url = view
+                    .endpoints
+                    .get("pac")
+                    .cloned()
+                    .or_else(|| {
+                        view.address
+                            .as_deref()
+                            .map(|addr| format!("http://{addr}/latchet/proxy.pac"))
+                    })
+                    .unwrap_or_else(|| String::from("http://127.0.0.1:7378/latchet/proxy.pac"));
+                let outcome = match view.system_proxy {
+                    Some(outcome) if !outcome.needs_user_session() => outcome,
+                    _ => {
+                        let pac_copy = pac_url.clone();
+                        tokio::task::spawn_blocking(move || {
+                            crate::sys::system_proxy::apply_user_scoped(&pac_copy)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            crate::sys::system_proxy::SystemProxyOutcome::Unsupported {
+                                reason: String::from("system proxy setup cancelled"),
+                            }
+                        })
+                    }
+                };
+                proxy_note = Some(outcome.summary_line(&pac_url));
+            }
+        } else {
+            let restored =
+                tokio::task::spawn_blocking(crate::sys::system_proxy::restore_user_scoped)
+                    .await
+                    .unwrap_or(false);
+            proxy_note = Some(
+                if !restored && crate::sys::system_proxy::cannot_access_user_desktop() {
+                    String::from(
+                        "Local proxy stopped. If your desktop user has a proxy setting from Latchet, run `latchet local-proxy --restore-system-proxy` without sudo to restore it.",
+                    )
+                } else {
+                    String::from(
+                        "Local proxy stopped; any system proxy setting Latchet configured was restored.",
+                    )
+                },
+            );
+        }
+    }
     if json {
         print_json(&settings);
     } else {
         println!("settings {}", settings_text(&settings));
         if name == "router" && settings.router {
             println!("router forwards once a policy route uses this node");
+        }
+        if let Some(note) = proxy_note {
+            println!("{note}");
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -2569,6 +2743,10 @@ fn set_saved(
     let location = StateLocation::directory(state_dir.to_path_buf());
     let saved = change.applied_to(state::load_preferences(&location)?);
     state::save_preferences(&location, &saved)?;
+    if name == "local-proxy" && saved.local_proxy.is_none() {
+        crate::sys::system_proxy::restore(Some(state_dir), None);
+        crate::sys::system_proxy::restore_user_scoped();
+    }
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
@@ -2755,7 +2933,7 @@ fn print_peers(json: bool, peers: &[PeerView]) {
         return;
     }
     if peers.is_empty() {
-        println!("no visible peers (no policy rule allows another node)");
+        println!("no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)");
         return;
     }
     let name_width = peers
@@ -3052,22 +3230,42 @@ fn print_report(json: bool, report: &doctor::Report) {
     if let Some(notice) = &report.notice {
         println!("Note: {notice}");
     }
+    let width = report
+        .checks
+        .iter()
+        .map(|check| check.name.len())
+        .max()
+        .unwrap_or(10)
+        .max(10);
+    let mut ok_count = 0usize;
+    let mut warn_count = 0usize;
+    let mut fail_count = 0usize;
     for check in &report.checks {
         let verdict = match check.verdict {
-            Verdict::Ok => "ok",
-            Verdict::Warn => "warn",
-            Verdict::Fail => "fail",
+            Verdict::Ok => {
+                ok_count += 1;
+                "ok"
+            }
+            Verdict::Warn => {
+                warn_count += 1;
+                "warn"
+            }
+            Verdict::Fail => {
+                fail_count += 1;
+                "fail"
+            }
         };
-        println!("{:<10} {verdict:<4} {}", check.name, check.message);
+        println!("{:<width$} {verdict:<4} {}", check.name, check.message);
         if check.verdict != Verdict::Ok && !check.hint.is_empty() {
-            println!("{:<10}      fix: {}", "", check.hint);
+            println!("{:<width$}      fix: {}", "", check.hint);
         }
         if check.verdict != Verdict::Ok {
             if let Some(url) = crate::docs_link::url_for_check(&check.name, check.code.as_deref()) {
-                println!("{:<10}      docs: {url}", "");
+                println!("{:<width$}      docs: {url}", "");
             }
         }
     }
+    println!("Summary: {ok_count} ok, {warn_count} warn, {fail_count} fail.");
 }
 
 fn print_json<T: serde::Serialize>(value: &T) {
@@ -3687,5 +3885,20 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn local_proxy_accepts_on_off_and_address_shorthand() {
+        for value in ["on", "off", "127.0.0.1:9000"] {
+            let cli = Cli::try_parse_from(["latchet", "local-proxy", value]).expect(value);
+            match cli.command {
+                Command::LocalProxy { action, env, .. } => {
+                    assert_eq!(action.as_deref(), Some(value));
+                    assert!(!env);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+        assert!(Cli::try_parse_from(["latchet", "local-proxy", "on", "--env"]).is_err());
     }
 }

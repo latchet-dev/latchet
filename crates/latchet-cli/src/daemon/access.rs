@@ -51,6 +51,9 @@ struct AccessNow {
     moves: Vec<String>,
     view: AccessView,
     local_proxy: LocalProxyView,
+    state_dir: Option<std::path::PathBuf>,
+    system_proxy_backup: Option<crate::sys::system_proxy::SavedSystemProxy>,
+    system_proxy_active: bool,
 }
 
 impl Access {
@@ -114,6 +117,27 @@ impl Access {
     pub fn wants_tun(&self) -> bool {
         self.now().view.wanted == "tun"
     }
+
+    /// Restores any system proxy setting Latchet applied for this run.
+    ///
+    /// Idempotent: once called (for example before `latchet down` replies),
+    /// a later `shut_down` call is a no-op.
+    pub async fn restore_system_proxy(&self) {
+        let (dir, backup, should_restore) = {
+            let mut now = self.now();
+            let backup = now.system_proxy_backup.take();
+            let active = now.system_proxy_active;
+            now.system_proxy_active = false;
+            let should_restore = active || backup.is_some();
+            (now.state_dir.clone(), backup, should_restore)
+        };
+        if should_restore {
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::sys::system_proxy::restore(dir.as_deref(), backup.as_ref());
+            })
+            .await;
+        }
+    }
 }
 
 /// The task that owns the bridge and the proxy, and how to stop it.
@@ -144,6 +168,7 @@ struct Runner {
     /// The proxy's address is served by the bridge's answerer, which goes away
     /// with the bridge.
     proxy_dns_on_bridge: Option<SocketAddrV4>,
+    state_dir: Option<std::path::PathBuf>,
 }
 
 /// Starts TUN mode when it is asked for and the local proxy when it is
@@ -155,6 +180,7 @@ pub async fn start(
     node: &Node,
     tun: Option<TunSettings>,
     proxy_address: Option<SocketAddr>,
+    state_dir: Option<std::path::PathBuf>,
     bus: Arc<EventBus>,
     json: bool,
 ) -> Result<(Arc<Access>, AccessTask), ErrorObject> {
@@ -167,6 +193,7 @@ pub async fn start(
             (None, None) => "none",
         });
         now.view.mode = String::from("none");
+        now.state_dir = state_dir.clone();
     }
     let mut runner = Runner {
         node: node.clone(),
@@ -179,6 +206,7 @@ pub async fn start(
         proxy: None,
         proxy_dns: None,
         proxy_dns_on_bridge: None,
+        state_dir,
     };
     let mut failed = None;
     if let Some(settings) = runner.tun.clone() {
@@ -203,6 +231,13 @@ pub async fn start(
     }
     if let Some(error) = failed {
         runner.fall_back(&error).await;
+    }
+    if runner.proxy.is_none() {
+        let dir = runner.state_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::sys::system_proxy::restore_stale(dir.as_deref());
+        })
+        .await;
     }
     runner.refresh_mode();
     let (stop, stop_rx) = watch::channel(false);
@@ -229,6 +264,7 @@ impl Runner {
     }
 
     async fn shut_down(&mut self) {
+        self.shared.restore_system_proxy().await;
         self.proxy = None;
         self.proxy_dns = None;
         if let Some(bridge) = self.bridge.take() {
@@ -438,12 +474,41 @@ impl Runner {
         address: SocketAddr,
         dns_on_bridge: Option<SocketAddrV4>,
     ) -> Result<(), ErrorObject> {
-        let (proxy, dns, view) =
+        let (proxy, dns, mut view) =
             super::start_local_proxy(&self.node, address, dns_on_bridge.is_some()).await?;
+        let pac_url = view
+            .endpoints
+            .get("pac")
+            .cloned()
+            .unwrap_or_else(|| format!("http://{}/latchet/proxy.pac", proxy.addr()));
+        let dir = self.state_dir.clone();
+        let pac_for_apply = pac_url.clone();
+        if let Ok((outcome, backup)) = tokio::task::spawn_blocking(move || {
+            crate::sys::system_proxy::apply(dir.as_deref(), &pac_for_apply)
+        })
+        .await
+        {
+            if let Some(saved) = backup {
+                self.shared.now().system_proxy_backup = Some(saved);
+            }
+            if matches!(
+                outcome,
+                crate::sys::system_proxy::SystemProxyOutcome::Conflict { .. }
+                    | crate::sys::system_proxy::SystemProxyOutcome::Failed { .. }
+            ) {
+                let line = outcome.summary_line(&pac_url);
+                warn!("{line}");
+            }
+            view.system_proxy = Some(outcome);
+        }
         self.proxy = Some(proxy);
         self.proxy_dns = dns;
         self.proxy_dns_on_bridge = dns_on_bridge;
-        self.shared.now().local_proxy = view;
+        {
+            let mut now = self.shared.now();
+            now.system_proxy_active = true;
+            now.local_proxy = view;
+        }
         Ok(())
     }
 

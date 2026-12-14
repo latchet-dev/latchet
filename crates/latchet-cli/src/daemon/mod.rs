@@ -182,6 +182,7 @@ async fn start_local_proxy(
         socks5_url: Some(format!("socks5h://{addr}")),
         endpoints,
         dns: dns_view,
+        system_proxy: None,
     };
     Ok((proxy, dns, view))
 }
@@ -503,6 +504,7 @@ async fn run_session(
         &node,
         tun_settings,
         local_addr,
+        (!options.ephemeral).then(|| state_dir.clone()),
         Arc::clone(&bus),
         options.json,
     )
@@ -1118,9 +1120,12 @@ async fn wait_shutdown(mut shutdown: watch::Receiver<bool>) {
 
 fn bind_error(error: &std::io::Error) -> ErrorObject {
     match error.kind() {
-        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied => {
-            ErrorObject::from_code(ErrorCode::AlreadyRunning)
-        }
+        std::io::ErrorKind::AddrInUse => ErrorObject::from_code(ErrorCode::AlreadyRunning),
+        std::io::ErrorKind::PermissionDenied => ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            format!("Permission denied creating the daemon socket: {error}."),
+        )
+        .with_hint("Check permissions on the state directory, or pass a writable --state-dir."),
         _ => ErrorObject::new(
             ErrorCode::IoError,
             format!("The daemon socket could not be created: {error}."),
@@ -2264,7 +2269,17 @@ impl DaemonState {
         // registration returned. Waiting briefly here keeps a name that was just
         // created from looking like a typo to a user or a script; a malformed
         // name and every other error return immediately.
-        let peer = resolve_for_ping(|| self.inner.node.resolve(&target)).await?;
+        let peer = resolve_for_ping(|| self.inner.node.resolve(&target))
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::NotFound
+                    && (error.hint.is_empty() || error.hint == ErrorCode::NotFound.hint())
+                {
+                    error.with_hint("Run latchet peers to list the peers visible to this node.")
+                } else {
+                    error
+                }
+            })?;
         let started = Instant::now();
         self.inner.node.ping(peer).await?;
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -2354,6 +2369,9 @@ impl DaemonState {
     }
 
     async fn down(&self, params: DownParams) -> Result<Value, ErrorObject> {
+        // Restore any system proxy before replying so callers (and browsers)
+        // observe the restored state immediately when `latchet down` returns.
+        self.inner.access.restore_system_proxy().await;
         let result = if params.logout {
             self.inner.node.logout().await
         } else {

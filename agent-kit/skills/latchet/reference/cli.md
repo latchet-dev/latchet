@@ -314,14 +314,16 @@ else directly, so it can stay on for all traffic.
 
 ## Local proxy for browsers and proxy apps
 
-`latchet set local-proxy on|off|ADDRESS:PORT`, or `latchet up --local-proxy[=ADDRESS:PORT]` (`LATCHET_LOCAL_PROXY`, default
+`latchet set local-proxy on|off|ADDRESS:PORT` (shorthand: `latchet local-proxy on|off|ADDRESS:PORT`), or `latchet up --local-proxy[=ADDRESS:PORT]` (`LATCHET_LOCAL_PROXY`, default
 `127.0.0.1:7378`, loopback addresses only) serves HTTP and SOCKS5 on one port
 with no password, plus DNS over UDP on the same address. Private DNS names and
 networks go through Latchet; every other destination is connected directly from
 this machine, so the setting can stay on for all traffic. The same port serves a
 proxy auto-configuration script and name lists for Clash, Mihomo, sing-box and
-Surge. Every program on the machine can use it, as with `--tun`. Latchet never
-changes the system's proxy setting.
+Surge. Every program on the machine can use it, as with `--tun`. When no other
+system proxy is active, Latchet points the current user's automatic proxy
+setting (PAC) at it and restores the previous setting on stop; an existing
+system proxy is left unchanged.
 
 `latchet local-proxy --env` prints `HTTP_PROXY`, `HTTPS_PROXY`,
 `ALL_PROXY=socks5h://...`, `NO_PROXY=localhost,127.0.0.1` and the lower case
@@ -342,8 +344,9 @@ latchet local-proxy --json
   "providers_clash":"...","providers_surge":"...",
   "dns_clash":"...","dns_sing_box":"...","dns_surge":"..."},
  "dns":{"address":"127.0.0.1:7378","answers":"placeholder","placeholder":"100.127.255.254"},
- "detected":{"system_proxy":{"set":false,"source":"macos","settings":[]},
-  "system_proxy_is_latchet":false,
+ "system_proxy":{"state":"applied","backend":"macos","pac_url":"http://127.0.0.1:7378/latchet/proxy.pac"},
+ "detected":{"system_proxy":{"set":true,"source":"macos","settings":["pac http://127.0.0.1:7378/latchet/proxy.pac"]},
+  "system_proxy_is_latchet":true,
   "default_route":{"interface":"en0","other_tun":false},
   "proxy_apps":[{"app":"mihomo","config":"/home/me/.config/mihomo/config.yaml"}]}}
 ```

@@ -894,6 +894,20 @@ if [ "$user_mode" = true ]; then
             fi ;;
     esac
 fi
+proxy_note=
+applied_user_proxy=false
+if [ "$local_proxy" = true ]; then
+    if [ "$user_mode" = false ] && [ "$root" = false ] && [ "$ephemeral" = false ] && [ "$(uname -s)" = Linux ]; then
+        pac_url=$(state_run "$binary" --json --state-dir "$state_dir" local-proxy 2>/dev/null | sed -n 's/.*"pac"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
+        [ -n "$pac_url" ] || pac_url='http://127.0.0.1:7378/latchet/proxy.pac'
+        proxy_note=$("$binary" local-proxy --apply-system-proxy "$pac_url" 2>/dev/null || true)
+        case "$proxy_note" in
+            *"can now open private DNS names"*) applied_user_proxy=true ;;
+        esac
+    else
+        proxy_note=$(state_run "$binary" --state-dir "$state_dir" local-proxy --summary 2>/dev/null || true)
+    fi
+fi
 # A system install keeps its state in a directory only root can use, so the
 # commands below run through sudo; an ephemeral node keeps its state in a
 # temporary directory that the commands must name.
@@ -902,9 +916,12 @@ if [ "$user_mode" = false ] && [ "$root" = false ] && [ "$ephemeral" = false ]; 
 cmd_state=
 if [ "$ephemeral" = true ]; then cmd_state=" --state-dir $(quoted "$state_dir")"; fi
 if [ "$local_proxy" = true ]; then
-    para 'Point this shell at the local proxy:'
-    # shellcheck disable=SC2016
-    indented "eval \"\$($cmd_prefix$latchet_cmd local-proxy --env$cmd_state)\""
+    if [ -n "${proxy_note:-}" ]; then
+        para "$proxy_note"
+    else
+        para 'Check browser proxy status and addresses:'
+        indented "$cmd_prefix$latchet_cmd local-proxy$cmd_state"
+    fi
 fi
 if [ "$tun" = true ]; then
     para 'Reach other nodes by name, for example:'
@@ -914,6 +931,9 @@ if [ "$tun" = true ]; then
 elif [ "$node_kind" = server ]; then
     para 'Publish a port so others can reach it:'
     indented "$cmd_prefix$latchet_cmd expose add PORT$cmd_state"
+elif [ "$local_proxy" = true ]; then
+    para 'See peers in your network:'
+    indented "$cmd_prefix$latchet_cmd peers$cmd_state"
 else
     para 'Reach a port on another node, then open http://localhost:8080:'
     indented "$cmd_prefix$latchet_cmd forward add 8080 NODE:8080$cmd_state"
@@ -934,7 +954,11 @@ case "$mode" in
         indented "$stop_prefix$(quoted "$binary") --state-dir $(quoted "$state_dir") down" ;;
     systemd)
         para 'The node starts at boot. To stop it:'
-        indented "${sudo_prefix}systemctl disable --now latchet.service" ;;
+        indented "${sudo_prefix}systemctl disable --now latchet.service"
+        if [ "$applied_user_proxy" = true ]; then
+            para 'To restore your desktop proxy setting after stopping the system service:'
+            indented "$latchet_cmd local-proxy --restore-system-proxy"
+        fi ;;
     launchd)
         para 'The node starts at boot. To stop it:'
         indented "${sudo_prefix}launchctl bootout system/com.latchet.daemon" ;;

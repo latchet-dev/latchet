@@ -20,9 +20,10 @@ latchet local-proxy --json
 ```
 
 - `enabled: false`: the proxy is off. Run `latchet set local-proxy on`; it restarts
-  the node inside the daemon and keeps the setting. If `latchet set` says the start
-  command declares it, tell the user to add `--local-proxy` (or `LATCHET_LOCAL_PROXY=on`)
-  there and restart the service.
+  the node inside the daemon, keeps the setting, and sets the current user's
+  automatic proxy URL (PAC) when no other proxy is in use. If `latchet set` says
+  the start command declares it, tell the user to add `--local-proxy` (or
+  `LATCHET_LOCAL_PROXY=on`) there and restart the service.
   Do not go on until `enabled` is `true`.
 - `address`, `http_url`, `endpoints`: where the proxy, the script and the name
   lists are. Use these URLs, not the defaults, in everything you write.
@@ -46,11 +47,13 @@ the proxy serves contain only names and networks.
    `latchet local-proxy --env` and use its output as it is: in the current shell
    with `eval "$(latchet local-proxy --env)"`, or as a line in the shell's startup
    file once the user says yes. Do not retype the variables.
-3. **Nothing of the sort, and the user wants the browser to use it.** Either a
-   manual HTTP proxy at the `address`, or the system's automatic proxy URL set to
-   the script (`endpoints.pac`), one command per system on the docs page. Say
-   first which command you will run and which network service or setting it
-   changes, and wait for the user's yes.
+3. **Nothing of the sort, and the user wants the browser to use it.** On macOS,
+   Windows, GNOME and KDE, turning `local-proxy` on already sets the current
+   user's automatic proxy URL to `endpoints.pac` (`system_proxy_is_latchet: true`).
+   On another desktop or a browser with its own setting (such as Firefox), set
+   either a manual HTTP proxy at `address` or the automatic proxy URL to
+   `endpoints.pac`, using the command on the docs page. Say first which command
+   you will run and wait for the user's yes.
 4. **A browser extension is in use** (SwitchyOmega or similar): tell the user to add
    a PAC profile with the `endpoints.pac` address. You cannot do this for them.
 5. **The machine must send public traffic through a company proxy.** Send only the
@@ -106,10 +109,9 @@ means this machine cannot reach it, with or without the proxy. Run `latchet doct
 
 ## Rules
 
-- Ask before changing any file or setting outside the project. Say what you will
-  change first.
-- Latchet never changes the system's proxy setting, and neither do you without the
-  user's yes.
+- Ask before changing any file or setting outside the project (Latchet itself
+  only sets the current user's automatic proxy URL when no other proxy is active
+  and restores it on shutdown). Say what you will change first.
 - Do not make the local proxy listen on anything but a loopback address, and do
   not publish its port: it asks for no password.
 - Leave everything you did not add exactly as it was, and tell the user how to

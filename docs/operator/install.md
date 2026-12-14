@@ -47,10 +47,12 @@ needs root, so `--tun` always installs system-wide and cannot be combined with
 
 Pass `--local-proxy` to also turn on the local HTTP proxy (see
 [Userspace or TUN](#userspace-or-tun)). The service starts with it, and it
-combines with every other option, `--user` and `--ephemeral` included. When the
-install finishes, run `eval "$(latchet local-proxy --env)"` to point the
-current shell at it. A node installed without the option can turn it on later
-with `latchet set local-proxy on`.
+combines with every other option, `--user` and `--ephemeral` included. Latchet
+points the current user's system automatic proxy (PAC) at it so browsers open
+private DNS names directly; if another system proxy is already configured, Latchet
+leaves it unchanged and says so. Command line tools like `curl` and `git` can
+optionally use `eval "$(latchet local-proxy --env)"`. A node installed without
+the option can turn it on later with `latchet set local-proxy on`.
 
 Use `--name NAME` to set the node name, `--router` to let this node forward traffic for routes the policy allows,
 `--gateway` when serving public ingress on ports below 1024, or `--ephemeral`
@@ -108,7 +110,7 @@ from the declaration at every start instead; see
 
 A node gives the programs on its machine access to the network in one of three ways:
 
-- **HTTP proxy** (`--local-proxy`): no root and no change to system settings. Programs that use proxy settings, such as browsers, `curl` and `git`, reach private DNS names through `127.0.0.1:7378`; all other traffic goes out directly. See [Use private DNS names from a browser, curl and git](local-proxy.md).
+- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. Latchet sets the current user's automatic proxy URL (PAC) when no other proxy is in use, so browsers open private DNS names directly while all other traffic goes out directly; command line tools like `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](local-proxy.md).
 - **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
 - **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](node-networking.md#tun-dns-integration).
 
@@ -149,9 +151,11 @@ Pass `-User` to install under `%LOCALAPPDATA%\Latchet` without Administrator
 rights, or `-Ephemeral` for a temporary in-memory node. In CI, set
 `LATCHET_JOIN` and omit `-Key`.
 
-Pass `-LocalProxy` to also turn on the local HTTP proxy. Afterwards, run
-`latchet local-proxy --env | Invoke-Expression` to point the current PowerShell
-at it; the installer prints the exact command, with the state folder.
+Pass `-LocalProxy` to also turn on the local HTTP proxy. Latchet sets the
+current user's automatic proxy URL (PAC) when no other system proxy is active,
+so browsers open private DNS names directly without Administrator rights. To also
+point a PowerShell session at it for `curl` or `git`, run
+`latchet local-proxy --env | Invoke-Expression`.
 
 Pass `-Tun` to turn on TUN, so every program reaches other nodes by name, for
 example `ping NAME`. TUN needs Administrator rights, so `-Tun` installs for the
@@ -245,6 +249,7 @@ Stops the node, removes its service, and deletes the binary and local state.
 System install (omit `sudo` if already root):
 
 ```sh
+latchet local-proxy --restore-system-proxy 2>/dev/null || true
 sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     sudo systemctl disable --now latchet.service 2>/dev/null || true
@@ -294,6 +299,7 @@ System install (in an elevated PowerShell):
 ```powershell
 $exe = "$env:ProgramFiles\Latchet\latchet.exe"
 if (Test-Path $exe) {
+    & $exe local-proxy --restore-system-proxy 2>$null
     & $exe logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
 }
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
