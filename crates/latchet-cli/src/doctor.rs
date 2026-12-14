@@ -1970,7 +1970,7 @@ fn dns_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
         checks.push(Check::warn(
             "tun-dns-containers",
             String::from("Docker runs on this machine, and its containers cannot see the DNS answerer of this host."),
-            String::from("Start the daemon with --dns --dns-listen <bridge address>:53 and set \"dns\" in Docker's daemon.json to that address, or use the library API or a proxy inside the container."),
+            String::from("Start the daemon with --dns --dns-listen <bridge address>:53 and set \"dns\" in Docker's daemon.json to that address alone (it passes public names on to this host's name servers), or use the library API or a proxy inside the container."),
         ));
     }
     checks

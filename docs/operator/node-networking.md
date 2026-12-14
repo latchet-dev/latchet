@@ -265,7 +265,13 @@ same DNS answerer over UDP on a local interface such as a container bridge.
 Containers pointing at that address resolve private DNS names and reach the
 local addresses it returns through the host's TUN device. Point a container at
 that address, not at the `.255.53` address of the block: the block can change,
-and the address in `--dns-listen` does not. `latchet status --json`
+and the address in `--dns-listen` does not. Give a container only this address as
+its DNS server (for Docker, `{"dns": ["172.17.0.1"]}` in `daemon.json`). A name the
+network does not own is passed on to the name servers in the host's
+`/etc/resolv.conf` (never the address itself), so public names keep working, also in
+containers whose resolver asks only the first answer (musl). At most 64 such
+queries are in flight, each upstream gets 1.5 seconds, and only sources in private
+address ranges are served. `latchet status --json`
 shows the address in use as `tun.dns_listen`.
 
 ## Declarative node configuration

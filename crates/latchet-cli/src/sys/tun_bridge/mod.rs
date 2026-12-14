@@ -10,6 +10,7 @@
 //! without the system-stack mode runs the userspace stack for both.
 
 pub mod exit;
+mod forward;
 mod system;
 mod userspace;
 
@@ -380,9 +381,17 @@ impl SourceLimit {
 /// Answers the datagrams that arrive on an extra DNS address.
 ///
 /// The input is bounded by the answerer itself: a message larger than the
-/// classic DNS limit is dropped, and the answer is never larger than that limit.
-/// `limited` is set for an address other hosts can reach.
-async fn serve_dns(socket: tokio::net::UdpSocket, responder: Arc<Mutex<Responder>>, limited: bool) {
+/// classic DNS limit is dropped, and an answer of the answerer is never larger
+/// than that limit. `limited` is set for an address other hosts can reach.
+/// With a `forwarder`, a name the network does not own is answered by the
+/// system's name servers, within the limits of [forward::Forwarder].
+async fn serve_dns(
+    socket: tokio::net::UdpSocket,
+    responder: Arc<Mutex<Responder>>,
+    limited: bool,
+    forwarder: Option<Arc<forward::Forwarder>>,
+) {
+    let socket = Arc::new(socket);
     let mut buffer = vec![0u8; crate::sys::local_dns::RECEIVE_BUFFER];
     let mut limit = SourceLimit::default();
     loop {
@@ -395,8 +404,25 @@ async fn serve_dns(socket: tokio::net::UdpSocket, responder: Arc<Mutex<Responder
             continue;
         }
         let reply = latchet_tun::lock_responder(&responder).answer(&buffer[..length], now);
-        if let Some(reply) = reply {
-            let _ = socket.send_to(&reply, source).await;
+        let Some(reply) = reply else { continue };
+        match &forwarder {
+            Some(forwarder)
+                if forward::is_refused(&reply) && forward::is_private_source(source.ip()) =>
+            {
+                // A name the network does not own goes to the system's name
+                // servers; when none answers, the refusal still lets a
+                // client move on to its next server.
+                let forwarder = Arc::clone(forwarder);
+                let socket = Arc::clone(&socket);
+                let query = buffer[..length].to_vec();
+                tokio::spawn(async move {
+                    let answer = forwarder.forward(&query).await.unwrap_or(reply);
+                    let _ = socket.send_to(&answer, source).await;
+                });
+            }
+            _ => {
+                let _ = socket.send_to(&reply, source).await;
+            }
         }
     }
 }
@@ -435,10 +461,17 @@ async fn serve_dns_on(
         match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
             Ok(socket) => {
                 tracing::info!(%listen, "the DNS answerer is also served on this address");
+                // Only the containers' address forwards public names; the
+                // local proxy's own address has no use for it.
+                let forwarder = (settings.listen == Some(listen)).then(|| {
+                    let reserved = latchet_tun::lock_responder(responder).address();
+                    forward::Forwarder::new(crate::tun::RESOLV_PATH, vec![*listen.ip(), reserved])
+                });
                 listeners.push(tokio::spawn(serve_dns(
                     socket,
                     Arc::clone(responder),
                     !listen.ip().is_loopback(),
+                    forwarder,
                 )));
             }
             Err(error) => {
@@ -539,7 +572,7 @@ mod tests {
             let gone = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
             gone.send_to(&query, address).expect("send");
         }
-        let task = tokio::spawn(serve_dns(socket, responder, false));
+        let task = tokio::spawn(serve_dns(socket, responder, false, None));
         let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("bind");

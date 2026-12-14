@@ -1303,7 +1303,8 @@ or `curl`.
   proxy, or start with `--dns=resolv-conf`.
 - Docker containers cannot see the host's resolver. Start the daemon with
   `--dns --dns-listen 172.17.0.1:53` (the bridge address) and give Docker the
-  address in `/etc/docker/daemon.json`: `{"dns": ["172.17.0.1"]}`. For CoreDNS use
+  address as the only server in `/etc/docker/daemon.json`: `{"dns": ["172.17.0.1"]}`;
+  names that are not the network's go on to the host's own name servers. For CoreDNS use
   `forward api.example.com 172.17.0.1`. A program inside the container that uses
   the library or the proxy needs none of this.
 - Browsers that use their own DNS over HTTPS ("secure DNS") skip the system

@@ -465,7 +465,11 @@ containers of the host. Anything that can send a datagram to that address can as
 for the node names, their local addresses and the custom names of this node, and
 can open connections through the local addresses it gets as this node. The address
 is meant to be a bridge address that only the host's own containers reach; the
-option is off by default and refuses `0.0.0.0`.
+option is off by default and refuses `0.0.0.0`. The address also passes names the
+network does not own to the host's name servers, so it works as a DNS forwarder for
+its clients: only queries from private, loopback and link-local sources are
+forwarded, each source is limited to 200 queries per second, and at most 64 are in
+flight.
 
 With `--local-proxy`, the node also listens on one loopback address for HTTP and
 SOCKS5, with no password, and for DNS. Any program of the machine can use it, and

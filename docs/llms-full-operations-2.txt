@@ -577,7 +577,13 @@ same DNS answerer over UDP on a local interface such as a container bridge.
 Containers pointing at that address resolve private DNS names and reach the
 local addresses it returns through the host's TUN device. Point a container at
 that address, not at the `.255.53` address of the block: the block can change,
-and the address in `--dns-listen` does not. `latchet status --json`
+and the address in `--dns-listen` does not. Give a container only this address as
+its DNS server (for Docker, `{"dns": ["172.17.0.1"]}` in `daemon.json`). A name the
+network does not own is passed on to the name servers in the host's
+`/etc/resolv.conf` (never the address itself), so public names keep working, also in
+containers whose resolver asks only the first answer (musl). At most 64 such
+queries are in flight, each upstream gets 1.5 seconds, and only sources in private
+address ranges are served. `latchet status --json`
 shows the address in use as `tun.dns_listen`.
 
 ## Declarative node configuration
@@ -810,7 +816,8 @@ the same run. When something cannot be changed, use the proxy on purpose: see
 
 * **Docker.** Containers do not use the host's resolver rules. Start the daemon
   with `--dns --dns-listen <bridge address>:53` and give the containers that
-  address as their DNS server (see [tun-dns-containers](troubleshooting.md#tun-dns-containers)).
+  address as their only DNS server (see [tun-dns-containers](troubleshooting.md#tun-dns-containers));
+  public names are passed on to the host's own name servers.
   The address of the DNS answerer inside the block can change; the
   `--dns-listen` address does not. A Docker network that covers one of the four
   blocks makes Latchet take the next block, and your containers keep their
@@ -1917,9 +1924,16 @@ resolver connection the daemon made, so it cannot resolve the network's names:
 `getent hosts <name>` inside the container fails or returns the public answer.
 
 **What to do.** Start the daemon with `--dns --dns-listen <bridge address>:53` and set
-`"dns": ["<bridge address>"]` in Docker's `daemon.json`, then restart Docker. For
-CoreDNS write `forward <domain> <bridge address>`. A program in the container that
-uses the library or the local proxy needs none of this.
+`"dns": ["<bridge address>"]` in Docker's `daemon.json`, then restart Docker. List
+only that address: it answers the network's names itself and passes every other name
+to the name servers in the host's `/etc/resolv.conf`, so the containers keep
+resolving public names. For CoreDNS write `forward <domain> <bridge address>`. A
+program in the container that uses the library or the local proxy needs none of this.
+
+If public names fail in a container, check that `/etc/resolv.conf` on the host
+lists a name server other than the bridge address and the answerer's own address;
+with none, the address refuses them. Only containers and hosts in private address
+ranges are served.
 
 ### tun-names
 

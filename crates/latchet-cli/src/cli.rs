@@ -124,8 +124,9 @@ pub struct UpArgs {
     ///
     /// Needs --dns and the default system-stack mode. Point a container's
     /// DNS (for Docker, "dns" in daemon.json) at the address; it answers the
-    /// same names with the same rules. Use the bridge address of the
-    /// containers, for example 172.17.0.1:53.
+    /// same names with the same rules, and passes every other name on to the
+    /// host's name servers, so list only this address. Use the bridge address
+    /// of the containers, for example 172.17.0.1:53.
     #[arg(long, value_name = "ADDRESS:PORT")]
     pub dns_listen: Option<std::net::SocketAddrV4>,
     /// Serve a local proxy for browsers and proxy applications on this machine.
