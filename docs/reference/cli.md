@@ -35,8 +35,11 @@ latchet login --no-browser --json                   # one JSON line with the lin
 link in the browser when the session has one (never over SSH), waits until the
 person signs in, picks the network and confirms, and then starts the node exactly as
 `latchet up --join` does. It takes the options of `latchet up`, plus
-`--server URL` (`LATCHET_LOGIN_SERVER`, default `https://app.latchet.dev`) and
-`--no-browser`. Without `--name` the node gets the name chosen in the browser.
+`--server URL` (`LATCHET_LOGIN_SERVER`, default `https://app.latchet.dev`),
+`--no-browser` and `--network ID`. `--network` names the network the person
+copied the command from; the confirmation page selects it, and the person
+still confirms. A network the person cannot use is ignored and the page lets
+them choose. Without `--name` the node gets the name chosen in the browser.
 The join key it receives is used once and is never printed. With `--json` the
 first line has `"login":"pending"`, `verification_uri`,
 `verification_uri_complete`, `user_code` and `expires_in`; the second has

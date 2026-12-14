@@ -49,6 +49,14 @@ class Handler(BaseHTTPRequestHandler):
                 value = request.get(name)
                 if not isinstance(value, str) or not value or len(value) > limit:
                     return self.reply(400, error("invalid_request"))
+            # The installer passes --network through; the stand-in records it so the
+            # scenario can prove it arrived.
+            network = request.get("network")
+            if network is not None:
+                if not isinstance(network, str) or not network or len(network) > 64:
+                    return self.reply(400, error("invalid_request"))
+                with open("/tmp/login-mock.network", "w") as handle:
+                    handle.write(network)
             state["device_code"] = secrets.token_urlsafe(32)
             state["polls"] = 0
             base = f"http://{host}:{port}/device"

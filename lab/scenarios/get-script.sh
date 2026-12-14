@@ -368,12 +368,16 @@ step='debian-login-approved'
 # seconds and the service gave up. Let the window drain before this step registers again.
 sleep 60
 start_login_mock approve
+# The panel's install command carries --network; the sign-in request must carry it too.
+network_id=3f2b8c1e-9d4a-4c6e-8f10-2a7b5d9e0c11
+lab_compose exec -T systemd rm -f /tmp/login-mock.network
 result=0
-output=$(lab_compose exec -T systemd sh -c "$login_cmd" sh "$wan_base/real" http://127.0.0.1:7400 </dev/null 2>&1) || result=$?
+output=$(lab_compose exec -T systemd sh -c "$login_cmd" sh "$wan_base/real" http://127.0.0.1:7400 --network "$network_id" </dev/null 2>&1) || result=$?
 check_secret "$login_key" "$output"
 if [ "$result" -ne 0 ]; then login_diagnostics "$output"; exit 1; fi
 check_secret "$login_key" "$(lab_compose exec -T systemd ps ax -o args=)"
 check_secret "$login_key" "$(lab_compose exec -T systemd journalctl -u latchet --no-pager)"
+[ "$(lab_compose exec -T systemd cat /tmp/login-mock.network)" = "$network_id" ]
 grep -Fxq 'Your code: BCDF-GHJK' <<<"$output"
 grep -Fxq 'Waiting for you to confirm in the browser...' <<<"$output"
 check_block "$output" 'Open this link to sign in:' 'http://127.0.0.1:7400/device?code=BCDF-GHJK'

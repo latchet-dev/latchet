@@ -394,11 +394,30 @@ fn clip(text: &str, limit: usize) -> String {
         .collect()
 }
 
+/// Longest network ID the sign-in server accepts as a hint.
+const NETWORK_HINT_MAX: usize = 64;
+
+/// Checks the text given to `--network`: an ID is letters, digits, dashes and underscores,
+/// so nothing odd reaches the request.
+pub fn parse_network_hint(raw: &str) -> Result<String, String> {
+    if !raw.is_empty()
+        && raw.len() <= NETWORK_HINT_MAX
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        Ok(raw.to_owned())
+    } else {
+        Err("a network ID has letters, digits and dashes only, up to 64 characters; copy it from the panel".to_owned())
+    }
+}
+
 /// The request body of the authorize call.
 ///
-/// `kind` is sent only when the installer was told one; the account infers the
-/// kind of a node that does not say.
-pub fn authorize_body(kind: Option<&str>) -> String {
+/// `kind` and `network` are sent only when the installer was told them; the
+/// account infers the kind of a node that does not say, and the person picks
+/// the network when none is hinted.
+pub fn authorize_body(kind: Option<&str>, network: Option<&str>) -> String {
     let hostname = clip(&latchet_core::control::hostname(), 100);
     let mut body = json!({
         "hostname": if hostname.is_empty() { "unknown".to_owned() } else { hostname },
@@ -409,12 +428,19 @@ pub fn authorize_body(kind: Option<&str>) -> String {
     if let Some(kind) = kind {
         body["kind"] = json!(kind);
     }
+    if let Some(network) = network {
+        body["network"] = json!(network);
+    }
     body.to_string()
 }
 
-async fn authorize(server: &Server, kind: Option<&str>) -> Result<Authorization, ErrorObject> {
+async fn authorize(
+    server: &Server,
+    kind: Option<&str>,
+    network: Option<&str>,
+) -> Result<Authorization, ErrorObject> {
     let response = server
-        .post_json(AUTHORIZE_PATH, &authorize_body(kind))
+        .post_json(AUTHORIZE_PATH, &authorize_body(kind, network))
         .await
         .map_err(|error| connect_error(server, &error))?;
     match response.status {
@@ -481,6 +507,8 @@ pub struct LoginOptions<'a> {
     pub env_file: Option<PathBuf>,
     /// The kind of node the installer says this is.
     pub kind: Option<&'a str>,
+    /// The network the installer came from, offered to the person as the default choice.
+    pub network: Option<&'a str>,
 }
 
 /// What `latchet login` does after the options are known.
@@ -496,6 +524,7 @@ pub async fn login_command(
         no_browser,
         env_file,
         kind,
+        network,
     } = options;
     if join.is_some() || args.join_file.is_some() {
         return Err(ErrorObject::new(
@@ -516,7 +545,7 @@ pub async fn login_command(
     })?;
     refuse_if_already_a_node(&state_dir, args.ephemeral).await?;
 
-    let authorization = authorize(&server, kind).await?;
+    let authorization = authorize(&server, kind, network).await?;
     if json_output {
         println!("{}", pending_json(&authorization));
     } else {
@@ -908,7 +937,7 @@ mod tests {
 
     #[test]
     fn the_authorize_body_fits_the_server_limits() {
-        let body: Value = serde_json::from_str(&authorize_body(None)).expect("json");
+        let body: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
         for (name, limit) in [("hostname", 100), ("os", 32), ("arch", 32), ("version", 64)] {
             let text = body[name].as_str().expect(name);
             assert!(!text.is_empty() && text.len() <= limit, "{name}");
@@ -917,10 +946,29 @@ mod tests {
 
     #[test]
     fn the_authorize_body_carries_a_kind_only_when_given() {
-        let plain: Value = serde_json::from_str(&authorize_body(None)).expect("json");
+        let plain: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
         assert!(plain.get("kind").is_none());
-        let server: Value = serde_json::from_str(&authorize_body(Some("server"))).expect("json");
+        let server: Value =
+            serde_json::from_str(&authorize_body(Some("server"), None)).expect("json");
         assert_eq!(server["kind"], "server");
+    }
+
+    #[test]
+    fn the_authorize_body_carries_a_network_only_when_given() {
+        let plain: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
+        assert!(plain.get("network").is_none());
+        let hinted: Value =
+            serde_json::from_str(&authorize_body(None, Some("0b6f-AB_9"))).expect("json");
+        assert_eq!(hinted["network"], "0b6f-AB_9");
+    }
+
+    #[test]
+    fn a_network_hint_must_be_a_plain_id() {
+        assert!(parse_network_hint("3f2b8c1e-9d4a-4c6e-8f10-2a7b5d9e0c11").is_ok());
+        assert!(parse_network_hint("").is_err());
+        assert!(parse_network_hint("a b").is_err());
+        assert!(parse_network_hint("a;b").is_err());
+        assert!(parse_network_hint(&"a".repeat(65)).is_err());
     }
 
     #[test]
