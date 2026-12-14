@@ -178,149 +178,149 @@
   "size_impact": {
     "android": {
       "arm64-v8a": {
-        "aar_bytes": 4313466,
-        "apk_with_bytes": 4127959,
+        "aar_bytes": 4651390,
+        "apk_with_bytes": 4429151,
         "apk_without_bytes": 61770,
-        "dex_increment_compressed_bytes": 16568,
-        "dex_increment_uncompressed_bytes": 35232,
-        "increment_bytes": 4066189,
-        "native_so_apk_bytes": 4043936,
-        "native_so_uncompressed_bytes": 4043936
+        "dex_increment_compressed_bytes": 16559,
+        "dex_increment_uncompressed_bytes": 35212,
+        "increment_bytes": 4367381,
+        "native_so_apk_bytes": 4345128,
+        "native_so_uncompressed_bytes": 4345128
       },
       "x86_64": {
-        "aar_bytes": 4313466,
-        "apk_with_bytes": 4644868,
+        "aar_bytes": 4651390,
+        "apk_with_bytes": 5004420,
         "apk_without_bytes": 61770,
-        "dex_increment_compressed_bytes": 16568,
-        "dex_increment_uncompressed_bytes": 35232,
-        "increment_bytes": 4583098,
-        "native_so_apk_bytes": 4560848,
-        "native_so_uncompressed_bytes": 4560848
+        "dex_increment_compressed_bytes": 16559,
+        "dex_increment_uncompressed_bytes": 35212,
+        "increment_bytes": 4942650,
+        "native_so_apk_bytes": 4920400,
+        "native_so_uncompressed_bytes": 4920400
       }
     },
-    "commit": "48aa4b88",
+    "commit": "c3304cbb",
     "go": {
       "darwin-arm64": {
-        "archive_bytes": 12573952,
-        "increment_bytes": 7770576,
-        "stripped_increment_bytes": 5137456,
-        "stripped_with_bytes": 6983106,
-        "stripped_without_bytes": 1845650,
-        "with_bytes": 10491586,
-        "without_bytes": 2721010
+        "archive_bytes": 12279128,
+        "increment_bytes": 8452480,
+        "stripped_increment_bytes": 5860288,
+        "stripped_with_bytes": 7810338,
+        "stripped_without_bytes": 1950050,
+        "with_bytes": 11351074,
+        "without_bytes": 2898594
       },
       "linux-amd64": {
-        "archive_bytes": 10939452,
-        "increment_bytes": 6906611,
-        "stripped_increment_bytes": 6252268,
-        "stripped_with_bytes": 8185872,
+        "archive_bytes": 11577988,
+        "increment_bytes": 7254699,
+        "stripped_increment_bytes": 6600428,
+        "stripped_with_bytes": 8534032,
         "stripped_without_bytes": 1933604,
-        "with_bytes": 9798224,
+        "with_bytes": 10146312,
         "without_bytes": 2891613
       }
     },
     "node": {
       "darwin-arm64": {
         "addon_name": "latchet-node.darwin-arm64.node",
-        "native_addon_bytes": 4413456,
-        "package_tgz_bytes": 2144224,
+        "native_addon_bytes": 4783680,
+        "package_tgz_bytes": 2402844,
         "platform_tag": "darwin-arm64",
-        "unpacked_bytes": 4467866
+        "unpacked_bytes": 4837910
       },
       "linux-x64-gnu": {
         "addon_name": "latchet-node.linux-x64-gnu.node",
-        "native_addon_bytes": 5195864,
-        "package_tgz_bytes": 2458695,
+        "native_addon_bytes": 5548120,
+        "package_tgz_bytes": 2632756,
         "platform_tag": "linux-x64-gnu",
-        "unpacked_bytes": 5250274
+        "unpacked_bytes": 5602350
       }
     },
     "packages": {
-      "go_targz_bytes": 740072,
-      "rust_targz_bytes": 582872,
-      "swift_src_targz_bytes": 31072
+      "go_targz_bytes": 1098656,
+      "rust_targz_bytes": 915089,
+      "swift_src_targz_bytes": 30735
     },
     "python": {
       "manylinux_2_34_x86_64": {
         "native_entries": [
           "latchet/_latchet.abi3.so"
         ],
-        "native_lib_bytes": 5274944,
+        "native_lib_bytes": 5631440,
         "platform_tag": "manylinux_2_34_x86_64",
-        "unpacked_bytes": 5429392,
-        "wheel_bytes": 2466226,
-        "wheel_name": "latchet-0.1.0-cp39-abi3-manylinux_2_34_x86_64.whl"
+        "unpacked_bytes": 5788161,
+        "wheel_bytes": 2644862,
+        "wheel_name": "latchet-0.2.0-cp39-abi3-manylinux_2_34_x86_64.whl"
       }
     },
     "rust": {
       "aarch64-apple-darwin": {
-        "default_increment_bytes": 5773168,
-        "default_with_bytes": 6396000,
-        "default_without_bytes": 622832,
-        "increment_bytes": 3131640,
-        "with_bytes": 3568664,
-        "without_bytes": 437024
+        "default_increment_bytes": 6401072,
+        "default_with_bytes": 7050880,
+        "default_without_bytes": 649808,
+        "increment_bytes": 3496296,
+        "with_bytes": 3933448,
+        "without_bytes": 437152
       },
       "aarch64-pc-windows-msvc": {
-        "default_increment_bytes": 6024704,
-        "default_with_bytes": 6576128,
+        "default_increment_bytes": 6607872,
+        "default_with_bytes": 7159296,
         "default_without_bytes": 551424,
-        "increment_bytes": 3812352,
-        "with_bytes": 4230656,
+        "increment_bytes": 4141568,
+        "with_bytes": 4559872,
         "without_bytes": 418304
       },
       "aarch64-unknown-linux-gnu": {
-        "default_increment_bytes": 6049248,
-        "default_with_bytes": 6676608,
+        "default_increment_bytes": 6549104,
+        "default_with_bytes": 7176464,
         "default_without_bytes": 627360,
-        "increment_bytes": 3297304,
-        "with_bytes": 3752632,
+        "increment_bytes": 3579928,
+        "with_bytes": 4035256,
         "without_bytes": 455328
       },
       "x86_64-pc-windows-msvc": {
-        "default_increment_bytes": 7298048,
-        "default_with_bytes": 7899136,
+        "default_increment_bytes": 7981568,
+        "default_with_bytes": 8582656,
         "default_without_bytes": 601088,
-        "increment_bytes": 4375040,
-        "with_bytes": 4823040,
+        "increment_bytes": 4777472,
+        "with_bytes": 5225472,
         "without_bytes": 448000
       },
       "x86_64-unknown-linux-gnu": {
-        "default_increment_bytes": 6741432,
-        "default_with_bytes": 7409872,
+        "default_increment_bytes": 7306824,
+        "default_with_bytes": 7975264,
         "default_without_bytes": 668440,
-        "increment_bytes": 3743800,
-        "with_bytes": 4240208,
+        "increment_bytes": 4083768,
+        "with_bytes": 4580176,
         "without_bytes": 496408
       }
     },
     "swift": {
       "ios-arm64": {
-        "archive_bytes": 6605632,
-        "increment_bytes": 3522024,
-        "with_bytes": 3554944,
+        "archive_bytes": 6897616,
+        "increment_bytes": 3883112,
+        "with_bytes": 3916032,
         "without_bytes": 32920
       },
       "ios-arm64-simulator": {
-        "archive_bytes": 6561832
+        "archive_bytes": 6857024
       },
       "linux-x86_64": {
-        "archive_bytes": 12412916,
-        "increment_bytes": 4846568,
-        "with_bytes": 4854424,
+        "archive_bytes": 13051452,
+        "increment_bytes": 5202920,
+        "with_bytes": 5210776,
         "without_bytes": 7856
       },
       "macos-arm64": {
-        "archive_bytes": 6576792,
-        "increment_bytes": 4038384,
-        "with_bytes": 4089656,
+        "archive_bytes": 6847936,
+        "increment_bytes": 4401872,
+        "with_bytes": 4453144,
         "without_bytes": 51272
       },
       "x86_64-ios-simulator": {
-        "archive_bytes": 6794832
+        "archive_bytes": 7159680
       }
     },
-    "version": "0.1.0"
+    "version": "0.2.0"
   },
   "sizes": {
     "10": {

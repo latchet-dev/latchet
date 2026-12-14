@@ -9,7 +9,7 @@ offline or mirrored environments (see [Offline and mirrored installs](#offline-a
 ## Python
 
 <!-- sdk-footprint:python -->
-Measured footprint on Linux x86_64 (`v0.1.0`): **5.0 MiB** native extension (**2.4 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **5.4 MiB** native extension (**2.5 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:python -->
 
 ```sh
@@ -23,7 +23,7 @@ build from the source package.
 ## Node.js
 
 <!-- sdk-footprint:node -->
-Measured footprint on Linux x64 (`v0.1.0`): **5.0 MiB** native `.node` addon (**2.3 MiB** `.tgz` tarball; 4.2 MiB addon on macOS arm64) and **16.9 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Linux x64 (`v0.2.0` sizes, `v0.1.0` memory): **5.3 MiB** native `.node` addon (**2.5 MiB** `.tgz` tarball; 4.6 MiB addon on macOS arm64) and **16.9 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:node -->
 
 ```sh
@@ -38,9 +38,9 @@ package. Other platforms build from source.
 ## Rust
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.1.0`): **6.4 MiB** binary size increment by default (**3.6 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 
-Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.6 MiB**:
+Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.9 MiB**:
 
 ```toml
 [profile.release]
@@ -70,7 +70,7 @@ cargo add latchet
 ## Go
 
 <!-- sdk-footprint:go -->
-Measured footprint on Linux amd64 (`v0.1.0`): **6.6 MiB** binary increment by default (**6.0 MiB** with `go build -ldflags="-s -w"`; 7.4 MiB / 4.9 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.1.0` memory): **6.9 MiB** binary increment by default (**6.3 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:go -->
 
 ```sh
@@ -93,7 +93,7 @@ to `go.mod`.
 ## Kotlin
 
 <!-- sdk-footprint:kotlin -->
-Measured footprint on Android arm64-v8a (`v0.1.0`): **3.9 MiB** APK increment (code and resource shrinking enabled; **4.1 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (13.6 MiB `VmRSS` on Linux JVM; [size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (13.6 MiB `VmRSS` on Linux JVM; [size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:kotlin -->
 
 Build the Android AAR or the JVM JAR from source with `bindings/kotlin/build.sh` (see
@@ -111,7 +111,7 @@ dependencies {
 ## Swift
 
 <!-- sdk-footprint:swift -->
-Measured footprint (`v0.1.0`): **3.4 MiB** static app increment on `ios-arm64` (3.9 MiB on `macos-arm64`, 4.6 MiB on Linux x86_64) and **1.2 MiB** idle `phys_footprint` increment in iOS simulator (6.9 MiB `VmRSS` on Linux; [size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint (`v0.2.0` sizes, `v0.1.0` memory): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 5.0 MiB on Linux x86_64) and **1.2 MiB** idle `phys_footprint` increment in iOS simulator (6.9 MiB `VmRSS` on Linux; [size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:swift -->
 
 The Swift source archive from the download site holds `Package.swift` and the Swift sources. The native

@@ -5,7 +5,7 @@ Module: `latchet.dev/latchet` (Apache-2.0), Go 1.21 or newer, cgo enabled.
 Install per [Installing an SDK](install-sdk.md): from 0.2.0, `go get latchet.dev/latchet@v0.2.0` is enough.
 
 <!-- sdk-footprint:go -->
-Measured footprint on Linux amd64 (`v0.1.0`): **6.6 MiB** binary increment by default (**6.0 MiB** with `go build -ldflags="-s -w"`; 7.4 MiB / 4.9 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.1.0` memory): **6.9 MiB** binary increment by default (**6.3 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
 <!-- /sdk-footprint:go -->
 
 ## Join

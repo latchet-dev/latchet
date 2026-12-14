@@ -4,9 +4,9 @@
 Crate: `latchet` (Apache-2.0). Install per [Installing an SDK](install-sdk.md).
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.1.0`): **6.4 MiB** binary size increment by default (**3.6 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
 
-Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.6 MiB**:
+Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.9 MiB**:
 
 ```toml
 [profile.release]

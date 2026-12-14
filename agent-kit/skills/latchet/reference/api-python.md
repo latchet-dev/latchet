@@ -5,7 +5,7 @@ Package: `latchet` (Apache-2.0), Python 3.9 or newer.
 Install per [Installing an SDK](install-sdk.md).
 
 <!-- sdk-footprint:python -->
-Measured footprint on Linux x86_64 (`v0.1.0`): **5.0 MiB** native extension (**2.4 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **5.4 MiB** native extension (**2.5 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:python -->
 
 The API is asyncio first; `latchet.sync` has the blocking equivalents for code

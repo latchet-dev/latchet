@@ -704,13 +704,32 @@ def index_entries(ref_texts=None):
     return entries
 
 
+def measured_versions(data):
+    """The release the sizes were measured on and the one the memory was measured on.
+
+    The two are measured separately, so after a release that only refreshed the
+    sizes the pages have to name both versions instead of one.
+    """
+    tokens = data["version"].split()
+    memory = tokens[1] if len(tokens) >= 2 and tokens[0] == "latchet" else tokens[-1]
+    sizes = (data.get("size_impact") or {}).get("version") or memory
+    return sizes, memory
+
+
+def measured_tag(data):
+    """`vX` when sizes and memory share a release, otherwise both, labelled."""
+    sizes, memory = measured_versions(data)
+    if sizes == memory:
+        return f"`v{sizes}`"
+    return f"`v{sizes}` sizes, `v{memory}` memory"
+
+
 def build_llms_txt(full_files, data, ref_texts=None):
     si = data["size_impact"]
     smallest = min(data["sizes"], key=int)
     rows = data["sizes"][smallest]
     mobile = data["mobile"]
-    tokens = data["version"].split()
-    version = tokens[1] if len(tokens) >= 2 and tokens[0] == "latchet" else tokens[-1]
+    sizes_version, memory_version = measured_versions(data)
     rust_mem = mebibytes(rows["rust"]["idle"] - rows["rust"].get("control_idle", 0))
     py_mem = mebibytes(rows["python"]["idle"] - rows["python"].get("control_idle", 0))
     node_mem = mebibytes(rows["node"]["idle"] - rows["node"].get("control_idle", 0))
@@ -719,7 +738,9 @@ def build_llms_txt(full_files, data, ref_texts=None):
     and_arm_mem = mebibytes(mobile["android-arm64-v8a"]["idle"]["pss"] - mobile["android-arm64-v8a"]["harness"]["pss"])
     ios_mem = mebibytes(mobile["ios-simulator"]["idle"]["footprint"] - mobile["ios-simulator"]["harness"]["footprint"])
     footprint_line = (
-        "\nMeasured SDK footprint on `v" + version + "` (minimal host integration delta): "
+        "\nMeasured SDK footprint on `v" + sizes_version + "` (" +
+        ("" if sizes_version == memory_version else "memory on `v" + memory_version + "`; ") +
+        "minimal host integration delta): "
         "Rust adds " + mib_size(si["rust"]["x86_64-unknown-linux-gnu"]["default_increment_bytes"]) + " MiB binary by default (" + mib_size(si["rust"]["x86_64-unknown-linux-gnu"]["increment_bytes"]) + " MiB with the `Cargo.toml` settings in `reference/api-rust.md`) / " + rust_mem + " MiB idle `VmRSS` on Linux x86_64; "
         "Go adds " + mib_size(si["go"]["linux-amd64"]["increment_bytes"]) + " MiB by default (" + mib_size(si["go"]["linux-amd64"]["stripped_increment_bytes"]) + " MiB with `-ldflags=\"-s -w\"`) / " + go_mem + " MiB idle on Linux; "
         "Python ships a " + mib_size(si["python"]["manylinux_2_34_x86_64"]["native_lib_bytes"]) + " MiB native extension (" + mib_size(si["python"]["manylinux_2_34_x86_64"]["wheel_bytes"]) + " MiB wheel) / " + py_mem + " MiB idle; "
@@ -994,15 +1015,14 @@ def sdk_footprint_line(lang, data):
     smallest = min(data["sizes"], key=int)
     rows = data["sizes"][smallest]
     mobile = data["mobile"]
-    tokens = data["version"].split()
-    version = tokens[1] if len(tokens) >= 2 and tokens[0] == "latchet" else tokens[-1]
+    tag = measured_tag(data)
     link = "[size and memory table](<DOCS_URL>/resource-usage.md)"
 
     if lang == "rust":
         r = si["rust"]["x86_64-unknown-linux-gnu"]
         mem = mebibytes(rows["rust"]["idle"] - rows["rust"].get("control_idle", 0))
         return (
-            f"Measured footprint on Linux x86_64 (`v{version}`): "
+            f"Measured footprint on Linux x86_64 ({tag}): "
             f"**{mib_size(r['default_increment_bytes'])} MiB** binary size increment by default "
             f"(**{mib_size(r['increment_bytes'])} MiB** after adding the settings below to `Cargo.toml`) "
             f"and **{mem} MiB** idle memory increment ({link}).\n\n"
@@ -1029,7 +1049,7 @@ def sdk_footprint_line(lang, data):
         py = si["python"]["manylinux_2_34_x86_64"]
         mem = mebibytes(rows["python"]["idle"] - rows["python"].get("control_idle", 0))
         return (
-            f"Measured footprint on Linux x86_64 (`v{version}`): "
+            f"Measured footprint on Linux x86_64 ({tag}): "
             f"**{mib_size(py['native_lib_bytes'])} MiB** native extension "
             f"(**{mib_size(py['wheel_bytes'])} MiB** `.whl` archive) "
             f"and **{mem} MiB** idle memory increment ({link})."
@@ -1039,7 +1059,7 @@ def sdk_footprint_line(lang, data):
         nm = si["node"]["darwin-arm64"]
         mem = mebibytes(rows["node"]["idle"] - rows["node"].get("control_idle", 0))
         return (
-            f"Measured footprint on Linux x64 (`v{version}`): "
+            f"Measured footprint on Linux x64 ({tag}): "
             f"**{mib_size(nx['native_addon_bytes'])} MiB** native `.node` addon "
             f"(**{mib_size(nx['package_tgz_bytes'])} MiB** `.tgz` tarball; "
             f"{mib_size(nm['native_addon_bytes'])} MiB addon on macOS arm64) "
@@ -1050,7 +1070,7 @@ def sdk_footprint_line(lang, data):
         gm = si["go"]["darwin-arm64"]
         mem = mebibytes(rows["go"]["idle"] - rows["go"].get("control_idle", 0))
         return (
-            f"Measured footprint on Linux amd64 (`v{version}`): "
+            f"Measured footprint on Linux amd64 ({tag}): "
             f"**{mib_size(gl['increment_bytes'])} MiB** binary increment by default "
             f"(**{mib_size(gl['stripped_increment_bytes'])} MiB** with `go build -ldflags=\"-s -w\"`; "
             f"{mib_size(gm['increment_bytes'])} MiB / {mib_size(gm['stripped_increment_bytes'])} MiB stripped on macOS arm64) "
@@ -1061,7 +1081,7 @@ def sdk_footprint_line(lang, data):
         arm_pss = mebibytes(mobile["android-arm64-v8a"]["idle"]["pss"] - mobile["android-arm64-v8a"]["harness"]["pss"])
         jvm_mem = mebibytes(rows["kotlin"]["idle"] - rows["kotlin"].get("control_idle", 0))
         return (
-            f"Measured footprint on Android arm64-v8a (`v{version}`): "
+            f"Measured footprint on Android arm64-v8a ({tag}): "
             f"**{mib_size(arm['increment_bytes'])} MiB** APK increment "
             f"(code and resource shrinking enabled; **{mib_size(arm['aar_bytes'])} MiB** multi-ABI AAR) "
             f"and **{arm_pss} MiB** idle PSS increment ({jvm_mem} MiB `VmRSS` on Linux JVM; {link})."
@@ -1073,7 +1093,7 @@ def sdk_footprint_line(lang, data):
         ios_mem = mebibytes(mobile["ios-simulator"]["idle"]["footprint"] - mobile["ios-simulator"]["harness"]["footprint"])
         lin_mem = mebibytes(rows["swift"]["idle"] - rows["swift"].get("control_idle", 0))
         return (
-            f"Measured footprint (`v{version}`): "
+            f"Measured footprint ({tag}): "
             f"**{mib_size(sw_ios['increment_bytes'])} MiB** static app increment on `ios-arm64` "
             f"({mib_size(sw_mac['increment_bytes'])} MiB on `macos-arm64`, {mib_size(sw_lin['increment_bytes'])} MiB on Linux x86_64) "
             f"and **{ios_mem} MiB** idle `phys_footprint` increment in iOS simulator ({lin_mem} MiB `VmRSS` on Linux; {link})."
@@ -1104,8 +1124,6 @@ def how_much_section(data):
     """Per-language, per-platform SDK size and memory increment table."""
     si = data["size_impact"]
     platform = data["platform"]
-    tokens = data["version"].split()
-    version = tokens[1] if len(tokens) >= 2 and tokens[0] == "latchet" else tokens[-1]
     smallest = min(data["sizes"], key=int)
     rows = data["sizes"][smallest]
     mobile = data["mobile"]
@@ -1184,12 +1202,15 @@ def how_much_section(data):
 
 def resource_page(data):
     """The memory page, generated from the measurements."""
-    tokens = data["version"].split()
-    version = tokens[1] if len(tokens) >= 2 and tokens[0] == "latchet" else tokens[-1]
+    sizes_version, memory_version = measured_versions(data)
+    measured = ("Measured on v" + sizes_version + " by adding each SDK to a minimal app. "
+                if sizes_version == memory_version else
+                "Measured by adding each SDK to a minimal app: sizes on v" + sizes_version +
+                ", memory on v" + memory_version + ". ")
     parts = [
         "<!-- Generated from measurements. Do not edit. -->\n",
         "# SDK size and memory\n\n",
-        "Measured on v" + version + " by adding each SDK to a minimal app. "
+        measured +
         "Each row lists the build settings; the first figure is what you get by default.\n\n",
         how_much_section(data),
     ]
