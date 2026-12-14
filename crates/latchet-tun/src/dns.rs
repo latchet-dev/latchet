@@ -243,11 +243,18 @@ enum Answer<'a> {
 fn encode(query: &Query, rcode: u8, answer: Answer<'_>) -> Option<Vec<u8>> {
     let mut message = Vec::with_capacity(HEADER_LEN + query.name.len() + 2 + 4 + 28);
     message.extend_from_slice(&query.id.to_be_bytes());
-    // Responsive, authoritative, recursion available; the recursion-desired bit
-    // is echoed as the resolver sent it.
+    // Responsive and authoritative; the recursion-desired bit is echoed as the
+    // resolver sent it. A resolver that asked for recursion also gets the
+    // recursion-available bit on a real answer: without it nslookup reports
+    // "recursion not available" and goes on to the next server, which then
+    // answers NXDOMAIN for a name only this answerer knows. A refusal does
+    // not claim it, since nothing is resolved for the name.
     let mut flags = 0x8400u16;
     if query.rd {
         flags |= 0x0100;
+        if rcode != RCODE_REFUSED {
+            flags |= 0x0080;
+        }
     }
     flags |= u16::from(rcode & 0x0f);
     message.extend_from_slice(&flags.to_be_bytes());
@@ -1172,6 +1179,34 @@ mod tests {
         assert!(reply
             .windows(4)
             .any(|window| window == TTL_SECS.to_be_bytes().as_slice()));
+    }
+
+    /// A resolver that asked for recursion sees the recursion-available bit on
+    /// an answer, as it does from a local stub, or nslookup gives up on this
+    /// server. A refusal and a query without the bit keep their flags.
+    #[test]
+    fn an_answer_to_a_recursive_query_says_recursion_is_available() {
+        let responder = responder();
+        let ra = |reply: &[u8]| reply[3] & 0x80 != 0;
+        let found = responder
+            .answer(&query(1, "node.latchet.internal", TYPE_A), 0)
+            .expect("answer");
+        assert!(ra(&found), "a found name");
+        let empty = responder
+            .answer(&query(1, "node.latchet.internal", 15), 0)
+            .expect("answer");
+        assert!(ra(&empty), "an empty answer");
+        let refused = responder
+            .answer(&query(1, "example.com", TYPE_A), 0)
+            .expect("answer");
+        assert_eq!(rcode(&refused), RCODE_REFUSED);
+        assert!(!ra(&refused), "a refusal does not claim recursion");
+        let mut plain = query(1, "node.latchet.internal", TYPE_A);
+        plain[2] &= !0x01;
+        let reply = responder.answer(&plain, 0).expect("answer");
+        assert!(!ra(&reply), "recursion was not asked for");
+        assert_eq!(reply[2] & 0x01, 0);
+        assert_ne!(reply[2] & 0x04, 0, "still authoritative");
     }
 
     /// Without a TUN device every private name gets the one placeholder
