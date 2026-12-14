@@ -294,7 +294,10 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
-        let output = crate::sys::tool::command(program).args(args).output()?;
+        let output = crate::sys::tool::command(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .output()?;
         Ok(CommandOutput {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -321,6 +324,9 @@ impl CommandRunner for SystemRunner {
         use std::io::Write as _;
         let mut child = crate::sys::tool::command(program)
             .args(args)
+            // Output is read by text, so it must not be translated; the
+            // caller's own variables come after and win.
+            .env("LC_ALL", "C")
             .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -423,10 +429,37 @@ fn change_rule_record(path: &Path, cidr: &str, add: bool) -> io::Result<()> {
 /// Removes the bypass rules a killed run of this node left, whatever the
 /// block of this run is, and nothing else: only the destinations the state
 /// directory's record names, one rule each, at the one priority this program
-/// uses. A rule that cannot be removed for lack of permission stays on the
-/// list for a start that has it.
+/// uses.
+///
+/// A destination that the main routing table still has a route for is in use
+/// by a device that is up (another node on this host that took the block after
+/// the killed run), so its rule is not deleted; only the record is dropped. A
+/// record is also kept when the answer is unclear: a rule that cannot be
+/// removed for lack of permission or any other reason except "no such rule"
+/// stays on the list for a start that can.
 pub fn remove_recorded_rules(state_dir: &Path, runner: &dyn CommandRunner) {
     remove_recorded_rules_with(crate::sys::tun::ROUTE_TOOL, state_dir, runner);
+}
+
+/// What the main table says about a destination.
+enum RouteHeld {
+    Yes,
+    No,
+    Unknown,
+}
+
+fn route_held(cidr: &str, runner: &dyn CommandRunner) -> RouteHeld {
+    let mut args = Vec::with_capacity(5);
+    if cidr.contains(':') {
+        args.push(String::from("-6"));
+    }
+    args.extend(["route", "show", "exact"].map(String::from));
+    args.push(cidr.to_owned());
+    match runner.run("ip", &args) {
+        Ok(output) if output.success && output.stdout.trim().is_empty() => RouteHeld::No,
+        Ok(output) if output.success => RouteHeld::Yes,
+        _ => RouteHeld::Unknown,
+    }
 }
 
 fn remove_recorded_rules_with(tool: RouteTool, state_dir: &Path, runner: &dyn CommandRunner) {
@@ -439,14 +472,26 @@ fn remove_recorded_rules_with(tool: RouteTool, state_dir: &Path, runner: &dyn Co
     let mut kept = Vec::new();
     if tool == RouteTool::Ip {
         for cidr in entries {
+            match route_held(&cidr, runner) {
+                RouteHeld::Yes => {
+                    info!(destination = %cidr, "a route holds the destination, so its routing rule is left alone");
+                    continue;
+                }
+                RouteHeld::Unknown => {
+                    kept.push(cidr);
+                    continue;
+                }
+                RouteHeld::No => {}
+            }
             let (program, args) = rule_command_for(&cidr, false);
             match runner.run(&program, &args) {
                 Ok(output) if output.success => {
                     info!(destination = %cidr, "removed the routing rule an earlier run left behind");
                 }
-                Ok(output) if output.stderr.contains("not permitted") => kept.push(cidr),
-                Err(_) => kept.push(cidr),
-                Ok(_) => {}
+                // The tool runs with LC_ALL=C, so this is the kernel's own
+                // text for "there is no such rule".
+                Ok(output) if output.stderr.contains("No such file or directory") => {}
+                _ => kept.push(cidr),
             }
         }
     }
@@ -681,7 +726,10 @@ impl RoutePlan {
             None => None,
         };
         let (program, args) = self.command_for(tool, true);
-        run_checked(runner, &program, &args)?;
+        if let Err(error) = run_checked(runner, &program, &args) {
+            self.undo_rule(tool, runner, rule_error.is_none());
+            return Err(error);
+        }
         if let Some(error) = rule_error {
             // Without the rule the route still works on a host that has no
             // competing table, so only a shadowed route is a failure: traffic
@@ -689,6 +737,7 @@ impl RoutePlan {
             if !self.is_selected(runner) {
                 let (program, args) = self.command_for(tool, false);
                 let _ = run_checked(runner, &program, &args);
+                self.undo_rule(tool, runner, false);
                 // AddrInUse marks a destination another table holds, so the
                 // caller can try another block instead of giving up.
                 return Err(io::Error::new(io::ErrorKind::AddrInUse, format!(
@@ -699,6 +748,22 @@ impl RoutePlan {
             warn!(route = %self.cidr(), %error, "the rule that keeps the route first could not be added");
         }
         Ok(())
+    }
+
+    /// Takes back what a failed `add_with` did to the rule: the note in the
+    /// state directory always, the rule itself only when this call added it
+    /// (`added`), since deleting one this call did not add could take another
+    /// node's.
+    fn undo_rule(&self, tool: RouteTool, runner: &dyn CommandRunner, added: bool) {
+        let Some((program, args)) = self.rule_command(tool, false) else {
+            return;
+        };
+        if added {
+            let _ = runner.run(&program, &args);
+        }
+        if let Some(path) = &self.rule_record {
+            let _ = change_rule_record(path, &self.cidr(), false);
+        }
     }
 
     /// Whether the kernel picks this route's device for its own network (Linux).
@@ -3879,18 +3944,46 @@ mod tests {
     }
 
     /// Answers `ip rule del` like the kernel: the rules in `present` exist
-    /// once, every other deletion finds nothing.
+    /// once, every other deletion finds nothing. `routes` are the destinations
+    /// the main table has a route for; `denial` is what a failing deletion says.
     struct RuleTable {
         present: Mutex<Vec<String>>,
+        routes: Vec<String>,
         permitted: bool,
+        denial: &'static str,
+    }
+
+    impl RuleTable {
+        fn new(present: Vec<String>, permitted: bool) -> Self {
+            Self {
+                present: Mutex::new(present),
+                routes: Vec::new(),
+                permitted,
+                denial: "RTNETLINK answers: Operation not permitted",
+            }
+        }
     }
 
     impl CommandRunner for RuleTable {
         fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
             let line = format!("{program} {}", args.join(" "));
+            if let Some(cidr) = line
+                .strip_prefix("ip route show exact ")
+                .or_else(|| line.strip_prefix("ip -6 route show exact "))
+            {
+                return Ok(CommandOutput {
+                    success: true,
+                    stdout: if self.routes.iter().any(|route| route == cidr) {
+                        format!("{cidr} dev latchet1 scope link\n")
+                    } else {
+                        String::new()
+                    },
+                    stderr: String::new(),
+                });
+            }
             let mut present = self.present.lock().expect("runner lock");
             let (success, stderr) = if !self.permitted {
-                (false, "RTNETLINK answers: Operation not permitted")
+                (false, self.denial)
             } else if let Some(at) = present.iter().position(|rule| *rule == line) {
                 present.remove(at);
                 (true, "")
@@ -3915,14 +4008,14 @@ mod tests {
             .expect("plan")
             .with_rule_record(Some(&dir));
         let ours = "ip rule del to 100.127.0.0/16 lookup main pref 5200";
-        let table = RuleTable {
-            present: Mutex::new(vec![
+        let table = RuleTable::new(
+            vec![
                 ours.to_owned(),
                 "ip rule del to 100.127.0.0/16 lookup main pref 5300".to_owned(),
                 "ip rule del to 198.19.0.0/16 lookup main pref 5200".to_owned(),
-            ]),
-            permitted: true,
-        };
+            ],
+            true,
+        );
         plan.add_with(RouteTool::Ip, &FakeRunner::default())
             .expect("add");
         assert_eq!(
@@ -3946,10 +4039,7 @@ mod tests {
             .with_rule_record(Some(&dir));
         plan.add_with(RouteTool::Ip, &FakeRunner::default())
             .expect("add");
-        let denied = RuleTable {
-            present: Mutex::default(),
-            permitted: false,
-        };
+        let denied = RuleTable::new(Vec::new(), false);
         remove_recorded_rules_with(RouteTool::Ip, &dir, &denied);
         assert!(
             dir.join(RULE_RECORD_FILE).exists(),
@@ -3958,6 +4048,117 @@ mod tests {
         plan.remove_with(RouteTool::Ip, &FakeRunner::default())
             .expect("remove");
         assert!(!dir.join(RULE_RECORD_FILE).exists());
+    }
+
+    /// A failure that is not "no such rule" keeps the note, whatever words the
+    /// tool used for it: a translated or unusual message must not make the
+    /// rule unreachable for a start that has the rights.
+    #[test]
+    fn only_a_missing_rule_forgets_the_note() {
+        for (denial, kept) in [
+            ("RTNETLINK answers: Operation not permitted", true),
+            ("RTNETLINK answers: 不允许的操作", true),
+            ("Permission denied", true),
+            ("RTNETLINK answers: No such file or directory", false),
+        ] {
+            let dir = temp_dir();
+            std::fs::write(dir.join(RULE_RECORD_FILE), "100.127.0.0/16\n").expect("record");
+            let mut table = RuleTable::new(Vec::new(), false);
+            table.denial = denial;
+            remove_recorded_rules_with(RouteTool::Ip, &dir, &table);
+            assert_eq!(dir.join(RULE_RECORD_FILE).exists(), kept, "{denial}");
+        }
+    }
+
+    /// The rule of a block that a live device routes belongs to that device's
+    /// node, not to the killed run the note is from.
+    #[test]
+    fn a_rule_of_a_block_another_node_routes_is_not_removed() {
+        let dir = temp_dir();
+        std::fs::write(
+            dir.join(RULE_RECORD_FILE),
+            "100.127.0.0/16\nfd81:a0f3:8d5a::/64\n198.19.0.0/16\n",
+        )
+        .expect("record");
+        let theirs = "ip rule del to 100.127.0.0/16 lookup main pref 5200";
+        let theirs6 = "ip -6 rule del to fd81:a0f3:8d5a::/64 lookup main pref 5200";
+        let stale = "ip rule del to 198.19.0.0/16 lookup main pref 5200";
+        let mut table = RuleTable::new(
+            vec![theirs.to_owned(), theirs6.to_owned(), stale.to_owned()],
+            true,
+        );
+        table.routes = vec![
+            String::from("100.127.0.0/16"),
+            String::from("fd81:a0f3:8d5a::/64"),
+        ];
+        remove_recorded_rules_with(RouteTool::Ip, &dir, &table);
+        let left = table.present.lock().expect("runner lock").clone();
+        assert!(left.contains(&theirs.to_owned()), "{left:?}");
+        assert!(!left.contains(&stale.to_owned()), "{left:?}");
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
+    }
+
+    /// A route that cannot be added takes back the note and the rule this
+    /// call wrote, so the next start does not delete a rule that a node using
+    /// the block by then owns.
+    #[test]
+    fn a_failed_route_add_takes_back_its_rule_and_note() {
+        let dir = temp_dir();
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0")
+            .expect("plan")
+            .with_rule_record(Some(&dir));
+        let calls = FailingRoute::default();
+        let error = plan
+            .add_with(RouteTool::Ip, &calls)
+            .expect_err("route fails");
+        assert!(error.to_string().contains("route"), "{error}");
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
+        let seen = calls.calls.lock().expect("runner lock").clone();
+        let adds = seen.iter().filter(|l| l.starts_with("ip rule add")).count();
+        // One deletion before the add, one after the failure.
+        let dels = seen.iter().filter(|l| l.starts_with("ip rule del")).count();
+        assert_eq!(adds, 1, "{seen:?}");
+        assert!(dels >= 2, "{seen:?}");
+        assert!(seen.last().expect("call").starts_with("ip rule del"));
+    }
+
+    /// The same when another table shadows the route and the rule that would
+    /// keep it first could not be added: nothing of this call is left, and no
+    /// rule is deleted that this call did not add.
+    #[test]
+    fn a_shadowed_block_leaves_no_note() {
+        let dir = temp_dir();
+        let block = LocalBlock::candidate(Ipv4Addr::new(100, 127, 0, 0)).expect("block");
+        let plan = RoutePlan::block(block, "latchet0")
+            .expect("plan")
+            .with_rule_record(Some(&dir));
+        let runner = NoRuleRunner {
+            selected: "100.127.0.1 dev tailscale0",
+            calls: Mutex::default(),
+        };
+        let error = plan.add_with(RouteTool::Ip, &runner).expect_err("shadowed");
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert!(!dir.join(RULE_RECORD_FILE).exists());
+    }
+
+    /// Everything succeeds except `ip route replace`.
+    #[derive(Default)]
+    struct FailingRoute {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl CommandRunner for FailingRoute {
+        fn run(&self, program: &str, args: &[String]) -> io::Result<CommandOutput> {
+            let line = format!("{program} {}", args.join(" "));
+            let success = !line.contains("route replace");
+            self.calls.lock().expect("runner lock").push(line);
+            Ok(CommandOutput {
+                success,
+                stdout: String::new(),
+                stderr: String::from("RTNETLINK answers: Device or resource busy"),
+            })
+        }
     }
 
     /// Rule additions fail; `ip route get` answers with `selected`.
