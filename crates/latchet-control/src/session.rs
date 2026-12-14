@@ -362,14 +362,43 @@ impl<H: Handler> ControlServer<H> {
         request: Request,
         pending: &mut PendingRegistration<H>,
     ) -> Result<NetworkId, ConnectionError> {
-        if let Err(error) = self.check_registration_rate(session.peer.ip()) {
-            // Answering lets the node report why it cannot register; a bare
-            // close looks like a network fault and leaves nothing in its log.
-            let _ = session
-                .respond_error(request.id, ErrorObject::from_code(ErrorCode::RateLimited))
-                .await;
-            return Err(error);
+        let ip = session.peer.ip();
+        // The per-address budget is there to slow down joins, which add keys
+        // to a network. A node the server already admits, whose key the TLS
+        // handshake has just proved, is only coming back; charging it would
+        // keep a whole site behind one address offline for minutes after a
+        // control plane restart. A register with a join key is a join whatever
+        // the key, and the server's word, not the client's, decides "current".
+        let reconnect = !carries_join_secret(&request.params)
+            && self.handler.is_current_node(session.key).await
+            && self.take_node_reconnect(session.key);
+        if !reconnect {
+            if let Err(error) = self.check_registration_rate(ip) {
+                // Answering lets the node report why it cannot register; a bare
+                // close looks like a network fault and leaves nothing in its log.
+                let _ = session
+                    .respond_error(request.id, ErrorObject::from_code(ErrorCode::RateLimited))
+                    .await;
+                return Err(error);
+            }
         }
+        let result = self.register_session(session, request, pending).await;
+        if reconnect && result.is_err() {
+            // A reconnect the server then refused (the node was removed in the
+            // meantime, its lock grant lapsed, it holds too many connections)
+            // was not a current node's after all, so it costs like any other
+            // attempt and a refused key cannot retry for free.
+            let _ = self.check_registration_rate(ip);
+        }
+        result
+    }
+
+    async fn register_session(
+        &self,
+        session: &mut Session,
+        request: Request,
+        pending: &mut PendingRegistration<H>,
+    ) -> Result<NetworkId, ConnectionError> {
         // The version comes first: a client of another protocol version may send
         // members this schema rejects, and it has to learn which side to
         // upgrade instead of reading that its parameters are invalid.
@@ -429,22 +458,23 @@ impl<H: Handler> ControlServer<H> {
     }
 
     fn check_registration_rate(&self, ip: std::net::IpAddr) -> Result<(), ConnectionError> {
-        let now = Instant::now();
         let mut map = self.registration_attempts.lock().unwrap();
-        // One entry per live source address; the map is cleared of stale
-        // entries before it can grow past a fixed bound.
-        if map.len() > 4096 {
-            map.retain(|_, (_, started)| now.duration_since(*started) < Duration::from_secs(60));
+        if count_per_minute(&mut map, ip, self.config.registration_attempts_per_minute) {
+            Ok(())
+        } else {
+            Err(ConnectionError::RateLimited)
         }
-        let entry = map.entry(ip).or_insert((0, now));
-        if now.duration_since(entry.1) >= Duration::from_secs(60) {
-            *entry = (0, now);
-        }
-        entry.0 += 1;
-        if entry.0 > self.config.registration_attempts_per_minute {
-            return Err(ConnectionError::RateLimited);
-        }
-        Ok(())
+    }
+
+    /// Takes one of the free reconnects of a current node.
+    ///
+    /// Without a bound a node holding a valid key could reconnect in a loop
+    /// for free, and every register writes state and moves the network map
+    /// for all its peers. Past the bound its attempts fall back to the
+    /// address budget, which is how every attempt was counted before.
+    fn take_node_reconnect(&self, key: NodeKey) -> bool {
+        let mut map = self.node_reconnects.lock().unwrap();
+        count_per_minute(&mut map, key, super::limits::NODE_RECONNECTS_PER_MINUTE)
     }
 
     async fn handle_frame(
@@ -831,4 +861,35 @@ pub(super) enum ConnectionError {
     /// The node cannot receive a network map on this connection.
     #[error("the network map is unavailable: {0}")]
     MapUnavailable(ErrorCode),
+}
+
+/// Counts one attempt for `key` in a one-minute window and says whether it is
+/// within `limit`.
+///
+/// The map holds one entry per key seen in the last minute and is cleared of
+/// stale entries before it can grow past a fixed bound.
+fn count_per_minute<K: std::hash::Hash + Eq>(
+    map: &mut std::collections::HashMap<K, (u32, Instant)>,
+    key: K,
+    limit: u32,
+) -> bool {
+    let now = Instant::now();
+    if map.len() > 4096 {
+        map.retain(|_, (_, started)| now.duration_since(*started) < Duration::from_secs(60));
+    }
+    let entry = map.entry(key).or_insert((0, now));
+    if now.duration_since(entry.1) >= Duration::from_secs(60) {
+        *entry = (0, now);
+    }
+    entry.0 = entry.0.saturating_add(1);
+    entry.0 <= limit
+}
+
+/// Whether a register request carries a join key, read before its parameters
+/// are checked so the rate limit can be applied first.
+fn carries_join_secret(params: &serde_json::Value) -> bool {
+    !matches!(
+        params.get("join_secret"),
+        None | Some(serde_json::Value::Null)
+    )
 }

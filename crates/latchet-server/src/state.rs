@@ -5083,6 +5083,15 @@ impl LabCounters {
 }
 
 impl crate::control::Handler for Server {
+    async fn is_current_node(&self, key: [u8; 32]) -> bool {
+        let id = NodeId::from_bytes(key);
+        let now = unix_now();
+        self.lock()
+            .nodes
+            .iter()
+            .any(|node| node.id == id && node.expires_at.is_none_or(|expires_at| now < expires_at))
+    }
+
     async fn register(
         &self,
         key: [u8; 32],
@@ -6177,6 +6186,34 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&directory);
         let _ = fs::remove_dir_all(&directory2);
+    }
+
+    #[tokio::test]
+    async fn only_a_registered_unexpired_node_is_current() {
+        use crate::control::Handler as _;
+        let (directory, report) = initialized("current");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        // A key the server has never admitted is new, whatever it claims.
+        assert!(!server.is_current_node(key(21)).await);
+        register_node(&server, 21, "kept", secret.as_str());
+        register_node(&server, 22, "removed", secret.as_str());
+        register_node(&server, 23, "expired", secret.as_str());
+        assert!(server.is_current_node(key(21)).await);
+        server
+            .remove_node(&NodeName::parse("removed").expect("name"))
+            .expect("remove");
+        server
+            .lock()
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == NodeId::from_bytes(key(23)))
+            .expect("the expiring node")
+            .expires_at = Some(1);
+        assert!(server.is_current_node(key(21)).await);
+        assert!(!server.is_current_node(key(22)).await);
+        assert!(!server.is_current_node(key(23)).await);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

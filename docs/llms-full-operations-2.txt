@@ -991,8 +991,9 @@ datagram inside the limit.
 
 ### `rate_limited`
 
-**When it appears.** One source address sent too many registrations or requests
-in a short time.
+**When it appears.** One source address tried to join too many new nodes, or a
+node sent too many requests, in a short time. Nodes that are already in the
+network reconnect without counting toward the address.
 
 **How to confirm.** For a registration, the node's log says the control plane
 refused it because too many came from this address. Otherwise run

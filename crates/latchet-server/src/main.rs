@@ -161,11 +161,13 @@ enum Command {
         /// token of a key that carries the `gateway` tag in LATCHET_JOIN.
         #[arg(long)]
         gateway: bool,
-        /// Registration attempts allowed per source address per minute.
+        /// New-node registration attempts allowed per source address per minute.
         ///
         /// The default keeps a source address from filling the network with
-        /// keys. A lab run that starts many nodes behind one address raises it;
-        /// production deployments should keep the default.
+        /// keys. A node that is already in the network reconnects without
+        /// counting, so many nodes behind one address come back together after
+        /// a restart. A lab run that joins many nodes behind one address raises
+        /// it; production deployments should keep the default.
         #[arg(long, default_value_t = control::limits::REGISTRATION_ATTEMPTS_PER_MINUTE)]
         registration_attempts_per_minute: u32,
         /// Unauthenticated control connections accepted at the same time.

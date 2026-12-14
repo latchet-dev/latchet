@@ -762,7 +762,14 @@ Behaviour:
   returns `node_removed` (`unauthorized` is reserved for requests sent before
   `register`).
 * Rate limit: 1 per 5 seconds per connection and 10 attempts per minute per
-  source IP.
+  source IP. The per-IP limit is there to slow down joins, so it does not count
+  a `register` without `join_secret` from a key the server holds as a current
+  node of its network (registered, not removed, not expired; the TLS handshake
+  has proved the key). Nodes behind one address can therefore all reconnect at
+  once after a control plane restart. Each such node reconnects free at most
+  30 times per minute; past that, and whenever the server refuses the
+  reconnect, the attempt counts toward the source IP like any other. A
+  `register` with `join_secret` always counts.
 
 Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,
 `join_secret_revoked`, `join_secret_exhausted`, `node_removed`,
@@ -997,7 +1004,7 @@ event payload (at most 32 MiB). Out-of-order, interrupted, >32 MiB, or timed-out
 | pre-`register` method other than `register` | `unauthorized`, then close |
 | `register.protocol` differs from the server's version | `version_unsupported` naming the side to upgrade, then close |
 | connection negotiated no `latchet-ctl/1` | close after the TLS handshake without a frame |
-| `register` over its source address's limit | `rate_limited`, then close |
+| `register` over its source address's limit (not a current node's reconnect) | `rate_limited`, then close |
 | rate limit exceeded for any other request | `rate_limited`, connection stays open |
 | internal server error | `internal` |
 | client sends response or event frame | close connection |
@@ -1017,7 +1024,7 @@ event payload (at most 32 MiB). Out-of-order, interrupted, >32 MiB, or timed-out
 | liveness idle timeout (no received frame) | 90 s |
 | reconnect delay | 0–5 s initial random, then 1, 2, 4, 8, 16, 32, 60 s (±20% jitter, max 60 s) |
 | ephemeral disconnect grace (non-paused) | 60 s |
-| registration rate limits | 1 per 5 s per connection; 10 per minute per source IP |
+| registration rate limits | 1 per 5 s per connection; 10 per minute per source IP, not counting up to 30 reconnects per minute of each current node |
 | maximum candidates / services per node | 16 / 256 |
 | maximum events per `report_events` batch | 500 |
 | `netmap_resync` rate limit | 1 per second |

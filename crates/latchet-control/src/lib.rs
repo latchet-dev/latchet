@@ -54,8 +54,11 @@ pub mod limits {
     pub const MAX_UNREGISTERED: usize = 256;
     /// Connections one node may hold while it hands over to a new one.
     pub const MAX_CONNECTIONS_PER_NODE: u32 = 2;
-    /// Registration attempts allowed per source address per minute.
+    /// New-node registration attempts allowed per source address per minute.
     pub const REGISTRATION_ATTEMPTS_PER_MINUTE: u32 = 10;
+    /// Reconnects per minute one current node makes without touching its
+    /// address's budget. Beyond it the node's attempts count like a new one's.
+    pub const NODE_RECONNECTS_PER_MINUTE: u32 = 30;
     /// Minimum spacing between two event report batches.
     pub const REPORT_INTERVAL: Duration = Duration::from_secs(5);
     /// How long map changes are collected before one push is sent.
@@ -119,6 +122,20 @@ pub struct NetmapRequest {
 /// The maps a handler returns are already limited to what the receiving node
 /// may see: the map is the only description of the network a node receives.
 pub trait Handler: Send + Sync + 'static {
+    /// True when `key` is a node the network currently admits: registered,
+    /// not removed and not expired.
+    ///
+    /// The listener asks before it charges a register without a join key to
+    /// the source address's budget, so a node behind a shared address can
+    /// reconnect after a restart without waiting for that budget. The TLS
+    /// handshake has already proved the key, so the answer must come from
+    /// server state alone. It runs for every such register before any rate
+    /// limit, so it must be a cheap lookup. The default treats every key as
+    /// new, which charges every register.
+    fn is_current_node(&self, _key: NodeKey) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
+
     /// Registers or refreshes a node and returns its identity attributes.
     ///
     /// The listener has already checked that the node speaks this protocol
@@ -297,7 +314,11 @@ pub struct Config {
     pub max_unregistered: usize,
     /// Connections one node may hold at the same time.
     pub max_connections_per_node: u32,
-    /// Registration attempts allowed per source address per minute.
+    /// New-node registration attempts allowed per source address per minute.
+    ///
+    /// A register from a node the handler reports as current does not count,
+    /// up to [`limits::NODE_RECONNECTS_PER_MINUTE`] per node; a refused one
+    /// counts after the fact.
     pub registration_attempts_per_minute: u32,
     /// Minimum spacing between two event report batches.
     pub report_interval: Duration,
@@ -398,6 +419,7 @@ pub struct ControlServer<H: Handler> {
     unregistered: Arc<Semaphore>,
     connections: Arc<std::sync::Mutex<HashMap<NodeKey, u32>>>,
     registration_attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
+    node_reconnects: Arc<std::sync::Mutex<HashMap<NodeKey, (u32, Instant)>>>,
 }
 
 impl<H: Handler> ControlServer<H> {
@@ -415,6 +437,7 @@ impl<H: Handler> ControlServer<H> {
             unregistered,
             connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registration_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            node_reconnects: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
