@@ -413,7 +413,7 @@ impl<H: Handler> ControlServer<H> {
         &self,
         params: &serde_json::Value,
         key: NodeKey,
-        ip: std::net::IpAddr,
+        _ip: std::net::IpAddr,
     ) -> bool {
         params.is_object()
             && !carries_join_secret(params)
@@ -422,20 +422,30 @@ impl<H: Handler> ControlServer<H> {
                 &key,
                 super::limits::NODE_RECONNECTS_PER_MINUTE,
             )
-            && under_per_minute(
-                &self.current_misses.lock().unwrap(),
-                &ip,
-                super::limits::CURRENT_MISSES_PER_MINUTE,
-            )
+        // The address's miss budget is reserved, not just read, right before
+        // the lookup it gates: see `is_current_node`.
     }
 
     /// Asks the server whether `key` is current, counting a "no" against the
     /// source address's misses.
+    ///
+    /// The budget is reserved before the lookup, not after it resolves: a
+    /// burst of concurrent registers from one address all read the same
+    /// "under budget" state before any of their lookups finishes, so counting
+    /// only on the way out would let the whole burst through regardless of
+    /// its size. A key found current returns its slot, so legitimate churn
+    /// behind one NAT address is not charged for it.
     async fn is_current_node(&self, key: NodeKey, ip: std::net::IpAddr) -> bool {
-        let current = self.handler.is_current_node(key).await;
-        if !current {
+        {
             let mut map = self.current_misses.lock().unwrap();
-            count_per_minute(&mut map, ip, u32::MAX);
+            if !count_per_minute(&mut map, ip, super::limits::CURRENT_MISSES_PER_MINUTE) {
+                return false;
+            }
+        }
+        let current = self.handler.is_current_node(key).await;
+        if current {
+            let mut map = self.current_misses.lock().unwrap();
+            release_per_minute(&mut map, &ip);
         }
         current
     }
@@ -942,6 +952,21 @@ fn count_per_minute<K: std::hash::Hash + Eq>(
     }
     entry.0 = entry.0.saturating_add(1);
     entry.0 <= limit
+}
+
+/// Returns a slot `count_per_minute` reserved, once the attempt it gated
+/// turned out not to need it.
+///
+/// A window that rolled over between the reservation and this call already
+/// started counting the new one from zero, so `saturating_sub` only ever
+/// gives back the slot this call itself holds.
+fn release_per_minute<K: std::hash::Hash + Eq>(
+    map: &mut std::collections::HashMap<K, (u32, Instant)>,
+    key: &K,
+) {
+    if let Some(entry) = map.get_mut(key) {
+        entry.0 = entry.0.saturating_sub(1);
+    }
 }
 
 /// Whether a register request carries a join key, read before its parameters

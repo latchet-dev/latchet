@@ -67,6 +67,9 @@ struct TestHandler {
     current_checks: Arc<AtomicUsize>,
     /// Calls of `register`, refused ones included.
     register_calls: Arc<AtomicUsize>,
+    /// When set, `is_current_node` waits here before answering, so a test can
+    /// hold a whole burst of concurrent lookups in flight at once.
+    current_node_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl TestHandler {
@@ -94,6 +97,10 @@ impl Handler for TestHandler {
 
     async fn is_current_node(&self, key: NodeKey) -> bool {
         self.current_checks.fetch_add(1, Ordering::Relaxed);
+        let gate = self.current_node_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         self.state.lock().unwrap().registered.contains(&key)
             && !self.removed.lock().unwrap().contains_key(&key)
     }
@@ -1466,6 +1473,60 @@ async fn unknown_keys_from_one_address_cause_a_bounded_number_of_lookups() {
         misses as usize
     );
     assert_eq!(server.handler.register_calls.load(Ordering::Relaxed), calls);
+}
+
+/// The same bound holds when the attempts arrive together instead of one
+/// after another: the address's miss budget is reserved before a lookup
+/// starts, not only counted once it resolves, so a burst cannot all pass the
+/// check before any of them finishes.
+#[tokio::test]
+async fn a_concurrent_burst_from_one_address_is_bounded() {
+    let config = Config {
+        registration_attempts_per_minute: 1,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    // Spend the address's join budget first: every attempt below is then
+    // refused however `is_current_node` answers, so only the number of
+    // lookups in flight at once is under test.
+    register_and_close(&server, [90u8; 32]).await;
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *server.handler.current_node_gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+    let misses = crate::limits::CURRENT_MISSES_PER_MINUTE;
+    let burst = misses + 10;
+    let mut tasks = Vec::with_capacity(burst as usize);
+    for round in 0..burst {
+        let addr = server.addr;
+        let server_key = server.server_key;
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&(round + 4000).to_be_bytes());
+        tasks.push(tokio::spawn(async move {
+            let mut client =
+                Client::connect_with(addr, server_key, Identity::from_seed(&seed).unwrap()).await;
+            let params = serde_json::to_value(Client::register_params()).unwrap();
+            client.send(1, Method::Register, params).await;
+            client.next().await;
+        }));
+    }
+    // Let every task reach either the gate or an immediate refusal.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.handler.current_checks.load(Ordering::Relaxed) < misses as usize
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let checks = server.handler.current_checks.load(Ordering::Relaxed);
+    assert!(
+        checks <= misses as usize,
+        "expected at most {misses} concurrent lookups, got {checks}"
+    );
+    gate.notify_waiters();
+    for task in tasks {
+        let _ = task.await;
+    }
 }
 
 #[tokio::test]
