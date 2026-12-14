@@ -391,12 +391,25 @@ async fn serve_dns(
     limited: bool,
     forwarder: Option<Arc<forward::Forwarder>>,
 ) {
-    let socket = Arc::new(socket);
     let mut buffer = vec![0u8; crate::sys::local_dns::RECEIVE_BUFFER];
     let mut limit = SourceLimit::default();
+    // The forwarding tasks do not hold the socket: they hand their answer
+    // back to this loop. Dropping this future (the bridge ends) therefore
+    // aborts them and frees the address at once, so a new bridge can bind it
+    // again even while an upstream is still silent.
+    let mut forwarding: tokio::task::JoinSet<(Vec<u8>, std::net::SocketAddr)> =
+        tokio::task::JoinSet::new();
     loop {
-        let Some((length, source)) = crate::sys::local_dns::receive(&socket, &mut buffer).await
-        else {
+        let received = tokio::select! {
+            received = crate::sys::local_dns::receive(&socket, &mut buffer) => received,
+            Some(done) = forwarding.join_next(), if !forwarding.is_empty() => {
+                if let Ok((answer, source)) = done {
+                    let _ = socket.send_to(&answer, source).await;
+                }
+                continue;
+            }
+        };
+        let Some((length, source)) = received else {
             return;
         };
         let now = latchet_tun::now_ms();
@@ -407,17 +420,17 @@ async fn serve_dns(
         let Some(reply) = reply else { continue };
         match &forwarder {
             Some(forwarder)
-                if forward::is_refused(&reply) && forward::is_private_source(source.ip()) =>
+                if forwarding.len() < MAX_FORWARDING
+                    && may_forward(&responder, &buffer[..length], &reply, source.ip()) =>
             {
                 // A name the network does not own goes to the system's name
                 // servers; when none answers, the refusal still lets a
                 // client move on to its next server.
                 let forwarder = Arc::clone(forwarder);
-                let socket = Arc::clone(&socket);
                 let query = buffer[..length].to_vec();
-                tokio::spawn(async move {
+                forwarding.spawn(async move {
                     let answer = forwarder.forward(&query).await.unwrap_or(reply);
-                    let _ = socket.send_to(&answer, source).await;
+                    (answer, source)
                 });
             }
             _ => {
@@ -425,6 +438,30 @@ async fn serve_dns(
             }
         }
     }
+}
+
+/// Forwarding tasks alive at once; the query beyond gets the refusal.
+const MAX_FORWARDING: usize = 64;
+
+/// True when a refused query may go to the system's name servers: the source
+/// is a private one, the class is IN, and the name does not belong to the
+/// network. The answerer already says "refused" only for names it does not own;
+/// the name is checked again here because a name of the network must never
+/// leave the host, whatever the answerer did with it.
+fn may_forward(
+    responder: &Arc<Mutex<Responder>>,
+    query: &[u8],
+    reply: &[u8],
+    source: std::net::IpAddr,
+) -> bool {
+    if !forward::is_refused(reply) || !forward::is_private_source(source) {
+        return false;
+    }
+    let Ok(question) = latchet_tun::dns::parse_query(query) else {
+        return false;
+    };
+    question.qclass == latchet_tun::dns::CLASS_IN
+        && !latchet_tun::lock_responder(responder).owns(&question.name)
 }
 
 /// Serves the answerer on the extra addresses: one for the containers of this
@@ -465,7 +502,10 @@ async fn serve_dns_on(
                 // local proxy's own address has no use for it.
                 let forwarder = (settings.listen == Some(listen)).then(|| {
                     let reserved = latchet_tun::lock_responder(responder).address();
-                    forward::Forwarder::new(crate::tun::RESOLV_PATH, vec![*listen.ip(), reserved])
+                    forward::Forwarder::new(
+                        crate::tun::RESOLV_PATH,
+                        forward::own_addresses(listen, reserved),
+                    )
                 });
                 listeners.push(tokio::spawn(serve_dns(
                     socket,
@@ -592,6 +632,164 @@ mod tests {
         assert!(answered, "the answerer stopped after an unanswered client");
         assert!(!task.is_finished());
         task.abort();
+    }
+
+    fn query_for(name: &str, class: u16) -> Vec<u8> {
+        let mut message = vec![0x43, 0x21, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in name.split('.') {
+            message.push(label.len() as u8);
+            message.extend_from_slice(label.as_bytes());
+        }
+        message.extend_from_slice(&[0, 0, 1]);
+        message.extend_from_slice(&class.to_be_bytes());
+        message
+    }
+
+    fn empty_responder() -> Arc<Mutex<Responder>> {
+        Arc::new(Mutex::new(Responder::for_block(
+            LocalBlock::candidates()[0],
+            16,
+            60_000,
+        )))
+    }
+
+    /// An upstream that answers every query with `code`, so a forwarded
+    /// answer differs from the answerer's own refusal.
+    async fn answering_upstream(code: u8) -> std::net::SocketAddr {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            while let Ok((length, source)) = socket.recv_from(&mut buffer).await {
+                let mut reply = buffer[..length].to_vec();
+                reply[2] |= 0x80;
+                reply[3] = (reply[3] & 0xf0) | code;
+                let _ = socket.send_to(&reply, source).await;
+            }
+        });
+        address
+    }
+
+    /// Serves with a forwarder over `upstreams`; returns the task and its
+    /// address.
+    async fn forwarding_answerer(
+        upstreams: Vec<std::net::SocketAddr>,
+    ) -> (tokio::task::JoinHandle<()>, std::net::SocketAddr) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let task = tokio::spawn(serve_dns(
+            socket,
+            empty_responder(),
+            false,
+            Some(forward::Forwarder::with_upstreams(upstreams)),
+        ));
+        (task, address)
+    }
+
+    async fn ask(address: std::net::SocketAddr, query: &[u8], wait_secs: u64) -> Option<Vec<u8>> {
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(query, address).await.unwrap();
+        let mut buffer = [0u8; 512];
+        let received = tokio::time::timeout(
+            std::time::Duration::from_secs(wait_secs),
+            client.recv_from(&mut buffer),
+        )
+        .await;
+        match received {
+            Ok(Ok((length, _))) => Some(buffer[..length].to_vec()),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_source_gets_the_answer_of_the_upstream() {
+        let upstream = answering_upstream(0).await;
+        let (task, address) = forwarding_answerer(vec![upstream]).await;
+        let reply = ask(address, &query_for("example.com", 1), 5)
+            .await
+            .expect("an answer");
+        assert_eq!(reply[3] & 0x0f, 0, "the upstream's answer, not a refusal");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn no_upstream_answering_ends_with_the_original_refusal() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (task, address) = forwarding_answerer(vec![silent.local_addr().unwrap()]).await;
+        let reply = ask(address, &query_for("example.com", 1), 10)
+            .await
+            .expect("the refusal");
+        assert_eq!(reply[3] & 0x0f, 5);
+        task.abort();
+    }
+
+    /// The forwarding tasks must not keep the address after the answerer
+    /// ends: a new bridge after a change of block binds it again while an
+    /// upstream is still silent.
+    #[tokio::test]
+    async fn the_address_is_free_again_as_soon_as_the_answerer_is_aborted() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (task, address) = forwarding_answerer(vec![silent.local_addr().unwrap()]).await;
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(&query_for("example.com", 1), address)
+            .await
+            .unwrap();
+        // The query is in flight at the silent upstream.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        task.abort();
+        let _ = task.await;
+        tokio::net::UdpSocket::bind(address)
+            .await
+            .expect("the address is free right after the abort");
+    }
+
+    #[test]
+    fn only_a_refused_private_query_of_a_foreign_name_is_forwarded() {
+        let responder = empty_responder();
+        let owned = Arc::new(Mutex::new(Responder::for_block(
+            LocalBlock::candidates()[0],
+            16,
+            60_000,
+        )));
+        latchet_tun::lock_responder(&owned).set_records(latchet_tun::dns::fixture_records());
+        let refuse = |query: &[u8]| {
+            let mut reply = query.to_vec();
+            reply[2] |= 0x80;
+            reply[3] = (reply[3] & 0xf0) | 5;
+            reply
+        };
+        let private: std::net::IpAddr = "172.17.0.2".parse().unwrap();
+        let public: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+        let foreign = query_for("example.com", 1);
+        assert!(may_forward(
+            &responder,
+            &foreign,
+            &refuse(&foreign),
+            private
+        ));
+        assert!(
+            !may_forward(&responder, &foreign, &refuse(&foreign), public),
+            "a public source is never served"
+        );
+        let mut answered = refuse(&foreign);
+        answered[3] &= 0xf0;
+        assert!(!may_forward(&responder, &foreign, &answered, private));
+        // Even when the answerer said "refused", a name of the network or a
+        // class other than IN stays on the host.
+        for name in [
+            "node.latchet.internal",
+            "x.latchet.internal",
+            "1.0.64.100.in-addr.arpa",
+        ] {
+            let query = query_for(name, 1);
+            assert!(
+                !may_forward(&owned, &query, &refuse(&query), private),
+                "{name}"
+            );
+        }
+        let chaos = query_for("example.com", 3);
+        assert!(!may_forward(&responder, &chaos, &refuse(&chaos), private));
     }
 
     fn taken(block: LocalBlock) -> Blocked {

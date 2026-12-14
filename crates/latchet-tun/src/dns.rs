@@ -74,6 +74,7 @@ const RCODE_NOERROR: u8 = 0;
 const RCODE_FORMERR: u8 = 1;
 const RCODE_SERVFAIL: u8 = 2;
 const RCODE_NXDOMAIN: u8 = 3;
+const RCODE_NOTIMP: u8 = 4;
 const RCODE_REFUSED: u8 = 5;
 
 /// Why a query could not be parsed.
@@ -678,7 +679,15 @@ impl Responder {
             Err(_) => return format_error(message),
         };
         if query.qclass != CLASS_IN {
-            return encode(&query, RCODE_REFUSED, Answer::None);
+            // The ownership check comes first: a name of this network must
+            // not be refused, because a forwarder reads a refusal as "ask
+            // the system's servers". The class is simply not carried.
+            let code = if self.owns(&query.name) {
+                RCODE_NOTIMP
+            } else {
+                RCODE_REFUSED
+            };
+            return encode(&query, code, Answer::None);
         }
         // Windows looks up these labels under every suffix it knows, to find a
         // proxy or a tunnel; nothing in the network owns them.
@@ -833,6 +842,39 @@ impl Responder {
             Some(_) => encode(query, RCODE_NOERROR, Answer::None),
             None => encode(query, RCODE_NXDOMAIN, Answer::None),
         }
+    }
+
+    /// True when the name belongs to this network: its suffix, a custom name,
+    /// a name a route covers, or a name in the reverse zones it serves.
+    ///
+    /// A forwarder must never hand such a name to another server, whatever
+    /// the answer to it was.
+    pub fn owns(&self, name: &str) -> bool {
+        if self.under_suffix(name)
+            || self.records.names.contains_key(name)
+            || lookup_name(&self.records.custom, name).is_some()
+            || self.covers_host(name)
+        {
+            return true;
+        }
+        let mut zones = self.records.domains().route;
+        zones.extend(reverse_domains(self.mapping.range()));
+        if self.records.block.is_none() {
+            zones.extend(reverse_domains(mapping::MAPPED_RANGES_CIDR));
+        }
+        // A reverse name above a served zone (a partial name) is also kept
+        // back: answering it publicly would reveal the zone.
+        let arpa = name.ends_with(".in-addr.arpa") || name.ends_with(".ip6.arpa");
+        zones.iter().any(|zone| {
+            name == zone
+                || name
+                    .strip_suffix(zone.as_str())
+                    .is_some_and(|rest| rest.ends_with('.'))
+                || (arpa
+                    && zone
+                        .strip_suffix(name)
+                        .is_some_and(|rest| rest.ends_with('.')))
+        })
     }
 
     /// True when the name is the network suffix or lies below it.
@@ -1245,6 +1287,50 @@ mod tests {
             .answer(&query(4, "1.0.64.100.in-addr.arpa", 12), 0)
             .expect("answer");
         assert_eq!(rcode(&reverse), RCODE_REFUSED);
+    }
+
+    fn with_class(mut message: Vec<u8>, class: u16) -> Vec<u8> {
+        let end = message.len();
+        message[end - 2..].copy_from_slice(&class.to_be_bytes());
+        message
+    }
+
+    /// A name of the network is never refused, whatever the class: a
+    /// forwarder reads a refusal as permission to ask other servers.
+    #[test]
+    fn a_name_of_the_network_is_not_refused_in_another_class() {
+        let responder = responder();
+        let owned = [
+            "node.latchet.internal",
+            "nobody.latchet.internal",
+            "latchet.internal",
+        ];
+        for name in owned {
+            for class in [3u16, 4, 255] {
+                let reply = responder
+                    .answer(&with_class(query(1, name, TYPE_A), class), 0)
+                    .expect("answer");
+                assert_eq!(rcode(&reply), RCODE_NOTIMP, "{name} class {class}");
+                assert!(responder.owns(name), "{name}");
+            }
+        }
+        for name in [
+            "1.0.64.100.in-addr.arpa",
+            "64.100.in-addr.arpa",
+            "100.in-addr.arpa",
+        ] {
+            let reply = responder
+                .answer(&with_class(query(2, name, 12), 3), 0)
+                .expect("answer");
+            assert_eq!(rcode(&reply), RCODE_NOTIMP, "{name}");
+            assert!(responder.owns(name), "{name}");
+        }
+        assert!(!responder.owns("1.1.1.1.in-addr.arpa"));
+        assert!(!responder.owns("1.8.8.8.in-addr.arpa"));
+        let outside = with_class(query(3, "example.com", TYPE_A), 3);
+        let reply = responder.answer(&outside, 0).expect("answer");
+        assert_eq!(rcode(&reply), RCODE_REFUSED);
+        assert!(!responder.owns("example.com"));
     }
 
     /// A name outside the network is refused, not answered with something

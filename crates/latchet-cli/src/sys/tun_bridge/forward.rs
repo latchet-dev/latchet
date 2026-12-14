@@ -38,7 +38,7 @@ pub struct Forwarder {
     /// Addresses that must never be an upstream: asking them would loop.
     own: Vec<Ipv4Addr>,
     permits: Arc<Semaphore>,
-    cache: Mutex<Option<(Instant, Vec<Ipv4Addr>)>>,
+    cache: Mutex<Option<(Instant, Vec<SocketAddr>)>>,
 }
 
 impl Forwarder {
@@ -51,31 +51,60 @@ impl Forwarder {
         })
     }
 
+    #[cfg(test)]
+    pub fn with_upstreams(upstreams: Vec<SocketAddr>) -> Arc<Self> {
+        let forwarder = Self::new("/nonexistent", Vec::new());
+        *forwarder.cache.lock().unwrap() = Some((Instant::now(), upstreams));
+        forwarder
+    }
+
     /// The system name servers except our own addresses, read again when the
     /// last reading is old: `--dns=resolv-conf` and a DHCP renewal change the
-    /// file while the daemon runs.
-    fn upstreams(&self) -> Vec<SocketAddr> {
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((at, list)) = cache.as_ref() {
-            if at.elapsed() < UPSTREAMS_TTL {
-                return to_sockets(list);
+    /// file while the daemon runs. The file is read on the blocking pool and
+    /// outside the lock, so a slow disk stalls neither a worker nor the
+    /// queries that arrive meanwhile.
+    async fn upstreams(&self) -> Vec<SocketAddr> {
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((at, list)) = cache.as_ref() {
+                if at.elapsed() < UPSTREAMS_TTL {
+                    return list.clone();
+                }
             }
         }
-        let list = read_upstreams(&self.resolv_conf, &self.own);
-        *cache = Some((Instant::now(), list.clone()));
-        to_sockets(&list)
+        let path = self.resolv_conf.clone();
+        let own = self.own.clone();
+        let list = tokio::task::spawn_blocking(move || read_upstreams(&path, &own))
+            .await
+            .map(|list| to_sockets(&list))
+            .unwrap_or_default();
+        *self.cache.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((Instant::now(), list.clone()));
+        list
     }
 
     /// Forwards `query` and returns the first valid answer. `None` when no
     /// upstream is known, too many queries are in flight, or none answered.
     pub async fn forward(&self, query: &[u8]) -> Option<Vec<u8>> {
-        let upstreams = self.upstreams();
+        let upstreams = self.upstreams().await;
         if upstreams.is_empty() {
             return None;
         }
         let _permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
         forward_to(&upstreams, query).await
     }
+}
+
+/// The addresses a forwarded query would reach this answerer on: the
+/// reserved address always, and the listen address only when it is on port 53,
+/// the only port upstreams are asked on. A resolver of the host on another
+/// port of the same address is a legitimate upstream.
+pub fn own_addresses(listen: std::net::SocketAddrV4, reserved: Ipv4Addr) -> Vec<Ipv4Addr> {
+    let mut own = vec![reserved];
+    if listen.port() == latchet_tun::dns::PORT {
+        own.push(*listen.ip());
+    }
+    own
 }
 
 fn to_sockets(list: &[Ipv4Addr]) -> Vec<SocketAddr> {
@@ -127,15 +156,72 @@ async fn forward_to(upstreams: &[SocketAddr], query: &[u8]) -> Option<Vec<u8>> {
         };
         if let Ok(Some(length)) = tokio::time::timeout(UPSTREAM_TIMEOUT, wait).await {
             buffer.truncate(length);
-            return Some(buffer);
+            return Some(fit_reply(query, buffer));
         }
     }
     None
 }
 
+/// The classic limit of a DNS datagram without EDNS0.
+const CLASSIC_LIMIT: usize = 512;
+const HEADER: usize = 12;
+
+/// The end of the question section of a message with one question whose
+/// name is not compressed (which a question never is), or `None`.
+fn question_end(message: &[u8]) -> Option<usize> {
+    let mut at = HEADER;
+    loop {
+        let length = usize::from(*message.get(at)?);
+        if length == 0 {
+            at += 1;
+            break;
+        }
+        if length > 63 {
+            return None;
+        }
+        at += 1 + length;
+    }
+    let end = at + 4;
+    (end <= message.len()).then_some(end)
+}
+
 /// Same id and question, and marked as a response.
 fn is_answer_to(query: &[u8], reply: &[u8]) -> bool {
-    reply.len() >= 12 && reply[..2] == query[..2] && reply[2] & 0x80 != 0
+    if reply.len() < HEADER || reply[..2] != query[..2] || reply[2] & 0x80 == 0 {
+        return false;
+    }
+    let Some(end) = question_end(query) else {
+        return false;
+    };
+    // The reply repeats the one question, byte for byte up to the case of
+    // the name; a different question is a stray or a forged datagram.
+    u16::from_be_bytes([reply[4], reply[5]]) == 1
+        && reply.len() >= end
+        && reply[HEADER..end].eq_ignore_ascii_case(&query[HEADER..end])
+}
+
+/// A reply that fits what the asker said it can take.
+///
+/// A query without an additional section (no EDNS0) can only take 512 bytes,
+/// and a larger upstream reply would be an amplified datagram into the
+/// private network. It is cut down to the header and the question with the
+/// truncation bit set: a client that wants more asks again with EDNS0.
+/// A query that carries EDNS0 has declared its own larger limit and gets the
+/// reply as it is.
+fn fit_reply(query: &[u8], mut reply: Vec<u8>) -> Vec<u8> {
+    let has_edns = query.len() >= HEADER && query[10..12] != [0, 0];
+    if has_edns || reply.len() <= CLASSIC_LIMIT {
+        return reply;
+    }
+    let Some(end) = question_end(&reply) else {
+        reply.truncate(CLASSIC_LIMIT);
+        return reply;
+    };
+    reply.truncate(end);
+    reply[2] |= 0x02;
+    // One question, nothing else.
+    reply[6..12].fill(0);
+    reply
 }
 
 /// True when `reply` is a refusal.
@@ -234,6 +320,52 @@ mod tests {
         for no in ["8.8.8.8", "100.128.0.1", "::1"] {
             assert!(!is_private_source(no.parse().unwrap()), "{no}");
         }
+    }
+
+    #[test]
+    fn an_answer_must_repeat_the_question() {
+        let asked = query(5);
+        let mut other = query(5);
+        other[HEADER + 1] = b'b';
+        other[2] |= 0x80;
+        assert!(!is_answer_to(&asked, &other));
+        let mut same = asked.clone();
+        same[2] |= 0x80;
+        assert!(is_answer_to(&asked, &same));
+        assert!(!is_answer_to(&asked, &same[..HEADER + 2]));
+    }
+
+    #[test]
+    fn a_big_answer_to_a_plain_query_is_cut_and_marked() {
+        let asked = query(5);
+        let mut big = asked.clone();
+        big[2] |= 0x80;
+        big[7] = 40;
+        big.extend(std::iter::repeat_n(7u8, 1000));
+        let cut = fit_reply(&asked, big.clone());
+        assert_eq!(cut.len(), asked.len());
+        assert_ne!(cut[2] & 0x02, 0, "marked truncated");
+        assert_eq!(&cut[6..12], &[0; 6]);
+        // With EDNS0 asked the same reply passes, and a small one always does.
+        let mut edns = asked.clone();
+        edns[11] = 1;
+        assert_eq!(fit_reply(&edns, big.clone()), big);
+        let small = asked.clone();
+        assert_eq!(fit_reply(&asked, small.clone()), small);
+    }
+
+    #[test]
+    fn the_listen_address_is_excluded_only_on_port_53() {
+        let reserved = Ipv4Addr::new(100, 64, 255, 53);
+        let host = Ipv4Addr::new(127, 0, 0, 1);
+        assert_eq!(
+            own_addresses(std::net::SocketAddrV4::new(host, 53), reserved),
+            [reserved, host]
+        );
+        assert_eq!(
+            own_addresses(std::net::SocketAddrV4::new(host, 5353), reserved),
+            [reserved]
+        );
     }
 
     #[test]
