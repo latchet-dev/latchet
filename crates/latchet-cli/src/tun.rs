@@ -3095,6 +3095,11 @@ mod tests {
     /// A daemon that writes its hosts block while another one keeps
     /// rewriting its own still finds its block afterwards: the other never
     /// writes back a file it read before this write.
+    ///
+    /// Unix only: the lock is taken on the hosts directory, which Windows
+    /// cannot open as a file, and one daemon per machine is the Windows
+    /// support range.
+    #[cfg(unix)]
     #[test]
     fn a_hosts_block_written_while_another_daemon_writes_is_kept() {
         let path = temp_dir().join("hosts");
@@ -5139,6 +5144,8 @@ options edns0
             if let Some(at) = action {
                 let mut key: Vec<String> = args.to_vec();
                 key[at] = String::from("*");
+                // `netsh` carries the metric on add only, as a `metric=` word.
+                key.retain(|word| !word.starts_with("metric="));
                 let key = format!("{program} {}", key.join(" "));
                 let mut entries = self.entries.lock().expect("table lock");
                 if matches!(args[at].as_str(), "replace" | "add") {
