@@ -467,9 +467,14 @@ can open connections through the local addresses it gets as this node. The addre
 is meant to be a bridge address that only the host's own containers reach; the
 option is off by default and refuses `0.0.0.0`. The address also passes names the
 network does not own to the host's name servers, so it works as a DNS forwarder for
-its clients: only queries from private, loopback and link-local sources are
-forwarded, each source is limited to 200 queries per second, and at most 64 are in
-flight.
+its clients: only queries from private, loopback, link-local and shared
+(`100.64.0.0/10`) sources are forwarded, so every machine that shares such a network
+with the address can use it, and only plain IN-class queries for names outside this
+network's own names and reverse zones. Each source is limited to 200 queries per
+second and at most 64 are in flight. An answer to a query without EDNS0 that is
+larger than 512 bytes is cut to its question with the truncation bit set, so a small
+query cannot be turned into a large datagram; a query that asks for EDNS0 gets the
+upstream's answer as it is.
 
 With `--local-proxy`, the node also listens on one loopback address for HTTP and
 SOCKS5, with no password, and for DNS. Any program of the machine can use it, and
