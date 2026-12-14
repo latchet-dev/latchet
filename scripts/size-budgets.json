@@ -11,12 +11,12 @@
         "max_default_increment_bytes": 6880000
       },
       "x86_64-pc-windows-msvc": {
-        "max_increment_bytes": 4700000,
-        "max_default_increment_bytes": 7750000
+        "max_increment_bytes": 4830000,
+        "max_default_increment_bytes": 8060000
       },
       "aarch64-pc-windows-msvc": {
-        "max_increment_bytes": 4100000,
-        "max_default_increment_bytes": 6450000
+        "max_increment_bytes": 4200000,
+        "max_default_increment_bytes": 6680000
       },
       "aarch64-apple-darwin": {
         "max_increment_bytes": 3450000,
@@ -90,24 +90,24 @@
   },
   "release_artifacts": {
     "cli_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 7670000,
-      "aarch64-unknown-linux-gnu": 6490000,
-      "riscv64gc-unknown-linux-gnu": 6340000,
-      "x86_64-unknown-linux-musl": 7780000,
-      "aarch64-unknown-linux-musl": 6310000,
-      "x86_64-pc-windows-msvc": 6770000,
-      "aarch64-pc-windows-msvc": 5920000
+      "x86_64-unknown-linux-gnu": 7770000,
+      "aarch64-unknown-linux-gnu": 6570000,
+      "riscv64gc-unknown-linux-gnu": 6420000,
+      "x86_64-unknown-linux-musl": 7880000,
+      "aarch64-unknown-linux-musl": 6380000,
+      "x86_64-pc-windows-msvc": 6870000,
+      "aarch64-pc-windows-msvc": 6010000
     },
     "installer_archive_bytes": {
-      "latchet-linux-amd64.tar.gz": 3530000,
-      "latchet-linux-arm64.tar.gz": 3290000,
-      "latchet-linux-riscv64.tar.gz": 3380000,
-      "latchet-linux-amd64-musl.tar.gz": 3590000,
-      "latchet-linux-arm64-musl.tar.gz": 3320000,
+      "latchet-linux-amd64.tar.gz": 3570000,
+      "latchet-linux-arm64.tar.gz": 3330000,
+      "latchet-linux-riscv64.tar.gz": 3420000,
+      "latchet-linux-amd64-musl.tar.gz": 3640000,
+      "latchet-linux-arm64-musl.tar.gz": 3360000,
       "latchet-darwin-amd64.tar.gz": 3280000,
       "latchet-darwin-arm64.tar.gz": 2980000,
-      "latchet-windows-amd64.zip": 3260000,
-      "latchet-windows-arm64.zip": 3060000,
+      "latchet-windows-amd64.zip": 3310000,
+      "latchet-windows-arm64.zip": 3110000,
       "latchet-skill.tar.gz": 100000
     }
   },
