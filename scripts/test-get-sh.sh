@@ -138,6 +138,8 @@ network_check ok '3f2b8c1e-9d4a-4c6e-8f10-2a7b5d9e0c11'
 network_check bad ''
 network_check bad 'a b'
 network_check bad 'a;rm'
+network_check bad '-abc'
+network_check bad '--env-file'
 network_check bad "$(printf 'a%.0s' $(seq 1 65))"
 grep -q 'set -- "\$@" --network "\$network_id"' "$here/get.sh" && echo 'PASS network id is passed to login' || { echo 'FAIL network id is not passed to login'; failures=$((failures + 1)); }
 if sh "$here/get.sh" --network 'a;b' 2>&1 | grep -q 'network ID is invalid'; then echo 'PASS get.sh refuses a bad network id'; else echo 'FAIL get.sh accepts a bad network id'; failures=$((failures + 1)); fi

@@ -397,10 +397,14 @@ fn clip(text: &str, limit: usize) -> String {
 /// Longest network ID the sign-in server accepts as a hint.
 const NETWORK_HINT_MAX: usize = 64;
 
-/// Checks the text given to `--network`: an ID is letters, digits, dashes and underscores,
-/// so nothing odd reaches the request.
+/// Checks the text given to `--network`: an ID starts with a letter or digit
+/// and contains only letters, digits, dashes and underscores, so nothing odd
+/// (or looking like another CLI flag) reaches the request.
 pub fn parse_network_hint(raw: &str) -> Result<String, String> {
-    if !raw.is_empty()
+    if raw
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
         && raw.len() <= NETWORK_HINT_MAX
         && raw
             .bytes()
@@ -408,7 +412,7 @@ pub fn parse_network_hint(raw: &str) -> Result<String, String> {
     {
         Ok(raw.to_owned())
     } else {
-        Err("a network ID has letters, digits and dashes only, up to 64 characters; copy it from the panel".to_owned())
+        Err("a network ID starts with a letter or digit and uses letters, digits, dashes and underscores only, up to 64 characters; copy it from the panel".to_owned())
     }
 }
 
@@ -968,6 +972,8 @@ mod tests {
         assert!(parse_network_hint("").is_err());
         assert!(parse_network_hint("a b").is_err());
         assert!(parse_network_hint("a;b").is_err());
+        assert!(parse_network_hint("-abc").is_err());
+        assert!(parse_network_hint("--env-file").is_err());
         assert!(parse_network_hint(&"a".repeat(65)).is_err());
     }
 

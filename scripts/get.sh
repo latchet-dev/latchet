@@ -44,10 +44,11 @@ xml_text() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\
 # A command or a link on its own line; the paragraph that follows adds the blank line after it.
 indented() { printf '\n    %s\n' "$1"; }
 
-# A network ID as the panel shows it: letters, digits, dashes and underscores, up to 64.
+# A network ID as the panel shows it: starts with a letter or digit, then
+# letters, digits, dashes and underscores, up to 64 characters.
 network_id_ok() {
     case "$1" in
-        ''|*[!A-Za-z0-9_-]*) return 1 ;;
+        ''|-*|_*|*[!A-Za-z0-9_-]*) return 1 ;;
     esac
     [ "${#1}" -le 64 ]
 }

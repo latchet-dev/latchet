@@ -23,7 +23,7 @@ param(
     [switch]$Tun,
     [ValidateSet('server')]
     [string]$Kind,
-    [ValidateScript({ $_ -cmatch '\A[A-Za-z0-9_-]{1,64}\z' })]
+    [ValidateScript({ $_ -cmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' })]
     [string]$Network
 )
 
