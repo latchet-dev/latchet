@@ -193,11 +193,17 @@ fn is_answer_to(query: &[u8], reply: &[u8]) -> bool {
     let Some(end) = question_end(query) else {
         return false;
     };
-    // The reply repeats the one question, byte for byte up to the case of
-    // the name; a different question is a stray or a forged datagram.
+    // The reply repeats the one question: the name up to its case, and the
+    // QTYPE/QCLASS that follow it exactly. Those last 4 bytes are binary, not
+    // text, so folding their case along with the name would also match a
+    // reply for a different, case-flipped type (HTTPS 65 vs the lower-case
+    // 'a' of 97) or class; a different question is a stray or a forged
+    // datagram either way.
+    let name_end = end - 4;
     u16::from_be_bytes([reply[4], reply[5]]) == 1
         && reply.len() >= end
-        && reply[HEADER..end].eq_ignore_ascii_case(&query[HEADER..end])
+        && reply[HEADER..name_end].eq_ignore_ascii_case(&query[HEADER..name_end])
+        && reply[name_end..end] == query[name_end..end]
 }
 
 /// A reply that fits what the asker said it can take.
@@ -377,5 +383,20 @@ mod tests {
         reply[1] ^= 1;
         assert!(!is_answer_to(&asked, &reply));
         assert!(!is_answer_to(&asked, &asked));
+    }
+
+    /// QTYPE and QCLASS are binary fields, not text: a reply for QTYPE 97
+    /// must not be read as answering a query for QTYPE 65, even though
+    /// `eq_ignore_ascii_case` folds the ASCII letters 'A' (65) and 'a' (97)
+    /// as equal.
+    #[test]
+    fn qtype_is_compared_byte_exact_not_case_folded() {
+        let mut asked = query(5);
+        asked[16] = 65;
+        let mut reply = asked.clone();
+        reply[2] |= 0x80;
+        assert!(is_answer_to(&asked, &reply));
+        reply[16] = 97;
+        assert!(!is_answer_to(&asked, &reply));
     }
 }
