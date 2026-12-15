@@ -1,0 +1,44 @@
+name: Verify release
+
+# Checks from the outside that every place users get Latchet from serves a
+# release: registries, images, chart and Go module, and unless left out the
+# download and docs sites. The release workflow calls it last, without the
+# sites; run it by hand once the signed sites are uploaded.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      check_sites:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release to check (for example 0.2.0)
+        type: string
+        required: true
+      check_sites:
+        description: Also check the download and docs sites
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check every channel
+        env:
+          VERSION: ${{ inputs.version }}
+          SKIP_SITES: ${{ inputs.check_sites && '0' || '1' }}
+        run: |
+          set -euo pipefail
+          VERSION="${VERSION#v}"
+          go_version="$(sed -n "s/^${VERSION}=//p" scripts/go-module-versions.txt)"
+          bash scripts/verify-release.sh "$VERSION" "${go_version:-$VERSION}"

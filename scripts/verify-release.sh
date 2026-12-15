@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Check, from the outside, that every place a user gets Latchet from serves one
+# release: the registries, the container images and chart, the Go module, the
+# download site (installers, versioned copies, SDK bundles, provenance) and the
+# docs site. Each check fetches what a user would fetch; nothing is trusted from
+# a build log. Exits non-zero when any check fails and prints every failure.
+#
+# Usage: scripts/verify-release.sh VERSION [GO_VERSION]
+#   GO_VERSION defaults to VERSION; it differs only when a Go tag had to be
+#   replaced by a later one (a Go version can never be re-published).
+#   SKIP_SITES=1 leaves out the download and docs sites, which are signed and
+#   uploaded by hand after the release workflow.
+# Needs curl, python3 and docker (for the Go build and the image checks).
+set -uo pipefail
+
+VERSION="${1:?usage: scripts/verify-release.sh VERSION [GO_VERSION]}"
+GO_VERSION="${2:-$VERSION}"
+GET="${LATCHET_GET:-https://get.latchet.dev}"
+DOCS="${LATCHET_DOCS:-https://docs.latchet.dev}"
+failures=0
+ok() { printf 'ok    %s\n' "$1"; }
+bad() { printf 'FAIL  %s\n' "$1"; failures=$((failures + 1)); }
+check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else bad "$name"; fi; }
+body_is() { [ "$(curl -fsS --max-time 20 "$1")" = "$2" ]; }
+has() { curl -fsS --max-time 20 -o /dev/null "$1"; }
+json_field() { curl -fsS --max-time 20 "$1" | python3 -c "import json,sys; d=json.load(sys.stdin); print($2)"; }
+
+# Registries.
+for crate in latchet-proto latchet-core latchet; do
+    [ "$(curl -fsS -A latchet-verify "https://crates.io/api/v1/crates/$crate" | python3 -c 'import json,sys; print(json.load(sys.stdin)["crate"]["max_version"])')" = "$VERSION" ] \
+        && ok "crates.io $crate is $VERSION" || bad "crates.io $crate is $VERSION"
+done
+[ "$(json_field https://pypi.org/pypi/latchet/json 'd["info"]["version"]')" = "$VERSION" ] && ok "PyPI latchet is $VERSION" || bad "PyPI latchet is $VERSION"
+wheels="$(json_field "https://pypi.org/pypi/latchet/$VERSION/json" 'len(d["urls"])' 2>/dev/null || echo 0)"
+[ "$wheels" -ge 8 ] && ok "PyPI $VERSION has 7 wheels and the source ($wheels files)" || bad "PyPI $VERSION has 7 wheels and the source ($wheels files)"
+for pkg in latchet latchet-linux-x64-gnu latchet-linux-x64-musl latchet-linux-arm64-gnu latchet-linux-riscv64-gnu \
+    latchet-darwin-x64 latchet-darwin-arm64 latchet-win32-arm64-msvc; do
+    check "npm $pkg@$VERSION" has "https://registry.npmjs.org/$pkg/$VERSION"
+done
+
+# Images and chart.
+for image in latchet latchet-server latchet-relay; do
+    check "image ghcr.io/latchet-dev/$image:$VERSION" docker manifest inspect "ghcr.io/latchet-dev/$image:$VERSION"
+done
+check "Helm chart $VERSION" docker run --rm alpine/helm:3.17.3 show chart oci://ghcr.io/latchet-dev/charts/latchet --version "$VERSION"
+
+# Go: the proxy's latest is this release, and a program links against it the way a user builds.
+[ "$(json_field https://proxy.golang.org/latchet.dev/latchet/@latest 'd["Version"]')" = "v$GO_VERSION" ] \
+    && ok "Go proxy latest is v$GO_VERSION" || bad "Go proxy latest is v$GO_VERSION"
+check "go get latchet.dev/latchet@v$GO_VERSION builds and links" docker run --rm golang:1.23 sh -c "
+    mkdir /t && cd /t && go mod init t >/dev/null 2>&1 &&
+    printf 'package main\nimport (\"fmt\"; _ \"latchet.dev/latchet\")\nfunc main(){fmt.Println(1)}\n' > main.go &&
+    go get latchet.dev/latchet@v$GO_VERSION && go build -o x . && ./x"
+
+# Download site: the root points at this release, and its versioned copies exist.
+if [ "${SKIP_SITES:-0}" != 1 ]; then
+check "$GET/latest is $VERSION" body_is "$GET/latest" "$VERSION"
+check "$GET/VERSION names $VERSION" sh -c "curl -fsS '$GET/VERSION' | grep -qx 'version $VERSION'"
+check "$GET/provenance.json is $VERSION" sh -c "curl -fsS '$GET/provenance.json' | grep -q '\"version\": \"$VERSION\"'"
+check "$GET/SHA256SUMS equals $VERSION/SHA256SUMS" sh -c "[ \"\$(curl -fsS '$GET/SHA256SUMS')\" = \"\$(curl -fsS '$GET/$VERSION/SHA256SUMS')\" ]"
+for file in SHA256SUMS.sig VERSION provenance.json k8s.yaml; do
+    check "$GET/$VERSION/$file" has "$GET/$VERSION/$file"
+done
+check "$GET/sdk/$VERSION/SHA256SUMS" has "$GET/sdk/$VERSION/SHA256SUMS"
+check "$GET/sdk/$VERSION/SHA256SUMS.sig" has "$GET/sdk/$VERSION/SHA256SUMS.sig"
+check "get.sh installs $VERSION" sh -c "curl -fsS '$GET/get.sh' | grep -q 'SHA256SUMS'"
+
+# Docs site.
+check "$DOCS/llms.txt mentions $VERSION" sh -c "curl -fsS '$DOCS/llms.txt' | grep -q '$VERSION'"
+fi
+
+echo
+if [ "$failures" -gt 0 ]; then
+    echo "verify-release: $failures check(s) failed for $VERSION"
+    exit 1
+fi
+echo "verify-release: every channel serves $VERSION"
