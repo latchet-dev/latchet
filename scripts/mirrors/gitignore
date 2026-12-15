@@ -1,7 +1,6 @@
 /target/
 /native/target/
 /dist/
-/lib/
 **/target/
 **/node_modules/
 **/__pycache__/
