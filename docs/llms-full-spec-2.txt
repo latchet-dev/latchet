@@ -248,9 +248,10 @@ Rules:
 
 * Each side offers exactly the ALPN of its transport. A client that offers only
   other names is rejected by TLS.
-* TLS completes when a client offers no ALPN at all; the server then closes the
-  connection without sending a frame, and a client whose server selected no
-  ALPN closes it without sending a frame.
+* TLS completes when a client offers no ALPN at all. The server then closes the
+  connection without sending a frame.
+* A client whose server selected no ALPN also closes the connection without
+  sending a frame.
 * The ALPN of the control channel (`latchet-ctl/1`) identifies the framing, not
   the protocol version, and stays the same in every protocol version: the
   version is checked in `register` (section 2).

@@ -189,27 +189,13 @@ later join key can grant it.
 
 ## Public ingress
 
-On the hosted service (`https://app.latchet.dev`), public ingress is HTTPS-only
+On the hosted service (https://app.latchet.dev), public ingress is HTTPS-only
 and managed separately under the network's **Public ingress** tab (or
 `POST /api/v1/orgs/<org>/networks/<network>/ingress`), terminated by Latchet's
 edge servers. Leave `"endpoints": []` in hosted policy documents. For raw
 public TCP or UDP services behind your own reverse proxy, see
 [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md).
-
-On a self-hosted server running a `--gateway` node, public ingress entries live
-in the policy document's `endpoints` array and go through the same review as
-policy, because they publish a port on a gateway's public address:
-
-```json
-{"name": "demo", "gateway": "node:gw1", "listen": "tcp:8443",
- "target": "node:web", "port": "tcp:8000",
- "allow_cidrs": ["203.0.113.0/24"], "expires_at": "2027-06-01T00:00:00Z"}
-```
-
-`allow_cidrs` is required; the whole internet must be written as
-`0.0.0.0/0`. `expires_at` is optional and must be in the future. A gateway
-public ingress entry adds one implicit permission (gateway → target port) and
-nothing else.
+For self-hosted `--gateway` nodes, see [Self-hosted](reference/policy-guide.md#self-hosted).
 
 An agent must never add public ingress on its own initiative, and never at all
 without the human explicitly asking for it: it is a public port, and it goes
@@ -379,8 +365,8 @@ policy is the first gate and it should already say no.
 
 ## If an access is denied
 
-`latchet doctor --json --connect NODE:PORT` names the failing check. On the
-hosted service (`https://app.latchet.dev`), the human can inspect recent denied
+`latchet doctor --json --connect <node>:<port>` names the failing check. On the
+hosted service (https://app.latchet.dev), the human can inspect recent denied
 connections under the network's **Activity** tab and active rules under
 **Access**. Read the reason before changing anything:
 
@@ -401,9 +387,29 @@ server's data directory and run policy commands on the administration machine
 ```sh
 latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json
 latchet-server --json --data "$SERVER_DATA_DIR" admin policy propose latchet-policy.json
-latchet-server --json --data "$SERVER_DATA_DIR" admin policy apply "$PROPOSAL_ID" --yes-i-reviewed "$PROPOSAL_ID"
-latchet-server --json --data "$SERVER_DATA_DIR" admin policy explain SRC DST tcp:PORT
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy apply '<proposal-id>' --yes-i-reviewed '<proposal-id>'
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy explain <src> <dst> tcp:<port>
 ```
+
+On a self-hosted server running a `--gateway` node, public ingress entries live
+in the policy document's `endpoints` array and go through the same review as
+policy:
+
+```json
+{
+  "name": "demo",
+  "gateway": "node:gw1",
+  "listen": "tcp:8443",
+  "target": "node:web",
+  "port": "tcp:8000",
+  "allow_cidrs": ["203.0.113.0/24"],
+  "expires_at": "2027-06-01T00:00:00Z"
+}
+```
+
+`allow_cidrs` is required; the whole internet must be written as `0.0.0.0/0`.
+`expires_at` is optional and must be in the future. A gateway public ingress
+entry adds one implicit permission (gateway → target port) and nothing else.
 
 
 <!-- source: https://docs.latchet.dev/reference/cold-standby.md -->
@@ -417,15 +423,15 @@ you). It describes **cold standby**: one primary `latchet-server` runs, a
 second machine holds a restored copy, and an operator switches them manually.
 
 **At most one control plane may serve a network at any time.** Running two
-servers from copies of the same data splits the network and causes map and
+servers from copies of the same data splits the network and causes peer and
 policy divergence. Confirm the primary is stopped before starting the standby.
 
 ## The two commands
 
-- `latchet-server --data DIR admin backup --out FILE`: creates one consistent
+- `latchet-server --data <dir> admin backup --out <file>`: creates one consistent
   JSON backup bundle (mode `0600`) over the running server's local admin socket.
   Protect it like `server.key`.
-- `latchet-server --data DIR restore --from FILE`: restores the data directory
+- `latchet-server --data <dir> restore --from <file>`: restores the data directory
   with the server stopped (pass `--force` to overwrite a non-empty directory).
 
 ## Periodic backup
@@ -436,7 +442,7 @@ Run on the primary while it serves:
 latchet-server --data /srv/latchet admin backup --out /backups/latchet-backup.json
 ```
 
-Store backups off-host with mode `0600` and keep multiple generations.
+Store backups off-host with mode `0600` and keep multiple copies.
 
 ## Restore on the standby machine
 
@@ -801,34 +807,34 @@ In-memory data store that speaks RESP.
 
 # Verify an approval log
 
-On the hosted service at <https://app.latchet.dev>, view or export organization
-audit logs as JSONL or CSV from the **Audit log** page or the hosted REST API.
+On the hosted service at <https://app.latchet.dev>, export the audit log as JSONL
+or CSV from the **Audit log** page or the REST API. This page is for a
+self-hosted `latchet-server`.
 
-`latchet audit verify` verifies a self-hosted `latchet-server` approval log
-export offline without contacting the control plane. The self-hosted approval
-log records policy applies, node tag changes, cross-organization approvals and
-cross-organization revocations. Each entry identifies the document by its
-digest; the export contains neither the document nor application traffic.
+`latchet audit verify` checks a self-hosted approval log export offline. It does
+not contact the server. The log records policy applies, node tag changes, and
+cross-organization approvals and revocations. It holds each document's digest,
+not the document or any traffic.
 
 ## Check one export
 
-On a self-hosted server, ask the operator for an export directory
+Ask the operator for an export directory
 (`latchet-server admin audit export --out export`) and the log public key
-(`latchet-server admin audit key`). Get the public key over a trusted channel
-and set `LOG_KEY` to its 64 hexadecimal characters.
+(`latchet-server admin audit key`). Get the key over a trusted channel and set
+`LOG_KEY` to its 64 hexadecimal characters.
 
 ```sh
 latchet audit verify export --log-key "$LOG_KEY"
 ```
 
-The verifier checks the entries, the signature on `checkpoint.txt` and that the
+The verifier checks the entries, the signature on `checkpoint.txt`, and that the
 checkpoint matches the entries. On success it prints the origin, entry count and
-root hash. Use `--json` for structured output.
+root hash. Add `--json` for structured output.
 
 ## Check that the log only grew
 
-Save `checkpoint.txt` from a verified export. For the next review, put the new
-export in `new-export/` and compare it with the checkpoint you saved as
+Save `checkpoint.txt` from each verified export. At the next review, put the new
+export in `new-export/` and compare it with the saved checkpoint, here named
 `previous-checkpoint.txt`:
 
 ```sh
@@ -836,8 +842,7 @@ latchet audit verify new-export --log-key "$LOG_KEY" --previous previous-checkpo
 ```
 
 The verifier confirms that the new export contains every record from the earlier
-export. Keep the key and a verified checkpoint where the control plane cannot
-change them.
+one. Keep the key and the checkpoint where the server cannot change them.
 
 ## What failure means
 
@@ -847,16 +852,21 @@ change them.
 | `audit_inconsistent` | Use a checkpoint from the same log and network. If it still fails, investigate a rewrite or replacement of the log. |
 | `not_found` | Ask the operator for a complete export. |
 
-A verified log proves what was recorded. To detect an omitted apply, compare the
-recorded policy version and digest with the approved policy you kept separately.
-A new log key starts a new log; a checkpoint from the old log cannot prove
-continuity for the new one. See the [approval log specification](spec/approvals.md)
-for the format and limits.
+A verified log proves what was recorded. It cannot show that an apply is missing.
+To find one, compare the recorded policy versions and digests with the approved
+policies you kept separately.
+
+A new log key starts a new log. A checkpoint from the old log cannot prove
+continuity for the new one.
+
+See the [approval log specification](spec/approvals.md) for the format and limits.
 
 
 <!-- source: https://docs.latchet.dev/verify.md -->
 
 # Verify a release package
+
+Check that a download is a genuine Latchet release before you install it.
 
 ## What you need
 
@@ -864,17 +874,16 @@ for the format and limits.
    `SHA256SUMS.sig` from `https://get.latchet.dev`.
 2. **The release signers**: save these two lines as a file named
    `allowed_signers`. They are the public keys of the two hardware keys that
-   sign Latchet releases; a signature from either one is accepted.
+   sign releases. A signature from either one is accepted.
 
 ```text
 release@latchet.dev namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIIdP+lZJ55K4bDkvR9MRfmr0QooNqyuVJqs027wbepfbAAAAE3NzaDpsYXRjaGV0LXJlbGVhc2U=
 release@latchet.dev namespaces="latchet-release" sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIK3f6ZovNmjW93a8EudhEaou9r/pnFWNfrS4Nq46NhnJAAAAE3NzaDpsYXRjaGV0LXJlbGVhc2U=
 ```
 
-3. **`ssh-keygen`** from OpenSSH 8.2 or newer. It is already installed on
-   macOS and current Linux systems. Windows 10 ships OpenSSH 8.1, which is too
-   old; recent cumulative updates replace it with 9.5. Run
-   `ssh -V` to see which version a machine has.
+3. **`ssh-keygen`** from OpenSSH 8.2 or newer. macOS and current Linux have it.
+   Windows 10 ships OpenSSH 8.1, which is too old, but recent updates bring 9.5.
+   Run `ssh -V` to see the version.
 
 ## Check the signature
 
@@ -883,8 +892,9 @@ ssh-keygen -Y verify -f allowed_signers -I release@latchet.dev -n latchet-releas
 ```
 
 A good signature prints `Good "latchet-release" signature for release@latchet.dev`.
-Any other output means the files are not a Latchet release; do not install them.
-On Windows, run the command in `cmd.exe`: PowerShell does not support `<`.
+Any other output means the files are not a Latchet release. Do not install them.
+
+On Windows, run the command in `cmd.exe`. PowerShell does not support `<`.
 
 ## Check the archive integrity
 
@@ -893,11 +903,12 @@ sha256sum -c --ignore-missing SHA256SUMS          # Linux
 shasum -a 256 -c --ignore-missing SHA256SUMS      # macOS
 ```
 
-On Windows (PowerShell), compare the output of `Get-FileHash <archive>.zip -Algorithm SHA256`
-with the matching line in `SHA256SUMS`.
+On Windows (PowerShell), compare the output of
+`Get-FileHash <archive>.zip -Algorithm SHA256` with the matching line in
+`SHA256SUMS`.
 
-Each file you downloaded must print `OK` (or match the digest in `SHA256SUMS`).
-`--ignore-missing` skips the archives for other platforms that you did not download.
+Each archive you downloaded must print `OK` or match its line in `SHA256SUMS`.
+`--ignore-missing` skips the archives for platforms you did not download.
 
 
 <!-- source: https://docs.latchet.dev/threat-model.md -->
@@ -915,7 +926,7 @@ an attacker gains by compromising one part of a deployment.
 | Application payload | The data that travels between two processes. It must stay confidential and unmodified while it crosses relays, the control plane and the public internet. |
 | Policy | It decides which process may reach which published port. A wrong policy exposes a service. |
 | Join keys | A join key lets a new node enter the network with the tags the key grants. It is a bearer credential until it expires or is revoked. |
-| Node and service inventory (the network map) | Names, addresses, published ports, tags and connection metadata. It is sensitive even when payload is not. |
+| Node and service inventory | Names, addresses, published ports, tags and connection metadata. The server sends nodes the part they may see, with the compiled allow lists (the network map). It is sensitive even when payload is not. |
 | Availability | The network must not be trivially turned off by an outsider or by one bad peer. |
 | Server state | Nodes, keys, policy and the proposal history held by the control plane. |
 | Approval log key (`audit.key`) | The control plane signs the policy-apply log with it. Whoever holds it can forge log entries and checkpoints. |
@@ -961,9 +972,9 @@ controls it, they can:
 
 - **Add a node of their own to a network and give it access.** Nodes trust the
   public keys, endpoints and compiled allow lists that the server puts in the
-  network map. A malicious server can therefore list an attacker node as a peer
-  and claim that the policy allows it to reach a protected port. When the
-  destination node publishes that port, the attacker node is accepted.
+  network map. A malicious server can list an attacker node as a peer and claim
+  that the policy allows it to reach a protected port. If the destination node
+  publishes that port, the attacker node is accepted.
 - **Remove nodes and change policy**, which is denial of service for the whole
   network.
 - **Issue join keys** with any tags and lifetime the attacker wants, and
@@ -978,12 +989,12 @@ controls it, they can:
   delay and observe (see section 4).
 - **Announce a next server key of its own.** Whoever holds the current server
   private key can sign an announcement for any next key, and a node that
-  verifies it with the key it pins accepts the switch. Server key rotation
-  therefore does not defend against a leaked current key: it bounds how long a
-  key that is being retired normally can be used, and it lets a healthy network
-  change its identity without re-issuing every join key. If the current key may
-  have leaked, the only recovery is a new join key after the switch, or the
-  network lock, whose network key is not affected by a server key rotation.
+  verifies it with the key it pins accepts the switch. Rotation therefore does
+  not defend against a leaked current key. It bounds how long a retiring key can
+  be used, and it lets a healthy network change its server key without
+  re-issuing every join key. If the current key may have leaked, the only
+  recovery is a new join key after the switch, or the network lock, whose network
+  key a server key rotation does not affect.
 
 What a compromised control plane **cannot** do: read or modify application
 payload, impersonate a node to another node (it has no node private keys), or
@@ -1032,12 +1043,12 @@ gives an attacker:
 - **The plaintext of the public connections it terminates.** A public client's
   TCP connection ends at the gateway and is carried to the target inside the
   end-to-end encrypted node session. The gateway is an endpoint of that
-  session, so it sees the bytes it forwards. Public ingress forwards at the transport layer,
-  not a security boundary against the gateway itself; if the application
-  protocol inside carries its own TLS, the gateway sees ciphertext.
-- **Reachability exactly as wide as its policy allows.** The network map gives
-  a gateway only the target ports of the entries it serves, so a compromised
-  gateway cannot reach other in-network services beyond those entries.
+  session, so it sees the bytes it forwards. Public ingress forwards at the
+  transport layer, so it is not a boundary against the gateway itself. If the
+  application protocol inside carries its own TLS, the gateway sees ciphertext.
+- **Reachability exactly as wide as its policy allows.** A gateway learns only
+  the target ports of the entries it serves, so a compromised gateway cannot
+  reach other in-network services.
 
 Operators should treat a public ingress gateway as part of the internet-facing
 attack surface and run it with as little else as possible. On the hosted
@@ -1166,19 +1177,22 @@ source address in its connection events.
 
 ## 9. Known limitations
 
-- Node names, TUN ping/traceroute, and DNS answers support IPv4 (the local addresses of TUN mode) and derived IPv6 (`fd00::/8`); off-network routed targets and TUN exit routes are IPv4-only. Control and relay endpoints support IPv4 and IPv6.
+- Node names, TUN ping and traceroute, and DNS answers support IPv4 (the local addresses of TUN mode) and derived IPv6 (`fd00::/8`).
+- Off-network routed targets and TUN exit routes are IPv4-only.
+- Control and relay endpoints support IPv4 and IPv6.
 - An outbound proxy sees destination, timing and traffic volume; pinned TLS excludes proxies that terminate TLS.
 - The control plane sees network metadata, and the relay sees transport metadata; neither sees application payload.
 - Network lock is experimental and off by default; see [network lock](threat-model.md#10-when-the-network-lock-is-enabled) before relying on it.
 - Packet sizes and timing are visible on the path.
 - Ticket and identity expiry depend on synchronized clocks.
 - Treat join keys and delegated tokens as bearer credentials.
-- Key exchange is post-quantum hybrid (X25519 plus ML-KEM-768) for peer sessions, the control connection and the relay TCP fallback when both ends and the CPU support it, so traffic recorded today cannot be opened later by a quantum computer through the key exchange. Node identity and handshake signatures are Ed25519 and are not post-quantum. A peer or CPU without the hybrid group falls back to X25519 without an error; `latchet status --json` shows the group in use (`control_kx`, and `kx` on each peer).
+- Key exchange is post-quantum hybrid (X25519 plus ML-KEM-768) for peer sessions, the control connection and the relay TCP fallback, when both ends and the CPU support it. Traffic recorded today cannot be opened later by a quantum computer through the key exchange.
+- Node identity and handshake signatures are Ed25519 and are not post-quantum.
+- A peer or CPU without the hybrid group falls back to X25519 without an error. `latchet status --json` shows the group in use (`control_kx`, and `kx` on each peer).
 - A TUN host sees plaintext.
 - Public ingress is an internet-facing listener, limited by policy to its configured source ranges.
 - After node removal reaches a peer, existing streams can drain for up to 1500 ms; new streams and datagrams are refused.
 - Rate limits and bounded queues reduce denial-of-service risk, but floods and compromised infrastructure can disrupt availability.
-
 
 ## 10. When the network lock is enabled
 
@@ -1327,20 +1341,21 @@ reverse zone of the local address block.
   resolver file stays a symlink. This is not the default because the answerer then
   sees every query of the machine, and a daemon that dies leaves every lookup
   waiting for it first.
-
 - **On Windows**, the daemon adds one rule to the Name Resolution Policy Table
   (NRPT) with the DnsClient PowerShell cmdlets, and sets a connection-specific
-  suffix on its adapter. The rule lives in the registry, not in the process, and
-  it carries a comment that starts with `latchet` and ends with `: managed rule, removed when latchet stops`; the comment holds a short tag of the daemon's state directory, so two daemons on one machine do not remove each other's rules.
-  If the daemon is killed or the machine loses power, the rule stays and keeps
-  sending the network's names to an address nobody answers, until the daemon
-  starts again (it removes old rules first) or the rule is removed by hand; the
-  [uninstall steps](operator/install.md#uninstall) do that. The adapter, its
-  address and its suffix go away with the process. A rule from Group Policy
-  wins over this one for the same domain: if a domain admin sets a rule for a
-  name the network also owns, that name goes where the policy says. The daemon
-  runs PowerShell with the system modules only and reads the script from its
-  standard input, so no name is parsed by a command line.
+  suffix on its adapter.
+  - The rule lives in the registry, not in the process. Its comment starts with
+    `latchet`, ends with `: managed rule, removed when latchet stops`, and holds a
+    short tag of the daemon's state directory, so two daemons on one machine do
+    not remove each other's rules.
+  - If the daemon is killed or the machine loses power, the rule stays and
+    sends the network's names to an address nobody answers. It goes when the
+    daemon starts again (it removes old rules first) or when you remove it by
+    hand with the [uninstall steps](operator/install.md#uninstall). The adapter,
+    its address and its suffix go away with the process.
+  - A rule from Group Policy wins over this one for the same domain.
+  - The daemon runs PowerShell with the system modules only and reads the script
+    from its standard input, so no name is parsed by a command line.
 - **On macOS**, the file the daemon writes for the network suffix in
   `/etc/resolver` has a `search` line. The system then also tries every
   one-label name the machine looks up, such as `intranet`, as that name under
@@ -1387,31 +1402,37 @@ query cannot be turned into a large datagram; a query that asks for EDNS0 gets t
 upstream's answer as it is.
 
 With `--local-proxy`, the node also listens on one loopback address for HTTP and
-SOCKS5, with no password, and for DNS. Any program of the machine can use it, and
-the listener refuses any address that is not loopback. The nodes the map shows, the
-custom names, every name under the network suffix, the host names and networks of
-the node's routes go through the network, and an exit route
-does not widen that. Every other destination is connected directly from this
-machine, which any local program could do without the proxy. Through the network it
-reaches nothing the node could not reach with `--tun`, and a policy that allows less
-on this node allows less through the proxy. A web page gains nothing from it: the
-browser sends only private DNS names and routed addresses through the proxy (and
-only when the local proxy is enabled and either Latchet configured the system
-automatic proxy URL in user mode or the user set the proxy), and public requests go
-direct. A plain request to the port is answered only for the documents it serves.
-Those carry names and networks only, and answer only when the `Host` header names
-the listener, so a name that an attacker points at the loopback address cannot
-read them. In user mode (a non-root, non-ephemeral node), when no other system
-proxy, PAC, or WPAD setting is active, Latchet sets the automatic proxy URL
-(PAC) and restores the previous setting on stop; an existing proxy is never
-overwritten, and the local proxy never changes the system's DNS setting. On
-Windows and Linux (GNOME and KDE) this setting is per-user; on macOS,
-`networksetup` writes the system-wide network service configuration, which
-applies to all local users on the Mac (and on a shared Mac other local users'
-browsers can reach the loopback proxy while it runs). When the daemon stops,
-browsers fall back to direct connections if the local proxy is unreachable.
-System services, root runs, and `--ephemeral` nodes never modify system proxy
-settings.
+SOCKS5, with no password, and for DNS. The listener refuses any address that is not
+loopback.
+
+- **Who can use it.** Any program on the machine.
+- **What goes through the network.** The nodes the map shows, the custom names,
+  every name under the network suffix, and the host names and networks of the
+  node's routes. An exit route does not widen that. Every other destination is
+  connected directly from this machine, which any local program could do without
+  the proxy.
+- **What it adds.** Nothing the node could not reach with `--tun`. A policy that
+  allows less on this node allows less through the proxy.
+- **Web pages.** A page gains nothing from it. The browser sends only private DNS
+  names and routed addresses through the proxy, and only when the local proxy is
+  enabled and either Latchet set the system automatic proxy URL in user mode or the
+  user set the proxy. Public requests go direct.
+- **Plain requests.** A plain request to the port is answered only for the
+  documents it serves. They carry names and networks only, and answer only when the
+  `Host` header names the listener, so a name that an attacker points at the
+  loopback address cannot read them.
+- **System proxy setting.** In user mode (a non-root, non-ephemeral node), when no
+  other system proxy, PAC or WPAD setting is active, Latchet sets the automatic
+  proxy URL (PAC) and restores the previous setting on stop. An existing proxy is
+  never overwritten, and the local proxy never changes the system's DNS setting.
+  System services, root runs and `--ephemeral` nodes never modify system proxy
+  settings.
+- **Scope of that setting.** On Windows and Linux (GNOME and KDE) it is per-user.
+  On macOS, `networksetup` writes the system-wide network service configuration,
+  which applies to all local users, so on a shared Mac other users' browsers can
+  reach the loopback proxy while it runs.
+- **When the daemon stops.** Browsers fall back to direct connections if the local
+  proxy is unreachable.
 
 ## 13. What this model does not cover
 
@@ -1441,15 +1462,9 @@ revocations on its local clock.
 
 # Install a Latchet node
 
-Connect a Linux, macOS, or Windows host (x64 or ARM64; Linux also RISC-V 64-bit)
-to your network. Run the same command again to upgrade; the node keeps its
-identity and settings (see
-[Running the installer again](operator/install.md#running-the-installer-again)).
-
-With the hosted service at `https://app.latchet.dev` you sign in from the
-browser and need no key. For CI, containers, Kubernetes, bulk rollouts and
-machines nobody sits at, use a join key instead (see
-[Unattended installs with a join key](operator/install.md#unattended-installs-with-a-join-key)).
+Connect a Linux, macOS, or Windows machine to your network. For CI, containers
+and machines nobody sits at, use a
+[join key](operator/install.md#unattended-installs-with-a-join-key) instead of the browser.
 
 ## Linux and macOS
 
@@ -1457,66 +1472,64 @@ machines nobody sits at, use a join key instead (see
 curl -fsSL https://get.latchet.dev | sh
 ```
 
-The installer prints a link and a code, and opens the link when the
-session has a browser. Confirm in the browser that this machine may join, and
-the installer carries on by itself. This runs `latchet login`; see
-[Command line reference](reference/cli.md#daemon). A self-hosted server has
-no sign-in page: pass its join key as shown below.
+The installer prints a link and a code, and opens the link if there is a
+browser. Confirm in the browser that this machine may join. The installer then
+finishes by itself. A self-hosted server has no sign-in page; use a join key.
 
-The installer puts `latchet` in `/usr/local/bin`, stores state in
+The installer puts `latchet` in `/usr/local/bin`, keeps state in
 `/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
-on macOS). Check status with `root` or `sudo`:
+on macOS). Check it with `sudo`:
 
 ```sh
 sudo latchet status
 ```
 
-Without systemd on Linux, the daemon runs in the background.
+It supports x64 and ARM64. On Linux it also supports RISC-V 64-bit, which needs
+glibc 2.34 or newer (Ubuntu 22.04, Debian 12 or newer). Without systemd, the
+daemon runs in the background.
 
-On RISC-V (riscv64) Linux the installer needs glibc 2.34 or newer, which
-means Ubuntu 22.04, Debian 12 and anything newer.
+### Options
 
-Pass `--user` to install without root under `~/.local/bin`, with state in
-`~/.latchet`. The node starts when you log in: a systemd user service on Linux,
-a LaunchAgent on macOS. If Linux has no user systemd, the node runs in the
-background and does not start again after a reboot. The installer does not turn
-on lingering, so a user service stops when your last session ends.
+| Option | What it does |
+| --- | --- |
+| `--user` | Install without root, in `~/.local/bin`, with state in `~/.latchet`. |
+| `--tun` | Turn on TUN (see [Userspace or TUN](operator/install.md#userspace-or-tun)). Needs root, so it cannot be combined with `--user`. |
+| `--local-proxy` | Turn on the local HTTP proxy (see [Userspace or TUN](operator/install.md#userspace-or-tun)). Works with every other option. |
+| `--name <node-name>` | Set the node name. |
+| `--router` | Let this node forward traffic for the routes your policy allows. |
+| `--gateway` | Let this node serve public ingress on ports below 1024. |
+| `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
+| `--kind server` | Record the node as a server instead of a computer (browser sign-in only). |
+| `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
 
-Pass `--tun` to turn on TUN (see [Userspace or TUN](operator/install.md#userspace-or-tun)). TUN
-needs root, so `--tun` always installs system-wide and cannot be combined with
-`--user`.
+With `--user`, the node starts when you log in: a systemd user service on
+Linux, a LaunchAgent on macOS. If Linux has no user systemd, the node runs in
+the background and does not start again after a reboot. A user service stops
+when your last session ends, because the installer does not turn on lingering.
 
-Pass `--local-proxy` to also turn on the local HTTP proxy (see
-[Userspace or TUN](operator/install.md#userspace-or-tun)). The service starts with it, and it
-combines with every other option, `--user` and `--ephemeral` included. With
-`--user` (a non-root, non-ephemeral node), Latchet automatically points the
-automatic proxy setting (PAC) at it (per-user on Linux GNOME/KDE; machine-wide
-on macOS) so browsers open private DNS names directly; an existing proxy is left
-unchanged. System installs, root runs, and `--ephemeral` nodes do not change
-system proxy settings and print the PAC URL instead. Command line tools like
-`curl` and `git` can optionally use `eval "$(latchet local-proxy --env)"`. A
-node installed without the option can turn it on later with `latchet set local-proxy on`.
-
-Use `--name NAME` to set the node name, `--router` to let this node forward traffic for routes the policy allows,
-`--gateway` when serving public ingress on ports below 1024, or `--ephemeral`
-with an ephemeral join key to keep the identity in memory.
-When you sign in with the browser, `--kind server` records the node as a server
-in your account instead of a computer. `--network ID` selects that network on
-the confirmation page, so you only confirm; the panel's install command
-carries it.
+With `--local-proxy`, a node installed with `--user` also points the system's
+automatic proxy setting (PAC) at the proxy, so browsers open private DNS names
+directly. It does this per user on Linux GNOME and KDE, and for the whole
+machine on macOS. An existing proxy is left unchanged. System installs, root
+runs and `--ephemeral` nodes leave system proxy settings alone and print the
+PAC URL instead. For `curl` and `git`, run
+`eval "$(latchet local-proxy --env)"`. On a node installed without the option,
+run `latchet set local-proxy on`.
 
 ## Unattended installs with a join key
 
 A join key lets a machine join without anyone at a browser. Pass it as the
-argument, or set `LATCHET_JOIN` and omit the argument to keep the key out of
-shell arguments and history:
+argument:
 
 ```sh
-curl -fsSL https://get.latchet.dev | sh -s -- 'JOIN_KEY'
+curl -fsSL https://get.latchet.dev | sh -s -- '<join-key>'
 ```
 
+To keep the key out of shell arguments and history, set `LATCHET_JOIN` and
+leave out the argument:
+
 ```sh
-export LATCHET_JOIN='JOIN_KEY'   # in practice, read from your secret store
+export LATCHET_JOIN='<join-key>'   # in practice, read from your secret store
 curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 ```
 
@@ -1525,18 +1538,18 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 Run the same command again to upgrade. The node keeps its identity and its
 settings.
 
-`--tun`, `--local-proxy`, `--gateway` and `--router` turn on a setting of the
-node, saved in its state directory, the same as `latchet set tun on` and the
-others. Turn one off with `latchet set`, for example `latchet set local-proxy off`;
-see [Settings](reference/cli.md#settings). Passing one of them to a re-run
-turns that one on and leaves the rest alone.
+`--tun`, `--local-proxy`, `--gateway` and `--router` turn on a node setting,
+the same as `latchet set tun on` and the others. Passing one to a re-run turns
+that one on and leaves the rest alone. Turn one off with `latchet set`, for
+example `latchet set local-proxy off`; see
+[Settings](reference/cli.md#settings).
 
-TUN and the gateway also need a permission of the service: the network
-administration capability for the device, and the right to listen on ports below
-1024. The installer grants it while the setting is on, and takes it away on the
-next run after `latchet set` turned the setting off. `latchet set tun on` on a node whose
-service lacks the permission fails, says so, and the node keeps running as it
-was; run the installer again with `--tun` instead.
+TUN and the gateway also need a permission of the service: network
+administration for the device, and the right to listen on ports below 1024.
+The installer grants it while the setting is on, and takes it away on the next
+run after you turn the setting off. If `latchet set tun on` fails because the
+service lacks the permission, the node keeps running as it was. Run the
+installer again with `--tun` instead.
 
 On Windows, `-Tun`, `-Router` and `-LocalProxy` turn on the same settings.
 
@@ -1555,7 +1568,7 @@ from the declaration at every start instead; see
 
 A node gives the programs on its machine access to the network in one of three ways:
 
-- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. In user mode (non-root, non-ephemeral), Latchet sets the system automatic proxy URL (PAC) when no other proxy is in use (per-user on Windows and Linux GNOME/KDE; machine-wide on macOS), so browsers open private DNS names directly while all other traffic goes out directly; system services, root runs, and `--ephemeral` nodes leave system proxy settings unchanged and print the PAC URL instead. Command line tools like `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](operator/local-proxy.md).
+- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. Browsers open private DNS names directly, and other traffic goes out as before. `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](operator/local-proxy.md).
 - **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
 - **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](operator/node-networking.md#tun-dns-integration).
 
@@ -1563,57 +1576,61 @@ Programs that use the SDK need none of these.
 
 ## Windows
 
-In PowerShell 5.1 or later; add `-Name NAME` to set the node name. Windows
-shows one administrator prompt; choose Yes, and the installer continues in a
-new window that stays open until you press Enter. Without a key the installer
-prints a link and a code, as on Linux, and waits until you confirm in the
-browser:
+Run this in PowerShell 5.1 or later. Windows shows one administrator prompt;
+choose Yes, and the installer continues in a new window that stays open until
+you press Enter. As on Linux, the installer prints a link and a code and waits
+until you confirm in the browser:
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
 ```
 
-For an unattended install, pass a join key:
+For an unattended install, pass a join key. In CI, set `LATCHET_JOIN` and
+leave out `-Key`:
 
 ```powershell
-& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key '<join-key>'
 ```
 
-When the installer has to ask Windows for administrator rights, it hands a join
-key to the administrator window through a file named `key` in a new folder
-`%TEMP%\latchet-<random>`, readable only by you and by administrators. The
-window deletes the file as soon as it has read it, and the folder is removed
-when the installer ends. If the installer is killed in between, that folder can
-stay behind with the key in it; delete it, and revoke the key if others share
-the account.
+To hand a join key to the administrator window, the installer writes it to a
+file named `key` in a new folder `%TEMP%\latchet-<random>`. Only you and
+administrators can read it. The window deletes the file as soon as it has read
+it, and the installer removes the folder when it ends. If the installer is
+killed in between, the folder can stay behind with the key in it. Delete it,
+and revoke the key if others share the account.
 
 The installer places files under `%ProgramFiles%\Latchet` and registers a
 `Latchet` scheduled task running as SYSTEM at boot. Run `latchet status`,
 `latchet expose`, `latchet ping`, or `latchet logout` from an elevated
 PowerShell.
 
-Pass `-User` to install under `%LOCALAPPDATA%\Latchet` without Administrator
-rights, or `-Ephemeral` for a temporary in-memory node. When signing in with
-the browser, pass `-Kind server` to record the node as a server instead of a
-computer, and `-Network ID` to preselect that network on the confirmation page.
-In CI, set `LATCHET_JOIN` and omit `-Key`.
+### Windows options
 
-Pass `-LocalProxy` to also turn on the local HTTP proxy. With `-User` (and
-without `-Ephemeral`), Latchet sets the current user's automatic proxy URL (PAC)
-when no other system proxy is active, so browsers open private DNS names
-directly without Administrator rights. System installs (running as SYSTEM) and
-`-Ephemeral` nodes do not change user proxy settings and print the PAC URL
-instead. To also point a PowerShell session at it for `curl` or `git`, run
-`latchet local-proxy --env | Invoke-Expression`.
+| Option | What it does |
+| --- | --- |
+| `-User` | Install under `%LOCALAPPDATA%\Latchet` without Administrator rights. |
+| `-Ephemeral` | Run a temporary node that lives in memory only. |
+| `-Name <node-name>` | Set the node name. |
+| `-Router` | Let this node forward traffic for the routes your policy allows. |
+| `-Kind server` | Record the node as a server instead of a computer (browser sign-in only). |
+| `-Network <network>` | Preselect the network on the confirmation page. |
+| `-LocalProxy` | Turn on the local HTTP proxy. |
+| `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
 
-Pass `-Tun` to turn on TUN, so every program reaches other nodes by name, for
-example `ping NAME`. TUN needs Administrator rights, so `-Tun` installs for the
-whole computer and cannot be combined with `-User` or `-Ephemeral`. If you
-choose No at the prompt, nothing is installed; run the installer with
-`-User -LocalProxy` to use Latchet without a network adapter. The installer also downloads Wintun, the
-network adapter driver of the WireGuard project, from `www.wintun.net`, checks
-its SHA-256 checksum and its WireGuard LLC signature, and puts `wintun.dll` next
-to `latchet.exe`. See [Windows](operator/node-networking.md#windows).
+With `-LocalProxy` and `-User` (without `-Ephemeral`), Latchet sets the current
+user's automatic proxy URL (PAC) when no other system proxy is active. Browsers
+then open private DNS names directly, without Administrator rights. System
+installs (running as SYSTEM) and `-Ephemeral` nodes leave proxy settings alone
+and print the PAC URL instead. To point a PowerShell session at the proxy for
+`curl` or `git`, run `latchet local-proxy --env | Invoke-Expression`.
+
+If you choose No at the administrator prompt, nothing is installed. To use
+Latchet without a network adapter, run the installer with `-User -LocalProxy`.
+
+With `-Tun`, the installer also downloads Wintun, the network adapter driver of
+the WireGuard project, from `www.wintun.net`. It checks the SHA-256 checksum
+and the WireGuard LLC signature, and puts `wintun.dll` next to `latchet.exe`.
+See [Windows](operator/node-networking.md#windows).
 
 ## Docker
 
@@ -1679,15 +1696,15 @@ See [Run a Latchet node in Kubernetes](operator/kubernetes.md).
 
 ## Verify the download
 
-The installer verifies SHA-256 before unpacking. If `ssh-keygen` (OpenSSH 8.2
-or newer) is in `System32\OpenSSH` on Windows or on `PATH`, it also verifies
-`SHA256SUMS.sig` with the embedded release keys. Without it, or when the
-installed `ssh-keygen` cannot read the embedded release keys (Windows 10 ships
-OpenSSH 8.1 until a recent cumulative update replaces it), the installer says so
-and checks SHA-256 only. That choice depends on the tool and the embedded keys,
-never on the downloaded signature. When `ssh-keygen` can read the keys, any
-signature that does not verify stops the install. For manual checks, see
-[Verify a release](verify.md).
+The installer checks the SHA-256 checksum before it unpacks anything. It also
+checks the signature in `SHA256SUMS.sig` when `ssh-keygen` (OpenSSH 8.2 or
+newer) is in `System32\OpenSSH` on Windows or on `PATH`. Without it, the
+installer says so and checks the checksum only. The same happens when the
+installed `ssh-keygen` cannot read the embedded release keys, as with the
+OpenSSH 8.1 that Windows 10 ships until a recent update. Which check runs
+depends only on your tools, never on the downloaded signature. If the
+signature is checked and does not verify, the install stops. For manual
+checks, see [Verify a release](verify.md).
 
 ## Uninstall
 
@@ -1790,10 +1807,10 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorActio
   Windows scheduled task, the DNS rule and the hosts file block that Windows TUN mode
   leaves behind, local state directory (`node.key`, `state.json`, daemon
   socket, logs), and `/etc/latchet`.
-* **Kept:** application code and data, other services, and the node record on
-  the control plane (remove it on the **Nodes** tab of the panel at
+* **Kept:** application code and data, other services, and the node's entry on
+  the server (remove it on the **Nodes** tab of the panel at
   <https://app.latchet.dev>, or on a self-hosted server with
-  `latchet-server admin node remove NAME`).
+  `latchet-server admin node remove <node-name>`).
 
 
 <!-- source: https://docs.latchet.dev/operator/kubernetes.md -->
@@ -1804,8 +1821,9 @@ Run a Latchet node in your cluster without root privileges, a virtual network
 device, or `NET_ADMIN`. Configure it through Helm values or a `ConfigMap`.
 
 Create a join key on the **Join keys** tab of your network at
-<https://app.latchet.dev> (or on your self-hosted control server) and export it
-as `LATCHET_JOIN` before running the commands below.
+<https://app.latchet.dev> and export it as `LATCHET_JOIN` before running the
+commands below. On a self-hosted server, create it with `latchet-server`
+instead.
 
 ## Install with Helm (recommended)
 
@@ -1816,10 +1834,11 @@ printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-j
   --from-file=LATCHET_JOIN=/dev/stdin
 ```
 
-Add `--version <version>` to pin a specific chart release. Reading
-`LATCHET_JOIN` from standard input keeps the key out of shell history and
-process arguments. To declare exposed services or the router role, put them in
-`values.yaml` and apply it with `-f`:
+Add `--version <version>` to pin a chart release. Reading `LATCHET_JOIN` from
+standard input keeps the key out of shell history and process arguments.
+
+To declare exposed services or the router role, put them in `values.yaml` and
+apply it with `-f`:
 
 ```yaml
 config:
@@ -1877,7 +1896,7 @@ name on every new TCP connection so Service IP changes keep working.
 Editing the `ConfigMap` takes effect automatically without restarting the pod;
 syntax errors are logged and ignored while active ports stay up.
 
-Other nodes reach an exposed port at `NODE_NAME.latchet.internal:8080` once the
+Other nodes reach an exposed port at `<node-name>.<suffix>:8080` once the
 network policy allows them.
 
 ## Optional: store state in a Kubernetes Secret (Deployment mode)
@@ -1907,7 +1926,7 @@ In Secret mode:
   exits `0` while the daemon responds and is not failed or stopped (including
   while waiting for the initial `latchet-join` Secret).
 * **Readiness** (`latchet --state-dir /var/lib/latchet/node status --ready`):
-  exits `0` only after the node is `registered` and holds a network map.
+  exits `0` only after the node has joined the network and has received its view of it.
 
 Check status with `kubectl`:
 
@@ -1921,18 +1940,19 @@ kubectl -n latchet logs -l app.kubernetes.io/name=latchet
 
 # Operating the control server
 
-For self-hosted deployments. The hosted control plane is at
-<https://app.latchet.dev>.
+For self-hosted deployments. The hosted service at <https://app.latchet.dev>
+needs none of this.
 
 ## Run a server
 
-The control server is `latchet-server`; the relay that carries traffic when
-two nodes cannot reach each other directly is built into it, or runs on its own
-as `latchet-relay`. Both are in the
-[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) repository, in
-`crates/latchet-server` and `crates/latchet-relay`. Use the container images `ghcr.io/latchet-dev/latchet-server` and
-`ghcr.io/latchet-dev/latchet-relay` (tagged with the release), or build them
-from that repository:
+The control server is `latchet-server`. The relay carries traffic when two nodes
+cannot reach each other directly. It is built into the server, or runs on its
+own as `latchet-relay`.
+
+Use the container images `ghcr.io/latchet-dev/latchet-server` and
+`ghcr.io/latchet-dev/latchet-relay` (tagged with the release). Or build them
+from the [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet)
+repository (`crates/latchet-server` and `crates/latchet-relay`):
 
 ```sh
 cargo build --release -p latchet-server -p latchet-relay
@@ -1948,8 +1968,9 @@ latchet-server --data /var/lib/latchet run
 `init` prints the server key and a first join key (`--json` prints them as
 JSON). `--advertise` is the name or address written into join keys; repeat it
 for a standby (see [Running a standby control plane](reference/cold-standby.md)).
-Open TCP 7300 for the control channel and UDP and TCP 7301 for the built-in
-relay. Run `run` under systemd or another supervisor.
+
+Open TCP 7300 for nodes to reach the server, and UDP and TCP 7301 for the
+built-in relay. Run `latchet-server run` under systemd or another supervisor.
 
 Make a join key for each node or group of nodes and install the nodes with it
 ([Install a Latchet node](operator/install.md)):
@@ -1962,18 +1983,18 @@ The administration commands use a local socket in the data directory, so they
 run on the server host, as the user that owns the directory.
 
 With Docker Compose, `packaging/docker/compose.yml` runs the server and a
-standalone relay (the relay on the host network). Create the network without the built-in
-relay first, then start both, then register the relay with the `relay-key` line
-it prints:
+standalone relay (on the host network). Create the network without the
+built-in relay, start both, then register the relay with the `relay-key` line it
+prints:
 
 ```sh
 docker compose -f packaging/docker/compose.yml run --rm server \
     --data /data init --no-relay --advertise net.example.com
 docker compose -f packaging/docker/compose.yml up -d server
-LATCHET_SERVER_KEY=<server key from init> \
+LATCHET_SERVER_KEY='<server-key>' \
     docker compose -f packaging/docker/compose.yml up -d relay
 docker compose -f packaging/docker/compose.yml exec server latchet-server \
-    --data /data admin relay add main "$RELAY_KEY" \
+    --data /data admin relay add main '<relay-key>' \
     --udp net.example.com:7301 --tcp net.example.com:7301
 ```
 
@@ -2009,7 +2030,7 @@ The server owns a data directory (mode `0700`) with these files:
 |---|---|---|
 | `server.key` | 64 lowercase hex characters of the server Ed25519 seed and one `\n` | `0600` |
 | `server.key.next` | Announced next server key and switch time, present while a rotation is scheduled | `0600` |
-| `server.json` | Control-plane state JSON | `0600` |
+| `server.json` | Server state JSON | `0600` |
 | `policy.json` | Active policy document JSON | `0600` |
 | `audit.key` | PKCS#8 Ed25519 key that signs approval log checkpoints | `0600` |
 | `audit-leaves.bin` | Approval log entries, appended in order | `0600` |
@@ -2032,7 +2053,7 @@ latchet-server --data /var/lib/latchet admin backup --out backup.json
 The bundle (mode `0600`) contains `server.json`, `policy.json`, `server.key`,
 the approval log (`audit.key`, `audit-leaves.bin`, `audit-checkpoint.txt`), and
 `server.key.next` when present. Protect it like `server.key`: anyone who can
-read it can operate as the control plane for the network.
+read it can operate as the control server for the network.
 
 Restore a data directory with the server stopped:
 
@@ -2049,7 +2070,7 @@ Nodes report observed connection attempts (kept in aggregated form for up to
 7 days). Export those summaries over the local administration socket:
 
 ```sh
-latchet-server --data /var/lib/latchet admin events export --out events.jsonl [--since UNIX_SECS]
+latchet-server --data /var/lib/latchet admin events export --out events.jsonl [--since <unix-seconds>]
 ```
 
 Each line is one JSON object written with mode `0600`:

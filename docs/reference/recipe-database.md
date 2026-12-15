@@ -1,8 +1,8 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Recipe: reach a database through the network
 
-Most database clients cannot import the SDK. Bridge the peer port to a local
-loopback port and give the client an ordinary connection string.
+Most database clients cannot import the SDK. Forward the database's port to a
+local loopback port and give the client an ordinary connection string.
 
 ## Python
 
@@ -37,9 +37,6 @@ latchet forward add 15432 db:5432
 Point PostgreSQL at `127.0.0.1:15432`. MySQL and Redis work the same way:
 forward the port the database publishes.
 
-The client speaks plain TCP to loopback; Latchet encrypts the tunnel end to end
-to the database node.
-
 ## Repeatable connection strings
 
 The forward port is local to this process. Start the forward before the client
@@ -51,14 +48,20 @@ Draft the smallest rule: application node → database node on the database port
 plus a deny test for a port the database does not serve.
 
 ```json
-{"rules":[{"src":["node:app"],"dst":["node:db"],"ports":["tcp:5432"]}],
- "tests":[{"src":"node:app","dst":"node:db","port":"tcp:5432","expect":"allow"},
-          {"src":"node:app","dst":"node:db","port":"tcp:22","expect":"deny"}],
- "endpoints":[]}
+{
+  "rules": [
+    {"src": ["node:app"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+  ],
+  "tests": [
+    {"src": "node:app", "dst": "node:db", "port": "tcp:5432", "expect": "allow"},
+    {"src": "node:app", "dst": "node:db", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}
 ```
 
 Submit the draft as a proposal under **Access** in the panel
-(`https://app.latchet.dev`) or through the API so a person can approve it.
+(https://app.latchet.dev) or through the API so a person can approve it.
 
 ## What goes wrong
 

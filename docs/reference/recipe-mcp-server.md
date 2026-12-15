@@ -1,25 +1,23 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Recipe: publish an MCP server inside the network
 
-Stdio MCP servers cannot cross a machine boundary: they speak on the standard
-input and output of one process. To let another node use an MCP server, run the
+A stdio MCP server cannot be used from another machine, because it speaks on the
+standard input and output of one process. To let another node use it, run the
 same tools behind an HTTP transport and publish that port inside the network.
-The network then carries the HTTP, and the policy decides which nodes may use
-the tools.
+The policy decides which nodes may use the tools.
 
 ## 1. Choose the transport
 
 - `streamable-http`: POST JSON-RPC to `/mcp`, one endpoint, easiest to publish.
 - `sse`: older clients; publish the same way.
 
-Keep the MCP server bound to `127.0.0.1`. It is the network, not a public
-endpoint, that makes it reachable.
+Keep the MCP server bound to `127.0.0.1`; the node makes it reachable.
 
 ## 2. Add the node
 
 Install the SDK (`pip install latchet` for Python or `npm install latchet` for
 Node.js; see [Installing an SDK](install-sdk.md)). Create a join key under
-**Join keys** in the panel (`https://app.latchet.dev`), pass it as
+**Join keys** in the panel (https://app.latchet.dev), pass it as
 `LATCHET_JOIN`, and add `latchet-state/` to `.gitignore`.
 
 Python, with the official `mcp` package:
@@ -53,9 +51,8 @@ const exposed = await node.expose(8080, '127.0.0.1:8080')   // keep it while ser
 
 ## 3. Publish only the tools needed
 
-Publish only the tools the calling node needs, and follow
-[Guardrails](guardrails.md) (never expose administrative actions through a
-tool wrapper).
+Publish only the tools the calling node needs. Never expose administrative
+actions through a tool wrapper; see [Guardrails](guardrails.md).
 
 ## 4. Prove it from a client node
 

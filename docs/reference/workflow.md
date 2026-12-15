@@ -13,10 +13,10 @@ The [guardrails](guardrails.md) apply to every step.
 1. `latchet --version` must work. If it does not, install the CLI per
    [Install a Latchet node](../operator/install.md). Do not vendor the
    binary into the project or commit it.
-2. `LATCHET_JOIN` must hold a join key that starts with `latchet1.` or `latchet1_`. If it does
-   not, stop and ask the human; never invent one or copy one from a file. Do not
-   continue with a join key that looks truncated, and do not repeat a join key
-   the human pasted into the conversation.
+2. `LATCHET_JOIN` must hold a join key that starts with `latchet1.` or
+   `latchet1_`. If it does not, stop and ask the human. Never invent a key or
+   copy one from a file. Do not continue with a key that looks truncated, and do
+   not repeat a key the human pasted into the conversation.
 
    On the hosted service (`https://app.latchet.dev`) use this wording:
 
@@ -123,8 +123,17 @@ through a router node. Add one only for a target the project really uses and onl
 when the deployment includes a router the human set up.
 
 ```json
-{"routes": [{"name": "crm-db", "via": "node:connector1",
-  "targets": ["10.20.0.5"], "ports": ["tcp:5432"], "src": ["tag:saas"]}]}
+{
+  "routes": [
+    {
+      "name": "crm-db",
+      "via": "node:connector1",
+      "targets": ["10.20.0.5"],
+      "ports": ["tcp:5432"],
+      "src": ["tag:saas"]
+    }
+  ]
+}
 ```
 
 - Name the real router, targets, ports and sources. No `*` sources, no whole
@@ -200,7 +209,7 @@ Give the human:
 
 - Missing join key: ask the human (see Before you start).
 - An access is denied and the draft cannot fix it: run
-  `latchet doctor --json --connect NODE:PORT`, report the failing check, and give
+  `latchet doctor --json --connect <node>:<port>`, report the failing check, and give
   the human the access you need in words and as a test case. In the hosted panel,
   the human can inspect recent denied connections under the network's
   **Activity** tab and active rules under **Access**. Do not widen anything.
@@ -229,11 +238,11 @@ machine (see [Operate a Latchet server](../operator/server.md)):
   ```sh
   latchet-server admin policy check latchet-policy.json
   latchet-server admin policy propose latchet-policy.json
-  latchet-server admin policy apply "$PROPOSAL_ID" --yes-i-reviewed "$PROPOSAL_ID"
+  latchet-server admin policy apply '<proposal-id>' --yes-i-reviewed '<proposal-id>'
   ```
 
-  `policy check` prints one line per test with the number of registered node
-  pairs it checked, the reachability changes and the `widening` flag; a test
+  `policy check` prints one line per test with the number of node pairs it
+  checked, the reachability changes and the `widening` flag; a test
   that matched no node passed without checking anything.
 - **Explain a denial**: the operator can run
-  `latchet-server admin policy explain SRC DST tcp:PORT`.
+  `latchet-server admin policy explain <src> <dst> tcp:<port>`.

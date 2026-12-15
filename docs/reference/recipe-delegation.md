@@ -1,18 +1,15 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Recipe: mint an identity for a sub-agent
 
-An orchestrator starts short-lived workers (one sandbox per task, one sub-agent
-per session) and gives each worker its own scoped identity.
-
-A worker's identity is a join key. On the hosted service (`https://app.latchet.dev`),
-the orchestrator creates one join key per worker through the REST API using a
-scoped API token. A person sets the limits first, and every join key is a
-credential, so the handling rules below apply. For self-hosted servers that
-mint child tokens over the control channel, see [Self-hosted](#self-hosted).
+Give each short-lived worker (a sandbox per task, a sub-agent per session) its
+own identity. A worker's identity is a join key. The orchestrator creates one
+join key per worker through the REST API, with an API token whose limits a
+person set first. Treat every join key as a credential (see the handling rules
+below). For self-hosted servers, see [Self-hosted](#self-hosted).
 
 ## 1. Set the token limits
 
-In the panel (`https://app.latchet.dev`), open **API tokens** and create a token
+In the panel (https://app.latchet.dev), open **API tokens** and create a token
 for the orchestrator with the `keys:create` scope, limited to the network. The
 token carries the limits every worker key must stay inside:
 
@@ -37,8 +34,16 @@ curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}'
 ```
 
-The response `key` is the worker's `LATCHET_JOIN`. It is shown once. Hand it to
-the worker as described in [Hand the key to the child without leaking
+The response contains the worker's key, shown only once:
+
+```json
+{
+  "key": "<join-key>"
+}
+```
+
+Set `LATCHET_JOIN` to the `key` value for the worker, as described in
+[Hand the key to the child without leaking
 it](#hand-the-key-to-the-child-without-leaking-it). Revoke an unused key under
 **Join keys** in the panel.
 
@@ -77,8 +82,8 @@ memory.
 
 ## Verify
 
-Check **Join keys** and **Nodes** in the panel (`https://app.latchet.dev`). In
-the orchestrator tests, verify that a tag outside `key_allowed_tags`, a lifetime
+Check **Join keys** and **Nodes** in the panel. In the orchestrator tests,
+verify that a tag outside `key_allowed_tags`, a lifetime
 above `key_max_ttl_seconds` and a request that omits `ephemeral_only` under
 `key_ephemeral_only` fail with `token_limit`.
 
@@ -96,8 +101,8 @@ above `key_max_ttl_seconds` and a request that omits `ephemeral_only` under
 
 ## Self-hosted
 
-On a self-hosted server, an orchestrator mints child join tokens over the
-control channel using a delegable join key (see
+On a self-hosted server, an orchestrator mints child join tokens itself, using
+a delegable join key (see
 [Operate a Latchet server](../operator/server.md)):
 
 ```text

@@ -9,17 +9,14 @@
 For coding agents without Agent Skills support. If yours supports skills, load
 [Latchet agent skill](skill/SKILL.md) instead.
 
-Latchet gives a process a private, end-to-end encrypted network. It joins with a
-token (`LATCHET_JOIN`), publishes the ports it serves and reaches the ports other
-nodes publish; no root and no public port.
+Latchet puts a process on a private network, with no root and no public port.
+The process publishes the ports it serves and reaches the ports other nodes
+publish. It joins with the join key in `LATCHET_JOIN`.
 
 ## Rules
 
-- A port that is not published is unreachable. Who can reach a published port
-  is set by the policy. The first network the hosted panel creates starts with
-  a rule that lets every node reach every other node, while networks created
-  through the hosted API start with no rule. A self-hosted network from
-  `latchet-server init` also starts open.
+- A port that is not published is unreachable. The policy decides who can reach
+  a published port.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 - Keys, join keys and API tokens never go into code, logs, commits or reports.
@@ -31,8 +28,8 @@ nodes publish; no root and no public port.
 
 ```sh
 latchet login                                  # hosted service: the human confirms this machine in the browser
-latchet up --name api                          # join with LATCHET_JOIN and run the daemon
-latchet status --json                          # is this node registered, who are its peers
+latchet up --name api                          # join with LATCHET_JOIN and run the node
+latchet status --json                          # is this node online, who are its peers
 latchet expose add 8000 --target 127.0.0.1:8000 --json   # publish a local service
 latchet forward add 15432 db:5432 --json           # reach a peer port on 127.0.0.1:15432
 latchet forward add 47984,47998-48000 gamepc       # several ports at once; see cli.md
@@ -74,17 +71,14 @@ description: Put a service or agent on a private Latchet network, publish or rea
 
 # Latchet
 
-Latchet gives a process a private, end-to-end encrypted network. It joins with a
-token (`LATCHET_JOIN`), publishes the ports it serves and reaches the ports other
-nodes publish; no root and no public port.
+Latchet puts a process on a private network, with no root and no public port.
+The process publishes the ports it serves and reaches the ports other nodes
+publish. It joins with the join key in `LATCHET_JOIN`.
 
 ## Rules
 
-- A port that is not published is unreachable. Who can reach a published port
-  is set by the policy. The first network the hosted panel creates starts with
-  a rule that lets every node reach every other node, while networks created
-  through the hosted API start with no rule. A self-hosted network from
-  `latchet-server init` also starts open.
+- A port that is not published is unreachable. The policy decides who can reach
+  a published port.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 
@@ -92,8 +86,8 @@ nodes publish; no root and no public port.
 
 ```sh
 latchet login                                  # hosted service: the human confirms this machine in the browser
-latchet up --name api                          # join with LATCHET_JOIN and run the daemon
-latchet status --json                          # is this node registered, who are its peers
+latchet up --name api                          # join with LATCHET_JOIN and run the node
+latchet status --json                          # is this node online, who are its peers
 latchet expose add 8000 --target 127.0.0.1:8000 --json   # publish a local service
 latchet forward add 15432 db:5432 --json           # reach a peer port on 127.0.0.1:15432
 ```
@@ -150,12 +144,9 @@ Kotlin and Swift are built from source (see
 [Building from source](reference/install-sdk.md#building-from-source)). The download site
 `https://get.latchet.dev/sdk/` also has the packages and source archives for
 offline or mirrored environments (see [Offline and mirrored installs](reference/install-sdk.md#offline-and-mirrored-installs)).
+For binary size and memory, see [SDK size and memory](resource-usage.md).
 
 ## Python
-
-<!-- sdk-footprint:python -->
-Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **5.4 MiB** native extension (**2.5 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](resource-usage.md)).
-<!-- /sdk-footprint:python -->
 
 ```sh
 pip install latchet
@@ -167,10 +158,6 @@ build from the source package.
 
 ## Node.js
 
-<!-- sdk-footprint:node -->
-Measured footprint on Linux x64 (`v0.2.0` sizes, `v0.1.0` memory): **5.3 MiB** native `.node` addon (**2.5 MiB** `.tgz` tarball; 4.6 MiB addon on macOS arm64) and **16.9 MiB** idle memory increment ([size and memory table](resource-usage.md)).
-<!-- /sdk-footprint:node -->
-
 ```sh
 npm install latchet
 ```
@@ -181,6 +168,12 @@ come as separate platform packages, and the Windows x64 addon is in the main
 package. Other platforms build from source.
 
 ## Rust
+
+```sh
+cargo add latchet
+```
+
+Requires Rust 1.89 or newer.
 
 <!-- sdk-footprint:rust -->
 Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](resource-usage.md)).
@@ -208,17 +201,7 @@ opt-level = 3
 ```
 <!-- /sdk-footprint:rust -->
 
-```sh
-cargo add latchet
-```
-
-Requires Rust 1.89 or newer.
-
 ## Go
-
-<!-- sdk-footprint:go -->
-Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.1.0` memory): **6.9 MiB** binary increment by default (**6.3 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](resource-usage.md)).
-<!-- /sdk-footprint:go -->
 
 ```sh
 go get latchet.dev/latchet@v0.2.1
@@ -234,10 +217,6 @@ packet library, which the module does not carry: build it with
 
 ## Kotlin
 
-<!-- sdk-footprint:kotlin -->
-Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (13.6 MiB `VmRSS` on Linux JVM; [size and memory table](resource-usage.md)).
-<!-- /sdk-footprint:kotlin -->
-
 Build the Android AAR or the JVM JAR from source with `bindings/kotlin/build.sh` (see
 [Building from source](reference/install-sdk.md#building-from-source) and the
 [Kotlin SDK quick reference](reference/api-kotlin.md)), then reference it alongside
@@ -251,10 +230,6 @@ dependencies {
 ```
 
 ## Swift
-
-<!-- sdk-footprint:swift -->
-Measured footprint (`v0.2.0` sizes, `v0.1.0` memory): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 5.0 MiB on Linux x86_64) and **1.2 MiB** idle `phys_footprint` increment in iOS simulator (6.9 MiB `VmRSS` on Linux; [size and memory table](resource-usage.md)).
-<!-- /sdk-footprint:swift -->
 
 Build the native library (`Latchet.xcframework` for iOS, iOS Simulator and macOS,
 or `liblatchet_ffi.a` on Linux x86_64) from a clone of
@@ -323,10 +298,10 @@ The [guardrails](reference/guardrails.md) apply to every step.
 1. `latchet --version` must work. If it does not, install the CLI per
    [Install a Latchet node](operator/install.md). Do not vendor the
    binary into the project or commit it.
-2. `LATCHET_JOIN` must hold a join key that starts with `latchet1.` or `latchet1_`. If it does
-   not, stop and ask the human; never invent one or copy one from a file. Do not
-   continue with a join key that looks truncated, and do not repeat a join key
-   the human pasted into the conversation.
+2. `LATCHET_JOIN` must hold a join key that starts with `latchet1.` or
+   `latchet1_`. If it does not, stop and ask the human. Never invent a key or
+   copy one from a file. Do not continue with a key that looks truncated, and do
+   not repeat a key the human pasted into the conversation.
 
    On the hosted service (`https://app.latchet.dev`) use this wording:
 
@@ -433,8 +408,17 @@ through a router node. Add one only for a target the project really uses and onl
 when the deployment includes a router the human set up.
 
 ```json
-{"routes": [{"name": "crm-db", "via": "node:connector1",
-  "targets": ["10.20.0.5"], "ports": ["tcp:5432"], "src": ["tag:saas"]}]}
+{
+  "routes": [
+    {
+      "name": "crm-db",
+      "via": "node:connector1",
+      "targets": ["10.20.0.5"],
+      "ports": ["tcp:5432"],
+      "src": ["tag:saas"]
+    }
+  ]
+}
 ```
 
 - Name the real router, targets, ports and sources. No `*` sources, no whole
@@ -510,7 +494,7 @@ Give the human:
 
 - Missing join key: ask the human (see Before you start).
 - An access is denied and the draft cannot fix it: run
-  `latchet doctor --json --connect NODE:PORT`, report the failing check, and give
+  `latchet doctor --json --connect <node>:<port>`, report the failing check, and give
   the human the access you need in words and as a test case. In the hosted panel,
   the human can inspect recent denied connections under the network's
   **Activity** tab and active rules under **Access**. Do not widen anything.
@@ -539,14 +523,14 @@ machine (see [Operate a Latchet server](operator/server.md)):
   ```sh
   latchet-server admin policy check latchet-policy.json
   latchet-server admin policy propose latchet-policy.json
-  latchet-server admin policy apply "$PROPOSAL_ID" --yes-i-reviewed "$PROPOSAL_ID"
+  latchet-server admin policy apply '<proposal-id>' --yes-i-reviewed '<proposal-id>'
   ```
 
-  `policy check` prints one line per test with the number of registered node
-  pairs it checked, the reachability changes and the `widening` flag; a test
+  `policy check` prints one line per test with the number of node pairs it
+  checked, the reachability changes and the `widening` flag; a test
   that matched no node passed without checking anything.
 - **Explain a denial**: the operator can run
-  `latchet-server admin policy explain SRC DST tcp:PORT`.
+  `latchet-server admin policy explain <src> <dst> tcp:<port>`.
 
 
 <!-- source: https://docs.latchet.dev/reference/guardrails.md -->
@@ -614,19 +598,13 @@ administration machine: produce files and commands, do not run them.
 
 # Quick start
 
-Join two Python processes to a private network on the hosted service and
-reach an HTTP service from one to the other. To run the control server
-yourself, see [Run the server yourself](quickstart.md#run-the-server-yourself).
-
-You need Python 3.9 or newer and an email address.
+Join two Python processes to your network and reach an HTTP service from one
+to the other. You need Python 3.9 or newer and an email address.
 
 ## 1. Open your network
 
 1. Open <https://app.latchet.dev> and sign in with your email address.
-2. The panel creates your first network on the first sign-in. Open it. This
-   first network allows every node to reach every other node;
-   [policy rules](reference/policy-guide.md) narrow that later. A network
-   created through the API starts with no rule.
+2. Open the network the panel created for you.
 
 ## 2. Create two join keys
 
@@ -638,7 +616,7 @@ A join key lets one process join the network. Create one for each process.
 3. Copy the key. The panel shows it once.
 4. Repeat for the second key.
 
-Export the keys in two terminals, one key per terminal. Keep them out of
+In each of two terminals, paste one key when prompted. The key stays out of
 files and shell history.
 
 ```sh
@@ -672,10 +650,9 @@ async def main():
 asyncio.run(main())
 ```
 
-The directory `./web-state` keeps the node's key and name, and never goes into
-version control. A single-use key works once; on the next run the node
-reconnects from this directory, so run `server.py` from the same folder every
-time.
+The directory `./web-state` keeps the node's key and name. Keep it out of
+version control. A single-use key works once, so run `server.py` from the same
+folder every time. The node then reconnects from this directory.
 
 Run it in the first terminal:
 
@@ -706,8 +683,8 @@ async def main():
 asyncio.run(main())
 ```
 
-Run it in the second terminal, with the second key in `LATCHET_JOIN`. Run it
-from the same folder every time, so that `./client-state` is found again:
+Run it in the second terminal, with the second key in `LATCHET_JOIN`, and from
+the same folder every time:
 
 ```sh
 python client.py
@@ -717,30 +694,27 @@ python client.py
 HTTP/1.0 200 OK
 ```
 
-The first terminal logs the request. Stop `server.py` with Ctrl+C. The node
-`web` keeps its identity in `./web-state` and comes back as `web` the next
-time you start `server.py`. The SDK calls
-are in the [Python reference](reference/api-python.md); the other languages
-are in [Installing an SDK](reference/install-sdk.md).
+The first terminal logs the request. Stop `server.py` with Ctrl+C. The next
+time you start it, the node comes back as `web`.
+
+The SDK calls are in the [Python reference](reference/api-python.md). Other
+languages are in [Installing an SDK](reference/install-sdk.md). To put real
+hosts on the network, see [Install a Latchet node](operator/install.md).
 
 ## Run the server yourself
 
-Create a local network, join two nodes, and reach a service published by one
-from the other.
+This walkthrough runs its own control server on your machine, joins two nodes
+to it, and reaches a service published by one from the other. It uses a join
+key from that server, not from the hosted service.
 
-This walkthrough runs its own control server on your machine, so it uses a join
-key from that server. To put real hosts on the hosted service instead, see
-[Install a Latchet node](operator/install.md); you sign in from the browser and
-need no key. To run the walkthrough in one Bash shell, install the `latchet` CLI
-(see [Install a Latchet node](operator/install.md)) and `latchet-server` (a
-container image, or `cargo build --release -p latchet-server` in
-[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet); see
-[Operating the control server](operator/server.md#run-a-server)), with Python 3
-and `curl` on `PATH`.
+Run it in one Bash shell. You need the `latchet` CLI (see
+[Install a Latchet node](operator/install.md)), `latchet-server` (see
+[Operating the control server](operator/server.md#run-a-server)), Python 3, and
+`curl`.
 
 ### 1. Prepare a temporary workspace
 
-Create a temporary directory and cleanup handler for the local demo processes.
+Create a temporary directory and a cleanup handler for the demo processes.
 
 ```sh
 DEMO="$(mktemp -d)"
@@ -756,8 +730,8 @@ trap cleanup EXIT
 
 ### 2. Create a network
 
-Initialize a local network and start its control server. Keep the join key in
-`LATCHET_JOIN` instead of a file.
+Initialize the network and start the control server. The join key goes in
+`LATCHET_JOIN`, not in a file.
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
@@ -771,7 +745,7 @@ Server logs go to `$DEMO/server.log`.
 
 ### 3. Join two nodes
 
-Start `alice` and `bob`, wait for registration, and ping `bob` from `alice`.
+Start `alice` and `bob`, wait until both are online, and ping `bob` from `alice`.
 
 ```sh
 LATCHET_JOIN="$LATCHET_JOIN" latchet up --state-dir "$DEMO/alice" --name alice > "$DEMO/alice.log" 2>&1 &
@@ -804,7 +778,7 @@ Sample output from `latchet ping bob --json`:
 
 ### 4. Publish and reach a service
 
-Serve HTTP on `alice:18080`, publish it, forward `18081` on `bob`, and fetch it.
+Serve HTTP on `alice` port 18080 and publish it. On `bob`, forward local port 18081 to it, then fetch it.
 
 ```sh
 mkdir "$DEMO/www"
@@ -838,7 +812,7 @@ rm -r -- "${DEMO:?}"
 
 - Connect real Linux, macOS, or Windows hosts with
   [Install a Latchet node](operator/install.md) (including uninstall commands).
-- Replace the permissive demo policy with least-privilege
-  [policy rules](reference/policy-guide.md) before adding more hosts.
+- Limit who can reach what with [policy rules](reference/policy-guide.md)
+  before adding more hosts.
 - For connection problems, see [Troubleshooting](troubleshooting.md) or run
   `latchet doctor --report`.

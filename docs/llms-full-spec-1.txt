@@ -5,8 +5,8 @@
 
 # Latchet protocol specification
 
-This directory is the normative definition of the Latchet wire protocol, version 2,
-for interoperable control servers, clients, and relays.
+This section specifies the Latchet wire protocol, version 2, so that independent
+control servers, clients and relays can interoperate.
 
 The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
 to be interpreted as described in RFC 2119.
@@ -62,18 +62,24 @@ that sends another value ([Protocol version](spec/compat.md)). The QUIC applicat
 protocol name `latchet/1` names the session framing, not the protocol version; a
 node that offers a different name MUST be refused.
 
-Public ingress sources are IPv4. Peer candidates and relay addresses may be
-IPv4 or IPv6, join key control endpoints accept host names, IPv4 addresses and
-bracketed IPv6 literals, and every node has one overlay address, an IPv6
-address derived from its key ([Identity and credentials](spec/identity.md) section
-5); the relay handshake supports both address families as specified in
-[Relay](spec/relay.md).
+Address families:
 
-The control channel negotiates the ALPN `latchet-ctl/1` and the relay TCP
-fallback `latchet-relay/1`; a connection that negotiates neither is closed. A
-`register` request whose `protocol` differs from the control plane's version is
+* Public ingress sources are IPv4.
+* Peer candidates and relay addresses may be IPv4 or IPv6.
+* Join key control endpoints accept host names, IPv4 addresses and bracketed IPv6 literals.
+* Every node has one overlay address, an IPv6 address derived from its key
+  ([Identity and credentials](spec/identity.md) section 5).
+* The relay handshake supports both address families ([Relay](spec/relay.md)).
+
+ALPN identifiers:
+
+* The control channel negotiates `latchet-ctl/1`.
+* The relay TCP fallback negotiates `latchet-relay/1`.
+* A connection that negotiates neither is closed.
+
+A `register` request whose `protocol` differs from the control plane's version is
 answered with `version_unsupported`, naming the side to upgrade, and the
-connection is closed; see [Protocol version](spec/compat.md), [Control
+connection is closed. See [Protocol version](spec/compat.md), [Control
 channel](spec/control.md) and [Error codes](spec/errors.md). Relay messages carry no
 version field, and a relay drops a message type it does not know.
 
@@ -340,12 +346,12 @@ appending `-2`, `-3`, up to `-99` (truncating the base if needed to stay within
 custom service label under the network suffix counts as occupied. In a locked
 network, any collision fails with `name_taken` and no suffix is appended.
 
-A registered node's name is fixed for the lifetime of its key; subsequent
-`register` requests carrying a different `name` ignore it and return the
-assigned name. A node that reconnects cannot rename itself. In an unlocked
-network the server may assign a different name than the one requested (`web`
-becomes `web-2`), and the node logs a warning naming both. In a locked network
-the server never changes a requested name; a collision fails with `name_taken`.
+A registered node's name is fixed for the lifetime of its key. A later
+`register` request that carries a different `name` ignores it and returns the
+assigned name, so a node that reconnects cannot rename itself.
+
+In an unlocked network the server may assign a different name than the one
+requested (`web` becomes `web-2`), and the node logs a warning naming both.
 
 ### 3.1 The network suffix
 
@@ -430,10 +436,11 @@ encodes to the 213-character token shown at the top of section 6.1. Nodes dial
 ### 6.2 Full and short join keys
 
 * Servers store only `SHA-256(decoded secret)` and verify in constant time.
-* A join key fixes `tags`, `ephemeral`, `ttl` (the key's lifetime from creation; a node it admits expires at
-  `first_registration + ttl`), `max_uses`
-  (`1` when non-reusable), and optional `delegable` scope (`tags`, `max_ttl`,
+* A join key fixes `tags`, `ephemeral`, `ttl`, `max_uses` (`1` when
+  non-reusable), and an optional `delegable` scope (`tags`, `max_ttl`,
   `max_children`).
+* `ttl` is the key's lifetime from creation. A node the key admits expires at
+  `first_registration + ttl`.
 * Only new NodeId registrations consume a use (`ephemeral: true` in `register` is
   advisory; server policy determines ephemerality).
 * Delegated tokens minted via `mint_child_key` ([Control channel](spec/control.md) section
@@ -473,11 +480,16 @@ latchet1_aebagbafaydqqcikbmga2dqpca.lropxugvofkmpwcqqufmu5pmde.join.example.com
 
 #### Discovery document
 
-Fetched via `GET https://<domain>/.well-known/latchet-join HTTP/1.1` (`Host:
-<domain>`, `Connection: close`, TLS 1.3 only, no ALPN, no early data, 10-second
-deadline, no redirects, no `Transfer-Encoding`, status line + headers <= 16 KiB /
-64 lines, status `200` only, body <= 64 KiB matching `Content-Length` if set).
-WebPKI CA verification is not performed for this fetch; authenticity rests on the
+Fetched via `GET https://<domain>/.well-known/latchet-join HTTP/1.1` with these
+rules:
+
+* `Host: <domain>` and `Connection: close`.
+* TLS 1.3 only, no ALPN, no early data.
+* 10-second deadline, no redirects, no `Transfer-Encoding`.
+* Status line and headers at most 16 KiB and 64 lines; status `200` only.
+* Body at most 64 KiB, matching `Content-Length` if set.
+
+WebPKI CA verification is not performed for this fetch. Authenticity rests on the
 key fingerprint and Ed25519 signature:
 
 | Member | Type | Meaning |
@@ -751,8 +763,7 @@ them ignores them, and a server that does not send them changes nothing.
 A node keeps the control endpoints in its state file, the one that answered
 last first, and tries them in that order when it reconnects. A `control_endpoints`
 list replaces the saved list; the endpoint that just answered stays first when the
-new list contains it. A node that has no list yet (a state file written before
-the list existed) reads its single saved endpoint as a list of one.
+new list contains it.
 
 Behaviour:
 
@@ -762,18 +773,19 @@ Behaviour:
   returns `node_removed` (`unauthorized` is reserved for requests sent before
   `register`).
 * Rate limit: 1 per 5 seconds per connection and 10 attempts per minute per
-  source IP. The per-IP limit is there to slow down joins, so it does not count
-  a `register` without `join_secret` from a key the server holds as a current
-  node of its network (registered, not removed, not expired; the TLS handshake
-  has proved the key). Nodes behind one address can therefore all reconnect at
-  once after a control plane restart. Each such node reconnects free at most
-  30 times per minute; past that the attempt counts toward the source IP like
-  any other. When the server refuses such a reconnect, the attempt counts
-  toward the source IP and the key reconnects free no more for one minute. A
-  `register` with `join_secret` always counts.
+  source IP. A `register` with `join_secret` always counts.
+* The per-IP limit slows down joins. It does not count a `register` without
+  `join_secret` from a key the server holds as a current node of its network
+  (registered, not removed, not expired; the TLS handshake has proved the key).
+  Nodes behind one address can therefore all reconnect at once after a control
+  plane restart.
+* Each such node reconnects free at most 30 times per minute. Past that, the
+  attempt counts toward the source IP like any other.
+* When the server refuses such a reconnect, the attempt counts toward the source
+  IP, and that key reconnects free no more for one minute.
 * The server looks a key up for this only while the key still has free
   reconnects in the minute. A source IP may cause at most 30 lookups per minute
-  that find no current node; after that, every `register` from it counts
+  that find no current node. After that, every `register` from it counts
   without a lookup until the minute is over.
 
 Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,
@@ -1152,12 +1164,14 @@ even when both `allow_in` and `allow_out` are empty.
 Endpoint kinds rank as `host` (0), `reflexive` (1), `manual` (2); duplicate or
 unsorted endpoints are invalid.
 
-`services[].proto` is `tcp` or `udp` (`port` `1..65535`). A `tcp` service entry
-may carry `"available": <bool>`; `udp`
-entries carrying `available` MUST be rejected. Absent `available` means no health
-status. Nodes receiving `available: false` or `paused: true` fail dials locally
-with `service_unavailable` or `peer_paused` before opening a stream
-([Peer sessions (QUIC)](spec/session.md)).
+`services[].proto` is `tcp` or `udp` (`port` `1..65535`).
+
+* A `tcp` service entry may carry `"available": <bool>`. A `udp` entry that
+  carries `available` MUST be rejected.
+* Absent `available` means no health status.
+* A node that receives `available: false` or `paused: true` fails dials locally
+  with `service_unavailable` or `peer_paused` before opening a stream
+  ([Peer sessions (QUIC)](spec/session.md)).
 
 ### 1.3 `relays[]`
 
@@ -1594,10 +1608,10 @@ type u8 || flow_id varint || [packet u64 || offset u16 || total u16] || payload
   opened by connection acceptor). Types `0xD2`/`0xD3` carry fragments with
   big-endian `packet u64`, `offset u16`, `total u16`.
 * Maximum original UDP payload: `65,507` bytes.
-* Accepters allocate sequential `flow_id`s starting at 0; exhausting `2^62 - 1`
-  closes the connection with `0x04` `too_many_streams` (and at most 256
-  concurrent UDP associations are allowed per connection, failing excess opens
-  with status `0x03`).
+* Accepters allocate sequential `flow_id`s starting at 0. Exhausting `2^62 - 1`
+  closes the connection with `0x04` `too_many_streams`.
+* At most 256 concurrent UDP associations are allowed per connection. Excess
+  opens fail with status `0x03`.
 * Fragments exceeding `total`, overlapping/conflicting lengths, or >64
   fragments / >1 s partial lifetime are discarded silently without retransmission.
 
@@ -1690,8 +1704,9 @@ QUIC-level keepalive is disabled; liveness is checked by the session layer with
 * Two consecutive failed attempts close the connection with `0x00` `no_error`
   (about 40 seconds after the peer stopped answering).
 * A connection with no traffic at all is closed by the QUIC idle timeout of 300
-  seconds. A node that wants to stay quiet (for example while running in the background) MAY close
-  connections without an active flow at the next check instead.
+  seconds.
+* A node that wants to stay quiet (for example while running in the background)
+  MAY close connections without an active flow at the next check instead.
 
 ## 7. Application close and reset codes
 

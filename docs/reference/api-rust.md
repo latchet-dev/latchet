@@ -3,32 +3,6 @@
 
 Crate: `latchet` (Apache-2.0), Rust 1.89 or newer. Install per [Installing an SDK](install-sdk.md).
 
-<!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
-
-Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.9 MiB**:
-
-```toml
-[profile.release]
-opt-level = "s"
-lto = "fat"
-codegen-units = 1
-strip = true
-
-[profile.release.package.ring]
-opt-level = 3
-
-[profile.release.package.quinn-proto]
-opt-level = 3
-
-[profile.release.package.quinn]
-opt-level = 3
-
-[profile.release.package.quinn-udp]
-opt-level = 3
-```
-<!-- /sdk-footprint:rust -->
-
 ## Join
 
 ```rust
@@ -167,3 +141,31 @@ commit it.
 Every failure is `latchet::Error` with `code: ErrorCode`, `message: String`,
 and `hint: String`. Match on `code` (`code.as_str()`); see
 [Handling errors](error-codes.md) and [Guardrails](guardrails.md).
+
+## Size and memory
+
+<!-- sdk-footprint:rust -->
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+
+Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.9 MiB**:
+
+```toml
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+[profile.release.package.quinn]
+opt-level = 3
+
+[profile.release.package.quinn-udp]
+opt-level = 3
+```
+<!-- /sdk-footprint:rust -->

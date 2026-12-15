@@ -1,10 +1,10 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Recipe: agent frameworks behind the loopback proxy
 
-An agent framework (an OpenAI-compatible client, LangChain, LlamaIndex, the
-Vercel AI SDK, or a retrieval tool) talks to HTTP endpoints in the private network.
-Most of them accept only a **base URL** or an **HTTP client**, so the smallest
-integration is the node's loopback proxy or a forwarded local port.
+This page connects an agent framework (an OpenAI-compatible client, LangChain,
+LlamaIndex, the Vercel AI SDK, or a retrieval tool) to HTTP endpoints in the
+private network. Most frameworks accept only a base URL or an HTTP client, so
+use the node's loopback proxy or a forwarded local port.
 
 Two shapes:
 
@@ -13,9 +13,9 @@ Two shapes:
 | `proxy()` | clients that accept an HTTP proxy, and off-network targets reached through a route | the in-network name, e.g. `http://llm.latchet.internal:8080` |
 | `forward()` | clients that take only a base URL, or libraries that cannot be configured with a proxy | `http://127.0.0.1:<local port>` |
 
-The proxy is a loopback HTTP CONNECT and SOCKS5 listener: use **SOCKS5** for
-plain HTTP targets and **HTTP CONNECT** for HTTPS targets. Targets outside the
-network map and routes are refused.
+The proxy is a loopback HTTP CONNECT and SOCKS5 listener. Use SOCKS5 for
+plain HTTP targets and HTTP CONNECT for HTTPS targets. It refuses targets that
+are neither network members nor covered by a route.
 
 ## Python: OpenAI SDK and anything built on it
 
@@ -147,14 +147,20 @@ through the named router.
 Add one rule for the caller and the endpoint port, and a deny test:
 
 ```json
-{"rules": [{"src": ["tag:agent"], "dst": ["node:llm"], "ports": ["tcp:8080"]}],
- "tests": [{"src": "node:agent", "dst": "node:llm", "port": "tcp:8080", "expect": "allow"},
-           {"src": "node:agent", "dst": "node:llm", "port": "tcp:22", "expect": "deny"}],
- "endpoints": []}
+{
+  "rules": [
+    {"src": ["tag:agent"], "dst": ["node:llm"], "ports": ["tcp:8080"]}
+  ],
+  "tests": [
+    {"src": "node:agent", "dst": "node:llm", "port": "tcp:8080", "expect": "allow"},
+    {"src": "node:agent", "dst": "node:llm", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}
 ```
 
 Submit the draft as a proposal under **Access** in the panel
-(`https://app.latchet.dev`) or through the API so a person can approve it. For
+(https://app.latchet.dev) or through the API so a person can approve it. For
 an off-network endpoint, the access is a route instead of a rule; see
 [Recipe: deploy a router node](recipe-router.md).
 

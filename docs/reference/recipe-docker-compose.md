@@ -1,9 +1,9 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Recipe: a service in Docker Compose
 
-A container joins the network from inside: the SDK is a process dependency, so
-the image needs it and the join key arrives as an environment variable or a secret.
-Do not publish container ports for the network; the node is the entry point.
+A container joins the network from inside, so the image needs the SDK and the
+join key arrives as a secret. Do not publish container ports; the node is the
+entry point.
 
 ## The service image
 
@@ -28,7 +28,7 @@ secrets:
     file: ./secrets/latchet_join
 ```
 
-Create a join key under **Join keys** in the panel (`https://app.latchet.dev`)
+Create a join key under **Join keys** in the panel (https://app.latchet.dev)
 and store it in `./secrets/latchet_join`. Read the file at startup and pass its
 contents as `LATCHET_JOIN` to the app process.
 
@@ -76,16 +76,16 @@ volumes:
 ```
 
 The `latchet` image ships a built-in `HEALTHCHECK` (`latchet status --ready`),
-so `condition: service_healthy` waits until the node registers and holds a
-network map. Both containers share `127.0.0.1`: `LATCHET_EXPOSE` publishes the
-app's loopback port, and `LATCHET_FORWARD` makes remote Latchet peers reachable
-by the app on `127.0.0.1`.
+so `condition: service_healthy` waits until the node has joined the network.
+Both containers share `127.0.0.1`. `LATCHET_EXPOSE` publishes the app's
+loopback port, and `LATCHET_FORWARD` makes other nodes reachable by the app on
+`127.0.0.1`.
 
 ## What goes wrong
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | the node joins but peers cannot connect | no policy rule allows the traffic, or the exposed target port is wrong | approve the rule under **Access** in the panel, and confirm the app listens on `127.0.0.1` on the exposed target port |
-| the container cannot reach the control plane | the control plane in the join key is unreachable from this Docker network | fix routing; do not publish the app instead |
+| the node cannot join | the address in the join key is unreachable from this Docker network | fix the routing; do not publish the app instead |
 | every restart creates a new node | no state directory, so the node is ephemeral | mount a volume for `--state-dir` when the node must keep its name |
 | the join key appears in container metadata | it was put in `environment:` | use a Compose secret or a mounted file |

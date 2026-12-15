@@ -6,12 +6,9 @@ Kotlin and Swift are built from source (see
 [Building from source](#building-from-source)). The download site
 `https://get.latchet.dev/sdk/` also has the packages and source archives for
 offline or mirrored environments (see [Offline and mirrored installs](#offline-and-mirrored-installs)).
+For binary size and memory, see [SDK size and memory](../resource-usage.md).
 
 ## Python
-
-<!-- sdk-footprint:python -->
-Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **5.4 MiB** native extension (**2.5 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
-<!-- /sdk-footprint:python -->
 
 ```sh
 pip install latchet
@@ -23,10 +20,6 @@ build from the source package.
 
 ## Node.js
 
-<!-- sdk-footprint:node -->
-Measured footprint on Linux x64 (`v0.2.0` sizes, `v0.1.0` memory): **5.3 MiB** native `.node` addon (**2.5 MiB** `.tgz` tarball; 4.6 MiB addon on macOS arm64) and **16.9 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
-<!-- /sdk-footprint:node -->
-
 ```sh
 npm install latchet
 ```
@@ -37,6 +30,12 @@ come as separate platform packages, and the Windows x64 addon is in the main
 package. Other platforms build from source.
 
 ## Rust
+
+```sh
+cargo add latchet
+```
+
+Requires Rust 1.89 or newer.
 
 <!-- sdk-footprint:rust -->
 Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
@@ -64,17 +63,7 @@ opt-level = 3
 ```
 <!-- /sdk-footprint:rust -->
 
-```sh
-cargo add latchet
-```
-
-Requires Rust 1.89 or newer.
-
 ## Go
-
-<!-- sdk-footprint:go -->
-Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.1.0` memory): **6.9 MiB** binary increment by default (**6.3 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
-<!-- /sdk-footprint:go -->
 
 ```sh
 go get latchet.dev/latchet@v0.2.1
@@ -90,10 +79,6 @@ packet library, which the module does not carry: build it with
 
 ## Kotlin
 
-<!-- sdk-footprint:kotlin -->
-Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (13.6 MiB `VmRSS` on Linux JVM; [size and memory table](../resource-usage.md)).
-<!-- /sdk-footprint:kotlin -->
-
 Build the Android AAR or the JVM JAR from source with `bindings/kotlin/build.sh` (see
 [Building from source](#building-from-source) and the
 [Kotlin SDK quick reference](api-kotlin.md)), then reference it alongside
@@ -107,10 +92,6 @@ dependencies {
 ```
 
 ## Swift
-
-<!-- sdk-footprint:swift -->
-Measured footprint (`v0.2.0` sizes, `v0.1.0` memory): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 5.0 MiB on Linux x86_64) and **1.2 MiB** idle `phys_footprint` increment in iOS simulator (6.9 MiB `VmRSS` on Linux; [size and memory table](../resource-usage.md)).
-<!-- /sdk-footprint:swift -->
 
 Build the native library (`Latchet.xcframework` for iOS, iOS Simulator and macOS,
 or `liblatchet_ffi.a` on Linux x86_64) from a clone of
