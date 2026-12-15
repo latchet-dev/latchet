@@ -1,11 +1,12 @@
 #!/bin/sh
 # Download, verify and install the Latchet node for Linux or macOS.
-# Usage: curl -fsSL @LATCHET_DOWNLOAD_BASE@ | sh -s -- [KEY] [--name NAME] [--version VERSION] [--ephemeral] [--user] [--tun] [--local-proxy] [--router] [--gateway] [--kind server]
+# Usage: curl -fsSL @LATCHET_DOWNLOAD_BASE@ | sh -s -- [KEY] [--name NAME] [--version VERSION] [--ephemeral] [--user] [--tun] [--local-proxy] [--router] [--gateway] [--kind server] [--network ID]
 # Running it again on a machine that already has Latchet keeps the previous --router and, when
 # none of --tun, --local-proxy and --gateway is given, those three as well.
 # For unattended installs, pass the join key in LATCHET_JOIN instead of KEY.
 # Without a key the installer runs "latchet login": it prints a link and a code,
 # waits until you confirm this machine in the browser, then installs as usual.
+# --network ID makes the confirmation page preselect that network; a join key already names one.
 set +x
 set -eu
 umask 077
@@ -43,6 +44,15 @@ xml_text() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\
 # A command or a link on its own line; the paragraph that follows adds the blank line after it.
 indented() { printf '\n    %s\n' "$1"; }
 
+# A network ID as the panel shows it: starts with a letter or digit, then
+# letters, digits, dashes and underscores, up to 64 characters.
+network_id_ok() {
+    case "$1" in
+        ''|-*|_*|*[!A-Za-z0-9_-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 64 ]
+}
+
 # The whole script is read before any of it runs, so that an early exit does not
 # leave the download pipe broken ("curl: (23)") and a cut-off download runs nothing.
 main() {
@@ -55,6 +65,7 @@ router=false
 gateway=false
 node_name=
 node_kind=
+network_id=
 version=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -74,11 +85,16 @@ while [ "$#" -gt 0 ]; do
             [ "$2" = server ] || fail 'The only kind is server. Use --kind server.'
             node_kind=$2
             shift 2 ;;
+        --network)
+            [ "$#" -ge 2 ] || fail 'Pass a network ID after --network.'
+            network_id_ok "$2" || fail 'The network ID is invalid. Copy the command again from the network page.'
+            network_id=$2
+            shift 2 ;;
         --version)
             [ "$#" -ge 2 ] || fail 'Pass a version after --version.'
             version=$2
             shift 2 ;;
-        -*) fail 'Unknown option. Use --name, --version, --ephemeral, --user, --tun, --local-proxy, --router, --gateway, or --kind.' ;;
+        -*) fail 'Unknown option. Use --name, --version, --ephemeral, --user, --tun, --local-proxy, --router, --gateway, --kind, or --network.' ;;
         *)
             [ -z "$join_key" ] || fail 'Pass only one join key.'
             join_key=$1
@@ -357,6 +373,7 @@ if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; 
     set -- "$work/latchet" login --state-dir "$state_dir" --env-file "$work/login.env"
     if [ -n "$node_name" ]; then set -- "$@" --name "$node_name"; fi
     if [ -n "$node_kind" ]; then set -- "$@" --kind "$node_kind"; fi
+    if [ -n "$network_id" ]; then set -- "$@" --network "$network_id"; fi
     # The sign-in prints its own paragraph: the link, the code, the wait.
     gap
     "$@" || fail 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.'

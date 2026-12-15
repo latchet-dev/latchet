@@ -251,6 +251,9 @@ pub enum Command {
         /// Record this node as a server in the account; without it the account infers the kind.
         #[arg(long, value_name = "KIND", value_parser = ["server"])]
         kind: Option<String>,
+        /// Network the confirmation page should preselect; you still confirm it.
+        #[arg(long, value_name = "ID", value_parser = crate::login::parse_network_hint)]
+        network: Option<String>,
         #[command(flatten)]
         args: UpArgs,
     },
@@ -956,6 +959,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             no_browser,
             env_file,
             kind,
+            network,
             args,
         } => {
             check_up_args(&args)?;
@@ -963,6 +967,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 no_browser,
                 env_file,
                 kind: kind.as_deref(),
+                network: network.as_deref(),
             };
             login_command(&server, options, args, state_dir, join, json).await
         }

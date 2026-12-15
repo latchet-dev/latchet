@@ -7,7 +7,7 @@
 #        administrator window and Windows asks once.
 #        Use -Version to select a version, -User to install without admin rights, -Ephemeral for a temporary node,
 #        -Tun to reach other nodes by name from every program, -LocalProxy to serve the local HTTP and SOCKS5 proxy,
-#        or -Router to enable routing.
+#        or -Router to enable routing. -Network ID makes the confirmation page preselect that network.
 #        -Tun, -Router and -LocalProxy turn on settings of the node, which stay until "latchet set" turns them off;
 #        running the installer again only upgrades.
 [CmdletBinding()]
@@ -22,7 +22,9 @@ param(
     [switch]$LocalProxy,
     [switch]$Tun,
     [ValidateSet('server')]
-    [string]$Kind
+    [string]$Kind,
+    [ValidateScript({ $_ -cmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' })]
+    [string]$Network
 )
 
 $ErrorActionPreference = 'Stop'
@@ -758,6 +760,7 @@ try {
         $loginArguments = @('login', '--state-dir', $state, '--env-file', $loginFile)
         if ($Name) { $loginArguments += @('--name', $Name) }
         if ($Kind) { $loginArguments += @('--kind', $Kind) }
+        if ($Network) { $loginArguments += @('--network', $Network) }
         $ErrorActionPreference = 'Continue'
         # The sign-in prints its own paragraph: the link, the code, the wait.
         Write-LatchetGap

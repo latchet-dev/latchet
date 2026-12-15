@@ -1467,7 +1467,9 @@ Use `--name NAME` to set the node name, `--router` to let this node forward traf
 `--gateway` when serving public ingress on ports below 1024, or `--ephemeral`
 with an ephemeral join key to keep the identity in memory.
 When you sign in with the browser, `--kind server` records the node as a server
-in your account instead of a computer.
+in your account instead of a computer. `--network ID` selects that network on
+the confirmation page, so you only confirm; the panel's install command
+carries it.
 
 ## Unattended installs with a join key
 

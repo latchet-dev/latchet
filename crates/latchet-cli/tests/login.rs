@@ -209,6 +209,39 @@ fn approval_writes_the_key_to_a_private_file_and_prints_it_nowhere() {
 }
 
 #[test]
+fn a_network_hint_reaches_the_authorize_call_and_a_bad_one_is_refused() {
+    let id = "3f2b8c1e-9d4a-4c6e-8f10-2a7b5d9e0c11";
+    let mock = start(
+        authorize_ok(),
+        Box::leak(vec![granted()].into_boxed_slice()),
+    );
+    let dir = support::TempDir::new("login-network");
+    let env_file = dir.path().join("login.env");
+    let output = login(
+        &mock,
+        &dir.path().join("state"),
+        &[
+            "--env-file",
+            env_file.to_str().expect("path"),
+            "--network",
+            id,
+        ],
+    );
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let request: Value =
+        serde_json::from_str(&mock.bodies.lock().expect("bodies")[0]).expect("authorize body");
+    assert_eq!(request["network"], id);
+
+    let refused = login(&mock, &dir.path().join("state2"), &["--network", "a b;c"]);
+    assert!(!refused.status.success());
+    assert_eq!(
+        mock.authorizations.load(Ordering::SeqCst),
+        1,
+        "nothing was sent"
+    );
+}
+
+#[test]
 fn a_chosen_name_wins_over_the_suggested_one() {
     let mock = start(
         authorize_ok(),

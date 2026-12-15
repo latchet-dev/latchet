@@ -1,4 +1,4 @@
-<!-- source-sha256: 1eef562efda0fa5d9a2ed96a3849c8abedf04ad09c6909d51f24dfb6846e507e -->
+<!-- source-sha256: 0d8b7582daecba121c1569655d68c769c0993fbc542b2ec88e640e7f1773918e -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -30,7 +30,7 @@ RISC-V（riscv64）Linux 上，安装脚本要求 glibc 2.34 或更新，也就�
 加 `--local-proxy` 会同时打开本机的 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。它能和其他选项一起用，包括 `--user` 和 `--ephemeral`。在用户模式（`--user` 且非临时节点）下，只要没有其他系统代理，Latchet 会自动设置自动代理（PAC，Linux GNOME/KDE 为当前用户，macOS 为整机网络服务），浏览器装完就能直接打开私有域名；已有系统代理时不会覆盖。系统安装、root 运行和 `--ephemeral` 临时节点不改系统代理设置，只打印 PAC 地址说明。命令行工具如 `curl`、`git` 可选运行 `eval "$(latchet local-proxy --env)"`。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
 
 `--name NAME` 设置节点名；`--router` 允许这个节点替其他节点转发流量（子网或出口路由，策略允许的才转发）；`--gateway` 用来在 1024 以下的端口提供公网入口；`--ephemeral` 配合临时加入密钥使用，节点身份只留在内存里。
-用浏览器登录时，`--kind server` 让账号把这个节点记为服务器，而不是电脑。
+用浏览器登录时，`--kind server` 让账号把这个节点记为服务器，而不是电脑。`--network ID` 会让确认页预先选中那个网络，你确认就行；面板复制的安装命令会带上它。
 
 ## 用加入密钥无人值守安装
 

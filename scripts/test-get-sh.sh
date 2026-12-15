@@ -129,4 +129,20 @@ pid_check 'spaces in the program path and the directory' '14 ' '/home/a b/.latch
 pid_check 'another state directory' '' /h/.latchet ' 15 /h/.local/bin/latchet up --state-dir /h/.latchet2'
 pid_check 'a command that is not up' '' /h/.latchet ' 16 /h/.local/bin/latchet status --state-dir /h/.latchet'
 pid_check 'another program' '' /h/.latchet ' 17 /usr/bin/vim up --state-dir /h/.latchet'
+# --network: only a plain ID may reach the sign-in command, and it is passed on.
+sed -n '/^network_id_ok() {/,/^}/p' "$here/get.sh" > "$work/network.sh"
+network_check() {
+    want=$1; id=$2
+    if work="$work" sh -c '. "$work/network.sh"; network_id_ok "$1"' sh "$id"; then got=ok; else got=bad; fi
+    if [ "$got" = "$want" ]; then echo "PASS network id: $want"; else echo "FAIL network id '$id': got $got, expected $want"; failures=$((failures + 1)); fi
+}
+network_check ok '3f2b8c1e-9d4a-4c6e-8f10-2a7b5d9e0c11'
+network_check bad ''
+network_check bad 'a b'
+network_check bad 'a;rm'
+network_check bad '-abc'
+network_check bad '--env-file'
+network_check bad "$(printf 'a%.0s' $(seq 1 65))"
+grep -q 'set -- "\$@" --network "\$network_id"' "$here/get.sh" && echo 'PASS network id is passed to login' || { echo 'FAIL network id is not passed to login'; failures=$((failures + 1)); }
+if sh "$here/get.sh" --network 'a;b' 2>&1 | grep -q 'network ID is invalid'; then echo 'PASS get.sh refuses a bad network id'; else echo 'FAIL get.sh accepts a bad network id'; failures=$((failures + 1)); fi
 [ "$failures" -eq 0 ] && echo 'get.sh signature tests passed'
