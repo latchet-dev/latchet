@@ -1,4 +1,4 @@
-<!-- source-sha256: fdb223ad987565db8d77ccb39100de40f97fd47cb92440b5156c7481498a159d -->
+<!-- source-sha256: 527816fd1ab7f06eca3a1783b8ffa1e8fa3b33b562a0334acd19dfb995276d8e -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。
@@ -13,7 +13,7 @@ Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Ko
 pip install latchet
 ```
 
-需要 Python 3.9 或更新。预编译的 wheel 覆盖 Linux x86_64、aarch64 和 riscv64（glibc 2.31 或更新；riscv64 从 0.2.0 起有）、macOS x86_64 和 arm64、Windows x64 和 arm64。其他平台用源码包自行编译。
+需要 Python 3.9 或更新版本。预编译的 wheel 覆盖 Linux x86_64、aarch64 和 riscv64（glibc 2.31 或更新）、macOS x86_64 和 arm64、Windows x64 和 arm64。其他平台从源码包编译。
 
 ## Node.js
 
@@ -25,7 +25,7 @@ pip install latchet
 npm install latchet
 ```
 
-需要 Node.js 22 或更新。npm 会按你的平台选对应的原生扩展：macOS x64 和 arm64、Linux x64（glibc 和 musl）、Linux arm64 和 riscv64（glibc；riscv64 从 0.2.0 起有）、Windows arm64 各是一个独立的平台包，Windows x64 的扩展直接在主包里。其他平台从源码构建。
+需要 Node.js 22 或更新版本。npm 会按平台选用对应的原生扩展：macOS x64 和 arm64、Linux x64（glibc 和 musl）、Linux arm64 和 riscv64（glibc）、Windows arm64 各自作为独立平台包发布，Windows x64 的扩展包含在主包里。其他平台从源码构建。
 
 ## Rust
 
@@ -59,6 +59,8 @@ opt-level = 3
 cargo add latchet
 ```
 
+需要 Rust 1.89 或更新版本。
+
 ## Go
 
 <!-- sdk-footprint:go -->
@@ -66,12 +68,10 @@ cargo add latchet
 <!-- /sdk-footprint:go -->
 
 ```sh
-go get latchet.dev/latchet@v0.2.0
+go get latchet.dev/latchet@v0.2.1
 ```
 
-从 0.2.0 起，这一条命令就够了：模块里自带 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64）的预编译静态库，所以 `go build` 有 cgo（`CGO_ENABLED=1` 和 C 编译器）就行，不用 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写着它是从哪个提交编译的。不支持 Windows。`latchet_packet` 构建标签要用 packet 版的库，模块里没有，需要在源码检出里运行 `bindings/go/build.sh --packet` 自己编译。
-
-0.1.1 的模块里没有这个库：克隆 [`latchet-dev/latchet-go`](https://github.com/latchet-dev/latchet-go) 的 `v0.1.1`，运行 `make -C latchet-go build`，再在 `go.mod` 里加上 `replace latchet.dev/latchet => ./latchet-go`。
+需要 Go 1.21 或更新版本。模块里自带 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64）的预编译静态库，`go build` 有 cgo（`CGO_ENABLED=1` 和 C 编译器）就能编译，不需要 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写明编译来源提交。不支持 Windows。`latchet_packet` 构建标签需要 packet 版的库，模块里不包含，需要在源码检出里运行 `bindings/go/build.sh --packet` 构建。
 
 ## Kotlin
 
@@ -94,12 +94,14 @@ dependencies {
 实测（体积 `v0.2.0`，内存 `v0.1.0`）：`ios-arm64` 上静态链接的应用多出 **3.7 MiB**（`macos-arm64` 上 4.2 MiB，Linux x86_64 上 5.0 MiB），iOS 模拟器里空闲时 `phys_footprint` 多出 **1.2 MiB**（Linux 上 `VmRSS` 为 6.9 MiB；[体积与内存表](../resource-usage.md)）。
 <!-- /sdk-footprint:swift -->
 
-下载站上的 Swift 源码包里有 `Package.swift` 和 Swift 源码。它链接的原生库（给 iOS、iOS 模拟器和 macOS 用的 `Latchet.xcframework`）要在 macOS 上，从仓库克隆里运行 `bindings/swift/build-xcframework.sh` 生成，放在 `Package.swift` 旁边；然后在 `Package.swift` 或 Xcode 里把这个包加成本地 SwiftPM 依赖（见 [Swift SDK 速查](api-swift.md)）：
+从 [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) 克隆仓库，构建原生库（iOS、iOS 模拟器和 macOS 用 `Latchet.xcframework`，Linux x86_64 用 `liblatchet_ffi.a`），再在 `Package.swift` 或 Xcode 里把 `bindings/swift` 加为本地 SwiftPM 依赖（见 [Swift SDK 速查](api-swift.md)）：
 
 ```sh
-VERSION="$(curl -fsSL https://get.latchet.dev/latest)"
-curl -fsSLO "https://get.latchet.dev/sdk/latchet-swift-${VERSION}-src.tar.gz"
-tar -xzf "latchet-swift-${VERSION}-src.tar.gz"
+# macOS（构建适用于 iOS、iOS 模拟器和 macOS 的 Latchet.xcframework）
+bindings/swift/build-xcframework.sh
+
+# Linux x86_64
+bindings/swift/build.sh
 ```
 
 ## 从源码构建
@@ -121,10 +123,10 @@ tar -xzf "latchet-swift-${VERSION}-src.tar.gz"
 
 ```sh
 VERSION="$(curl -fsSL https://get.latchet.dev/latest)"
-curl -fsSLO "https://get.latchet.dev/sdk/latchet-${{VERSION}}-cp39-abi3-manylinux_2_31_x86_64.whl"
-curl -fsSLO "https://get.latchet.dev/sdk/latchet-${{VERSION}}.tgz"
-pip install "./latchet-${{VERSION}}-cp39-abi3-manylinux_2_31_x86_64.whl"
-npm install "./latchet-${{VERSION}}.tgz"
+curl -fsSLO "https://get.latchet.dev/sdk/latchet-${VERSION}-cp39-abi3-manylinux_2_31_x86_64.whl"
+curl -fsSLO "https://get.latchet.dev/sdk/latchet-${VERSION}.tgz"
+pip install "./latchet-${VERSION}-cp39-abi3-manylinux_2_31_x86_64.whl"
+npm install "./latchet-${VERSION}.tgz"
 ```
 
-Rust 源码包（`latchet-rust-${{VERSION}}.tar.gz`）解压后，在 `Cargo.toml` 里用 `path` 依赖指向里面的 `crates/latchet`；Go 源码包（`latchet-go-${{VERSION}}.tar.gz`）解压后在里面运行 `make build`，再用 `go.mod` 里的 `replace` 指向它。
+Rust 源码包（`latchet-rust-${VERSION}.tar.gz`）解压后，在 `Cargo.toml` 里用 `path` 依赖指向里面的 `crates/latchet`；Go 源码包（`latchet-go-${VERSION}.tar.gz`）解压后在里面运行 `make build`，再用 `go.mod` 里的 `replace` 指向它。

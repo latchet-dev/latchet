@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Latchet 给应用和 AI agent 提供私有网络。在进程里引入 SDK 或运行本机守护进程，就能加入网络，节点之间端到端加密。没发布的端口访问不到。已发布的端口谁能访问由访问规则决定，用 `latchet-server init` 建的网络和托管面板创建的第一个网络，初始规则允许网络内所有节点互相访问；通过托管 API 创建的网络一开始没有任何规则。SDK 和守护进程的回环模式都不需要 root、虚拟网卡或公网端口。
+Latchet 给应用和 AI agent 提供私有网络。进程引入 SDK 或运行本机守护进程就能加入网络，流量端到端加密。未发布的端口不可达，已发布端口的访问权限由访问规则决定。托管面板创建的第一个网络默认允许网内所有节点互通（用 `latchet-server init` 自建的网络初始规则相同）；通过托管 API 创建的网络初始没有任何规则。SDK 和守护进程的回环模式都不需要 root、虚拟网卡或公网端口。
 
 SDK 支持 Rust、Python、Node.js 和 Go，可以从各自的包管理器安装。Android 和 iOS 用 Kotlin 和 Swift 绑定，需要从源码构建。也可以直接用 CLI 发布现有服务，不用改应用代码。想自己运行网络的话，控制服务器和中继也在这个仓库里。
 
@@ -24,9 +24,9 @@ Windows（PowerShell）：
 
 脚本会打印一个链接，在浏览器里确认这台机器可以加入就行。加入密钥只用在无人值守的场合（CI、容器、Kubernetes、批量部署），见[节点安装脚本](docs/zh/operator/install.md)；Docker 和 Kubernetes 用环境变量、Helm chart 和 `ConfigMap` 声明节点配置。
 
-应用里用 SDK 的话，从包管理器安装：`pip install latchet`、`npm install latchet`、`cargo add latchet` 或 `go get latchet.dev/latchet`（见[安装 SDK](docs/reference/install-sdk.md)）。
+应用里用 SDK 的话，从包管理器安装：`pip install latchet`、`npm install latchet`、`cargo add latchet` 或 `go get latchet.dev/latchet`（见[安装 SDK](docs/zh/reference/install-sdk.md)）。
 
-也可以直接下载发行包：先[校验发行包](docs/verify.md)，再解压，把 `bin/latchet`（Windows 上为 `latchet.exe`）加入 `PATH`。
+也可以直接下载发行包：先[校验发行包](docs/verify.md)，解压后把 `latchet`（Windows 上为 `latchet.exe`）加入 `PATH`。发行包里附带 systemd 和 launchd 服务单元文件。
 
 ## 自己运行服务器
 
@@ -43,7 +43,7 @@ latchet-server --data /var/lib/latchet run
 在线文档（含中文译文）位于 [docs.latchet.dev/zh/](https://docs.latchet.dev/zh/)。仓库内源文件：
 
 - [快速开始](docs/zh/quickstart.md)：把两个 Python 进程接入托管网络，让一个访问另一个提供的 HTTP 服务。
-- [安装 SDK](docs/reference/install-sdk.md) 与 [CLI 参考](docs/reference/cli.md)。
+- [安装 SDK](docs/zh/reference/install-sdk.md) 与 [CLI 参考](docs/reference/cli.md)。
 - [coding agent 接入指南](docs/AGENT.md)：接入应用，并起草待审批的策略。
 - [校验发行包](docs/verify.md)、[校验审批日志](docs/audit.md)、[排查连接问题](docs/troubleshooting.md)与[威胁模型](docs/threat-model.md)。
 - [各 SDK 内存占用](docs/resource-usage.md)（英文）。

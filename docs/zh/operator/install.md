@@ -1,4 +1,4 @@
-<!-- source-sha256: 0d8b7582daecba121c1569655d68c769c0993fbc542b2ec88e640e7f1773918e -->
+<!-- source-sha256: bbc9b8115da8811107241a8f79e8bc9fad47f559156af1e8aee22504d1ba699a -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -30,7 +30,7 @@ RISC-V（riscv64）Linux 上，安装脚本要求 glibc 2.34 或更新，也就�
 加 `--local-proxy` 会同时打开本机的 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。它能和其他选项一起用，包括 `--user` 和 `--ephemeral`。在用户模式（`--user` 且非临时节点）下，只要没有其他系统代理，Latchet 会自动设置自动代理（PAC，Linux GNOME/KDE 为当前用户，macOS 为整机网络服务），浏览器装完就能直接打开私有域名；已有系统代理时不会覆盖。系统安装、root 运行和 `--ephemeral` 临时节点不改系统代理设置，只打印 PAC 地址说明。命令行工具如 `curl`、`git` 可选运行 `eval "$(latchet local-proxy --env)"`。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
 
 `--name NAME` 设置节点名；`--router` 允许这个节点替其他节点转发流量（子网或出口路由，策略允许的才转发）；`--gateway` 用来在 1024 以下的端口提供公网入口；`--ephemeral` 配合临时加入密钥使用，节点身份只留在内存里。
-用浏览器登录时，`--kind server` 让账号把这个节点记为服务器，而不是电脑。`--network ID` 会让确认页预先选中那个网络，你确认就行；面板复制的安装命令会带上它。
+用浏览器登录时，加 `--kind server` 会把这个节点在账号里记为服务器（默认记为电脑）。`--network ID` 会在确认页预先选中对应网络；从面板复制的安装命令会自带这个参数。
 
 ## 用加入密钥无人值守安装
 
@@ -87,7 +87,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。`latchet status`、`latchet expose`、`latchet ping`、`latchet logout` 都要在管理员 PowerShell 里运行。
 
-加 `-User` 可以不要管理员权限，装到 `%LOCALAPPDATA%\Latchet`；加 `-Ephemeral` 启动只留在内存里的临时节点。CI 里可以设置 `LATCHET_JOIN`，不写 `-Key`。
+加 `-User` 可以不要管理员权限，装到 `%LOCALAPPDATA%\Latchet`；加 `-Ephemeral` 启动只留在内存里的临时节点。用浏览器登录时，加 `-Kind server` 会把这个节点记为服务器（默认记为电脑），加 `-Network ID` 会在确认页预先选中对应网络。CI 里设置 `LATCHET_JOIN` 环境变量，不用传 `-Key`。
 
 加 `-LocalProxy` 会同时打开本机的 HTTP 代理。配合 `-User`（且不带 `-Ephemeral`）安装且本机没有其他系统代理时，Latchet 会自动设置当前用户的自动代理 URL（PAC），不需要管理员权限，浏览器直接可用；系统安装（SYSTEM 计划任务）和 `-Ephemeral` 临时节点不改用户代理设置，只打印 PAC 地址说明。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，可选运行 `latchet local-proxy --env | Invoke-Expression`。
 
@@ -250,4 +250,4 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorActio
 ### 删除内容与保留内容
 
 * **会删**：`latchet` 二进制；systemd unit、launchd plist、LaunchAgent、Windows 计划任务；Windows TUN 模式留下的 DNS 规则和 hosts 文件里的标记块；本地状态目录（`node.key`、`state.json`、守护进程 socket、日志）；`/etc/latchet`。
-* **不动**：应用代码和数据、其他服务，以及控制面上的节点记录（用 `latchet-server admin node remove NAME` 删除）。
+* **不动**：应用代码和数据、其他服务，以及控制面上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server admin node remove NAME` 删除）。

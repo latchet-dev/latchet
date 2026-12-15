@@ -1,4 +1,4 @@
-<!-- source-sha256: a0dd923557340b77fa60777138e120e3d1d51b9b946545cf1a833b74b1d6b075 -->
+<!-- source-sha256: 3db7b1d3c948e326558ad7823212b65d17ec10515755b16dda3782655b952db8 -->
 # 哪些接口是稳定的
 
 本页说明哪些部分可以放心依赖，哪些部分还可能变。范围是程序或脚本会用到的接口：各语言 SDK、C ABI、CLI 和错误码。
@@ -56,7 +56,7 @@
 - **下面这些字段和参数已经删除。** 请改用 `ip6` 或节点名。
   - 协议里的 `ip` 字段，以及随它一起的网络地址段。
   - SDK 的状态和对端：Rust、Python、Node.js、Go、Kotlin、Swift 各 SDK 里的 `status.ip` 和 `peer.ip`。SDK 为收到的连接报告的对端身份，现在带 `ip6`，不再带 `ip`。
-  - 用覆盖网 IPv4 地址当拨号目标的写法（Rust 里的 `Target::Ip`）。
+  - 用节点 IPv4 地址当拨号目标的写法（Rust 里的 `Target::Ip`）。
   - CLI 的 `--json` 输出：`status` 里的 `ip`、`peers` 每一项里的 `ip`，以及 `tun` 对象里的 `tun.overlay` 和 `tun.overlay6`（IPv6 前缀现在是 `tun.ip6_prefix`）。
   - C ABI 的 JSON：状态、对端列表和对端身份里的 `ip` 成员。
   - `latchet-server init --overlay`。

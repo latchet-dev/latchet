@@ -1,4 +1,4 @@
-<!-- source-sha256: 28bc20914a05cdfc361ea6f838e02f3943fdb17abf3d19564c3d04fdc1b80d20 -->
+<!-- source-sha256: 3323b232ef96ebd17f20020072783515e9e99c8e1c7b3b4af495624bbb9958ce -->
 # Latchet
 
 > Latchet 给应用和 AI agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
@@ -23,6 +23,6 @@
 ## 参考与背景
 
 - [安装 SDK](reference/install-sdk.md) · [CLI 参考](reference/cli.md) · [策略编写指南](reference/policy-guide.md) · [用自己的反向代理把私网里的 TCP/UDP 服务开放到公网](reference/recipe-public-tcp-udp.md)
-- [冷备控制面](reference/cold-standby.md) · [错误码说明](reference/error-codes.md) · [故障排查](troubleshooting.md)
+- [冷备控制面（自建服务端）](reference/cold-standby.md) · [错误码说明](reference/error-codes.md) · [故障排查](troubleshooting.md)
 - [校验发布包](verify.md) · [校验审批日志](audit.md) · [接口稳定性](stability.md) · [威胁模型](threat-model.md)
 - [集成后体积与内存开销](resource-usage.md)：按语言和平台实测，接入 Latchet 后增加的体积，以及空闲和 100 条连接时增加的内存。

@@ -1,7 +1,7 @@
-<!-- source-sha256: 2cd6970778dcd52a262dbb1dbf06506ddc41903ca212ee06e76cf86f613014af -->
+<!-- source-sha256: 5f3e22bc91ce434516a2e10c21e3f423a6d02b54c5704fd457d5d3fbda2277c9 -->
 # Latchet
 
-Latchet 是给程序用的私有网络。程序引入 Latchet 的库，就能加入你的网络，访问其他机器上允许访问的服务。它以普通用户身份运行，不在公网开端口。流量端到端加密，密钥交换用抗量子的混合算法（X25519 加 ML-KEM-768），没发布的端口访问不到。已发布的端口谁能访问由访问规则决定，用 `latchet-server init` 建的网络和托管面板创建的第一个网络，初始规则允许网络内所有节点互相访问；通过托管 API 创建的网络一开始没有任何规则。
+Latchet 是给程序用的私有网络。程序引入 Latchet 库就能加入你的网络，访问其他机器上允许访问的服务。它以普通用户身份运行，不在公网开端口。流量端到端加密，密钥交换采用抗量子混合算法（X25519 加 ML-KEM-768）。未发布的端口不可达，已发布端口的访问权限由访问规则决定。托管面板创建的第一个网络默认允许网内所有节点互通（用 `latchet-server init` 自建的网络初始规则相同）；通过托管 API 创建的网络初始没有任何规则。
 
 ## 连接一台机器
 
@@ -15,7 +15,6 @@ Latchet 是给程序用的私有网络。程序引入 Latchet 的库，就能加
 
 - [快速开始](quickstart.md)：把两个 Python 进程接入托管网络，并从一个访问另一个。
 - [在程序里用 SDK](reference/install-sdk.md)：用 pip、npm、cargo 或 go get 安装；Android 用 Kotlin 绑定、iOS 用 Swift 绑定，需要从源码构建。
-- [运行自己的服务端](operator/server.md#run-a-server)：为你的网络运行控制服务器和中继。
 - 用 coding agent 接入？[把这份说明交给它](AGENT.md)。
 
 ## 常用操作
@@ -25,6 +24,10 @@ Latchet 是给程序用的私有网络。程序引入 Latchet 的库，就能加
 - [用自己的反向代理把私网里的 TCP/UDP 服务开放到公网](reference/recipe-public-tcp-udp.md)
 - [在 Kubernetes 里运行](operator/kubernetes.md)
 - [排查问题](troubleshooting.md)
+
+## 自建服务端
+
+- [运行自己的服务端](operator/server.md#run-a-server)：自行运行控制服务器和中继。
 
 ## 参考
 
