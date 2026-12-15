@@ -190,8 +190,7 @@ them ignores them, and a server that does not send them changes nothing.
 A node keeps the control endpoints in its state file, the one that answered
 last first, and tries them in that order when it reconnects. A `control_endpoints`
 list replaces the saved list; the endpoint that just answered stays first when the
-new list contains it. A node that has no list yet (a state file written before
-the list existed) reads its single saved endpoint as a list of one.
+new list contains it.
 
 Behaviour:
 
@@ -201,18 +200,19 @@ Behaviour:
   returns `node_removed` (`unauthorized` is reserved for requests sent before
   `register`).
 * Rate limit: 1 per 5 seconds per connection and 10 attempts per minute per
-  source IP. The per-IP limit is there to slow down joins, so it does not count
-  a `register` without `join_secret` from a key the server holds as a current
-  node of its network (registered, not removed, not expired; the TLS handshake
-  has proved the key). Nodes behind one address can therefore all reconnect at
-  once after a control plane restart. Each such node reconnects free at most
-  30 times per minute; past that the attempt counts toward the source IP like
-  any other. When the server refuses such a reconnect, the attempt counts
-  toward the source IP and the key reconnects free no more for one minute. A
-  `register` with `join_secret` always counts.
+  source IP. A `register` with `join_secret` always counts.
+* The per-IP limit slows down joins. It does not count a `register` without
+  `join_secret` from a key the server holds as a current node of its network
+  (registered, not removed, not expired; the TLS handshake has proved the key).
+  Nodes behind one address can therefore all reconnect at once after a control
+  plane restart.
+* Each such node reconnects free at most 30 times per minute. Past that, the
+  attempt counts toward the source IP like any other.
+* When the server refuses such a reconnect, the attempt counts toward the source
+  IP, and that key reconnects free no more for one minute.
 * The server looks a key up for this only while the key still has free
   reconnects in the minute. A source IP may cause at most 30 lookups per minute
-  that find no current node; after that, every `register` from it counts
+  that find no current node. After that, every `register` from it counts
   without a lookup until the minute is over.
 
 Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,

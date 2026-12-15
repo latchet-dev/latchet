@@ -262,7 +262,7 @@ rules; on such a machine the managed hosts block still names the nodes.
 
 ### Containers on the same host
 
-Pass `--dns-listen ADDRESS:PORT` (requires system-stack TUN mode) to expose the
+Pass `--dns-listen <address>:<port>` (requires system-stack TUN mode) to expose the
 same DNS answerer over UDP on a local interface such as a container bridge.
 Containers pointing at that address resolve private DNS names and reach the
 local addresses it returns through the host's TUN device. Point a container at
@@ -279,7 +279,7 @@ shows the address in use as `tun.dns_listen`.
 ## Declarative node configuration
 
 `latchet up` accepts exposed ports, local forwards, and router consent
-declaratively through a config file (`--config PATH` / `LATCHET_CONFIG`), flags
+declaratively through a config file (`--config <path>` / `LATCHET_CONFIG`), flags
 (`--expose`, `--forward`, `--router`), or environment variables
 (`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`). The same file can also
 turn on the [local proxy](local-proxy.md) (`local-proxy`, `LATCHET_LOCAL_PROXY`).
@@ -290,11 +290,11 @@ A config file is at most 64 KiB (`65,536` bytes) of UTF-8 text in either format:
 
 * **Line format** (default): blank lines and `#` comments are ignored. Each line
   takes the same arguments as the matching CLI command:
-  * `expose PORTS [--as PORT] [--target HOST[:PORT]] [--udp] [--proxy-protocol]`
-  * `forward LOCAL_PORT TARGET [--udp] [--via NODE]`
-  * `forward --unix PATH NODE:PORT`
+  * `expose <ports> [--as <port>] [--target <host>[:<port>]] [--udp] [--proxy-protocol]`
+  * `forward <local-port> <target> [--udp] [--via <node>]`
+  * `forward --unix <path> <node>:<port>`
   * `router on|off`
-  * `local-proxy [ADDRESS:PORT]`
+  * `local-proxy [<address>:<port>]`
 * **JSON format** (when the first non-whitespace byte is `{`): an object with
   optional keys `expose`, `forward`, `router`, and `local_proxy` (`true` or an
   address). Unknown fields are rejected.
@@ -320,12 +320,12 @@ Kubernetes ConfigMap mounts) reload automatically without restarting:
 
 * `latchet status --live` exits `0` when the local daemon socket responds and
   the control state is neither `failed` nor `stopped`.
-* `latchet status --ready` exits `0` only when the node is registered and holds
-  a network map (`map_version > 0`).
+* `latchet status --ready` exits `0` only when the node is registered and has
+  received its peer list.
 
 Both commands run directly without a shell for Kubernetes `exec` probes and
 Docker `HEALTHCHECK`.
 
-Pass `--state-secret NAME` (`LATCHET_STATE_SECRET`) in a Kubernetes pod to
+Pass `--state-secret <secret>` (`LATCHET_STATE_SECRET`) in a Kubernetes pod to
 persist `node.key`, `state.json`, `node-config.json`, and `server-key-next.json`
 in a Kubernetes Secret instead of a PVC.

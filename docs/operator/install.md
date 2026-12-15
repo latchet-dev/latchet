@@ -1,14 +1,8 @@
 # Install a Latchet node
 
-Connect a Linux, macOS, or Windows host (x64 or ARM64; Linux also RISC-V 64-bit)
-to your network. Run the same command again to upgrade; the node keeps its
-identity and settings (see
-[Running the installer again](#running-the-installer-again)).
-
-With the hosted service at `https://app.latchet.dev` you sign in from the
-browser and need no key. For CI, containers, Kubernetes, bulk rollouts and
-machines nobody sits at, use a join key instead (see
-[Unattended installs with a join key](#unattended-installs-with-a-join-key)).
+Connect a Linux, macOS, or Windows machine to your network. For CI, containers
+and machines nobody sits at, use a
+[join key](#unattended-installs-with-a-join-key) instead of the browser.
 
 ## Linux and macOS
 
@@ -16,66 +10,64 @@ machines nobody sits at, use a join key instead (see
 curl -fsSL https://get.latchet.dev | sh
 ```
 
-The installer prints a link and a code, and opens the link when the
-session has a browser. Confirm in the browser that this machine may join, and
-the installer carries on by itself. This runs `latchet login`; see
-[Command line reference](../reference/cli.md#daemon). A self-hosted server has
-no sign-in page: pass its join key as shown below.
+The installer prints a link and a code, and opens the link if there is a
+browser. Confirm in the browser that this machine may join. The installer then
+finishes by itself. A self-hosted server has no sign-in page; use a join key.
 
-The installer puts `latchet` in `/usr/local/bin`, stores state in
+The installer puts `latchet` in `/usr/local/bin`, keeps state in
 `/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
-on macOS). Check status with `root` or `sudo`:
+on macOS). Check it with `sudo`:
 
 ```sh
 sudo latchet status
 ```
 
-Without systemd on Linux, the daemon runs in the background.
+It supports x64 and ARM64. On Linux it also supports RISC-V 64-bit, which needs
+glibc 2.34 or newer (Ubuntu 22.04, Debian 12 or newer). Without systemd, the
+daemon runs in the background.
 
-On RISC-V (riscv64) Linux the installer needs glibc 2.34 or newer, which
-means Ubuntu 22.04, Debian 12 and anything newer.
+### Options
 
-Pass `--user` to install without root under `~/.local/bin`, with state in
-`~/.latchet`. The node starts when you log in: a systemd user service on Linux,
-a LaunchAgent on macOS. If Linux has no user systemd, the node runs in the
-background and does not start again after a reboot. The installer does not turn
-on lingering, so a user service stops when your last session ends.
+| Option | What it does |
+| --- | --- |
+| `--user` | Install without root, in `~/.local/bin`, with state in `~/.latchet`. |
+| `--tun` | Turn on TUN (see [Userspace or TUN](#userspace-or-tun)). Needs root, so it cannot be combined with `--user`. |
+| `--local-proxy` | Turn on the local HTTP proxy (see [Userspace or TUN](#userspace-or-tun)). Works with every other option. |
+| `--name <node-name>` | Set the node name. |
+| `--router` | Let this node forward traffic for the routes your policy allows. |
+| `--gateway` | Let this node serve public ingress on ports below 1024. |
+| `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
+| `--kind server` | Record the node as a server instead of a computer (browser sign-in only). |
+| `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
 
-Pass `--tun` to turn on TUN (see [Userspace or TUN](#userspace-or-tun)). TUN
-needs root, so `--tun` always installs system-wide and cannot be combined with
-`--user`.
+With `--user`, the node starts when you log in: a systemd user service on
+Linux, a LaunchAgent on macOS. If Linux has no user systemd, the node runs in
+the background and does not start again after a reboot. A user service stops
+when your last session ends, because the installer does not turn on lingering.
 
-Pass `--local-proxy` to also turn on the local HTTP proxy (see
-[Userspace or TUN](#userspace-or-tun)). The service starts with it, and it
-combines with every other option, `--user` and `--ephemeral` included. With
-`--user` (a non-root, non-ephemeral node), Latchet automatically points the
-automatic proxy setting (PAC) at it (per-user on Linux GNOME/KDE; machine-wide
-on macOS) so browsers open private DNS names directly; an existing proxy is left
-unchanged. System installs, root runs, and `--ephemeral` nodes do not change
-system proxy settings and print the PAC URL instead. Command line tools like
-`curl` and `git` can optionally use `eval "$(latchet local-proxy --env)"`. A
-node installed without the option can turn it on later with `latchet set local-proxy on`.
-
-Use `--name NAME` to set the node name, `--router` to let this node forward traffic for routes the policy allows,
-`--gateway` when serving public ingress on ports below 1024, or `--ephemeral`
-with an ephemeral join key to keep the identity in memory.
-When you sign in with the browser, `--kind server` records the node as a server
-in your account instead of a computer. `--network ID` selects that network on
-the confirmation page, so you only confirm; the panel's install command
-carries it.
+With `--local-proxy`, a node installed with `--user` also points the system's
+automatic proxy setting (PAC) at the proxy, so browsers open private DNS names
+directly. It does this per user on Linux GNOME and KDE, and for the whole
+machine on macOS. An existing proxy is left unchanged. System installs, root
+runs and `--ephemeral` nodes leave system proxy settings alone and print the
+PAC URL instead. For `curl` and `git`, run
+`eval "$(latchet local-proxy --env)"`. On a node installed without the option,
+run `latchet set local-proxy on`.
 
 ## Unattended installs with a join key
 
 A join key lets a machine join without anyone at a browser. Pass it as the
-argument, or set `LATCHET_JOIN` and omit the argument to keep the key out of
-shell arguments and history:
+argument:
 
 ```sh
-curl -fsSL https://get.latchet.dev | sh -s -- 'JOIN_KEY'
+curl -fsSL https://get.latchet.dev | sh -s -- '<join-key>'
 ```
 
+To keep the key out of shell arguments and history, set `LATCHET_JOIN` and
+leave out the argument:
+
 ```sh
-export LATCHET_JOIN='JOIN_KEY'   # in practice, read from your secret store
+export LATCHET_JOIN='<join-key>'   # in practice, read from your secret store
 curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 ```
 
@@ -84,18 +76,18 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 Run the same command again to upgrade. The node keeps its identity and its
 settings.
 
-`--tun`, `--local-proxy`, `--gateway` and `--router` turn on a setting of the
-node, saved in its state directory, the same as `latchet set tun on` and the
-others. Turn one off with `latchet set`, for example `latchet set local-proxy off`;
-see [Settings](../reference/cli.md#settings). Passing one of them to a re-run
-turns that one on and leaves the rest alone.
+`--tun`, `--local-proxy`, `--gateway` and `--router` turn on a node setting,
+the same as `latchet set tun on` and the others. Passing one to a re-run turns
+that one on and leaves the rest alone. Turn one off with `latchet set`, for
+example `latchet set local-proxy off`; see
+[Settings](../reference/cli.md#settings).
 
-TUN and the gateway also need a permission of the service: the network
-administration capability for the device, and the right to listen on ports below
-1024. The installer grants it while the setting is on, and takes it away on the
-next run after `latchet set` turned the setting off. `latchet set tun on` on a node whose
-service lacks the permission fails, says so, and the node keeps running as it
-was; run the installer again with `--tun` instead.
+TUN and the gateway also need a permission of the service: network
+administration for the device, and the right to listen on ports below 1024.
+The installer grants it while the setting is on, and takes it away on the next
+run after you turn the setting off. If `latchet set tun on` fails because the
+service lacks the permission, the node keeps running as it was. Run the
+installer again with `--tun` instead.
 
 On Windows, `-Tun`, `-Router` and `-LocalProxy` turn on the same settings.
 
@@ -114,7 +106,7 @@ from the declaration at every start instead; see
 
 A node gives the programs on its machine access to the network in one of three ways:
 
-- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. In user mode (non-root, non-ephemeral), Latchet sets the system automatic proxy URL (PAC) when no other proxy is in use (per-user on Windows and Linux GNOME/KDE; machine-wide on macOS), so browsers open private DNS names directly while all other traffic goes out directly; system services, root runs, and `--ephemeral` nodes leave system proxy settings unchanged and print the PAC URL instead. Command line tools like `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](local-proxy.md).
+- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. Browsers open private DNS names directly, and other traffic goes out as before. `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](local-proxy.md).
 - **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
 - **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](node-networking.md#tun-dns-integration).
 
@@ -122,57 +114,61 @@ Programs that use the SDK need none of these.
 
 ## Windows
 
-In PowerShell 5.1 or later; add `-Name NAME` to set the node name. Windows
-shows one administrator prompt; choose Yes, and the installer continues in a
-new window that stays open until you press Enter. Without a key the installer
-prints a link and a code, as on Linux, and waits until you confirm in the
-browser:
+Run this in PowerShell 5.1 or later. Windows shows one administrator prompt;
+choose Yes, and the installer continues in a new window that stays open until
+you press Enter. As on Linux, the installer prints a link and a code and waits
+until you confirm in the browser:
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
 ```
 
-For an unattended install, pass a join key:
+For an unattended install, pass a join key. In CI, set `LATCHET_JOIN` and
+leave out `-Key`:
 
 ```powershell
-& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key '<join-key>'
 ```
 
-When the installer has to ask Windows for administrator rights, it hands a join
-key to the administrator window through a file named `key` in a new folder
-`%TEMP%\latchet-<random>`, readable only by you and by administrators. The
-window deletes the file as soon as it has read it, and the folder is removed
-when the installer ends. If the installer is killed in between, that folder can
-stay behind with the key in it; delete it, and revoke the key if others share
-the account.
+To hand a join key to the administrator window, the installer writes it to a
+file named `key` in a new folder `%TEMP%\latchet-<random>`. Only you and
+administrators can read it. The window deletes the file as soon as it has read
+it, and the installer removes the folder when it ends. If the installer is
+killed in between, the folder can stay behind with the key in it. Delete it,
+and revoke the key if others share the account.
 
 The installer places files under `%ProgramFiles%\Latchet` and registers a
 `Latchet` scheduled task running as SYSTEM at boot. Run `latchet status`,
 `latchet expose`, `latchet ping`, or `latchet logout` from an elevated
 PowerShell.
 
-Pass `-User` to install under `%LOCALAPPDATA%\Latchet` without Administrator
-rights, or `-Ephemeral` for a temporary in-memory node. When signing in with
-the browser, pass `-Kind server` to record the node as a server instead of a
-computer, and `-Network ID` to preselect that network on the confirmation page.
-In CI, set `LATCHET_JOIN` and omit `-Key`.
+### Windows options
 
-Pass `-LocalProxy` to also turn on the local HTTP proxy. With `-User` (and
-without `-Ephemeral`), Latchet sets the current user's automatic proxy URL (PAC)
-when no other system proxy is active, so browsers open private DNS names
-directly without Administrator rights. System installs (running as SYSTEM) and
-`-Ephemeral` nodes do not change user proxy settings and print the PAC URL
-instead. To also point a PowerShell session at it for `curl` or `git`, run
-`latchet local-proxy --env | Invoke-Expression`.
+| Option | What it does |
+| --- | --- |
+| `-User` | Install under `%LOCALAPPDATA%\Latchet` without Administrator rights. |
+| `-Ephemeral` | Run a temporary node that lives in memory only. |
+| `-Name <node-name>` | Set the node name. |
+| `-Router` | Let this node forward traffic for the routes your policy allows. |
+| `-Kind server` | Record the node as a server instead of a computer (browser sign-in only). |
+| `-Network <network>` | Preselect the network on the confirmation page. |
+| `-LocalProxy` | Turn on the local HTTP proxy. |
+| `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
 
-Pass `-Tun` to turn on TUN, so every program reaches other nodes by name, for
-example `ping NAME`. TUN needs Administrator rights, so `-Tun` installs for the
-whole computer and cannot be combined with `-User` or `-Ephemeral`. If you
-choose No at the prompt, nothing is installed; run the installer with
-`-User -LocalProxy` to use Latchet without a network adapter. The installer also downloads Wintun, the
-network adapter driver of the WireGuard project, from `www.wintun.net`, checks
-its SHA-256 checksum and its WireGuard LLC signature, and puts `wintun.dll` next
-to `latchet.exe`. See [Windows](node-networking.md#windows).
+With `-LocalProxy` and `-User` (without `-Ephemeral`), Latchet sets the current
+user's automatic proxy URL (PAC) when no other system proxy is active. Browsers
+then open private DNS names directly, without Administrator rights. System
+installs (running as SYSTEM) and `-Ephemeral` nodes leave proxy settings alone
+and print the PAC URL instead. To point a PowerShell session at the proxy for
+`curl` or `git`, run `latchet local-proxy --env | Invoke-Expression`.
+
+If you choose No at the administrator prompt, nothing is installed. To use
+Latchet without a network adapter, run the installer with `-User -LocalProxy`.
+
+With `-Tun`, the installer also downloads Wintun, the network adapter driver of
+the WireGuard project, from `www.wintun.net`. It checks the SHA-256 checksum
+and the WireGuard LLC signature, and puts `wintun.dll` next to `latchet.exe`.
+See [Windows](node-networking.md#windows).
 
 ## Docker
 
@@ -238,15 +234,15 @@ See [Run a Latchet node in Kubernetes](kubernetes.md).
 
 ## Verify the download
 
-The installer verifies SHA-256 before unpacking. If `ssh-keygen` (OpenSSH 8.2
-or newer) is in `System32\OpenSSH` on Windows or on `PATH`, it also verifies
-`SHA256SUMS.sig` with the embedded release keys. Without it, or when the
-installed `ssh-keygen` cannot read the embedded release keys (Windows 10 ships
-OpenSSH 8.1 until a recent cumulative update replaces it), the installer says so
-and checks SHA-256 only. That choice depends on the tool and the embedded keys,
-never on the downloaded signature. When `ssh-keygen` can read the keys, any
-signature that does not verify stops the install. For manual checks, see
-[Verify a release](../verify.md).
+The installer checks the SHA-256 checksum before it unpacks anything. It also
+checks the signature in `SHA256SUMS.sig` when `ssh-keygen` (OpenSSH 8.2 or
+newer) is in `System32\OpenSSH` on Windows or on `PATH`. Without it, the
+installer says so and checks the checksum only. The same happens when the
+installed `ssh-keygen` cannot read the embedded release keys, as with the
+OpenSSH 8.1 that Windows 10 ships until a recent update. Which check runs
+depends only on your tools, never on the downloaded signature. If the
+signature is checked and does not verify, the install stops. For manual
+checks, see [Verify a release](../verify.md).
 
 ## Uninstall
 
@@ -349,7 +345,7 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorActio
   Windows scheduled task, the DNS rule and the hosts file block that Windows TUN mode
   leaves behind, local state directory (`node.key`, `state.json`, daemon
   socket, logs), and `/etc/latchet`.
-* **Kept:** application code and data, other services, and the node record on
-  the control plane (remove it on the **Nodes** tab of the panel at
+* **Kept:** application code and data, other services, and the node's entry on
+  the server (remove it on the **Nodes** tab of the panel at
   <https://app.latchet.dev>, or on a self-hosted server with
-  `latchet-server admin node remove NAME`).
+  `latchet-server admin node remove <node-name>`).

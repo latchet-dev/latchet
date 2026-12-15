@@ -94,10 +94,10 @@ type u8 || flow_id varint || [packet u64 || offset u16 || total u16] || payload
   opened by connection acceptor). Types `0xD2`/`0xD3` carry fragments with
   big-endian `packet u64`, `offset u16`, `total u16`.
 * Maximum original UDP payload: `65,507` bytes.
-* Accepters allocate sequential `flow_id`s starting at 0; exhausting `2^62 - 1`
-  closes the connection with `0x04` `too_many_streams` (and at most 256
-  concurrent UDP associations are allowed per connection, failing excess opens
-  with status `0x03`).
+* Accepters allocate sequential `flow_id`s starting at 0. Exhausting `2^62 - 1`
+  closes the connection with `0x04` `too_many_streams`.
+* At most 256 concurrent UDP associations are allowed per connection. Excess
+  opens fail with status `0x03`.
 * Fragments exceeding `total`, overlapping/conflicting lengths, or >64
   fragments / >1 s partial lifetime are discarded silently without retransmission.
 
@@ -190,8 +190,9 @@ QUIC-level keepalive is disabled; liveness is checked by the session layer with
 * Two consecutive failed attempts close the connection with `0x00` `no_error`
   (about 40 seconds after the peer stopped answering).
 * A connection with no traffic at all is closed by the QUIC idle timeout of 300
-  seconds. A node that wants to stay quiet (for example while running in the background) MAY close
-  connections without an active flow at the next check instead.
+  seconds.
+* A node that wants to stay quiet (for example while running in the background)
+  MAY close connections without an active flow at the next check instead.
 
 ## 7. Application close and reset codes
 

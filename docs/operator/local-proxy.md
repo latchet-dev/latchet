@@ -1,30 +1,31 @@
 # Use private DNS names from a browser, curl and git
 
-The node runs a small proxy on this machine. In user mode (a non-root,
-non-ephemeral node), when you turn it on, Latchet points the system's automatic
-proxy setting (PAC) at `http://127.0.0.1:7378/latchet/proxy.pac`, so browsers
-open private services by their own names right away, with the service's own
-certificate. There is no virtual network card and no change to the system's DNS.
-Private DNS names go through Latchet; everything else is connected directly, so
-the setting can stay on for all your traffic. When the daemon stops, browsers
-fall back to direct connections.
+The node can run a small proxy on this machine, so browsers open private
+services by their own names, with the service's own certificate. There is no
+virtual network card and no change to the system's DNS.
 
 ```sh
 latchet set local-proxy on
 ```
 
-If you already have a system proxy or PAC configured, Latchet leaves it
-unchanged and tells you how to add Latchet to it. Stopping the node, turning
-`local-proxy` off (`latchet set local-proxy off`), or uninstalling restores
-your previous setting. For proxy apps such as Clash or Surge, you or your
-coding agent can add the rule list instead (see the
-[agent guide](../reference/browser-access.md)).
+Private DNS names go through Latchet and everything else connects directly, so
+you can leave it on for all your traffic.
+
+On a node that is not root and not ephemeral, turning it on also points the
+system's automatic proxy setting (PAC) at
+`http://127.0.0.1:7378/latchet/proxy.pac`. If you already have a system proxy
+or PAC, Latchet leaves it unchanged and tells you how to add Latchet to it.
+Turning `local-proxy` off, stopping the node or uninstalling restores your
+previous setting. While the daemon is stopped, browsers connect directly.
+
+For proxy apps such as Clash or Surge, you or your coding agent can add the
+rule list instead (see the [agent guide](../reference/browser-access.md)).
 
 ## Start the proxy
 
 On a running node, turn it on with `latchet set local-proxy on`. The setting is saved
-and kept at the next start. Setting it restarts the node inside the daemon, which takes a
-few seconds and keeps its identity. To start with it instead, use the flag, the
+and kept at the next start. Setting it restarts the node, which takes a few seconds
+and keeps its identity. To start with it instead, use the flag, the
 environment variable or the config file; a start option wins over `latchet set`. The
 default address is `127.0.0.1:7378`.
 
@@ -183,8 +184,8 @@ from this machine only.
 ## What the port serves
 
 Run `latchet local-proxy` for the addresses, or `latchet local-proxy --json` for
-a script. Every rule file is built from the current network map, so a new node or a
-new name shows up at the next fetch.
+a script. The rule files always reflect the current network, so a new node or a new
+name shows up at the next fetch.
 
 | Path | For |
 |---|---|

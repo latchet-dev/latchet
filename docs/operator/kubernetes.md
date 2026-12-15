@@ -4,8 +4,9 @@ Run a Latchet node in your cluster without root privileges, a virtual network
 device, or `NET_ADMIN`. Configure it through Helm values or a `ConfigMap`.
 
 Create a join key on the **Join keys** tab of your network at
-<https://app.latchet.dev> (or on your self-hosted control server) and export it
-as `LATCHET_JOIN` before running the commands below.
+<https://app.latchet.dev> and export it as `LATCHET_JOIN` before running the
+commands below. On a self-hosted server, create it with `latchet-server`
+instead.
 
 ## Install with Helm (recommended)
 
@@ -16,10 +17,11 @@ printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-j
   --from-file=LATCHET_JOIN=/dev/stdin
 ```
 
-Add `--version <version>` to pin a specific chart release. Reading
-`LATCHET_JOIN` from standard input keeps the key out of shell history and
-process arguments. To declare exposed services or the router role, put them in
-`values.yaml` and apply it with `-f`:
+Add `--version <version>` to pin a chart release. Reading `LATCHET_JOIN` from
+standard input keeps the key out of shell history and process arguments.
+
+To declare exposed services or the router role, put them in `values.yaml` and
+apply it with `-f`:
 
 ```yaml
 config:
@@ -77,7 +79,7 @@ name on every new TCP connection so Service IP changes keep working.
 Editing the `ConfigMap` takes effect automatically without restarting the pod;
 syntax errors are logged and ignored while active ports stay up.
 
-Other nodes reach an exposed port at `NODE_NAME.latchet.internal:8080` once the
+Other nodes reach an exposed port at `<node-name>.<suffix>:8080` once the
 network policy allows them.
 
 ## Optional: store state in a Kubernetes Secret (Deployment mode)
@@ -107,7 +109,7 @@ In Secret mode:
   exits `0` while the daemon responds and is not failed or stopped (including
   while waiting for the initial `latchet-join` Secret).
 * **Readiness** (`latchet --state-dir /var/lib/latchet/node status --ready`):
-  exits `0` only after the node is `registered` and holds a network map.
+  exits `0` only after the node has joined the network and has received its view of it.
 
 Check status with `kubectl`:
 

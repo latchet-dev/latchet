@@ -1,17 +1,18 @@
 # Operating the control server
 
-For self-hosted deployments. The hosted control plane is at
-<https://app.latchet.dev>.
+For self-hosted deployments. The hosted service at <https://app.latchet.dev>
+needs none of this.
 
 ## Run a server
 
-The control server is `latchet-server`; the relay that carries traffic when
-two nodes cannot reach each other directly is built into it, or runs on its own
-as `latchet-relay`. Both are in the
-[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) repository, in
-`crates/latchet-server` and `crates/latchet-relay`. Use the container images `ghcr.io/latchet-dev/latchet-server` and
-`ghcr.io/latchet-dev/latchet-relay` (tagged with the release), or build them
-from that repository:
+The control server is `latchet-server`. The relay carries traffic when two nodes
+cannot reach each other directly. It is built into the server, or runs on its
+own as `latchet-relay`.
+
+Use the container images `ghcr.io/latchet-dev/latchet-server` and
+`ghcr.io/latchet-dev/latchet-relay` (tagged with the release). Or build them
+from the [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet)
+repository (`crates/latchet-server` and `crates/latchet-relay`):
 
 ```sh
 cargo build --release -p latchet-server -p latchet-relay
@@ -27,8 +28,9 @@ latchet-server --data /var/lib/latchet run
 `init` prints the server key and a first join key (`--json` prints them as
 JSON). `--advertise` is the name or address written into join keys; repeat it
 for a standby (see [Running a standby control plane](../reference/cold-standby.md)).
-Open TCP 7300 for the control channel and UDP and TCP 7301 for the built-in
-relay. Run `run` under systemd or another supervisor.
+
+Open TCP 7300 for nodes to reach the server, and UDP and TCP 7301 for the
+built-in relay. Run `latchet-server run` under systemd or another supervisor.
 
 Make a join key for each node or group of nodes and install the nodes with it
 ([Install a Latchet node](install.md)):
@@ -41,18 +43,18 @@ The administration commands use a local socket in the data directory, so they
 run on the server host, as the user that owns the directory.
 
 With Docker Compose, `packaging/docker/compose.yml` runs the server and a
-standalone relay (the relay on the host network). Create the network without the built-in
-relay first, then start both, then register the relay with the `relay-key` line
-it prints:
+standalone relay (on the host network). Create the network without the
+built-in relay, start both, then register the relay with the `relay-key` line it
+prints:
 
 ```sh
 docker compose -f packaging/docker/compose.yml run --rm server \
     --data /data init --no-relay --advertise net.example.com
 docker compose -f packaging/docker/compose.yml up -d server
-LATCHET_SERVER_KEY=<server key from init> \
+LATCHET_SERVER_KEY='<server-key>' \
     docker compose -f packaging/docker/compose.yml up -d relay
 docker compose -f packaging/docker/compose.yml exec server latchet-server \
-    --data /data admin relay add main "$RELAY_KEY" \
+    --data /data admin relay add main '<relay-key>' \
     --udp net.example.com:7301 --tcp net.example.com:7301
 ```
 
@@ -88,7 +90,7 @@ The server owns a data directory (mode `0700`) with these files:
 |---|---|---|
 | `server.key` | 64 lowercase hex characters of the server Ed25519 seed and one `\n` | `0600` |
 | `server.key.next` | Announced next server key and switch time, present while a rotation is scheduled | `0600` |
-| `server.json` | Control-plane state JSON | `0600` |
+| `server.json` | Server state JSON | `0600` |
 | `policy.json` | Active policy document JSON | `0600` |
 | `audit.key` | PKCS#8 Ed25519 key that signs approval log checkpoints | `0600` |
 | `audit-leaves.bin` | Approval log entries, appended in order | `0600` |
@@ -111,7 +113,7 @@ latchet-server --data /var/lib/latchet admin backup --out backup.json
 The bundle (mode `0600`) contains `server.json`, `policy.json`, `server.key`,
 the approval log (`audit.key`, `audit-leaves.bin`, `audit-checkpoint.txt`), and
 `server.key.next` when present. Protect it like `server.key`: anyone who can
-read it can operate as the control plane for the network.
+read it can operate as the control server for the network.
 
 Restore a data directory with the server stopped:
 
@@ -128,7 +130,7 @@ Nodes report observed connection attempts (kept in aggregated form for up to
 7 days). Export those summaries over the local administration socket:
 
 ```sh
-latchet-server --data /var/lib/latchet admin events export --out events.jsonl [--since UNIX_SECS]
+latchet-server --data /var/lib/latchet admin events export --out events.jsonl [--since <unix-seconds>]
 ```
 
 Each line is one JSON object written with mode `0600`:

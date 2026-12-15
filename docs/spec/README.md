@@ -1,7 +1,7 @@
 # Latchet protocol specification
 
-This directory is the normative definition of the Latchet wire protocol, version 2,
-for interoperable control servers, clients, and relays.
+This section specifies the Latchet wire protocol, version 2, so that independent
+control servers, clients and relays can interoperate.
 
 The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
 to be interpreted as described in RFC 2119.
@@ -57,18 +57,24 @@ that sends another value ([Protocol version](compat.md)). The QUIC application
 protocol name `latchet/1` names the session framing, not the protocol version; a
 node that offers a different name MUST be refused.
 
-Public ingress sources are IPv4. Peer candidates and relay addresses may be
-IPv4 or IPv6, join key control endpoints accept host names, IPv4 addresses and
-bracketed IPv6 literals, and every node has one overlay address, an IPv6
-address derived from its key ([Identity and credentials](identity.md) section
-5); the relay handshake supports both address families as specified in
-[Relay](relay.md).
+Address families:
 
-The control channel negotiates the ALPN `latchet-ctl/1` and the relay TCP
-fallback `latchet-relay/1`; a connection that negotiates neither is closed. A
-`register` request whose `protocol` differs from the control plane's version is
+* Public ingress sources are IPv4.
+* Peer candidates and relay addresses may be IPv4 or IPv6.
+* Join key control endpoints accept host names, IPv4 addresses and bracketed IPv6 literals.
+* Every node has one overlay address, an IPv6 address derived from its key
+  ([Identity and credentials](identity.md) section 5).
+* The relay handshake supports both address families ([Relay](relay.md)).
+
+ALPN identifiers:
+
+* The control channel negotiates `latchet-ctl/1`.
+* The relay TCP fallback negotiates `latchet-relay/1`.
+* A connection that negotiates neither is closed.
+
+A `register` request whose `protocol` differs from the control plane's version is
 answered with `version_unsupported`, naming the side to upgrade, and the
-connection is closed; see [Protocol version](compat.md), [Control
+connection is closed. See [Protocol version](compat.md), [Control
 channel](control.md) and [Error codes](errors.md). Relay messages carry no
 version field, and a relay drops a message type it does not know.
 

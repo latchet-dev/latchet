@@ -112,12 +112,14 @@ even when both `allow_in` and `allow_out` are empty.
 Endpoint kinds rank as `host` (0), `reflexive` (1), `manual` (2); duplicate or
 unsorted endpoints are invalid.
 
-`services[].proto` is `tcp` or `udp` (`port` `1..65535`). A `tcp` service entry
-may carry `"available": <bool>`; `udp`
-entries carrying `available` MUST be rejected. Absent `available` means no health
-status. Nodes receiving `available: false` or `paused: true` fail dials locally
-with `service_unavailable` or `peer_paused` before opening a stream
-([Peer sessions (QUIC)](session.md)).
+`services[].proto` is `tcp` or `udp` (`port` `1..65535`).
+
+* A `tcp` service entry may carry `"available": <bool>`. A `udp` entry that
+  carries `available` MUST be rejected.
+* Absent `available` means no health status.
+* A node that receives `available: false` or `paused: true` fails dials locally
+  with `service_unavailable` or `peer_paused` before opening a stream
+  ([Peer sessions (QUIC)](session.md)).
 
 ### 1.3 `relays[]`
 

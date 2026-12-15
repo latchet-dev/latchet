@@ -64,8 +64,7 @@ notice for at least 6 months.
 
 Version 0.2.0 changes stable interfaces. Read this list before you upgrade.
 
-- **Nodes have no IPv4 address from the network.** The control plane no
-  longer hands one out. Reach a node by its name or its node ID. Every node
+- **Nodes have no IPv4 address from the network.** Reach a node by its name or its node ID. Every node
   still has an `ip6` address, but you can dial it only in TUN mode; the SDKs, the
   local proxy and `forward` accept names and node IDs, not IP addresses. In TUN
   mode each machine picks its own local addresses for names. They differ from
@@ -76,17 +75,17 @@ Version 0.2.0 changes stable interfaces. Read this list before you upgrade.
   - The `ip` field of the protocol, and the network range that came with it.
   - SDK status and peers: `status.ip` and `peer.ip` in the Rust, Python, Node.js, Go, Kotlin and Swift SDKs. The peer identity that the SDKs report for an incoming connection carries `ip6` instead of `ip`.
   - The dial target that was a node IPv4 address (`Target::Ip` in Rust).
-  - CLI `--json` output: `ip` in `status` and in each entry of `peers`, and `tun.overlay` and `tun.overlay6` in the `tun` object (the IPv6 prefix is now `tun.ip6_prefix`).
+  - CLI `--json` output: `ip` in `status` and in each entry of `peers`, and `tun.overlay` and `tun.overlay6` in the `tun` object (the IPv6 prefix is `tun.ip6_prefix`).
   - C ABI JSON: the `ip` member of the status, the peers and the peer identity.
   - `latchet-server init --overlay`.
-- **The protocol is version 2.** A 0.2.0 node refuses a 0.1 control plane and
-  the other way round. Upgrade the server, the relays and every node together.
+- **The protocol is version 2.** A 0.2.0 node refuses a 0.1 server and the
+  other way round. Upgrade the server, the relays and every node together.
   Stop each old daemon first, then start the new one; run the install script
   again on each machine to do both.
-- **A refused node gets the new error code `node_limit`.** A network that has
-  reached its node limit refuses further nodes with `node_limit`. Before, such a
-  node could be told it was removed (`node_removed`). Handle the code in programs
-  that join nodes, and see the [error code table](spec/errors.md) for the hint.
+- **A network at its node limit refuses further nodes with `node_limit`.**
+  Version 0.1 could tell such a node it was removed (`node_removed`). Handle the
+  code in programs that join nodes, and see the [error code table](spec/errors.md)
+  for the hint.
 - **The C ABI version is 2.** Rebuild programs that use the C ABI, the Go SDK,
   the Swift package or the Kotlin library against the new `latchet.h`. The
   official bindings compare the version for you. A plain C program does not:

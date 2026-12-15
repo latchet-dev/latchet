@@ -8,7 +8,7 @@ relays automatically.
 When a cloud provider maps a public IPv4 address to a private address on the VM,
 bind to the private address and advertise the public address or a hostname with
 an IPv4 DNS record pointing to it. Allow inbound TCP 7300 for the control
-channel and UDP and TCP 7301 for the relay in the cloud firewall.
+server and UDP and TCP 7301 for the relay in the cloud firewall.
 
 For an embedded relay:
 
@@ -25,7 +25,7 @@ address in the server's service definition and restart the server.
 For a standalone relay, start it with the control server's public key:
 
 ```sh
-latchet-relay run --server-key "$SERVER_PUBLIC_KEY" \
+latchet-relay run --server-key '<server-public-key>' \
   --listen 10.0.0.10:7301 --advertise relay.example.net:7301
 ```
 
@@ -36,26 +36,26 @@ Register the key and addresses from the `relay-key`, `relay-udp`, and
 `relay-tcp` startup lines on the control server:
 
 ```sh
-latchet-server --data /var/lib/latchet admin relay add cloud "$RELAY_PUBLIC_KEY" \
+latchet-server --data /var/lib/latchet admin relay add cloud '<relay-public-key>' \
   --udp relay.example.net:7301 --tcp relay.example.net:7301
 ```
 
 ## Replacing or moving a relay
 
 Do not copy `relay.key` from an old machine to a new one. Keep each relay host
-bound to a key generated locally and rotate through the control plane:
+bound to a key generated locally and rotate through the control server:
 
 1. Start the new relay on the destination host so it creates a fresh key and
    prints its `relay-key` and advertised endpoints.
 2. Register the new relay on the control server under a distinct ID:
 
    ```sh
-   latchet-server --data /var/lib/latchet admin relay add cloud-2 "$NEW_RELAY_KEY" \
+   latchet-server --data /var/lib/latchet admin relay add cloud-2 '<new-relay-key>' \
      --udp relay2.example.net:7301 --tcp relay2.example.net:7301
    ```
 
-3. Wait for connected nodes to receive the updated network map and switch
-   traffic onto the new relay.
+3. Wait for connected nodes to learn about the new relay and move their
+   traffic onto it.
 4. Decommission the old relay and remove its entry from the control server:
 
    ```sh
@@ -70,7 +70,7 @@ not change.
 * Pass up to four `--server-key <64-hex>` flags on a standalone relay (for
   example during control-server key rotation).
 * An embedded relay follows the control server's key rotation automatically.
-* Pass `--pool NAME` (1 to 32 characters from `a-z`, `0-9`, `-`) to restrict a
+* Pass `--pool <pool>` (1 to 32 characters from `a-z`, `0-9`, `-`) to restrict a
   standalone relay to tickets issued for that pool.
 
 ## Local statistics socket
@@ -83,5 +83,37 @@ optional `multihop` counters — never node IDs, addresses, tickets, or payload
 bytes:
 
 ```json
-{"version":1,"relay":"0404040404040404040404040404040404040404040404040404040404040404","timestamp_unix":1760000000,"networks":[{"network":"EREREREREREREREREREREQ","rx_bytes":2400,"tx_bytes":2400,"rx_packets":2,"tx_packets":2}],"links":[{"peer":"0505050505050505050505050505050505050505050505050505050505050505","rtt_p50_us":12000,"rtt_p95_us":15000,"jitter_us":500,"probes_sent":60,"probes_lost":1,"bytes":65536,"packets":64}],"demand":[{"peer":"0505050505050505050505050505050505050505050505050505050505050505","service_class":"interactive","bytes":4096}]}
+{
+  "version": 1,
+  "relay": "0404040404040404040404040404040404040404040404040404040404040404",
+  "timestamp_unix": 1760000000,
+  "networks": [
+    {
+      "network": "EREREREREREREREREREREQ",
+      "rx_bytes": 2400,
+      "tx_bytes": 2400,
+      "rx_packets": 2,
+      "tx_packets": 2
+    }
+  ],
+  "links": [
+    {
+      "peer": "0505050505050505050505050505050505050505050505050505050505050505",
+      "rtt_p50_us": 12000,
+      "rtt_p95_us": 15000,
+      "jitter_us": 500,
+      "probes_sent": 60,
+      "probes_lost": 1,
+      "bytes": 65536,
+      "packets": 64
+    }
+  ],
+  "demand": [
+    {
+      "peer": "0505050505050505050505050505050505050505050505050505050505050505",
+      "service_class": "interactive",
+      "bytes": 4096
+    }
+  ]
+}
 ```

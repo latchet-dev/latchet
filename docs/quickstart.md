@@ -1,18 +1,12 @@
 # Quick start
 
-Join two Python processes to a private network on the hosted service and
-reach an HTTP service from one to the other. To run the control server
-yourself, see [Run the server yourself](#run-the-server-yourself).
-
-You need Python 3.9 or newer and an email address.
+Join two Python processes to your network and reach an HTTP service from one
+to the other. You need Python 3.9 or newer and an email address.
 
 ## 1. Open your network
 
 1. Open <https://app.latchet.dev> and sign in with your email address.
-2. The panel creates your first network on the first sign-in. Open it. This
-   first network allows every node to reach every other node;
-   [policy rules](reference/policy-guide.md) narrow that later. A network
-   created through the API starts with no rule.
+2. Open the network the panel created for you.
 
 ## 2. Create two join keys
 
@@ -24,7 +18,7 @@ A join key lets one process join the network. Create one for each process.
 3. Copy the key. The panel shows it once.
 4. Repeat for the second key.
 
-Export the keys in two terminals, one key per terminal. Keep them out of
+In each of two terminals, paste one key when prompted. The key stays out of
 files and shell history.
 
 ```sh
@@ -58,10 +52,9 @@ async def main():
 asyncio.run(main())
 ```
 
-The directory `./web-state` keeps the node's key and name, and never goes into
-version control. A single-use key works once; on the next run the node
-reconnects from this directory, so run `server.py` from the same folder every
-time.
+The directory `./web-state` keeps the node's key and name. Keep it out of
+version control. A single-use key works once, so run `server.py` from the same
+folder every time. The node then reconnects from this directory.
 
 Run it in the first terminal:
 
@@ -92,8 +85,8 @@ async def main():
 asyncio.run(main())
 ```
 
-Run it in the second terminal, with the second key in `LATCHET_JOIN`. Run it
-from the same folder every time, so that `./client-state` is found again:
+Run it in the second terminal, with the second key in `LATCHET_JOIN`, and from
+the same folder every time:
 
 ```sh
 python client.py
@@ -103,30 +96,27 @@ python client.py
 HTTP/1.0 200 OK
 ```
 
-The first terminal logs the request. Stop `server.py` with Ctrl+C. The node
-`web` keeps its identity in `./web-state` and comes back as `web` the next
-time you start `server.py`. The SDK calls
-are in the [Python reference](reference/api-python.md); the other languages
-are in [Installing an SDK](reference/install-sdk.md).
+The first terminal logs the request. Stop `server.py` with Ctrl+C. The next
+time you start it, the node comes back as `web`.
+
+The SDK calls are in the [Python reference](reference/api-python.md). Other
+languages are in [Installing an SDK](reference/install-sdk.md). To put real
+hosts on the network, see [Install a Latchet node](operator/install.md).
 
 ## Run the server yourself
 
-Create a local network, join two nodes, and reach a service published by one
-from the other.
+This walkthrough runs its own control server on your machine, joins two nodes
+to it, and reaches a service published by one from the other. It uses a join
+key from that server, not from the hosted service.
 
-This walkthrough runs its own control server on your machine, so it uses a join
-key from that server. To put real hosts on the hosted service instead, see
-[Install a Latchet node](operator/install.md); you sign in from the browser and
-need no key. To run the walkthrough in one Bash shell, install the `latchet` CLI
-(see [Install a Latchet node](operator/install.md)) and `latchet-server` (a
-container image, or `cargo build --release -p latchet-server` in
-[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet); see
-[Operating the control server](operator/server.md#run-a-server)), with Python 3
-and `curl` on `PATH`.
+Run it in one Bash shell. You need the `latchet` CLI (see
+[Install a Latchet node](operator/install.md)), `latchet-server` (see
+[Operating the control server](operator/server.md#run-a-server)), Python 3, and
+`curl`.
 
 ### 1. Prepare a temporary workspace
 
-Create a temporary directory and cleanup handler for the local demo processes.
+Create a temporary directory and a cleanup handler for the demo processes.
 
 ```sh
 DEMO="$(mktemp -d)"
@@ -142,8 +132,8 @@ trap cleanup EXIT
 
 ### 2. Create a network
 
-Initialize a local network and start its control server. Keep the join key in
-`LATCHET_JOIN` instead of a file.
+Initialize the network and start the control server. The join key goes in
+`LATCHET_JOIN`, not in a file.
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
@@ -157,7 +147,7 @@ Server logs go to `$DEMO/server.log`.
 
 ### 3. Join two nodes
 
-Start `alice` and `bob`, wait for registration, and ping `bob` from `alice`.
+Start `alice` and `bob`, wait until both are online, and ping `bob` from `alice`.
 
 ```sh
 LATCHET_JOIN="$LATCHET_JOIN" latchet up --state-dir "$DEMO/alice" --name alice > "$DEMO/alice.log" 2>&1 &
@@ -190,7 +180,7 @@ Sample output from `latchet ping bob --json`:
 
 ### 4. Publish and reach a service
 
-Serve HTTP on `alice:18080`, publish it, forward `18081` on `bob`, and fetch it.
+Serve HTTP on `alice` port 18080 and publish it. On `bob`, forward local port 18081 to it, then fetch it.
 
 ```sh
 mkdir "$DEMO/www"
@@ -224,7 +214,7 @@ rm -r -- "${DEMO:?}"
 
 - Connect real Linux, macOS, or Windows hosts with
   [Install a Latchet node](operator/install.md) (including uninstall commands).
-- Replace the permissive demo policy with least-privilege
-  [policy rules](reference/policy-guide.md) before adding more hosts.
+- Limit who can reach what with [policy rules](reference/policy-guide.md)
+  before adding more hosts.
 - For connection problems, see [Troubleshooting](troubleshooting.md) or run
   `latchet doctor --report`.

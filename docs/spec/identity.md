@@ -50,12 +50,12 @@ appending `-2`, `-3`, up to `-99` (truncating the base if needed to stay within
 custom service label under the network suffix counts as occupied. In a locked
 network, any collision fails with `name_taken` and no suffix is appended.
 
-A registered node's name is fixed for the lifetime of its key; subsequent
-`register` requests carrying a different `name` ignore it and return the
-assigned name. A node that reconnects cannot rename itself. In an unlocked
-network the server may assign a different name than the one requested (`web`
-becomes `web-2`), and the node logs a warning naming both. In a locked network
-the server never changes a requested name; a collision fails with `name_taken`.
+A registered node's name is fixed for the lifetime of its key. A later
+`register` request that carries a different `name` ignores it and returns the
+assigned name, so a node that reconnects cannot rename itself.
+
+In an unlocked network the server may assign a different name than the one
+requested (`web` becomes `web-2`), and the node logs a warning naming both.
 
 ### 3.1 The network suffix
 
@@ -140,10 +140,11 @@ encodes to the 213-character token shown at the top of section 6.1. Nodes dial
 ### 6.2 Full and short join keys
 
 * Servers store only `SHA-256(decoded secret)` and verify in constant time.
-* A join key fixes `tags`, `ephemeral`, `ttl` (the key's lifetime from creation; a node it admits expires at
-  `first_registration + ttl`), `max_uses`
-  (`1` when non-reusable), and optional `delegable` scope (`tags`, `max_ttl`,
+* A join key fixes `tags`, `ephemeral`, `ttl`, `max_uses` (`1` when
+  non-reusable), and an optional `delegable` scope (`tags`, `max_ttl`,
   `max_children`).
+* `ttl` is the key's lifetime from creation. A node the key admits expires at
+  `first_registration + ttl`.
 * Only new NodeId registrations consume a use (`ephemeral: true` in `register` is
   advisory; server policy determines ephemerality).
 * Delegated tokens minted via `mint_child_key` ([Control channel](control.md) section
@@ -183,11 +184,16 @@ latchet1_aebagbafaydqqcikbmga2dqpca.lropxugvofkmpwcqqufmu5pmde.join.example.com
 
 #### Discovery document
 
-Fetched via `GET https://<domain>/.well-known/latchet-join HTTP/1.1` (`Host:
-<domain>`, `Connection: close`, TLS 1.3 only, no ALPN, no early data, 10-second
-deadline, no redirects, no `Transfer-Encoding`, status line + headers <= 16 KiB /
-64 lines, status `200` only, body <= 64 KiB matching `Content-Length` if set).
-WebPKI CA verification is not performed for this fetch; authenticity rests on the
+Fetched via `GET https://<domain>/.well-known/latchet-join HTTP/1.1` with these
+rules:
+
+* `Host: <domain>` and `Connection: close`.
+* TLS 1.3 only, no ALPN, no early data.
+* 10-second deadline, no redirects, no `Transfer-Encoding`.
+* Status line and headers at most 16 KiB and 64 lines; status `200` only.
+* Body at most 64 KiB, matching `Content-Length` if set.
+
+WebPKI CA verification is not performed for this fetch. Authenticity rests on the
 key fingerprint and Ed25519 signature:
 
 | Member | Type | Meaning |

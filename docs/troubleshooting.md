@@ -1,14 +1,19 @@
 # Troubleshooting
 
 Every failure returns a stable `code`, a one-line message, and a hint. The same
-codes apply across the CLI, SDKs, and control channel.
+codes apply across the CLI, SDKs, and server.
 
 ## Read an error
 
 Pass `--json` for a structured error:
 
 ~~~json
-{"code": "<code>", "message": "<what happened>", "hint": "<what to do>", "docs_url": "<this page>#<code>"}
+{
+  "code": "<code>",
+  "message": "<what happened>",
+  "hint": "<what to do>",
+  "docs_url": "<this page>#<code>"
+}
 ~~~
 
 The CLI adds `docs_url`, the section of this page for the code, and prints it as
@@ -29,17 +34,17 @@ See [Error codes](spec/errors.md) for the normative code table.
 ### Cannot connect to the network or a peer
 
 Run `latchet doctor` (with `sudo` for a system install) or
-`latchet doctor --connect PEER:PORT` to test a service:
+`latchet doctor --connect <peer>:<port>` to test a service:
 
 * **`control`**: reached the control server and registered. Failures
   (`control_unavailable`, `timeout`, `proxy`) mean outbound TCP/TLS is blocked or
   intercepted.
 * **`relay`**: reached a relay over UDP or TCP/TLS fallback (`relay_unavailable`).
 * **`path`**: direct or relayed peer path.
-* **`connect:PEER:PORT`**: dials the target service and reports the error code
+* **`connect:<peer>:<port>`**: dials the target service and reports the error code
   (`peer_unreachable`, `policy_denied`, `port_not_published`, or
   `service_unavailable`). If no policy rule covers both nodes, the peer is absent
-  from the map so `connect:PEER:PORT` reports `not_found` while **`policy`**
+  from the list of peers, so `connect:<peer>:<port>` reports `not_found` while **`policy`**
   reports `policy_denied`.
 
 ### Stuck on relay instead of a direct connection
@@ -159,15 +164,15 @@ the same run. When something cannot be changed, use the proxy on purpose: see
 ### Permission denied
 
 Connections require both an allow rule and a published port on the target node.
-Run `latchet doctor --connect PEER:PORT` and check:
+Run `latchet doctor --connect <peer>:<port>` and check:
 
 * **`policy`**: rules active on this node.
-* **`connect:PEER:PORT`**: separates `policy_denied` (no allow rule) from
+* **`connect:<peer>:<port>`**: separates `policy_denied` (no allow rule) from
   `port_not_published` (target has not published the port). **`services`** counts
   the ports the policy denies and fails only for the other errors.
 * Check the active policy rules on the **Access** tab of the panel at
   <https://app.latchet.dev> (or, on a self-hosted control host, run
-  `latchet-server --data DIR admin policy explain SRC DST tcp:PORT`).
+  `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`).
 
 ### Join key expired, invalid, or already used
 
@@ -265,7 +270,7 @@ changes.
 **How to confirm.** Run `latchet doctor --json` and `latchet events --json`, and
 check the network's rules on the **Access** tab of the panel (or, on a
 self-hosted server, ask the operator to run
-`latchet-server --data DIR admin policy explain SRC DST tcp:PORT` for the access you
+`latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>` for the access you
 meant).
 
 **What to do.** Ask an administrator whether the network allows that operation
@@ -288,7 +293,7 @@ that names it; never fall back to the host's own network.
 already holds.
 
 **How to confirm.** Check the **Nodes** tab of the panel (or, on a self-hosted
-server, run `latchet-server --data DIR admin node list`) and look for the name;
+server, run `latchet-server --data <dir> admin node list`) and look for the name;
 the join log shows the rejected registration.
 
 **What to do.** Start the node with another `--name`, or in a locked network ask
@@ -321,7 +326,7 @@ another release.
 65,507 bytes.
 
 **How to confirm.** The message names the limit. Run `latchet doctor --json` to
-rule out a network map that cannot fit, and check the size of what you send.
+rule out a network that is too large for one message, and check the size of what you send.
 
 **What to do.** Send less: split a batch, shorten a policy document or keep a
 datagram inside the limit.
@@ -345,8 +350,8 @@ not restart in a loop, which only extends the wait.
 a delegable key, registered nodes or connections.
 
 **How to confirm.** Check the **Join keys** and **Nodes** tabs of the panel (or,
-on a self-hosted server, run `latchet-server --data DIR admin key list` and
-`latchet-server --data DIR admin node list`, and read the server log).
+on a self-hosted server, run `latchet-server --data <dir> admin key list` and
+`latchet-server --data <dir> admin node list`, and read the server log).
 
 **What to do.** Free the resource, send smaller batches, or ask the operator to
 raise the limit for this network.
@@ -394,7 +399,7 @@ control plane, or reached its maximum number of admitted nodes.
 
 **How to confirm.** Check the key's status, lifetime, and remaining uses on the
 **Join keys** tab of the panel (or, on a self-hosted server, run
-`latchet-server --data DIR admin key list`); `latchet doctor --json` reports the
+`latchet-server --data <dir> admin key list`); `latchet doctor --json` reports the
 same code on the token check.
 
 **What to do.** Create a new join key in the panel or ask an administrator for one.
@@ -406,7 +411,7 @@ example an ephemeral node in CI.
 
 **How to confirm.** Run `latchet status --json` (`control.state` is `failed`
 with this code) and check the **Nodes** tab of the panel (or, on a self-hosted
-server, `latchet-server --data DIR admin node list`).
+server, `latchet-server --data <dir> admin node list`).
 
 **What to do.** Join again with a fresh join key.
 
@@ -416,7 +421,7 @@ server, `latchet-server --data DIR admin node list`).
 
 **How to confirm.** `latchet status --json` shows this code in `control`, and
 the node no longer appears on the **Nodes** tab of the panel (or in
-`latchet-server --data DIR admin node list` on a self-hosted server).
+`latchet-server --data <dir> admin node list` on a self-hosted server).
 
 **What to do.** Ask an administrator to add the node back, then join again with
 `latchet login` or a fresh join key.
@@ -428,7 +433,7 @@ operator allows, so a new node cannot register.
 
 **How to confirm.** `latchet status --json` shows this code in `control`. Check
 the **Nodes** tab in the panel (or, on a self-hosted server,
-`latchet-server --data DIR admin node list`) to see the nodes that are counted.
+`latchet-server --data <dir> admin node list`) to see the nodes that are counted.
 
 **What to do.** Remove nodes you no longer use, or upgrade your plan (on a
 self-hosted server, raise the configured limit).
@@ -439,7 +444,7 @@ self-hosted server, raise the configured limit).
 only the old key, so it cannot authenticate. Retrying does not help.
 
 **How to confirm.** `latchet doctor --json` reports this code on the control
-check. On a self-hosted server, `latchet-server --data DIR admin key list` marks
+check. On a self-hosted server, `latchet-server --data <dir> admin key list` marks
 keys issued before the rotation with this code and the switch time.
 
 **What to do.** Sign in again with `latchet login`, or create a new join key in
@@ -453,8 +458,8 @@ could not download the discovery document from the domain at the end of the
 key: the name does not resolve, nothing answers HTTPS on port 443, the answer is
 not status 200 (a redirect counts), or the download took longer than 10 seconds.
 
-**How to confirm.** Run `curl -k https://DOMAIN/.well-known/latchet-join` from
-the same host, with DOMAIN taken from the end of the key.
+**How to confirm.** Run `curl -k https://<domain>/.well-known/latchet-join` from
+the same host, with `<domain>` taken from the end of the key.
 
 **What to do.** Publish the document the server printed with the key at that
 URL, or start the node with the full join key instead.
@@ -488,7 +493,7 @@ fingerprint is not the one in the short key: the domain serves another network's
 document, or the server key was rotated after the key was printed.
 
 **How to confirm.** Compare the URL the key points at with the network the key
-was created for; on a self-hosted server, `latchet-server --data DIR admin key list`
+was created for; on a self-hosted server, `latchet-server --data <dir> admin key list`
 marks keys created before a rotation.
 
 **What to do.** Fix the domain's document, or ask the administrator for a new
@@ -512,7 +517,7 @@ key until that is found.
 **When it appears.** The requested node name is not a DNS label: it has uppercase
 letters, a space, a leading or trailing hyphen, or more than 63 characters.
 
-**How to confirm.** Run `latchet up --name NAME` again with a corrected value;
+**How to confirm.** Run `latchet up --name <node-name>` again with a corrected value;
 the message names the value it rejected.
 
 **What to do.** Use lowercase letters, digits and hyphens, at most 63 characters,
@@ -550,12 +555,12 @@ does not read that format. The file is not damaged. The daemon stops at start
 with this code, and the installer repeats the message when an upgrade ends this
 way.
 
-**How to confirm.** Run `latchet up --state-dir DIR`; the message names the
+**How to confirm.** Run `latchet up --state-dir <dir>`; the message names the
 state file that this release cannot read.
 
 **What to do.** The old node cannot be carried over. Remove it on the **Nodes**
 tab of the panel (or, on a self-hosted server, with
-`latchet-server admin node remove NAME`), so its name is free. Move the state
+`latchet-server admin node remove <node-name>`), so its name is free. Move the state
 directory away (the default is `/var/lib/latchet` for a system install and
 `~/.latchet` with `--user`), then join again with `latchet login` or a new join
 key. A state file that is broken rather than old reports `state_corrupt`.
@@ -567,7 +572,7 @@ has no delegation scope.
 
 **How to confirm.** Check the key's delegation setting on the **Join keys** tab
 of the panel (or, on a self-hosted server, run
-`latchet-server --data DIR admin key list`; `delegable` is `null` for a key that
+`latchet-server --data <dir> admin key list`; `delegable` is `null` for a key that
 may not mint tokens).
 
 **What to do.** Create a delegable join key in the panel (or ask an
@@ -580,7 +585,7 @@ or for no tags.
 
 **How to confirm.** Check the parent join key's allowed tags on the **Join keys**
 tab of the panel (or, on a self-hosted server, run
-`latchet-server --data DIR admin key list` and check `delegable.tags`).
+`latchet-server --data <dir> admin key list` and check `delegable.tags`).
 
 **What to do.** Mint a non-empty subset of the tags the parent key allows.
 
@@ -591,7 +596,7 @@ delegation scope allows.
 
 **How to confirm.** Check the parent join key's maximum lifetime on the
 **Join keys** tab of the panel (or, on a self-hosted server, run
-`latchet-server --data DIR admin key list` and check `delegable.max_ttl`).
+`latchet-server --data <dir> admin key list` and check `delegable.max_ttl`).
 
 **What to do.** Ask for a shorter lifetime, no longer than the scope maximum.
 
@@ -601,7 +606,7 @@ delegation scope allows.
 nodes its delegable key allows.
 
 **How to confirm.** Check the live child nodes on the **Nodes** tab of the panel
-(or, on a self-hosted server, run `latchet-server --data DIR admin node list`).
+(or, on a self-hosted server, run `latchet-server --data <dir> admin node list`).
 The key's scope shows the maximum.
 
 **What to do.** Wait for a child to expire, or ask an administrator to raise the
@@ -618,7 +623,7 @@ port.
 **How to confirm.** Run `latchet events --json`; denied accesses appear with
 result `denied`. Check the active rules on the **Access** tab of the panel (or,
 on a self-hosted server, run
-`latchet-server --data DIR admin policy explain SRC DST tcp:PORT`).
+`latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`).
 `latchet doctor --json` reports a policy that relates this node to no peer.
 
 **What to do.** Ask an administrator to allow that source, destination and port,
@@ -656,9 +661,9 @@ use a port it does publish, or run `latchet set router on` on the connector.
 
 **When it appears.** A dial reaches the destination node, but that node has
 probed its local published service and found nothing accepting connections, so
-its network map entry carries the service as unavailable.
+the destination is marked as having the service unavailable.
 
-**How to confirm.** Run `latchet doctor --json --connect NODE:PORT`; the check reports
+**How to confirm.** Run `latchet doctor --json --connect <node>:<port>`; the check reports
 `service_unavailable` when the destination's published port has no working
 local listener.
 
@@ -671,7 +676,7 @@ retry. A service that recovers is published as available again automatically.
 **When it appears.** No path to the peer worked: no direct path and no relay.
 
 **How to confirm.** Run `latchet peers --json` and look at `online` and `path`,
-then `latchet ping NODE --json` and `latchet doctor --json`; the path and relay
+then `latchet ping <node> --json` and `latchet doctor --json`; the path and relay
 checks name the failing part.
 
 **What to do.** Check that the peer is running and that the network has a relay
@@ -706,7 +711,7 @@ device through your application's push notification (APNs or FCM) so it calls
 reached through one.
 
 **How to confirm.** Run `latchet doctor --json`; the relay check probes the relays
-in the network map over UDP and the TCP fallback. `latchet peers --json` shows
+in the network over UDP and the TCP fallback. `latchet peers --json` shows
 which paths are missing.
 
 **What to do.** Check that the relay runs and that this host may send UDP to it,
@@ -718,9 +723,9 @@ then retry. A network without a relay still works over direct paths only.
 a ticket it cannot verify or a failed node signature.
 
 **How to confirm.** Run `latchet doctor --json` and check the relay check, then
-restart the node so it fetches a fresh network map and relay tickets.
+restart the node so it fetches fresh peer data and relay tickets.
 
-**What to do.** Refresh the network map and reconnect to the relay. If the code
+**What to do.** Restart the node so it refreshes its peer data and reconnects to the relay. If the code
 keeps appearing, report the relay id and the time.
 
 ### `ticket_invalid`
@@ -729,9 +734,9 @@ keeps appearing, report the relay id and the time.
 usually because the ticket was issued by a different server key or was altered.
 
 **How to confirm.** Run `latchet doctor --json` and check the relay check, then
-restart the node to fetch a current ticket from the network map.
+restart the node to fetch a current ticket.
 
-**What to do.** Refresh the network map. If it persists, check that the server
+**What to do.** Restart the node to refresh its tickets. If it persists, check that the server
 keys of the node and the relay belong to the same network.
 
 ### `ticket_expired`
@@ -740,10 +745,10 @@ keys of the node and the relay belong to the same network.
 was established.
 
 **How to confirm.** Run `latchet doctor --json` and check the relay check and
-`latchet status --json` for the map version; a node that has not refreshed its
-map holds old tickets.
+`latchet status --json`; a node that has not refreshed its peer data holds old
+tickets.
 
-**What to do.** Let the node refresh the network map and reconnect to the relay,
+**What to do.** Let the node refresh its peer data and reconnect to the relay,
 or restart it once.
 
 ### `control_unavailable`
@@ -799,7 +804,7 @@ outside 1-65535, or the same protocol and port twice.
 network is slow, a peer is unreachable or a dial waited on a path that did not
 come up.
 
-**How to confirm.** Run `latchet doctor --json`, `latchet ping NODE --json` and
+**How to confirm.** Run `latchet doctor --json`, `latchet ping <node> --json` and
 `latchet events --json` for the same target around the same time.
 
 **What to do.** Check connectivity and retry once. Increase a deadline only when
@@ -807,7 +812,7 @@ the network is slow, not to hide an unreachable peer.
 
 ### `cancelled`
 
-**When it appears.** The operation was cancelled: an interrupt, a dropped future
+**When it appears.** The operation was cancelled: an interrupt, a dropped call
 or a stopping node.
 
 **How to confirm.** Run it again; a repeat means something else is stopping it.
@@ -823,7 +828,7 @@ selector, a port or a route is invalid.
 
 **How to confirm.** Read the validation error on the **Access** tab of the panel
 or in the hosted API response (on a self-hosted server, run
-`latchet-server --data DIR admin policy check latchet-policy.json`; it names the
+`latchet-server --data <dir> admin policy check latchet-policy.json`; it names the
 invalid part without creating a proposal).
 
 **What to do.** Fix the named rule, selector or port and submit the proposal
@@ -836,7 +841,7 @@ message names the test index.
 
 **How to confirm.** Read the failing test index on the **Access** tab of the
 panel or in the hosted API response (on a self-hosted server, run
-`latchet-server --data DIR admin policy check latchet-policy.json`).
+`latchet-server --data <dir> admin policy check latchet-policy.json`).
 
 **What to do.** Fix the rules or the test so the expectation holds, then submit
 the proposal again.
@@ -848,8 +853,8 @@ protocol, port or CIDR is wrong.
 
 **How to confirm.** Check the **Public ingress** tab of the panel (on a
 self-hosted server, run
-`latchet-server --data DIR admin policy check latchet-policy.json` and
-`latchet-server --data DIR admin endpoint list`).
+`latchet-server --data <dir> admin policy check latchet-policy.json` and
+`latchet-server --data <dir> admin endpoint list`).
 
 **What to do.** Fix the name, gateway, target, protocol, port or CIDR list and
 submit the proposal again. Only a human decides on public ingress.
@@ -861,7 +866,7 @@ listen port.
 
 **How to confirm.** Check existing entries on the **Public ingress** tab of the
 panel (or, on a self-hosted server, run
-`latchet-server --data DIR admin endpoint list`) and compare them with the
+`latchet-server --data <dir> admin endpoint list`) and compare them with the
 proposed endpoints.
 
 **What to do.** Pick a different name, listen port or gateway, or remove the
@@ -872,7 +877,7 @@ conflicting entry.
 **When it appears.** On a self-hosted server, the `policy.json` file changed
 outside the proposal and approval flow. The server refuses to load it.
 
-**How to confirm.** Run `latchet-server --data DIR admin policy show` and compare
+**How to confirm.** Run `latchet-server --data <dir> admin policy show` and compare
 its version with the last proposal you approved. The server log names the file.
 
 **What to do.** Restore the policy file from a proposal and apply it again. Only
@@ -887,7 +892,7 @@ request ran without one.
 (or in the self-hosted CLI diff) before applying it.
 
 **What to do.** Approve the proposal in the panel (or, on a self-hosted server,
-run the apply interactively or pass `--yes-i-reviewed ID` with the same proposal
+run the apply interactively or pass `--yes-i-reviewed <proposal-id>` with the same proposal
 id after reviewing the difference).
 
 ### `audit_log_invalid`
@@ -896,8 +901,8 @@ id after reviewing the difference).
 checkpoint is not valid, or the checkpoint was signed by a different key.
 
 **How to confirm.** Run
-`latchet audit verify DIR --log-key HEX` with the key that
-`latchet-server --data DIR admin audit key` prints. This command checks
+`latchet audit verify <dir> --log-key <hex-key>` with the key that
+`latchet-server --data <dir> admin audit key` prints. This command checks
 self-hosted transparency log exports only.
 
 **What to do.** Check that the directory is the export the control plane wrote
@@ -910,29 +915,29 @@ trusted.
 were rewritten, or the checkpoint belongs to another log or network.
 
 **How to confirm.** Run
-`latchet audit verify NEW-EXPORT --log-key HEX --previous OLD/checkpoint.txt`.
+`latchet audit verify <new-export> --log-key <hex-key> --previous <old-export>/checkpoint.txt`.
 
 **What to do.** Use the previous checkpoint of the same log and network, and keep
 verified checkpoints between reviews.
 
 ### `netmap_invalid`
 
-**When it appears.** The network map failed validation on the node. The node
-refuses to apply a map it cannot trust.
+**When it appears.** The peer and policy data the control plane sent failed
+validation on the node. The node refuses to apply data it cannot trust.
 
 **How to confirm.** Run `latchet doctor --json`; the control check reports the
-code, and the node log names the rejected map version.
+code, and the node log names the rejected version.
 
-**What to do.** Report it to the network operator. A node cannot repair a map the
+**What to do.** Report it to the network operator. A node cannot repair data the
 control plane produced.
 
 ### `netmap_too_large`
 
-**When it appears.** The network map is larger than 32 MiB. Maps above 1 MiB
-are delivered in parts, up to that limit.
+**When it appears.** The peer and policy data for the network is larger than
+32 MiB. Data above 1 MiB is delivered in parts, up to that limit.
 
 **How to confirm.** Run `latchet doctor --json` and read the control check; the
-server log names the map size and the limits.
+server log names the size and the limits.
 
 **What to do.** Ask the operator to reduce the number of nodes, services or public
 ingress entries in this network.
@@ -1061,15 +1066,14 @@ this page. A missing join key means the node never joined.
 
 ### control
 
-**When it appears.** Every run. It reports the control connection state and the
-network map version.
+**When it appears.** Every run. It reports the control connection state.
 
 **How to confirm.** Run `latchet doctor --json`; the message names the state
 (`registered`, `connecting`, `reconnecting`, `failed`) and, on a failure, the
 error code the control plane returned.
 
 **What to do.** Fix the control connection first: the later checks are skipped or
-misleading without a network map.
+misleading without it.
 
 ### proxy
 
@@ -1087,8 +1091,8 @@ tunnels TCP.
 
 ### relay
 
-**When it appears.** Every run once the node has a network map. It probes each
-relay in the map over UDP and over the TCP fallback.
+**When it appears.** Every run once the node has joined. It probes each
+relay of the network over UDP and over the TCP fallback.
 
 **How to confirm.** Run `latchet doctor --json`; the message names the relay that
 answered and the time it took, or lists the probes that failed.
@@ -1098,7 +1102,7 @@ reachable relay still works for peers that have a direct path.
 
 ### path
 
-**When it appears.** Every run once the node has a network map. It reports how
+**When it appears.** Every run once the node has joined. It reports how
 many visible peers have an established path.
 
 **How to confirm.** Run `latchet doctor --json`; the message lists each peer with
@@ -1121,7 +1125,7 @@ that no rule allows is denied by default.
 ### services
 
 **When it appears.** Every run. It dials up to eight published peer ports and
-checks that each peer really publishes the ports its map entry advertises.
+checks that each peer really publishes the ports it advertises.
 
 **How to confirm.** Run `latchet doctor --json`; the message names the failing
 peer and port and carries the code from the dial.
@@ -1129,12 +1133,12 @@ peer and port and carries the code from the dial.
 **What to do.** Follow the code: `port_not_published` means the peer stopped
 publishing the port. A port the policy does not allow this node to reach is not an
 error: the message counts it as denied by default, and `latchet doctor --connect
-NODE:PORT` still reports it as `policy_denied` when you ask for it.
+<node>:<port>` still reports it as `policy_denied` when you ask for it.
 
 ### connect
 
-**When it appears.** Once per `--connect NODE:PORT` you pass. The check name is
-`connect:NODE:PORT`, so a script can tell several probes apart.
+**When it appears.** Once per `--connect <node>:<port>` you pass. The check name is
+`connect:<node>:<port>`, so a script can tell several probes apart.
 
 **How to confirm.** Run `latchet doctor --json --connect db:5432`; the check
 performs a real dial through the network and reports the outcome and the elapsed
@@ -1232,7 +1236,7 @@ host's own networks, or reach those targets through the local proxy.
 ### tun-egress
 
 **When it appears.** While TUN mode runs. After the routes are installed, and
-again whenever the network map changes, the daemon asks the kernel which
+again whenever the peers change, the daemon asks the kernel which
 interface carries traffic to a sample of the local addresses of the block.
 
 **How to confirm.** A `fail` lists the local addresses that leave through
@@ -1241,8 +1245,7 @@ another interface. This happens when another VPN or a policy routing rule
 leave this host without Latchet's encryption. The daemon also logs it, and moves
 to another block when it can.
 
-**What to do.** Remove the rule or stop the other VPN, then wait for the next map
-update or restart the daemon.
+**What to do.** Remove the rule or stop the other VPN, then wait for the next update or restart the daemon.
 
 ### tun-dns
 
@@ -1324,7 +1327,7 @@ listener.
 
 **What to do.** Check that no firewall rule or other program blocks the loopback
 port, then restart the daemon. If the port is taken, move it with
-`latchet set local-proxy 127.0.0.1:PORT`.
+`latchet set local-proxy 127.0.0.1:<port>`.
 
 ### proxy-app
 
