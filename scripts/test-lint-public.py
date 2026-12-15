@@ -110,6 +110,15 @@ class ProseLintTests(unittest.TestCase):
         errs_mail = self._run_on_file("SECURITY.md", mail_body)
         self.assertTrue(any("email address" in e for e in errs_mail), errs_mail)
 
+    def test_browser_socket_exemption_in_repo_and_go_mirror(self):
+        socket = 'exists("/tmp/.' + "X" + "11" + "-unix/" + "X" + '0")\n'
+        self.assertEqual(self._run_on_file("crates/latchet-cli/src/sys/browser.rs", socket), [])
+        self.assertEqual(self._run_on_file("native/crates/latchet-cli/src/sys/browser.rs", socket), [])
+        errs_other = self._run_on_file("crates/latchet-cli/src/sys/other.rs", socket)
+        self.assertTrue(any("project plan ID" in e for e in errs_other), errs_other)
+        errs_unrelated = self._run_on_file("native/crates/latchet-cli/src/sys/browser.rs", "// " + "P" + "1\n")
+        self.assertTrue(any("project plan ID" in e for e in errs_unrelated), errs_unrelated)
+
     def test_workflow_action_sha_pinning(self):
         unpinned = (
             "name: ci\non:\n  workflow_dispatch:\njobs:\n  test:\n    runs-on: ubuntu-latest\n"
