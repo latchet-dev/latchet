@@ -145,4 +145,128 @@ network_check bad '--env-file'
 network_check bad "$(printf 'a%.0s' $(seq 1 65))"
 grep -q 'set -- "\$@" --network "\$network_id"' "$here/get.sh" && echo 'PASS network id is passed to login' || { echo 'FAIL network id is not passed to login'; failures=$((failures + 1)); }
 if sh "$here/get.sh" --network 'a;b' 2>&1 | grep -q 'network ID is invalid'; then echo 'PASS get.sh refuses a bad network id'; else echo 'FAIL get.sh accepts a bad network id'; failures=$((failures + 1)); fi
+# A system install retires an earlier per-user install made by the script, and
+# nothing else; the state directory stays. The functions are cut out of get.sh
+# and run with a stand-in service manager.
+rs=$(grep -n '^same_path() {' "$here/get.sh" | cut -d: -f1)
+re=$(awk -v s="$rs" 'NR > s && /^# Stop and remove any earlier per-user install/ {print NR; exit}' "$here/get.sh")
+[ -n "$rs" ] && [ -n "$re" ]
+{
+    sed -n '/^unit_word() /,/^xml_text() /p' "$here/get.sh"
+    sed -n '/^gap() {/,/^indented() /p' "$here/get.sh"
+    sed -n '/^daemon_pids() {/,/^}/p' "$here/get.sh"
+    sed -n "${rs},$((re - 1))p" "$here/get.sh"
+} > "$work/retire.sh"
+mkdir "$work/svc"
+cat > "$work/svc/systemctl" <<'SYSTEMCTL'
+#!/bin/sh
+echo "systemctl $*" >> "$CALLS"
+SYSTEMCTL
+cat > "$work/svc/launchctl" <<'LAUNCHCTL'
+#!/bin/sh
+echo "launchctl $*" >> "$CALLS"
+LAUNCHCTL
+cat > "$work/svc/ps" <<'PS'
+#!/bin/sh
+exit 0
+PS
+chmod +x "$work/svc/systemctl" "$work/svc/launchctl" "$work/svc/ps"
+# One fake home per case: the command, a unit or plist, and a state directory.
+# BIN is what ~/.local/bin/latchet prints for --version; UNIT and PLIST say
+# whether the service file is the script's own ("ours"), someone else's
+# ("other") or missing.
+make_home() { # NAME BINKIND SERVICEKIND PLATFORM
+    h="$work/home-$1"
+    rm -rf "$h"
+    mkdir -p "$h/.local/bin" "$h/.latchet"
+    echo secret-state > "$h/.latchet/state.json"
+    case $2 in
+        ours) printf '#!/bin/sh\necho "latchet 0.1.0-rc.1 (abc)"\n' > "$h/.local/bin/latchet"; chmod +x "$h/.local/bin/latchet" ;;
+        other) printf '#!/bin/sh\necho "vim 9.1"\n' > "$h/.local/bin/latchet"; chmod +x "$h/.local/bin/latchet" ;;
+        link) printf '#!/bin/sh\necho "latchet 0.1.0-rc.1 (abc)"\n' > "$work/dev-latchet"; chmod +x "$work/dev-latchet"; ln -s "$work/dev-latchet" "$h/.local/bin/latchet" ;;
+    esac
+    if [ "$4" = darwin ]; then
+        mkdir -p "$h/Library/LaunchAgents"
+        f=$h/Library/LaunchAgents/com.latchet.agent.plist
+        case $3 in
+            ours) printf '<key>Label</key>\n    <string>com.latchet.agent</string>\n<string>set -a; if [ -r "%s/.latchet/join.env" ]; then . "%s/.latchet/join.env"; fi; exec "%s/.local/bin/latchet" up --state-dir "%s/.latchet" --json</string>\n' "$h" "$h" "$h" "$h" > "$f" ;;
+            other) printf '<key>Label</key>\n    <string>com.latchet.agent</string>\n<string>exec /opt/mine/latchet up</string>\n' > "$f" ;;
+        esac
+    else
+        mkdir -p "$h/.config/systemd/user/default.target.wants"
+        f=$h/.config/systemd/user/latchet.service
+        case $3 in
+            ours)
+                printf '[Unit]\nDescription=Latchet node\n\n[Service]\nType=simple\nExecStart="%s/.local/bin/latchet" up --state-dir "%s/.latchet" --json\n' "$h" "$h" > "$f"
+                ln -s ../latchet.service "$h/.config/systemd/user/default.target.wants/latchet.service" ;;
+            other) printf '[Unit]\nDescription=my own\n\n[Service]\nExecStart=/opt/mine/latchet up\n' > "$f" ;;
+        esac
+    fi
+}
+retire_check() { # LABEL NAME PLATFORM WANT-BIN(gone|kept) WANT-SERVICE(gone|kept) WANT-TEXT
+    label=$1; name=$2; plat=$3
+    h="$work/home-$name"
+    : > "$work/calls"
+    out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$h" SUDO_USER= DOAS_USER= work="$work" platform="$plat" agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
+        sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+    ok=true
+    if [ "$4" = gone ]; then [ ! -e "$h/.local/bin/latchet" ] || ok=false; else [ -e "$h/.local/bin/latchet" ] || [ -L "$h/.local/bin/latchet" ] || ok=false; fi
+    if [ "$plat" = darwin ]; then svc=$h/Library/LaunchAgents/com.latchet.agent.plist; else svc=$h/.config/systemd/user/latchet.service; fi
+    if [ "$5" = gone ]; then [ ! -e "$svc" ] || ok=false; else [ -e "$svc" ] || ok=false; fi
+    [ -f "$h/.latchet/state.json" ] || ok=false
+    case $out in *"$6"*) ;; *) ok=false ;; esac
+    if [ "$ok" = true ]; then echo "PASS retire: $label"; else echo "FAIL retire: $label: $out"; failures=$((failures + 1)); fi
+}
+make_home linux-ours ours ours linux
+retire_check 'systemd user install is removed, state kept' linux-ours linux gone gone 'Removed the earlier per-user install of Latchet (the latchet command in'
+grep -q 'systemctl --user disable --now latchet.service' "$work/calls" && echo 'PASS retire: the user service is stopped' || { echo 'FAIL retire: the user service is not stopped'; failures=$((failures + 1)); }
+[ ! -L "$work/home-linux-ours/.config/systemd/user/default.target.wants/latchet.service" ] && echo 'PASS retire: wants symlink is removed' || { echo 'FAIL retire: wants symlink stayed'; failures=$((failures + 1)); }
+make_home mac-ours ours ours darwin
+retire_check 'LaunchAgent install is removed, state kept' mac-ours darwin gone gone 'Removed the earlier per-user install of Latchet'
+grep -q "launchctl bootout gui/$(id -u)/com.latchet.agent" "$work/calls" && echo 'PASS retire: the LaunchAgent is booted out' || { echo 'FAIL retire: the LaunchAgent is not booted out'; failures=$((failures + 1)); }
+make_home foreign-bin other ours linux
+retire_check 'a file that is not latchet stays with hint, the service goes' foreign-bin linux kept gone 'was not installed by this script, so it was left alone'
+make_home foreign-service ours other linux
+retire_check 'a service file that is not the script'"'"'s stays' foreign-service linux gone kept 'was not made by this installer'
+make_home linked link none linux
+retire_check 'a symlinked command stays with hint' linked linux kept gone 'was not installed by this script, so it was left alone'
+make_home nothing none none linux
+retire_check 'nothing to retire prints nothing' nothing linux gone gone ''
+# Odd home characters in a systemd user unit are also recognized and removed.
+odd_h="$work/home-odd \"q\"\$x%y"
+mkdir -p "$odd_h/.local/bin" "$odd_h/.latchet" "$odd_h/.config/systemd/user"
+printf '#!/bin/sh\necho "latchet 0.1.0-rc.1 (abc)"\n' > "$odd_h/.local/bin/latchet"
+chmod +x "$odd_h/.local/bin/latchet"
+odd_unit_bin=$(sh -c '. "$1"; unit_word "$2"' sh "$work/retire.sh" "$odd_h/.local/bin/latchet")
+odd_unit_state=$(sh -c '. "$1"; unit_word "$2"' sh "$work/retire.sh" "$odd_h/.latchet")
+printf '[Unit]\nDescription=Latchet node\n\n[Service]\nType=simple\nExecStart=/bin/sh -c '\''exec "$$0" "$$@"'\'' "%s" up --state-dir "%s" --json\n' "$odd_unit_bin" "$odd_unit_state" > "$odd_h/.config/systemd/user/latchet.service"
+out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$odd_h" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+if [ ! -e "$odd_h/.local/bin/latchet" ] && [ ! -e "$odd_h/.config/systemd/user/latchet.service" ] && [ -d "$odd_h/.latchet" ] && case $out in *'its login service'*) true ;; *) false ;; esac; then
+    echo 'PASS retire: odd-home systemd user install is removed, state kept'
+else
+    echo "FAIL retire: odd-home: $out"; failures=$((failures + 1))
+fi
+# Which latchet a bare "latchet" runs after the install.
+mkdir -p "$work/p1" "$work/p2" "$work/sys"
+printf '#!/bin/sh\necho "latchet 0.1.0-rc.1"\n' > "$work/p1/latchet"
+printf '#!/bin/sh\necho "latchet 0.2.0"\n' > "$work/p2/latchet"
+cp "$work/p2/latchet" "$work/sys/latchet"
+chmod +x "$work/p1/latchet" "$work/p2/latchet" "$work/sys/latchet"
+path_check() { # LABEL WANT user_mode PATH [SYS_BIN]
+    label=$1; want=$2; um=$3; pth=$4; sb=${5:-$work/no-sys/latchet}
+    got=$(env PATH="$pth:/usr/bin:/bin" work="$work" user_mode="$um" ephemeral=false binary="$work/p2/latchet" bin_dir="$work/p2" system_bin="$sb" system_unit="$work/no-unit" system_plist="$work/no-plist" printed=false sh -c 'set -eu; . "$work/retire.sh"; check_command_path' 2>&1 | tr -s '\n ' ' ') || true
+    case $got in
+        *"$want"*) echo "PASS path: $label" ;;
+        *) echo "FAIL path: $label: got: $got"; failures=$((failures + 1)) ;;
+    esac
+}
+path_check 'an earlier copy hides the new one' "Typing latchet runs $work/p1/latchet, not the one just installed at $work/p2/latchet." false "$work/p1:$work/p2"
+path_check 'an earlier identical copy still reports shadowing' "Typing latchet runs $work/sys/latchet, not the one just installed at $work/p2/latchet." false "$work/sys:$work/p2"
+path_check 'the new copy is first' '' false "$work/p2:$work/p1"
+got=$(env PATH="$work/p2:/usr/bin:/bin" work="$work" user_mode=false ephemeral=false binary="$work/p2/latchet" bin_dir="$work/p2" system_bin="$work/no-sys/latchet" system_unit="$work/no-unit" system_plist="$work/no-plist" printed=false sh -c 'set -eu; . "$work/retire.sh"; check_command_path' 2>&1)
+[ -z "$got" ] && echo 'PASS path: silent when the new copy is found first' || { echo "FAIL path: not silent: $got"; failures=$((failures + 1)); }
+path_check 'user install with system copy, user first on PATH' "A system-wide Latchet is also installed in $work/sys and was left as it is; typing latchet finds $work/p2/latchet first on PATH." true "$work/p2:$work/sys" "$work/sys/latchet"
+path_check 'user install with identical system copy first on PATH' "A system-wide Latchet is also installed in $work/sys and was left as it is; typing latchet finds $work/sys/latchet first on PATH instead of $work/p2/latchet." true "$work/sys:$work/p2" "$work/sys/latchet"
+path_check 'user install with system copy, neither on PATH' "A system-wide Latchet is also installed in $work/sys and was left as it is; neither copy is on PATH." true "$work/empty" "$work/sys/latchet"
 [ "$failures" -eq 0 ] && echo 'get.sh signature tests passed'

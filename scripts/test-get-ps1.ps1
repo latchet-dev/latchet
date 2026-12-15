@@ -377,6 +377,112 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
 } else {
     Write-Output 'SKIP the administrator copy needs Windows'
 }
+# Per-user retirement and PATH checks on system / user installs.
+$retireStart = $text.IndexOf('function Remove-LatchetUserInstall')
+$retireEnd = $text.IndexOf('$launcherSource = @''')
+if ($retireStart -lt 0 -or $retireEnd -le $retireStart) { throw 'get.ps1 no longer has Remove-LatchetUserInstall / Write-LatchetPathNote.' }
+. ([scriptblock]::Create($text.Substring($retireStart, $retireEnd - $retireStart)))
+$sysDirTest = Join-Path $root 'sys-latchet'
+$sysExeTest = Join-Path $sysDirTest 'latchet.exe'
+[void][IO.Directory]::CreateDirectory($sysDirTest)
+Set-Content -LiteralPath $sysExeTest -Value 'sys-bin'
+if ($IsWindows -eq $false) {
+    # Our per-user latchet.exe is stopped and deleted; its state folder stays.
+    $uApp = Join-Path $root 'local-ours'
+    $uLatchet = Join-Path $uApp 'Latchet'
+    $uState = Join-Path $uLatchet 'state'
+    $uExe = Join-Path $uLatchet 'latchet.exe'
+    [void][IO.Directory]::CreateDirectory($uState)
+    Set-Content -LiteralPath (Join-Path $uState 'state.json') -Value '{}'
+    [IO.File]::WriteAllText($uExe, "#!/bin/sh`necho 'latchet 0.1.0'`n")
+    & chmod +x $uExe
+    $script:fakeProcesses = @([pscustomobject]@{ ProcessId = 77; CommandLine = ('latchet.exe --json up --state-dir "' + $uState + '"') })
+    $script:stopped = @()
+    $script:printed = $false
+    $out = (Remove-LatchetUserInstall -LocalAppData $uApp -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+    if (-not (Test-Path -LiteralPath $uExe) -and (Test-Path -LiteralPath (Join-Path $uState 'state.json')) -and (($script:stopped -join ',') -eq '77') -and $out -like '*Removed the earlier per-user install of Latchet*') {
+        Write-Output 'PASS ps1 retire: per-user latchet.exe stopped and removed, state kept'
+    } else {
+        Write-Output "FAIL ps1 retire ours: exists=$(Test-Path -LiteralPath $uExe) stopped=$($script:stopped -join ',') out=$out"; $failures++
+    }
+    # A non-latchet file stays and prints a hint.
+    $uOther = Join-Path $root 'local-other'
+    $uOtherDir = Join-Path $uOther 'Latchet'
+    $uOtherExe = Join-Path $uOtherDir 'latchet.exe'
+    [void][IO.Directory]::CreateDirectory($uOtherDir)
+    [IO.File]::WriteAllText($uOtherExe, "#!/bin/sh`necho 'other 1.0'`n")
+    & chmod +x $uOtherExe
+    $script:printed = $false
+    $out = (Remove-LatchetUserInstall -LocalAppData $uOther -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+    if ((Test-Path -LiteralPath $uOtherExe) -and $out -like '*was not installed by this script, so it was left alone*') {
+        Write-Output 'PASS ps1 retire: non-latchet file stays with hint'
+    } else {
+        Write-Output "FAIL ps1 retire other: $out"; $failures++
+    }
+    # A symlinked latchet.exe stays and prints a hint.
+    $uLink = Join-Path $root 'local-link'
+    $uLinkDir = Join-Path $uLink 'Latchet'
+    $uLinkExe = Join-Path $uLinkDir 'latchet.exe'
+    $uTarget = Join-Path $root 'dev-latchet.exe'
+    [void][IO.Directory]::CreateDirectory($uLinkDir)
+    [IO.File]::WriteAllText($uTarget, "#!/bin/sh`necho 'latchet 0.1.0'`n")
+    & chmod +x $uTarget
+    & ln -s $uTarget $uLinkExe
+    $script:printed = $false
+    $out = (Remove-LatchetUserInstall -LocalAppData $uLink -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+    if ((Test-Path -LiteralPath $uLinkExe) -and $out -like '*was not installed by this script, so it was left alone*') {
+        Write-Output 'PASS ps1 retire: symlink stays with hint'
+    } else {
+        Write-Output "FAIL ps1 retire link: $out"; $failures++
+    }
+}
+# PATH checks with mocked Get-Command so they run on every OS.
+$script:mockFound = $null
+function Get-Command {
+    param([string]$Name, [string]$CommandType, $ErrorAction)
+    if ($Name -eq 'latchet') { return $script:mockFound }
+    if ($Name -eq 'Get-ScheduledTask') { return $null }
+    Microsoft.PowerShell.Core\Get-Command @PSBoundParameters
+}
+$userExeTest = Join-Path $root 'user-latchet/latchet.exe'
+$userDirTest = Split-Path -Parent $userExeTest
+$otherExeTest = Join-Path $root 'other/latchet.exe'
+$script:mockFound = [pscustomobject]@{ Source = $otherExeTest }
+$script:printed = $false
+$out = (Write-LatchetPathNote -IsUser $false -IsEphemeral $false -InstalledExe $sysExeTest -InstalledDir $sysDirTest -SystemDir $sysDirTest) -join ' '
+if ($out -like "*Typing latchet runs $otherExeTest, not the one just installed at $sysExeTest.*") {
+    Write-Output 'PASS ps1 path: shadowing copy reported'
+} else {
+    Write-Output "FAIL ps1 path shadow: $out"; $failures++
+}
+$script:mockFound = [pscustomobject]@{ Source = $sysExeTest }
+$script:printed = $false
+$out = (Write-LatchetPathNote -IsUser $false -IsEphemeral $false -InstalledExe $sysExeTest -InstalledDir $sysDirTest -SystemDir $sysDirTest) -join ' '
+if (-not $out) { Write-Output 'PASS ps1 path: silent when installed copy is first' } else { Write-Output "FAIL ps1 path silent: $out"; $failures++ }
+$script:mockFound = [pscustomobject]@{ Source = $sysExeTest }
+$script:printed = $false
+$out = (Write-LatchetPathNote -IsUser $true -IsEphemeral $false -InstalledExe $userExeTest -InstalledDir $userDirTest -SystemDir $sysDirTest) -join ' '
+if ($out -like "*A system-wide Latchet is also installed in $sysDirTest and was left as it is; typing latchet finds $sysExeTest first on PATH instead of $userExeTest.*") {
+    Write-Output 'PASS ps1 path: user install notes system install found first'
+} else {
+    Write-Output "FAIL ps1 path user-sys-first: $out"; $failures++
+}
+$script:mockFound = [pscustomobject]@{ Source = $userExeTest }
+$script:printed = $false
+$out = (Write-LatchetPathNote -IsUser $true -IsEphemeral $false -InstalledExe $userExeTest -InstalledDir $userDirTest -SystemDir $sysDirTest) -join ' '
+if ($out -like "*A system-wide Latchet is also installed in $sysDirTest and was left as it is; typing latchet finds $userExeTest first on PATH.*") {
+    Write-Output 'PASS ps1 path: user install notes user copy found first'
+} else {
+    Write-Output "FAIL ps1 path user-self-first: $out"; $failures++
+}
+$script:mockFound = $null
+$script:printed = $false
+$out = (Write-LatchetPathNote -IsUser $true -IsEphemeral $false -InstalledExe $userExeTest -InstalledDir $userDirTest -SystemDir $sysDirTest) -join ' '
+if ($out -like "*A system-wide Latchet is also installed in $sysDirTest and was left as it is; neither copy is on PATH.*") {
+    Write-Output 'PASS ps1 path: user install notes neither copy on PATH'
+} else {
+    Write-Output "FAIL ps1 path user-none: $out"; $failures++
+}
 Remove-Item -LiteralPath $root -Recurse -Force
 if ($failures) { exit 1 }
 Write-Output 'get.ps1 tests passed'
