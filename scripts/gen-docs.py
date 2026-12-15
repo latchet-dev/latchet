@@ -85,7 +85,7 @@ REFERENCES = [
     ("api-go.md", "Go SDK: join, listen and serve net/http, dial, forward, proxy, routes and delegation."),
     ("api-kotlin.md", "Kotlin SDK for Android and the JVM: coroutine calls, socket streams, UDP, forward, proxy, OkHttp and mobile limits."),
     ("api-swift.md", "Swift SDK for iOS and macOS: async calls, DispatchIO streams, UDP, forward, proxy, URLSession and mobile limits."),
-    ("cli.md", "The latchet command line: daemon, status, expose, forward, routes, proxy, doctor, events, JSON output."),
+    ("cli.md", "The latchet command line: login, daemon, settings, status, expose, forward, routes, proxy, local-proxy, doctor, events, JSON output."),
     ("workflow.md", "Add Latchet to a project: probe, choose the integration, edit, draft a policy, verify, report."),
     ("guardrails.md", "The hard safety limits for an agent working on a Latchet project."),
     ("recipe-fastapi.md", "FastAPI and ASGI services on the network."),
@@ -109,7 +109,7 @@ REFERENCES = [
     ("recipe-delegation.md", "Mint a narrower, shorter lived identity for a sub-agent."),
     ("recipe-sub-agents.md", "Three sub-agents, three outcomes: a refused mint, an expired identity and the worker that keeps working."),
     ("policy-guide.md", "How to write a policy, routes, widening, exit routes and counter-examples."),
-    ("cold-standby.md", "Running a standby control plane: periodic backup, manual switch, and the one-server-at-a-time rule."),
+    ("cold-standby.md", "Running a standby self-hosted control plane: periodic backup, manual switch, and the one-server-at-a-time rule."),
     ("profiles.md", "The port each well-known service publishes, the ports that must not be published, and the policy fragment to render."),
     ("error-codes.md", "Handle stable error codes without exposing credentials."),
 ]
@@ -550,10 +550,13 @@ def profiles_page():
         "service, with `endpoints` empty. To merge several services into one draft, "
         "concatenate their `rules` and their `tests` and keep one `endpoints` list; "
         "add `routes` only when the deployment has a router. Keep every deny test.\n",
-        "4. Check the draft read-only and let the human propose it:\n\n",
-        "   ```sh\n",
-        "   latchet-server --data DIR admin policy check latchet-policy.json\n",
-        "   ```\n\n",
+        "4. Submit the draft as a proposal on the hosted service "
+        "(`https://app.latchet.dev`, see "
+        "[Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)) "
+        "or hand `latchet-policy.json` to the human to review and approve in "
+        "the panel's **Access** tab. On a self-hosted server, see the "
+        "[Self-hosted](policy-guide.md#self-hosted) section of the policy guide "
+        "to check and propose the draft with `latchet-server`.\n\n",
         "## Profiles\n\n",
         "| Service | Profile | Ports it publishes | Ports that must not be published |\n",
         "| --- | --- | --- | --- |\n",

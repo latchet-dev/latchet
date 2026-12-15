@@ -87,14 +87,15 @@ await node.shutdown()
 
 The event stream is a discriminated union; `event.type` is one of
 `netmap_applied`, `netmap_rejected`, `control`, `path_changed`, `connection`,
-`ingress`. A `connection` event carries `peer`, `proto`, `port`, `result`.
+`udp_drop`, `shutdown_incomplete`, `lagged`, `ingress`. A `connection` event
+carries `peer`, `proto`, `port`, `result`.
 
 ## UDP
 
 ```js
 const listener = await node.bindUdp(5353)       // publishes udp:5353
 const { data, peer } = await listener.recvFrom()
-await listener.sendTo(peer, Buffer.from('pong'))
+listener.sendTo(peer, Buffer.from('pong'))
 
 const socket = await node.dialUdp('dns', 53)
 socket.send(Buffer.from('ping'))

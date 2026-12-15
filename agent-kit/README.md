@@ -1,7 +1,7 @@
 # Latchet agent kit
 
-Give [the integration guide](AGENT.md) to your coding assistant, or load the
-[Latchet Agent Skill](skills/latchet/SKILL.md). The assistant can integrate an
+Give [the integration guide](AGENT.md) to your coding agent, or load the
+[Latchet Agent Skill](skills/latchet/SKILL.md). The agent can integrate an
 application and draft a policy; the network operator reviews and applies it.
 
 To install the skill with its reference pages, scripts and service profiles,

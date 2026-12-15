@@ -17,28 +17,24 @@ same link is the last line, `docs: URL`. Branch on `code`, never on the message.
 
 ## Daemon
 
-Set `LATCHET_JOIN` before starting:
-
-```sh
-latchet up --name api --state-dir /tmp/state-api
-```
-
-With a Latchet account and no join key, sign in from the browser instead:
+Sign in with your Latchet account from the browser:
 
 ```sh
 latchet login --state-dir /tmp/state-api            # prints a link and a code on stderr
 latchet login --no-browser --json                   # one JSON line with the link and code, then one when approved
 ```
 
-`latchet login` asks the hosted service for a link and a short code, opens the
+`latchet login` asks the hosted service for a link and a code, opens the
 link in the browser when the session has one (never over SSH), waits until the
 person signs in, picks the network and confirms, and then starts the node exactly as
 `latchet up --join` does. It takes the options of `latchet up`, plus
 `--server URL` (`LATCHET_LOGIN_SERVER`, default `https://app.latchet.dev`),
-`--no-browser` and `--network ID`. `--network` names the network the person
-copied the command from; the confirmation page selects it, and the person
-still confirms. A network the person cannot use is ignored and the page lets
-them choose. Without `--name` the node gets the name chosen in the browser.
+`--no-browser`, `--network ID` and `--kind server`. `--network` names the
+network the person copied the command from; the confirmation page selects it,
+and the person still confirms. A network the person cannot use is ignored and
+the page lets them choose. `--kind server` records this node as a server in the
+account; without it the account infers the kind. Without `--name` the node gets
+the name chosen in the browser.
 The join key it receives is used once and is never printed. With `--json` the
 first line has `"login":"pending"`, `verification_uri`,
 `verification_uri_complete`, `user_code` and `expires_in`; the second has
@@ -47,6 +43,13 @@ person refuses (`forbidden`), the code runs out (`timeout`; run it again), the
 server is rate limiting (`rate_limited`), or the machine already belongs to a
 network (`latchet logout` first). A self-hosted server answers `unsupported`
 because it uses join keys. `latchet login` takes no `--join`.
+
+For unattended hosts, containers, CI or self-hosted servers, set `LATCHET_JOIN`
+and run `latchet up`:
+
+```sh
+latchet up --name api --state-dir /tmp/state-api
+```
 
 From another terminal, use the same state directory to inspect or stop the node:
 
@@ -115,8 +118,8 @@ To start with a setting instead, pass the flag:
 latchet up --name connector1 --state-dir /tmp/connector1 --router
 ```
 
-Use `--gateway` to serve assigned public ingress entries, or `--ephemeral` to
-keep the node key in memory.
+Use `--gateway` to serve assigned public ingress entries on a self-hosted
+network, or `--ephemeral` to keep the node key in memory.
 
 `up` runs in the foreground (run it under systemd, launchd, or a process
 manager). Non-TUN mode needs no root; `--tun` requires root on Linux and macOS
@@ -152,8 +155,8 @@ JSON shapes:
 // peers
 {"peers":[{"key":"<hex>","name":"db","ip6":"fd66:7ced:345f:79e4:ca67:f502:90aa:a342",
  "tun_addr":"100.127.86.240","tags":["db"],
- "online":true,"path":"direct","rtt_ms":3,"kx":"X25519MLKEM768","allow_in":["tcp:8000"],
- "allow_out":["tcp:5432"],"services":[{"proto":"tcp","port":5432}]}]}
+ "online":true,"paused":false,"path":"direct","rtt_ms":3,"kx":"X25519MLKEM768",
+ "allow_in":["tcp:8000"],"allow_out":["tcp:5432"],"services":[{"proto":"tcp","port":5432}]}]}
 ```
 
 `control.state` is `waiting`, `connecting`, `registered`, `reconnecting`,
@@ -379,14 +382,22 @@ latchet doctor --report /tmp/latchet-diag.json
 {"node":"<hex>","name":"db","path":"relay:r1","rtt_ms":21,"elapsed_ms":34}
 // events
 {"events":[{"seq":7,"ts":1760000000,"kind":"connection","node":"<hex>",
- "name":"db","proto":"tcp","port":8000,"result":"allowed"}]}
+ "name":"db","proto":"tcp","port":8000,"result":"allowed"}],"last_seq":7}
 ```
+
+Additional commands: `latchet admin stats --json` reads local daemon UDP drop
+counters; `latchet cross-org keygen` and `latchet cross-org sign` manage offline
+cross-organization authorization signatures (see
+[Recipe: cross-organization access through a connector](recipe-cross-org.md));
+`latchet audit verify` verifies an exported self-hosted approval log offline
+(see [Verify an approval log](<DOCS_URL>/audit.md)).
 
 ## Doctor
 
-`doctor` runs `token`, `control`, `relay`, `path`, `policy`, `services`, and
-optional `connect:NODE:PORT` checks, and, when the local proxy is on,
-`local-proxy` and `proxy-app` (exit status 1 on failure):
+`doctor` runs `token`, `control`, `proxy`, `relay`, `path`, `policy`,
+`services`, and optional `connect:NODE:PORT` checks, plus `routes`/`router`,
+`tun-*`, and `local-proxy`/`proxy-app` checks when those features are active
+(exit status 1 on failure; see [The checks](<DOCS_URL>/troubleshooting.md#the-checks-latchet-doctor---json-runs)):
 
 ```json
 {"ok": true, "mode": "daemon",

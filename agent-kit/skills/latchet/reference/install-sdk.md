@@ -17,7 +17,7 @@ pip install latchet
 ```
 
 Python 3.9 or newer. The wheels cover Linux x86_64, aarch64 and riscv64 (glibc
-2.31 or newer; riscv64 from 0.2.0), macOS x86_64 and arm64, and Windows x64 and arm64. Other platforms
+2.31 or newer), macOS x86_64 and arm64, and Windows x64 and arm64. Other platforms
 build from the source package.
 
 ## Node.js
@@ -31,7 +31,7 @@ npm install latchet
 ```
 
 Node.js 22 or newer. npm picks the native addon for your platform: macOS x64
-and arm64, Linux x64 (glibc and musl), Linux arm64 and riscv64 (glibc; riscv64 from 0.2.0) and Windows arm64
+and arm64, Linux x64 (glibc and musl), Linux arm64 and riscv64 (glibc) and Windows arm64
 come as separate platform packages, and the Windows x64 addon is in the main
 package. Other platforms build from source.
 
@@ -67,6 +67,8 @@ opt-level = 3
 cargo add latchet
 ```
 
+Requires Rust 1.89 or newer.
+
 ## Go
 
 <!-- sdk-footprint:go -->
@@ -74,21 +76,16 @@ Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.1.0` memory): **6.9 MiB**
 <!-- /sdk-footprint:go -->
 
 ```sh
-go get latchet.dev/latchet@v0.2.0
+go get latchet.dev/latchet@v0.2.1
 ```
 
-From 0.2.0 this is all: the module carries the prebuilt static library for
+Requires Go 1.21 or newer. The module carries the prebuilt static library for
 Linux (amd64, arm64, riscv64) and macOS (amd64, arm64), so `go build` needs only
 cgo (`CGO_ENABLED=1` and a C compiler) and no Rust toolchain. Check the library
 against `lib/SHA256SUMS` in the module; `lib/SOURCE` names the commit it was
 built from. Windows is not supported. The `latchet_packet` build tag needs the
 packet library, which the module does not carry: build it with
 `bindings/go/build.sh --packet` from a checkout.
-
-With 0.1.1 the library is not in the module: clone
-[`latchet-dev/latchet-go`](https://github.com/latchet-dev/latchet-go) at `v0.1.1`,
-run `make -C latchet-go build`, and add `replace latchet.dev/latchet => ./latchet-go`
-to `go.mod`.
 
 ## Kotlin
 
@@ -114,17 +111,18 @@ dependencies {
 Measured footprint (`v0.2.0` sizes, `v0.1.0` memory): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 5.0 MiB on Linux x86_64) and **1.2 MiB** idle `phys_footprint` increment in iOS simulator (6.9 MiB `VmRSS` on Linux; [size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:swift -->
 
-The Swift source archive from the download site holds `Package.swift` and the Swift sources. The native
-library it links (`Latchet.xcframework` for iOS, iOS Simulator and macOS) is built
-from a clone with `bindings/swift/build-xcframework.sh` on macOS and placed next to
-`Package.swift`; then add the
-package as a local SwiftPM dependency in `Package.swift` or Xcode (see
+Build the native library (`Latchet.xcframework` for iOS, iOS Simulator and macOS,
+or `liblatchet_ffi.a` on Linux x86_64) from a clone of
+[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet), then add
+`bindings/swift` as a local SwiftPM dependency in `Package.swift` or Xcode (see
 [Swift SDK quick reference](api-swift.md)):
 
 ```sh
-VERSION="$(curl -fsSL https://get.latchet.dev/latest)"
-curl -fsSLO "https://get.latchet.dev/sdk/latchet-swift-${VERSION}-src.tar.gz"
-tar -xzf "latchet-swift-${VERSION}-src.tar.gz"
+# macOS (builds Latchet.xcframework for iOS, iOS Simulator and macOS)
+bindings/swift/build-xcframework.sh
+
+# Linux x86_64
+bindings/swift/build.sh
 ```
 
 ## Building from source

@@ -1,6 +1,6 @@
 # Rust SDK quick reference
 
-Crate: `latchet` (Apache-2.0). Install per [Installing an SDK](install-sdk.md).
+Crate: `latchet` (Apache-2.0), Rust 1.89 or newer. Install per [Installing an SDK](install-sdk.md).
 
 <!-- sdk-footprint:rust -->
 Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
@@ -42,8 +42,8 @@ let node = latchet::Node::builder()
 Pass either `.state_dir(...)` or `.ephemeral()` (`invalid_argument` otherwise).
 Never commit a state directory (`node.key`, mode `0600`).
 
-A node that joined with a join key carrying the `gateway` tag can serve public ingress with
-`.gateway(true)`.
+A node that joined a self-hosted network with a join key carrying the `gateway`
+tag can serve public ingress with `.gateway(true)`.
 
 ## Serve and connect
 
@@ -86,8 +86,8 @@ forward.local_addr();
 
 // A loopback HTTP CONNECT + SOCKS5 proxy for clients that only speak proxies.
 let proxy = node.proxy().await?;
-println!("{}", proxy.http_url());    // HTTP CONNECT, use for https://
-println!("{}", proxy.socks5_url());  // SOCKS5, use for plain http://
+let http_url = proxy.http_url();     // HTTP CONNECT, use for https://
+let socks5_url = proxy.socks5_url(); // SOCKS5, use for plain http://
 ```
 
 Treat the proxy URL as a credential and do not log it.

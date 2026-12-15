@@ -1,6 +1,8 @@
 # Running a standby control plane
 
-This page describes **cold standby**: one primary `latchet-server` runs, a
+This page applies to **self-hosted** `latchet-server` deployments (hosted
+networks at `https://app.latchet.dev` manage control-plane availability for
+you). It describes **cold standby**: one primary `latchet-server` runs, a
 second machine holds a restored copy, and an operator switches them manually.
 
 **At most one control plane may serve a network at any time.** Running two
@@ -83,5 +85,6 @@ both the primary and standby addresses:
 latchet-server --data /srv/latchet init --advertise primary.example.net --advertise standby.example.net
 ```
 
-For relay deployment, NAT configuration, and relay key rotation, see
+For server setup and relay deployment, see
+[Operate a Latchet server](<DOCS_URL>/operator/server.md) and
 [Operate a Latchet relay](<DOCS_URL>/operator/relay.md).

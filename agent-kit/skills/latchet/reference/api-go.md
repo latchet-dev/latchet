@@ -1,7 +1,7 @@
 # Go SDK quick reference
 
 Module: `latchet.dev/latchet` (Apache-2.0), Go 1.21 or newer, cgo enabled.
-Install per [Installing an SDK](install-sdk.md): from 0.2.0, `go get latchet.dev/latchet@v0.2.0` is enough.
+Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.1`.
 
 <!-- sdk-footprint:go -->
 Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.1.0` memory): **6.9 MiB** binary increment by default (**6.3 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
@@ -32,7 +32,7 @@ defer node.Close()
 | `StateDir` | the directory that keeps `node.key` across runs |
 | `Name` | requested on the first registration |
 | `Ephemeral` | keep the key in memory and write nothing to disk |
-| `Gateway` | serve the public ingress entries the network assigns to a gateway node |
+| `Gateway` | serve the public ingress entries a self-hosted network assigns to a gateway node |
 | `Timeout` | default deadline for control calls |
 | `ShutdownTimeout` | how long `Close` waits for peers to acknowledge in-flight data (default 2 s) |
 
@@ -168,6 +168,5 @@ if errors.As(err, &e) && e.CodeIs("policy_denied") {
 
 ## Platforms
 
-Linux (`amd64`, `arm64` and `riscv64`) and macOS (`amd64` and `arm64`) are supported
-from 0.2.0, whose module carries the prebuilt library for each. The `v0.1.1` module
-has no `riscv64` link settings and no library. Windows is not supported.
+Linux (`amd64`, `arm64` and `riscv64`) and macOS (`amd64` and `arm64`) are supported;
+the `v0.2.1` module carries the prebuilt library for each. Windows is not supported.
