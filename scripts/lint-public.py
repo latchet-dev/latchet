@@ -154,7 +154,10 @@ EXCEPTIONS = {
                                    ("scripts/lint-public.py", "\"QUESTIONS.md"),
                                    ("scripts/lint-public.py", "\"HANDOFF.md")},
     "process or owner cost": {("scripts/lint-public.py", "billing multiplier")},
-    "project plan ID": {("scripts/lint-public.py", "U00020000")},
+    "project plan ID": {("scripts/lint-public.py", "U00020000"),
+                        # The X server's socket path in the browser opener.
+                        ("crates/latchet-cli/src/sys/browser.rs", "X" "11"),
+                        ("crates/latchet-cli/src/sys/browser.rs", "X" "0")},
 }
 
 
