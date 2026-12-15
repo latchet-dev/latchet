@@ -96,7 +96,7 @@
       "x86_64-unknown-linux-musl": 8070000,
       "aarch64-unknown-linux-musl": 6380000,
       "x86_64-pc-windows-msvc": 7010000,
-      "aarch64-pc-windows-msvc": 6010000
+      "aarch64-pc-windows-msvc": 6140000
     },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 3640000,
@@ -107,7 +107,7 @@
       "latchet-darwin-amd64.tar.gz": 3390000,
       "latchet-darwin-arm64.tar.gz": 3090000,
       "latchet-windows-amd64.zip": 3360000,
-      "latchet-windows-arm64.zip": 3110000,
+      "latchet-windows-arm64.zip": 3160000,
       "latchet-skill.tar.gz": 100000
     }
   },
