@@ -21,6 +21,11 @@
 #                 takes over.
 #   odd-home      a home directory with a space, quotes and the characters
 #                 systemd and the shell expand: the generated user unit starts.
+#   user-to-system  a user who installed with --user (service running) runs the
+#                 system install: the user service is stopped and removed, the
+#                 user's command is deleted, the state directory stays, and the
+#                 latchet the user types is the system one. A --user install on
+#                 top of that system install leaves it alone and says so.
 #   base-address  an address that is not http:// or https:// is refused.
 #
 # Usage: OLD_SERVER_BINARY=DIR/target/release/latchet-server lab/scenarios/get-upgrade.sh
@@ -41,6 +46,7 @@ cleanup() {
         pkill -u installer -f "[l]atchet.* up " >/dev/null 2>&1
         pkill -u installer -f "[s]ystemd --user" >/dev/null 2>&1
         pkill -u installer dbus-daemon >/dev/null 2>&1
+        systemctl disable --now latchet.service >/dev/null 2>&1
         true' >/dev/null 2>&1 || true
     if [ -n "$fixture" ]; then
         # shellcheck disable=SC2016
@@ -51,7 +57,7 @@ cleanup() {
     lab_stop_helpers node_wan
     if [ -n "$work" ]; then rm -r -- "$work"; fi
     if [ "$result" -eq 0 ]; then
-        lab_result "$SCENARIO" true 'background, global-flag and user-service upgrades from 0.1.1, odd home, bad address'
+        lab_result "$SCENARIO" true 'background, global-flag and user-service upgrades from 0.1.1, user install replaced by system install, odd home, bad address'
     else
         lab_result "$SCENARIO" false "failed at $step"
     fi
@@ -263,6 +269,54 @@ lab_compose exec -T -u installer "${user_env[@]}" systemd systemctl --user is-ac
 status=$(old_status "$HOME_DIR")
 [ "${status#registered }" = "${before#registered }" ]
 lab_compose exec -T -u installer "${user_env[@]}" systemd systemctl --user disable --now latchet.service >/dev/null 2>&1
+
+step=user-to-system
+# The user installed for themselves (service running); now the machine gets the
+# system install, run through sudo, so the installer runs as root and knows the
+# user only from SUDO_USER.
+result=0
+output=$(lab_compose exec -T -u installer "${user_env[@]}" systemd sh -c "$install_cmd" sh "$wan_base/real" --user 2>&1 </dev/null) || result=$?
+printf '%s\n' "$output" >&2
+[ "$result" -eq 0 ]
+lab_compose exec -T -u installer "${user_env[@]}" systemd systemctl --user is-active --quiet latchet.service
+sysx test -x "$BIN"
+UNIT=$HOME_DIR/.config/systemd/user/latchet.service
+sysx test -f "$UNIT"
+result=0
+output=$(lab_compose exec -T -e SUDO_USER=installer -e "LATCHET_JOIN=$(sysx cat /var/tmp/upgrade.join | tr -d '\r')" systemd \
+    sh -c "$install_cmd" sh "$wan_base/real" --name upg-sys 2>&1 </dev/null) || result=$?
+printf '%s\n' "$output" >&2
+[ "$result" -eq 0 ]
+grep -Eq '^Removed the earlier per-user install of Latchet \(the latchet command in /home/installer/\.local/bin and its login service\), so this machine runs one node\. Its settings are still in /home/installer/\.latchet\.$' <<<"$output"
+grep -Eq '^Connected as upg-sys\.$' <<<"$output"
+# The user service is stopped and gone, nothing of the user's runs, and their
+# command is deleted; the state they made is still there.
+not lab_compose exec -T -u installer "${user_env[@]}" systemd systemctl --user is-active --quiet latchet.service
+not lab_compose exec -T -u installer "${user_env[@]}" systemd systemctl --user is-enabled --quiet latchet.service
+not sysx test -e "$UNIT"
+not sysx test -e "$BIN"
+[ "$(daemon_count "$HOME_DIR")" = 0 ]
+sysx test -f "$STATE/state.json"
+# What the user types, with ~/.local/bin first on PATH as on a workstation, is the system release.
+typed=$(lab_compose exec -T -u installer systemd sh -c 'PATH=/home/installer/.local/bin:/usr/local/bin:/usr/bin:/bin; command -v latchet; latchet --version' | tr -d '\r')
+[ "$(sed -n 1p <<<"$typed")" = /usr/local/bin/latchet ]
+[ "$(sed -n 2p <<<"$typed")" = "$(sysx /usr/local/bin/latchet --version | tr -d '\r')" ]
+sysx systemctl is-active --quiet latchet.service
+# A user install on top of the system one changes nothing of the system install and says so.
+system_sum=$(sysx sha256sum /usr/local/bin/latchet)
+result=0
+output=$(lab_compose exec -T -u installer "${user_env[@]}" -e 'PATH=/usr/local/bin:/home/installer/.local/bin:/usr/bin:/bin' systemd sh -c "$install_cmd" sh "$wan_base/real" --user 2>&1 </dev/null) || result=$?
+printf '%s\n' "$output" >&2
+[ "$result" -eq 0 ]
+grep -Fq 'A system-wide Latchet is also installed in /usr/local/bin and was left as it is; typing latchet finds /usr/local/bin/latchet first on PATH instead of /home/installer/.local/bin/latchet.' <<<"$output"
+[ "$(sysx sha256sum /usr/local/bin/latchet)" = "$system_sum" ]
+sysx systemctl is-active --quiet latchet.service
+lab_compose exec -T -u installer "${user_env[@]}" systemd systemctl --user disable --now latchet.service >/dev/null 2>&1
+sysx sh -c '
+    systemctl disable --now latchet.service >/dev/null 2>&1
+    rm -rf /var/lib/latchet /usr/local/bin/latchet /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d/installer.conf
+    rmdir /etc/systemd/system/latchet.service.d
+    systemctl daemon-reload'
 
 step=odd-home
 # Characters a home directory may hold: the unit has to quote them for systemd.

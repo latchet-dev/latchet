@@ -220,6 +220,9 @@ fi
 user_unit_dir=${HOME:-/root}/.config/systemd/user
 agent_label=com.latchet.agent
 agent_plist=${HOME:-/root}/Library/LaunchAgents/$agent_label.plist
+system_bin=/usr/local/bin/latchet
+system_unit=/etc/systemd/system/latchet.service
+system_plist=/Library/LaunchDaemons/com.latchet.daemon.plist
 uid=$(id -u)
 
 state_run() {
@@ -404,7 +407,7 @@ fi
 # whoever started them: found by their command line, because an older release
 # may speak another version of the local protocol and cannot be asked to stop.
 daemon_pids() {
-    ps -axo pid=,args= 2>/dev/null | awk -v dir="$state_dir" '
+    ps -axo pid=,args= 2>/dev/null | awk -v dir="${1:-$state_dir}" '
         {
             pid = $1
             line = $0
@@ -570,6 +573,185 @@ apply_settings() {
     done
 }
 
+# A system install replaces an earlier per-user install made by this script: left
+# in place, its login service would keep a second node running and its command
+# would hide the new one. Only what the script itself wrote is removed: a
+# regular file that runs as latchet, and a service file with the script's name,
+# label and command line. The state directory is kept. Under sudo the user is
+# the one who ran sudo, not root.
+same_path() {
+    [ "$1" = "$2" ] && return 0
+    _d1=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1
+    _d2=$(cd "$(dirname "$2")" 2>/dev/null && pwd -P) || return 1
+    [ "$_d1/$(basename "$1")" = "$_d2/$(basename "$2")" ]
+}
+user_home_of() {
+    case "$1" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    if [ "$platform" = darwin ]; then
+        # The name holds only the characters checked above, so the shell expands
+        # nothing but the tilde.
+        eval "printf '%s\\n' ~$1"
+    elif command -v getent >/dev/null 2>&1; then
+        getent passwd "$1" | cut -d: -f6
+    else
+        awk -F: -v u="$1" '$1 == u {print $6; exit}' /etc/passwd
+    fi
+}
+as_prev_user() {
+    if [ "$root" = true ] && [ "$prev_user" != root ]; then
+        if command -v runuser >/dev/null 2>&1; then
+            runuser -u "$prev_user" -- "$@"
+        elif command -v sudo >/dev/null 2>&1; then
+            sudo -n -u "$prev_user" -- "$@"
+        else
+            return 1
+        fi
+    else
+        "$@"
+    fi
+}
+prev_systemctl() {
+    if [ "$root" = true ] && [ "$prev_user" != root ]; then
+        as_prev_user env "XDG_RUNTIME_DIR=/run/user/$prev_uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$prev_uid/bus" systemctl --user "$@"
+    else
+        systemctl --user "$@"
+    fi
+}
+retire_user_install() {
+    prev_user=$(id -un)
+    prev_home=${HOME:-}
+    caller_user=${SUDO_USER:-${DOAS_USER:-}}
+    if [ "$root" = true ] && [ -n "$caller_user" ] && [ "$caller_user" != root ]; then
+        prev_user=$caller_user
+        prev_home=$(user_home_of "$prev_user" || true)
+    elif [ -z "$prev_home" ]; then
+        prev_home=$(user_home_of "$prev_user" || true)
+    fi
+    case "$prev_home" in
+        /*) ;;
+        *) return 0 ;;
+    esac
+    case "$prev_home" in
+        /|*'
+'*) return 0 ;;
+    esac
+    [ -d "$prev_home" ] || return 0
+    prev_uid=$(id -u "$prev_user" 2>/dev/null) || return 0
+    prev_bin=$prev_home/.local/bin/latchet
+    prev_state=$prev_home/.latchet
+    if [ "$platform" = darwin ]; then
+        prev_service=$prev_home/Library/LaunchAgents/$agent_label.plist
+    else
+        prev_service=$prev_home/.config/systemd/user/latchet.service
+    fi
+    bin_ours=false
+    service_ours=false
+    if { [ -e "$prev_bin" ] || [ -L "$prev_bin" ]; } && ! same_path "$prev_bin" "$binary"; then
+        if [ -f "$prev_bin" ] && [ ! -L "$prev_bin" ]; then
+            prev_name=$(as_prev_user "$prev_bin" --version 2>/dev/null | sed -n '1s/^\(latchet\) [0-9].*/\1/p' || true)
+            if [ "$prev_name" = latchet ]; then bin_ours=true; fi
+        fi
+        if [ "$bin_ours" = false ]; then
+            note "$prev_bin was not installed by this script, so it was left alone. If typing latchet runs it instead of $binary, remove it or put $bin_dir first on PATH."
+        fi
+    fi
+    if [ -e "$prev_service" ] || [ -L "$prev_service" ]; then
+        if [ -f "$prev_service" ] && [ ! -L "$prev_service" ]; then
+            if [ "$platform" = darwin ]; then
+                if grep -Fq "<string>$agent_label</string>" "$prev_service" &&
+                    grep -Fq "exec \"$(xml_text "$(shell_word "$prev_bin")")\" up --state-dir \"$(xml_text "$(shell_word "$prev_state")")\" --json" "$prev_service"; then
+                    service_ours=true
+                fi
+            else
+                case "$prev_bin" in
+                    *[\$\\\"\']*)
+                        expected_exec="ExecStart=/bin/sh -c 'exec \"\$\$0\" \"\$\$@\"' \"$(unit_word "$prev_bin")\" up --state-dir \"$(unit_word "$prev_state")\" --json" ;;
+                    *)
+                        expected_exec="ExecStart=\"$(unit_word "$prev_bin")\" up --state-dir \"$(unit_word "$prev_state")\" --json" ;;
+                esac
+                if grep -Fxq 'Description=Latchet node' "$prev_service" &&
+                    grep -Fxq "$expected_exec" "$prev_service"; then
+                    service_ours=true
+                fi
+            fi
+        fi
+        if [ "$service_ours" = false ]; then
+            note "The login service in $prev_service was not made by this installer, so it was left alone. If it starts a second Latchet, remove it."
+        fi
+    fi
+    [ "$bin_ours" = true ] || [ "$service_ours" = true ] || return 0
+    if [ "$service_ours" = true ]; then
+        if [ "$platform" = darwin ]; then
+            launchctl bootout "gui/$prev_uid/$agent_label" >/dev/null 2>&1 || true
+        else
+            prev_systemctl disable --now latchet.service >/dev/null 2>&1 || true
+            if [ -L "$prev_home/.config/systemd/user/default.target.wants/latchet.service" ]; then
+                rm -f "$prev_home/.config/systemd/user/default.target.wants/latchet.service"
+            fi
+        fi
+        rm -f "$prev_service"
+        if [ "$platform" != darwin ]; then prev_systemctl daemon-reload >/dev/null 2>&1 || true; fi
+    fi
+    # A node of that state directory still running (no service manager, or one
+    # started by hand) would keep the old binary alive.
+    prev_pids=$(daemon_pids "$prev_state")
+    if [ -n "$prev_pids" ]; then
+        # shellcheck disable=SC2086
+        as_prev_user kill -TERM $prev_pids 2>/dev/null || true
+        waited=0
+        while [ "$waited" -lt 30 ] && [ -n "$(daemon_pids "$prev_state")" ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
+    removed=
+    if [ "$bin_ours" = true ]; then
+        rm -f "$prev_bin"
+        removed="the latchet command in $prev_home/.local/bin"
+    fi
+    if [ "$service_ours" = true ]; then
+        removed="${removed:+$removed and }its login service"
+    fi
+    if [ -d "$prev_state" ]; then
+        para "Removed the earlier per-user install of Latchet ($removed), so this machine runs one node. Its settings are still in $prev_state."
+    else
+        para "Removed the earlier per-user install of Latchet ($removed), so this machine runs one node."
+    fi
+}
+# Says so when typing latchet would not run the copy just installed, and, for a
+# per-user install, that a system-wide one is also there.
+check_command_path() {
+    found=$(command -v latchet 2>/dev/null || true)
+    case "$found" in /*) ;; *) found= ;; esac
+    same=false
+    if [ -n "$found" ] && same_path "$found" "$binary"; then same=true; fi
+    system_copy=false
+    sys_where='A system-wide Latchet is also installed'
+    if [ "$user_mode" = true ] && [ "$ephemeral" = false ]; then
+        if [ -e "$system_bin" ] || [ -e "$system_unit" ] || [ -e "$system_plist" ]; then
+            system_copy=true
+            if [ -e "$system_bin" ]; then
+                sys_where="A system-wide Latchet is also installed in $(dirname "$system_bin")"
+            fi
+        fi
+    fi
+    if [ "$system_copy" = true ]; then
+        if [ "$same" = true ]; then
+            para "$sys_where and was left as it is; typing latchet finds $binary first on PATH. To keep only the system install, run the installer again without --user."
+        elif [ -n "$found" ]; then
+            para "$sys_where and was left as it is; typing latchet finds $found first on PATH instead of $binary. Use $binary directly, put $bin_dir first on PATH, or run the installer again without --user to keep only the system install."
+        else
+            para "$sys_where and was left as it is; neither copy is on PATH. To keep only the system install, run the installer again without --user."
+        fi
+    elif [ -n "$found" ] && [ "$same" = false ]; then
+        para "Typing latchet runs $found, not the one just installed at $binary. Remove $found, or put $bin_dir first on PATH and open a new terminal."
+    fi
+}
+
+# Stop and remove any earlier per-user install before starting the system
+# service so the two nodes do not compete for ports or leave a stale command.
+if [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then retire_user_install; fi
+
 case "$mode" in
     systemd)
         as_root install -m 0644 "$work/systemd/latchet.service" /etc/systemd/system/latchet.service
@@ -725,6 +907,7 @@ esac
 
 if [ "$configured" = false ]; then
     para "Installed $binary." 'Supply a join key to connect.'
+    check_command_path
     exit 0
 fi
 
@@ -911,6 +1094,7 @@ if [ "$user_mode" = true ]; then
             fi ;;
     esac
 fi
+if [ "$ephemeral" = false ]; then check_command_path; fi
 proxy_note=
 if [ "$local_proxy" = true ]; then
     proxy_note=$(state_run "$binary" --state-dir "$state_dir" local-proxy --summary 2>/dev/null || true)

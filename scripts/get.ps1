@@ -146,6 +146,8 @@ function Invoke-LatchetElevated {
             if ($value) { '    $env:' + $name + ' = ' + (ConvertTo-LatchetLiteral $value) }
         }
         $settingLines = @($settings) -join "`n"
+        $callerLocalAppData = [Environment]::GetFolderPath('LocalApplicationData')
+        $callerLocalAppDataLine = if ($callerLocalAppData) { '    $global:LatchetCallerLocalAppData = ' + (ConvertTo-LatchetLiteral $callerLocalAppData) } else { '' }
         $fileLiteral = ConvertTo-LatchetLiteral $file
         $keyLiteral = ConvertTo-LatchetLiteral $keyFile
         # The window checks the file against the hash it was started with, then
@@ -163,6 +165,7 @@ try {
     }
     `$global:LatchetFailed = `$false
     `$global:LatchetElevated = `$true
+$callerLocalAppDataLine
 $settingLines
     `$options = $table
     if (Test-Path -LiteralPath $keyLiteral) {
@@ -512,6 +515,99 @@ function Invoke-LatchetTaskCommand {
     }
 }
 
+# A system install replaces an earlier per-user install made by this script:
+# left in place, its background node would keep a second node running and its
+# command could hide the new one on PATH. Only a regular latchet.exe in the
+# caller's LocalApplicationData\Latchet folder is removed; the state folder stays.
+function Remove-LatchetUserInstall {
+    param(
+        [string]$LocalAppData = $(if ($global:LatchetCallerLocalAppData) { $global:LatchetCallerLocalAppData } else { [Environment]::GetFolderPath('LocalApplicationData') }),
+        [string]$SystemExe = $exe,
+        [string]$SystemDir = $installDir
+    )
+    if (-not $LocalAppData) { return }
+    $prevDir = Join-Path $LocalAppData 'Latchet'
+    if (-not (Test-Path -LiteralPath $prevDir -PathType Container)) { return }
+    $prevExe = Join-Path $prevDir 'latchet.exe'
+    $prevState = Join-Path $prevDir 'state'
+    if (-not (Test-Path -LiteralPath $prevExe)) { return }
+    if ([IO.Path]::GetFullPath($prevExe) -ieq [IO.Path]::GetFullPath($SystemExe)) { return }
+    $dirReparse = [bool]((Get-Item -LiteralPath $prevDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
+    $exeItem = Get-Item -LiteralPath $prevExe -Force
+    $exeReparse = [bool]($exeItem.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    $binOurs = $false
+    if (-not $dirReparse -and -not $exeReparse -and -not $exeItem.PSIsContainer) {
+        $ErrorActionPreference = 'Continue'
+        $verOut = "$(& $prevExe --version 2>$null)"
+        $ErrorActionPreference = 'Stop'
+        if ($verOut -cmatch '\Alatchet [0-9]') { $binOurs = $true }
+    }
+    if (-not $binOurs) {
+        Write-LatchetParagraph "$prevExe was not installed by this script, so it was left alone. If typing latchet runs it instead of $SystemExe, remove it or put $SystemDir first on PATH."
+        return
+    }
+    $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object Path -EQ $prevExe)
+    if ($running) {
+        $ErrorActionPreference = 'Continue'
+        $downOutput = & $prevExe down --state-dir $prevState --json 2>&1 | Out-String
+        $downExit = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($downExit -ne 0) { [void](Stop-LatchetDaemonsOf $prevState) }
+        $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+    }
+    [void](Stop-LatchetDaemonsOf $prevState)
+    Remove-Item -LiteralPath $prevExe -Force
+    if (Test-Path -LiteralPath $prevState -PathType Container) {
+        Write-LatchetParagraph "Removed the earlier per-user install of Latchet ($prevExe), so this machine runs one node. Its settings are still in $prevState."
+    } else {
+        Write-LatchetParagraph "Removed the earlier per-user install of Latchet ($prevExe), so this machine runs one node."
+    }
+}
+
+# Says so when typing latchet would not run the copy just installed, and, for
+# a per-user install, that a system-wide one is also there.
+function Write-LatchetPathNote {
+    param(
+        [bool]$IsUser = [bool]$User,
+        [bool]$IsEphemeral = [bool]$Ephemeral,
+        [string]$InstalledExe = $exe,
+        [string]$InstalledDir = $installDir,
+        [string]$SystemDir = (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Latchet')
+    )
+    if ($IsEphemeral) { return }
+    $foundCmd = Get-Command latchet -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $found = if ($foundCmd) { $foundCmd.Source } else { '' }
+    $same = $false
+    if ($found) {
+        $same = [IO.Path]::GetFullPath($found) -ieq [IO.Path]::GetFullPath($InstalledExe)
+    }
+    $systemCopy = $false
+    if ($IsUser) {
+        $sysExe = Join-Path $SystemDir 'latchet.exe'
+        $sysTask = $null
+        if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+            $sysTask = Get-ScheduledTask -TaskName 'Latchet' -TaskPath '\' -ErrorAction SilentlyContinue
+        }
+        if ((Test-Path -LiteralPath $sysExe -PathType Leaf) -or $sysTask) { $systemCopy = $true }
+    }
+    if ($systemCopy) {
+        $sysWhere = if (Test-Path -LiteralPath (Join-Path $SystemDir 'latchet.exe') -PathType Leaf) {
+            "A system-wide Latchet is also installed in $SystemDir"
+        } else {
+            'A system-wide Latchet is also installed'
+        }
+        if ($same) {
+            Write-LatchetParagraph "$sysWhere and was left as it is; typing latchet finds $InstalledExe first on PATH. To keep only the system install, run the installer again without -User."
+        } elseif ($found) {
+            Write-LatchetParagraph "$sysWhere and was left as it is; typing latchet finds $found first on PATH instead of $InstalledExe. Use $InstalledExe directly, put $InstalledDir first on PATH, or run the installer again without -User to keep only the system install."
+        } else {
+            Write-LatchetParagraph "$sysWhere and was left as it is; neither copy is on PATH. To keep only the system install, run the installer again without -User."
+        }
+    } elseif ($found -and -not $same) {
+        Write-LatchetParagraph "Typing latchet runs $found, not the one just installed at $InstalledExe. Remove $found, or put $InstalledDir first on PATH and open a new terminal."
+    }
+}
+
 $launcherSource = @'
 param([string]$Operation = 'Start', [string]$ResultPath)
 $ErrorActionPreference = 'Stop'
@@ -816,6 +912,7 @@ try {
             throw
         }
         Write-LatchetResult $status
+        Write-LatchetPathNote
         Write-LatchetParagraph 'The node runs in the background. To stop it:'
         Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
         return
@@ -841,6 +938,7 @@ try {
     Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
     if ($tunOn) { Copy-Item -LiteralPath $verifiedWintun -Destination (Join-Path $installDir 'wintun.dll') -Force }
     Set-LatchetSettings
+    Remove-LatchetUserInstall
     [IO.File]::WriteAllText($launcher, $launcherSource)
     $taskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $launcher
     $action = New-ScheduledTaskAction -Execute $powerShellExe -Argument $taskArguments
@@ -863,8 +961,10 @@ try {
         $status = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Status -ResultPath $resultPath
         if (-not $status.configured) {
             Write-LatchetParagraph "Installed $exe." 'Set LATCHET_JOIN and run the installer again to join.'
+            Write-LatchetPathNote
         } elseif ($status.connected) {
             Write-LatchetResult $status
+            Write-LatchetPathNote
             Write-LatchetParagraph 'The node starts at boot. To stop it:'
             Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
         } else {
