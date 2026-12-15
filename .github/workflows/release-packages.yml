@@ -458,6 +458,108 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  # The Go module is the latchet-go repository at a tag, and the Go checksum
+  # database keeps whatever a tag first served forever. So the exact tree that
+  # will be tagged is committed first, and a program is built against that
+  # commit's archive (what `go get` will download), before anything is pushed.
+  publish-go:
+    needs: [audit-crates, assemble-go-module]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
+    runs-on: ubuntu-latest
+    environment: release-go
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.23"
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: go-module
+          path: dist
+      - name: Load the key that pushes to and signs for latchet-go
+        env:
+          KEY: ${{ secrets.LATCHET_GO_KEY }}
+          GIT_NAME: ${{ secrets.LATCHET_GO_GIT_NAME }}
+          GIT_EMAIL: ${{ secrets.LATCHET_GO_GIT_EMAIL }}
+        run: |
+          set -euo pipefail
+          for name in KEY GIT_NAME GIT_EMAIL; do
+            [ -n "${!name}" ] || { echo "the release-go environment is missing a secret ($name)"; exit 1; }
+          done
+          install -d -m 0700 ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/latchet-go
+          chmod 0600 ~/.ssh/latchet-go
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+          git config --global user.name "$GIT_NAME"
+          git config --global user.email "$GIT_EMAIL"
+          git config --global gpg.format ssh
+          git config --global user.signingkey ~/.ssh/latchet-go
+          git config --global commit.gpgsign true
+          git config --global tag.gpgsign true
+          git config --global core.sshCommand "ssh -i ~/.ssh/latchet-go -o IdentitiesOnly=yes"
+      - name: Commit the module tree on top of latchet-go
+        run: |
+          set -euo pipefail
+          tar -xzf dist/latchet-go-module.tar.gz -C dist
+          git clone --quiet "ssh://git""@github.com/latchet-dev/latchet-go.git" repo
+          if git -C repo rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
+            echo "latchet-go already has $TAG; a published Go version is never moved"; exit 1
+          fi
+          git -C repo ls-files -z | (cd repo && xargs -0 rm -f)
+          tar -C dist/latchet-go --exclude=.git -cf - . | tar -C repo -xf -
+          git -C repo add -A
+          if git -C repo ls-files --others --ignored --exclude-standard | grep -q .; then
+            echo "files of the module are ignored by its .gitignore and would not be published:"
+            git -C repo ls-files --others --ignored --exclude-standard
+            exit 1
+          fi
+          git -C repo commit --quiet -m "Latchet ${TAG#v}"
+          git -C repo tag -s "$TAG" -m "Latchet for Go ${TAG#v}"
+      - name: Build a program against exactly what the tag holds
+        run: |
+          set -euo pipefail
+          mkdir -p check/module check/app
+          git -C repo archive "$TAG" | tar -x -C check/module
+          for platform in linux_amd64 linux_arm64 linux_riscv64 darwin_amd64 darwin_arm64; do
+            test -s "check/module/lib/$platform/liblatchet_ffi.a" || { echo "the tag holds no library for $platform"; exit 1; }
+          done
+          cd check/app
+          go mod init check >/dev/null 2>&1
+          printf 'package main\n\nimport (\n\t"fmt"\n\n\t_ "latchet.dev/latchet"\n)\n\nfunc main() { fmt.Println("linked") }\n' > main.go
+          go mod edit -require=latchet.dev/latchet@v0.0.0 -replace=latchet.dev/latchet=../module
+          go build -o app .
+          ./app
+      - name: Push the commit and the tag
+        run: |
+          set -euo pipefail
+          git -C repo push --quiet origin HEAD:main
+          git -C repo push --quiet origin "refs/tags/$TAG"
+      - name: Install it the way a user does
+        run: |
+          set -euo pipefail
+          mkdir -p user && cd user
+          go mod init user >/dev/null 2>&1
+          printf 'package main\n\nimport (\n\t"fmt"\n\n\t_ "latchet.dev/latchet"\n)\n\nfunc main() { fmt.Println("linked") }\n' > main.go
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if go get "latchet.dev/latchet@$TAG"; then break; fi
+            [ "$attempt" = 10 ] && exit 1
+            sleep 30
+          done
+          go build -o app . && ./app
+
+  # Last: fetch every published package back from where users get it.
+  verify-published:
+    needs: [publish-crates, publish-pypi, publish-npm, publish-images, publish-go]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')
+    uses: ./.github/workflows/verify-release.yml
+    with:
+      version: ${{ github.ref_name }}
+      check_sites: false
+
   # A manual publish uploads what the workflow built from the current commit, so
   # that commit has to be the one the release tag points at: a registry upload
   # cannot be taken back, and main moves on after the tag.
