@@ -519,44 +519,147 @@ function Invoke-LatchetTaskCommand {
 # left in place, its background node would keep a second node running and its
 # command could hide the new one on PATH. Only a regular latchet.exe in the
 # caller's LocalApplicationData\Latchet folder is removed; the state folder stays.
+# Never execute the user-writable binary from an administrator process.
+function Test-LatchetSafePath {
+    param([string]$Path)
+    if (-not $Path -or $Path -match '[\r\n]' -or $Path -match '^[\\/]{2}') { return $false }
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        if ($Path -notmatch '^[A-Za-z]:[\\/]') { return $false }
+    } else {
+        if (-not $Path.StartsWith('/')) { return $false }
+    }
+    try {
+        $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+        $rootPath = [IO.Path]::GetPathRoot($Path).TrimEnd('\', '/')
+        if (-not $full -or $full -ieq $rootPath) { return $false }
+    } catch {
+        return $false
+    }
+    return $true
+}
+
+function Test-LatchetNotReparsePoint {
+    param([string]$Path)
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        return -not [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    } catch {
+        return $false
+    }
+}
+
+function Test-LatchetPeFile {
+    param([string]$Path)
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        try {
+            if ($stream.Length -lt 64) { return $false }
+            $dos = New-Object byte[] 64
+            if ($stream.Read($dos, 0, 64) -ne 64) { return $false }
+            if ($dos[0] -ne 0x4D -or $dos[1] -ne 0x5A) { return $false }
+            $peOffset = [BitConverter]::ToInt32($dos, 60)
+            if ($peOffset -lt 64 -or ($peOffset + 4) -gt $stream.Length) { return $false }
+            [void]$stream.Seek($peOffset, [IO.SeekOrigin]::Begin)
+            $sig = New-Object byte[] 4
+            if ($stream.Read($sig, 0, 4) -ne 4) { return $false }
+            return ($sig[0] -eq 0x50 -and $sig[1] -eq 0x45 -and $sig[2] -eq 0 -and $sig[3] -eq 0)
+        } finally {
+            $stream.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Test-LatchetUserBinary {
+    param(
+        [string]$Path,
+        [string]$StateDir,
+        [string]$LogPath
+    )
+    if (-not (Test-LatchetPeFile $Path)) { return $false }
+    try {
+        if (Get-Command Get-AuthenticodeSignature -ErrorAction SilentlyContinue) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction SilentlyContinue
+            if ($sig -and $sig.Status -eq 'Valid' -and $sig.SignerCertificate -and
+                $sig.SignerCertificate.Subject -match '(^|, )(O|CN)=Latchet\b') {
+                return $true
+            }
+        }
+    } catch { }
+    try {
+        $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+        if ($vi -and (
+            ($vi.ProductName -and $vi.ProductName -match '\bLatchet\b') -or
+            ($vi.InternalName -and $vi.InternalName -ieq 'latchet') -or
+            ($vi.OriginalFilename -and $vi.OriginalFilename -ieq 'latchet.exe')
+        )) {
+            return $true
+        }
+    } catch { }
+    try {
+        $hasState = (Test-Path -LiteralPath $StateDir -PathType Container) -and
+            (Test-LatchetNotReparsePoint $StateDir) -and (
+                ((Test-Path -LiteralPath (Join-Path $StateDir 'state.json') -PathType Leaf) -and (Test-LatchetNotReparsePoint (Join-Path $StateDir 'state.json'))) -or
+                ((Test-Path -LiteralPath (Join-Path $StateDir 'node-config.json') -PathType Leaf) -and (Test-LatchetNotReparsePoint (Join-Path $StateDir 'node-config.json')))
+            )
+        $hasLog = (Test-Path -LiteralPath $LogPath -PathType Leaf) -and (Test-LatchetNotReparsePoint $LogPath)
+        return ($hasState -or $hasLog)
+    } catch {
+        return $false
+    }
+}
+
 function Remove-LatchetUserInstall {
     param(
         [string]$LocalAppData = $(if ($global:LatchetCallerLocalAppData) { $global:LatchetCallerLocalAppData } else { [Environment]::GetFolderPath('LocalApplicationData') }),
         [string]$SystemExe = $exe,
         [string]$SystemDir = $installDir
     )
-    if (-not $LocalAppData) { return }
-    $prevDir = Join-Path $LocalAppData 'Latchet'
-    if (-not (Test-Path -LiteralPath $prevDir -PathType Container)) { return }
-    $prevExe = Join-Path $prevDir 'latchet.exe'
-    $prevState = Join-Path $prevDir 'state'
-    if (-not (Test-Path -LiteralPath $prevExe)) { return }
-    if ([IO.Path]::GetFullPath($prevExe) -ieq [IO.Path]::GetFullPath($SystemExe)) { return }
-    $dirReparse = [bool]((Get-Item -LiteralPath $prevDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
-    $exeItem = Get-Item -LiteralPath $prevExe -Force
-    $exeReparse = [bool]($exeItem.Attributes -band [IO.FileAttributes]::ReparsePoint)
-    $binOurs = $false
-    if (-not $dirReparse -and -not $exeReparse -and -not $exeItem.PSIsContainer) {
-        $ErrorActionPreference = 'Continue'
-        $verOut = "$(& $prevExe --version 2>$null)"
-        $ErrorActionPreference = 'Stop'
-        if ($verOut -cmatch '\Alatchet [0-9]') { $binOurs = $true }
+    if (-not (Test-LatchetSafePath $LocalAppData)) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $LocalAppData -PathType Container)) { return }
+        if (-not (Test-LatchetNotReparsePoint $LocalAppData)) { return }
+        $prevDir = Join-Path $LocalAppData 'Latchet'
+        if (-not (Test-Path -LiteralPath $prevDir -PathType Container)) { return }
+        $prevExe = Join-Path $prevDir 'latchet.exe'
+        $prevState = Join-Path $prevDir 'state'
+        $prevLog = Join-Path $prevDir 'daemon.log'
+        if (-not (Test-Path -LiteralPath $prevExe)) { return }
+        if ([IO.Path]::GetFullPath($prevExe) -ieq [IO.Path]::GetFullPath($SystemExe)) { return }
+        $dirNotReparse = Test-LatchetNotReparsePoint $prevDir
+        $exeItem = Get-Item -LiteralPath $prevExe -Force -ErrorAction Stop
+        $exeRegular = (-not $exeItem.PSIsContainer) -and (-not [bool]($exeItem.Attributes -band [IO.FileAttributes]::ReparsePoint))
+        $binOurs = $false
+        if ($dirNotReparse -and $exeRegular) {
+            $binOurs = Test-LatchetUserBinary -Path $prevExe -StateDir $prevState -LogPath $prevLog
+        }
+    } catch {
+        Write-LatchetParagraph "Could not inspect $prevExe ($($_.Exception.Message)), so it was left alone. If typing latchet runs it instead of $SystemExe, remove it or put $SystemDir first on PATH."
+        return
     }
     if (-not $binOurs) {
         Write-LatchetParagraph "$prevExe was not installed by this script, so it was left alone. If typing latchet runs it instead of $SystemExe, remove it or put $SystemDir first on PATH."
         return
     }
-    $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object Path -EQ $prevExe)
-    if ($running) {
-        $ErrorActionPreference = 'Continue'
-        $downOutput = & $prevExe down --state-dir $prevState --json 2>&1 | Out-String
-        $downExit = $LASTEXITCODE
-        $ErrorActionPreference = 'Stop'
-        if ($downExit -ne 0) { [void](Stop-LatchetDaemonsOf $prevState) }
-        $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+    try {
+        $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $prevExe })
+        foreach ($proc in $running) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        if ($running) { $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue }
+    } catch { }
+    try { [void](Stop-LatchetDaemonsOf $prevState) } catch { }
+    try {
+        if (-not (Test-LatchetNotReparsePoint $LocalAppData) -or
+            -not (Test-LatchetNotReparsePoint $prevDir) -or
+            -not (Test-LatchetNotReparsePoint $prevExe)) {
+            Write-LatchetParagraph "$prevExe was not installed by this script, so it was left alone. If typing latchet runs it instead of $SystemExe, remove it or put $SystemDir first on PATH."
+            return
+        }
+        Remove-Item -LiteralPath $prevExe -Force -ErrorAction Stop
+    } catch {
+        Write-LatchetParagraph "Could not remove the earlier per-user copy at $prevExe ($($_.Exception.Message)). Stop it and remove it yourself, or put $SystemDir first on PATH."
+        return
     }
-    [void](Stop-LatchetDaemonsOf $prevState)
-    Remove-Item -LiteralPath $prevExe -Force
     if (Test-Path -LiteralPath $prevState -PathType Container) {
         Write-LatchetParagraph "Removed the earlier per-user install of Latchet ($prevExe), so this machine runs one node. Its settings are still in $prevState."
     } else {
