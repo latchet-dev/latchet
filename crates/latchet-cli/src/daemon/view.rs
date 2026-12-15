@@ -458,7 +458,7 @@ pub struct LocalProxyView {
     /// The DNS on the same address, when it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<LocalDnsView>,
-    /// Outcome of configuring the current user's system PAC URL.
+    /// Outcome of configuring the system PAC URL in user mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_proxy: Option<crate::sys::system_proxy::SystemProxyOutcome>,
 }

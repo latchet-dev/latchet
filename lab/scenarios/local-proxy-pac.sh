@@ -193,16 +193,18 @@ else
         && pass_step "gnome.restored" || fail_step "gnome.restored" "mode=$mode_after url=$url_after"
 fi
 
-# ------------------------------------------------------------------ crash recovery via --restore-system-proxy --state-dir
+# ------------------------------------------------------------------ crash recovery via --restore-system-proxy --state-dir (including cross-desktop)
 if ! start_node_a GNOME; then
     fail_step "crash.start" "pac-client did not start for crash recovery"
 else
     a sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1 || true"
-    a_user env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --state-dir "$STATE_A" local-proxy --restore-system-proxy >/dev/null
+    # Run restore with XDG_CURRENT_DESKTOP=KDE to prove restore uses saved.backend
+    # (GNOME) rather than the caller's current desktop environment variable.
+    a_user env XDG_CURRENT_DESKTOP=KDE "$LATCHET" --state-dir "$STATE_A" local-proxy --restore-system-proxy >/dev/null
     mode_crash="$(a gsettings get org.gnome.system.proxy mode)"
     url_crash="$(a gsettings get org.gnome.system.proxy autoconfig-url)"
     [ "$mode_crash" = "'none'" ] && [ "$url_crash" = "''" ] \
-        && pass_step "crash.restore-state-dir" || fail_step "crash.restore-state-dir" "mode=$mode_crash url=$url_crash"
+        && pass_step "crash.restore-state-dir-cross-desktop" || fail_step "crash.restore-state-dir-cross-desktop" "mode=$mode_crash url=$url_crash"
 fi
 
 # ------------------------------------------------------------------ GNOME conflict avoidance
@@ -243,6 +245,21 @@ else
         pass_step "kde.restored"
     else
         fail_step "kde.restored" "$kio_after"
+    fi
+
+    # KDE crash recovery with no desktop env vars at all (SSH/TTY) must still
+    # restore kioslaverc via the path recorded in saved.backend.
+    if ! start_node_a KDE XDG_CONFIG_HOME="$KDE_CFG"; then
+        fail_step "kde.headless-start" "pac-client did not start for headless KDE restore"
+    else
+        a sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1 || true"
+        a_user env -u XDG_CURRENT_DESKTOP -u KDE_FULL_SESSION -u XDG_CONFIG_HOME "$LATCHET" --state-dir "$STATE_A" local-proxy --restore-system-proxy >/dev/null
+        kio_headless="$(a cat "$KDE_CFG/kioslaverc")"
+        if grep -Fq 'ProxyType=0' <<<"$kio_headless" && ! grep -Fq 'Proxy Config Script=' <<<"$kio_headless" && grep -Fq 'Keep=yes' <<<"$kio_headless"; then
+            pass_step "kde.headless-restore"
+        else
+            fail_step "kde.headless-restore" "$kio_headless"
+        fi
     fi
 fi
 

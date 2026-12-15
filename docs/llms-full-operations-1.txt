@@ -55,13 +55,15 @@ the proxy serves contain only names and networks.
    `latchet local-proxy --env` and use its output as it is: in the current shell
    with `eval "$(latchet local-proxy --env)"`, or as a line in the shell's startup
    file once the user says yes. Do not retype the variables.
-3. **Nothing of the sort, and the user wants the browser to use it.** On macOS,
-   Windows, GNOME and KDE, turning `local-proxy` on already sets the current
-   user's automatic proxy URL to `endpoints.pac` (`system_proxy_is_latchet: true`).
-   On another desktop or a browser with its own setting (such as Firefox), set
-   either a manual HTTP proxy at `address` or the automatic proxy URL to
-   `endpoints.pac`, using the command on the docs page. Say first which command
-   you will run and wait for the user's yes.
+3. **Nothing of the sort, and the user wants the browser to use it.** In user
+   mode (non-root, non-ephemeral) on macOS, Windows, GNOME and KDE, turning
+   `local-proxy` on already sets the system automatic proxy URL to
+   `endpoints.pac` (`system_proxy_is_latchet: true`; per-user on Windows and
+   Linux GNOME/KDE, machine-wide on macOS). For system services, root runs,
+   `--ephemeral` nodes, another desktop, or a browser with its own setting
+   (such as Firefox), set either a manual HTTP proxy at `address` or the
+   automatic proxy URL to `endpoints.pac`, using the command on the docs page.
+   Say first which command you will run and wait for the user's yes.
 4. **A browser extension is in use** (SwitchyOmega or similar): tell the user to add
    a PAC profile with the `endpoints.pac` address. You cannot do this for them.
 5. **The machine must send public traffic through a company proxy.** Send only the
@@ -117,9 +119,11 @@ means this machine cannot reach it, with or without the proxy. Run `latchet doct
 
 ## Rules
 
-- Ask before changing any file or setting outside the project (Latchet itself
-  only sets the current user's automatic proxy URL when no other proxy is active
-  and restores it on shutdown). Say what you will change first.
+- Ask before changing any file or setting outside the project (in user mode,
+  Latchet itself sets the system automatic proxy URL when no other proxy is
+  active — per-user on Windows and Linux GNOME/KDE, machine-wide on macOS — and
+  restores it on shutdown; system services, root runs, and `--ephemeral` nodes
+  do not change system proxy settings). Say what you will change first.
 - Do not make the local proxy listen on anything but a loopback address, and do
   not publish its port: it asks for no password.
 - Leave everything you did not add exactly as it was, and tell the user how to
@@ -1358,8 +1362,8 @@ machine, which any local program could do without the proxy. Through the network
 reaches nothing the node could not reach with `--tun`, and a policy that allows less
 on this node allows less through the proxy. A web page gains nothing from it: the
 browser sends only private DNS names and routed addresses through the proxy (and
-only when the local proxy is enabled and either Latchet configured the current
-user's automatic proxy URL or the user set the proxy), and public requests go
+only when the local proxy is enabled and either Latchet configured the system
+automatic proxy URL in user mode or the user set the proxy), and public requests go
 direct. A plain request to the port is answered only for the documents it serves.
 Those carry names and networks only, and answer only when the `Host` header names
 the listener, so a name that an attacker points at the loopback address cannot
@@ -1515,7 +1519,7 @@ from the declaration at every start instead; see
 
 A node gives the programs on its machine access to the network in one of three ways:
 
-- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. Latchet sets the current user's automatic proxy URL (PAC) when no other proxy is in use, so browsers open private DNS names directly while all other traffic goes out directly; command line tools like `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](operator/local-proxy.md).
+- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. In user mode (non-root, non-ephemeral), Latchet sets the system automatic proxy URL (PAC) when no other proxy is in use (per-user on Windows and Linux GNOME/KDE; machine-wide on macOS), so browsers open private DNS names directly while all other traffic goes out directly; system services, root runs, and `--ephemeral` nodes leave system proxy settings unchanged and print the PAC URL instead. Command line tools like `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](operator/local-proxy.md).
 - **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
 - **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](operator/node-networking.md#tun-dns-integration).
 
@@ -1670,11 +1674,11 @@ fi
 User install (`--user`):
 
 ```sh
-"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now latchet.service 2>/dev/null || true
 fi
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
 rm -rf "$HOME/.config/systemd/user/latchet.service"
 rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 ```
@@ -1693,8 +1697,9 @@ sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
 User install (`--user`):
 
 ```sh
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
 rm -rf "$HOME/Library/LaunchAgents/com.latchet.agent.plist"
 rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 ```
@@ -1728,13 +1733,16 @@ Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorActio
 User install (`-User`):
 
 ```powershell
-if (Test-Path "$env:LOCALAPPDATA\Latchet\latchet.exe") {
-    & "$env:LOCALAPPDATA\Latchet\latchet.exe" local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
-    & "$env:LOCALAPPDATA\Latchet\latchet.exe" logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+$exe = "$env:LOCALAPPDATA\Latchet\latchet.exe"
+if (Test-Path $exe) {
+    & $exe logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
 }
 Get-Process -Name latchet -ErrorAction SilentlyContinue |
-    Where-Object Path -EQ "$env:LOCALAPPDATA\Latchet\latchet.exe" |
+    Where-Object Path -EQ $exe |
     Stop-Process -Force -ErrorAction SilentlyContinue
+if (Test-Path $exe) {
+    & $exe local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+}
 Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
 ```
 
@@ -2012,91 +2020,3 @@ Each line is one JSON object written with mode `0600`:
 Only summaries with `last_ts >= since` are written (`since` defaults to `0`).
 Events are self-reported by nodes for observation and policy drafting, not
 authoritative audit records.
-
-
-<!-- source: https://docs.latchet.dev/operator/relay.md -->
-
-# Operating a relay
-
-## Running a relay behind cloud NAT
-
-When a cloud provider maps a public IPv4 address to a private address on the VM,
-bind to the private address and advertise the public address or a hostname with
-an IPv4 DNS record pointing to it. Allow inbound TCP 7300 for the control
-channel and UDP and TCP 7301 for the relay in the cloud firewall.
-
-For an embedded relay:
-
-```sh
-latchet-server --data /var/lib/latchet init \
-  --listen 10.0.0.10:7300 --advertise relay.example.net \
-  --relay 10.0.0.10:7301 --relay-advertise relay.example.net:7301
-latchet-server --data /var/lib/latchet run
-```
-
-For an existing embedded relay, set `--relay-advertise` to the public relay
-address in the server's service definition and restart the server.
-
-For a standalone relay, start it with the control server's public key:
-
-```sh
-latchet-relay run --server-key "$SERVER_PUBLIC_KEY" \
-  --listen 10.0.0.10:7301 --advertise relay.example.net:7301
-```
-
-In Docker, run `latchet-relay` with `network_mode: host` (not bridge port
-mapping) and mount a persistent volume for `relay.key`.
-
-Register the key and addresses from the `relay-key`, `relay-udp`, and
-`relay-tcp` startup lines on the control server:
-
-```sh
-latchet-server --data /var/lib/latchet admin relay add cloud "$RELAY_PUBLIC_KEY" \
-  --udp relay.example.net:7301 --tcp relay.example.net:7301
-```
-
-## Replacing or moving a relay
-
-Do not copy `relay.key` from an old machine to a new one. Keep each relay host
-bound to a key generated locally and rotate through the control plane:
-
-1. Start the new relay on the destination host so it creates a fresh key and
-   prints its `relay-key` and advertised endpoints.
-2. Register the new relay on the control server under a distinct ID:
-
-   ```sh
-   latchet-server --data /var/lib/latchet admin relay add cloud-2 "$NEW_RELAY_KEY" \
-     --udp relay2.example.net:7301 --tcp relay2.example.net:7301
-   ```
-
-3. Wait for connected nodes to receive the updated network map and switch
-   traffic onto the new relay.
-4. Decommission the old relay and remove its entry from the control server:
-
-   ```sh
-   latchet-server --data /var/lib/latchet admin relay remove cloud
-   ```
-
-Use `--replace` when updating addresses on an existing relay host whose key did
-not change.
-
-## Trusted server keys and pools
-
-* Pass up to four `--server-key <64-hex>` flags on a standalone relay (for
-  example during control-server key rotation).
-* An embedded relay follows the control server's key rotation automatically.
-* Pass `--pool NAME` (1 to 32 characters from `a-z`, `0-9`, `-`) to restrict a
-  standalone relay to tickets issued for that pool.
-
-## Local statistics socket
-
-Pass `--stats-socket PATH` to expose a local read-only Unix domain socket
-(mode `0600`). Connecting to the socket returns one compact JSON line containing
-aggregate counters per `network` (22-char network ID), neighbor `links`
-(`rtt_p50_us`, `rtt_p95_us`, `jitter_us`, probe and byte counts), `demand`, and
-optional `multihop` counters — never node IDs, addresses, tickets, or payload
-bytes:
-
-```json
-{"version":1,"relay":"0404040404040404040404040404040404040404040404040404040404040404","timestamp_unix":1760000000,"networks":[{"network":"EREREREREREREREREREREQ","rx_bytes":2400,"tx_bytes":2400,"rx_packets":2,"tx_packets":2}],"links":[{"peer":"0505050505050505050505050505050505050505050505050505050505050505","rtt_p50_us":12000,"rtt_p95_us":15000,"jitter_us":500,"probes_sent":60,"probes_lost":1,"bytes":65536,"packets":64}],"demand":[{"peer":"0505050505050505050505050505050505050505050505050505050505050505","service_class":"interactive","bytes":4096}]}
-```

@@ -112,7 +112,7 @@ from the declaration at every start instead; see
 
 A node gives the programs on its machine access to the network in one of three ways:
 
-- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. Latchet sets the current user's automatic proxy URL (PAC) when no other proxy is in use, so browsers open private DNS names directly while all other traffic goes out directly; command line tools like `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](local-proxy.md).
+- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. In user mode (non-root, non-ephemeral), Latchet sets the system automatic proxy URL (PAC) when no other proxy is in use (per-user on Windows and Linux GNOME/KDE; machine-wide on macOS), so browsers open private DNS names directly while all other traffic goes out directly; system services, root runs, and `--ephemeral` nodes leave system proxy settings unchanged and print the PAC URL instead. Command line tools like `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](local-proxy.md).
 - **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
 - **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](node-networking.md#tun-dns-integration).
 
@@ -267,11 +267,11 @@ fi
 User install (`--user`):
 
 ```sh
-"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now latchet.service 2>/dev/null || true
 fi
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
 rm -rf "$HOME/.config/systemd/user/latchet.service"
 rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 ```
@@ -290,8 +290,9 @@ sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
 User install (`--user`):
 
 ```sh
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
 rm -rf "$HOME/Library/LaunchAgents/com.latchet.agent.plist"
 rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 ```
@@ -325,13 +326,16 @@ Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorActio
 User install (`-User`):
 
 ```powershell
-if (Test-Path "$env:LOCALAPPDATA\Latchet\latchet.exe") {
-    & "$env:LOCALAPPDATA\Latchet\latchet.exe" local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
-    & "$env:LOCALAPPDATA\Latchet\latchet.exe" logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+$exe = "$env:LOCALAPPDATA\Latchet\latchet.exe"
+if (Test-Path $exe) {
+    & $exe logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
 }
 Get-Process -Name latchet -ErrorAction SilentlyContinue |
-    Where-Object Path -EQ "$env:LOCALAPPDATA\Latchet\latchet.exe" |
+    Where-Object Path -EQ $exe |
     Stop-Process -Force -ErrorAction SilentlyContinue
+if (Test-Path $exe) {
+    & $exe local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+}
 Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
 ```
 

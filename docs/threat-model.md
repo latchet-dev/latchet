@@ -486,8 +486,8 @@ machine, which any local program could do without the proxy. Through the network
 reaches nothing the node could not reach with `--tun`, and a policy that allows less
 on this node allows less through the proxy. A web page gains nothing from it: the
 browser sends only private DNS names and routed addresses through the proxy (and
-only when the local proxy is enabled and either Latchet configured the current
-user's automatic proxy URL or the user set the proxy), and public requests go
+only when the local proxy is enabled and either Latchet configured the system
+automatic proxy URL in user mode or the user set the proxy), and public requests go
 direct. A plain request to the port is answered only for the documents it serves.
 Those carry names and networks only, and answer only when the `Host` header names
 the listener, so a name that an attacker points at the loopback address cannot

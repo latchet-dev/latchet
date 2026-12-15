@@ -4,8 +4,85 @@
 //! belongs to whoever started it, so a bare tool name must never be resolved
 //! through `PATH` or the current directory first.
 
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Output of a bounded external system tool invocation.
+#[derive(Debug)]
+pub struct CommandResult {
+    pub success: bool,
+    pub status_text: String,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Runs a system tool with a hard timeout while concurrently draining stdout
+/// and stderr pipes so large output cannot deadlock.
+pub fn run_command_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<CommandResult, String> {
+    let mut child = command(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("{program}: timed out waiting for response"));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!("{program}: {error}"));
+            }
+        }
+    };
+
+    // Return immediately on timeout or wait failure without joining the pipe
+    // reader threads, so a grandchild holding stdout/stderr open cannot extend
+    // the timeout.
+    let status = status?;
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(CommandResult {
+        success: status.success(),
+        status_text: status.to_string(),
+        stdout,
+        stderr,
+    })
+}
 
 /// Directories only an administrator can write to, searched in order. After
 /// the usual four: where NixOS keeps its system tools and setuid wrappers,

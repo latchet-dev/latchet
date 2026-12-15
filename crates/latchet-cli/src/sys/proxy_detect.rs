@@ -4,8 +4,8 @@
 //! whether the operating system's proxy setting is in use and where it points,
 //! whether the default route leaves through another program's tunnel, and which
 //! proxy applications have a configuration on this machine. Everything here
-//! only reads; changing the current user's automatic proxy setting lives in
-//! `system_proxy`. The readers run the system's own tools (`scutil`,
+//! only reads; changing the system automatic proxy setting in user mode lives
+//! in `system_proxy`. The readers run the system's own tools (`scutil`,
 //! `gsettings`, `reg`, `ip`, `route`) or read KDE's `kioslaverc` and parse
 //! their text; a tool or file that is not there means "not detected", never an
 //! error.
@@ -408,15 +408,21 @@ pub fn parse_route_interface(text: &str) -> Option<String> {
     None
 }
 
-fn output(program: &str, args: &[&str]) -> Option<String> {
-    let result = crate::sys::tool::command(program)
-        .args(args)
-        .output()
-        .ok()?;
+const DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn output_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let result = crate::sys::tool::run_command_timeout(program, args, timeout).ok()?;
     result
-        .status
-        .success()
+        .success
         .then(|| String::from_utf8_lossy(&result.stdout).into_owned())
+}
+
+fn output(program: &str, args: &[&str]) -> Option<String> {
+    output_with_timeout(program, args, DETECT_TIMEOUT)
 }
 
 #[cfg(target_os = "macos")]
@@ -693,5 +699,14 @@ mod tests {
         assert!(parsed.set);
         assert_eq!(parsed.source, "macos");
         assert_eq!(parsed.settings, ["wpad"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_with_timeout_returns_none_when_helper_hangs() {
+        let started = std::time::Instant::now();
+        let res = output_with_timeout("sleep", &["4"], std::time::Duration::from_millis(150));
+        assert_eq!(res, None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

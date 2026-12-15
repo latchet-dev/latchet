@@ -1,4 +1,4 @@
-<!-- source-sha256: 44c7a74d8ffbb77be874ebd400f60cf4c98a9dcdc8e47a13d6461e4484c498d1 -->
+<!-- source-sha256: 1eef562efda0fa5d9a2ed96a3849c8abedf04ad09c6909d51f24dfb6846e507e -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -63,7 +63,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 节点可以用三种方式让本机程序访问网络：
 
-- **HTTP 代理**（`--local-proxy`）：不需要 root，不改系统 DNS。没有其他代理时会自动设置当前用户的系统自动代理（PAC），浏览器直接打开私有域名，其余流量照常直连；`curl`、`git` 等命令行工具可选用 `latchet local-proxy --env`。见[在浏览器、curl 和 git 里使用私有域名](local-proxy.md)。
+- **HTTP 代理**（`--local-proxy`）：不需要 root，不改系统 DNS。在用户模式（非 root、非临时节点）且没有其他代理时，会自动设置系统自动代理 URL（PAC；Windows 与 Linux GNOME/KDE 仅影响当前用户，macOS 对整机所有本地用户生效），浏览器直接打开私有域名，其余流量照常直连；系统服务、root 运行和 `--ephemeral` 节点不改系统代理设置，只输出手动 PAC 地址。`curl`、`git` 等命令行工具可选用 `latchet local-proxy --env`。见[在浏览器、curl 和 git 里使用私有域名](local-proxy.md)。
 - **端口转发**：不需要 root，不改系统设置。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。
 - **TUN**（`--tun`）：需要 root，Windows 上需要管理员权限。节点会添加网卡、路由和 DNS 设置，所有程序都能直接用节点名访问其他节点，包括 `ping` 和 `ssh`，不读代理设置的程序也一样。支持 Linux、macOS 和 Windows。见 [TUN DNS 集成](node-networking.md#tun-dns-integration)。
 
@@ -175,11 +175,11 @@ fi
 用户安装（`--user`）：
 
 ```sh
-"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now latchet.service 2>/dev/null || true
 fi
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
 rm -rf "$HOME/.config/systemd/user/latchet.service"
 rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 ```
@@ -198,8 +198,9 @@ sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
 用户安装（`--user`）：
 
 ```sh
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true
+"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
+"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
 rm -rf "$HOME/Library/LaunchAgents/com.latchet.agent.plist"
 rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 ```
@@ -233,13 +234,16 @@ Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorActio
 用户安装（`-User`）：
 
 ```powershell
-if (Test-Path "$env:LOCALAPPDATA\Latchet\latchet.exe") {
-    & "$env:LOCALAPPDATA\Latchet\latchet.exe" local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
-    & "$env:LOCALAPPDATA\Latchet\latchet.exe" logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+$exe = "$env:LOCALAPPDATA\Latchet\latchet.exe"
+if (Test-Path $exe) {
+    & $exe logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
 }
 Get-Process -Name latchet -ErrorAction SilentlyContinue |
-    Where-Object Path -EQ "$env:LOCALAPPDATA\Latchet\latchet.exe" |
+    Where-Object Path -EQ $exe |
     Stop-Process -Force -ErrorAction SilentlyContinue
+if (Test-Path $exe) {
+    & $exe local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
+}
 Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
 ```
 

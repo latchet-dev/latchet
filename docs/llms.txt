@@ -93,7 +93,7 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-onboarding.txt](llms-full-onboarding.txt): Add Latchet to a project: AGENT.md to quickstart.md
 - [llms-full-sdk-cli.txt](llms-full-sdk-cli.txt): SDK, CLI and C library reference: reference/api-rust.md to c-abi.md
 - [llms-full-recipes.txt](llms-full-recipes.txt): Recipes: reference/recipe-fastapi.md to reference/recipe-sub-agents.md
-- [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to operator/relay.md
-- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/local-proxy.md to troubleshooting.md
+- [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to operator/server.md
+- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/relay.md to troubleshooting.md
 - [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/path.md
 - [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/relay.md to spec/errors.md
