@@ -100,12 +100,12 @@
     },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 3640000,
-      "latchet-linux-arm64.tar.gz": 3330000,
-      "latchet-linux-riscv64.tar.gz": 3420000,
+      "latchet-linux-arm64.tar.gz": 3400000,
+      "latchet-linux-riscv64.tar.gz": 3490000,
       "latchet-linux-amd64-musl.tar.gz": 3710000,
-      "latchet-linux-arm64-musl.tar.gz": 3360000,
-      "latchet-darwin-amd64.tar.gz": 3390000,
-      "latchet-darwin-arm64.tar.gz": 3090000,
+      "latchet-linux-arm64-musl.tar.gz": 3430000,
+      "latchet-darwin-amd64.tar.gz": 3450000,
+      "latchet-darwin-arm64.tar.gz": 3140000,
       "latchet-windows-amd64.zip": 3360000,
       "latchet-windows-arm64.zip": 3160000,
       "latchet-skill.tar.gz": 100000
