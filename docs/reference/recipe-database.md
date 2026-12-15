@@ -57,6 +57,9 @@ plus a deny test for a port the database does not serve.
  "endpoints":[]}
 ```
 
+Submit the draft as a proposal under **Access** in the panel
+(`https://app.latchet.dev`) or through the API so a person can approve it.
+
 ## What goes wrong
 
 | Symptom | Cause | Fix |
@@ -64,4 +67,4 @@ plus a deny test for a port the database does not serve.
 | `policy_denied` | no rule for app → db on the port | ask for a rule; do not retry with another port |
 | `port_not_published` | the database node has not published the port | the database node must publish it; do not move the database |
 | connection refused on loopback | the forward handle was dropped, or the daemon stopped | keep the handle, or start the daemon before the client |
-| the client resolves the database name itself | only Latchet resolves network names | point the client at `127.0.0.1:<forward port>` |
+| the client tries to resolve the database name directly | a forwarded port does not configure DNS for the client | point the client at `127.0.0.1:<forward port>` (or use `--local-proxy` or `--tun --dns` for private DNS names) |

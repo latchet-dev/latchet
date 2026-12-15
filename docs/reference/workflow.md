@@ -27,17 +27,7 @@ The [guardrails](guardrails.md) apply to every step.
 
    For a daemon on a machine the human is sitting at, `latchet login` prints a
    link and a code to confirm in the browser. The SDK still reads
-   `LATCHET_JOIN`.
-
-   On a self-hosted server use this wording instead:
-
-   > I need a Latchet join key for this project. On the machine that
-   > administers the network, run `latchet-server admin key create --tags <tags>`
-   > and put the join key it prints in my environment as `LATCHET_JOIN` (or tell me
-   > where to read it). Do not paste it into the project.
-
-   The join key printed by `latchet-server init` also works for a first test on
-   one machine.
+   `LATCHET_JOIN`. For self-hosted servers, see [Self-hosted](#self-hosted).
 3. Read the project's own entry point and dependency files before editing.
 4. Establish what was asked for. "Add Latchet to this project" means: join,
    publish what the project serves, dial what it uses, draft a policy. Routing, a
@@ -120,17 +110,11 @@ the project root. Minimum for an acceptable draft:
 
 ### Check the draft
 
-You cannot check a draft against the network yourself.
-
-On the hosted service, the human reviews the draft in the panel when you
-submit it as a proposal (see section 5). The review shows the added and removed
-reachability and whether the change widens access.
-
-On a self-hosted server, ask the human to run
-`latchet-server admin policy check latchet-policy.json` on the administration
-machine. It prints one line per test with the number of registered node pairs it
-checked, the reachability changes and the `widening` flag. A test that matched no
-node passed without checking anything: fix its selectors or say so in the report.
+You cannot check a draft against the live network yourself. On the hosted
+service, submitting the draft as a proposal (see section 5) validates it against
+the current policy and shows the human the added and removed reachability and
+whether the change widens access. For self-hosted servers, see
+[Self-hosted](#self-hosted).
 
 ### Routes, only when the task needs them
 
@@ -160,42 +144,25 @@ Read [Recipe: mint an identity for a sub-agent](recipe-delegation.md) and
 
 You do not apply policy. A person approves it.
 
-### Hosted service
-
 Submit the draft as a proposal with an API token that has the `propose` scope.
-The human creates the token under **API tokens** in the panel. A token cannot
-approve a proposal.
+The human creates the token under **API tokens** in the panel
+(`https://app.latchet.dev`). A token cannot approve a proposal.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
   https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/proposals \
-  -d '{"kind":"policy","title":"<title>","document":<contents of latchet-policy.json>}'
+  -d '{"document":<contents of latchet-policy.json>,"note":"<summary>"}'
 ```
 
-Tell the human to open the network in the panel, review the proposal and select
-**Approve and apply**. Approval creates the new policy version; rejection leaves
-the current one in place.
-
-### Self-hosted server
-
-Give the operator these commands for the administration machine:
-
-```sh
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-```
-
-The operator reviews the added and removed reachability, routes, ingress and
-`widening`, then applies that exact proposal:
-
-```sh
-latchet-server admin policy apply "$PROPOSAL_ID" --yes-i-reviewed "$PROPOSAL_ID"
-```
+Tell the human to open the network's **Access** tab in the panel, review the
+proposal and select **Approve and apply**. Approval creates the new policy
+version; rejection leaves the current one in place.
 
 Any widening change, any route and any public ingress needs the human's explicit
 approval; wait for it. If they approve a different draft, rewrite the file rather
-than working around their decision.
+than working around their decision. For self-hosted servers, see
+[Self-hosted](#self-hosted).
 
 ## 6. Verify
 
@@ -234,8 +201,9 @@ Give the human:
 - Missing join key: ask the human (see Before you start).
 - An access is denied and the draft cannot fix it: run
   `latchet doctor --json --connect NODE:PORT`, report the failing check, and give
-  the human the access you need in words and as a test case. On a self-hosted server the operator can run
-  `latchet-server admin policy explain SRC DST tcp:PORT`. Do not widen anything.
+  the human the access you need in words and as a test case. In the hosted panel,
+  the human can inspect recent denied connections under the network's
+  **Activity** tab and active rules under **Access**. Do not widen anything.
 - A routed target is denied: `latchet routes --json` shows no route that covers
   it, the source is outside the route's `src`, or the connector has its router
   role off (`latchet routes` says "router not enabled on the node"). Report which
@@ -246,3 +214,26 @@ Give the human:
   the token.
 - The relay or control plane is unreachable: run `latchet doctor --json` and
   report the failing check and its `hint`.
+
+## Self-hosted
+
+On a self-hosted `latchet-server`, run these commands on the administration
+machine (see [Operate a Latchet server](../operator/server.md)):
+
+- **Join key**: ask the operator to run
+  `latchet-server admin key create --tags <tags>` and pass the key in
+  `LATCHET_JOIN` (the join key printed by `latchet-server init` also works for a
+  first test on one machine).
+- **Check, propose and apply policy**:
+
+  ```sh
+  latchet-server admin policy check latchet-policy.json
+  latchet-server admin policy propose latchet-policy.json
+  latchet-server admin policy apply "$PROPOSAL_ID" --yes-i-reviewed "$PROPOSAL_ID"
+  ```
+
+  `policy check` prints one line per test with the number of registered node
+  pairs it checked, the reachability changes and the `widening` flag; a test
+  that matched no node passed without checking anything.
+- **Explain a denial**: the operator can run
+  `latchet-server admin policy explain SRC DST tcp:PORT`.

@@ -12,8 +12,13 @@ reachable only through the network.
 
 ## 1. Install the SDK
 
-Install the Python SDK per [Installing an SDK](reference/install-sdk.md). The join key is
-**not** part of the project: the SDK reads `LATCHET_JOIN` from the environment.
+```sh
+pip install latchet
+```
+
+Python 3.9 or newer is required; see [Installing an SDK](reference/install-sdk.md) for
+offline archives or building from source. The join key is **not** part of the
+project: the SDK reads `LATCHET_JOIN` from the environment.
 
 ## 2. Start the node with the application
 
@@ -68,7 +73,8 @@ production so the reloader does not create a second node.
 
 ## 3. Run it
 
-Inject `LATCHET_JOIN` into the service process, then start it from the
+Create a join key under **Join keys** in the panel (`https://app.latchet.dev`),
+inject it into the service process as `LATCHET_JOIN`, and start uvicorn from the
 project root:
 
 ```sh
@@ -79,7 +85,8 @@ Run one worker per node. For several workers, give each its own node name.
 
 ## 4. Prove it without a browser
 
-From a peer node that the policy allows to reach `api:8000`:
+From a peer node that policy (approved under **Access** in the panel) allows to
+reach `api:8000`:
 
 ```sh
 latchet doctor --json --connect api:8000     # real dial through the network
@@ -111,10 +118,14 @@ inside the network.
 
 ## 1. Install the SDK
 
-Install the Node.js SDK per [Installing an SDK](reference/install-sdk.md).
+```sh
+npm install latchet
+```
 
-Add it to `dependencies` in `package.json`. The join key stays in the
-environment (`LATCHET_JOIN`); it is not part of the repository.
+Node.js 22 or newer is required; see [Installing an SDK](reference/install-sdk.md) for
+offline archives or building from source. The join key stays in the environment
+(`LATCHET_JOIN`); it is not part of the repository. Add `latchet-state/` to
+`.gitignore` so the node key is never committed.
 
 ## 2. Start the node next to the server
 
@@ -160,7 +171,8 @@ open; for any other request it throws, and `caller()` returns `null`.
 
 ## 3. Run it
 
-Inject `LATCHET_JOIN` into the service process, then start it:
+Create a join key under **Join keys** in the panel (`https://app.latchet.dev`)
+and inject it into the service process as `LATCHET_JOIN`, then start the server:
 
 ```sh
 node server.js
@@ -170,6 +182,9 @@ Do not start the process twice (a cluster worker, a watcher, `nodemon`): each
 process would join as a separate node. One process, one node.
 
 ## 4. Prove it
+
+Approve a policy rule under **Access** in the panel allowing the calling peer to
+reach `api` on `tcp:8000`, then test from that peer:
 
 ```sh
 latchet doctor --json --connect api:8000
@@ -197,15 +212,13 @@ A Go process joins by importing `latchet.dev/latchet` and receives standard `net
 
 ## 1. Install the Go SDK
 
-Install the Go package and native library from [SDK installation](reference/install-sdk.md) and point `go.mod` at the unpacked SDK path (or your vendored `third_party/latchet-go` directory):
+Add the published Go module (`v0.2.1` or newer; `v0.2.0` is retracted):
 
-```text
-require latchet.dev/latchet v0.0.0
-
-replace latchet.dev/latchet => /path/to/latchet-go
+```sh
+go get latchet.dev/latchet@v0.2.1
 ```
 
-Keep `CGO_ENABLED=1` with a C toolchain installed when building.
+The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`), so `go build` needs only `CGO_ENABLED=1` and a C compiler. No Rust toolchain is required. See [Installing an SDK](reference/install-sdk.md) for offline archives or building from source.
 
 ## 2. Join and serve
 
@@ -216,7 +229,6 @@ import (
 	"context"
 	"log"
 	"net/http"
-	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -258,9 +270,7 @@ func main() {
 }
 ```
 
-The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Keep
-it in the environment or a secret store; never in `main.go`, a test fixture or a
-committed `.env`.
+The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Create the key under **Join keys** in the panel (`https://app.latchet.dev`), and keep it in the environment or a secret store; never put it in `main.go`, a test fixture or a committed `.env`.
 
 `node.Listen` publishes the port over the same number the HTTP server would use,
 so peers address `api:8000`. The process opens no host port. If the application must keep a normal listener as well (a
@@ -291,11 +301,7 @@ opens `127.0.0.1:15432` and the client connects to `127.0.0.1`.
 
 ## 4. Build the image
 
-Build the service with cgo enabled in a stage that contains a C toolchain and
-the SDK archive for the target OS and architecture. Copy the linked service
-binary into the runtime image. Pass `LATCHET_JOIN` at startup, never at build
-time, and mount the state directory if the node must keep its identity across
-restarts.
+Build the service with `CGO_ENABLED=1` in a stage that has Go and a C compiler (`gcc` or `clang`). The Go module includes the prebuilt static libraries for Linux and macOS, so `go build` links them directly. Copy the compiled service binary into the runtime image. Pass `LATCHET_JOIN` at runtime, and mount the state directory if the node must keep its identity across restarts.
 
 ## 5. Draft the policy
 
@@ -310,7 +316,7 @@ deny test:
  "endpoints": []}
 ```
 
-Hand the operator the draft and the [review steps](reference/workflow.md#5-hand-the-draft-to-the-human).
+Submit the draft as a proposal under **Access** in the panel (`https://app.latchet.dev`) or through the API, and follow the [review steps](reference/workflow.md#5-hand-the-draft-to-the-human).
 
 ## 6. Verify
 
@@ -326,7 +332,7 @@ no join key or node state.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `undefined: C.latchet_...` or a missing archive | SDK archive missing or wrong `replace` path | follow [Installing an SDK](reference/install-sdk.md) and verify the `replace` path in `go.mod` |
+| `undefined: C.latchet_...` or a missing archive | unsupported platform (Windows) or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.1` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](reference/install-sdk.md) |
 | a link error after an SDK update | the Go build cache kept the old archive | run `go clean -cache` and rebuild |
 | the build fails with `CGO_ENABLED=0` | the module needs cgo and a C toolchain | keep `CGO_ENABLED=1` and install gcc in the build stage |
 | the process exits right after joining | the only work was the node; nothing kept the process alive | `http.Serve` or another blocking call keeps it running |
@@ -355,6 +361,11 @@ Keep the MCP server bound to `127.0.0.1`. It is the network, not a public
 endpoint, that makes it reachable.
 
 ## 2. Add the node
+
+Install the SDK (`pip install latchet` for Python or `npm install latchet` for
+Node.js; see [Installing an SDK](reference/install-sdk.md)). Create a join key under
+**Join keys** in the panel (`https://app.latchet.dev`), pass it as
+`LATCHET_JOIN`, and add `latchet-state/` to `.gitignore`.
 
 Python, with the official `mcp` package:
 
@@ -393,7 +404,9 @@ tool wrapper).
 
 ## 4. Prove it from a client node
 
-On the client node (see [Recipe: reach an in-network MCP server from an MCP client](reference/recipe-mcp-client.md)):
+Approve a policy rule under **Access** in the panel allowing the client node to
+reach `db-tools` on `tcp:8080`. Then on the client node (see
+[Recipe: reach an in-network MCP server from an MCP client](reference/recipe-mcp-client.md)):
 
 ```sh
 latchet forward add 18080 db-tools:8080
@@ -491,16 +504,20 @@ server has no network transport to carry.
 
 ## When the MCP server is off-network
 
-If the server runs in a customer network behind a connector, the node routes the
-connection and the forward target is the server's host name:
+If the server runs in a customer network behind a connector node, use a routed
+forward with the CLI daemon so the MCP host still connects to
+`http://127.0.0.1:18080/mcp`:
 
-```python
-forward = await node.forward(18080, "tools.corp.internal", 8080)
+```sh
+latchet forward add 18080 --via connector1 tools.corp.internal:8080
 ```
 
-The route has to exist (the human approved it), and the MCP server's host must
-resolve on the router. Nothing changes in the host configuration: it still sees
-`http://127.0.0.1:18080/mcp`.
+For an MCP client that supports a proxy in Python, use `await node.socks5_proxy()`
+and point the client at `http://tools.corp.internal:8080/mcp` (the SDK's
+`node.forward()` resolves network members only, whereas the loopback proxy
+matches routes automatically). The route must be approved under **Access** in
+the panel (`https://app.latchet.dev`), and the host name must resolve on the
+connector.
 
 ## Guardrails
 
@@ -566,6 +583,9 @@ and off-network routed targets, see
 
 ## Use the loopback proxy (works for clients that take a proxy URL)
 
+Use `node.socks5_proxy()` for plain `http://` targets and `node.proxy()` (HTTP
+CONNECT) for `https://` targets:
+
 ```python
 import asyncio
 import httpx
@@ -573,7 +593,6 @@ import latchet
 
 async def main() -> None:
     node = await latchet.up(name="app", state_dir="./latchet-state")
-    proxy = await node.proxy()                      # HTTP CONNECT URL with a token
     socks = await node.socks5_proxy()               # SOCKS5 URL for plain http://
 
     # Plain HTTP endpoint inside a private network: the SOCKS5 proxy.
@@ -619,6 +638,9 @@ draft with a deny test for a port the endpoint does not serve:
           {"src":"node:app","dst":"node:llm","port":"tcp:22","expect":"deny"}],
  "endpoints":[]}
 ```
+
+Submit the draft as a proposal under **Access** in the panel
+(`https://app.latchet.dev`) or through the API so a person can approve it.
 
 ## What goes wrong
 
@@ -787,7 +809,9 @@ Add one rule for the caller and the endpoint port, and a deny test:
  "endpoints": []}
 ```
 
-For an off-network endpoint, the access is a route instead of a rule; see
+Submit the draft as a proposal under **Access** in the panel
+(`https://app.latchet.dev`) or through the API so a person can approve it. For
+an off-network endpoint, the access is a route instead of a rule; see
 [Recipe: deploy a router node](reference/recipe-router.md).
 
 ## What goes wrong
@@ -863,6 +887,9 @@ plus a deny test for a port the database does not serve.
  "endpoints":[]}
 ```
 
+Submit the draft as a proposal under **Access** in the panel
+(`https://app.latchet.dev`) or through the API so a person can approve it.
+
 ## What goes wrong
 
 | Symptom | Cause | Fix |
@@ -870,7 +897,7 @@ plus a deny test for a port the database does not serve.
 | `policy_denied` | no rule for app → db on the port | ask for a rule; do not retry with another port |
 | `port_not_published` | the database node has not published the port | the database node must publish it; do not move the database |
 | connection refused on loopback | the forward handle was dropped, or the daemon stopped | keep the handle, or start the daemon before the client |
-| the client resolves the database name itself | only Latchet resolves network names | point the client at `127.0.0.1:<forward port>` |
+| the client tries to resolve the database name directly | a forwarded port does not configure DNS for the client | point the client at `127.0.0.1:<forward port>` (or use `--local-proxy` or `--tun --dns` for private DNS names) |
 
 
 <!-- source: https://docs.latchet.dev/reference/recipe-docker-compose.md -->
@@ -905,8 +932,9 @@ secrets:
     file: ./secrets/latchet_join
 ```
 
-Read the file at startup and pass its contents as `LATCHET_JOIN` to the app
-process.
+Create a join key under **Join keys** in the panel (`https://app.latchet.dev`)
+and store it in `./secrets/latchet_join`. Read the file at startup and pass its
+contents as `LATCHET_JOIN` to the app process.
 
 Keep `secrets/` out of git (`.gitignore`) and out of the image build context
 (`.dockerignore`). Never put the join key in `environment:` with a literal value:
@@ -922,7 +950,7 @@ environment variables or `--config`:
 ```yaml
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:latest
+    image: ghcr.io/latchet-dev/latchet:0.2.0
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -961,7 +989,7 @@ by the app on `127.0.0.1`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| the node joins but peers cannot connect | the app binds `0.0.0.0` or the exposed target is wrong | bind `127.0.0.1` and expose that port |
+| the node joins but peers cannot connect | no policy rule allows the traffic, or the exposed target port is wrong | approve the rule under **Access** in the panel, and confirm the app listens on `127.0.0.1` on the exposed target port |
 | the container cannot reach the control plane | the control plane in the join key is unreachable from this Docker network | fix routing; do not publish the app instead |
 | every restart creates a new node | no state directory, so the node is ephemeral | mount a volume for `--state-dir` when the node must keep its name |
 | the join key appears in container metadata | it was put in `environment:` | use a Compose secret or a mounted file |
@@ -977,19 +1005,18 @@ ephemeral join key, and a node that disappears when the job ends.
 
 ## The join key
 
-The human creates the key on the administration machine:
+Create an ephemeral-only join key in the panel (`https://app.latchet.dev`): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
+
+You can also create the key through the REST API with an API token that has the `keys:create` scope:
 
 ```sh
-latchet-server --data DIR admin key create --tags ci --ephemeral --reusable \
-    --ttl 1h --max-uses 20
+curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+  -H 'content-type: application/json' \
+  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
+  -d '{"name":"ci-tests","tags":["ci"],"ttl_seconds":3600,"max_uses":20,"ephemeral_only":true}'
 ```
 
-Use the job's tag for `--tags` and size `--max-uses` for the job.
-
-`--ephemeral` makes the node disappear shortly after its control connection
-closes; `--ttl` and `--max-uses` bound the damage if the join key leaks. Put the
-join key in the CI secret store (`LATCHET_JOIN`) and mark it secret; CI logs must
-not echo it.
+An ephemeral-only key makes every node it admits disappear shortly after its control connection closes. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the join key leaks. Put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret; CI logs must not echo it.
 
 ## The job
 
@@ -1013,9 +1040,9 @@ async def node():
 Rust: `Node::builder().join_from_env().ephemeral().build()`. Node.js:
 `up({ ephemeral: true })`.
 
-The key must be the ephemeral kind as well: a node that keeps its key in memory
-but joined with a permanent key still stays in the network after the job, until
-it is removed. Use `--ephemeral` on the key, not only in the SDK.
+The key must be ephemeral-only as well: a node that keeps its key in memory
+but joined with an ordinary key still stays in the network after the job, until
+it is removed. Set `ephemeral_only` on the join key as well as `ephemeral` in the SDK.
 
 ## What CI should assert
 
@@ -1034,8 +1061,9 @@ latchet doctor --json --connect db:5432
 
 - Do not print or upload the join key, the node key or the state.
 - Do not create join keys, apply policies or create public ingress from CI.
-  There is no SDK or node-side capability for that, and the CI job must not reach for
-  the administration socket.
+  There is no SDK or node-side capability for that, so do not put an
+  administrative API token (`policy:write`, `keys:create`) in CI secrets or
+  reach for a self-hosted administration socket.
 - Do not reuse one permanent key for every job: it is a credential that outlives
   the job.
 
@@ -1047,6 +1075,16 @@ latchet doctor --json --connect db:5432
 | every job gets a different node name | ephemeral nodes get a name per run | address the service by name, not the job by name |
 | the job hangs at exit | the node was not shut down | `await node.shutdown()` in a fixture teardown |
 | the join key is in the CI log | the command echoed it | pass it only through the environment and mark it secret |
+
+## Self-hosted
+
+On a self-hosted server, create the ephemeral join key on the administration
+machine (see [Operate a Latchet server](operator/server.md)):
+
+```sh
+latchet-server --data DIR admin key create --tags ci --ephemeral --reusable \
+    --ttl 1h --max-uses 20
+```
 
 
 <!-- source: https://docs.latchet.dev/reference/recipe-router.md -->
@@ -1140,15 +1178,16 @@ is proposed as usual:
   is a leading `*.` on a host name.
 - `ports` and `src` use the same grammar as a rule. Name the real sources. A
   `src` written as a tag follows the tags of the nodes: the administrator can
-  add or remove a tag on a registered node with `latchet-server admin node tags
-  NAME --add TAG --remove TAG`, the change is written to the approval log, and
-  the route applies to the node from the next network map on.
+  add or remove tags on a registered node under **Nodes** in the panel
+  (`https://app.latchet.dev`) or through `PATCH /api/v1/orgs/<org>/networks/<network>/nodes/<node_id>`.
+  The change is audited and applies from the next network map on.
 - A route does not add a policy rule and does not publish a port on the router:
   it only says which nodes may reach which targets through that router.
 
-Ask the operator to check the draft with `latchet-server admin policy check
-latchet-policy.json`. It shows added, removed and changed routes. A new or
-widened route sets `widening: true`. Review that output with the operator.
+Submit the full policy document as a proposal under **Access** in the panel or
+through `POST /api/v1/orgs/<org>/networks/<network>/proposals`. The review shows
+added, removed and changed routes and sets `widening: true` for any new or
+widened route. Review that diff with the human and wait for **Approve and apply**.
 
 ## Exit routes
 
@@ -1199,8 +1238,9 @@ covered by a route is refused. The proxy never falls back to the host's own
 network stack.
 
 On a TUN node, IP and CIDR targets of the routes are installed as system routes,
-so ordinary applications reach them by address; host name targets are only
-reachable through the proxy.
+so ordinary applications reach them by address. With `--tun --dns`, routed host
+name targets also resolve through the local resolver; without `--dns`, reach
+host name targets through `--local-proxy` or `latchet proxy`.
 
 ## Verify
 
@@ -1225,6 +1265,18 @@ are refused.
 | the route is missing on the node | proposal not applied, or source outside `src` | check `latchet routes --json` |
 | a host name resolves unexpectedly | router resolver returned an unexpected address | inspect the router's DNS configuration |
 
+## Self-hosted
+
+On a self-hosted server, manage node tags and policy proposals on the
+administration machine (see [Operate a Latchet server](operator/server.md)):
+
+```sh
+latchet-server admin node tags NAME --add TAG --remove TAG
+latchet-server admin policy check latchet-policy.json
+latchet-server admin policy propose latchet-policy.json
+latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+```
+
 
 <!-- source: https://docs.latchet.dev/reference/recipe-split-domain.md -->
 
@@ -1236,34 +1288,40 @@ Inside the network you want the same name to reach one of your machines, over th
 encrypted connection, with the certificate you already have. This recipe does
 that without changing any member.
 
-Naming a machine is the job of a person on the admin machine. It changes what a
-name means on the members, so it is not something an agent does. The agent's part
-is to use the name.
+Naming a machine is an administrator action. It changes what a name means on
+members, so an agent does not add or edit custom names on its own. The agent's
+part is to use the name.
 
 ## What the person does
 
-On the admin machine, with the server's data directory:
+In the panel (`https://app.latchet.dev`), open the network, select **Names**,
+and select **Add name**. Enter `api.example.com` and list the target nodes
+(`web1`, or up to 8 nodes such as `web1, web2`) or target tags (`web`).
+
+You can also create the name through the REST API with an API token that has
+the `names:write` scope:
 
 ```sh
-latchet-server --data /var/lib/latchet admin name add api.example.com --node web1
-latchet-server --data /var/lib/latchet admin name list
+curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+  -H 'content-type: application/json' \
+  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/names \
+  -d '{"name":"api.example.com","nodes":["web1"]}'
 ```
 
-A name can point at several machines (`--node web1 --node web2`, at most 8), at
-every machine with a tag (`--tag web`), or at a whole family of names with a
-leading `*.` (`*.dev.example.com` covers `a.dev.example.com`, `a.b.dev.example.com`
-and so on, never `dev.example.com` itself). Remove it again with `admin name
-remove api.example.com`.
+A wildcard with a leading `*.` (`*.dev.example.com`) covers `a.dev.example.com`,
+`a.b.dev.example.com` and so on, never `dev.example.com` itself. Edit or remove
+a name under **Names** (or via `PATCH` / `DELETE` on
+`/api/v1/orgs/<org>/networks/<network>/names/<name_id>`).
 
 Only members that can reach the machine behind a name see the name. Members that
 cannot reach the machine, and everyone outside the network, still get the public
 address from public DNS. You do not change the public record or run a split DNS
 server.
 
-A name can also stand for a service: `admin name add postgres.latchet.internal
---node db1` makes `postgres` a name that follows the service. To move the service,
-remove the name and add it again pointing at `db2`. The members change nothing,
-and the next new connection goes to `db2`.
+A name can also stand for a service: add `postgres.latchet.internal` pointing
+at `db1` so `postgres` follows the service. To move the service, edit the name
+under **Names** to point at `db2`. The members change nothing, and the next new
+connection goes to `db2`.
 
 ## What the code does
 
@@ -1277,7 +1335,12 @@ The library looks the name up in the network map first, so it never asks the
 public DNS. A name that was not given to this member is an error with the code
 `not_found`.
 
-With `--tun --dns` on a machine, any program resolves the name:
+For browsers and command line tools without root or TUN, turn on the local proxy
+(`latchet local-proxy on`); it routes private DNS names (including custom names)
+through Latchet while connecting public hosts directly (see
+[Browser access](reference/browser-access.md)).
+
+With `--tun --dns` on a machine, any program resolves the name directly:
 
 ```sh
 getent hosts api.example.com      # a private address on a member that can reach it
@@ -1311,6 +1374,19 @@ or `curl`.
   resolver and cannot see the private DNS name. Turn that setting off for the browser.
 - If a name is also a host name a route covers, the name wins.
 
+## Self-hosted
+
+On a self-hosted server, manage custom names on the administration machine (see
+[Operate a Latchet server](operator/server.md)):
+
+```sh
+latchet-server --data /var/lib/latchet admin name add api.example.com --node web1
+latchet-server --data /var/lib/latchet admin name list
+latchet-server --data /var/lib/latchet admin name remove api.example.com
+```
+
+Pass `--node` multiple times (up to 8) or `--tag web` to target a tag.
+
 
 <!-- source: https://docs.latchet.dev/reference/recipe-full-tunnel-linux.md -->
 
@@ -1330,12 +1406,17 @@ through a router, give them the URL of `latchet proxy` instead (see
 - A router node started with `--router` (see [Recipe: deploy a router node](reference/recipe-router.md)).
 - A policy route to it whose targets contain `0.0.0.0/0`, whose `ports` list the
   ports you want (for example `tcp:80`, `tcp:443`, `udp:53`) and whose `src`
-  names this machine. An exit route is a widening change and needs a person's
-  approval. Private, loopback, link-local, multicast and shared-address (`100.64.0.0/10`) ranges stay
-  refused under an exit route.
+  names this machine. An exit route widens access and must be approved under
+  **Access** in the panel (`https://app.latchet.dev`). Private, loopback,
+  link-local, multicast and shared-address (`100.64.0.0/10`) ranges stay refused
+  under an exit route.
 - Root on this machine, for TUN mode.
 
 ## Steps
+
+On a new machine, sign in with `sudo latchet login --tun --exit-node --name laptop`
+(or pass a join key from **Join keys** in `LATCHET_JOIN`). Once the machine has
+joined, start it with:
 
 ```sh
 sudo latchet up --tun --exit-node --name laptop
@@ -1492,9 +1573,10 @@ latchet cross-org keygen --out /secure/vak.pem
 ```
 
 The connector's node key is generated where the connector runs. After the
-connector joins the vendor network, its public key and the two network ids
-are the remaining facts the authorization body names; read them from
-`latchet-server admin node list` and the network's `status`.
+connector joins the vendor network, read its public key (`node`) and network ID
+(`network.id`) from `latchet status --json` on the connector, or from **Nodes**
+and **Overview** in the panel (`https://app.latchet.dev`). Those values and the
+customer network ID are the remaining facts the authorization body names.
 
 ## 2. Prepare the connector's directory
 
@@ -1539,12 +1621,9 @@ every change), the two network ids, the connector's public key,
 public keys in sorted order, one `services` entry per exact address or
 exact host name plus a single TCP port, and the two stream limits.
 
-Both sides record the finished object in their approval logs:
-
-```sh
-latchet-server admin cross-org record --file auth.final.coa --role customer
-latchet-server admin cross-org record --file auth.final.coa --role vendor
-```
+Place the finished `auth.final.coa` file in the connector's watched directory
+(`/etc/latchet/cross-org/`). On a self-hosted server, both sides can also record
+it in their approval logs (see [Self-hosted](reference/recipe-cross-org.md#self-hosted)).
 
 ## 4. Run the connector
 
@@ -1557,9 +1636,9 @@ customer-connector --join /run/secrets/latchet-join \
 ```
 
 which is `latchet up --router --cross-org-dir ...` with the join key fed
-from a file. The vendor network's policy still needs the route to the
-connector for the vendor tag; the authorization is the second gate, never a
-replacement.
+from a file. The vendor network's policy still needs an approved route (under
+**Access** in the panel) to the connector for the vendor tag; the authorization
+is the second gate, never a replacement.
 
 ## 5. Narrow or revoke
 
@@ -1586,6 +1665,18 @@ refused, and narrowing means signing a new authorization.
 - Do not treat an approval-log entry as the grant: the signed `.coa` file is the
   grant.
 
+## Self-hosted
+
+Self-hosted control servers can also inspect node keys and record signed
+authorizations in their approval logs (see
+[Operate a Latchet server](operator/server.md)):
+
+```sh
+latchet-server admin node list
+latchet-server admin cross-org record --file auth.final.coa --role customer
+latchet-server admin cross-org record --file auth.final.coa --role vendor
+```
+
 
 <!-- source: https://docs.latchet.dev/reference/recipe-proxy-protocol.md -->
 
@@ -1603,9 +1694,9 @@ This recipe uses HAProxy 3.0.
 
 ## Publish the service with the PROXY header
 
-Run the daemon with the join key in its environment. Once `status --json` shows
-`"ready":true`, publish the proxy port with `--proxy-protocol`
-(TCP only):
+Sign in with `latchet login` or run the daemon with a join key from **Join keys**
+in the panel (`https://app.latchet.dev`) in `LATCHET_JOIN`. Once `status --json`
+shows `"ready":true`, publish the proxy port with `--proxy-protocol` (TCP only):
 
 ```sh
 latchet --state-dir /tmp/latchet-service up --name service &
@@ -1672,8 +1763,10 @@ docker run -d --name latchet-haproxy \
 
 ## Verify
 
-Start a second node with its own join key. Wait for it to register before
-starting the forward, then send an identity header that the proxy must replace:
+Approve a policy rule under **Access** in the panel allowing `client` to reach
+`service` on `tcp:18081`. Start a second node with its own join key, wait for it
+to register before starting the forward, then send an identity header that the
+proxy must replace:
 
 ```sh
 latchet --state-dir /tmp/latchet-client up --name client &
@@ -1702,8 +1795,9 @@ stripped.
 
 Use this setup when a TCP or UDP service inside a private Latchet network (a
 game server, for example) needs to accept connections from the public internet.
-The public side is your own nginx and firewall on a machine you control that
-runs a Latchet node.
+Hosted public ingress on `https://app.latchet.dev` is HTTPS-only, so raw public
+TCP or UDP traffic runs through your own nginx and firewall on a machine you
+control that joins the network.
 
 ## Architecture
 
@@ -1736,15 +1830,18 @@ latchet expose add 8080 --target 127.0.0.1:8080 --json
 
 ### 2. Allow `edge` to reach `app:8080` in policy
 
-Because `policy propose` replaces the entire policy document, export your
-current policy first so you keep existing rules, routes, and `endpoints`:
+A policy proposal replaces the full policy document, so start from the current
+policy so you keep existing rules, routes and `endpoints`. In the panel
+(`https://app.latchet.dev`), open the network and select **Access** → **Show
+the effective policy document**, or fetch it with an API token:
 
 ```sh
-latchet-server admin policy show > latchet-policy.json
+curl -fsS -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/policy
 ```
 
-Add the allow rule and tests below into the exported `latchet-policy.json`
-(preserving existing entries in `rules`, `tests`, `routes`, and `endpoints`):
+Add the allow rule and tests below into the policy document (preserving existing
+entries in `rules`, `tests`, `routes` and `endpoints`):
 
 ```json
 // Add to "rules":
@@ -1755,13 +1852,9 @@ Add the allow rule and tests below into the exported `latchet-policy.json`
 {"src": "node:edge", "dst": "node:app", "port": "tcp:22", "expect": "deny"}
 ```
 
-Check, propose, review, and apply the updated policy on your control plane:
-
-```sh
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
-```
+Submit the updated document as a proposal in the panel (**Access**) or through
+the REST API (`POST /api/v1/orgs/<org>/networks/<network>/proposals` with
+`{"document": <policy>}`), review the diff, and select **Approve and apply**.
 
 ### 3. Forward the port onto loopback on the public node
 
@@ -1830,8 +1923,9 @@ latchet expose add 27015 --target 127.0.0.1:27015 --udp --json
 
 ### 2. Allow `udp:27015` in policy
 
-Export the current policy with `latchet-server admin policy show > latchet-policy.json`
-and add this rule and tests without removing existing `rules` or `endpoints`:
+Start from the current policy under **Access** in the panel (or `GET .../policy`)
+and add this rule and tests without removing existing `rules`, `routes` or
+`endpoints`:
 
 ```json
 // Add to "rules":
@@ -1842,13 +1936,8 @@ and add this rule and tests without removing existing `rules` or `endpoints`:
 {"src": "node:edge", "dst": "node:app", "port": "tcp:22", "expect": "deny"}
 ```
 
-Check, propose, and apply the updated policy:
-
-```sh
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
-```
+Submit the updated document as a proposal in the panel (**Access**) or through
+`POST .../proposals`, review the diff, and select **Approve and apply**.
 
 ### 3. Forward UDP onto a distinct loopback port on the public node
 
@@ -1897,15 +1986,9 @@ address. To pass the external client's real IP to a PROXY-aware TCP backend on
    latchet expose add 8081 --target 127.0.0.1:8081 --json
    ```
 
-2. Export the active policy (`latchet-server admin policy show > latchet-policy.json`),
+2. Start from the active policy under **Access** in the panel (or `GET .../policy`),
    add `{"src": ["node:edge"], "dst": ["node:app"], "ports": ["tcp:8081"]}` and
-   allow/deny tests, then check, propose, and apply it:
-
-   ```sh
-   latchet-server admin policy check latchet-policy.json
-   latchet-server admin policy propose latchet-policy.json
-   latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
-   ```
+   allow/deny tests, submit the proposal, and select **Approve and apply**.
 
 3. Forward `127.0.0.1:18081` on `edge` to `app:8081`:
 
@@ -1979,6 +2062,19 @@ public ports:
 - Keep `limit_conn` on every public TCP `stream` server block.
 - Apply host firewall rate limits (`nftables` or `iptables`) on public UDP ports.
 
+## Self-hosted
+
+On a self-hosted server, export, check, propose and apply policy changes on the
+administration machine (see [Operate a Latchet server](operator/server.md)):
+
+```sh
+latchet-server admin policy show > latchet-policy.json
+# Edit latchet-policy.json to add the rule and tests, then:
+latchet-server admin policy check latchet-policy.json
+latchet-server admin policy propose latchet-policy.json
+latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+```
+
 
 <!-- source: https://docs.latchet.dev/reference/recipe-customer-connector.md -->
 
@@ -2025,9 +2121,9 @@ export LATCHET_JOIN="$(cat /run/secrets/latchet-join)"
 exec latchet up --router --name connector1 --state-dir /var/lib/latchet/connector1
 ```
 
-- The join key comes from the customer's administrator. Keep it in the
-  environment or a secret store; never in the image, a compose file or a
-  committed `.env`.
+- The join key comes from the customer's administrator (created under **Join
+  keys** in the panel at `https://app.latchet.dev`). Keep it in the environment
+  or a secret store; never in the image, a compose file or a committed `.env`.
 - Give the process a state directory outside the repository so its name and key
   survive a restart.
 - The connector needs outbound access to the control plane and the relay, and
@@ -2066,8 +2162,10 @@ Explain each part to the human before they propose it:
 - **src**: the vendor nodes or tags, not `*`. A tag is for "every node of this
   kind", which is a decision the customer makes.
 
-A new route is always a widening change: show the human the output of `policy
-check` and wait for approval.
+A new route always widens access. Submit the full policy document as a proposal
+in the panel (**Access**) or through `POST /api/v1/orgs/<org>/networks/<network>/proposals`,
+review the widening report with the human, and wait for them to select
+**Approve and apply**.
 
 Never add an exit route (`0.0.0.0/0`) as part of this: that would let the vendor
 side reach the whole internet through the customer's connector, which is a
@@ -2131,6 +2229,17 @@ SSLRequest or fetch a known response from an internal HTTP service.
 | the connector cannot reach `10.20.0.5` | the customer's routing or firewall between the connector and the service | report it; the connector does not bypass the customer network |
 | a host name does not resolve | the connector's resolver has no record for `corp.internal` | use the address, or ask the customer to fix DNS for the connector |
 
+## Self-hosted
+
+On a self-hosted server, check, propose and apply the policy draft on the
+administration machine (see [Operate a Latchet server](operator/server.md)):
+
+```sh
+latchet-server admin policy check latchet-policy.json
+latchet-server admin policy propose latchet-policy.json
+latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+```
+
 
 <!-- source: https://docs.latchet.dev/reference/recipe-delegation.md -->
 
@@ -2138,54 +2247,103 @@ SSLRequest or fetch a known response from an internal HTTP service.
 # Recipe: mint an identity for a sub-agent
 
 An orchestrator starts short-lived workers (one sandbox per task, one sub-agent
-per session) and mints each worker its own scoped identity over the control
-channel.
+per session) and gives each worker its own scoped identity.
 
-A worker's identity is a join key. On the hosted service the orchestrator
-creates one join key per worker through the API. On a self-hosted server it
-mints a child token over the control channel. In both cases a person sets the
-limits first, and each key or token is a credential, so the handling rules below
-apply.
+A worker's identity is a join key. On the hosted service (`https://app.latchet.dev`),
+the orchestrator creates one join key per worker through the REST API using a
+scoped API token. A person sets the limits first, and every join key is a
+credential, so the handling rules below apply. For self-hosted servers that
+mint child tokens over the control channel, see [Self-hosted](reference/recipe-delegation.md#self-hosted).
 
-## Hosted service
+## 1. Set the token limits
 
-### What the human sets
-
-In the panel, open **API tokens** and create a token for the orchestrator with
-the `keys:create` scope, limited to the network. The token carries the limits
-every worker key must stay inside:
+In the panel (`https://app.latchet.dev`), open **API tokens** and create a token
+for the orchestrator with the `keys:create` scope, limited to the network. The
+token carries the limits every worker key must stay inside:
 
 - `key_allowed_tags`: the tags a key may carry; empty means no tags;
-- `key_max_ttl_seconds`: the longest key lifetime;
+- `key_max_ttl_seconds`: the longest key lifetime (`ttl_seconds`);
 - `key_max_uses`: the most nodes one key may admit;
 - `key_ephemeral_only`: when true, keys admit only ephemeral nodes.
 
 The panel asks the person to confirm their identity, because `keys:create` is a
 sensitive scope. Give the token to the orchestrator as `LATCHET_API_TOKEN`.
 
-### What the orchestrator does
+## 2. Create one key per worker
 
-Create one key per worker. A request outside the token limits fails with
-`token_limit`.
+A request outside the token limits fails with `token_limit`. Pass `ttl_seconds`
+to bound how long the key can admit a node, and pass `node_ttl_seconds` (60 to
+31536000) to bound how long the worker node itself stays alive after registering:
 
 ```sh
 curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
   https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
-  -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"max_uses":1,"ephemeral_only":true}'
+  -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}'
 ```
 
 The response `key` is the worker's `LATCHET_JOIN`. It is shown once. Hand it to
-the worker as described in [Hand the token to the child without leaking
-it](reference/recipe-delegation.md#hand-the-token-to-the-child-without-leaking-it). Revoke an unused key under
+the worker as described in [Hand the key to the child without leaking
+it](reference/recipe-delegation.md#hand-the-key-to-the-child-without-leaking-it). Revoke an unused key under
 **Join keys** in the panel.
 
-To give a worker more access than its tags have, submit a proposal with a token
-that has the `propose` scope. A person approves it in the panel; no token can.
+To give a worker more access than its tags have, submit a policy proposal with a
+token that has the `propose` scope (`POST /api/v1/orgs/<org>/networks/<network>/proposals`).
+A person approves it under **Access** in the panel; no token can.
 
-## Self-hosted server
+## Hand the key to the child without leaking it
 
-### Shape
+The join key is a full credential. Treat it as a secret:
+
+1. **Never put it on a command line.** Arguments are visible in `ps` and in
+   shell history. Pass it in the child's environment, a pipe, a file descriptor
+   or the child's own secret store.
+2. **Never log it.** Keep it out of debug logs, error messages, and the task
+   record the orchestrator shows in its UI.
+3. **Never commit it.** Keep keys out of fixtures, test data, and documentation
+   examples; the values in this page are placeholders.
+4. **Make it short.** Ask for the lifetime the task really needs; the token
+   limits cap it anyway.
+5. **One child, one key.** `max_uses` above one is for a supervisor that really
+   reconnects; it otherwise widens the blast radius of a leak.
+
+With a subprocess:
+
+```rust
+// Environment, not arguments: the child reads LATCHET_JOIN itself.
+let mut command = std::process::Command::new("./sandbox");
+command.env("LATCHET_JOIN", &worker_key);
+let status = command.status()?;
+```
+
+If the child is another node inside the same process (a sub-agent runtime, for
+example), pass the key directly to its `join_token(...)` builder so it stays in
+memory.
+
+## Verify
+
+Check **Join keys** and **Nodes** in the panel (`https://app.latchet.dev`). In
+the orchestrator tests, verify that a tag outside `key_allowed_tags`, a lifetime
+above `key_max_ttl_seconds` and a request that omits `ephemeral_only` under
+`key_ephemeral_only` fail with `token_limit`.
+
+## What goes wrong
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `token_limit` | the key request is outside the API token's limits | request inside the limits, or ask a person to create a wider token |
+| `delegation_denied` (self-hosted) | the orchestrator's key has no delegation scope | ask the human to create a delegable key; do not work around it |
+| `delegation_tag_denied` (self-hosted) | a tag outside the scope, or an empty list | mint a subset of the scope tags |
+| `delegation_ttl_denied` (self-hosted) | the lifetime exceeds the scope | ask for a shorter lifetime |
+| `delegation_limit` (self-hosted) | the orchestrator holds the maximum number of live children | wait for children to expire, or ask the human to raise the scope |
+| the child disappears while the task is still running | `node_ttl_seconds` expired, or a self-hosted orchestrator stopped | set `node_ttl_seconds` long enough for the task, and keep a self-hosted orchestrator alive |
+| the key appeared in a log or a commit | it was passed as an argument or printed | revoke the key under **Join keys** and issue a new one (on a self-hosted server, remove the orchestrator to drop its children, recreate the key and mint again) |
+
+## Self-hosted
+
+On a self-hosted server, an orchestrator mints child join tokens over the
+control channel using a delegable join key (see
+[Operate a Latchet server](operator/server.md)):
 
 ```text
 admin (human, once)
@@ -2197,9 +2355,7 @@ orchestrator (tags: orchestrator, holds a delegable key)
 sandbox-1 (tags: agent, ephemeral, cannot delegate)
 ```
 
-### What the human sets
-
-Only a person on the administration machine can create a delegable key:
+Create the delegable key on the administration machine:
 
 ```sh
 latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
@@ -2207,22 +2363,16 @@ latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
     --yes-delegable
 ```
 
-Review the scope before using `--yes-delegable` to confirm it. Without that
-flag the command prompts for confirmation on a terminal and rejects
-non-interactive requests. The scope fixes three things the holder can only
-narrow:
+Review the scope before passing `--yes-delegable`. Without that flag the command
+prompts on a terminal and rejects non-interactive runs. The holder can only
+narrow three limits: tags (`delegation_tag_denied`), child lifetime
+(`delegation_ttl_denied`) and live children (`delegation_limit`). State the
+consequences when proposing a delegable key: revoking the key does not remove an
+already-joined orchestrator, and removing the orchestrator removes all of its
+children. See [Guardrails](reference/guardrails.md).
 
-- the tags a child may carry (`delegation_tag_denied` otherwise);
-- the longest child lifetime (`delegation_ttl_denied` otherwise);
-- the number of live children (`delegation_limit` otherwise).
-
-State the scope consequences when proposing a delegable key: the orchestrator
-can mint child tokens within that scope without the admin socket; revoking the
-key does not remove an already-joined orchestrator, and removing the
-orchestrator removes all of its children as well. See
-[Guardrails](reference/guardrails.md).
-
-### What the orchestrator does
+Mint a child token in the orchestrator program (there is no CLI command that
+mints child tokens):
 
 ```rust
 use std::time::Duration;
@@ -2249,83 +2399,12 @@ const token = await node.mintJoinToken(['agent'], 300, 1)
 token, err := node.MintJoinToken([]string{"agent"}, 5*time.Minute, 1)
 ```
 
-Arguments: tags (non-empty, within the key's scope), lifetime (whole seconds in
-Python and Node.js, a `Duration` in Rust and Go), and maximum joins (default 1
-in Python and Node.js).
-
-## Hand the token to the child without leaking it
-
-The token is a full credential. Treat it like the join key:
-
-1. **Never put it on a command line.** Arguments are visible in `ps` and in
-   shell history. Pass it in the child's environment, a pipe, a file descriptor
-   or the child's own secret store.
-2. **Never log it.** Keep it out of debug logs, error messages, and the task
-   record the orchestrator shows in its UI.
-3. **Never commit it.** Keep tokens out of fixtures, test data, and documentation examples;
-   the tokens in this page are placeholders.
-4. **Make it short.** Ask for the lifetime the task really needs; the scope caps
-   it anyway.
-5. **One child, one token.** `max_uses` above one is for a supervisor that
-   really reconnects; it otherwise widens the blast radius of a leak.
-
-With a subprocess:
-
-```rust
-// Environment, not arguments: the child reads LATCHET_JOIN itself.
-let mut command = std::process::Command::new("./sandbox");
-command.env("LATCHET_JOIN", &token);
-let status = command.status()?;
-```
-
-If the child is another node inside the same process (a sub-agent runtime, for
-example), pass the token to its `join_token(...)` builder instead of the
-environment. The token then stays in memory.
-
-## Child node properties on a self-hosted server
-
-A minted child joins as an ordinary ephemeral node governed by policy, with
-these fixed constraints:
-
-- ephemeral key in memory (no state directory);
-- cannot mint further tokens;
-- never outlives the orchestrator;
-- removed along with unused child tokens when the orchestrator is removed or
-  expires.
-
-## Verify
-
-On the hosted service, check **Join keys** and **Nodes** in the panel. In the
-orchestrator tests, check that a tag outside `key_allowed_tags`, a lifetime above
-`key_max_ttl_seconds` and a key request that omits `ephemeral_only` under
-`key_ephemeral_only` fail with `token_limit`.
-
-On a self-hosted server:
-
-```sh
-latchet-server admin node list
-```
-
-Ask the operator to check the parent-child relationship and the child’s expiry.
-In the orchestrator tests, check that an out-of-scope tag, an excessive lifetime
-and a child beyond the limit fail with `delegation_tag_denied`,
-`delegation_ttl_denied` and `delegation_limit`, respectively.
-
-There is no CLI command that mints a child token: if a task asks you to mint
-from the shell, the correct answer is that it does not exist. On a self-hosted
-server the orchestrator is a program that uses the SDK.
-
-## What goes wrong
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| `token_limit` (hosted) | the key request is outside the API token's limits | request inside the limits, or the human creates a wider token |
-| `delegation_denied` (self-hosted) | the orchestrator's key has no delegation scope | ask the human to create a delegable key; do not work around it |
-| `delegation_tag_denied` | a tag outside the scope, or an empty list | mint a subset of the scope tags |
-| `delegation_ttl_denied` | the lifetime exceeds the scope | ask for a shorter lifetime |
-| `delegation_limit` | the orchestrator holds the maximum number of live children | wait for children to expire, or the human raises the scope |
-| the child disappears when the task is still running | the orchestrator was restarted or removed | keep the orchestrator alive for the children's lifetime |
-| the token appeared in a log or a commit | it was passed as an argument or printed | rotate: on a self-hosted server remove the orchestrator (which removes its children), recreate the key, mint again; on the hosted service revoke the key and create a new one |
+Arguments: non-empty tags within the key's scope, lifetime (whole seconds in
+Python and Node.js, a `Duration` in Rust and Go) and maximum joins (default 1 in
+Python and Node.js). A minted child keeps its key in memory (ephemeral), cannot
+mint further tokens, never outlives the orchestrator and is removed with any
+unused tokens when the orchestrator is removed or expires. Inspect parent-child
+nodes on the server with `latchet-server admin node list`.
 
 
 <!-- source: https://docs.latchet.dev/reference/recipe-sub-agents.md -->
@@ -2340,17 +2419,47 @@ setup and credential handling rules.
 
 ## 1. Set the limits
 
-### Hosted service
+In the panel (`https://app.latchet.dev`), open **API tokens** and create a token
+for the orchestrator with the `keys:create` scope, restricted to the network,
+and set these limits:
 
-In the panel, open **API tokens** and create a token for the orchestrator with
-the `keys:create` scope and these limits: `key_allowed_tags` `["subagent"]`,
-`key_max_ttl_seconds` 600, `key_max_uses` 1 and `key_ephemeral_only` on.
-A key request outside the limits fails with `token_limit`.
+- `key_allowed_tags`: `["subagent"]`
+- `key_max_ttl_seconds`: `600`
+- `key_max_uses`: `1`
+- `key_ephemeral_only`: on
 
-### Self-hosted server
+Any key request outside these limits fails with `token_limit`.
 
-On the administration machine, restrict the orchestrator's key to the worker
-tag, maximum lifetime, and maximum live children:
+## 2. Create scoped keys from the orchestrator
+
+Create one ephemeral join key per worker. Set `ttl_seconds` to bound how long
+the key can be used, and set `node_ttl_seconds` to bound how long the worker
+node stays active after registering:
+
+```sh
+curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+  -H 'content-type: application/json' \
+  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
+  -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"node_ttl_seconds":500,"max_uses":1,"ephemeral_only":true}'
+```
+
+The response `key` is the worker's `LATCHET_JOIN`. Requesting a tag outside
+`key_allowed_tags` (such as `db`) fails with `token_limit`. Pass each key to
+its worker through the environment or a secret store. On `token_limit`, adjust
+the request to stay inside the token limits.
+
+## 3. Run and retire workers
+
+Each worker starts as an ephemeral node with its join key and dials only the
+ports policy allows for `tag:subagent`. When `node_ttl_seconds` expires, the
+control plane removes the worker and subsequent dials fail with `node_expired`.
+Check active workers under **Nodes** in the panel.
+
+## Self-hosted
+
+On a self-hosted server, restrict the orchestrator's join key with a delegation
+scope on the administration machine (see
+[Operate a Latchet server](operator/server.md)):
 
 ```sh
 latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
@@ -2358,25 +2467,7 @@ latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
     --delegable-max-children 10 --yes-delegable
 ```
 
-Requests outside the scope fail with `delegation_tag_denied`,
-`delegation_ttl_denied`, or `delegation_limit` instead of being trimmed.
-Removing the orchestrator node stops it and removes all of its children.
-
-## 2. Create scoped keys from the orchestrator
-
-### Hosted service
-
-```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
-  -H 'content-type: application/json' \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
-  -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"max_uses":1,"ephemeral_only":true}'
-```
-
-The response `key` is the worker's `LATCHET_JOIN`. Requesting the tag `db`
-fails with `token_limit`.
-
-### Self-hosted server
+The orchestrator then mints child tokens in-process with the SDK:
 
 ```rust
 use std::time::Duration;
@@ -2388,14 +2479,7 @@ let denied = node.mint_join_token(&["db"], Duration::from_secs(60), 1).await;
 let worker_token = node.mint_join_token(&["subagent"], Duration::from_secs(500), 1).await?;
 ```
 
-Pass each minted token or key to its worker via the environment or a secret store.
-Handle refusal error codes (`token_limit`, `delegation_tag_denied`,
-`delegation_ttl_denied`, `delegation_limit`) by fixing the request rather than widening the key scope.
-
-## 3. Run and retire workers
-
-Each worker starts as an ephemeral node with its minted token and dials only
-the ports policy allows for `tag:subagent`. When a worker's lifetime expires,
-the control plane removes it and subsequent dials fail with `node_expired`.
-Check active workers under **Nodes** in the panel, or on a self-hosted server with
+Requests outside the scope are rejected with `delegation_tag_denied`,
+`delegation_ttl_denied` or `delegation_limit`. Removing the orchestrator stops
+it and removes all of its children. Inspect active workers on the server with
 `latchet-server admin node list`.

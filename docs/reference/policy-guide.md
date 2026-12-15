@@ -54,8 +54,16 @@ later join key can grant it.
 
 ## Public ingress
 
-Public ingress entries live in the same document and go through the same review
-as policy, because they publish a port on a gateway's public address:
+On the hosted service (`https://app.latchet.dev`), public ingress is HTTPS-only
+and managed separately under the network's **Public ingress** tab (or
+`POST /api/v1/orgs/<org>/networks/<network>/ingress`), terminated by Latchet's
+edge servers. Leave `"endpoints": []` in hosted policy documents. For raw
+public TCP or UDP services behind your own reverse proxy, see
+[Recipe: publish a private TCP or UDP service with your own nginx](recipe-public-tcp-udp.md).
+
+On a self-hosted server running a `--gateway` node, public ingress entries live
+in the policy document's `endpoints` array and go through the same review as
+policy, because they publish a port on a gateway's public address:
 
 ```json
 {"name": "demo", "gateway": "node:gw1", "listen": "tcp:8443",
@@ -64,8 +72,9 @@ as policy, because they publish a port on a gateway's public address:
 ```
 
 `allow_cidrs` is required; the whole internet must be written as
-`0.0.0.0/0`. `expires_at` is optional and must be in the future. A public ingress
-adds exactly one implicit permission (gateway → target port) and nothing else.
+`0.0.0.0/0`. `expires_at` is optional and must be in the future. A gateway
+public ingress entry adds one implicit permission (gateway → target port) and
+nothing else.
 
 An agent must never add public ingress on its own initiative, and never at all
 without the human explicitly asking for it: it is a public port, and it goes
@@ -158,15 +167,13 @@ What that means in practice:
    Routes above): the router, the real targets and ports, and the real sources.
 6. Leave `endpoints` exactly as the human's current intent requires; usually
    `[]`.
-7. Ask the operator to run the read-only check below.
-8. Give the draft to the operator to propose, review and apply.
-
-For the operator: set `SERVER_DATA_DIR` to the running server’s data directory.
-To check `latchet-policy.json` without creating a proposal:
-
-```sh
-latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json
-```
+7. Submit `latchet-policy.json` as a proposal on the hosted service
+   (`https://app.latchet.dev`) using a `propose`-scoped API token (see
+   [Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)), or
+   hand the file to the human to submit in the panel's **Access** tab.
+8. Wait for the human to review the reachability diff and `widening` report in
+   the panel and select **Approve and apply**. For self-hosted servers, see
+   [Self-hosted](#self-hosted).
 
 ## Counter-examples
 
@@ -237,9 +244,10 @@ policy is the first gate and it should already say no.
 
 ## If an access is denied
 
-`latchet doctor --json --connect NODE:PORT` names the failing check, and the
-operator can run `latchet-server admin policy explain SRC DST tcp:PORT` for the
-matching rule. Read the reason before changing anything:
+`latchet doctor --json --connect NODE:PORT` names the failing check. On the
+hosted service (`https://app.latchet.dev`), the human can inspect recent denied
+connections under the network's **Activity** tab and active rules under
+**Access**. Read the reason before changing anything:
 
 - `default_deny`: the policy has no rule for this triple. Ask the human for a
   rule or a narrower draft.
@@ -248,3 +256,16 @@ matching rule. Read the reason before changing anything:
 - For a path or relay failure, see the [CLI self-check](cli.md#doctor).
 
 See [Guardrails](guardrails.md) for denial handling rules.
+
+## Self-hosted
+
+On a self-hosted `latchet-server`, set `SERVER_DATA_DIR` to the running
+server's data directory and run policy commands on the administration machine
+(see [Operate a Latchet server](../operator/server.md)):
+
+```sh
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy propose latchet-policy.json
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy apply "$PROPOSAL_ID" --yes-i-reviewed "$PROPOSAL_ID"
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy explain SRC DST tcp:PORT
+```

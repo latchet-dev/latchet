@@ -5,15 +5,13 @@ A Go process joins by importing `latchet.dev/latchet` and receives standard `net
 
 ## 1. Install the Go SDK
 
-Install the Go package and native library from [SDK installation](install-sdk.md) and point `go.mod` at the unpacked SDK path (or your vendored `third_party/latchet-go` directory):
+Add the published Go module (`v0.2.1` or newer; `v0.2.0` is retracted):
 
-```text
-require latchet.dev/latchet v0.0.0
-
-replace latchet.dev/latchet => /path/to/latchet-go
+```sh
+go get latchet.dev/latchet@v0.2.1
 ```
 
-Keep `CGO_ENABLED=1` with a C toolchain installed when building.
+The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`), so `go build` needs only `CGO_ENABLED=1` and a C compiler. No Rust toolchain is required. See [Installing an SDK](install-sdk.md) for offline archives or building from source.
 
 ## 2. Join and serve
 
@@ -24,7 +22,6 @@ import (
 	"context"
 	"log"
 	"net/http"
-	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -66,9 +63,7 @@ func main() {
 }
 ```
 
-The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Keep
-it in the environment or a secret store; never in `main.go`, a test fixture or a
-committed `.env`.
+The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Create the key under **Join keys** in the panel (`https://app.latchet.dev`), and keep it in the environment or a secret store; never put it in `main.go`, a test fixture or a committed `.env`.
 
 `node.Listen` publishes the port over the same number the HTTP server would use,
 so peers address `api:8000`. The process opens no host port. If the application must keep a normal listener as well (a
@@ -99,11 +94,7 @@ opens `127.0.0.1:15432` and the client connects to `127.0.0.1`.
 
 ## 4. Build the image
 
-Build the service with cgo enabled in a stage that contains a C toolchain and
-the SDK archive for the target OS and architecture. Copy the linked service
-binary into the runtime image. Pass `LATCHET_JOIN` at startup, never at build
-time, and mount the state directory if the node must keep its identity across
-restarts.
+Build the service with `CGO_ENABLED=1` in a stage that has Go and a C compiler (`gcc` or `clang`). The Go module includes the prebuilt static libraries for Linux and macOS, so `go build` links them directly. Copy the compiled service binary into the runtime image. Pass `LATCHET_JOIN` at runtime, and mount the state directory if the node must keep its identity across restarts.
 
 ## 5. Draft the policy
 
@@ -118,7 +109,7 @@ deny test:
  "endpoints": []}
 ```
 
-Hand the operator the draft and the [review steps](workflow.md#5-hand-the-draft-to-the-human).
+Submit the draft as a proposal under **Access** in the panel (`https://app.latchet.dev`) or through the API, and follow the [review steps](workflow.md#5-hand-the-draft-to-the-human).
 
 ## 6. Verify
 
@@ -134,7 +125,7 @@ no join key or node state.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `undefined: C.latchet_...` or a missing archive | SDK archive missing or wrong `replace` path | follow [Installing an SDK](install-sdk.md) and verify the `replace` path in `go.mod` |
+| `undefined: C.latchet_...` or a missing archive | unsupported platform (Windows) or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.1` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](install-sdk.md) |
 | a link error after an SDK update | the Go build cache kept the old archive | run `go clean -cache` and rebuild |
 | the build fails with `CGO_ENABLED=0` | the module needs cgo and a C toolchain | keep `CGO_ENABLED=1` and install gcc in the build stage |
 | the process exits right after joining | the only work was the node; nothing kept the process alive | `http.Serve` or another blocking call keeps it running |

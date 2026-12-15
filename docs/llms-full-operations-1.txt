@@ -189,8 +189,16 @@ later join key can grant it.
 
 ## Public ingress
 
-Public ingress entries live in the same document and go through the same review
-as policy, because they publish a port on a gateway's public address:
+On the hosted service (`https://app.latchet.dev`), public ingress is HTTPS-only
+and managed separately under the network's **Public ingress** tab (or
+`POST /api/v1/orgs/<org>/networks/<network>/ingress`), terminated by Latchet's
+edge servers. Leave `"endpoints": []` in hosted policy documents. For raw
+public TCP or UDP services behind your own reverse proxy, see
+[Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md).
+
+On a self-hosted server running a `--gateway` node, public ingress entries live
+in the policy document's `endpoints` array and go through the same review as
+policy, because they publish a port on a gateway's public address:
 
 ```json
 {"name": "demo", "gateway": "node:gw1", "listen": "tcp:8443",
@@ -199,8 +207,9 @@ as policy, because they publish a port on a gateway's public address:
 ```
 
 `allow_cidrs` is required; the whole internet must be written as
-`0.0.0.0/0`. `expires_at` is optional and must be in the future. A public ingress
-adds exactly one implicit permission (gateway → target port) and nothing else.
+`0.0.0.0/0`. `expires_at` is optional and must be in the future. A gateway
+public ingress entry adds one implicit permission (gateway → target port) and
+nothing else.
 
 An agent must never add public ingress on its own initiative, and never at all
 without the human explicitly asking for it: it is a public port, and it goes
@@ -293,15 +302,13 @@ What that means in practice:
    Routes above): the router, the real targets and ports, and the real sources.
 6. Leave `endpoints` exactly as the human's current intent requires; usually
    `[]`.
-7. Ask the operator to run the read-only check below.
-8. Give the draft to the operator to propose, review and apply.
-
-For the operator: set `SERVER_DATA_DIR` to the running server’s data directory.
-To check `latchet-policy.json` without creating a proposal:
-
-```sh
-latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json
-```
+7. Submit `latchet-policy.json` as a proposal on the hosted service
+   (`https://app.latchet.dev`) using a `propose`-scoped API token (see
+   [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human)), or
+   hand the file to the human to submit in the panel's **Access** tab.
+8. Wait for the human to review the reachability diff and `widening` report in
+   the panel and select **Approve and apply**. For self-hosted servers, see
+   [Self-hosted](reference/policy-guide.md#self-hosted).
 
 ## Counter-examples
 
@@ -372,9 +379,10 @@ policy is the first gate and it should already say no.
 
 ## If an access is denied
 
-`latchet doctor --json --connect NODE:PORT` names the failing check, and the
-operator can run `latchet-server admin policy explain SRC DST tcp:PORT` for the
-matching rule. Read the reason before changing anything:
+`latchet doctor --json --connect NODE:PORT` names the failing check. On the
+hosted service (`https://app.latchet.dev`), the human can inspect recent denied
+connections under the network's **Activity** tab and active rules under
+**Access**. Read the reason before changing anything:
 
 - `default_deny`: the policy has no rule for this triple. Ask the human for a
   rule or a narrower draft.
@@ -384,13 +392,28 @@ matching rule. Read the reason before changing anything:
 
 See [Guardrails](reference/guardrails.md) for denial handling rules.
 
+## Self-hosted
+
+On a self-hosted `latchet-server`, set `SERVER_DATA_DIR` to the running
+server's data directory and run policy commands on the administration machine
+(see [Operate a Latchet server](operator/server.md)):
+
+```sh
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy propose latchet-policy.json
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy apply "$PROPOSAL_ID" --yes-i-reviewed "$PROPOSAL_ID"
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy explain SRC DST tcp:PORT
+```
+
 
 <!-- source: https://docs.latchet.dev/reference/cold-standby.md -->
 
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Running a standby control plane
 
-This page describes **cold standby**: one primary `latchet-server` runs, a
+This page applies to **self-hosted** `latchet-server` deployments (hosted
+networks at `https://app.latchet.dev` manage control-plane availability for
+you). It describes **cold standby**: one primary `latchet-server` runs, a
 second machine holds a restored copy, and an operator switches them manually.
 
 **At most one control plane may serve a network at any time.** Running two
@@ -473,7 +496,8 @@ both the primary and standby addresses:
 latchet-server --data /srv/latchet init --advertise primary.example.net --advertise standby.example.net
 ```
 
-For relay deployment, NAT configuration, and relay key rotation, see
+For server setup and relay deployment, see
+[Operate a Latchet server](operator/server.md) and
 [Operate a Latchet relay](operator/relay.md).
 
 
@@ -498,11 +522,7 @@ In the Latchet Agent Skill, the profile tool replaces the placeholders {client} 
 
    Selectors must be `node:<name>` or `tag:<tag>`; wildcards are refused.
 3. A fragment is already a complete `latchet-policy.json` for that one service, with `endpoints` empty. To merge several services into one draft, concatenate their `rules` and their `tests` and keep one `endpoints` list; add `routes` only when the deployment has a router. Keep every deny test.
-4. Check the draft read-only and let the human propose it:
-
-   ```sh
-   latchet-server --data DIR admin policy check latchet-policy.json
-   ```
+4. Submit the draft as a proposal on the hosted service (`https://app.latchet.dev`, see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human)) or hand `latchet-policy.json` to the human to review and approve in the panel's **Access** tab. On a self-hosted server, see the [Self-hosted](reference/policy-guide.md#self-hosted) section of the policy guide to check and propose the draft with `latchet-server`.
 
 ## Profiles
 
@@ -781,16 +801,21 @@ In-memory data store that speaks RESP.
 
 # Verify an approval log
 
-An auditor can verify a Latchet approval log export without contacting the
-control plane. The log records policy applies, cross-organization approvals and
-cross-organization revocations. Each entry identifies the document by its digest;
-the export contains neither the document nor application traffic.
+On the hosted service at <https://app.latchet.dev>, view or export organization
+audit logs as JSONL or CSV from the **Audit log** page or the hosted REST API.
+
+`latchet audit verify` verifies a self-hosted `latchet-server` approval log
+export offline without contacting the control plane. The self-hosted approval
+log records policy applies, node tag changes, cross-organization approvals and
+cross-organization revocations. Each entry identifies the document by its
+digest; the export contains neither the document nor application traffic.
 
 ## Check one export
 
-Ask the operator for an export directory (`latchet-server admin audit export --out export`)
-and the log public key (`latchet-server admin audit key`). Get the public key over a
-trusted channel and set `LOG_KEY` to its 64 hexadecimal characters.
+On a self-hosted server, ask the operator for an export directory
+(`latchet-server admin audit export --out export`) and the log public key
+(`latchet-server admin audit key`). Get the public key over a trusted channel
+and set `LOG_KEY` to its 64 hexadecimal characters.
 
 ```sh
 latchet audit verify export --log-key "$LOG_KEY"
@@ -868,8 +893,11 @@ sha256sum -c --ignore-missing SHA256SUMS          # Linux
 shasum -a 256 -c --ignore-missing SHA256SUMS      # macOS
 ```
 
-Each file you downloaded must print `OK`. `--ignore-missing` skips the archives
-for other platforms that you did not download.
+On Windows (PowerShell), compare the output of `Get-FileHash <archive>.zip -Algorithm SHA256`
+with the matching line in `SHA256SUMS`.
+
+Each file you downloaded must print `OK` (or match the digest in `SHA256SUMS`).
+`--ignore-missing` skips the archives for other platforms that you did not download.
 
 
 <!-- source: https://docs.latchet.dev/threat-model.md -->
@@ -889,7 +917,7 @@ an attacker gains by compromising one part of a deployment.
 | Join keys | A join key lets a new node enter the network with the tags the key grants. It is a bearer credential until it expires or is revoked. |
 | Node and service inventory (the network map) | Names, addresses, published ports, tags and connection metadata. It is sensitive even when payload is not. |
 | Availability | The network must not be trivially turned off by an outsider or by one bad peer. |
-| Server state | Nodes, keys, policy and the proposal history live in one file on the control host. |
+| Server state | Nodes, keys, policy and the proposal history held by the control plane. |
 | Approval log key (`audit.key`) | The control plane signs the policy-apply log with it. Whoever holds it can forge log entries and checkpoints. |
 
 ## 2. Trust boundaries
@@ -914,12 +942,14 @@ an attacker gains by compromising one part of a deployment.
    signed by the server; the node is authenticated by a cookie bound to its
    source address and a signature over the relay key. Until authentication
    succeeds the relay stores no per-client state.
-5. **Admin to control plane.** Policy changes, public ingress changes, join
-   key creation and node removal exist only on a local Unix socket that the
-   control process creates with owner-only permissions. There is no network
-   path to those operations. The one bounded exception is child-token minting by
-   a node that joined with a delegable key: it can only create shorter lived,
-   narrower identities inside a scope a human set on its own key (section 6.2).
+5. **Admin to control plane.** On the hosted service, policy changes, public
+   ingress changes, join key creation and node removal go through the
+   authenticated web panel and REST API; on a self-hosted control server they
+   exist only on a local Unix socket created with owner-only permissions. There
+   is no path to those operations over the node control channel or SDK. The one
+   bounded exception is child-token minting by a node that joined with a
+   delegable key: it can only create shorter lived, narrower identities inside a
+   scope a human set on its own key (section 6.2).
 6. **Internet to gateway.** A public ingress listener is the only port Latchet
    opens to the internet, and it accepts only the source ranges in its policy
    entry. Anyone who can reach it is untrusted.
@@ -1010,7 +1040,9 @@ gives an attacker:
   gateway cannot reach other in-network services beyond those entries.
 
 Operators should treat a public ingress gateway as part of the internet-facing
-attack surface and run it with as little else as possible.
+attack surface and run it with as little else as possible. On the hosted
+service at `https://app.latchet.dev`, public ingress is HTTPS-only and
+terminates at hosted edge servers.
 
 ## 6. A compromised node inside the network
 
@@ -1114,8 +1146,10 @@ child it created.
   loopback connections (section 12), and the node does not widen access by itself.
 - **What a compromised local process cannot do**: change policy, create join
   keys, create public ingress entries or remove nodes. Those operations exist
-  only on the control plane's local admin socket, which the client does not
-  expose over any SDK or network path. A process on a node that joined
+  only on the control plane's administration interface (the authenticated panel
+  and REST API on the hosted service, or the local admin socket on a self-hosted
+  server), which the client does not expose over any SDK or node control
+  channel. A process on a node that joined
   with a delegable key can mint the bounded child tokens of section 6.2; that is
   the only key creation reachable from a node, and the command
   line exposes no way to call it.
@@ -1221,7 +1255,7 @@ an older policy version. Delegation is not available in a locked network.
 
 ## 11. The approval log
 
-The control plane records every successful policy apply in an append-only
+The self-hosted control plane records every successful policy apply in an append-only
 verifiable log in its data directory with a signed C2SP
 `tlog-checkpoint` after each entry. The checkpoint is signed with a separate
 ed25519 key (`audit.key`, mode 0600) that is not the server identity key. The
@@ -1423,7 +1457,7 @@ machines nobody sits at, use a join key instead (see
 curl -fsSL https://get.latchet.dev | sh
 ```
 
-The installer prints a link and a short code, and opens the link when the
+The installer prints a link and a code, and opens the link when the
 session has a browser. Confirm in the browser that this machine may join, and
 the installer carries on by itself. This runs `latchet login`; see
 [Command line reference](reference/cli.md#daemon). A self-hosted server has
@@ -1559,8 +1593,10 @@ The installer places files under `%ProgramFiles%\Latchet` and registers a
 PowerShell.
 
 Pass `-User` to install under `%LOCALAPPDATA%\Latchet` without Administrator
-rights, or `-Ephemeral` for a temporary in-memory node. In CI, set
-`LATCHET_JOIN` and omit `-Key`.
+rights, or `-Ephemeral` for a temporary in-memory node. When signing in with
+the browser, pass `-Kind server` to record the node as a server instead of a
+computer, and `-Network ID` to preselect that network on the confirmation page.
+In CI, set `LATCHET_JOIN` and omit `-Key`.
 
 Pass `-LocalProxy` to also turn on the local HTTP proxy. With `-User` (and
 without `-Ephemeral`), Latchet sets the current user's automatic proxy URL (PAC)
@@ -1755,7 +1791,9 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorActio
   leaves behind, local state directory (`node.key`, `state.json`, daemon
   socket, logs), and `/etc/latchet`.
 * **Kept:** application code and data, other services, and the node record on
-  the control plane (remove it with `latchet-server admin node remove NAME`).
+  the control plane (remove it on the **Nodes** tab of the panel at
+  <https://app.latchet.dev>, or on a self-hosted server with
+  `latchet-server admin node remove NAME`).
 
 
 <!-- source: https://docs.latchet.dev/operator/kubernetes.md -->
@@ -1764,6 +1802,10 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorActio
 
 Run a Latchet node in your cluster without root privileges, a virtual network
 device, or `NET_ADMIN`. Configure it through Helm values or a `ConfigMap`.
+
+Create a join key on the **Join keys** tab of your network at
+<https://app.latchet.dev> (or on your self-hosted control server) and export it
+as `LATCHET_JOIN` before running the commands below.
 
 ## Install with Helm (recommended)
 
@@ -1878,6 +1920,9 @@ kubectl -n latchet logs -l app.kubernetes.io/name=latchet
 <!-- source: https://docs.latchet.dev/operator/server.md -->
 
 # Operating the control server
+
+For self-hosted deployments. The hosted control plane is at
+<https://app.latchet.dev>.
 
 ## Run a server
 

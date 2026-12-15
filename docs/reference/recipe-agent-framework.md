@@ -153,7 +153,9 @@ Add one rule for the caller and the endpoint port, and a deny test:
  "endpoints": []}
 ```
 
-For an off-network endpoint, the access is a route instead of a rule; see
+Submit the draft as a proposal under **Access** in the panel
+(`https://app.latchet.dev`) or through the API so a person can approve it. For
+an off-network endpoint, the access is a route instead of a rule; see
 [Recipe: deploy a router node](recipe-router.md).
 
 ## What goes wrong

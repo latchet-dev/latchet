@@ -41,9 +41,9 @@ export LATCHET_JOIN="$(cat /run/secrets/latchet-join)"
 exec latchet up --router --name connector1 --state-dir /var/lib/latchet/connector1
 ```
 
-- The join key comes from the customer's administrator. Keep it in the
-  environment or a secret store; never in the image, a compose file or a
-  committed `.env`.
+- The join key comes from the customer's administrator (created under **Join
+  keys** in the panel at `https://app.latchet.dev`). Keep it in the environment
+  or a secret store; never in the image, a compose file or a committed `.env`.
 - Give the process a state directory outside the repository so its name and key
   survive a restart.
 - The connector needs outbound access to the control plane and the relay, and
@@ -82,8 +82,10 @@ Explain each part to the human before they propose it:
 - **src**: the vendor nodes or tags, not `*`. A tag is for "every node of this
   kind", which is a decision the customer makes.
 
-A new route is always a widening change: show the human the output of `policy
-check` and wait for approval.
+A new route always widens access. Submit the full policy document as a proposal
+in the panel (**Access**) or through `POST /api/v1/orgs/<org>/networks/<network>/proposals`,
+review the widening report with the human, and wait for them to select
+**Approve and apply**.
 
 Never add an exit route (`0.0.0.0/0`) as part of this: that would let the vendor
 side reach the whole internet through the customer's connector, which is a
@@ -146,3 +148,14 @@ SSLRequest or fetch a known response from an internal HTTP service.
 | `port_not_published` from the connector | the connector's router role is off (`latchet routes` says "router not enabled on the node") | run `latchet set router on` on the connector |
 | the connector cannot reach `10.20.0.5` | the customer's routing or firewall between the connector and the service | report it; the connector does not bypass the customer network |
 | a host name does not resolve | the connector's resolver has no record for `corp.internal` | use the address, or ask the customer to fix DNS for the connector |
+
+## Self-hosted
+
+On a self-hosted server, check, propose and apply the policy draft on the
+administration machine (see [Operate a Latchet server](../operator/server.md)):
+
+```sh
+latchet-server admin policy check latchet-policy.json
+latchet-server admin policy propose latchet-policy.json
+latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+```

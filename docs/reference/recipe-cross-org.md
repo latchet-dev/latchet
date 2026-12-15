@@ -36,9 +36,10 @@ latchet cross-org keygen --out /secure/vak.pem
 ```
 
 The connector's node key is generated where the connector runs. After the
-connector joins the vendor network, its public key and the two network ids
-are the remaining facts the authorization body names; read them from
-`latchet-server admin node list` and the network's `status`.
+connector joins the vendor network, read its public key (`node`) and network ID
+(`network.id`) from `latchet status --json` on the connector, or from **Nodes**
+and **Overview** in the panel (`https://app.latchet.dev`). Those values and the
+customer network ID are the remaining facts the authorization body names.
 
 ## 2. Prepare the connector's directory
 
@@ -83,12 +84,9 @@ every change), the two network ids, the connector's public key,
 public keys in sorted order, one `services` entry per exact address or
 exact host name plus a single TCP port, and the two stream limits.
 
-Both sides record the finished object in their approval logs:
-
-```sh
-latchet-server admin cross-org record --file auth.final.coa --role customer
-latchet-server admin cross-org record --file auth.final.coa --role vendor
-```
+Place the finished `auth.final.coa` file in the connector's watched directory
+(`/etc/latchet/cross-org/`). On a self-hosted server, both sides can also record
+it in their approval logs (see [Self-hosted](#self-hosted)).
 
 ## 4. Run the connector
 
@@ -101,9 +99,9 @@ customer-connector --join /run/secrets/latchet-join \
 ```
 
 which is `latchet up --router --cross-org-dir ...` with the join key fed
-from a file. The vendor network's policy still needs the route to the
-connector for the vendor tag; the authorization is the second gate, never a
-replacement.
+from a file. The vendor network's policy still needs an approved route (under
+**Access** in the panel) to the connector for the vendor tag; the authorization
+is the second gate, never a replacement.
 
 ## 5. Narrow or revoke
 
@@ -129,3 +127,15 @@ refused, and narrowing means signing a new authorization.
   re-signing is the only valid path.
 - Do not treat an approval-log entry as the grant: the signed `.coa` file is the
   grant.
+
+## Self-hosted
+
+Self-hosted control servers can also inspect node keys and record signed
+authorizations in their approval logs (see
+[Operate a Latchet server](../operator/server.md)):
+
+```sh
+latchet-server admin node list
+latchet-server admin cross-org record --file auth.final.coa --role customer
+latchet-server admin cross-org record --file auth.final.coa --role vendor
+```

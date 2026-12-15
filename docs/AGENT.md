@@ -11,30 +11,34 @@ nodes publish; no root and no public port.
 ## Rules
 
 - A port that is not published is unreachable. Who can reach a published port
-  is set by the policy. A network from `latchet-server init`, and the first
-  network the hosted panel creates, start with a rule that lets every node reach
-  every other node. A network created through the hosted API starts with no
-  rule.
+  is set by the policy. The first network the hosted panel creates starts with
+  a rule that lets every node reach every other node, while networks created
+  through the hosted API start with no rule. A self-hosted network from
+  `latchet-server init` also starts open.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
-- Keys and join keys never go into code, logs, commits or reports.
-- Never change the live policy. Write drafts and hand them to the human; only
-  they check, propose and apply.
+- Keys, join keys and API tokens never go into code, logs, commits or reports.
+- Never approve or apply a live policy. Write drafts (and, on the hosted
+  service, submit them as proposals with a `propose`-scoped API token) and hand
+  them to the human; only a person approves and applies policy.
 
 ## Commands
 
 ```sh
-latchet up --name api                          # join and run the daemon (reads LATCHET_JOIN)
 latchet login                                  # hosted service: the human confirms this machine in the browser
+latchet up --name api                          # join with LATCHET_JOIN and run the daemon
 latchet status --json                          # is this node registered, who are its peers
 latchet expose add 8000 --target 127.0.0.1:8000 --json   # publish a local service
 latchet forward add 15432 db:5432 --json           # reach a peer port on 127.0.0.1:15432
 latchet forward add 47984,47998-48000 gamepc       # several ports at once; see cli.md
-latchet-server admin policy check latchet-policy.json  # the human runs this on the admin machine
 ```
 
 Write the policy draft to `latchet-policy.json` (rules, tests with at least one
-`deny`, `endpoints: []`). Any command accepts `--help`; every command has `--json`.
+`deny`, `endpoints: []`). On the hosted service (`https://app.latchet.dev`),
+submit the draft as a proposal via the REST API or hand it to the human to
+review in the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human);
+self-hosted commands are in its [Self-hosted](reference/workflow.md#self-hosted) section).
+Any command accepts `--help`; every command has `--json`.
 
 ## Where to read next
 
@@ -50,6 +54,7 @@ Read only the file the task needs.
 | Install the SDKs | [Installing an SDK](reference/install-sdk.md) |
 | Integration recipes (web services, MCP, models, databases, containers, CI) | [Add Latchet to a project](reference/workflow.md#2-choose-the-integration) |
 | Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md) |
+| Open a private service in the user's browser or proxy app | [Use private DNS in the user's browser or proxy app](reference/browser-access.md) |
 | Sub-agent identities | [Recipe: mint an identity for a sub-agent](reference/recipe-delegation.md) |
 | Handle an error code | [Handling errors](reference/error-codes.md) |
 | All safety limits | [Guardrails](reference/guardrails.md) |
