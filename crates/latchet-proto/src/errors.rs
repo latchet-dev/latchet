@@ -463,7 +463,7 @@ impl ErrorCode {
             ErrorCode::InvalidEndpoint => "Check the gateway, target, protocol, port and CIDR list, then regenerate the proposal.",
             ErrorCode::InvalidArgument => "Run the command with --help to see the accepted values.",
             ErrorCode::StateCorrupt => "Restore the state directory from a backup, or join again with a fresh join key.",
-            ErrorCode::StateOld => "Remove this node in the dashboard or with latchet-server admin node remove, move the state directory away, then join again with an account login or a new join key.",
+            ErrorCode::StateOld => "Remove this node in the panel or with latchet-server admin node remove, move the state directory away, then join again with an account login or a new join key.",
             ErrorCode::PermissionDenied => "Run the command as a user that owns the state directory, or fix its permissions.",
             ErrorCode::IoError => "Check that the path exists and is writable, then retry.",
             ErrorCode::NotRunning => "Start the daemon with latchet up, then retry.",
