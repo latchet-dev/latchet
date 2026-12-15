@@ -1,14 +1,12 @@
-<!-- source-sha256: 3ad7b32000fee4f3d9a0a67164dea7bec1f47bcd3d2d3b0e36f21d7702d42198 -->
+<!-- source-sha256: e4e9c7c727db158d8b096c4a210afa94896bde5ac7b0fc1b1231b476087ce0dd -->
 # 快速开始
 
-把两个 Python 进程接入托管服务上的私有网络，并让一个进程访问另一个进程提供的 HTTP 服务。想自己运行控制服务器，看[自己运行服务端](#自己运行服务端)。
-
-需要 Python 3.9 或更新版本，以及一个邮箱地址。
+把两个 Python 进程接入你的网络，并让一个进程访问另一个进程提供的 HTTP 服务。需要 Python 3.9 或更新版本，以及一个邮箱地址。
 
 ## 1. 打开你的网络
 
 1. 打开 <https://app.latchet.dev>，用邮箱地址登录。
-2. 面板会在第一次登录时创建你的第一个网络，打开它。这第一个网络允许所有节点互相访问；之后可以用[策略规则](reference/policy-guide.md)收窄。通过 API 创建的网络一开始没有任何规则。
+2. 打开面板为你创建好的网络。
 
 ## 2. 创建两把加入密钥
 
@@ -19,7 +17,7 @@
 3. 复制密钥。面板只显示一次。
 4. 重复一次，创建第二把。
 
-在两个终端里各设置一把密钥。不要把密钥写进文件或 shell 历史。
+在两个终端里，各按提示粘贴一把密钥。密钥不会写进文件或 shell 历史。
 
 ```sh
 read -rs LATCHET_JOIN && export LATCHET_JOIN
@@ -51,7 +49,7 @@ async def main():
 asyncio.run(main())
 ```
 
-目录 `./web-state` 保存节点的密钥和名称，不要放进版本控制。单次密钥只能用一次；再次运行时节点从这个目录重新连接，所以每次都在同一个文件夹里运行 `server.py`。
+目录 `./web-state` 保存节点的密钥和名称，不要放进版本控制。单次密钥只能用一次，所以每次都在同一个文件夹里运行 `server.py`。节点会从这个目录重新连接。
 
 在第一个终端里运行：
 
@@ -82,7 +80,7 @@ async def main():
 asyncio.run(main())
 ```
 
-在第二个终端里，把第二把密钥设为 `LATCHET_JOIN`，然后运行。每次都在同一个文件夹里运行，这样才能再次找到 `./client-state`：
+在第二个终端里，把第二把密钥设为 `LATCHET_JOIN`，然后运行。每次都在同一个文件夹里运行：
 
 ```sh
 python client.py
@@ -92,17 +90,19 @@ python client.py
 HTTP/1.0 200 OK
 ```
 
-第一个终端会记录这次请求。用 Ctrl+C 停掉 `server.py`。节点 `web` 的身份保存在 `./web-state`，下次启动 `server.py` 时仍以 `web` 的身份回来。SDK 的调用见 [Python 参考](reference/api-python.md)，其他语言见[安装 SDK](reference/install-sdk.md)。
+第一个终端会记录这次请求。用 Ctrl+C 停掉 `server.py`。下次启动它时，节点仍以 `web` 的身份回来。
+
+SDK 的调用见 [Python 参考](reference/api-python.md)。其他语言见[安装 SDK](reference/install-sdk.md)。要接入真实机器，见[安装 Latchet 节点](operator/install.md)。
 
 ## 自己运行服务端
 
-在本机建一个网络，接入两个节点，再从一个节点访问另一个节点发布的服务。
+这个演示在你本机运行自己的控制服务器，接入两个节点，再从一个节点访问另一个节点发布的服务。它用的是这台服务器给出的加入密钥，不是托管服务的密钥。
 
-这个演示会在你本机起一个自己的控制服务器，所以用的是这台服务器给出的加入密钥。要把真实机器接入托管服务，看[安装 Latchet 节点](operator/install.md)，在浏览器里登录确认就行，不需要密钥。下面的步骤要在同一个 Bash 会话里做完。开始前先装好 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）和 `latchet-server`（用容器镜像，或者在 [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) 里运行 `cargo build --release -p latchet-server`，见[运行控制服务器](operator/server.md#run-a-server)），并确认 `PATH` 里有 Python 3 和 `curl`。
+请在同一个 Bash 会话里做完。需要 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）、`latchet-server`（见[运行控制服务器](operator/server.md#run-a-server)）、Python 3 和 `curl`。
 
 ### 1. 准备临时工作目录
 
-建一个临时目录，再写一个退出时停掉演示进程的函数。
+建一个临时目录，再写一个清理函数，退出时停掉演示进程。
 
 ```sh
 DEMO="$(mktemp -d)"
@@ -118,7 +118,7 @@ trap cleanup EXIT
 
 ### 2. 创建网络
 
-初始化网络并启动控制服务器。加入密钥放在环境变量 `LATCHET_JOIN` 里，不要写进文件。
+初始化网络并启动控制服务器。加入密钥放在 `LATCHET_JOIN` 里，不写进文件。
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
@@ -132,7 +132,7 @@ pids+=("$!")
 
 ### 3. 接入两个节点
 
-启动 `alice` 和 `bob`，等它们注册完，再从 `alice` ping `bob`。
+启动 `alice` 和 `bob`，等两者都上线，再从 `alice` ping `bob`。
 
 ```sh
 LATCHET_JOIN="$LATCHET_JOIN" latchet up --state-dir "$DEMO/alice" --name alice > "$DEMO/alice.log" 2>&1 &
@@ -165,7 +165,7 @@ latchet ping bob --json --state-dir "$DEMO/alice"
 
 ### 4. 发布并访问服务
 
-在 `alice` 的 `18080` 端口起一个 HTTP 服务并发布出去，再在 `bob` 上把本地 `18081` 转发到 `alice:18080`，然后请求它：
+在 `alice` 的 18080 端口起一个 HTTP 服务并发布出去。在 `bob` 上把本地 18081 端口转发到它，然后请求：
 
 ```sh
 mkdir "$DEMO/www"
@@ -198,5 +198,5 @@ rm -r -- "${DEMO:?}"
 ## 下一步
 
 - 用[安装 Latchet 节点](operator/install.md)接入真实的 Linux、macOS 或 Windows 主机（页面里也有卸载命令）。
-- 接入更多机器之前，先按[策略编写指南](reference/policy-guide.md)把演示用的策略换成只放行必要访问的规则。
+- 接入更多机器之前，先用[策略规则](reference/policy-guide.md)限制谁能访问什么。
 - 连不通时，看[故障排查](troubleshooting.md)，或者运行 `latchet doctor --report`。

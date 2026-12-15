@@ -1,19 +1,21 @@
-<!-- source-sha256: 4e69869a08429637bec0e165f8f31c89e309951907117f1975608386f107b7d2 -->
+<!-- source-sha256: 4f3f8e626ecfca41f3f7a81f7c54d23e848228075317cfa0e0250162e4971834 -->
 # 在浏览器、curl 和 git 里使用私有域名
 
-节点会在本机开一个小代理。在用户模式（非 root、非临时节点）下打开后，Latchet 会把系统自动代理配置（PAC）指向 `http://127.0.0.1:7378/latchet/proxy.pac`，浏览器马上就能直接用私有域名访问私网里的服务，看到的是服务自己的证书。不用虚拟网卡，也不改系统 DNS。
-
-私有域名由 Latchet 转发，其他地址由本机直接连，所以代理可以一直开着，不影响别的访问；守护进程停止时，浏览器会回落直连。
+节点可以在本机开一个小代理，浏览器就能直接用私有域名访问服务，看到的是服务自己的证书。不用虚拟网卡，也不改系统 DNS。
 
 ```sh
 latchet set local-proxy on
 ```
 
-如果本机已经有自己的系统代理或 PAC，Latchet 不会覆盖，只打印一句话告诉你发生了什么、可以怎么做。关掉代理（`latchet set local-proxy off`）、停止节点或卸载时，会自动还原之前的设置。用 Clash、Surge 这类代理软件的话，可以由你或 coding agent 往规则里加 Latchet（见 [agent 指南](../reference/browser-access.md)）。
+私有域名由 Latchet 转发，其他地址由本机直接连，所以代理可以一直开着。
+
+在非 root、非临时节点上打开后，Latchet 还会把系统自动代理配置（PAC）指向 `http://127.0.0.1:7378/latchet/proxy.pac`。如果本机已经有自己的系统代理或 PAC，Latchet 不会覆盖，只打印一句话告诉你可以怎么加。关掉 `local-proxy`、停止节点或卸载时，会还原之前的设置。守护进程停止期间，浏览器直连。
+
+用 Clash、Surge 这类代理软件的话，可以由你或 coding agent 往规则里加 Latchet（见 [agent 指南](../reference/browser-access.md)）。
 
 ## 启动代理
 
-在运行中的节点上，用 `latchet set local-proxy on` 打开。这个设置会保存下来，下次启动仍然有效。设置它会让守护进程在自己的进程内重新启动节点，需要几秒钟，节点身份不变。也可以在启动时用命令行参数、环境变量或配置文件；启动时声明的设置优先于 `latchet set`。默认地址是 `127.0.0.1:7378`。
+在运行中的节点上，用 `latchet set local-proxy on` 打开。这个设置会保存下来，下次启动仍然有效。设置它会重新启动节点，需要几秒钟，节点身份不变。也可以在启动时用命令行参数、环境变量或配置文件；启动时声明的设置优先于 `latchet set`。默认地址是 `127.0.0.1:7378`。
 
 ```sh
 latchet set local-proxy on                   # 127.0.0.1:7378（简写：latchet local-proxy on）
@@ -142,7 +144,7 @@ latchet local-proxy --json
 
 ### 端口上的规则文件
 
-运行 `latchet local-proxy` 可以看到各个地址，脚本里用 `latchet local-proxy --json`。规则文件按当前的 network map 生成，新加的节点或域名下次拉取就会出现。
+运行 `latchet local-proxy` 可以看到各个地址，脚本里用 `latchet local-proxy --json`。规则文件反映网络的最新状态，新加的节点或域名下次拉取就会出现。
 
 | 路径 | 用途 |
 |---|---|

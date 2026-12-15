@@ -1,9 +1,7 @@
-<!-- source-sha256: bbc9b8115da8811107241a8f79e8bc9fad47f559156af1e8aee22504d1ba699a -->
+<!-- source-sha256: 5a5114bec5c349dd066f92340530dba9bc73d844c7bb8668547bf5662b16ef80 -->
 # 安装 Latchet 节点
 
-把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
-
-用托管服务 `https://app.latchet.dev` 的话，在浏览器里登录确认就行，不需要密钥。CI、容器、Kubernetes、批量部署和没人守着的机器，才用加入密钥（见[用加入密钥无人值守安装](#用加入密钥无人值守安装)）。
+把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
 
 ## Linux 和 macOS
 
@@ -11,37 +9,46 @@
 curl -fsSL https://get.latchet.dev | sh
 ```
 
-安装脚本会打印一个链接和一个验证码；会话里有浏览器的话，它会直接帮你打开链接。在浏览器里确认这台机器可以加入，脚本就会自己接着装完。这一步跑的是 `latchet login`，见 [CLI 参考](../reference/cli.md#daemon)。自己部署的服务器没有登录页面，要按下面的写法传加入密钥。
+安装脚本会打印一个链接和一个验证码；有浏览器的话会直接帮你打开链接。在浏览器里确认这台机器可以加入，脚本就会自己装完。自己部署的服务器没有登录页面，请用加入密钥。
 
-安装脚本把 `latchet` 放到 `/usr/local/bin`，状态存在 `/var/lib/latchet`，并注册开机自启服务（Linux 用 systemd，macOS 用 launchd）。用 `root` 或 `sudo` 看状态：
+安装脚本把 `latchet` 放到 `/usr/local/bin`，状态存在 `/var/lib/latchet`，并注册开机自启服务（Linux 用 systemd，macOS 用 launchd）。用 `sudo` 看状态：
 
 ```sh
 sudo latchet status
 ```
 
-没有 systemd 的 Linux 主机上，守护进程在后台运行。
+支持 x64 和 ARM64。Linux 还支持 RISC-V 64 位，要求 glibc 2.34 或更新（Ubuntu 22.04、Debian 12 及以后）。没有 systemd 的 Linux 上，守护进程在后台运行。
 
-RISC-V（riscv64）Linux 上，安装脚本要求 glibc 2.34 或更新，也就是 Ubuntu 22.04、Debian 12 及以后的版本。
+### 选项
 
-加 `--user` 可以不用 root，装到 `~/.local/bin`，状态放在 `~/.latchet`。节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。
+| 选项 | 作用 |
+| --- | --- |
+| `--user` | 不用 root，装到 `~/.local/bin`，状态放在 `~/.latchet`。 |
+| `--tun` | 开启 TUN（见[用户态还是 TUN](#用户态还是-tun)）。需要 root，所以不能和 `--user` 一起用。 |
+| `--local-proxy` | 开启本机 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。可以和其他选项一起用。 |
+| `--name <node-name>` | 设置节点名。 |
+| `--router` | 允许这个节点按策略放行的路由替其他节点转发流量。 |
+| `--gateway` | 允许这个节点在 1024 以下的端口提供公网入口。 |
+| `--ephemeral` | 节点身份只留在内存里，配合临时加入密钥使用。 |
+| `--kind server` | 把节点记为服务器而不是电脑（仅限浏览器登录）。 |
+| `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
 
-加 `--tun` 开启 TUN（见[用户态还是 TUN](#用户态还是-tun)）。TUN 需要 root，所以 `--tun` 一律装成系统级服务，不能和 `--user` 一起用。
+用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。
 
-加 `--local-proxy` 会同时打开本机的 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。它能和其他选项一起用，包括 `--user` 和 `--ephemeral`。在用户模式（`--user` 且非临时节点）下，只要没有其他系统代理，Latchet 会自动设置自动代理（PAC，Linux GNOME/KDE 为当前用户，macOS 为整机网络服务），浏览器装完就能直接打开私有域名；已有系统代理时不会覆盖。系统安装、root 运行和 `--ephemeral` 临时节点不改系统代理设置，只打印 PAC 地址说明。命令行工具如 `curl`、`git` 可选运行 `eval "$(latchet local-proxy --env)"`。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
-
-`--name NAME` 设置节点名；`--router` 允许这个节点替其他节点转发流量（子网或出口路由，策略允许的才转发）；`--gateway` 用来在 1024 以下的端口提供公网入口；`--ephemeral` 配合临时加入密钥使用，节点身份只留在内存里。
-用浏览器登录时，加 `--kind server` 会把这个节点在账号里记为服务器（默认记为电脑）。`--network ID` 会在确认页预先选中对应网络；从面板复制的安装命令会自带这个参数。
+`--local-proxy` 配合 `--user` 安装时，Latchet 还会把系统的自动代理（PAC）指向这个代理，浏览器就能直接打开私有域名。Linux GNOME 和 KDE 上只对当前用户生效，macOS 上对整台机器生效。已有系统代理时不会覆盖。系统安装、root 运行和 `--ephemeral` 节点不改系统代理，只打印 PAC 地址。`curl` 和 `git` 要用的话，运行 `eval "$(latchet local-proxy --env)"`。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
 
 ## 用加入密钥无人值守安装
 
-加入密钥让机器不用人在浏览器前也能加入。可以把密钥作为参数传进去，也可以设置 `LATCHET_JOIN` 环境变量、命令行里不写密钥，这样密钥不会留在 shell 参数和历史记录里：
+加入密钥让机器不用人在浏览器前也能加入。把密钥作为参数传进去：
 
 ```sh
-curl -fsSL https://get.latchet.dev | sh -s -- 'JOIN_KEY'
+curl -fsSL https://get.latchet.dev | sh -s -- '<join-key>'
 ```
 
+想让密钥不留在 shell 参数和历史记录里，就设置 `LATCHET_JOIN`，命令行里不写密钥：
+
 ```sh
-export LATCHET_JOIN='JOIN_KEY'   # 实际使用时从你的密钥管理里读出来
+export LATCHET_JOIN='<join-key>'   # 实际使用时从你的密钥管理里读出来
 curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 ```
 
@@ -49,9 +56,9 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 
 再运行一次同样的命令就是升级，节点的身份和设置都保持原样。
 
-`--tun`、`--local-proxy`、`--gateway`、`--router` 的作用是打开节点的一项设置，设置存在状态目录里，和 `latchet set tun on` 等命令效果一样。要关掉就用 `latchet set`，例如 `latchet set local-proxy off`；见[设置](../reference/cli.md#settings)。重跑时带上其中某一个，只会打开这一项，其他的不受影响。
+`--tun`、`--local-proxy`、`--gateway`、`--router` 会打开节点的一项设置，和 `latchet set tun on` 等命令效果一样。重跑时带上其中某一个，只会打开这一项，其他的不受影响。要关掉就用 `latchet set`，例如 `latchet set local-proxy off`；见[设置](../reference/cli.md#settings)。
 
-TUN 和公网入口还需要服务有相应的权限：建网卡要网络管理权限，公网入口要能监听 1024 以下的端口。设置打开时安装脚本会给这个权限；用 `latchet set` 关掉之后，下次重跑安装就会收回。服务没有这个权限时运行 `latchet set tun on` 会失败并说明原因，节点照常运行；这时改为带 `--tun` 重跑安装。
+TUN 和公网入口还需要服务有相应的权限：建网卡要网络管理权限，公网入口要能监听 1024 以下的端口。设置打开时安装脚本会给这个权限；你关掉设置后，下次重跑安装会收回。如果服务没有这个权限，`latchet set tun on` 会失败，节点照常运行。这时改为带 `--tun` 重跑安装。
 
 Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置。
 
@@ -63,7 +70,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 节点可以用三种方式让本机程序访问网络：
 
-- **HTTP 代理**（`--local-proxy`）：不需要 root，不改系统 DNS。在用户模式（非 root、非临时节点）且没有其他代理时，会自动设置系统自动代理 URL（PAC；Windows 与 Linux GNOME/KDE 仅影响当前用户，macOS 对整机所有本地用户生效），浏览器直接打开私有域名，其余流量照常直连；系统服务、root 运行和 `--ephemeral` 节点不改系统代理设置，只输出手动 PAC 地址。`curl`、`git` 等命令行工具可选用 `latchet local-proxy --env`。见[在浏览器、curl 和 git 里使用私有域名](local-proxy.md)。
+- **HTTP 代理**（`--local-proxy`）：不需要 root，不改系统 DNS。浏览器直接打开私有域名，其余流量照旧。`curl`、`git` 可以用 `latchet local-proxy --env` 接入。见[在浏览器、curl 和 git 里使用私有域名](local-proxy.md)。
 - **端口转发**：不需要 root，不改系统设置。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。
 - **TUN**（`--tun`）：需要 root，Windows 上需要管理员权限。节点会添加网卡、路由和 DNS 设置，所有程序都能直接用节点名访问其他节点，包括 `ping` 和 `ssh`，不读代理设置的程序也一样。支持 Linux、macOS 和 Windows。见 [TUN DNS 集成](node-networking.md#tun-dns-integration)。
 
@@ -71,27 +78,40 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 ## Windows
 
-在 PowerShell（5.1 及以上）中运行；用 `-Name NAME` 设置节点名。Windows 会弹出一次管理员授权，选「是」，安装会在新窗口里继续，按回车后窗口才关闭。不带密钥的话，和 Linux 上一样，脚本会打印一个链接和一个验证码，等你在浏览器里确认：
+在 PowerShell 5.1 或更新版本中运行。Windows 会弹出一次管理员授权，选「是」，安装会在新窗口里继续，按回车后窗口才关闭。和 Linux 上一样，脚本会打印一个链接和一个验证码，等你在浏览器里确认：
 
 ```powershell
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
 ```
 
-无人值守安装时传加入密钥：
+无人值守安装时传加入密钥。CI 里可以设置 `LATCHET_JOIN`，不用传 `-Key`：
 
 ```powershell
-& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key 'JOIN_KEY'
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key '<join-key>'
 ```
 
-安装脚本需要向 Windows 申请管理员权限时，会把加入密钥放在新建文件夹 `%TEMP%\latchet-<随机串>` 里一个名为 `key` 的文件中，交给管理员窗口；只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时整个文件夹也会删除。如果安装脚本在中途被强行结束，这个文件夹可能残留，里面还有密钥；请手动删除，账户有其他人共用的话，再撤销这把密钥。
+安装脚本会把加入密钥写进新建文件夹 `%TEMP%\latchet-<随机串>` 里名为 `key` 的文件，交给管理员窗口。只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时删除整个文件夹。如果安装脚本中途被强行结束，文件夹可能残留，里面还有密钥。请手动删除；账户有其他人共用的话，再撤销这把密钥。
 
 安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。`latchet status`、`latchet expose`、`latchet ping`、`latchet logout` 都要在管理员 PowerShell 里运行。
 
-加 `-User` 可以不要管理员权限，装到 `%LOCALAPPDATA%\Latchet`；加 `-Ephemeral` 启动只留在内存里的临时节点。用浏览器登录时，加 `-Kind server` 会把这个节点记为服务器（默认记为电脑），加 `-Network ID` 会在确认页预先选中对应网络。CI 里设置 `LATCHET_JOIN` 环境变量，不用传 `-Key`。
+### Windows 选项
 
-加 `-LocalProxy` 会同时打开本机的 HTTP 代理。配合 `-User`（且不带 `-Ephemeral`）安装且本机没有其他系统代理时，Latchet 会自动设置当前用户的自动代理 URL（PAC），不需要管理员权限，浏览器直接可用；系统安装（SYSTEM 计划任务）和 `-Ephemeral` 临时节点不改用户代理设置，只打印 PAC 地址说明。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，可选运行 `latchet local-proxy --env | Invoke-Expression`。
+| 选项 | 作用 |
+| --- | --- |
+| `-User` | 不要管理员权限，装到 `%LOCALAPPDATA%\Latchet`。 |
+| `-Ephemeral` | 启动只留在内存里的临时节点。 |
+| `-Name <node-name>` | 设置节点名。 |
+| `-Router` | 允许这个节点按策略放行的路由替其他节点转发流量。 |
+| `-Kind server` | 把节点记为服务器而不是电脑（仅限浏览器登录）。 |
+| `-Network <network>` | 在确认页预先选中这个网络。 |
+| `-LocalProxy` | 开启本机 HTTP 代理。 |
+| `-Tun` | 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping <node-name>`。需要管理员权限，所以装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。 |
 
-加 `-Tun` 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping NAME`。TUN 需要管理员权限，所以 `-Tun` 安装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。授权时选「否」就什么都不装；想不装网卡，改用 `-User -LocalProxy`。安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
+`-LocalProxy` 配合 `-User`（且不带 `-Ephemeral`）安装、本机又没有其他系统代理时，Latchet 会设置当前用户的自动代理 URL（PAC）。浏览器直接可用，不需要管理员权限。系统安装（SYSTEM 身份）和 `-Ephemeral` 节点不改代理设置，只打印 PAC 地址。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，运行 `latchet local-proxy --env | Invoke-Expression`。
+
+在管理员授权提示里选「否」，就什么都不装。想不装网卡，改用 `-User -LocalProxy`。
+
+用 `-Tun` 时，安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
 
 ## Docker
 
@@ -150,7 +170,9 @@ docker run -d --name latchet-tun --restart unless-stopped -e LATCHET_JOIN \
 
 ## 校验下载包
 
-安装脚本解压前会校验 SHA-256。Windows 的 `System32\OpenSSH` 或 `PATH` 里有 `ssh-keygen`（OpenSSH 8.2 或更新）的话，还会用内置的发布公钥验 `SHA256SUMS.sig`；没有，或者已装的 `ssh-keygen` 读不了内置的发布公钥（Windows 10 自带的 OpenSSH 是 8.1，近期的累积更新会换成 9.5），安装脚本会明说，只校验 SHA-256。这个判断只取决于本机工具和内置公钥，与下载的签名文件无关。`ssh-keygen` 读得了公钥时，签名验不过就会中止安装。手动校验见[校验发布包](../verify.md)。
+安装脚本解压前会校验 SHA-256。Windows 的 `System32\OpenSSH` 或 `PATH` 里有 `ssh-keygen`（OpenSSH 8.2 或更新）的话，还会用内置的发布公钥验 `SHA256SUMS.sig`。
+
+没有 `ssh-keygen`，或者已装的读不了内置的发布公钥（Windows 10 自带 OpenSSH 8.1，近期的累积更新会换掉它），安装脚本会明说，并只校验 SHA-256。用哪种校验只取决于本机工具，与下载的签名文件无关。校验了签名但验不过，就会中止安装。手动校验见[校验发布包](../verify.md)。
 
 ## 卸载
 
@@ -250,4 +272,4 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorActio
 ### 删除内容与保留内容
 
 * **会删**：`latchet` 二进制；systemd unit、launchd plist、LaunchAgent、Windows 计划任务；Windows TUN 模式留下的 DNS 规则和 hosts 文件里的标记块；本地状态目录（`node.key`、`state.json`、守护进程 socket、日志）；`/etc/latchet`。
-* **不动**：应用代码和数据、其他服务，以及控制面上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server admin node remove NAME` 删除）。
+* **不动**：应用代码和数据、其他服务，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server admin node remove <node-name>` 删除）。

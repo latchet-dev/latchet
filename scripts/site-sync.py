@@ -97,7 +97,7 @@ SECTION_LABELS = {
         "Full text": "\u5168\u6587\uff08LLM\uff09",
         "SDK": "SDK",
         "CLI": "CLI",
-        "Recipes": "\u914d\u65b9",
+        "Recipes": "\u793a\u4f8b",
         "Guides": "\u6307\u5357",
     },
 }

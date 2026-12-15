@@ -1,13 +1,9 @@
-<!-- source-sha256: 527816fd1ab7f06eca3a1783b8ffa1e8fa3b33b562a0334acd19dfb995276d8e -->
+<!-- source-sha256: 264051fc3b325b32bc7bcf3686eecbee0335c9622bd5352f86f164e1f48e34e8 -->
 # 安装 SDK
 
-Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。
+Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
 
 ## Python
-
-<!-- sdk-footprint:python -->
-在 Linux x86_64 上实测（体积 `v0.2.0`，内存 `v0.1.0`）：原生扩展 **5.4 MiB**（`.whl` 包 **2.5 MiB**），空闲时多占 **11.6 MiB** 内存（[体积与内存表](../resource-usage.md)）。
-<!-- /sdk-footprint:python -->
 
 ```sh
 pip install latchet
@@ -17,10 +13,6 @@ pip install latchet
 
 ## Node.js
 
-<!-- sdk-footprint:node -->
-在 Linux x64 上实测（体积 `v0.2.0`，内存 `v0.1.0`）：原生 `.node` 扩展 **5.3 MiB**（`.tgz` 包 **2.5 MiB**；macOS arm64 上扩展为 4.6 MiB），空闲时多占 **16.9 MiB** 内存（[体积与内存表](../resource-usage.md)）。
-<!-- /sdk-footprint:node -->
-
 ```sh
 npm install latchet
 ```
@@ -29,7 +21,12 @@ npm install latchet
 
 ## Rust
 
-<!-- sdk-footprint:rust -->
+```sh
+cargo add latchet
+```
+
+需要 Rust 1.89 或更新版本。
+
 在 Linux x86_64 上实测（体积 `v0.2.0`，内存 `v0.1.0`）：默认多出 **7.0 MiB** 二进制体积（把下面的设置加进 `Cargo.toml` 后是 **3.9 MiB**），空闲时多占 **6.7 MiB** 内存（[体积与内存表](../resource-usage.md)）。
 
 Cargo 不会继承依赖库里的 `[profile.release]`。把下面这段加进你应用的 `Cargo.toml`，Linux x86_64 上多出的体积可以降到 **3.9 MiB**：
@@ -53,19 +50,8 @@ opt-level = 3
 [profile.release.package.quinn-udp]
 opt-level = 3
 ```
-<!-- /sdk-footprint:rust -->
-
-```sh
-cargo add latchet
-```
-
-需要 Rust 1.89 或更新版本。
 
 ## Go
-
-<!-- sdk-footprint:go -->
-在 Linux amd64 上实测（体积 `v0.2.0`，内存 `v0.1.0`）：默认多出 **6.9 MiB** 二进制体积（用 `go build -ldflags="-s -w"` 是 **6.3 MiB**；macOS arm64 上去符号后是 8.1 MiB / 5.6 MiB），空闲时多占 **7.7 MiB** 内存（[体积与内存表](../resource-usage.md)）。
-<!-- /sdk-footprint:go -->
 
 ```sh
 go get latchet.dev/latchet@v0.2.1
@@ -74,10 +60,6 @@ go get latchet.dev/latchet@v0.2.1
 需要 Go 1.21 或更新版本。模块里自带 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64）的预编译静态库，`go build` 有 cgo（`CGO_ENABLED=1` 和 C 编译器）就能编译，不需要 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写明编译来源提交。不支持 Windows。`latchet_packet` 构建标签需要 packet 版的库，模块里不包含，需要在源码检出里运行 `bindings/go/build.sh --packet` 构建。
 
 ## Kotlin
-
-<!-- sdk-footprint:kotlin -->
-在 Android arm64-v8a 上实测（体积 `v0.2.0`，内存 `v0.1.0`）：APK 多出 **4.2 MiB**（开启代码和资源压缩；多 ABI 的 AAR 为 **4.4 MiB**），空闲时多占 **5.3 MiB** PSS（Linux JVM 上 `VmRSS` 为 13.6 MiB；[体积与内存表](../resource-usage.md)）。
-<!-- /sdk-footprint:kotlin -->
 
 用 `bindings/kotlin/build.sh` 从源码构建 Android 的 AAR 或 JVM 的 JAR（见[从源码构建](#从源码构建)和 [Kotlin SDK 速查](api-kotlin.md)），然后在 `app/build.gradle.kts` 里连同 `kotlinx-coroutines-core` 一起引用：
 
@@ -89,10 +71,6 @@ dependencies {
 ```
 
 ## Swift
-
-<!-- sdk-footprint:swift -->
-实测（体积 `v0.2.0`，内存 `v0.1.0`）：`ios-arm64` 上静态链接的应用多出 **3.7 MiB**（`macos-arm64` 上 4.2 MiB，Linux x86_64 上 5.0 MiB），iOS 模拟器里空闲时 `phys_footprint` 多出 **1.2 MiB**（Linux 上 `VmRSS` 为 6.9 MiB；[体积与内存表](../resource-usage.md)）。
-<!-- /sdk-footprint:swift -->
 
 从 [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) 克隆仓库，构建原生库（iOS、iOS 模拟器和 macOS 用 `Latchet.xcframework`，Linux x86_64 用 `liblatchet_ffi.a`），再在 `Package.swift` 或 Xcode 里把 `bindings/swift` 加为本地 SwiftPM 依赖（见 [Swift SDK 速查](api-swift.md)）：
 
