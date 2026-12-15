@@ -568,6 +568,23 @@ fn apply_with_backend(
         );
     }
     let existing_backup = load_backup(backup_path);
+    if backend.name() != "none" {
+        if let Some(prev) = existing_backup.as_ref() {
+            if prev.backend.backend_name() != backend.name() {
+                return (
+                    SystemProxyOutcome::Failed {
+                        backend: backend.name().to_owned(),
+                        reason: format!(
+                            "found an un-restored {} system proxy backup; restore it first with: {}",
+                            prev.backend.backend_name(),
+                            prev.manual_restore_command()
+                        ),
+                    },
+                    existing_backup,
+                );
+            }
+        }
+    }
     match backend.read() {
         CurrentProxy::Unsupported { reason } => (SystemProxyOutcome::Unsupported { reason }, None),
         CurrentProxy::Other { summary } => (
@@ -2768,6 +2785,80 @@ mod tests {
         assert!(rc_after.contains("ProxyType=0"));
         assert!(!rc_after.contains("Proxy Config Script="));
         assert!(!backup.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_refuses_to_overwrite_when_existing_backup_belongs_to_another_backend() {
+        let pac = "http://127.0.0.1:7378/latchet/proxy.pac";
+
+        // 1. Stale GNOME backup present; starting --local-proxy under KDE must
+        //    refuse, leave kioslaverc untouched, keep the GNOME backup, and
+        //    report the GNOME manual recovery command.
+        let dir = temp_dir("apply-cross-gnome-to-kde");
+        let backup = dir.join(BACKUP_FILE);
+        let gnome = GnomeBackend::new(FakeGnome::new("none", ""));
+        let (o1, _) = apply_with_backend(&gnome, &backup, pac);
+        assert!(matches!(o1, SystemProxyOutcome::Applied { .. }));
+
+        let kde_rc = dir.join("kioslaverc");
+        std::fs::write(&kde_rc, "[Proxy Settings]\nProxyType=0\n").unwrap();
+        let kde = KdeBackend {
+            path: kde_rc.clone(),
+        };
+        let (o2, _) = apply_with_backend(&kde, &backup, pac);
+        match &o2 {
+            SystemProxyOutcome::Failed { backend, reason } => {
+                assert_eq!(backend, "kde");
+                assert!(
+                    reason.contains("gsettings set org.gnome.system.proxy mode 'none'"),
+                    "expected executable gsettings recovery command, got: {reason}"
+                );
+            }
+            other => panic!("expected Failed on cross-desktop apply, got {other:?}"),
+        }
+        assert!(
+            o2.summary_line(pac)
+                .contains("gsettings set org.gnome.system.proxy mode 'none'"),
+            "summary line must include recovery command"
+        );
+        let rc_text = std::fs::read_to_string(&kde_rc).unwrap();
+        assert!(rc_text.contains("ProxyType=0"));
+        assert!(!rc_text.contains("ProxyType=2"));
+        assert!(!rc_text.contains("Proxy Config Script"));
+        assert!(matches!(
+            load_backup(&backup)
+                .expect("GNOME backup preserved")
+                .backend,
+            SavedBackend::Gnome { .. }
+        ));
+
+        // Clean up GNOME backup and test reverse direction: KDE backup -> GNOME apply.
+        assert_eq!(
+            restore_with_backend(&gnome, &backup),
+            RestoreOutcome::Restored
+        );
+        let (o3, _) = apply_with_backend(&kde, &backup, pac);
+        assert!(matches!(o3, SystemProxyOutcome::Applied { .. }));
+
+        let (o4, _) = apply_with_backend(&gnome, &backup, pac);
+        match &o4 {
+            SystemProxyOutcome::Failed { backend, reason } => {
+                assert_eq!(backend, "gnome");
+                assert!(
+                    reason.contains("kwriteconfig") && reason.contains("Proxy Config Script"),
+                    "expected executable KDE recovery command, got: {reason}"
+                );
+            }
+            other => panic!("expected Failed on reverse cross-desktop apply, got {other:?}"),
+        }
+        assert_eq!(*gnome.ops.mode.borrow(), "none");
+        assert_eq!(*gnome.ops.url.borrow(), "");
+        assert!(matches!(
+            load_backup(&backup).expect("KDE backup preserved").backend,
+            SavedBackend::Kde { .. }
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
