@@ -1,10 +1,9 @@
 # Recipe: a customer-side connector
 
-A product running on the vendor side often has to reach a service inside a
-customer's network: a database, an internal API, a message queue. The service
-cannot be changed, cannot install an agent, and the customer does not want to
-open a public port. A **connector** node runs inside the customer network, joins
-the Latchet network, and serves routes to those services; the vendor application
+A vendor's product can reach a service inside a customer's network, such as a
+database or an internal API, without changing the service or opening a public
+port. A **connector** node runs inside the customer network, joins the Latchet
+network, and forwards routed requests to those services. The vendor application
 reaches them through the connector.
 
 ```text
@@ -29,8 +28,8 @@ customer network 10.20.0.0/24
 | vendor code (`dial_via`) | vendor application | you |
 
 The connector needs no special tag on its join key. It has to switch its router
-role on, and the customer's approved route has to name it: either one alone opens
-nothing, and a connector whose role is off refuses every routed request.
+role on, and an approved route has to name it. One alone opens nothing, and a
+connector whose role is off refuses every routed request.
 
 ## Deploy the connector
 
@@ -40,17 +39,17 @@ export LATCHET_JOIN="$(cat /run/secrets/latchet-join)"
 exec latchet up --router --name connector1 --state-dir /var/lib/latchet/connector1
 ```
 
-- The join key comes from the customer's administrator (created under **Join
-  keys** in the panel at `https://app.latchet.dev`). Keep it in the environment
-  or a secret store; never in the image, a compose file or a committed `.env`.
-- Give the process a state directory outside the repository so its name and key
-  survive a restart.
-- The connector needs outbound access to the control plane and the relay, and
-  ordinary access to the customer services it routes to. It opens no inbound
+- The customer's administrator creates the join key under **Join keys** in the
+  panel (https://app.latchet.dev). Keep it in the environment or a secret
+  store, never in the image, a compose file or a committed `.env`.
+- Give the process a state directory outside the repository, so its name and
+  key survive a restart.
+- The connector needs outbound access to the hosted service and the relay, and
+  normal access to the customer services it routes to. It opens no inbound
   port.
-- If you use Docker Compose, keep the same daemon arguments, mount a durable
-  state directory and inject the join key from a secret file at startup. Do not
-  publish container ports.
+- With Docker Compose, use the same daemon arguments, mount a durable state
+  directory and inject the join key from a secret file. Do not publish
+  container ports.
 
 ## Draft the route
 
@@ -116,8 +115,8 @@ latchet routes --json                                  # what this vendor node m
 latchet forward add 15432 --via connector1 10.20.0.5:5432  # for a client that cannot import the SDK
 ```
 
-A host name target is resolved once by the connector, and targets not covered
-by a route are refused locally.
+The connector resolves a host name target itself. Targets that no route covers
+are refused on the vendor node.
 
 ## What the connector refuses
 
@@ -131,7 +130,7 @@ by a route are refused locally.
 
 ```sh
 latchet routes --json                    # the route and its router
-latchet doctor --json                    # token, control plane, relay, path
+latchet doctor --json                    # sign-in, service, relay, path
 latchet events --json --count 50         # inspect access outcomes
 ```
 

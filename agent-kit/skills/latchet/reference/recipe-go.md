@@ -1,6 +1,6 @@
 # Recipe: a Go service on the network
 
-A Go process joins by importing `latchet.dev/latchet` and receives standard `net.Conn` and `net.Listener` values, so `net/http`, `database/sql` drivers, and gRPC servers work unchanged. This recipe adds one node to a Go HTTP service and publishes the port it serves.
+This recipe adds one node to a Go HTTP service and publishes the port it serves. The SDK hands you standard `net.Conn` and `net.Listener` values, so `net/http`, `database/sql` drivers, and gRPC servers work unchanged.
 
 ## 1. Install the Go SDK
 
@@ -10,7 +10,7 @@ Add the published Go module (`v0.2.1` or newer; `v0.2.0` is retracted):
 go get latchet.dev/latchet@v0.2.1
 ```
 
-The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`), so `go build` needs only `CGO_ENABLED=1` and a C compiler. No Rust toolchain is required. See [Installing an SDK](install-sdk.md) for offline archives or building from source.
+The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`). `go build` needs only `CGO_ENABLED=1` and a C compiler, not a Rust toolchain. See [Installing an SDK](install-sdk.md) for offline archives or building from source.
 
 ## 2. Join and serve
 
@@ -62,15 +62,15 @@ func main() {
 }
 ```
 
-The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Create the key under **Join keys** in the panel (`https://app.latchet.dev`), and keep it in the environment or a secret store; never put it in `main.go`, a test fixture or a committed `.env`.
+The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Create the key under **Join keys** in the panel (https://app.latchet.dev), and keep it in the environment or a secret store. Never put it in `main.go`, a test fixture or a committed `.env`.
 
-`node.Listen` publishes the port over the same number the HTTP server would use,
-so peers address `api:8000`. The process opens no host port. If the application must keep a normal listener as well (a
-health probe from the host, for example), bind that one to `127.0.0.1` and
-publish the port with `node.Expose(8000, "127.0.0.1:8000")`.
+`node.Listen` publishes the same port number the HTTP server would use, so peers
+address `api:8000`. The process opens no host port.
 
-For a process that already has an HTTP server, `node.Expose` plus the existing
-loopback listen is the smaller change:
+If the application must keep a normal listener as well (a health probe from the
+host, for example), bind that one to `127.0.0.1` and publish the port with
+`node.Expose(8000, "127.0.0.1:8000")`. For a process that already has an HTTP
+server, this is the smaller change:
 
 ```go
 if err := node.Expose(8000, "127.0.0.1:8000"); err != nil {
@@ -93,7 +93,7 @@ opens `127.0.0.1:15432` and the client connects to `127.0.0.1`.
 
 ## 4. Build the image
 
-Build the service with `CGO_ENABLED=1` in a stage that has Go and a C compiler (`gcc` or `clang`). The Go module includes the prebuilt static libraries for Linux and macOS, so `go build` links them directly. Copy the compiled service binary into the runtime image. Pass `LATCHET_JOIN` at runtime, and mount the state directory if the node must keep its identity across restarts.
+Build the service with `CGO_ENABLED=1` in a stage that has Go and a C compiler (`gcc` or `clang`). Copy the compiled binary into the runtime image. Pass `LATCHET_JOIN` at runtime, and mount the state directory if the node must keep its identity across restarts.
 
 ## 5. Draft the policy
 
@@ -101,14 +101,20 @@ The service needs rules for its callers and for the services it dials, plus a
 deny test:
 
 ```json
-{"rules": [{"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8000"]},
-           {"src": ["node:api"], "dst": ["node:db"], "ports": ["tcp:5432"]}],
- "tests": [{"src": "node:web", "dst": "node:api", "port": "tcp:8000", "expect": "allow"},
-           {"src": "node:web", "dst": "node:api", "port": "tcp:22", "expect": "deny"}],
- "endpoints": []}
+{
+  "rules": [
+    {"src": ["node:web"], "dst": ["node:api"], "ports": ["tcp:8000"]},
+    {"src": ["node:api"], "dst": ["node:db"], "ports": ["tcp:5432"]}
+  ],
+  "tests": [
+    {"src": "node:web", "dst": "node:api", "port": "tcp:8000", "expect": "allow"},
+    {"src": "node:web", "dst": "node:api", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}
 ```
 
-Submit the draft as a proposal under **Access** in the panel (`https://app.latchet.dev`) or through the API, and follow the [review steps](workflow.md#5-hand-the-draft-to-the-human).
+Submit the draft as a proposal under **Access** in the panel or through the API, and follow the [review steps](workflow.md#5-hand-the-draft-to-the-human).
 
 ## 6. Verify
 

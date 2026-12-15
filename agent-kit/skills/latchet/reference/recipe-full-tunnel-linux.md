@@ -1,20 +1,20 @@
-# Recipe: send all of a machine's traffic through an exit node
+# Recipe: send all of a machine's traffic through an exit node (Linux and macOS)
 
-This is an advanced recipe. It sends the IPv4 connections of one Linux or macOS
-machine through a router node, so remote hosts see the router's address instead
-of yours. Your local network, other VPNs and every other specific route of the
-machine keep working as before; only the traffic that would otherwise take the
-default route goes to the exit node. If you only need specific programs to go
-through a router, give them the URL of `latchet proxy` instead (see
-[The proxy address](cli.md#the-proxy-address)).
+This sends the IPv4 traffic of a Linux or macOS machine through a router node,
+so remote hosts see the router's address instead of yours. Your local network
+and other VPNs keep working; only traffic that would use the default route goes
+to the exit node.
+
+If only some programs need the router, give them the URL of `latchet proxy`
+instead (see [The proxy address](cli.md#the-proxy-address)).
 
 ## What you need
 
 - A router node started with `--router` (see [Recipe: deploy a router node](recipe-router.md)).
 - A policy route to it whose targets contain `0.0.0.0/0`, whose `ports` list the
   ports you want (for example `tcp:80`, `tcp:443`, `udp:53`) and whose `src`
-  names this machine. An exit route widens access and must be approved under
-  **Access** in the panel (`https://app.latchet.dev`). Private, loopback,
+  names this machine. An exit route widens access, so a person must approve it
+  under **Access** in the panel (https://app.latchet.dev). Private, loopback,
   link-local, multicast and shared-address (`100.64.0.0/10`) ranges stay refused
   under an exit route.
 - Root on this machine, for TUN mode.
@@ -29,9 +29,8 @@ joined, start it with:
 sudo latchet up --tun --exit-node --name laptop
 ```
 
-While the approved exit route is in the network map, the daemon adds two policy
-routing rules; when the route goes away or the daemon stops, it removes them
-again:
+While the approved exit route is active, the daemon adds two policy routing
+rules. It removes them when the route goes away or the daemon stops:
 
 ```text
 32700:  from all lookup main suppress_prefixlength 0
@@ -55,8 +54,8 @@ ip route get 203.0.113.9 mark 0x4c54  # the original interface
 curl https://example.com/             # the router's address, not yours
 ```
 
-`latchet status` shows the active path to the router, and `latchet doctor`
-checks that traffic to the network enters the TUN device.
+`latchet status` shows the path to the router, and `latchet doctor` checks that
+traffic to the network enters the TUN device.
 
 ## Other VPNs and proxy apps
 
@@ -95,7 +94,7 @@ sysctl -w net.ipv6.conf.default.disable_ipv6=1
 **When the tunnel is down.** When the daemon stops, the rules go away and
 traffic uses the normal default route again. If the daemon is killed, the rules
 stay until the next start, but table `19540` is empty without the device, so
-traffic still falls back to the normal default route. To fail closed instead,
+traffic still falls back to the normal default route. To block traffic instead,
 add an `unreachable` rule after the tunnel rule yourself:
 
 ```sh

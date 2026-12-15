@@ -1,8 +1,8 @@
 # Recipe: call an OpenAI-compatible endpoint through the network
 
-The model endpoint runs on another node, usually as a service published on
-`tcp:8000` or `tcp:8080`. Two integration shapes work; pick the one the client
-supports.
+The model endpoint runs on another node, usually published on `tcp:8000` or
+`tcp:8080`. Pick the shape the client supports: a forwarded local port or the
+loopback proxy.
 
 ## Forward a local port (works for every HTTP client)
 
@@ -32,8 +32,7 @@ asyncio.run(main())
 Synchronous code uses `latchet.sync.up()` and `sync_node.forward(...)` with a
 blocking `OpenAI(base_url="http://127.0.0.1:18080/v1", api_key="local")`.
 
-The forward listens on `127.0.0.1` only (reachable by local processes on the
-same host, not from the host's external network). For multi-framework setups
+The forward listens on `127.0.0.1` only, so only local processes can use it. For multi-framework setups
 and off-network routed targets, see
 [Recipe: agent frameworks behind the loopback proxy](recipe-agent-framework.md).
 
@@ -72,8 +71,8 @@ client = AsyncOpenAI(base_url="http://llm:8080/v1", api_key="local",
                      http_client=http_client)
 ```
 
-The proxy URL contains a random token; treat it as a credential, do not log it,
-and do not pass it to another process that should not use the network.
+The proxy URL contains a random token. Treat it as a credential: do not log it,
+and do not pass it to a process that should not use the network.
 
 ## Rust and Node.js
 
@@ -89,14 +88,20 @@ The client node needs a rule for client → llm on the endpoint port. Put it in 
 draft with a deny test for a port the endpoint does not serve:
 
 ```json
-{"rules":[{"src":["node:app"],"dst":["node:llm"],"ports":["tcp:8080"]}],
- "tests":[{"src":"node:app","dst":"node:llm","port":"tcp:8080","expect":"allow"},
-          {"src":"node:app","dst":"node:llm","port":"tcp:22","expect":"deny"}],
- "endpoints":[]}
+{
+  "rules": [
+    {"src": ["node:app"], "dst": ["node:llm"], "ports": ["tcp:8080"]}
+  ],
+  "tests": [
+    {"src": "node:app", "dst": "node:llm", "port": "tcp:8080", "expect": "allow"},
+    {"src": "node:app", "dst": "node:llm", "port": "tcp:22", "expect": "deny"}
+  ],
+  "endpoints": []
+}
 ```
 
 Submit the draft as a proposal under **Access** in the panel
-(`https://app.latchet.dev`) or through the API so a person can approve it.
+(https://app.latchet.dev) or through the API so a person can approve it.
 
 ## What goes wrong
 

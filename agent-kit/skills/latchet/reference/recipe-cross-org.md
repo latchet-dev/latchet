@@ -1,11 +1,9 @@
 # Recipe: cross-organization access through a connector
 
-Two organizations, one grant: the customer signs exactly which vendor nodes
-may reach exactly which customer services for exactly how long, and the
-vendor signs the same bytes. A **connector** in the customer's deployment
-joins the vendor network with the router role and serves only what a valid,
-doubly signed authorization covers; without one, it forwards nothing. This
-page is the deployment recipe; the wire format and the rules are in
+Let a vendor's nodes reach specific services in a customer's network, under
+an authorization that both organizations sign. A **connector** in the
+customer's deployment joins the vendor network and forwards only what the
+authorization covers. The wire format is in
 [the specification](<DOCS_URL>/spec/cross-org.md).
 
 ## What goes where
@@ -20,7 +18,7 @@ page is the deployment recipe; the wire format and the rules are in
 | route to the connector | vendor network's policy | vendor approves |
 | vendor code (`dial_via`) | vendor application | you |
 
-Only the two offline keys (`CAK` and `VAK`) can sign an authorization.
+Only the two offline keys, the CAK and the VAK, can sign an authorization.
 
 ## 1. Exchange the public halves and the connector key
 
@@ -37,8 +35,8 @@ latchet cross-org keygen --out /secure/vak.pem
 The connector's node key is generated where the connector runs. After the
 connector joins the vendor network, read its public key (`node`) and network ID
 (`network.id`) from `latchet status --json` on the connector, or from **Nodes**
-and **Overview** in the panel (`https://app.latchet.dev`). Those values and the
-customer network ID are the remaining facts the authorization body names.
+and **Overview** in the panel (https://app.latchet.dev). The authorization names
+these values and the customer network ID.
 
 ## 2. Prepare the connector's directory
 
@@ -52,9 +50,9 @@ customer network ID are the remaining facts the authorization body names.
   *.coa                                signed authorizations land here
 ```
 
-The directory holds only public objects; backing it up is safe. The
-connector writes `cross-org-state.json` itself - the accepted-version
-watermarks it enforces across restarts.
+The directory holds only public objects, so backing it up is safe. The
+connector also writes `cross-org-state.json` itself. It records the highest
+version it has accepted, so an older one is refused after a restart.
 
 ## 3. Sign an authorization
 
@@ -97,10 +95,10 @@ customer-connector --join /run/secrets/latchet-join \
   --latchet /usr/local/bin/latchet
 ```
 
-which is `latchet up --router --cross-org-dir ...` with the join key fed
-from a file. The vendor network's policy still needs an approved route (under
-**Access** in the panel) to the connector for the vendor tag; the authorization
-is the second gate, never a replacement.
+This is `latchet up --router --cross-org-dir ...` with the join key read from a
+file. The vendor network's policy still needs an approved route to the connector
+for the vendor tag, under **Access** in the panel. The authorization is a second
+requirement, not a replacement.
 
 ## 5. Narrow or revoke
 

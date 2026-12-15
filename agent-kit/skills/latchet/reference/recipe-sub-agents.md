@@ -1,13 +1,13 @@
 # Recipe: scope and expire sub-agent identities
 
-Use this pattern when an orchestrator mints short-lived identities for worker
-sub-agents and needs out-of-scope requests refused and workers expire when their
-lifetime ends. See [Recipe: mint an identity for a sub-agent](recipe-delegation.md) for the full
-setup and credential handling rules.
+An orchestrator mints short-lived identities for worker sub-agents. Requests
+outside the limits are refused, and workers expire when their lifetime ends. See
+[Recipe: mint an identity for a sub-agent](recipe-delegation.md) for the full
+setup and the rules for handling keys.
 
 ## 1. Set the limits
 
-In the panel (`https://app.latchet.dev`), open **API tokens** and create a token
+In the panel (https://app.latchet.dev), open **API tokens** and create a token
 for the orchestrator with the `keys:create` scope, restricted to the network,
 and set these limits:
 
@@ -31,16 +31,16 @@ curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"node_ttl_seconds":500,"max_uses":1,"ephemeral_only":true}'
 ```
 
-The response `key` is the worker's `LATCHET_JOIN`. Requesting a tag outside
+The `key` in the response is the worker's `LATCHET_JOIN` value. Requesting a tag outside
 `key_allowed_tags` (such as `db`) fails with `token_limit`. Pass each key to
 its worker through the environment or a secret store. On `token_limit`, adjust
 the request to stay inside the token limits.
 
 ## 3. Run and retire workers
 
-Each worker starts as an ephemeral node with its join key and dials only the
-ports policy allows for `tag:subagent`. When `node_ttl_seconds` expires, the
-control plane removes the worker and subsequent dials fail with `node_expired`.
+Each worker starts as an ephemeral node with its join key and can dial only the
+ports that policy allows for `tag:subagent`. When `node_ttl_seconds` runs out,
+the hosted service removes the worker and later dials fail with `node_expired`.
 Check active workers under **Nodes** in the panel.
 
 ## Self-hosted

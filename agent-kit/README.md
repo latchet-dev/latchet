@@ -15,7 +15,6 @@ mkdir -p ~/.claude/skills && curl -fsSL https://get.latchet.dev/latchet-skill.ta
 The archive holds one `latchet/` directory. A single `SKILL.md` is not enough,
 because it links to the reference pages next to it. In a checkout, point your
 agent at `skills/latchet`; the scripts read the profiles from `profiles/` beside
-`skills/`.
-The scripts require Python 3.9 or newer.
+`skills/`. The scripts need Python 3.9 or newer.
 
 The kit is [Apache-2.0 licensed](LICENSE-APACHE).

@@ -3,10 +3,6 @@
 Module: `latchet.dev/latchet` (Apache-2.0), Go 1.21 or newer, cgo enabled.
 Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.1`.
 
-<!-- sdk-footprint:go -->
-Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.1.0` memory): **6.9 MiB** binary increment by default (**6.3 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
-<!-- /sdk-footprint:go -->
-
 ## Join
 
 ```go
@@ -170,3 +166,9 @@ if errors.As(err, &e) && e.CodeIs("policy_denied") {
 
 Linux (`amd64`, `arm64` and `riscv64`) and macOS (`amd64` and `arm64`) are supported;
 the `v0.2.1` module carries the prebuilt library for each. Windows is not supported.
+
+## Size and memory
+
+<!-- sdk-footprint:go -->
+Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.1.0` memory): **6.9 MiB** binary increment by default (**6.3 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **7.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+<!-- /sdk-footprint:go -->

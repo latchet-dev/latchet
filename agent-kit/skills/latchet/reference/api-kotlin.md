@@ -4,10 +4,6 @@ Package: `dev.latchet` (Apache-2.0), Kotlin 2.0 or newer, JDK 17. Builds an
 Android AAR (`arm64-v8a` and `x86_64`, Android 8.0 / API 26+) and a Linux
 x86_64 JVM JAR from source; see [Installing an SDK](install-sdk.md).
 
-<!-- sdk-footprint:kotlin -->
-Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (13.6 MiB `VmRSS` on Linux JVM; [size and memory table](<DOCS_URL>/resource-usage.md)).
-<!-- /sdk-footprint:kotlin -->
-
 Calls that wait for the network are `suspend` functions. Connections expose
 `InputStream` and `OutputStream`.
 
@@ -150,3 +146,9 @@ and `hint` (`isTimeout`, `isRetryable`). See [Handling errors](error-codes.md).
 
 Android (`arm64-v8a` and `x86_64`, API 26 or newer) and Linux x86_64 JVM are
 supported. Windows and macOS JVMs and 32-bit Android ABIs are not supported.
+
+## Size and memory
+
+<!-- sdk-footprint:kotlin -->
+Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (13.6 MiB `VmRSS` on Linux JVM; [size and memory table](<DOCS_URL>/resource-usage.md)).
+<!-- /sdk-footprint:kotlin -->

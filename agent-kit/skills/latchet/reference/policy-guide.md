@@ -53,27 +53,13 @@ later join key can grant it.
 
 ## Public ingress
 
-On the hosted service (`https://app.latchet.dev`), public ingress is HTTPS-only
+On the hosted service (https://app.latchet.dev), public ingress is HTTPS-only
 and managed separately under the network's **Public ingress** tab (or
 `POST /api/v1/orgs/<org>/networks/<network>/ingress`), terminated by Latchet's
 edge servers. Leave `"endpoints": []` in hosted policy documents. For raw
 public TCP or UDP services behind your own reverse proxy, see
 [Recipe: publish a private TCP or UDP service with your own nginx](recipe-public-tcp-udp.md).
-
-On a self-hosted server running a `--gateway` node, public ingress entries live
-in the policy document's `endpoints` array and go through the same review as
-policy, because they publish a port on a gateway's public address:
-
-```json
-{"name": "demo", "gateway": "node:gw1", "listen": "tcp:8443",
- "target": "node:web", "port": "tcp:8000",
- "allow_cidrs": ["203.0.113.0/24"], "expires_at": "2027-06-01T00:00:00Z"}
-```
-
-`allow_cidrs` is required; the whole internet must be written as
-`0.0.0.0/0`. `expires_at` is optional and must be in the future. A gateway
-public ingress entry adds one implicit permission (gateway → target port) and
-nothing else.
+For self-hosted `--gateway` nodes, see [Self-hosted](#self-hosted).
 
 An agent must never add public ingress on its own initiative, and never at all
 without the human explicitly asking for it: it is a public port, and it goes
@@ -243,8 +229,8 @@ policy is the first gate and it should already say no.
 
 ## If an access is denied
 
-`latchet doctor --json --connect NODE:PORT` names the failing check. On the
-hosted service (`https://app.latchet.dev`), the human can inspect recent denied
+`latchet doctor --json --connect <node>:<port>` names the failing check. On the
+hosted service (https://app.latchet.dev), the human can inspect recent denied
 connections under the network's **Activity** tab and active rules under
 **Access**. Read the reason before changing anything:
 
@@ -265,6 +251,26 @@ server's data directory and run policy commands on the administration machine
 ```sh
 latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json
 latchet-server --json --data "$SERVER_DATA_DIR" admin policy propose latchet-policy.json
-latchet-server --json --data "$SERVER_DATA_DIR" admin policy apply "$PROPOSAL_ID" --yes-i-reviewed "$PROPOSAL_ID"
-latchet-server --json --data "$SERVER_DATA_DIR" admin policy explain SRC DST tcp:PORT
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy apply '<proposal-id>' --yes-i-reviewed '<proposal-id>'
+latchet-server --json --data "$SERVER_DATA_DIR" admin policy explain <src> <dst> tcp:<port>
 ```
+
+On a self-hosted server running a `--gateway` node, public ingress entries live
+in the policy document's `endpoints` array and go through the same review as
+policy:
+
+```json
+{
+  "name": "demo",
+  "gateway": "node:gw1",
+  "listen": "tcp:8443",
+  "target": "node:web",
+  "port": "tcp:8000",
+  "allow_cidrs": ["203.0.113.0/24"],
+  "expires_at": "2027-06-01T00:00:00Z"
+}
+```
+
+`allow_cidrs` is required; the whole internet must be written as `0.0.0.0/0`.
+`expires_at` is optional and must be in the future. A gateway public ingress
+entry adds one implicit permission (gateway → target port) and nothing else.

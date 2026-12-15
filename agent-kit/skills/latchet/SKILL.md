@@ -5,17 +5,14 @@ description: Put a service or agent on a private Latchet network, publish or rea
 
 # Latchet
 
-Latchet gives a process a private, end-to-end encrypted network. It joins with a
-token (`LATCHET_JOIN`), publishes the ports it serves and reaches the ports other
-nodes publish; no root and no public port.
+Latchet puts a process on a private network, with no root and no public port.
+The process publishes the ports it serves and reaches the ports other nodes
+publish. It joins with the join key in `LATCHET_JOIN`.
 
 ## Rules
 
-- A port that is not published is unreachable. Who can reach a published port
-  is set by the policy. The first network the hosted panel creates starts with
-  a rule that lets every node reach every other node, while networks created
-  through the hosted API start with no rule. A self-hosted network from
-  `latchet-server init` also starts open.
+- A port that is not published is unreachable. The policy decides who can reach
+  a published port.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
 
@@ -23,8 +20,8 @@ nodes publish; no root and no public port.
 
 ```sh
 latchet login                                  # hosted service: the human confirms this machine in the browser
-latchet up --name api                          # join with LATCHET_JOIN and run the daemon
-latchet status --json                          # is this node registered, who are its peers
+latchet up --name api                          # join with LATCHET_JOIN and run the node
+latchet status --json                          # is this node online, who are its peers
 latchet expose add 8000 --target 127.0.0.1:8000 --json   # publish a local service
 latchet forward add 15432 db:5432 --json           # reach a peer port on 127.0.0.1:15432
 ```

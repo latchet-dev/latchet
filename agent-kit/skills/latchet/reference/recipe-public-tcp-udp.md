@@ -1,10 +1,9 @@
 # Recipe: publish a private TCP or UDP service with your own nginx
 
-Use this setup when a TCP or UDP service inside a private Latchet network (a
-game server, for example) needs to accept connections from the public internet.
-Hosted public ingress on `https://app.latchet.dev` is HTTPS-only, so raw public
-TCP or UDP traffic runs through your own nginx and firewall on a machine you
-control that joins the network.
+Make a TCP or UDP service inside a private Latchet network, such as a game
+server, reachable from the public internet. Public ingress on the hosted service
+(https://app.latchet.dev) is HTTPS-only, so raw TCP and UDP go through your own
+nginx and firewall on a machine that joins the network.
 
 ## Architecture
 
@@ -37,15 +36,17 @@ latchet expose add 8080 --target 127.0.0.1:8080 --json
 
 ### 2. Allow `edge` to reach `app:8080` in policy
 
-A policy proposal replaces the full policy document, so start from the current
-policy so you keep existing rules, routes and `endpoints`. In the panel
-(`https://app.latchet.dev`), open the network and select **Access** → **Show
-the effective policy document**, or fetch it with an API token:
+A policy proposal replaces the whole policy document, so start from the current
+policy to keep existing rules, routes and `endpoints`. In the panel, open the
+network and select **Access** → **Show the effective policy document**, or fetch
+it with an API token:
 
 ```sh
 curl -fsS -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/policy
 ```
+
+The policy is the `document` field of the response.
 
 Add the allow rule and tests below into the policy document (preserving existing
 entries in `rules`, `tests`, `routes` and `endpoints`):
@@ -111,9 +112,9 @@ From an external machine outside the private network, connect to `edge`'s
 public IP on port `8443`:
 
 ```sh
-curl -fsS http://<EDGE_PUBLIC_IP>:8443/
+curl -fsS http://<edge-public-ip>:8443/
 # Or for a raw TCP service:
-nc -vz <EDGE_PUBLIC_IP> 8443
+nc -vz <edge-public-ip> 8443
 ```
 
 ## UDP example
@@ -177,7 +178,7 @@ ufw allow 27015/udp
 From an external machine, send a UDP datagram to `edge`:
 
 ```sh
-printf 'hello\n' | nc -u -w 2 <EDGE_PUBLIC_IP> 27015
+printf 'hello\n' | nc -u -w 2 <edge-public-ip> 27015
 ```
 
 ## Preserving the real client IP (TCP only)
@@ -245,7 +246,7 @@ address. To pass the external client's real IP to a PROXY-aware TCP backend on
 
    ```sh
    ufw allow 8444/tcp
-   curl -fsS http://<EDGE_PUBLIC_IP>:8444/
+   curl -fsS http://<edge-public-ip>:8444/
    ```
 
 Keep the Latchet policy rule restricted to `node:edge` when the backend trusts

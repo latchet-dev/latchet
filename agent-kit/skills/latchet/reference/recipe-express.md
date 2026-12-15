@@ -10,9 +10,9 @@ npm install latchet
 ```
 
 Node.js 22 or newer is required; see [Installing an SDK](install-sdk.md) for
-offline archives or building from source. The join key stays in the environment
-(`LATCHET_JOIN`); it is not part of the repository. Add `latchet-state/` to
-`.gitignore` so the node key is never committed.
+offline archives or building from source. Keep the join key in the environment
+(`LATCHET_JOIN`), not in the repository. Add `latchet-state/` to `.gitignore`
+so the node key is never committed.
 
 ## 2. Start the node next to the server
 
@@ -58,15 +58,15 @@ open; for any other request it throws, and `caller()` returns `null`.
 
 ## 3. Run it
 
-Create a join key under **Join keys** in the panel (`https://app.latchet.dev`)
-and inject it into the service process as `LATCHET_JOIN`, then start the server:
+Create a join key under **Join keys** in the panel (https://app.latchet.dev),
+set it as `LATCHET_JOIN` for the service process, then start the server:
 
 ```sh
 node server.js
 ```
 
 Do not start the process twice (a cluster worker, a watcher, `nodemon`): each
-process would join as a separate node. One process, one node.
+process joins as a separate node.
 
 ## 4. Prove it
 
