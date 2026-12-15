@@ -46,7 +46,7 @@ control connection ([Control channel](control.md) section 5):
 * Unless `protocol` equals the server's version, the server answers
   `version_unsupported` and closes the connection.
 * `message` names both releases and their protocol versions. The control
-  plane's release carries its build (`Latchet 0.1.0 (build 1a2b3c4d,
+  plane's release carries its build (`Latchet 0.2.0 (build 1a2b3c4d,
   protocol 2)`) so that two builds of one version can be told apart. `hint`
   names the side to upgrade, the release to upgrade it to, and where the steps
   are; for a node it also gives the install command:

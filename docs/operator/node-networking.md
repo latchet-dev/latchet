@@ -41,7 +41,7 @@ always uses the userspace packet stack; `--dns-listen`, `--dns=resolv-conf` and
 `--exit-node` are not available.
 
 To send all other traffic through an exit node, see
-[Recipe: send all of a machine's traffic through an exit node](../reference/recipe-full-tunnel-linux.md).
+[Send all of a machine's traffic through an exit node](../reference/recipe-full-tunnel-linux.md).
 
 ## The local address block
 

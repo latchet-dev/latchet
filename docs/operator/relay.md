@@ -1,5 +1,8 @@
 # Operating a relay
 
+For self-hosted deployments. Networks on <https://app.latchet.dev> use managed
+relays automatically.
+
 ## Running a relay behind cloud NAT
 
 When a cloud provider maps a public IPv4 address to a private address on the VM,

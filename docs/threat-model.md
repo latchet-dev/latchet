@@ -13,7 +13,7 @@ an attacker gains by compromising one part of a deployment.
 | Join keys | A join key lets a new node enter the network with the tags the key grants. It is a bearer credential until it expires or is revoked. |
 | Node and service inventory (the network map) | Names, addresses, published ports, tags and connection metadata. It is sensitive even when payload is not. |
 | Availability | The network must not be trivially turned off by an outsider or by one bad peer. |
-| Server state | Nodes, keys, policy and the proposal history live in one file on the control host. |
+| Server state | Nodes, keys, policy and the proposal history held by the control plane. |
 | Approval log key (`audit.key`) | The control plane signs the policy-apply log with it. Whoever holds it can forge log entries and checkpoints. |
 
 ## 2. Trust boundaries
@@ -38,12 +38,14 @@ an attacker gains by compromising one part of a deployment.
    signed by the server; the node is authenticated by a cookie bound to its
    source address and a signature over the relay key. Until authentication
    succeeds the relay stores no per-client state.
-5. **Admin to control plane.** Policy changes, public ingress changes, join
-   key creation and node removal exist only on a local Unix socket that the
-   control process creates with owner-only permissions. There is no network
-   path to those operations. The one bounded exception is child-token minting by
-   a node that joined with a delegable key: it can only create shorter lived,
-   narrower identities inside a scope a human set on its own key (section 6.2).
+5. **Admin to control plane.** On the hosted service, policy changes, public
+   ingress changes, join key creation and node removal go through the
+   authenticated web panel and REST API; on a self-hosted control server they
+   exist only on a local Unix socket created with owner-only permissions. There
+   is no path to those operations over the node control channel or SDK. The one
+   bounded exception is child-token minting by a node that joined with a
+   delegable key: it can only create shorter lived, narrower identities inside a
+   scope a human set on its own key (section 6.2).
 6. **Internet to gateway.** A public ingress listener is the only port Latchet
    opens to the internet, and it accepts only the source ranges in its policy
    entry. Anyone who can reach it is untrusted.
@@ -134,7 +136,9 @@ gives an attacker:
   gateway cannot reach other in-network services beyond those entries.
 
 Operators should treat a public ingress gateway as part of the internet-facing
-attack surface and run it with as little else as possible.
+attack surface and run it with as little else as possible. On the hosted
+service at `https://app.latchet.dev`, public ingress is HTTPS-only and
+terminates at hosted edge servers.
 
 ## 6. A compromised node inside the network
 
@@ -238,8 +242,10 @@ child it created.
   loopback connections (section 12), and the node does not widen access by itself.
 - **What a compromised local process cannot do**: change policy, create join
   keys, create public ingress entries or remove nodes. Those operations exist
-  only on the control plane's local admin socket, which the client does not
-  expose over any SDK or network path. A process on a node that joined
+  only on the control plane's administration interface (the authenticated panel
+  and REST API on the hosted service, or the local admin socket on a self-hosted
+  server), which the client does not expose over any SDK or node control
+  channel. A process on a node that joined
   with a delegable key can mint the bounded child tokens of section 6.2; that is
   the only key creation reachable from a node, and the command
   line exposes no way to call it.
@@ -345,7 +351,7 @@ an older policy version. Delegation is not available in a locked network.
 
 ## 11. The approval log
 
-The control plane records every successful policy apply in an append-only
+The self-hosted control plane records every successful policy apply in an append-only
 verifiable log in its data directory with a signed C2SP
 `tlog-checkpoint` after each entry. The checkpoint is signed with a separate
 ed25519 key (`audit.key`, mode 0600) that is not the server identity key. The

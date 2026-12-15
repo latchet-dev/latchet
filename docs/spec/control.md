@@ -217,7 +217,7 @@ Behaviour:
 
 Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,
 `join_secret_revoked`, `join_secret_exhausted`, `node_removed`,
-`node_expired`, `name_taken`, `invalid_params`, `rate_limited`,
+`node_expired`, `node_limit`, `name_taken`, `invalid_params`, `rate_limited`,
 `resource_limit`, `unauthorized`, `internal`.
 
 ### 6.2 `watch_netmap`

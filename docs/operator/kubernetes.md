@@ -3,6 +3,10 @@
 Run a Latchet node in your cluster without root privileges, a virtual network
 device, or `NET_ADMIN`. Configure it through Helm values or a `ConfigMap`.
 
+Create a join key on the **Join keys** tab of your network at
+<https://app.latchet.dev> (or on your self-hosted control server) and export it
+as `LATCHET_JOIN` before running the commands below.
+
 ## Install with Helm (recommended)
 
 ```sh

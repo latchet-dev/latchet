@@ -5,9 +5,10 @@ English | [Simplified Chinese](README.zh.md)
 Latchet gives applications and AI agents a private network. A process joins
 through an SDK or the local daemon; traffic is encrypted end to end. A port
 that is not published is unreachable. Who can reach a published port is set by
-the access rules. A network from `latchet-server init`, and the first network
-the hosted panel creates, start with a rule that lets every node reach every
-other node. A network created through the hosted API starts with no rule.
+the access rules. The first network the hosted panel creates starts with a rule
+that lets every node reach every other node (a self-hosted network from
+`latchet-server init` starts the same way). A network created through the hosted
+API starts with no rule.
 Neither the SDK nor loopback mode needs root, a virtual network adapter, or a
 public port.
 

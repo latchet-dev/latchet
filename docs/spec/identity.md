@@ -1,7 +1,7 @@
 # Identity and credentials
 
 This document defines how nodes, servers, and relays are identified and how
-they authenticate over TLS 1.3 and join keys. Version 1 uses Ed25519
+they authenticate over TLS 1.3 and join keys. Protocol version 2 uses Ed25519
 signatures; certificates are containers for bare Ed25519 public keys.
 
 ## 1. Key material

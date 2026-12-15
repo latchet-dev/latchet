@@ -53,7 +53,7 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 
 The options that start a node also share their names: the join key (`join_token`
 in Rust and C, `join` in Python and Node.js, `JoinToken` in Go, `joinKey` in Kotlin and Swift), `name`,
-`state_dir`, `ephemeral` and the shutdown timeout.
+`state_dir` (`stateDirectory` in Swift), `ephemeral` and the shutdown timeout.
 
 ## Behaviour that is the same everywhere
 

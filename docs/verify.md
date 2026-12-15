@@ -35,5 +35,8 @@ sha256sum -c --ignore-missing SHA256SUMS          # Linux
 shasum -a 256 -c --ignore-missing SHA256SUMS      # macOS
 ```
 
-Each file you downloaded must print `OK`. `--ignore-missing` skips the archives
-for other platforms that you did not download.
+On Windows (PowerShell), compare the output of `Get-FileHash <archive>.zip -Algorithm SHA256`
+with the matching line in `SHA256SUMS`.
+
+Each file you downloaded must print `OK` (or match the digest in `SHA256SUMS`).
+`--ignore-missing` skips the archives for other platforms that you did not download.

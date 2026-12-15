@@ -194,9 +194,7 @@ The control plane in a locked network:
 * includes `peers[].lock` and `lock_policy` in every node's map.
 
 See [threat model section 10](../threat-model.md#10-when-the-network-lock-is-enabled)
-for the security model of network lock and
-[server operations](../operator/server.md) for the offline policy signing
-workflow.
+for the security model of network lock.
 
 ## 7. Limits
 

@@ -36,7 +36,7 @@ literally in the fields that use them.
 | Term | Meaning |
 |---|---|
 | network | One set of nodes, relays and a policy, administered by one server |
-| server | The control plane. Issues join keys, allocates addresses, compiles policy and hands out the network map and relay tickets |
+| server | The control plane. Issues join keys, compiles policy and hands out the network map and relay tickets |
 | relay | Forwards opaque packets between nodes that cannot reach each other directly |
 | node | A process that joined the network through the SDK or the daemon |
 | peer | Another node in the same network, as seen by a node |
@@ -155,7 +155,7 @@ in the paragraph that defines it.
 | relay id | `[a-z0-9][a-z0-9-]{0,62}` | unique inside one network |
 | IPv4 address | dotted decimal, four decimal octets, no leading zeros | each octet 0..255 |
 | port | decimal | 1..65535 |
-| UDP/TCP endpoint in JSON | `<ipv4>:<port>` | address and port as above, exactly one `:` |
+| UDP/TCP endpoint in JSON | `<ipv4>:<port>` or `[<ipv6>]:<port>` | IPv4 with one `:` or bracketed IPv6, port `1..65535` |
 | overlay address | IPv6 address derived from the network id and the node key | never assigned by the server |
 
 ### Time

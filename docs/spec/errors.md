@@ -25,7 +25,7 @@ Wire JSON error object:
 * `hint` is one English sentence stating an actionable next step.
 * Both are at most 512 bytes and MUST NOT contain private keys, join keys, or relay tickets.
 
-Numeric wire codes in relay `AUTH_ERR` frames ([Relay](relay.md) section 9),
+Numeric wire codes in relay `AUTH_ERR` frames ([Relay](relay.md) section 8),
 QUIC stream status bytes ([Peer sessions (QUIC)](session.md) section 3), and QUIC
 application close codes ([Peer sessions (QUIC)](session.md) section 7) map to these string
 codes in section 3.
@@ -74,7 +74,7 @@ or client, **R** relay error mapping, **A** administration service.
 | `invalid_name` | The name does not follow the naming rules. | Use 1 to 63 lowercase letters, digits, or hyphens with no leading or trailing hyphen. | C S |
 | `permission_denied` | The operation is not permitted on the local system. | Check filesystem ownership and permissions on the state directory. | C A |
 | `state_corrupt` | Saved local state is unreadable or inconsistent. | Restore local state from backup or rejoin with a fresh join key. | C |
-| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node with `latchet-server admin node remove`, move the state directory away, then join again with a new join key. | C |
+| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node in the panel or with `latchet-server admin node remove`, move the state directory away, then join again with `latchet login` or a new join key. | C |
 | `delegation_denied` | This node may not mint join keys. | Obtain a delegable join key or create join keys on the administration side. | S C |
 | `delegation_tag_denied` | The requested tags are outside the delegation scope. | Mint a non-empty subset of the tags permitted by the parent delegation scope. | S |
 | `delegation_ttl_denied` | The requested lifetime exceeds the delegation limit. | Request a lifetime within the maximum allowed by the parent delegation scope. | S |
@@ -97,7 +97,7 @@ or client, **R** relay error mapping, **A** administration service.
 | `ticket_expired` | The relay ticket has expired. | Refresh the network map and re-authenticate with the relay. | R |
 | `control_unavailable` | The control plane is unreachable. | Check the server endpoint address and outbound TCP connectivity. | C |
 | `tls_invalid` | The peer certificate does not match the expected public key. | Verify the pinned server, peer, or relay key against the network identity. | C |
-| `address_invalid` | A reported node address is not usable. | Provide a valid unicast IPv4 endpoint with a non-zero port. | C S |
+| `address_invalid` | A reported node address is not usable. | Provide a valid unicast endpoint with a non-zero port. | C S |
 | `service_invalid` | A published service is malformed or duplicated. | Publish distinct TCP or UDP ports in `1..65535` without duplicates. | C S |
 | `timeout` | The operation timed out. | Check connectivity and retry with a suitable deadline. | C |
 | `cancelled` | The operation was cancelled. | Retry the operation if still needed. | C |

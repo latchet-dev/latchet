@@ -16,7 +16,7 @@ machines nobody sits at, use a join key instead (see
 curl -fsSL https://get.latchet.dev | sh
 ```
 
-The installer prints a link and a short code, and opens the link when the
+The installer prints a link and a code, and opens the link when the
 session has a browser. Confirm in the browser that this machine may join, and
 the installer carries on by itself. This runs `latchet login`; see
 [Command line reference](../reference/cli.md#daemon). A self-hosted server has
@@ -152,8 +152,10 @@ The installer places files under `%ProgramFiles%\Latchet` and registers a
 PowerShell.
 
 Pass `-User` to install under `%LOCALAPPDATA%\Latchet` without Administrator
-rights, or `-Ephemeral` for a temporary in-memory node. In CI, set
-`LATCHET_JOIN` and omit `-Key`.
+rights, or `-Ephemeral` for a temporary in-memory node. When signing in with
+the browser, pass `-Kind server` to record the node as a server instead of a
+computer, and `-Network ID` to preselect that network on the confirmation page.
+In CI, set `LATCHET_JOIN` and omit `-Key`.
 
 Pass `-LocalProxy` to also turn on the local HTTP proxy. With `-User` (and
 without `-Ephemeral`), Latchet sets the current user's automatic proxy URL (PAC)
@@ -348,4 +350,6 @@ Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorActio
   leaves behind, local state directory (`node.key`, `state.json`, daemon
   socket, logs), and `/etc/latchet`.
 * **Kept:** application code and data, other services, and the node record on
-  the control plane (remove it with `latchet-server admin node remove NAME`).
+  the control plane (remove it on the **Nodes** tab of the panel at
+  <https://app.latchet.dev>, or on a self-hosted server with
+  `latchet-server admin node remove NAME`).

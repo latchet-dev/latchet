@@ -1,5 +1,8 @@
 # Operating the control server
 
+For self-hosted deployments. The hosted control plane is at
+<https://app.latchet.dev>.
+
 ## Run a server
 
 The control server is `latchet-server`; the relay that carries traffic when

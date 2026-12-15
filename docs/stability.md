@@ -75,7 +75,7 @@ Version 0.2.0 changes stable interfaces. Read this list before you upgrade.
 - **These fields and options are gone.** Use `ip6`, or the name, instead.
   - The `ip` field of the protocol, and the network range that came with it.
   - SDK status and peers: `status.ip` and `peer.ip` in the Rust, Python, Node.js, Go, Kotlin and Swift SDKs. The peer identity that the SDKs report for an incoming connection carries `ip6` instead of `ip`.
-  - The dial target that was an overlay IPv4 address (`Target::Ip` in Rust).
+  - The dial target that was a node IPv4 address (`Target::Ip` in Rust).
   - CLI `--json` output: `ip` in `status` and in each entry of `peers`, and `tun.overlay` and `tun.overlay6` in the `tun` object (the IPv6 prefix is now `tun.ip6_prefix`).
   - C ABI JSON: the `ip` member of the status, the peers and the peer identity.
   - `latchet-server init --overlay`.

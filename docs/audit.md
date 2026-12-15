@@ -1,15 +1,20 @@
 # Verify an approval log
 
-An auditor can verify a Latchet approval log export without contacting the
-control plane. The log records policy applies, cross-organization approvals and
-cross-organization revocations. Each entry identifies the document by its digest;
-the export contains neither the document nor application traffic.
+On the hosted service at <https://app.latchet.dev>, view or export organization
+audit logs as JSONL or CSV from the **Audit log** page or the hosted REST API.
+
+`latchet audit verify` verifies a self-hosted `latchet-server` approval log
+export offline without contacting the control plane. The self-hosted approval
+log records policy applies, node tag changes, cross-organization approvals and
+cross-organization revocations. Each entry identifies the document by its
+digest; the export contains neither the document nor application traffic.
 
 ## Check one export
 
-Ask the operator for an export directory (`latchet-server admin audit export --out export`)
-and the log public key (`latchet-server admin audit key`). Get the public key over a
-trusted channel and set `LOG_KEY` to its 64 hexadecimal characters.
+On a self-hosted server, ask the operator for an export directory
+(`latchet-server admin audit export --out export`) and the log public key
+(`latchet-server admin audit key`). Get the public key over a trusted channel
+and set `LOG_KEY` to its 64 hexadecimal characters.
 
 ```sh
 latchet audit verify export --log-key "$LOG_KEY"

@@ -41,8 +41,8 @@ Each TLV consists of `type u8`, `length u16` (big-endian), and `value` bytes:
 
 A reader MUST accept `0xE1` TLVs in any position among TLVs and ignore unknown
 TLV types as required by PROXY protocol version 2. Maximum `length` is
-`12 + (3 + 63) + 16 * (3 + 63) = 1,134` bytes, bounding total header size to
-1,150 bytes.
+`36 + (3 + 63) + 16 * (3 + 63) = 1,158` bytes, bounding total header size to
+1,174 bytes.
 
 ## 3. Trust
 
