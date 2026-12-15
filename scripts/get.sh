@@ -895,18 +895,8 @@ if [ "$user_mode" = true ]; then
     esac
 fi
 proxy_note=
-applied_user_proxy=false
 if [ "$local_proxy" = true ]; then
-    if [ "$user_mode" = false ] && [ "$root" = false ] && [ "$ephemeral" = false ] && [ "$(uname -s)" = Linux ]; then
-        pac_url=$(state_run "$binary" --json --state-dir "$state_dir" local-proxy 2>/dev/null | sed -n 's/.*"pac"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' || true)
-        [ -n "$pac_url" ] || pac_url='http://127.0.0.1:7378/latchet/proxy.pac'
-        proxy_note=$("$binary" local-proxy --apply-system-proxy "$pac_url" 2>/dev/null || true)
-        case "$proxy_note" in
-            *"can now open private DNS names"*) applied_user_proxy=true ;;
-        esac
-    else
-        proxy_note=$(state_run "$binary" --state-dir "$state_dir" local-proxy --summary 2>/dev/null || true)
-    fi
+    proxy_note=$(state_run "$binary" --state-dir "$state_dir" local-proxy --summary 2>/dev/null || true)
 fi
 # A system install keeps its state in a directory only root can use, so the
 # commands below run through sudo; an ephemeral node keeps its state in a
@@ -954,11 +944,7 @@ case "$mode" in
         indented "$stop_prefix$(quoted "$binary") --state-dir $(quoted "$state_dir") down" ;;
     systemd)
         para 'The node starts at boot. To stop it:'
-        indented "${sudo_prefix}systemctl disable --now latchet.service"
-        if [ "$applied_user_proxy" = true ]; then
-            para 'To restore your desktop proxy setting after stopping the system service:'
-            indented "$latchet_cmd local-proxy --restore-system-proxy"
-        fi ;;
+        indented "${sudo_prefix}systemctl disable --now latchet.service" ;;
     launchd)
         para 'The node starts at boot. To stop it:'
         indented "${sudo_prefix}launchctl bootout system/com.latchet.daemon" ;;

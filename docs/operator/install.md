@@ -47,12 +47,14 @@ needs root, so `--tun` always installs system-wide and cannot be combined with
 
 Pass `--local-proxy` to also turn on the local HTTP proxy (see
 [Userspace or TUN](#userspace-or-tun)). The service starts with it, and it
-combines with every other option, `--user` and `--ephemeral` included. Latchet
-points the current user's system automatic proxy (PAC) at it so browsers open
-private DNS names directly; if another system proxy is already configured, Latchet
-leaves it unchanged and says so. Command line tools like `curl` and `git` can
-optionally use `eval "$(latchet local-proxy --env)"`. A node installed without
-the option can turn it on later with `latchet set local-proxy on`.
+combines with every other option, `--user` and `--ephemeral` included. With
+`--user` (a non-root, non-ephemeral node), Latchet automatically points the
+automatic proxy setting (PAC) at it (per-user on Linux GNOME/KDE; machine-wide
+on macOS) so browsers open private DNS names directly; an existing proxy is left
+unchanged. System installs, root runs, and `--ephemeral` nodes do not change
+system proxy settings and print the PAC URL instead. Command line tools like
+`curl` and `git` can optionally use `eval "$(latchet local-proxy --env)"`. A
+node installed without the option can turn it on later with `latchet set local-proxy on`.
 
 Use `--name NAME` to set the node name, `--router` to let this node forward traffic for routes the policy allows,
 `--gateway` when serving public ingress on ports below 1024, or `--ephemeral`
@@ -151,10 +153,12 @@ Pass `-User` to install under `%LOCALAPPDATA%\Latchet` without Administrator
 rights, or `-Ephemeral` for a temporary in-memory node. In CI, set
 `LATCHET_JOIN` and omit `-Key`.
 
-Pass `-LocalProxy` to also turn on the local HTTP proxy. Latchet sets the
-current user's automatic proxy URL (PAC) when no other system proxy is active,
-so browsers open private DNS names directly without Administrator rights. To also
-point a PowerShell session at it for `curl` or `git`, run
+Pass `-LocalProxy` to also turn on the local HTTP proxy. With `-User` (and
+without `-Ephemeral`), Latchet sets the current user's automatic proxy URL (PAC)
+when no other system proxy is active, so browsers open private DNS names
+directly without Administrator rights. System installs (running as SYSTEM) and
+`-Ephemeral` nodes do not change user proxy settings and print the PAC URL
+instead. To also point a PowerShell session at it for `curl` or `git`, run
 `latchet local-proxy --env | Invoke-Expression`.
 
 Pass `-Tun` to turn on TUN, so every program reaches other nodes by name, for
@@ -249,7 +253,6 @@ Stops the node, removes its service, and deletes the binary and local state.
 System install (omit `sudo` if already root):
 
 ```sh
-latchet local-proxy --restore-system-proxy 2>/dev/null || true
 sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     sudo systemctl disable --now latchet.service 2>/dev/null || true
@@ -264,6 +267,7 @@ fi
 User install (`--user`):
 
 ```sh
+"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
 "$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now latchet.service 2>/dev/null || true
@@ -299,7 +303,6 @@ System install (in an elevated PowerShell):
 ```powershell
 $exe = "$env:ProgramFiles\Latchet\latchet.exe"
 if (Test-Path $exe) {
-    & $exe local-proxy --restore-system-proxy 2>$null
     & $exe logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
 }
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
@@ -323,6 +326,7 @@ User install (`-User`):
 
 ```powershell
 if (Test-Path "$env:LOCALAPPDATA\Latchet\latchet.exe") {
+    & "$env:LOCALAPPDATA\Latchet\latchet.exe" local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
     & "$env:LOCALAPPDATA\Latchet\latchet.exe" logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
 }
 Get-Process -Name latchet -ErrorAction SilentlyContinue |

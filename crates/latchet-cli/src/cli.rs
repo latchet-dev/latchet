@@ -140,10 +140,12 @@ pub struct UpArgs {
     /// port serves a proxy auto-configuration script and name lists for Clash,
     /// Mihomo, sing-box and Surge; run `latchet local-proxy` for the addresses.
     /// It takes no password, so every program on this machine can reach
-    /// whatever this node can reach, as with --tun. When no other system proxy
-    /// is active, Latchet points the current user's automatic proxy setting
-    /// (PAC) at it and restores the previous setting on stop; an existing
-    /// system proxy is left unchanged.
+    /// whatever this node can reach, as with --tun. In user mode (non-root,
+    /// non-ephemeral), when no other system proxy is active, Latchet points
+    /// the automatic proxy setting (PAC) at it (per-user on Windows and
+    /// Linux GNOME/KDE; machine-wide on macOS) and restores the previous
+    /// setting on stop; an existing proxy is left unchanged. System services,
+    /// root runs, and --ephemeral nodes do not change system proxy settings.
     #[arg(
         long,
         env = "LATCHET_LOCAL_PROXY",
@@ -331,15 +333,12 @@ pub enum Command {
     /// other address is connected directly.
     LocalProxy {
         /// Optional: on, off, or a loopback ADDRESS:PORT (same as `latchet set local-proxy ...`).
-        #[arg(value_name = "on|off", conflicts_with_all = ["env", "apply_system_proxy", "restore_system_proxy", "summary"])]
+        #[arg(value_name = "on|off", conflicts_with_all = ["env", "restore_system_proxy", "summary"])]
         action: Option<String>,
         /// Print the proxy environment variables instead of the report.
-        #[arg(long, conflicts_with_all = ["apply_system_proxy", "restore_system_proxy", "summary"])]
+        #[arg(long, conflicts_with_all = ["restore_system_proxy", "summary"])]
         env: bool,
-        /// Internal: point the current user's automatic proxy setting at Latchet's PAC URL.
-        #[arg(long, hide = true, value_name = "URL", conflicts_with_all = ["restore_system_proxy", "summary"])]
-        apply_system_proxy: Option<String>,
-        /// Internal: restore the current user's previous automatic proxy setting.
+        /// Internal: restore the previous automatic proxy setting saved in the state directory.
         #[arg(long, hide = true, conflicts_with = "summary")]
         restore_system_proxy: bool,
         /// Internal: print one human sentence summarizing whether browsers can use the local proxy.
@@ -1225,50 +1224,55 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         }
         Command::Set { name, value } => set_command(&state_dir, &name, &value, json).await,
         Command::LocalProxy {
-            apply_system_proxy: Some(url),
+            restore_system_proxy: true,
             ..
         } => {
-            if !crate::sys::system_proxy::is_latchet_pac_url(&url) {
-                return Err(ErrorObject::new(
-                    ErrorCode::InvalidArgument,
-                    "The proxy script URL must be a loopback Latchet PAC address.",
-                )
-                .with_hint("Use the PAC URL reported by latchet local-proxy."));
-            }
-            let pac_url = url.clone();
+            let dir = state_dir.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                crate::sys::system_proxy::apply_user_scoped(&pac_url)
+                crate::sys::system_proxy::restore_report(Some(&dir))
             })
             .await
             .map_err(|error| {
                 ErrorObject::new(
                     ErrorCode::Internal,
-                    format!("The system proxy setup did not finish: {error}."),
+                    format!("The system proxy restore did not finish: {error}."),
                 )
             })?;
-            if json {
-                print_json(&outcome);
-            } else {
-                println!("{}", outcome.summary_line(&url));
+            match outcome {
+                crate::sys::system_proxy::RestoreOutcome::Restored => {
+                    if json {
+                        print_json(&json!({ "restored": true }));
+                    } else {
+                        println!("System proxy setting restored.");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                crate::sys::system_proxy::RestoreOutcome::NothingToRestore
+                | crate::sys::system_proxy::RestoreOutcome::SkippedUserChanged => {
+                    if json {
+                        print_json(&json!({ "restored": false }));
+                    } else {
+                        println!("No saved Latchet system proxy setting to restore.");
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                crate::sys::system_proxy::RestoreOutcome::Failed {
+                    reason,
+                    manual_command,
+                } => {
+                    if json {
+                        print_json(&json!({
+                            "restored": false,
+                            "error": reason,
+                            "manual_command": manual_command,
+                        }));
+                    } else {
+                        eprintln!("Could not restore the system proxy setting automatically ({reason}); backup preserved.");
+                        eprintln!("Run this command to restore it manually: {manual_command}");
+                    }
+                    Ok(ExitCode::FAILURE)
+                }
             }
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::LocalProxy {
-            restore_system_proxy: true,
-            ..
-        } => {
-            let restored =
-                tokio::task::spawn_blocking(crate::sys::system_proxy::restore_user_scoped)
-                    .await
-                    .unwrap_or(false);
-            if json {
-                print_json(&json!({ "restored": restored }));
-            } else if restored {
-                println!("System proxy setting restored.");
-            } else {
-                println!("No saved Latchet system proxy setting to restore.");
-            }
-            Ok(ExitCode::SUCCESS)
         }
         Command::LocalProxy { summary: true, .. } => {
             let view: LocalProxyView =
@@ -1373,8 +1377,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     // Always restore any saved system proxy even if offline logout fails.
                     let dir = state_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = crate::sys::system_proxy::restore(Some(&dir), None);
-                        let _ = crate::sys::system_proxy::restore_user_scoped();
+                        let _ = crate::sys::system_proxy::restore(Some(&dir));
                     })
                     .await;
                     // The daemon is gone; the saved identity can still log out.
@@ -1398,33 +1401,47 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 Err(error) if !logout && error.code == ErrorCode::NotRunning => {
                     let dir = state_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = crate::sys::system_proxy::restore(Some(&dir), None);
-                        let _ = crate::sys::system_proxy::restore_user_scoped();
+                        let _ = crate::sys::system_proxy::restore(Some(&dir));
                     })
                     .await;
+                    if let Some(cmd) = crate::sys::system_proxy::pending_manual_restore(&state_dir)
+                    {
+                        return Err(error.with_hint(format!(
+                            "The daemon is already stopped, but the saved system proxy could not be restored automatically. Run: {cmd}"
+                        )));
+                    }
                     return Err(error.with_hint("The daemon is already stopped."));
                 }
                 Err(error) => return Err(error),
             };
-            let _ =
-                tokio::task::spawn_blocking(crate::sys::system_proxy::restore_user_scoped).await;
+            let pending_restore = crate::sys::system_proxy::pending_manual_restore(&state_dir);
             if json {
                 let mut value = json!({ "stopped": true });
                 if removed {
                     value["removed"] = json!(true);
                 }
-                println!("{value}");
-            } else if removed {
-                println!("node already removed on server; local registration cleared");
-            } else if logout {
-                if was_running {
-                    println!("logged out; local identity removed and daemon stopped");
-                } else {
-                    println!("logged out; local identity removed");
+                if let Some(cmd) = pending_restore {
+                    value["restore_system_proxy_command"] = json!(cmd);
                 }
-                println!("(permanent nodes stay listed as offline until removed by an admin)");
+                println!("{value}");
             } else {
-                println!("daemon stopped");
+                if removed {
+                    println!("node already removed on server; local registration cleared");
+                } else if logout {
+                    if was_running {
+                        println!("logged out; local identity removed and daemon stopped");
+                    } else {
+                        println!("logged out; local identity removed");
+                    }
+                    println!("(permanent nodes stay listed as offline until removed by an admin)");
+                } else {
+                    println!("daemon stopped");
+                }
+                if let Some(cmd) = pending_restore {
+                    eprintln!(
+                        "Warning: could not restore the system proxy setting automatically; backup preserved. Run: {cmd}"
+                    );
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -2680,39 +2697,18 @@ async fn set_command(
                             .map(|addr| format!("http://{addr}/latchet/proxy.pac"))
                     })
                     .unwrap_or_else(|| String::from("http://127.0.0.1:7378/latchet/proxy.pac"));
-                let outcome = match view.system_proxy {
-                    Some(outcome) if !outcome.needs_user_session() => outcome,
-                    _ => {
-                        let pac_copy = pac_url.clone();
-                        tokio::task::spawn_blocking(move || {
-                            crate::sys::system_proxy::apply_user_scoped(&pac_copy)
-                        })
-                        .await
-                        .unwrap_or_else(|_| {
-                            crate::sys::system_proxy::SystemProxyOutcome::Unsupported {
-                                reason: String::from("system proxy setup cancelled"),
-                            }
-                        })
-                    }
-                };
-                proxy_note = Some(outcome.summary_line(&pac_url));
+                if let Some(outcome) = view.system_proxy {
+                    proxy_note = Some(outcome.summary_line(&pac_url));
+                }
             }
+        } else if let Some(cmd) = crate::sys::system_proxy::pending_manual_restore(state_dir) {
+            proxy_note = Some(format!(
+                "Local proxy stopped, but the previous system proxy could not be restored automatically; backup preserved. Run: {cmd}"
+            ));
         } else {
-            let restored =
-                tokio::task::spawn_blocking(crate::sys::system_proxy::restore_user_scoped)
-                    .await
-                    .unwrap_or(false);
-            proxy_note = Some(
-                if !restored && crate::sys::system_proxy::cannot_access_user_desktop() {
-                    String::from(
-                        "Local proxy stopped. If your desktop user has a proxy setting from Latchet, run `latchet local-proxy --restore-system-proxy` without sudo to restore it.",
-                    )
-                } else {
-                    String::from(
-                        "Local proxy stopped; any system proxy setting Latchet configured was restored.",
-                    )
-                },
-            );
+            proxy_note = Some(String::from(
+                "Local proxy stopped; any system proxy setting Latchet configured was restored.",
+            ));
         }
     }
     if json {
@@ -2743,9 +2739,13 @@ fn set_saved(
     let location = StateLocation::directory(state_dir.to_path_buf());
     let saved = change.applied_to(state::load_preferences(&location)?);
     state::save_preferences(&location, &saved)?;
+    let mut pending_restore: Option<String> = None;
     if name == "local-proxy" && saved.local_proxy.is_none() {
-        crate::sys::system_proxy::restore(Some(state_dir), None);
-        crate::sys::system_proxy::restore_user_scoped();
+        if let crate::sys::system_proxy::RestoreOutcome::Failed { manual_command, .. } =
+            crate::sys::system_proxy::restore_report(Some(state_dir))
+        {
+            pending_restore = Some(manual_command);
+        }
     }
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
@@ -2759,6 +2759,11 @@ fn set_saved(
     } else {
         println!("settings {}", settings_text(&settings));
         println!("The node is not running; it uses these settings when it starts.");
+        if let Some(cmd) = pending_restore {
+            eprintln!(
+                "Warning: could not restore the system proxy setting automatically; backup preserved. Run: {cmd}"
+            );
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

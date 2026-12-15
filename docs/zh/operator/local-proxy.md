@@ -1,9 +1,9 @@
-<!-- source-sha256: 67ff3409dd4ab0fc9f03337b9b1371575e0390f70b6d93dec55c6a43e7afde5b -->
+<!-- source-sha256: 4e69869a08429637bec0e165f8f31c89e309951907117f1975608386f107b7d2 -->
 # 在浏览器、curl 和 git 里使用私有域名
 
-节点会在本机开一个小代理。打开后，Latchet 会把当前用户的系统自动代理配置（PAC）指向 `http://127.0.0.1:7378/latchet/proxy.pac`，浏览器马上就能直接用私有域名访问私网里的服务，看到的是服务自己的证书。不用虚拟网卡，也不改系统 DNS。
+节点会在本机开一个小代理。在用户模式（非 root、非临时节点）下打开后，Latchet 会把系统自动代理配置（PAC）指向 `http://127.0.0.1:7378/latchet/proxy.pac`，浏览器马上就能直接用私有域名访问私网里的服务，看到的是服务自己的证书。不用虚拟网卡，也不改系统 DNS。
 
-私有域名由 Latchet 转发，其他地址由本机直接连，所以代理可以一直开着，不影响别的访问。
+私有域名由 Latchet 转发，其他地址由本机直接连，所以代理可以一直开着，不影响别的访问；守护进程停止时，浏览器会回落直连。
 
 ```sh
 latchet set local-proxy on
@@ -68,7 +68,14 @@ git clone https://git.example.org/team/project.git
 
 ## 浏览器和系统
 
-在 Windows 以及使用 GNOME 或 KDE 的 Linux 上，启动 `local-proxy` 时 Latchet 会自动把当前用户的自动代理 URL 设为 `http://127.0.0.1:7378/latchet/proxy.pac`（或你指定的端口），不需要管理员权限。在 macOS 上，Latchet 通过 `networksetup` 为已启用的网络服务设置自动代理 URL（常规 macOS 管理员账户不用 `sudo` 就能设置；受限账户下代理仍正常运行，并会打印手动配置说明）。原设置会记在节点状态目录（或系统服务对应的用户配置目录）里，关闭 `local-proxy`、停止节点或卸载时按原样还原。如果系统里已经有其他代理或 PAC，Latchet 不会覆盖，并打印一行说明。
+在用户模式（`--user` / `-User` 安装，或由非 root 普通用户直接启动的非临时节点）下启动 `local-proxy` 时，只要本机没有其他系统代理、PAC 或 WPAD，Latchet 会自动把自动代理 URL 设为 `http://127.0.0.1:7378/latchet/proxy.pac`（或你指定的端口）：
+
+- **Windows 与 Linux（GNOME / KDE）**：只修改当前用户的自动代理设置，不需要管理员权限。
+- **macOS**：通过 `networksetup` 为已启用的网络服务设置自动代理 URL（常规 macOS 管理员账户不用 `sudo` 就能设置；受限账户下代理仍正常运行，并打印手动配置说明）。注意 macOS 的网络服务代理是整机配置，生效期间会作用于**本机所有本地用户**。
+
+改写前原设置会先记在 `<状态目录>/system-proxy.json` 里，关闭 `local-proxy`、停止节点或卸载时按原样还原；如果还原失败，备份文件会保留，并打印一行可执行的手动恢复命令。守护进程停止时，浏览器对无法连上的本机代理会回落直连。如果系统里已经有其他代理、PAC 或 WPAD，Latchet 不会覆盖，只打印一行说明。
+
+系统级服务（Linux `systemd`、macOS `launchd`、Windows `SYSTEM` 计划任务）、`root`/`sudo` 运行以及 `--ephemeral` 临时节点**一律不改系统代理设置**，只打印一行带 PAC 地址的手动配置说明。
 
 在无桌面环境的 Linux、其他桌面环境，或自带代理设置的浏览器（如 Firefox）里，也可以手动配置 PAC URL 或手动代理。最省事的手动代理是 HTTP 和 HTTPS 代理都填 `127.0.0.1`，端口填 `7378`；这样公网网站也会经过这个代理，由本机用本机的 DNS 直接连出去。
 

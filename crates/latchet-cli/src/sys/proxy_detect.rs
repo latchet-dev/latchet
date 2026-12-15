@@ -232,6 +232,9 @@ pub fn parse_scutil(text: &str) -> SystemProxy {
             .unwrap_or_default();
         settings.push(format!("pac {url}"));
     }
+    if on("ProxyAutoDiscoveryEnable") {
+        settings.push(String::from("wpad"));
+    }
     SystemProxy {
         set: !settings.is_empty(),
         source: String::from("macos"),
@@ -270,15 +273,18 @@ pub fn parse_reg(text: &str) -> SystemProxy {
             .split_once(kind)
             .map(|(_, rest)| rest.trim())
             .unwrap_or_default();
-        match (name, kind) {
-            ("ProxyEnable", "REG_DWORD") => enabled = is_reg_dword_nonzero(value),
-            ("ProxyServer", "REG_SZ" | "REG_EXPAND_SZ") if !value.is_empty() => {
-                settings.push(format!("manual {}", without_credentials(value)));
-            }
-            ("AutoConfigURL", "REG_SZ" | "REG_EXPAND_SZ") if !value.is_empty() => {
-                settings.push(format!("pac {}", without_credentials(value)));
-            }
-            _ => {}
+        if name.eq_ignore_ascii_case("ProxyEnable") && kind.eq_ignore_ascii_case("REG_DWORD") {
+            enabled = is_reg_dword_nonzero(value);
+        } else if name.eq_ignore_ascii_case("ProxyServer")
+            && (kind.eq_ignore_ascii_case("REG_SZ") || kind.eq_ignore_ascii_case("REG_EXPAND_SZ"))
+            && !value.is_empty()
+        {
+            settings.push(format!("manual {}", without_credentials(value)));
+        } else if name.eq_ignore_ascii_case("AutoConfigURL")
+            && (kind.eq_ignore_ascii_case("REG_SZ") || kind.eq_ignore_ascii_case("REG_EXPAND_SZ"))
+            && !value.is_empty()
+        {
+            settings.push(format!("pac {}", without_credentials(value)));
         }
     }
     // A server that is listed but switched off is not in use.
@@ -665,5 +671,27 @@ mod tests {
         );
         assert_eq!(without_credentials("a:b@h:1"), "h:1");
         assert_eq!(without_credentials("h:1"), "h:1");
+    }
+
+    #[test]
+    fn windows_reg_detects_case_insensitive_value_names() {
+        let parsed = parse_reg(
+            "    proxyenable    reg_dword    0x1\n    proxyserver    reg_sz    127.0.0.1:7890\n    autoconfigurl    reg_expand_sz    http://corp.example/proxy.pac\n",
+        );
+        assert!(parsed.set);
+        assert_eq!(
+            parsed.settings,
+            ["manual 127.0.0.1:7890", "pac http://corp.example/proxy.pac"]
+        );
+    }
+
+    #[test]
+    fn macos_scutil_detects_wpad_auto_discovery() {
+        let parsed = parse_scutil(
+            "<dictionary> {\n  HTTPEnable : 0\n  ProxyAutoConfigEnable : 0\n  ProxyAutoDiscoveryEnable : 1\n}\n",
+        );
+        assert!(parsed.set);
+        assert_eq!(parsed.source, "macos");
+        assert_eq!(parsed.settings, ["wpad"]);
     }
 }

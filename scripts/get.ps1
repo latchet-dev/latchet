@@ -376,20 +376,8 @@ function Write-LatchetCommand {
 }
 
 function Get-LatchetProxyNote {
-    $proxyNote = ''
     $ErrorActionPreference = 'Continue'
-    if ($User) {
-        $proxyNote = (& $exe local-proxy --state-dir $state --summary 2>$null | Out-String).Trim()
-    } else {
-        # The system task runs as SYSTEM and cannot write this user's HKCU
-        # Internet Settings, so the installer applies the user's PAC here.
-        $pacUrl = 'http://127.0.0.1:7378/latchet/proxy.pac'
-        try {
-            $lpJson = & $exe --json local-proxy --state-dir $state 2>$null | Out-String | ConvertFrom-Json
-            if ($lpJson.endpoints.pac) { $pacUrl = [string]$lpJson.endpoints.pac }
-        } catch { }
-        $proxyNote = (& $exe local-proxy --apply-system-proxy $pacUrl 2>$null | Out-String).Trim()
-    }
+    $proxyNote = (& $exe local-proxy --state-dir $state --summary 2>$null | Out-String).Trim()
     $ErrorActionPreference = 'Stop'
     return $proxyNote
 }

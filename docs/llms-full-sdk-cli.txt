@@ -1336,10 +1336,12 @@ with no password, plus DNS over UDP on the same address. Private DNS names and
 networks go through Latchet; every other destination is connected directly from
 this machine, so the setting can stay on for all traffic. The same port serves a
 proxy auto-configuration script and name lists for Clash, Mihomo, sing-box and
-Surge. Every program on the machine can use it, as with `--tun`. When no other
-system proxy is active, Latchet points the current user's automatic proxy
-setting (PAC) at it and restores the previous setting on stop; an existing
-system proxy is left unchanged.
+Surge. Every program on the machine can use it, as with `--tun`. In user mode
+(non-root, non-ephemeral), when no other system proxy is active, Latchet points
+the automatic proxy setting (PAC) at it (per-user on Windows and Linux
+GNOME/KDE; machine-wide on macOS) and restores the previous setting on stop; an
+existing system proxy is left unchanged. System services, root runs, and
+`--ephemeral` nodes do not change system proxy settings.
 
 `latchet local-proxy --env` prints `HTTP_PROXY`, `HTTPS_PROXY`,
 `ALL_PROXY=socks5h://...`, `NO_PROXY=localhost,127.0.0.1` and the lower case

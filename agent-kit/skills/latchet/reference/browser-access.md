@@ -19,8 +19,11 @@ latchet local-proxy --json
 ```
 
 - `enabled: false`: the proxy is off. Run `latchet set local-proxy on`; it restarts
-  the node inside the daemon, keeps the setting, and sets the current user's
-  automatic proxy URL (PAC) when no other proxy is in use. If `latchet set` says
+  the node inside the daemon, keeps the setting, and in user mode (non-root,
+  non-ephemeral) sets the automatic proxy URL (PAC) when no other proxy is in
+  use (per-user on Windows and Linux GNOME/KDE; machine-wide on macOS). System
+  services, root runs, and `--ephemeral` nodes do not change system proxy
+  settings. If `latchet set` says
   the start command declares it, tell the user to add `--local-proxy` (or
   `LATCHET_LOCAL_PROXY=on`) there and restart the service.
   Do not go on until `enabled` is `true`.

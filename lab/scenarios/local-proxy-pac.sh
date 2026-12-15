@@ -14,7 +14,8 @@ SUFFIX="$(sed -n "s/^pub const DOMAIN_SUFFIX: &str = \"\(.*\)\";/\1/p" "$ROOT_DI
 PROXY=127.0.0.1:7378
 PAC_URL="http://$PROXY/latchet/proxy.pac"
 NODE_IMAGE="${LATCHET_NODE_IMAGE:-node:22-bookworm-slim}"
-GSETTINGS_STORE=/tmp/lp-pac-gsettings.json
+GSETTINGS_DIR=/tmp/lp-pac-gsettings
+GSETTINGS_STORE="$GSETTINGS_DIR/store.json"
 KDE_CFG=/tmp/lp-pac-kde
 STATE_A=/tmp/lp-pac-a
 STATE_B=/tmp/lp-pac-b
@@ -26,6 +27,7 @@ pass_step() { detail="${detail}$1:ok;"; }
 fail_step() { detail="${detail}$1:FAIL($2);"; ok=false; }
 
 a() { lab_compose exec -T node_a "$@"; }
+a_user() { lab_compose exec -T -u pacuser node_a "$@"; }
 
 cleanup() {
     for service in node_a node_b; do
@@ -37,7 +39,7 @@ cleanup() {
         elif [ -e /usr/bin/gsettings ] && grep -q 'lp-pac-standin' /usr/bin/gsettings 2>/dev/null; then
             rm -f /usr/bin/gsettings
         fi
-        rm -rf '$GSETTINGS_STORE' '$KDE_CFG' '$STATE_A' '$STATE_B'
+        rm -rf '$GSETTINGS_DIR' '$KDE_CFG' '$STATE_A' '$STATE_A.log' '$STATE_B' '$STATE_B.log' /tmp/lp-pac-join.token
     " >/dev/null 2>&1 || true
     lab_compose exec -T node_b rm -rf "$STATE_B" >/dev/null 2>&1 || true
     [ -z "$work" ] || rm -rf -- "$work"
@@ -65,15 +67,27 @@ start_node_b() {
     wait_registered node_b "$STATE_B"
 }
 
+wait_registered_user() { # STATE
+    local deadline=$((SECONDS + 40))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        if a_user "$LATCHET" --json --state-dir "$1" status 2>/dev/null \
+            | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["control"]["state"] != "registered")' 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
 start_node_a() { # DESKTOP [EXTRA_ENV...]
     local desktop="$1"
     shift
-    a rm -rf "$STATE_A"
-    lab_exec_detached node_a env XDG_CURRENT_DESKTOP="$desktop" "$@" sh -c '
-        export LATCHET_JOIN="$(cat /lab-secrets/join.token)"
+    a sh -c "rm -rf '$STATE_A' '$STATE_A.log'; mkdir -p '$STATE_A'; chown -R pacuser:pacuser '$STATE_A'"
+    lab_compose exec -T -d -u pacuser node_a env XDG_CURRENT_DESKTOP="$desktop" "$@" sh -c '
+        export LATCHET_JOIN="$(cat /tmp/lp-pac-join.token)"
         exec "$1" up --state-dir "$2" --name pac-client --local-proxy >"$2.log" 2>&1
     ' sh "$LATCHET" "$STATE_A"
-    wait_registered node_a "$STATE_A"
+    wait_registered_user "$STATE_A"
 }
 
 lab_reset
@@ -92,7 +106,7 @@ cat > /usr/bin/gsettings <<"EOF"
 #!/usr/bin/env python3
 # lp-pac-standin
 import json, os, sys
-store = os.environ.get("LP_PAC_GSETTINGS_STORE", "/tmp/lp-pac-gsettings.json")
+store = os.environ.get("LP_PAC_GSETTINGS_STORE", "/tmp/lp-pac-gsettings/store.json")
 defaults = {
     ("org.gnome.system.proxy", "mode"): "none",
     ("org.gnome.system.proxy", "autoconfig-url"): "",
@@ -124,8 +138,21 @@ elif cmd == "set":
         json.dump(data, f)
 EOF
 chmod 0755 /usr/bin/gsettings
-rm -f "'"$GSETTINGS_STORE"'"
+rm -rf "'"$GSETTINGS_DIR"'"
 '
+
+a sh -c "
+id -u pacuser >/dev/null 2>&1 || useradd -m -s /bin/sh pacuser
+cp /lab-secrets/join.token /tmp/lp-pac-join.token
+chown pacuser:pacuser /tmp/lp-pac-join.token
+chmod 0400 /tmp/lp-pac-join.token
+rm -rf '$GSETTINGS_DIR'
+mkdir -p '$GSETTINGS_DIR'
+printf '{}' > '$GSETTINGS_STORE'
+chown -R pacuser:pacuser '$GSETTINGS_DIR'
+chmod 0755 '$GSETTINGS_DIR'
+chmod 0644 '$GSETTINGS_STORE'
+"
 
 if ! start_node_b; then
     fail_step "start.node_b" "pac-web did not register"
@@ -142,11 +169,11 @@ else
     [ "$mode" = "'auto'" ] && pass_step "gnome.mode-auto" || fail_step "gnome.mode-auto" "$mode"
     [ "$url" = "'$PAC_URL'" ] && pass_step "gnome.pac-url" || fail_step "gnome.pac-url" "$url"
 
-    lp_json="$(a env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --json --state-dir "$STATE_A" local-proxy)"
+    lp_json="$(a_user env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --json --state-dir "$STATE_A" local-proxy)"
     is_latchet="$(printf '%s' "$lp_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["detected"]["system_proxy_is_latchet"], d["detected"]["system_proxy"]["source"], (d.get("system_proxy") or {}).get("state"))')"
     [ "$is_latchet" = "True gnome applied" ] && pass_step "gnome.detected" || fail_step "gnome.detected" "$is_latchet"
 
-    doc_verdict="$(a env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --json --state-dir "$STATE_A" doctor | python3 -c 'import json,sys; checks={c["name"]:c["verdict"] for c in json.load(sys.stdin)["checks"]}; print(checks.get("proxy-app"))')"
+    doc_verdict="$(a_user env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --json --state-dir "$STATE_A" doctor | python3 -c 'import json,sys; checks={c["name"]:c["verdict"] for c in json.load(sys.stdin)["checks"]}; print(checks.get("proxy-app"))')"
     [ "$doc_verdict" = "ok" ] && pass_step "gnome.doctor-ok" || fail_step "gnome.doctor-ok" "$doc_verdict"
 
     # Evaluate PAC: private node name -> PROXY, public host -> DIRECT.
@@ -158,34 +185,46 @@ else
     [ "$(pick "https://pac-web.$SUFFIX/")" = "PROXY $PROXY" ] && pass_step "pac.private-fqdn" || fail_step "pac.private-fqdn" "$(pick "https://pac-web.$SUFFIX/")"
     [ "$(pick "https://example.com/")" = "DIRECT" ] && pass_step "pac.public-direct" || fail_step "pac.public-direct" "$(pick "https://example.com/")"
 
-    # Shutting down restores the original GNOME proxy setting.
-    a env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --state-dir "$STATE_A" down >/dev/null
+    # Shutting down restores the original GNOME proxy setting immediately.
+    a_user env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --state-dir "$STATE_A" down >/dev/null
     mode_after="$(a gsettings get org.gnome.system.proxy mode)"
     url_after="$(a gsettings get org.gnome.system.proxy autoconfig-url)"
     [ "$mode_after" = "'none'" ] && [ "$url_after" = "''" ] \
         && pass_step "gnome.restored" || fail_step "gnome.restored" "mode=$mode_after url=$url_after"
 fi
 
+# ------------------------------------------------------------------ crash recovery via --restore-system-proxy --state-dir
+if ! start_node_a GNOME; then
+    fail_step "crash.start" "pac-client did not start for crash recovery"
+else
+    a sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1 || true"
+    a_user env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --state-dir "$STATE_A" local-proxy --restore-system-proxy >/dev/null
+    mode_crash="$(a gsettings get org.gnome.system.proxy mode)"
+    url_crash="$(a gsettings get org.gnome.system.proxy autoconfig-url)"
+    [ "$mode_crash" = "'none'" ] && [ "$url_crash" = "''" ] \
+        && pass_step "crash.restore-state-dir" || fail_step "crash.restore-state-dir" "mode=$mode_crash url=$url_crash"
+fi
+
 # ------------------------------------------------------------------ GNOME conflict avoidance
-a gsettings set org.gnome.system.proxy mode manual
-a gsettings set org.gnome.system.proxy.http host 127.0.0.1
-a gsettings set org.gnome.system.proxy.http port 7890
+a_user gsettings set org.gnome.system.proxy mode manual
+a_user gsettings set org.gnome.system.proxy.http host 127.0.0.1
+a_user gsettings set org.gnome.system.proxy.http port 7890
 if ! start_node_a GNOME; then
     fail_step "conflict.start" "pac-client did not start with existing proxy"
 else
     mode="$(a gsettings get org.gnome.system.proxy mode)"
     [ "$mode" = "'manual'" ] && pass_step "conflict.preserved" || fail_step "conflict.preserved" "$mode"
-    lp_json="$(a env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --json --state-dir "$STATE_A" local-proxy)"
+    lp_json="$(a_user env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --json --state-dir "$STATE_A" local-proxy)"
     state="$(printf '%s' "$lp_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["detected"]["system_proxy_is_latchet"], (d.get("system_proxy") or {}).get("state"))')"
     [ "$state" = "False conflict" ] && pass_step "conflict.reported" || fail_step "conflict.reported" "$state"
-    a env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --state-dir "$STATE_A" down >/dev/null
+    a_user env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --state-dir "$STATE_A" down >/dev/null
     mode_after="$(a gsettings get org.gnome.system.proxy mode)"
     [ "$mode_after" = "'manual'" ] && pass_step "conflict.kept-after-down" || fail_step "conflict.kept-after-down" "$mode_after"
 fi
-a gsettings set org.gnome.system.proxy mode none
+a_user gsettings set org.gnome.system.proxy mode none
 
 # ------------------------------------------------------------------ KDE kioslaverc apply + restore
-a sh -c "mkdir -p '$KDE_CFG'; printf '[General]\nKeep=yes\n\n[Proxy Settings]\nProxyType=0\n' > '$KDE_CFG/kioslaverc'"
+a sh -c "rm -rf '$KDE_CFG'; mkdir -p '$KDE_CFG'; printf '[General]\nKeep=yes\n\n[Proxy Settings]\nProxyType=0\n' > '$KDE_CFG/kioslaverc'; chown -R pacuser:pacuser '$KDE_CFG'"
 if ! start_node_a KDE XDG_CONFIG_HOME="$KDE_CFG"; then
     fail_step "kde.start" "pac-client did not start under KDE"
 else
@@ -195,16 +234,49 @@ else
     else
         fail_step "kde.applied" "$kio"
     fi
-    lp_json="$(a env XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$KDE_CFG" "$LATCHET" --json --state-dir "$STATE_A" local-proxy)"
+    lp_json="$(a_user env XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$KDE_CFG" "$LATCHET" --json --state-dir "$STATE_A" local-proxy)"
     kde_det="$(printf '%s' "$lp_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["detected"]["system_proxy_is_latchet"], d["detected"]["system_proxy"]["source"])')"
     [ "$kde_det" = "True kde" ] && pass_step "kde.detected" || fail_step "kde.detected" "$kde_det"
-    a env XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$KDE_CFG" "$LATCHET" --state-dir "$STATE_A" down >/dev/null
+    a_user env XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$KDE_CFG" "$LATCHET" --state-dir "$STATE_A" down >/dev/null
     kio_after="$(a cat "$KDE_CFG/kioslaverc")"
     if grep -Fq 'ProxyType=0' <<<"$kio_after" && ! grep -Fq 'Proxy Config Script=' <<<"$kio_after" && grep -Fq 'Keep=yes' <<<"$kio_after"; then
         pass_step "kde.restored"
     else
         fail_step "kde.restored" "$kio_after"
     fi
+fi
+
+# ------------------------------------------------------------------ Scope: root and --ephemeral never touch system proxy
+a_user gsettings set org.gnome.system.proxy mode none
+a_user gsettings set org.gnome.system.proxy autoconfig-url ''
+a rm -rf "$STATE_A" "$STATE_A.log"
+lab_exec_detached node_a env XDG_CURRENT_DESKTOP=GNOME sh -c '
+    export LATCHET_JOIN="$(cat /lab-secrets/join.token)"
+    exec "$1" up --state-dir "$2" --name pac-root --local-proxy >"$2.log" 2>&1
+' sh "$LATCHET" "$STATE_A"
+if ! wait_registered node_a "$STATE_A"; then
+    fail_step "root.start" "pac-root did not register"
+else
+    mode_root="$(a gsettings get org.gnome.system.proxy mode)"
+    state_root="$(a env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --json --state-dir "$STATE_A" local-proxy | python3 -c 'import json,sys; print((json.load(sys.stdin).get("system_proxy") or {}).get("state"))')"
+    [ "$mode_root" = "'none'" ] && [ "$state_root" = "unsupported" ] \
+        && pass_step "root.unchanged" || fail_step "root.unchanged" "mode=$mode_root state=$state_root"
+    a "$LATCHET" --state-dir "$STATE_A" down >/dev/null
+fi
+
+a sh -c "rm -rf '$STATE_A' '$STATE_A.log'; mkdir -p '$STATE_A'; chown -R pacuser:pacuser '$STATE_A'"
+lab_compose exec -T -d -u pacuser node_a env XDG_CURRENT_DESKTOP=GNOME sh -c '
+    export LATCHET_JOIN="$(cat /tmp/lp-pac-join.token)"
+    exec "$1" up --state-dir "$2" --name pac-eph --ephemeral --local-proxy >"$2.log" 2>&1
+' sh "$LATCHET" "$STATE_A"
+if ! wait_registered_user "$STATE_A"; then
+    fail_step "ephemeral.start" "pac-eph did not register"
+else
+    mode_eph="$(a gsettings get org.gnome.system.proxy mode)"
+    state_eph="$(a_user env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --json --state-dir "$STATE_A" local-proxy | python3 -c 'import json,sys; print((json.load(sys.stdin).get("system_proxy") or {}).get("state"))')"
+    [ "$mode_eph" = "'none'" ] && [ "$state_eph" = "unsupported" ] \
+        && pass_step "ephemeral.unchanged" || fail_step "ephemeral.unchanged" "mode=$mode_eph state=$state_eph"
+    a_user "$LATCHET" --state-dir "$STATE_A" down >/dev/null
 fi
 
 if [ "$ok" = true ]; then

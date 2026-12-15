@@ -52,7 +52,6 @@ struct AccessNow {
     view: AccessView,
     local_proxy: LocalProxyView,
     state_dir: Option<std::path::PathBuf>,
-    system_proxy_backup: Option<crate::sys::system_proxy::SavedSystemProxy>,
     system_proxy_active: bool,
 }
 
@@ -123,17 +122,15 @@ impl Access {
     /// Idempotent: once called (for example before `latchet down` replies),
     /// a later `shut_down` call is a no-op.
     pub async fn restore_system_proxy(&self) {
-        let (dir, backup, should_restore) = {
+        let (dir, should_restore) = {
             let mut now = self.now();
-            let backup = now.system_proxy_backup.take();
             let active = now.system_proxy_active;
             now.system_proxy_active = false;
-            let should_restore = active || backup.is_some();
-            (now.state_dir.clone(), backup, should_restore)
+            (now.state_dir.clone(), active)
         };
         if should_restore {
             let _ = tokio::task::spawn_blocking(move || {
-                crate::sys::system_proxy::restore(dir.as_deref(), backup.as_ref());
+                crate::sys::system_proxy::restore(dir.as_deref());
             })
             .await;
         }
@@ -483,14 +480,13 @@ impl Runner {
             .unwrap_or_else(|| format!("http://{}/latchet/proxy.pac", proxy.addr()));
         let dir = self.state_dir.clone();
         let pac_for_apply = pac_url.clone();
+        let mut applied_or_pending = false;
         if let Ok((outcome, backup)) = tokio::task::spawn_blocking(move || {
             crate::sys::system_proxy::apply(dir.as_deref(), &pac_for_apply)
         })
         .await
         {
-            if let Some(saved) = backup {
-                self.shared.now().system_proxy_backup = Some(saved);
-            }
+            applied_or_pending = backup.is_some() || outcome.is_active();
             if matches!(
                 outcome,
                 crate::sys::system_proxy::SystemProxyOutcome::Conflict { .. }
@@ -506,7 +502,7 @@ impl Runner {
         self.proxy_dns_on_bridge = dns_on_bridge;
         {
             let mut now = self.shared.now();
-            now.system_proxy_active = true;
+            now.system_proxy_active = applied_or_pending;
             now.local_proxy = view;
         }
         Ok(())

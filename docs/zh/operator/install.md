@@ -1,4 +1,4 @@
-<!-- source-sha256: bfab89872f7e696326894ad7455f24a56b760016ab9802f7302ffa9a204f283c -->
+<!-- source-sha256: 44c7a74d8ffbb77be874ebd400f60cf4c98a9dcdc8e47a13d6461e4484c498d1 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 主机（x64 或 ARM64；Linux 还支持 RISC-V 64 位）接入你的网络。再运行一次同样的命令就是升级，节点身份和设置都不变（见[再运行一次安装命令](#再运行一次安装命令)）。
@@ -27,7 +27,7 @@ RISC-V（riscv64）Linux 上，安装脚本要求 glibc 2.34 或更新，也就�
 
 加 `--tun` 开启 TUN（见[用户态还是 TUN](#用户态还是-tun)）。TUN 需要 root，所以 `--tun` 一律装成系统级服务，不能和 `--user` 一起用。
 
-加 `--local-proxy` 会同时打开本机的 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。它能和其他选项一起用，包括 `--user` 和 `--ephemeral`。Latchet 会把当前用户的系统自动代理（PAC）指向它，浏览器装完就能直接打开私有域名；如果已有其他系统代理，Latchet 不会覆盖并给出说明。命令行工具如 `curl`、`git` 可选运行 `eval "$(latchet local-proxy --env)"`。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
+加 `--local-proxy` 会同时打开本机的 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。它能和其他选项一起用，包括 `--user` 和 `--ephemeral`。在用户模式（`--user` 且非临时节点）下，只要没有其他系统代理，Latchet 会自动设置自动代理（PAC，Linux GNOME/KDE 为当前用户，macOS 为整机网络服务），浏览器装完就能直接打开私有域名；已有系统代理时不会覆盖。系统安装、root 运行和 `--ephemeral` 临时节点不改系统代理设置，只打印 PAC 地址说明。命令行工具如 `curl`、`git` 可选运行 `eval "$(latchet local-proxy --env)"`。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
 
 `--name NAME` 设置节点名；`--router` 允许这个节点替其他节点转发流量（子网或出口路由，策略允许的才转发）；`--gateway` 用来在 1024 以下的端口提供公网入口；`--ephemeral` 配合临时加入密钥使用，节点身份只留在内存里。
 用浏览器登录时，`--kind server` 让账号把这个节点记为服务器，而不是电脑。
@@ -89,7 +89,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 加 `-User` 可以不要管理员权限，装到 `%LOCALAPPDATA%\Latchet`；加 `-Ephemeral` 启动只留在内存里的临时节点。CI 里可以设置 `LATCHET_JOIN`，不写 `-Key`。
 
-加 `-LocalProxy` 会同时打开本机的 HTTP 代理。没有其他系统代理时，Latchet 会自动设置当前用户的自动代理 URL（PAC），不需要管理员权限，浏览器直接可用。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，可选运行 `latchet local-proxy --env | Invoke-Expression`。
+加 `-LocalProxy` 会同时打开本机的 HTTP 代理。配合 `-User`（且不带 `-Ephemeral`）安装且本机没有其他系统代理时，Latchet 会自动设置当前用户的自动代理 URL（PAC），不需要管理员权限，浏览器直接可用；系统安装（SYSTEM 计划任务）和 `-Ephemeral` 临时节点不改用户代理设置，只打印 PAC 地址说明。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，可选运行 `latchet local-proxy --env | Invoke-Expression`。
 
 加 `-Tun` 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping NAME`。TUN 需要管理员权限，所以 `-Tun` 安装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。授权时选「否」就什么都不装；想不装网卡，改用 `-User -LocalProxy`。安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
 
@@ -161,7 +161,6 @@ docker run -d --name latchet-tun --restart unless-stopped -e LATCHET_JOIN \
 系统安装（已经是 root 就省掉 `sudo`）：
 
 ```sh
-latchet local-proxy --restore-system-proxy 2>/dev/null || true
 sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     sudo systemctl disable --now latchet.service 2>/dev/null || true
@@ -176,6 +175,7 @@ fi
 用户安装（`--user`）：
 
 ```sh
+"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
 "$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
     systemctl --user disable --now latchet.service 2>/dev/null || true
@@ -211,7 +211,6 @@ rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
 ```powershell
 $exe = "$env:ProgramFiles\Latchet\latchet.exe"
 if (Test-Path $exe) {
-    & $exe local-proxy --restore-system-proxy 2>$null
     & $exe logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
 }
 Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
@@ -235,6 +234,7 @@ Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorActio
 
 ```powershell
 if (Test-Path "$env:LOCALAPPDATA\Latchet\latchet.exe") {
+    & "$env:LOCALAPPDATA\Latchet\latchet.exe" local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
     & "$env:LOCALAPPDATA\Latchet\latchet.exe" logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
 }
 Get-Process -Name latchet -ErrorAction SilentlyContinue |

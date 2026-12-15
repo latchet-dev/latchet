@@ -1,12 +1,13 @@
 # Use private DNS names from a browser, curl and git
 
-The node runs a small proxy on this machine. When you turn it on, Latchet
-points the current user's automatic proxy setting (PAC) at
-`http://127.0.0.1:7378/latchet/proxy.pac`, so browsers open private services by
-their own names right away, with the service's own certificate. There is no
-virtual network card and no change to the system's DNS. Private DNS names go
-through Latchet; everything else is connected directly, so the setting can stay
-on for all your traffic.
+The node runs a small proxy on this machine. In user mode (a non-root,
+non-ephemeral node), when you turn it on, Latchet points the system's automatic
+proxy setting (PAC) at `http://127.0.0.1:7378/latchet/proxy.pac`, so browsers
+open private services by their own names right away, with the service's own
+certificate. There is no virtual network card and no change to the system's DNS.
+Private DNS names go through Latchet; everything else is connected directly, so
+the setting can stay on for all your traffic. When the daemon stops, browsers
+fall back to direct connections.
 
 ```sh
 latchet set local-proxy on
@@ -92,17 +93,31 @@ git clone https://git.example.org/team/project.git
 
 ## Browsers and the system
 
-When `local-proxy` starts on Windows or Linux with GNOME or KDE, Latchet
-automatically sets the current user's automatic proxy URL to
-`http://127.0.0.1:7378/latchet/proxy.pac` (or the custom port you chose),
-without needing administrator rights. On macOS, Latchet uses `networksetup` to
-set the automatic proxy URL on enabled network services (which works without
-`sudo` for standard macOS administrator accounts; on a restricted account,
-Latchet keeps the proxy running and prints manual setup instructions). It records the
-previous setting in the node's state directory (or your user config directory
-for a system service) and restores it when `local-proxy` turns off, the daemon
-stops, or you uninstall. If another system proxy or PAC is already set, Latchet
-leaves it alone and prints a one-line note.
+When `local-proxy` starts in user mode (a non-root, non-ephemeral node, such as
+`--user` / `-User` or running `latchet up` as your own account), Latchet
+automatically sets the automatic proxy URL to
+`http://127.0.0.1:7378/latchet/proxy.pac` (or the custom port you chose) if no
+other system proxy, PAC, or WPAD setting is active:
+
+- **Windows and Linux (GNOME or KDE)**: sets only the current user's automatic
+  proxy setting, without needing administrator rights.
+- **macOS**: uses `networksetup` on enabled network services (works without
+  `sudo` for standard macOS administrator accounts; on a restricted account,
+  Latchet keeps the proxy running and prints manual setup instructions). Because
+  macOS stores network service proxy settings machine-wide, the setting applies
+  to **all local users** on that Mac while active.
+
+Latchet records the previous setting in `<state-dir>/system-proxy.json` before
+changing anything and restores it when `local-proxy` turns off, the daemon
+stops, or you uninstall. If automatic restoration fails, the backup is preserved
+and Latchet prints a one-line recovery command; while the daemon is stopped,
+browsers fall back to direct connections. If another system proxy, PAC, or WPAD
+is already set, Latchet leaves it alone and prints a one-line note.
+
+System services (Linux `systemd`, macOS `launchd`, Windows `SYSTEM` task),
+`root`/`sudo` runs, and `--ephemeral` nodes **never** modify system proxy
+settings; they print a one-line instruction with the PAC URL so you can set it
+manually if needed.
 
 On a headless Linux machine, an unsupported desktop, or a browser that keeps
 its own proxy settings (such as Firefox), you can still configure the PAC URL
