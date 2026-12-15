@@ -407,7 +407,8 @@ fi
 # whoever started them: found by their command line, because an older release
 # may speak another version of the local protocol and cannot be asked to stop.
 daemon_pids() {
-    ps -axo pid=,args= 2>/dev/null | awk -v dir="${1:-$state_dir}" '
+    ps -axo pid=,args= 2>/dev/null | LATCHET_STATE_DIR="${1:-$state_dir}" awk '
+        BEGIN { dir = ENVIRON["LATCHET_STATE_DIR"] }
         {
             pid = $1
             line = $0
@@ -586,16 +587,33 @@ same_path() {
     [ "$_d1/$(basename "$1")" = "$_d2/$(basename "$2")" ]
 }
 user_home_of() {
-    case "$1" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    case "$1" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
     if [ "$platform" = darwin ]; then
-        # The name holds only the characters checked above, so the shell expands
-        # nothing but the tilde.
-        eval "printf '%s\\n' ~$1"
+        _dscl=$(dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null) || return 1
+        printf '%s\n' "$_dscl" | awk '
+            /^NFSHomeDirectory:[ \t]+/ { sub(/^NFSHomeDirectory:[ \t]+/, ""); print; exit }
+            /^NFSHomeDirectory:[ \t]*$/ { if (getline > 0) { sub(/^[ \t]+/, ""); print }; exit }
+        '
     elif command -v getent >/dev/null 2>&1; then
         getent passwd "$1" | cut -d: -f6
     else
         awk -F: -v u="$1" '$1 == u {print $6; exit}' /etc/passwd
     fi
+}
+path_uid() {
+    # POSIX ls -ldn prints the numeric owner UID in column 3 without following
+    # symlinks, and works identically on Linux (GNU/BusyBox) and macOS.
+    # shellcheck disable=SC2012
+    ls -ldn -- "$1" 2>/dev/null | awk 'NR == 1 && $3 ~ /^[0-9]+$/ { print $3 }'
+}
+owned_dir_chain() {
+    _dir=$1
+    shift
+    [ -d "$_dir" ] && [ ! -L "$_dir" ] && [ "$(path_uid "$_dir")" = "$prev_uid" ] || return 1
+    for _part in "$@"; do
+        _dir=$_dir/$_part
+        [ -d "$_dir" ] && [ ! -L "$_dir" ] && [ "$(path_uid "$_dir")" = "$prev_uid" ] || return 1
+    done
 }
 as_prev_user() {
     if [ "$root" = true ] && [ "$prev_user" != root ]; then
@@ -603,6 +621,8 @@ as_prev_user() {
             runuser -u "$prev_user" -- "$@"
         elif command -v sudo >/dev/null 2>&1; then
             sudo -n -u "$prev_user" -- "$@"
+        elif command -v doas >/dev/null 2>&1; then
+            doas -n -u "$prev_user" -- "$@"
         else
             return 1
         fi
@@ -635,8 +655,9 @@ retire_user_install() {
         /|*'
 '*) return 0 ;;
     esac
-    [ -d "$prev_home" ] || return 0
     prev_uid=$(id -u "$prev_user" 2>/dev/null) || return 0
+    case "$prev_uid" in ''|*[!0-9]*) return 0 ;; esac
+    owned_dir_chain "$prev_home" || return 0
     prev_bin=$prev_home/.local/bin/latchet
     prev_state=$prev_home/.latchet
     if [ "$platform" = darwin ]; then
@@ -647,7 +668,8 @@ retire_user_install() {
     bin_ours=false
     service_ours=false
     if { [ -e "$prev_bin" ] || [ -L "$prev_bin" ]; } && ! same_path "$prev_bin" "$binary"; then
-        if [ -f "$prev_bin" ] && [ ! -L "$prev_bin" ]; then
+        if owned_dir_chain "$prev_home" .local bin &&
+            [ -f "$prev_bin" ] && [ ! -L "$prev_bin" ] && [ "$(path_uid "$prev_bin")" = "$prev_uid" ]; then
             prev_name=$(as_prev_user "$prev_bin" --version 2>/dev/null | sed -n '1s/^\(latchet\) [0-9].*/\1/p' || true)
             if [ "$prev_name" = latchet ]; then bin_ours=true; fi
         fi
@@ -656,23 +678,25 @@ retire_user_install() {
         fi
     fi
     if [ -e "$prev_service" ] || [ -L "$prev_service" ]; then
-        if [ -f "$prev_service" ] && [ ! -L "$prev_service" ]; then
-            if [ "$platform" = darwin ]; then
-                if grep -Fq "<string>$agent_label</string>" "$prev_service" &&
-                    grep -Fq "exec \"$(xml_text "$(shell_word "$prev_bin")")\" up --state-dir \"$(xml_text "$(shell_word "$prev_state")")\" --json" "$prev_service"; then
-                    service_ours=true
-                fi
-            else
-                case "$prev_bin" in
-                    *[\$\\\"\']*)
-                        expected_exec="ExecStart=/bin/sh -c 'exec \"\$\$0\" \"\$\$@\"' \"$(unit_word "$prev_bin")\" up --state-dir \"$(unit_word "$prev_state")\" --json" ;;
-                    *)
-                        expected_exec="ExecStart=\"$(unit_word "$prev_bin")\" up --state-dir \"$(unit_word "$prev_state")\" --json" ;;
-                esac
-                if grep -Fxq 'Description=Latchet node' "$prev_service" &&
-                    grep -Fxq "$expected_exec" "$prev_service"; then
-                    service_ours=true
-                fi
+        if [ "$platform" = darwin ]; then
+            if owned_dir_chain "$prev_home" Library LaunchAgents &&
+                [ -f "$prev_service" ] && [ ! -L "$prev_service" ] && [ "$(path_uid "$prev_service")" = "$prev_uid" ] &&
+                grep -Fq "<string>$agent_label</string>" "$prev_service" &&
+                grep -Fq "exec \"$(xml_text "$(shell_word "$prev_bin")")\" up --state-dir \"$(xml_text "$(shell_word "$prev_state")")\" --json" "$prev_service"; then
+                service_ours=true
+            fi
+        else
+            case "$prev_bin" in
+                *[\$\\\"\']*)
+                    expected_exec="ExecStart=/bin/sh -c 'exec \"\$\$0\" \"\$\$@\"' \"$(unit_word "$prev_bin")\" up --state-dir \"$(unit_word "$prev_state")\" --json" ;;
+                *)
+                    expected_exec="ExecStart=\"$(unit_word "$prev_bin")\" up --state-dir \"$(unit_word "$prev_state")\" --json" ;;
+            esac
+            if owned_dir_chain "$prev_home" .config systemd user &&
+                [ -f "$prev_service" ] && [ ! -L "$prev_service" ] && [ "$(path_uid "$prev_service")" = "$prev_uid" ] &&
+                grep -Fxq 'Description=Latchet node' "$prev_service" &&
+                grep -Fxq "$expected_exec" "$prev_service"; then
+                service_ours=true
             fi
         fi
         if [ "$service_ours" = false ]; then
@@ -680,17 +704,41 @@ retire_user_install() {
         fi
     fi
     [ "$bin_ours" = true ] || [ "$service_ours" = true ] || return 0
+    service_removed=false
     if [ "$service_ours" = true ]; then
         if [ "$platform" = darwin ]; then
             launchctl bootout "gui/$prev_uid/$agent_label" >/dev/null 2>&1 || true
+            if owned_dir_chain "$prev_home" Library LaunchAgents &&
+                [ -f "$prev_service" ] && [ ! -L "$prev_service" ] && [ "$(path_uid "$prev_service")" = "$prev_uid" ] &&
+                as_prev_user rm -f -- "$prev_service"; then
+                service_removed=true
+            else
+                note "Could not remove $prev_service. Remove it yourself if it starts a second Latchet."
+            fi
         else
             prev_systemctl disable --now latchet.service >/dev/null 2>&1 || true
-            if [ -L "$prev_home/.config/systemd/user/default.target.wants/latchet.service" ]; then
-                rm -f "$prev_home/.config/systemd/user/default.target.wants/latchet.service"
+            prev_wants_link=$prev_home/.config/systemd/user/default.target.wants/latchet.service
+            if owned_dir_chain "$prev_home" .config systemd user default.target.wants &&
+                [ -L "$prev_wants_link" ] && [ "$(path_uid "$prev_wants_link")" = "$prev_uid" ]; then
+                wants_target=$(readlink "$prev_wants_link" 2>/dev/null || true)
+                wants_ours=false
+                case "$wants_target" in
+                    ../latchet.service) wants_ours=true ;;
+                    /*) if same_path "$wants_target" "$prev_service"; then wants_ours=true; fi ;;
+                esac
+                if [ "$wants_ours" = true ]; then
+                    as_prev_user rm -f -- "$prev_wants_link" || true
+                fi
             fi
+            if owned_dir_chain "$prev_home" .config systemd user &&
+                [ -f "$prev_service" ] && [ ! -L "$prev_service" ] && [ "$(path_uid "$prev_service")" = "$prev_uid" ] &&
+                as_prev_user rm -f -- "$prev_service"; then
+                service_removed=true
+            else
+                note "Could not remove $prev_service. Remove it yourself if it starts a second Latchet."
+            fi
+            prev_systemctl daemon-reload >/dev/null 2>&1 || true
         fi
-        rm -f "$prev_service"
-        if [ "$platform" != darwin ]; then prev_systemctl daemon-reload >/dev/null 2>&1 || true; fi
     fi
     # A node of that state directory still running (no service manager, or one
     # started by hand) would keep the old binary alive.
@@ -706,12 +754,18 @@ retire_user_install() {
     fi
     removed=
     if [ "$bin_ours" = true ]; then
-        rm -f "$prev_bin"
-        removed="the latchet command in $prev_home/.local/bin"
+        if owned_dir_chain "$prev_home" .local bin &&
+            [ -f "$prev_bin" ] && [ ! -L "$prev_bin" ] && [ "$(path_uid "$prev_bin")" = "$prev_uid" ] &&
+            as_prev_user rm -f -- "$prev_bin"; then
+            removed="the latchet command in $prev_home/.local/bin"
+        else
+            note "Could not remove $prev_bin. Remove it yourself if typing latchet runs it instead of $binary."
+        fi
     fi
-    if [ "$service_ours" = true ]; then
+    if [ "$service_removed" = true ]; then
         removed="${removed:+$removed and }its login service"
     fi
+    [ -n "$removed" ] || return 0
     if [ -d "$prev_state" ]; then
         para "Removed the earlier per-user install of Latchet ($removed), so this machine runs one node. Its settings are still in $prev_state."
     else

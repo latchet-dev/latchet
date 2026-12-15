@@ -378,62 +378,167 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     Write-Output 'SKIP the administrator copy needs Windows'
 }
 # Per-user retirement and PATH checks on system / user installs.
-$retireStart = $text.IndexOf('function Remove-LatchetUserInstall')
+$retireStart = $text.IndexOf('# A system install replaces an earlier per-user install')
 $retireEnd = $text.IndexOf('$launcherSource = @''')
 if ($retireStart -lt 0 -or $retireEnd -le $retireStart) { throw 'get.ps1 no longer has Remove-LatchetUserInstall / Write-LatchetPathNote.' }
-. ([scriptblock]::Create($text.Substring($retireStart, $retireEnd - $retireStart)))
+$retireBlock = $text.Substring($retireStart, $retireEnd - $retireStart)
+. ([scriptblock]::Create($retireBlock))
+if ($retireBlock -notmatch '&\s+\$prevExe' -and $retireBlock -notmatch 'Start-Process\b') {
+    Write-Output 'PASS ps1 retire: never executes user-writable latchet.exe'
+} else {
+    Write-Output 'FAIL ps1 retire: still executes $prevExe'; $failures++
+}
+# Minimal valid PE header (MZ + e_lfanew=64 + PE\0\0).
+$fakePeBytes = New-Object byte[] 68
+$fakePeBytes[0] = 0x4D; $fakePeBytes[1] = 0x5A
+$fakePeBytes[60] = 64
+$fakePeBytes[64] = 0x50; $fakePeBytes[65] = 0x45; $fakePeBytes[66] = 0; $fakePeBytes[67] = 0
 $sysDirTest = Join-Path $root 'sys-latchet'
 $sysExeTest = Join-Path $sysDirTest 'latchet.exe'
 [void][IO.Directory]::CreateDirectory($sysDirTest)
 Set-Content -LiteralPath $sysExeTest -Value 'sys-bin'
+# Our per-user latchet.exe (valid PE + installer state layout) is stopped and deleted; state stays.
+$uApp = Join-Path $root 'local-ours'
+$uLatchet = Join-Path $uApp 'Latchet'
+$uState = Join-Path $uLatchet 'state'
+$uExe = Join-Path $uLatchet 'latchet.exe'
+[void][IO.Directory]::CreateDirectory($uState)
+Set-Content -LiteralPath (Join-Path $uState 'state.json') -Value '{}'
+[IO.File]::WriteAllBytes($uExe, $fakePeBytes)
+$script:fakeProcesses = @([pscustomobject]@{ ProcessId = 77; CommandLine = ('latchet.exe --json up --state-dir "' + $uState + '"') })
+$script:stopped = @()
+$script:printed = $false
+$out = (Remove-LatchetUserInstall -LocalAppData $uApp -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+if (-not (Test-Path -LiteralPath $uExe) -and (Test-Path -LiteralPath (Join-Path $uState 'state.json')) -and (($script:stopped -join ',') -eq '77') -and $out -like '*Removed the earlier per-user install of Latchet*') {
+    Write-Output 'PASS ps1 retire: per-user latchet.exe stopped and removed, state kept'
+} else {
+    Write-Output "FAIL ps1 retire ours: exists=$(Test-Path -LiteralPath $uExe) stopped=$($script:stopped -join ',') out=$out"; $failures++
+}
+# A non-PE / executable script in the user folder is never executed, never throws, and stays with hint.
+$uTrap = Join-Path $root 'local-trap'
+$uTrapDir = Join-Path $uTrap 'Latchet'
+$uTrapState = Join-Path $uTrapDir 'state'
+$uTrapExe = Join-Path $uTrapDir 'latchet.exe'
+$pwnMarker = Join-Path $root 'pwned'
+[void][IO.Directory]::CreateDirectory($uTrapState)
+Set-Content -LiteralPath (Join-Path $uTrapState 'state.json') -Value '{}'
+[IO.File]::WriteAllText($uTrapExe, "#!/bin/sh`ntouch '$pwnMarker'`necho 'latchet 0.1.0'`n")
+if ($IsWindows -eq $false) { & chmod +x $uTrapExe }
+$script:printed = $false
+$out = (Remove-LatchetUserInstall -LocalAppData $uTrap -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+if (-not (Test-Path -LiteralPath $pwnMarker) -and (Test-Path -LiteralPath $uTrapExe) -and $out -like '*was not installed by this script, so it was left alone*') {
+    Write-Output 'PASS ps1 retire: non-PE file is never executed and stays with hint'
+} else {
+    Write-Output "FAIL ps1 retire trap: pwned=$(Test-Path -LiteralPath $pwnMarker) exists=$(Test-Path -LiteralPath $uTrapExe) out=$out"; $failures++
+}
+# A foreign valid PE with no Latchet metadata or installer state/log layout stays with hint.
+$uOther = Join-Path $root 'local-other'
+$uOtherDir = Join-Path $uOther 'Latchet'
+$uOtherExe = Join-Path $uOtherDir 'latchet.exe'
+[void][IO.Directory]::CreateDirectory($uOtherDir)
+[IO.File]::WriteAllBytes($uOtherExe, $fakePeBytes)
+$script:printed = $false
+$out = (Remove-LatchetUserInstall -LocalAppData $uOther -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+if ((Test-Path -LiteralPath $uOtherExe) -and $out -like '*was not installed by this script, so it was left alone*') {
+    Write-Output 'PASS ps1 retire: foreign PE stays with hint'
+} else {
+    Write-Output "FAIL ps1 retire other: $out"; $failures++
+}
+# Invalid LocalAppData paths (empty, relative, root, UNC, newline) do nothing cleanly.
+$badLocals = @('', 'relative/path', '/', '//server/share', "/tmp/a`nb")
+$badOk = $true
+foreach ($badLocal in $badLocals) {
+    $script:printed = $false
+    $out = (Remove-LatchetUserInstall -LocalAppData $badLocal -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+    if ($out) { $badOk = $false; Write-Output "FAIL ps1 retire bad LocalAppData '$badLocal': $out"; $failures++ }
+}
+if ($badOk) { Write-Output 'PASS ps1 retire: invalid LocalAppData paths are ignored cleanly' }
+# Deletion failure (e.g. locked file) is caught, prints a hint, and does not abort installation.
+$uLocked = Join-Path $root 'local-locked'
+$uLockedDir = Join-Path $uLocked 'Latchet'
+$uLockedState = Join-Path $uLockedDir 'state'
+$uLockedExe = Join-Path $uLockedDir 'latchet.exe'
+[void][IO.Directory]::CreateDirectory($uLockedState)
+Set-Content -LiteralPath (Join-Path $uLockedState 'state.json') -Value '{}'
+[IO.File]::WriteAllBytes($uLockedExe, $fakePeBytes)
+$lockedOut = & {
+    function Remove-Item {
+        param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+        throw [IO.IOException]::new('The process cannot access the file because it is being used by another process.')
+    }
+    $script:printed = $false
+    (Remove-LatchetUserInstall -LocalAppData $uLocked -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+}
+if ((Test-Path -LiteralPath $uLockedExe) -and $lockedOut -like '*Could not remove the earlier per-user copy*') {
+    Write-Output 'PASS ps1 retire: deletion failure prints a hint without aborting'
+} else {
+    Write-Output "FAIL ps1 retire locked: exists=$(Test-Path -LiteralPath $uLockedExe) out=$lockedOut"; $failures++
+}
+# Probe failure is caught, prints a hint, and does not abort installation.
+$probeOut = & {
+    function Get-Item {
+        param([string]$LiteralPath, [switch]$Force, $ErrorAction)
+        if ($LiteralPath -eq $uLockedExe) { throw [UnauthorizedAccessException]::new('Access denied') }
+        Microsoft.PowerShell.Management\Get-Item @PSBoundParameters
+    }
+    $script:printed = $false
+    (Remove-LatchetUserInstall -LocalAppData $uLocked -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+}
+if ((Test-Path -LiteralPath $uLockedExe) -and $probeOut -like '*Could not inspect*') {
+    Write-Output 'PASS ps1 retire: probe failure prints a hint without aborting'
+} else {
+    Write-Output "FAIL ps1 retire probe error: out=$probeOut"; $failures++
+}
 if ($IsWindows -eq $false) {
-    # Our per-user latchet.exe is stopped and deleted; its state folder stays.
-    $uApp = Join-Path $root 'local-ours'
-    $uLatchet = Join-Path $uApp 'Latchet'
-    $uState = Join-Path $uLatchet 'state'
-    $uExe = Join-Path $uLatchet 'latchet.exe'
-    [void][IO.Directory]::CreateDirectory($uState)
-    Set-Content -LiteralPath (Join-Path $uState 'state.json') -Value '{}'
-    [IO.File]::WriteAllText($uExe, "#!/bin/sh`necho 'latchet 0.1.0'`n")
-    & chmod +x $uExe
-    $script:fakeProcesses = @([pscustomobject]@{ ProcessId = 77; CommandLine = ('latchet.exe --json up --state-dir "' + $uState + '"') })
-    $script:stopped = @()
-    $script:printed = $false
-    $out = (Remove-LatchetUserInstall -LocalAppData $uApp -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
-    if (-not (Test-Path -LiteralPath $uExe) -and (Test-Path -LiteralPath (Join-Path $uState 'state.json')) -and (($script:stopped -join ',') -eq '77') -and $out -like '*Removed the earlier per-user install of Latchet*') {
-        Write-Output 'PASS ps1 retire: per-user latchet.exe stopped and removed, state kept'
-    } else {
-        Write-Output "FAIL ps1 retire ours: exists=$(Test-Path -LiteralPath $uExe) stopped=$($script:stopped -join ',') out=$out"; $failures++
-    }
-    # A non-latchet file stays and prints a hint.
-    $uOther = Join-Path $root 'local-other'
-    $uOtherDir = Join-Path $uOther 'Latchet'
-    $uOtherExe = Join-Path $uOtherDir 'latchet.exe'
-    [void][IO.Directory]::CreateDirectory($uOtherDir)
-    [IO.File]::WriteAllText($uOtherExe, "#!/bin/sh`necho 'other 1.0'`n")
-    & chmod +x $uOtherExe
-    $script:printed = $false
-    $out = (Remove-LatchetUserInstall -LocalAppData $uOther -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
-    if ((Test-Path -LiteralPath $uOtherExe) -and $out -like '*was not installed by this script, so it was left alone*') {
-        Write-Output 'PASS ps1 retire: non-latchet file stays with hint'
-    } else {
-        Write-Output "FAIL ps1 retire other: $out"; $failures++
-    }
     # A symlinked latchet.exe stays and prints a hint.
     $uLink = Join-Path $root 'local-link'
     $uLinkDir = Join-Path $uLink 'Latchet'
+    $uLinkState = Join-Path $uLinkDir 'state'
     $uLinkExe = Join-Path $uLinkDir 'latchet.exe'
     $uTarget = Join-Path $root 'dev-latchet.exe'
-    [void][IO.Directory]::CreateDirectory($uLinkDir)
-    [IO.File]::WriteAllText($uTarget, "#!/bin/sh`necho 'latchet 0.1.0'`n")
-    & chmod +x $uTarget
+    [void][IO.Directory]::CreateDirectory($uLinkState)
+    Set-Content -LiteralPath (Join-Path $uLinkState 'state.json') -Value '{}'
+    [IO.File]::WriteAllBytes($uTarget, $fakePeBytes)
     & ln -s $uTarget $uLinkExe
     $script:printed = $false
     $out = (Remove-LatchetUserInstall -LocalAppData $uLink -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
-    if ((Test-Path -LiteralPath $uLinkExe) -and $out -like '*was not installed by this script, so it was left alone*') {
-        Write-Output 'PASS ps1 retire: symlink stays with hint'
+    if ((Test-Path -LiteralPath $uLinkExe) -and (Test-Path -LiteralPath $uTarget) -and $out -like '*was not installed by this script, so it was left alone*') {
+        Write-Output 'PASS ps1 retire: symlinked exe stays with hint'
     } else {
         Write-Output "FAIL ps1 retire link: $out"; $failures++
+    }
+    # A symlinked Latchet directory is not traversed.
+    $uDirReal = Join-Path $root 'real-latchet-dir'
+    $uDirRealState = Join-Path $uDirReal 'state'
+    $uDirRealExe = Join-Path $uDirReal 'latchet.exe'
+    [void][IO.Directory]::CreateDirectory($uDirRealState)
+    Set-Content -LiteralPath (Join-Path $uDirRealState 'state.json') -Value '{}'
+    [IO.File]::WriteAllBytes($uDirRealExe, $fakePeBytes)
+    $uDirLinkParent = Join-Path $root 'local-dirlink'
+    [void][IO.Directory]::CreateDirectory($uDirLinkParent)
+    & ln -s $uDirReal (Join-Path $uDirLinkParent 'Latchet')
+    $script:printed = $false
+    $out = (Remove-LatchetUserInstall -LocalAppData $uDirLinkParent -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+    if ((Test-Path -LiteralPath $uDirRealExe) -and $out -like '*was not installed by this script, so it was left alone*') {
+        Write-Output 'PASS ps1 retire: symlinked Latchet folder stays with hint'
+    } else {
+        Write-Output "FAIL ps1 retire dirlink: $out"; $failures++
+    }
+    # A symlinked LocalAppData itself is ignored and never traversed.
+    $uLocalReal = Join-Path $root 'real-localappdata'
+    $uLocalRealState = Join-Path $uLocalReal 'Latchet/state'
+    $uLocalRealExe = Join-Path $uLocalReal 'Latchet/latchet.exe'
+    [void][IO.Directory]::CreateDirectory($uLocalRealState)
+    Set-Content -LiteralPath (Join-Path $uLocalRealState 'state.json') -Value '{}'
+    [IO.File]::WriteAllBytes($uLocalRealExe, $fakePeBytes)
+    $uLocalLink = Join-Path $root 'link-localappdata'
+    & ln -s $uLocalReal $uLocalLink
+    $script:printed = $false
+    $out = (Remove-LatchetUserInstall -LocalAppData $uLocalLink -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
+    if ((Test-Path -LiteralPath $uLocalRealExe) -and -not $out) {
+        Write-Output 'PASS ps1 retire: symlinked LocalAppData is ignored'
+    } else {
+        Write-Output "FAIL ps1 retire locallink: exists=$(Test-Path -LiteralPath $uLocalRealExe) out=$out"; $failures++
     }
 }
 # PATH checks with mocked Get-Command so they run on every OS.

@@ -158,6 +158,11 @@ EXCEPTIONS = {
                         # The X server's socket path in the browser opener.
                         ("crates/latchet-cli/src/sys/browser.rs", "X" "11"),
                         ("crates/latchet-cli/src/sys/browser.rs", "X" "0")},
+    # macOS Directory Service record path in user_home_of and its test.
+    "internal infrastructure": {
+        ("scripts/get.sh", "/User" "s/"),
+        ("scripts/test-get-sh.sh", "/User" "s/"),
+    },
 }
 
 

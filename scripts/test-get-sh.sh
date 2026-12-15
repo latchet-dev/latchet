@@ -126,6 +126,7 @@ pid_check 'plain' '11 ' /h/.latchet '  11 /h/.local/bin/latchet up --name n --st
 pid_check 'state directory before the subcommand' '12 ' /h/.latchet ' 12 latchet --state-dir /h/.latchet up'
 pid_check 'state directory with an equals sign' '13 ' /h/.latchet ' 13 /usr/bin/latchet --state-dir=/h/.latchet up --tun'
 pid_check 'spaces in the program path and the directory' '14 ' '/home/a b/.latchet' ' 14 /home/a b/.local/bin/latchet --json up --state-dir /home/a b/.latchet'
+pid_check 'backslash in the directory' '18 ' '/home/a\nb/.latchet' ' 18 /home/a\nb/.local/bin/latchet up --state-dir /home/a\nb/.latchet'
 pid_check 'another state directory' '' /h/.latchet ' 15 /h/.local/bin/latchet up --state-dir /h/.latchet2'
 pid_check 'a command that is not up' '' /h/.latchet ' 16 /h/.local/bin/latchet status --state-dir /h/.latchet'
 pid_check 'another program' '' /h/.latchet ' 17 /usr/bin/vim up --state-dir /h/.latchet'
@@ -232,6 +233,146 @@ make_home linked link none linux
 retire_check 'a symlinked command stays with hint' linked linux kept gone 'was not installed by this script, so it was left alone'
 make_home nothing none none linux
 retire_check 'nothing to retire prints nothing' nothing linux gone gone ''
+# macOS user_home_of uses dscl and never globs the returned path.
+mkdir -p "$work/dscl-bin"
+cat > "$work/dscl-bin/dscl" <<'DSCL'
+#!/bin/sh
+case "$3" in
+    /Users/alice) printf 'NFSHomeDirectory: /Users/alice\n' ;;
+    /Users/globuser) printf 'NFSHomeDirectory: /tmp/*\n' ;;
+    /Users/multiline) printf 'NFSHomeDirectory:\n /Users/a b\n' ;;
+    *) exit 56 ;;
+esac
+DSCL
+chmod +x "$work/dscl-bin/dscl"
+uh_check() { # LABEL USER WANT-RC WANT-OUT
+    got_rc=0
+    got_out=$(env PATH="$work/dscl-bin:$PATH" work="$work" platform=darwin sh -c '. "$work/retire.sh"; user_home_of "$1"' sh "$2" 2>/dev/null) || got_rc=$?
+    if [ "$got_rc" = "$3" ] && [ "$got_out" = "$4" ]; then
+        echo "PASS user_home_of: $1"
+    else
+        echo "FAIL user_home_of: $1: rc=$got_rc out='$got_out', expected rc=$3 out='$4'"
+        failures=$((failures + 1))
+    fi
+}
+uh_check 'darwin dscl normal home' alice 0 '/Users/alice'
+uh_check 'darwin dscl does not glob *' globuser 0 '/tmp/*'
+uh_check 'darwin dscl multiline home with spaces' multiline 0 '/Users/a b'
+uh_check 'darwin dscl missing user fails' nobody 1 ''
+uh_check 'rejects dot-dot username' '..' 1 ''
+uh_check 'rejects slash in username' 'a/b' 1 ''
+# Parent directory symlinks must never be traversed for deletion.
+mkdir -p "$work/ext-bin" "$work/ext-svc" "$work/ext-wants" "$work/ext-la"
+printf '#!/bin/sh\necho "latchet 0.1.0-rc.1 (abc)"\n' > "$work/ext-bin/latchet"
+chmod +x "$work/ext-bin/latchet"
+h_symbin="$work/home-symbin"
+mkdir -p "$h_symbin/.local" "$h_symbin/.latchet"
+echo secret-state > "$h_symbin/.latchet/state.json"
+ln -s "$work/ext-bin" "$h_symbin/.local/bin"
+out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$h_symbin" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+if [ -f "$work/ext-bin/latchet" ] && case $out in *'was not installed by this script'*) true ;; *) false ;; esac; then
+    echo 'PASS retire: symlinked ~/.local/bin is not traversed'
+else
+    echo "FAIL retire: symlinked ~/.local/bin: $out"; failures=$((failures + 1))
+fi
+h_symsvc="$work/home-symsvc"
+mkdir -p "$h_symsvc/.config/systemd" "$h_symsvc/.latchet"
+echo secret-state > "$h_symsvc/.latchet/state.json"
+printf '[Unit]\nDescription=Latchet node\n\n[Service]\nType=simple\nExecStart="%s/.local/bin/latchet" up --state-dir "%s/.latchet" --json\n' "$h_symsvc" "$h_symsvc" > "$work/ext-svc/latchet.service"
+ln -s "$work/ext-svc" "$h_symsvc/.config/systemd/user"
+out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$h_symsvc" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+if [ -f "$work/ext-svc/latchet.service" ] && case $out in *'was not made by this installer'*) true ;; *) false ;; esac; then
+    echo 'PASS retire: symlinked ~/.config/systemd/user is not traversed'
+else
+    echo "FAIL retire: symlinked ~/.config/systemd/user: $out"; failures=$((failures + 1))
+fi
+h_symla="$work/home-symla"
+mkdir -p "$h_symla/Library" "$h_symla/.latchet"
+echo secret-state > "$h_symla/.latchet/state.json"
+printf '<key>Label</key>\n<string>com.latchet.agent</string>\n<string>exec "%s/.local/bin/latchet" up --state-dir "%s/.latchet" --json</string>\n' "$h_symla" "$h_symla" > "$work/ext-la/com.latchet.agent.plist"
+ln -s "$work/ext-la" "$h_symla/Library/LaunchAgents"
+out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$h_symla" SUDO_USER= DOAS_USER= work="$work" platform=darwin agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+if [ -f "$work/ext-la/com.latchet.agent.plist" ] && case $out in *'was not made by this installer'*) true ;; *) false ;; esac; then
+    echo 'PASS retire: symlinked Library/LaunchAgents is not traversed'
+else
+    echo "FAIL retire: symlinked Library/LaunchAgents: $out"; failures=$((failures + 1))
+fi
+# default.target.wants: symlinked dir or wants link pointing elsewhere is left alone; absolute link to our service is removed.
+make_home wants-foreign ours ours linux
+rm -f "$work/home-wants-foreign/.config/systemd/user/default.target.wants/latchet.service"
+ln -s /etc/systemd/system/other.service "$work/home-wants-foreign/.config/systemd/user/default.target.wants/latchet.service"
+retire_check 'wants link pointing elsewhere is kept while our service goes' wants-foreign linux gone gone 'Removed the earlier per-user install of Latchet'
+[ -L "$work/home-wants-foreign/.config/systemd/user/default.target.wants/latchet.service" ] && echo 'PASS retire: foreign wants symlink kept' || { echo 'FAIL retire: foreign wants symlink was removed'; failures=$((failures + 1)); }
+make_home wants-abs ours ours linux
+rm -f "$work/home-wants-abs/.config/systemd/user/default.target.wants/latchet.service"
+ln -s "$work/home-wants-abs/.config/systemd/user/latchet.service" "$work/home-wants-abs/.config/systemd/user/default.target.wants/latchet.service"
+retire_check 'wants link with absolute path to our service is removed' wants-abs linux gone gone 'Removed the earlier per-user install of Latchet'
+[ ! -L "$work/home-wants-abs/.config/systemd/user/default.target.wants/latchet.service" ] && echo 'PASS retire: absolute wants symlink removed' || { echo 'FAIL retire: absolute wants symlink stayed'; failures=$((failures + 1)); }
+make_home wants-symdir ours ours linux
+rm -rf "$work/home-wants-symdir/.config/systemd/user/default.target.wants"
+ln -s ../latchet.service "$work/ext-wants/latchet.service"
+ln -s "$work/ext-wants" "$work/home-wants-symdir/.config/systemd/user/default.target.wants"
+retire_check 'symlinked default.target.wants dir is not traversed' wants-symdir linux gone gone 'Removed the earlier per-user install of Latchet'
+[ -L "$work/ext-wants/latchet.service" ] && echo 'PASS retire: symlinked wants dir left untouched' || { echo 'FAIL retire: symlinked wants dir was traversed'; failures=$((failures + 1)); }
+# Directory owned by another user is left alone.
+make_home wrong-owner ours ours linux
+mkdir -p "$work/owner-bin"
+cat > "$work/owner-bin/id" <<'FAKEID'
+#!/bin/sh
+if [ "${1:-}" = -u ]; then echo 999999; else exec /usr/bin/id "$@"; fi
+FAKEID
+chmod +x "$work/owner-bin/id"
+out=$(env PATH="$work/owner-bin:$work/svc:$PATH" CALLS="$work/calls" HOME="$work/home-wrong-owner" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+if [ -f "$work/home-wrong-owner/.local/bin/latchet" ] && [ -f "$work/home-wrong-owner/.config/systemd/user/latchet.service" ]; then
+    echo 'PASS retire: home owned by another uid is left alone'
+else
+    echo "FAIL retire: wrong-owner files were removed: $out"; failures=$((failures + 1))
+fi
+# Under root=true with SUDO_USER, deletions drop privileges via as_prev_user (runuser ... rm -f --).
+make_home root-drop ours ours linux
+mkdir -p "$work/drop-bin"
+cat > "$work/drop-bin/runuser" <<'RUNUSER'
+#!/bin/sh
+echo "runuser $*" >> "$CALLS"
+# runuser -u USER -- CMD...
+shift; shift; shift
+exec "$@"
+RUNUSER
+cat > "$work/drop-bin/getent" <<'GETENT'
+#!/bin/sh
+printf '%s:x:%s:%s::%s:/bin/sh\n' "$2" "$FAKE_UID" "$FAKE_GID" "$FAKE_HOME"
+GETENT
+cat > "$work/drop-bin/id" <<'DROPID'
+#!/bin/sh
+if [ "${1:-}" = -u ] && [ "${2:-}" = alice ]; then printf '%s\n' "$FAKE_UID"; else exec /usr/bin/id "$@"; fi
+DROPID
+chmod +x "$work/drop-bin/runuser" "$work/drop-bin/getent" "$work/drop-bin/id"
+: > "$work/calls"
+my_uid=$(id -u)
+my_gid=$(id -g)
+out=$(env PATH="$work/drop-bin:$work/svc:$PATH" CALLS="$work/calls" FAKE_UID="$my_uid" FAKE_GID="$my_gid" FAKE_HOME="$work/home-root-drop" HOME=/root SUDO_USER=alice DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=true binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+if [ ! -e "$work/home-root-drop/.local/bin/latchet" ] &&
+    [ ! -e "$work/home-root-drop/.config/systemd/user/latchet.service" ] &&
+    [ ! -L "$work/home-root-drop/.config/systemd/user/default.target.wants/latchet.service" ] &&
+    [ -f "$work/home-root-drop/.latchet/state.json" ] &&
+    grep -Fq "runuser -u alice -- rm -f -- $work/home-root-drop/.config/systemd/user/default.target.wants/latchet.service" "$work/calls" &&
+    grep -Fq "runuser -u alice -- rm -f -- $work/home-root-drop/.config/systemd/user/latchet.service" "$work/calls" &&
+    grep -Fq "runuser -u alice -- rm -f -- $work/home-root-drop/.local/bin/latchet" "$work/calls"; then
+    echo 'PASS retire: deletions drop privileges via as_prev_user rm -f --'
+else
+    echo "FAIL retire: root privilege drop: out=$out calls=$(cat "$work/calls")"; failures=$((failures + 1))
+fi
+# Invalid HOME values (/, relative, missing) do nothing cleanly.
+for bad_home in '/' 'relative/home' "$work/does-not-exist"; do
+    out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$bad_home" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
+        sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || { echo "FAIL retire: bad HOME '$bad_home' errored"; failures=$((failures + 1)); continue; }
+    [ -z "$out" ] && echo "PASS retire: ignores bad HOME '$bad_home'" || { echo "FAIL retire: bad HOME '$bad_home' printed: $out"; failures=$((failures + 1)); }
+done
 # Odd home characters in a systemd user unit are also recognized and removed.
 odd_h="$work/home-odd \"q\"\$x%y"
 mkdir -p "$odd_h/.local/bin" "$odd_h/.latchet" "$odd_h/.config/systemd/user"
