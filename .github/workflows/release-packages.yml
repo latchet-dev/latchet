@@ -480,24 +480,28 @@ jobs:
         with:
           name: go-module
           path: dist
-      - name: Load the key that pushes to and signs for latchet-go
+      # GitHub lets one key be a deploy key or an account key, not both, so
+      # pushing and signing use two keys.
+      - name: Load the keys that push to and sign for latchet-go
         env:
           KEY: ${{ secrets.LATCHET_GO_KEY }}
+          SIGNING_KEY: ${{ secrets.LATCHET_GO_SIGNING_KEY }}
           GIT_NAME: ${{ secrets.LATCHET_GO_GIT_NAME }}
           GIT_EMAIL: ${{ secrets.LATCHET_GO_GIT_EMAIL }}
         run: |
           set -euo pipefail
-          for name in KEY GIT_NAME GIT_EMAIL; do
+          for name in KEY SIGNING_KEY GIT_NAME GIT_EMAIL; do
             [ -n "${!name}" ] || { echo "the release-go environment is missing a secret ($name)"; exit 1; }
           done
           install -d -m 0700 ~/.ssh
           printf '%s\n' "$KEY" > ~/.ssh/latchet-go
-          chmod 0600 ~/.ssh/latchet-go
+          printf '%s\n' "$SIGNING_KEY" > ~/.ssh/latchet-go-signing
+          chmod 0600 ~/.ssh/latchet-go ~/.ssh/latchet-go-signing
           ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
           git config --global user.name "$GIT_NAME"
           git config --global user.email "$GIT_EMAIL"
           git config --global gpg.format ssh
-          git config --global user.signingkey ~/.ssh/latchet-go
+          git config --global user.signingkey ~/.ssh/latchet-go-signing
           git config --global commit.gpgsign true
           git config --global tag.gpgsign true
           git config --global core.sshCommand "ssh -i ~/.ssh/latchet-go -o IdentitiesOnly=yes"
