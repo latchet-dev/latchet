@@ -86,15 +86,16 @@ is proposed as usual:
   is a leading `*.` on a host name.
 - `ports` and `src` use the same grammar as a rule. Name the real sources. A
   `src` written as a tag follows the tags of the nodes: the administrator can
-  add or remove a tag on a registered node with `latchet-server admin node tags
-  NAME --add TAG --remove TAG`, the change is written to the approval log, and
-  the route applies to the node from the next network map on.
+  add or remove tags on a registered node under **Nodes** in the panel
+  (`https://app.latchet.dev`) or through `PATCH /api/v1/orgs/<org>/networks/<network>/nodes/<node_id>`.
+  The change is audited and applies from the next network map on.
 - A route does not add a policy rule and does not publish a port on the router:
   it only says which nodes may reach which targets through that router.
 
-Ask the operator to check the draft with `latchet-server admin policy check
-latchet-policy.json`. It shows added, removed and changed routes. A new or
-widened route sets `widening: true`. Review that output with the operator.
+Submit the full policy document as a proposal under **Access** in the panel or
+through `POST /api/v1/orgs/<org>/networks/<network>/proposals`. The review shows
+added, removed and changed routes and sets `widening: true` for any new or
+widened route. Review that diff with the human and wait for **Approve and apply**.
 
 ## Exit routes
 
@@ -145,8 +146,9 @@ covered by a route is refused. The proxy never falls back to the host's own
 network stack.
 
 On a TUN node, IP and CIDR targets of the routes are installed as system routes,
-so ordinary applications reach them by address; host name targets are only
-reachable through the proxy.
+so ordinary applications reach them by address. With `--tun --dns`, routed host
+name targets also resolve through the local resolver; without `--dns`, reach
+host name targets through `--local-proxy` or `latchet proxy`.
 
 ## Verify
 
@@ -170,3 +172,15 @@ are refused.
 | `not_found` from the proxy | target is neither a member nor covered by a route | add a route or fix the target name |
 | the route is missing on the node | proposal not applied, or source outside `src` | check `latchet routes --json` |
 | a host name resolves unexpectedly | router resolver returned an unexpected address | inspect the router's DNS configuration |
+
+## Self-hosted
+
+On a self-hosted server, manage node tags and policy proposals on the
+administration machine (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
+
+```sh
+latchet-server admin node tags NAME --add TAG --remove TAG
+latchet-server admin policy check latchet-policy.json
+latchet-server admin policy propose latchet-policy.json
+latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+```

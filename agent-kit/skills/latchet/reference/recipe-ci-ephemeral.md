@@ -5,19 +5,18 @@ ephemeral join key, and a node that disappears when the job ends.
 
 ## The join key
 
-The human creates the key on the administration machine:
+Create an ephemeral-only join key in the panel (`https://app.latchet.dev`): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
+
+You can also create the key through the REST API with an API token that has the `keys:create` scope:
 
 ```sh
-latchet-server --data DIR admin key create --tags ci --ephemeral --reusable \
-    --ttl 1h --max-uses 20
+curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+  -H 'content-type: application/json' \
+  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
+  -d '{"name":"ci-tests","tags":["ci"],"ttl_seconds":3600,"max_uses":20,"ephemeral_only":true}'
 ```
 
-Use the job's tag for `--tags` and size `--max-uses` for the job.
-
-`--ephemeral` makes the node disappear shortly after its control connection
-closes; `--ttl` and `--max-uses` bound the damage if the join key leaks. Put the
-join key in the CI secret store (`LATCHET_JOIN`) and mark it secret; CI logs must
-not echo it.
+An ephemeral-only key makes every node it admits disappear shortly after its control connection closes. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the join key leaks. Put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret; CI logs must not echo it.
 
 ## The job
 
@@ -41,9 +40,9 @@ async def node():
 Rust: `Node::builder().join_from_env().ephemeral().build()`. Node.js:
 `up({ ephemeral: true })`.
 
-The key must be the ephemeral kind as well: a node that keeps its key in memory
-but joined with a permanent key still stays in the network after the job, until
-it is removed. Use `--ephemeral` on the key, not only in the SDK.
+The key must be ephemeral-only as well: a node that keeps its key in memory
+but joined with an ordinary key still stays in the network after the job, until
+it is removed. Set `ephemeral_only` on the join key as well as `ephemeral` in the SDK.
 
 ## What CI should assert
 
@@ -62,8 +61,9 @@ latchet doctor --json --connect db:5432
 
 - Do not print or upload the join key, the node key or the state.
 - Do not create join keys, apply policies or create public ingress from CI.
-  There is no SDK or node-side capability for that, and the CI job must not reach for
-  the administration socket.
+  There is no SDK or node-side capability for that, so do not put an
+  administrative API token (`policy:write`, `keys:create`) in CI secrets or
+  reach for a self-hosted administration socket.
 - Do not reuse one permanent key for every job: it is a credential that outlives
   the job.
 
@@ -75,3 +75,13 @@ latchet doctor --json --connect db:5432
 | every job gets a different node name | ephemeral nodes get a name per run | address the service by name, not the job by name |
 | the job hangs at exit | the node was not shut down | `await node.shutdown()` in a fixture teardown |
 | the join key is in the CI log | the command echoed it | pass it only through the environment and mark it secret |
+
+## Self-hosted
+
+On a self-hosted server, create the ephemeral join key on the administration
+machine (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
+
+```sh
+latchet-server --data DIR admin key create --tags ci --ephemeral --reusable \
+    --ttl 1h --max-uses 20
+```

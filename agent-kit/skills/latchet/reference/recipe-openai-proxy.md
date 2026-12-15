@@ -39,6 +39,9 @@ and off-network routed targets, see
 
 ## Use the loopback proxy (works for clients that take a proxy URL)
 
+Use `node.socks5_proxy()` for plain `http://` targets and `node.proxy()` (HTTP
+CONNECT) for `https://` targets:
+
 ```python
 import asyncio
 import httpx
@@ -46,7 +49,6 @@ import latchet
 
 async def main() -> None:
     node = await latchet.up(name="app", state_dir="./latchet-state")
-    proxy = await node.proxy()                      # HTTP CONNECT URL with a token
     socks = await node.socks5_proxy()               # SOCKS5 URL for plain http://
 
     # Plain HTTP endpoint inside a private network: the SOCKS5 proxy.
@@ -92,6 +94,9 @@ draft with a deny test for a port the endpoint does not serve:
           {"src":"node:app","dst":"node:llm","port":"tcp:22","expect":"deny"}],
  "endpoints":[]}
 ```
+
+Submit the draft as a proposal under **Access** in the panel
+(`https://app.latchet.dev`) or through the API so a person can approve it.
 
 ## What goes wrong
 

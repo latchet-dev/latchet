@@ -74,16 +74,20 @@ server has no network transport to carry.
 
 ## When the MCP server is off-network
 
-If the server runs in a customer network behind a connector, the node routes the
-connection and the forward target is the server's host name:
+If the server runs in a customer network behind a connector node, use a routed
+forward with the CLI daemon so the MCP host still connects to
+`http://127.0.0.1:18080/mcp`:
 
-```python
-forward = await node.forward(18080, "tools.corp.internal", 8080)
+```sh
+latchet forward add 18080 --via connector1 tools.corp.internal:8080
 ```
 
-The route has to exist (the human approved it), and the MCP server's host must
-resolve on the router. Nothing changes in the host configuration: it still sees
-`http://127.0.0.1:18080/mcp`.
+For an MCP client that supports a proxy in Python, use `await node.socks5_proxy()`
+and point the client at `http://tools.corp.internal:8080/mcp` (the SDK's
+`node.forward()` resolves network members only, whereas the loopback proxy
+matches routes automatically). The route must be approved under **Access** in
+the panel (`https://app.latchet.dev`), and the host name must resolve on the
+connector.
 
 ## Guardrails
 

@@ -27,8 +27,9 @@ secrets:
     file: ./secrets/latchet_join
 ```
 
-Read the file at startup and pass its contents as `LATCHET_JOIN` to the app
-process.
+Create a join key under **Join keys** in the panel (`https://app.latchet.dev`)
+and store it in `./secrets/latchet_join`. Read the file at startup and pass its
+contents as `LATCHET_JOIN` to the app process.
 
 Keep `secrets/` out of git (`.gitignore`) and out of the image build context
 (`.dockerignore`). Never put the join key in `environment:` with a literal value:
@@ -44,7 +45,7 @@ environment variables or `--config`:
 ```yaml
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:latest
+    image: ghcr.io/latchet-dev/latchet:0.2.0
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -83,7 +84,7 @@ by the app on `127.0.0.1`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| the node joins but peers cannot connect | the app binds `0.0.0.0` or the exposed target is wrong | bind `127.0.0.1` and expose that port |
+| the node joins but peers cannot connect | no policy rule allows the traffic, or the exposed target port is wrong | approve the rule under **Access** in the panel, and confirm the app listens on `127.0.0.1` on the exposed target port |
 | the container cannot reach the control plane | the control plane in the join key is unreachable from this Docker network | fix routing; do not publish the app instead |
 | every restart creates a new node | no state directory, so the node is ephemeral | mount a volume for `--state-dir` when the node must keep its name |
 | the join key appears in container metadata | it was put in `environment:` | use a Compose secret or a mounted file |

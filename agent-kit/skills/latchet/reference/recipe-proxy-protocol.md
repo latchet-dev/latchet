@@ -11,9 +11,9 @@ This recipe uses HAProxy 3.0.
 
 ## Publish the service with the PROXY header
 
-Run the daemon with the join key in its environment. Once `status --json` shows
-`"ready":true`, publish the proxy port with `--proxy-protocol`
-(TCP only):
+Sign in with `latchet login` or run the daemon with a join key from **Join keys**
+in the panel (`https://app.latchet.dev`) in `LATCHET_JOIN`. Once `status --json`
+shows `"ready":true`, publish the proxy port with `--proxy-protocol` (TCP only):
 
 ```sh
 latchet --state-dir /tmp/latchet-service up --name service &
@@ -80,8 +80,10 @@ docker run -d --name latchet-haproxy \
 
 ## Verify
 
-Start a second node with its own join key. Wait for it to register before
-starting the forward, then send an identity header that the proxy must replace:
+Approve a policy rule under **Access** in the panel allowing `client` to reach
+`service` on `tcp:18081`. Start a second node with its own join key, wait for it
+to register before starting the forward, then send an identity header that the
+proxy must replace:
 
 ```sh
 latchet --state-dir /tmp/latchet-client up --name client &

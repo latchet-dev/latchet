@@ -6,8 +6,13 @@ reachable only through the network.
 
 ## 1. Install the SDK
 
-Install the Python SDK per [Installing an SDK](install-sdk.md). The join key is
-**not** part of the project: the SDK reads `LATCHET_JOIN` from the environment.
+```sh
+pip install latchet
+```
+
+Python 3.9 or newer is required; see [Installing an SDK](install-sdk.md) for
+offline archives or building from source. The join key is **not** part of the
+project: the SDK reads `LATCHET_JOIN` from the environment.
 
 ## 2. Start the node with the application
 
@@ -62,7 +67,8 @@ production so the reloader does not create a second node.
 
 ## 3. Run it
 
-Inject `LATCHET_JOIN` into the service process, then start it from the
+Create a join key under **Join keys** in the panel (`https://app.latchet.dev`),
+inject it into the service process as `LATCHET_JOIN`, and start uvicorn from the
 project root:
 
 ```sh
@@ -73,7 +79,8 @@ Run one worker per node. For several workers, give each its own node name.
 
 ## 4. Prove it without a browser
 
-From a peer node that the policy allows to reach `api:8000`:
+From a peer node that policy (approved under **Access** in the panel) allows to
+reach `api:8000`:
 
 ```sh
 latchet doctor --json --connect api:8000     # real dial through the network

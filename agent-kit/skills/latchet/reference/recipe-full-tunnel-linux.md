@@ -13,12 +13,17 @@ through a router, give them the URL of `latchet proxy` instead (see
 - A router node started with `--router` (see [Recipe: deploy a router node](recipe-router.md)).
 - A policy route to it whose targets contain `0.0.0.0/0`, whose `ports` list the
   ports you want (for example `tcp:80`, `tcp:443`, `udp:53`) and whose `src`
-  names this machine. An exit route is a widening change and needs a person's
-  approval. Private, loopback, link-local, multicast and shared-address (`100.64.0.0/10`) ranges stay
-  refused under an exit route.
+  names this machine. An exit route widens access and must be approved under
+  **Access** in the panel (`https://app.latchet.dev`). Private, loopback,
+  link-local, multicast and shared-address (`100.64.0.0/10`) ranges stay refused
+  under an exit route.
 - Root on this machine, for TUN mode.
 
 ## Steps
+
+On a new machine, sign in with `sudo latchet login --tun --exit-node --name laptop`
+(or pass a join key from **Join keys** in `LATCHET_JOIN`). Once the machine has
+joined, start it with:
 
 ```sh
 sudo latchet up --tun --exit-node --name laptop
