@@ -483,8 +483,8 @@ impl fmt::Display for LocalTarget {
 impl LocalTarget {
     /// Opens a TCP connection to the target.
     ///
-    /// A name is looked up now, with a short limit, and its addresses are tried
-    /// in the order the resolver returned them. The caller bounds the whole
+    /// A name is looked up now, with a short limit, and its addresses are
+    /// tried with Happy Eyeballs v2 (RFC 8305). The caller bounds the whole
     /// attempt.
     pub async fn connect(&self) -> std::io::Result<tokio::net::TcpStream> {
         let (host, port) = match self {
@@ -1555,7 +1555,11 @@ async fn connect_direct(
     if addresses.is_empty() {
         return Err(not_found());
     }
-    let stream = crate::egress::connect_tcp_addrs(addresses)
+    // Local proxy direct connections carry user traffic to public destinations,
+    // not daemon control traffic: use unmarked Happy Eyeballs so `--exit-node`
+    // and full-tunnel policy routing still govern them instead of being
+    // bypassed by the daemon's socket mark.
+    let stream = crate::egress::connect_tcp_addrs_unmarked(addresses)
         .await
         .map_err(|error| {
             ErrorObject::new(

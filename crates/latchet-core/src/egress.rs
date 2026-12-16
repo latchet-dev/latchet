@@ -1,10 +1,13 @@
-//! The firewall mark that keeps the daemon's own traffic out of the tunnel.
+//! Outbound TCP and UDP egress helpers, including the firewall mark that keeps
+//! the daemon's own traffic out of the tunnel and RFC 8305 (Happy Eyeballs v2)
+//! dual-stack TCP connection racing.
 //!
 //! A host that sends all of its traffic into the TUN device must still let the
 //! daemon reach the control server, relays and peers on the real network, or the
 //! tunnel would carry itself. The operator routes by a socket mark, so every
 //! socket the node opens for the outside world is marked here, in one place.
-//! Without a mark nothing changes.
+//! Even without a mark, TCP connections use Happy Eyeballs v2 so a blackholed
+//! address family does not starve the other.
 
 use std::future::Future;
 use std::io;
@@ -87,6 +90,20 @@ pub async fn connect_tcp_addrs<I>(addresses: I) -> io::Result<TcpStream>
 where
     I: IntoIterator<Item = SocketAddr>,
 {
+    connect_tcp_addrs_with_peer(addresses)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+/// Opens a TCP connection to one of the already resolved addresses using
+/// RFC 8305 (Happy Eyeballs v2), carrying the bypass mark when configured, and
+/// returns the exact winning candidate address from the input list.
+pub(crate) async fn connect_tcp_addrs_with_peer<I>(
+    addresses: I,
+) -> io::Result<(TcpStream, SocketAddr)>
+where
+    I: IntoIterator<Item = SocketAddr>,
+{
     let addresses: Vec<SocketAddr> = addresses.into_iter().collect();
     connect_addrs_with(
         addresses,
@@ -95,6 +112,27 @@ where
         connect_one,
     )
     .await
+}
+
+/// Opens a TCP connection to one of the already resolved addresses using
+/// RFC 8305 (Happy Eyeballs v2) without applying the daemon bypass mark.
+///
+/// Used when forwarding user traffic (such as the local proxy's direct public
+/// connections) that must follow the host's normal routing policy, including
+/// any `--exit-node` or full-tunnel rules rather than bypassing them.
+pub(crate) async fn connect_tcp_addrs_unmarked<I>(addresses: I) -> io::Result<TcpStream>
+where
+    I: IntoIterator<Item = SocketAddr>,
+{
+    let addresses: Vec<SocketAddr> = addresses.into_iter().collect();
+    connect_addrs_with(
+        addresses,
+        &PREFERRED_FAMILY,
+        CONNECTION_ATTEMPT_DELAY,
+        TcpStream::connect,
+    )
+    .await
+    .map(|(stream, _)| stream)
 }
 
 fn family_of(address: SocketAddr) -> u8 {
@@ -163,7 +201,7 @@ async fn connect_addrs_with<F, Fut>(
     preferred: &AtomicU8,
     attempt_delay: Duration,
     dial: F,
-) -> io::Result<TcpStream>
+) -> io::Result<(TcpStream, SocketAddr)>
 where
     F: Fn(SocketAddr) -> Fut,
     Fut: Future<Output = io::Result<TcpStream>> + Send + 'static,
@@ -176,7 +214,9 @@ where
         ));
     }
     if ordered.len() == 1 {
-        return dial(ordered[0]).await;
+        let addr = ordered[0];
+        let stream = dial(addr).await?;
+        return Ok((stream, addr));
     }
 
     let mut pending = ordered.into_iter();
@@ -208,7 +248,7 @@ where
                     preferred.store(family_of(addr), Ordering::Relaxed);
                 }
                 in_flight.abort_all();
-                return Ok(stream);
+                return Ok((stream, addr));
             }
             RaceEvent::Joined(Some(Ok((_addr, Err(error))))) => {
                 last_error = Some(error);
@@ -283,18 +323,9 @@ mod tests {
     use super::*;
     use std::future::pending;
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
     use tokio::net::TcpListener;
-
-    struct DropFlag(Arc<AtomicBool>);
-
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
 
     async fn spawn_listener_v4() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -310,11 +341,12 @@ mod tests {
     async fn blackhole_ipv6_falls_back_to_reachable_ipv4_within_happy_eyeballs_delay() {
         let (v4_addr, server) = spawn_listener_v4().await;
         let blackhole_v6 = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 443));
-        let v6_dropped = Arc::new(AtomicBool::new(false));
+        let (v6_drop_tx, v6_drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let v6_drop_tx = Arc::new(Mutex::new(Some(v6_drop_tx)));
         let preferred = AtomicU8::new(0);
 
         let started = Instant::now();
-        let v6_dropped_clone = Arc::clone(&v6_dropped);
+        let v6_drop_tx_clone = Arc::clone(&v6_drop_tx);
         let result = tokio::time::timeout(
             Duration::from_millis(900),
             connect_addrs_with(
@@ -322,10 +354,14 @@ mod tests {
                 &preferred,
                 CONNECTION_ATTEMPT_DELAY,
                 move |addr| {
-                    let dropped = Arc::clone(&v6_dropped_clone);
+                    let tx = if addr == blackhole_v6 {
+                        v6_drop_tx_clone.lock().expect("lock").take()
+                    } else {
+                        None
+                    };
                     async move {
                         if addr == blackhole_v6 {
-                            let _guard = DropFlag(dropped);
+                            let _guard = tx;
                             pending::<io::Result<TcpStream>>().await
                         } else {
                             TcpStream::connect(addr).await
@@ -337,20 +373,19 @@ mod tests {
         .await;
 
         let elapsed = started.elapsed();
-        let stream = result
+        let (stream, winner) = result
             .expect("must not time out on blackholed IPv6")
             .expect("must connect over reachable IPv4");
+        assert_eq!(winner, v4_addr);
         assert_eq!(stream.peer_addr().expect("peer addr"), v4_addr);
         assert!(
             elapsed >= Duration::from_millis(200) && elapsed < Duration::from_millis(600),
             "expected IPv4 fallback around ~250-300ms, got {elapsed:?}"
         );
-        // Yield once so the aborted blackhole task drops its guard.
-        tokio::task::yield_now().await;
-        assert!(
-            v6_dropped.load(Ordering::SeqCst),
-            "losing blackhole IPv6 attempt must be cancelled when IPv4 wins"
-        );
+        tokio::time::timeout(Duration::from_secs(1), v6_drop_rx)
+            .await
+            .expect("losing blackhole IPv6 attempt must be cancelled when IPv4 wins")
+            .expect_err("drop sender must close on abort");
         server.abort();
     }
 
@@ -361,7 +396,7 @@ mod tests {
         let preferred = AtomicU8::new(0);
 
         // First attempt: default prefers IPv6, which is blackholed; IPv4 wins after ~250ms.
-        let first = tokio::time::timeout(
+        let (first, first_winner) = tokio::time::timeout(
             Duration::from_millis(900),
             connect_addrs_with(
                 vec![v6_addr, v4_addr],
@@ -379,13 +414,14 @@ mod tests {
         .await
         .expect("first connect timed out")
         .expect("first connect failed");
+        assert_eq!(first_winner, v4_addr);
         assert_eq!(first.peer_addr().expect("peer"), v4_addr);
 
         // Second attempt: IPv4 is now preferred, so it connects immediately without waiting 250ms.
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let attempts_clone = Arc::clone(&attempts);
         let started = Instant::now();
-        let second = tokio::time::timeout(
+        let (second, second_winner) = tokio::time::timeout(
             Duration::from_millis(900),
             connect_addrs_with(
                 vec![v6_addr, v4_addr],
@@ -408,6 +444,7 @@ mod tests {
         .expect("second connect timed out")
         .expect("second connect failed");
         let elapsed = started.elapsed();
+        assert_eq!(second_winner, v4_addr);
         assert_eq!(second.peer_addr().expect("peer"), v4_addr);
         assert!(
             elapsed < Duration::from_millis(150),
@@ -550,7 +587,7 @@ mod tests {
 
         // Single reachable IPv4 connects immediately and leaves preferred family untouched.
         let started = Instant::now();
-        let stream = connect_addrs_with(
+        let (stream, winner) = connect_addrs_with(
             vec![v4_addr],
             &preferred,
             CONNECTION_ATTEMPT_DELAY,
@@ -558,6 +595,7 @@ mod tests {
         )
         .await
         .expect("single v4 connects");
+        assert_eq!(winner, v4_addr);
         assert_eq!(stream.peer_addr().expect("peer"), v4_addr);
         assert!(started.elapsed() < Duration::from_millis(150));
         assert_eq!(preferred.load(Ordering::Relaxed), 0);
@@ -567,7 +605,7 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let order_clone = Arc::clone(&order);
         let started2 = Instant::now();
-        let stream2 = connect_addrs_with(
+        let (stream2, winner2) = connect_addrs_with(
             vec![v4_dead, v4_addr],
             &preferred,
             CONNECTION_ATTEMPT_DELAY,
@@ -585,6 +623,7 @@ mod tests {
         )
         .await
         .expect("second v4 connects");
+        assert_eq!(winner2, v4_addr);
         assert_eq!(stream2.peer_addr().expect("peer"), v4_addr);
         assert_eq!(*order.lock().expect("lock"), vec![v4_dead, v4_addr]);
         assert!(
@@ -604,9 +643,18 @@ mod tests {
         .expect_err("empty list must fail");
         assert_eq!(empty_err.kind(), io::ErrorKind::InvalidInput);
 
-        // Public connect_tcp works with a real single IPv4 address.
+        // Public connect_tcp and internal helpers work with a real single IPv4 address.
         let direct = connect_tcp(v4_addr).await.expect("public connect_tcp");
         assert_eq!(direct.peer_addr().expect("peer"), v4_addr);
+        let (with_peer, peer) = connect_tcp_addrs_with_peer([v4_addr])
+            .await
+            .expect("connect_tcp_addrs_with_peer");
+        assert_eq!(peer, v4_addr);
+        assert_eq!(with_peer.peer_addr().expect("peer"), v4_addr);
+        let unmarked = connect_tcp_addrs_unmarked([v4_addr])
+            .await
+            .expect("connect_tcp_addrs_unmarked");
+        assert_eq!(unmarked.peer_addr().expect("peer"), v4_addr);
 
         server.abort();
     }
@@ -681,39 +729,62 @@ mod tests {
 
     #[tokio::test]
     async fn caller_timeout_cancels_all_in_flight_attempts() {
+        use std::sync::atomic::AtomicUsize;
+
         let v6_addr = SocketAddr::from((Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 50), 443));
         let v4_addr = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 50), 443));
         let preferred = AtomicU8::new(0);
-        let v6_dropped = Arc::new(AtomicBool::new(false));
-        let v4_dropped = Arc::new(AtomicBool::new(false));
-        let v6_flag = Arc::clone(&v6_dropped);
-        let v4_flag = Arc::clone(&v4_dropped);
+        let (v6_drop_tx, v6_drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (v4_drop_tx, v4_drop_rx) = tokio::sync::oneshot::channel::<()>();
+        let v6_drop_tx = Arc::new(Mutex::new(Some(v6_drop_tx)));
+        let v4_drop_tx = Arc::new(Mutex::new(Some(v4_drop_tx)));
+        let started_count = Arc::new(AtomicUsize::new(0));
+        let both_started = Arc::new(tokio::sync::Notify::new());
+        let started_counter = Arc::clone(&started_count);
+        let started_notify = Arc::clone(&both_started);
 
-        let result = tokio::time::timeout(
-            Duration::from_millis(120),
-            connect_addrs_with(
-                vec![v6_addr, v4_addr],
-                &preferred,
-                Duration::from_millis(40),
-                move |addr| {
-                    let flag = if addr == v6_addr {
-                        Arc::clone(&v6_flag)
-                    } else {
-                        Arc::clone(&v4_flag)
-                    };
-                    async move {
-                        let _guard = DropFlag(flag);
-                        pending::<io::Result<TcpStream>>().await
+        let mut connect_fut = Box::pin(connect_addrs_with(
+            vec![v6_addr, v4_addr],
+            &preferred,
+            Duration::from_millis(20),
+            move |addr| {
+                let tx = if addr == v6_addr {
+                    v6_drop_tx.lock().expect("lock").take()
+                } else {
+                    v4_drop_tx.lock().expect("lock").take()
+                };
+                let count = Arc::clone(&started_counter);
+                let notify = Arc::clone(&started_notify);
+                async move {
+                    let _guard = tx;
+                    if count.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                        notify.notify_one();
                     }
-                },
-            ),
-        )
-        .await;
+                    pending::<io::Result<TcpStream>>().await
+                }
+            },
+        ));
 
-        assert!(result.is_err(), "caller timeout must trigger");
-        tokio::task::yield_now().await;
-        assert!(v6_dropped.load(Ordering::SeqCst), "v6 task must be aborted");
-        assert!(v4_dropped.load(Ordering::SeqCst), "v4 task must be aborted");
+        // Drive connect_fut until both attempts have deterministically entered
+        // pending, then drop connect_fut to simulate caller timeout cancellation.
+        let both_entered = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = &mut connect_fut => panic!("blackhole attempts must not complete"),
+                () = both_started.notified() => {}
+            }
+        })
+        .await;
+        assert!(both_entered.is_ok(), "both attempts must start");
+        drop(connect_fut);
+
+        tokio::time::timeout(Duration::from_secs(1), v6_drop_rx)
+            .await
+            .expect("v6 task must be aborted on drop")
+            .expect_err("v6 sender must close");
+        tokio::time::timeout(Duration::from_secs(1), v4_drop_rx)
+            .await
+            .expect("v4 task must be aborted on drop")
+            .expect_err("v4 sender must close");
     }
 
     #[test]

@@ -636,7 +636,13 @@ async fn tcp_authenticate(
     config: &mut ClientConfig,
     credentials: &Credentials,
 ) -> Result<Session, AuthFailure> {
-    if config.proxy.is_some() {
+    let uses_proxy = config.proxy.as_ref().is_some_and(|proxy| {
+        config.tcp_addrs.iter().any(|addr| {
+            crate::proxy::TargetAddr::from_socket_addr(*addr)
+                .is_ok_and(|target| proxy.uses_proxy_for(&target))
+        })
+    });
+    if uses_proxy {
         for addr in config.tcp_addrs.clone() {
             if stopping(config) {
                 return Err(AuthFailure::Retry);
@@ -656,7 +662,7 @@ async fn tcp_authenticate(
                     continue;
                 }
             };
-            match authenticate_tcp_link(config, credentials, link, Some(addr)).await {
+            match authenticate_tcp_link(config, credentials, link, addr).await {
                 Ok(Some(session)) => return Ok(session),
                 Ok(None) => continue,
                 Err(failure) => return Err(failure),
@@ -681,7 +687,11 @@ async fn tcp_authenticate(
             Ok(connected) => connected,
             Err((Some(peer), error)) => {
                 debug!(relay = %config.id, addr = %peer, %error, "the relay TCP fallback failed TLS handshake");
+                let before = remaining.len();
                 remaining.retain(|candidate| *candidate != peer);
+                if remaining.len() == before {
+                    break;
+                }
                 continue;
             }
             Err((None, error)) => {
@@ -689,9 +699,9 @@ async fn tcp_authenticate(
                 break;
             }
         };
-        if let Some(addr) = peer {
-            remaining.retain(|candidate| *candidate != addr);
-        } else {
+        let before = remaining.len();
+        remaining.retain(|candidate| *candidate != peer);
+        if remaining.len() == before {
             remaining.clear();
         }
         match authenticate_tcp_link(config, credentials, link, peer).await {
@@ -710,7 +720,7 @@ async fn authenticate_tcp_link(
     config: &mut ClientConfig,
     credentials: &Credentials,
     mut link: TcpLink,
-    addr: Option<SocketAddr>,
+    addr: SocketAddr,
 ) -> Result<Option<Session>, AuthFailure> {
     let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
     let hello = RelayMessage::Hello(Hello {
@@ -723,7 +733,7 @@ async fn authenticate_tcp_link(
     let sent_at = Instant::now();
     let deadline = sent_at + config.fallback.udp_handshake_timeout;
     let Some(challenge) = wait_tcp_challenge(config, &mut link, deadline, hello_nonce).await else {
-        debug!(relay = %config.id, ?addr, "the relay TCP fallback did not answer");
+        debug!(relay = %config.id, %addr, "the relay TCP fallback did not answer");
         return Ok(None);
     };
     let auth_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
@@ -744,7 +754,7 @@ async fn authenticate_tcp_link(
     let rtt = sent_at.elapsed();
     match wait_tcp_auth(config, &mut link, credentials, auth_nonce).await {
         Some(Ok(auth_ok)) => {
-            debug!(relay = %config.id, ?addr, "relay TCP fallback session established");
+            debug!(relay = %config.id, %addr, "relay TCP fallback session established");
             Ok(Some(Session {
                 expires_at: ticket_expires_at(config).unwrap_or(0),
                 link: Link::Tcp(link),
