@@ -15,7 +15,7 @@ categories = ["api-bindings", "network-programming"]
 include = ["Cargo.toml", "include/**", "src/**"]
 
 [dependencies]
-latchet = { version = "0.2.0", path = "../latchet" }
+latchet = { version = "0.2.0", path = "../latchet", default-features = false }
 # The worker-thread configuration helper is shared with the daemon and the
 # bindings so every runtime this project creates reads the same variable.
 latchet-core = { version = "0.2.0", path = "../latchet-core" }
@@ -36,7 +36,7 @@ libc = { workspace = true }
 # owns a virtual network interface itself, is a separate artifact built with
 # this feature; its symbols are declared in include/latchet_packet.h.
 default = []
-packet = ["dep:latchet-tun", "dep:if-addrs"]
+packet = ["dep:latchet-tun", "dep:if-addrs", "latchet-core/tun-state"]
 # Enables the opt-in global allocation counter for memory lab runs; off in shipped builds.
 track-alloc = ["latchet/track-alloc"]
 

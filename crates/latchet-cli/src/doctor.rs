@@ -1691,7 +1691,10 @@ async fn observed_server_certificate(
     target: &TargetAddr,
 ) -> Result<Option<Vec<u8>>, ProxyError> {
     let stream = settings.connect(target, PROXY_PROBE_TIMEOUT).await?;
-    let provider = latchet_core::tls::crypto_provider();
+    // Use the full ring provider rather than latchet_core::tls::crypto_provider():
+    // an intercepting proxy typically presents an RSA or ECDSA certificate and
+    // would abort the handshake before sending it if we only advertised Ed25519.
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
     let verifier = std::sync::Arc::new(ObserveCertificate {
         seen: seen.clone(),
@@ -3653,5 +3656,55 @@ mod tests {
         assert!(temp_json["notice"]
             .as_str()
             .is_some_and(|text| text.contains("temporary throwaway node")));
+    }
+
+    #[tokio::test]
+    async fn observed_server_certificate_receives_ecdsa_mitm_certificate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cert = rcgen::generate_simple_self_signed(vec![String::from("node")])
+            .expect("generate ECDSA self-signed cert");
+        let expected_der = cert.cert.der().to_vec();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+        );
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls13")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key_der)
+            .expect("server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock proxy");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.expect("accept");
+            // Read the HTTP CONNECT request up to the blank line.
+            let mut req = Vec::new();
+            let mut byte = [0u8; 1];
+            while !req.ends_with(b"\r\n\r\n") {
+                if tcp.read(&mut byte).await.expect("read connect") == 0 {
+                    break;
+                }
+                req.push(byte[0]);
+            }
+            tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .expect("write 200");
+            let _ = acceptor.accept(tcp).await;
+        });
+
+        let settings =
+            ProxySettings::parse(&format!("http://{proxy_addr}"), None).expect("proxy settings");
+        let target = TargetAddr::new("control.example.test", 7300).expect("target");
+        let seen = observed_server_certificate(&settings, &target)
+            .await
+            .expect("probe succeeds");
+        server.await.expect("mock proxy finished");
+        assert_eq!(seen.as_deref(), Some(expected_der.as_slice()));
     }
 }

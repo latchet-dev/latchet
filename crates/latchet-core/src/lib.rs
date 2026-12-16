@@ -28,6 +28,7 @@ pub mod discovery;
 pub mod egress;
 #[doc(hidden)]
 pub mod gateway;
+#[cfg(feature = "daemon")]
 #[doc(hidden)]
 pub mod local_proxy;
 pub mod lock;
@@ -39,6 +40,7 @@ pub mod node;
 pub mod path;
 #[doc(hidden)]
 pub mod proxy;
+#[cfg(feature = "router")]
 #[doc(hidden)]
 pub mod routes;
 #[doc(hidden)]

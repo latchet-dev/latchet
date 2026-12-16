@@ -12,10 +12,14 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+#[cfg(feature = "daemon")]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use tokio::net::{lookup_host, TcpSocket, TcpStream, ToSocketAddrs, UdpSocket};
+#[cfg(feature = "daemon")]
+use tokio::net::TcpSocket;
+use tokio::net::{lookup_host, TcpStream, ToSocketAddrs, UdpSocket};
 
 use crate::sys::Markable;
 
@@ -35,6 +39,7 @@ static PREFERRED_FAMILY: AtomicU8 = AtomicU8::new(FAMILY_NONE);
 ///
 /// It is process wide because the mark describes the host's routing setup, not
 /// one node, and every socket site would otherwise need it passed down.
+#[cfg(feature = "daemon")]
 static MARK: AtomicU32 = AtomicU32::new(0);
 
 /// Marks every socket this process opens from now on.
@@ -42,6 +47,7 @@ static MARK: AtomicU32 = AtomicU32::new(0);
 /// The mark is tried on a throwaway socket first, so a host that refuses it
 /// (no network administration capability, or no support on the platform) fails
 /// here with the system's reason instead of later on a live connection.
+#[cfg(feature = "daemon")]
 pub fn set_bypass_mark(mark: u32) -> io::Result<()> {
     if mark == 0 {
         return Err(io::Error::new(
@@ -56,6 +62,7 @@ pub fn set_bypass_mark(mark: u32) -> io::Result<()> {
 }
 
 /// The mark in force, if any.
+#[cfg(feature = "daemon")]
 pub fn bypass_mark() -> Option<u32> {
     match MARK.load(Ordering::Relaxed) {
         0 => None,
@@ -64,11 +71,18 @@ pub fn bypass_mark() -> Option<u32> {
 }
 
 /// Applies the mark to a socket, when one is set.
+#[cfg(feature = "daemon")]
 pub fn mark_socket<S: Markable>(socket: &S) -> io::Result<()> {
     match bypass_mark() {
         Some(mark) => crate::sys::set_socket_mark(socket, mark),
         None => Ok(()),
     }
+}
+
+/// Applies the mark to a socket, when one is set (no-op in SDK builds without `daemon`).
+#[cfg(not(feature = "daemon"))]
+pub fn mark_socket<S: Markable>(_socket: &S) -> io::Result<()> {
+    Ok(())
 }
 
 /// Opens a TCP connection using RFC 8305 (Happy Eyeballs v2), carrying the
@@ -81,7 +95,9 @@ pub fn mark_socket<S: Markable>(socket: &S) -> io::Result<()> {
 /// the caller.
 pub async fn connect_tcp<A: ToSocketAddrs>(target: A) -> io::Result<TcpStream> {
     let addresses: Vec<SocketAddr> = lookup_host(target).await?.collect();
-    connect_tcp_addrs(addresses).await
+    connect_tcp_addrs_vec(addresses)
+        .await
+        .map(|(stream, _)| stream)
 }
 
 /// Opens a TCP connection to one of the already resolved addresses using
@@ -90,7 +106,7 @@ pub async fn connect_tcp_addrs<I>(addresses: I) -> io::Result<TcpStream>
 where
     I: IntoIterator<Item = SocketAddr>,
 {
-    connect_tcp_addrs_with_peer(addresses)
+    connect_tcp_addrs_vec(addresses.into_iter().collect())
         .await
         .map(|(stream, _)| stream)
 }
@@ -104,7 +120,13 @@ pub(crate) async fn connect_tcp_addrs_with_peer<I>(
 where
     I: IntoIterator<Item = SocketAddr>,
 {
-    let addresses: Vec<SocketAddr> = addresses.into_iter().collect();
+    connect_tcp_addrs_vec(addresses.into_iter().collect()).await
+}
+
+/// Single non-generic entry point so every call site shares one Happy Eyeballs
+/// state machine in the binary.
+#[inline(never)]
+async fn connect_tcp_addrs_vec(addresses: Vec<SocketAddr>) -> io::Result<(TcpStream, SocketAddr)> {
     connect_addrs_with(
         addresses,
         &PREFERRED_FAMILY,
@@ -120,11 +142,17 @@ where
 /// Used when forwarding user traffic (such as the local proxy's direct public
 /// connections) that must follow the host's normal routing policy, including
 /// any `--exit-node` or full-tunnel rules rather than bypassing them.
+#[cfg(feature = "daemon")]
 pub(crate) async fn connect_tcp_addrs_unmarked<I>(addresses: I) -> io::Result<TcpStream>
 where
     I: IntoIterator<Item = SocketAddr>,
 {
-    let addresses: Vec<SocketAddr> = addresses.into_iter().collect();
+    connect_tcp_addrs_unmarked_vec(addresses.into_iter().collect()).await
+}
+
+#[cfg(feature = "daemon")]
+#[inline(never)]
+async fn connect_tcp_addrs_unmarked_vec(addresses: Vec<SocketAddr>) -> io::Result<TcpStream> {
     connect_addrs_with(
         addresses,
         &PREFERRED_FAMILY,
@@ -192,8 +220,46 @@ fn order_addresses(addresses: Vec<SocketAddr>, preferred: u8) -> (Vec<SocketAddr
 }
 
 enum RaceEvent {
-    Joined(Option<Result<(SocketAddr, io::Result<TcpStream>), tokio::task::JoinError>>),
+    Finished(Option<(SocketAddr, io::Result<TcpStream>)>),
     DelayElapsed,
+}
+
+/// Aborts all spawned connection attempts when the racing future returns or is
+/// cancelled by an outer timeout.
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+/// Reports a task panic back to the racer if a spawned attempt unwinds before
+/// sending its result.
+struct OutcomeSender {
+    addr: SocketAddr,
+    tx: Option<tokio::sync::mpsc::UnboundedSender<(SocketAddr, io::Result<TcpStream>)>>,
+}
+
+impl OutcomeSender {
+    fn send(mut self, result: io::Result<TcpStream>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send((self.addr, result));
+        }
+    }
+}
+
+impl Drop for OutcomeSender {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send((
+                self.addr,
+                Err(io::Error::other("connection attempt task failed")),
+            ));
+        }
+    }
 }
 
 async fn connect_addrs_with<F, Fut>(
@@ -220,72 +286,78 @@ where
     }
 
     let mut pending = ordered.into_iter();
-    let mut in_flight: tokio::task::JoinSet<(SocketAddr, io::Result<TcpStream>)> =
-        tokio::task::JoinSet::new();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut handles = AbortOnDrop(Vec::new());
+    let mut in_flight: usize = 0;
     let mut last_error: Option<io::Error> = None;
 
     if let Some(first) = pending.next() {
         let attempt = dial(first);
-        in_flight.spawn(async move { (first, attempt.await) });
+        let sender = OutcomeSender {
+            addr: first,
+            tx: Some(tx.clone()),
+        };
+        handles.0.push(tokio::spawn(async move {
+            sender.send(attempt.await);
+        }));
+        in_flight += 1;
     }
     let delay = tokio::time::sleep(attempt_delay);
     tokio::pin!(delay);
 
-    while !in_flight.is_empty() {
+    while in_flight > 0 {
         let event = if pending.len() > 0 {
             tokio::select! {
                 biased;
-                joined = in_flight.join_next() => RaceEvent::Joined(joined),
+                finished = rx.recv() => RaceEvent::Finished(finished),
                 () = &mut delay => RaceEvent::DelayElapsed,
             }
         } else {
-            RaceEvent::Joined(in_flight.join_next().await)
+            RaceEvent::Finished(rx.recv().await)
         };
 
         match event {
-            RaceEvent::Joined(Some(Ok((addr, Ok(stream))))) => {
+            RaceEvent::Finished(Some((addr, Ok(stream)))) => {
                 if dual_stack {
                     preferred.store(family_of(addr), Ordering::Relaxed);
                 }
-                in_flight.abort_all();
                 return Ok((stream, addr));
             }
-            RaceEvent::Joined(Some(Ok((_addr, Err(error))))) => {
+            RaceEvent::Finished(Some((_addr, Err(error)))) => {
+                in_flight -= 1;
                 last_error = Some(error);
                 // RFC 8305 Section 5: when no other attempts remain in flight,
                 // start the next candidate immediately instead of waiting for
                 // the attempt delay timer.
-                if in_flight.is_empty() {
+                if in_flight == 0 {
                     if let Some(next) = pending.next() {
                         let attempt = dial(next);
-                        in_flight.spawn(async move { (next, attempt.await) });
+                        let sender = OutcomeSender {
+                            addr: next,
+                            tx: Some(tx.clone()),
+                        };
+                        handles.0.push(tokio::spawn(async move {
+                            sender.send(attempt.await);
+                        }));
+                        in_flight += 1;
                         delay
                             .as_mut()
                             .reset(tokio::time::Instant::now() + attempt_delay);
                     }
                 }
             }
-            RaceEvent::Joined(Some(Err(join_error))) => {
-                if !join_error.is_cancelled() {
-                    last_error = Some(io::Error::other(format!(
-                        "connection attempt task failed: {join_error}"
-                    )));
-                }
-                if in_flight.is_empty() {
-                    if let Some(next) = pending.next() {
-                        let attempt = dial(next);
-                        in_flight.spawn(async move { (next, attempt.await) });
-                        delay
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + attempt_delay);
-                    }
-                }
-            }
-            RaceEvent::Joined(None) => break,
+            RaceEvent::Finished(None) => break,
             RaceEvent::DelayElapsed => {
                 if let Some(next) = pending.next() {
                     let attempt = dial(next);
-                    in_flight.spawn(async move { (next, attempt.await) });
+                    let sender = OutcomeSender {
+                        addr: next,
+                        tx: Some(tx.clone()),
+                    };
+                    handles.0.push(tokio::spawn(async move {
+                        sender.send(attempt.await);
+                    }));
+                    in_flight += 1;
                     delay
                         .as_mut()
                         .reset(tokio::time::Instant::now() + attempt_delay);
@@ -299,16 +371,17 @@ where
 }
 
 async fn connect_one(address: SocketAddr) -> io::Result<TcpStream> {
-    if bypass_mark().is_none() {
-        return TcpStream::connect(address).await;
+    #[cfg(feature = "daemon")]
+    if bypass_mark().is_some() {
+        let socket = if address.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        mark_socket(&socket)?;
+        return socket.connect(address).await;
     }
-    let socket = if address.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        TcpSocket::new_v6()?
-    };
-    mark_socket(&socket)?;
-    socket.connect(address).await
+    TcpStream::connect(address).await
 }
 
 /// Binds a UDP socket that carries the mark.
@@ -651,10 +724,13 @@ mod tests {
             .expect("connect_tcp_addrs_with_peer");
         assert_eq!(peer, v4_addr);
         assert_eq!(with_peer.peer_addr().expect("peer"), v4_addr);
-        let unmarked = connect_tcp_addrs_unmarked([v4_addr])
-            .await
-            .expect("connect_tcp_addrs_unmarked");
-        assert_eq!(unmarked.peer_addr().expect("peer"), v4_addr);
+        #[cfg(feature = "daemon")]
+        {
+            let unmarked = connect_tcp_addrs_unmarked([v4_addr])
+                .await
+                .expect("connect_tcp_addrs_unmarked");
+            assert_eq!(unmarked.peer_addr().expect("peer"), v4_addr);
+        }
 
         server.abort();
     }

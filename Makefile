@@ -28,6 +28,8 @@ build:
 test:
 	$(CARGO) test --workspace
 	$(CARGO) test -p latchet-proto -p latchet-core -p latchet -p latchet-ffi
+	$(CARGO) test -p latchet-core --no-default-features --lib
+	$(CARGO) test -p latchet --no-default-features
 	$(CARGO) test -p latchet-core --features transport-probe
 	$(CARGO) test -p latchet-ffi --features packet
 	$(CARGO) test -p latchet --features track-alloc
@@ -80,6 +82,8 @@ fmt-check:
 clippy:
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 	$(CARGO) clippy -p latchet-proto -p latchet-core -p latchet -p latchet-ffi --all-targets -- -D warnings
+	$(CARGO) clippy -p latchet-core --no-default-features --lib -- -D warnings
+	$(CARGO) clippy -p latchet --no-default-features --all-targets -- -D warnings
 	$(CARGO) clippy -p latchet-core --features transport-probe --all-targets -- -D warnings
 	$(CARGO) clippy -p latchet-ffi --features packet --all-targets -- -D warnings
 	$(CARGO) clippy -p latchet --features track-alloc --all-targets -- -D warnings

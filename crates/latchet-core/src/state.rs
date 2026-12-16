@@ -17,6 +17,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,6 +38,7 @@ pub use latchet_proto::naming::{
     SERVER_KEY_NEXT_FILE, STATE_FILE,
 };
 /// Largest `sdk.pid` payload read when inspecting an active SDK process.
+#[cfg(feature = "daemon")]
 const MAX_SDK_PID_BYTES: usize = 256;
 /// Schema version written to [`STATE_FILE`].
 ///
@@ -57,6 +59,7 @@ const MAX_STATE_BYTES: usize = 64 * 1024;
 /// Largest local names file this node reads. The TUN code writes at most
 /// 12000 names of at most 253 bytes, about 3 MiB; the parser there checks the
 /// exact layout, this only keeps a damaged file from being read without bound.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub const MAX_LOCAL_NAMES_BYTES: usize = 4 * 1024 * 1024;
 /// Largest `server-key-next.json` this node accepts.
 ///
@@ -393,6 +396,7 @@ pub fn save_preferences(
 }
 
 /// The address seed of TUN mode for a chosen local address block.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub struct LocalBlockSeed {
     /// The seed that spreads peer names over the block.
     pub seed: [u8; 16],
@@ -409,6 +413,7 @@ pub struct LocalBlockSeed {
 /// lands on another name's slot. Without a state directory the seed is new on
 /// every call. When the preferences cannot be read the seed is new as well and
 /// nothing is written over the file.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn keep_local_block(
     location: &StateLocation,
     block: Ipv4Addr,
@@ -430,6 +435,7 @@ pub fn keep_local_block(
 /// keeps block and seed with [save_local_block] once the block works, so a
 /// block that never ran is not remembered. When the preferences cannot be read
 /// the seed is new and `not_kept` says why.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn local_addr_seed(location: &StateLocation) -> Result<LocalBlockSeed, ErrorObject> {
     match load_preferences(location) {
         Ok(preferences) => Ok(LocalBlockSeed {
@@ -449,6 +455,7 @@ pub fn local_addr_seed(location: &StateLocation) -> Result<LocalBlockSeed, Error
 /// Keeps `block` and `seed` in the preferences at `location`; returns why
 /// they could not be written, if they could not. Without a state directory
 /// nothing is written.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn save_local_block(
     location: &StateLocation,
     block: Ipv4Addr,
@@ -467,6 +474,7 @@ pub fn save_local_block(
     save_preferences(location, &preferences).err()
 }
 
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 fn random_seed() -> Result<[u8; 16], ErrorObject> {
     use ring::rand::SecureRandom;
     let mut seed = [0u8; 16];
@@ -482,6 +490,7 @@ fn random_seed() -> Result<[u8; 16], ErrorObject> {
 }
 
 /// Reads the saved local names of TUN mode; `None` when there are none.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn load_local_names(location: &StateLocation) -> Result<Option<Vec<u8>>, ErrorObject> {
     use std::io::Read;
     let Some(directory) = location.path() else {
@@ -511,6 +520,7 @@ pub fn load_local_names(location: &StateLocation) -> Result<Option<Vec<u8>>, Err
 
 /// Writes the local names of TUN mode atomically. Does nothing in memory-only
 /// mode.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), ErrorObject> {
     let Some(directory) = location.path() else {
         return Ok(());
@@ -533,11 +543,13 @@ pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), Er
 /// network several can come in quick succession; only the latest one matters,
 /// so a table that is still waiting when a newer one arrives is skipped. The
 /// last table is on disk once the writer is dropped.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub struct LocalNamesWriter {
     sender: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 impl LocalNamesWriter {
     /// A writer for the state directory, or `None` for a node without one.
     pub fn start(location: &StateLocation) -> Option<Self> {
@@ -571,6 +583,7 @@ impl LocalNamesWriter {
     }
 }
 
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 impl Drop for LocalNamesWriter {
     fn drop(&mut self) {
         self.sender.take();
@@ -670,6 +683,7 @@ pub fn clear_server_key_next(location: &StateLocation) -> Result<(), ErrorObject
 /// deleting a newer identity that a concurrent reinstall already wrote into the
 /// same directory. Saved node preferences (`node-config.json`) and any pinned
 /// network lock (`lock-state.json`) are left untouched.
+#[cfg(feature = "daemon")]
 pub fn clear_identity_if_matches(
     location: &StateLocation,
     expected: NodeId,
@@ -738,6 +752,7 @@ pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorOb
 }
 
 /// An embedded SDK process currently holding a persistent state directory.
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSdkProcess {
     /// Process identifier recorded in `sdk.pid`, when readable.
@@ -798,6 +813,7 @@ pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
 
 /// Reports an embedded SDK process currently holding `state_dir`, or `None`
 /// when no live SDK process holds its lock.
+#[cfg(feature = "daemon")]
 pub fn active_sdk_process(state_dir: &Path) -> Option<ActiveSdkProcess> {
     use std::io::Read;
 
@@ -1320,6 +1336,7 @@ mod tests {
         clear_server_key_next(&location).expect("clear is a no-op");
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn the_local_address_seed_is_random_and_kept() {
         let path = directory("local-seed");
@@ -1349,6 +1366,7 @@ mod tests {
         let _ = fs::remove_dir_all(&elsewhere);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn reading_the_seed_writes_nothing_until_the_block_is_kept() {
         let path = directory("local-seed-read");
@@ -1366,6 +1384,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn a_damaged_preferences_file_is_not_written_over_for_the_seed() {
         let path = directory("local-seed-damaged");
@@ -1384,6 +1403,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn the_local_names_file_is_bounded_and_cleared_on_logout() {
         let path = directory("local-names");
@@ -1414,6 +1434,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn the_local_names_writer_leaves_the_latest_table_on_disk() {
         let path = directory("local-names-writer");
@@ -1430,6 +1451,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn clear_identity_if_matches_only_removes_matching_identity_and_keeps_preferences() {
         let path = directory("clear-identity-match");
@@ -1460,6 +1482,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn sdk_process_lock_tracks_live_owner_and_ignores_stale_files() {
         let path = directory("sdk-lock");

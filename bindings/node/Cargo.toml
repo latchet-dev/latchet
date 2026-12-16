@@ -27,7 +27,7 @@ track-alloc = ["latchet/track-alloc"]
 [dependencies]
 # The addon is deliberately thin: every operation is one call into the Rust SDK
 # in crates/latchet, so both bindings behave the same way by construction.
-latchet = { path = "../../crates/latchet" }
+latchet = { path = "../../crates/latchet", default-features = false }
 # dyn-symbols resolves Node-API entry points at load time, so building the
 # addon does not need a platform-specific node import library.
 napi = { version = "3.16.2", default-features = false, features = ["napi9", "async", "dyn-symbols"] }

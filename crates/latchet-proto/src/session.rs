@@ -6,7 +6,9 @@
 
 use crate::codec::{CodecError, Reader};
 use crate::errors::ErrorCode;
-use crate::limits::{MAX_ICMP_ECHO_PAYLOAD, MAX_UDP_FLOWS, MAX_UDP_PAYLOAD, MAX_VIA_TARGET_LEN};
+#[cfg(feature = "daemon")]
+use crate::limits::MAX_ICMP_ECHO_PAYLOAD;
+use crate::limits::{MAX_UDP_FLOWS, MAX_UDP_PAYLOAD, MAX_VIA_TARGET_LEN};
 use crate::routes::ViaTarget;
 use crate::varint;
 
@@ -26,10 +28,13 @@ pub const STREAM_ICMP_ECHO_VIA: u8 = 0x06;
 pub const STREAM_RESERVED_L3: u8 = 0x10;
 
 /// Largest encoded routed ICMP echo request body, in bytes (`id || seq || ttl || len || payload`).
+#[cfg(feature = "daemon")]
 pub const MAX_ICMP_ECHO_REQUEST_LEN: usize = 2 + 2 + 1 + 2 + MAX_ICMP_ECHO_PAYLOAD;
 /// Largest encoded routed ICMP echo reply, in bytes.
+#[cfg(feature = "daemon")]
 pub const MAX_ICMP_ECHO_REPLY_LEN: usize = 1 + 4 + 2 + MAX_ICMP_ECHO_PAYLOAD;
 /// Tag byte inside [IcmpEchoReply] indicating an intermediate router replied ICMP Time Exceeded.
+#[cfg(feature = "daemon")]
 pub const ICMP_ECHO_REPLY_TIME_EXCEEDED: u8 = 0x05;
 
 /// Number of random bytes a PING stream carries.
@@ -414,6 +419,7 @@ impl UdpAssocReply {
 }
 
 /// Request body sent immediately after a [StreamHeader::IcmpEchoVia] header.
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcmpEchoRequest {
     /// ICMP echo identifier chosen by the sender.
@@ -426,6 +432,7 @@ pub struct IcmpEchoRequest {
     pub payload: Vec<u8>,
 }
 
+#[cfg(feature = "daemon")]
 impl IcmpEchoRequest {
     /// Encodes `id || seq || ttl || payload_len || payload` in big-endian byte order.
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
@@ -477,6 +484,7 @@ impl IcmpEchoRequest {
 }
 
 /// The reply to an `ICMP_ECHO_VIA` stream.
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IcmpEchoReply {
     /// The target answered with an ICMP echo reply.
@@ -500,6 +508,7 @@ pub enum IcmpEchoReply {
     },
 }
 
+#[cfg(feature = "daemon")]
 impl IcmpEchoReply {
     /// Encodes the reply:
     /// - `0x00 || rtt_us || payload_len || payload` for a destination reply;
@@ -955,6 +964,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn icmp_echo_via_header_request_and_reply_roundtrip_and_bounds() {
         let target = ViaTarget::parse_text("203.0.113.9").unwrap();

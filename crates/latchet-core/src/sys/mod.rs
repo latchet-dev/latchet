@@ -14,10 +14,14 @@
 //! Windows uses protected access control lists in place of POSIX modes.
 
 use std::collections::HashSet;
-use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "daemon")]
+use std::net::Ipv4Addr;
+use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "daemon")]
 use std::time::Duration;
 
+#[cfg(feature = "daemon")]
 pub(crate) mod forward;
 
 /// IPv6 interface flags read safely from the host OS when available.
@@ -30,6 +34,7 @@ pub(crate) struct Ipv6AddressFlags {
 }
 
 /// Outcome of one unprivileged ICMPv4 echo sent from this host.
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcmpEchoOutcome {
     /// Round-trip time measured by this host.
@@ -39,6 +44,7 @@ pub struct IcmpEchoOutcome {
 }
 
 /// Outcome of one unprivileged ICMPv4 echo or TTL-limited traceroute probe.
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IcmpProbeOutcome {
     /// The target itself answered with an ICMP echo reply.
@@ -58,6 +64,7 @@ pub enum IcmpProbeOutcome {
 }
 
 /// Why an unprivileged ICMPv4 echo failed.
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IcmpEchoError {
     /// The operating system denied unprivileged ICMP echo sockets.
@@ -69,6 +76,7 @@ pub enum IcmpEchoError {
 }
 
 /// Whether this host currently allows unprivileged ICMP echo sockets.
+#[cfg(feature = "daemon")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcmpSupport {
     /// True when opening an unprivileged ICMP socket succeeds.
@@ -81,15 +89,14 @@ pub struct IcmpSupport {
 
 #[cfg(unix)]
 mod unix;
+#[cfg(all(unix, feature = "daemon"))]
+pub(crate) use unix::set_socket_mark;
 #[cfg(unix)]
-pub use unix::{
-    create_private_dir, file_mode, probe_unprivileged_icmp, process_rss_bytes, send_icmp_echo,
-    send_icmp_probe, write_atomic_private, write_new_private,
-};
+pub use unix::{create_private_dir, file_mode, write_atomic_private, write_new_private};
 #[cfg(unix)]
-pub(crate) use unix::{
-    forbid_fragmentation, ipv6_address_flags, set_reuse_port, set_socket_mark, NetworkMonitor,
-};
+pub(crate) use unix::{forbid_fragmentation, ipv6_address_flags, set_reuse_port, NetworkMonitor};
+#[cfg(all(unix, feature = "daemon"))]
+pub use unix::{probe_unprivileged_icmp, process_rss_bytes, send_icmp_echo, send_icmp_probe};
 /// A socket the platform can put a firewall mark on.
 #[cfg(unix)]
 pub trait Markable: std::os::fd::AsFd {}
@@ -104,25 +111,28 @@ impl<T: std::os::windows::io::AsSocket> Markable for T {}
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "daemon"))]
 pub use windows::create_private_pipe;
+#[cfg(all(windows, feature = "daemon"))]
+pub(crate) use windows::set_socket_mark;
 #[cfg(windows)]
 pub(crate) use windows::{
     forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,
-    set_socket_mark, NetworkMonitor,
+    NetworkMonitor,
 };
 
 #[cfg(unix)]
 pub(crate) use unix::secure_existing_node_key;
 
+#[cfg(feature = "daemon")]
 pub use forward::connect_local_forward;
 #[cfg(windows)]
-pub use windows::{
-    create_private_dir, file_mode, probe_unprivileged_icmp, process_rss_bytes, send_icmp_echo,
-    send_icmp_probe, write_atomic_private, write_new_private,
-};
+pub use windows::{create_private_dir, file_mode, write_atomic_private, write_new_private};
+#[cfg(all(windows, feature = "daemon"))]
+pub use windows::{probe_unprivileged_icmp, process_rss_bytes, send_icmp_echo, send_icmp_probe};
 
 /// Validates an ICMP echo payload length before sending to the OS.
+#[cfg(feature = "daemon")]
 pub(crate) fn validate_icmp_payload(payload: &[u8]) -> Result<(), IcmpEchoError> {
     if payload.len() > latchet_proto::limits::MAX_ICMP_ECHO_PAYLOAD {
         return Err(IcmpEchoError::Unreachable);
@@ -131,7 +141,7 @@ pub(crate) fn validate_icmp_payload(payload: &[u8]) -> Result<(), IcmpEchoError>
 }
 
 /// Computes an RFC 1071 ones-complement checksum over `data`.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "daemon"))]
 pub(crate) fn icmp_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for chunk in data.chunks(2) {
@@ -149,6 +159,7 @@ pub(crate) fn icmp_checksum(data: &[u8]) -> u16 {
 }
 
 /// Keeps the unused import warning away on platforms where `Ipv4Addr` is used in submodules.
+#[cfg(feature = "daemon")]
 #[allow(dead_code)]
 const _: Option<Ipv4Addr> = None;
 

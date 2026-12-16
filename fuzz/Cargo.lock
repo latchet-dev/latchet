@@ -317,7 +317,6 @@ version = "0.2.0"
 dependencies = [
  "latchet-core",
  "latchet-proto",
- "serde_json",
  "tokio",
 ]
 
@@ -372,6 +371,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-graviola",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "socket2",
