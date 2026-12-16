@@ -280,6 +280,9 @@ class Node internal constructor(
         return Status.parse(blockingCall { Native.statusJson(handle) })
     }
 
+    /** The name the control plane assigned to this node (may carry a numeric suffix if the requested name was taken). */
+    suspend fun name(): String? = status().name
+
     /** The members this node can see. */
     suspend fun peers(): List<PeerStatus> = status().peers
 

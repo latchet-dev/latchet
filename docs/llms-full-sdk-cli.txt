@@ -22,6 +22,14 @@ let node = latchet::Node::builder()
 Pass either `.state_dir(...)` or `.ephemeral()` (`invalid_argument` otherwise).
 Never commit a state directory (`node.key`, mode `0600`).
 
+`.name(...)` is a requested name on the first registration. In an unlocked
+network, if another node already holds that name, the control plane assigns a
+numbered suffix (such as `api-2`), logs a `tracing` warning, and returns the
+assigned name from `node.name()`. In a locked network, a collision fails with
+`name_taken`. An SDK node runs in-process without a CLI daemon socket, so
+inspect and stop it through `node.status()`, `node.peers()`, and
+`node.shutdown()` rather than the CLI.
+
 A node that joined a self-hosted network with a join key carrying the `gateway`
 tag can serve public ingress with `.gateway(true)`.
 
@@ -44,7 +52,9 @@ let mut db = node.dial("db", 5432).await?;
 
 Dropping an `ExposeHandle` or `TcpListener` unpublishes the port. Await
 `stream.wait_closed()` after `AsyncWrite::shutdown` to confirm the peer's
-transport acknowledged all written bytes.
+transport acknowledged all bytes you wrote. `wait_closed()` covers only the
+write direction; read the stream to EOF to receive the peer's reply before
+calling `node.shutdown()`.
 
 ## Shut down
 
@@ -211,6 +221,17 @@ lives: `state_dir` keeps the key and the name across runs, `ephemeral=True` keep
 the key in memory. Passing neither raises `LatchetError` with `invalid_argument`.
 A state directory contains `node.key`; never commit it.
 
+`name` is a requested name on the first registration. In an unlocked network, if
+another node already holds that name, the control plane assigns a numbered
+suffix (such as `api-2`) instead of failing, and logs a warning when
+`LATCHET_LOG` is set; check `node.name` for the assigned name. In a locked
+network, a collision raises `name_taken`.
+
+An SDK node runs inside your Python process and does not open a CLI daemon
+socket (`daemon.sock`), so `latchet status`, `latchet down` and `latchet doctor`
+cannot inspect or stop it. Use `node.status()`, `node.peers()` and
+`node.shutdown()` from your application.
+
 The blocking flavour:
 
 ```python
@@ -245,11 +266,14 @@ await conn.write(b"select 1\n")
 # Closing only queues the FIN; wait for the peer's acknowledgement.
 await conn.close()
 await conn.wait_closed()
+reply = await conn.read(-1)
 ```
 
 `conn.close()` (or `conn.writer.close()`) closes the write side and keeps the
 read side open. `await conn.wait_closed()` returns once the peer's transport has
-acknowledged every byte written, and raises when the peer stopped reading first.
+acknowledged every byte you wrote, and raises when the peer stopped reading
+first. It covers only the write direction: read until `b""` (or `await conn.read(-1)`)
+to receive the peer's reply before calling `node.shutdown()`.
 
 ## Shut down
 
@@ -385,6 +409,16 @@ name across runs. `ephemeral: true` keeps the key in memory and writes nothing
 to disk. Passing neither rejects with `invalid_argument`. A state
 directory contains the node key; never commit it.
 
+`name` is a requested name on the first registration. In an unlocked network, if
+another node already holds that name, the control plane assigns a numbered
+suffix (such as `api-2`) instead of failing; read `node.name` to see the
+assigned name. In a locked network, a collision fails with `name_taken`.
+
+An SDK node runs inside your Node.js process and does not open a CLI daemon
+socket (`daemon.sock`), so CLI commands such as `latchet status`, `latchet down`
+and `latchet doctor` cannot inspect or stop it. Use `node.status()`,
+`node.peers()` and `node.shutdown()` from your application.
+
 The addon runs the node on a thread of its own, so a process whose only work is
 the node (a small bridge or a supervisor) has no JavaScript handle left and exits
 after `up()` returns. Keep the event loop alive in that case, for example with a
@@ -407,16 +441,23 @@ exposed.port                                // 8000
 exposed.close()
 
 // Reach a published port: a Duplex stream.
+import { once } from 'node:events'
+
 const db = await node.dial('db', 5432)
+let reply = ''
+db.on('data', (chunk) => { reply += chunk.toString() })
+const ended = once(db, 'end')
 db.write('select 1\n')
-db.on('data', (chunk) => process.stdout.write(chunk))
 db.end()
-await db.waitClosed()   // the peer acknowledged everything written
+await db.waitClosed()   // the peer's transport acknowledged what we wrote
+await ended             // wait for the peer's reply to finish before shutdown
 ```
 
 `end()` only queues the FIN. `await stream.waitClosed()` returns once the peer's
-transport has acknowledged every byte written, and rejects when the peer stopped
-reading first: await it after `end()` to know the peer got everything.
+transport has acknowledged every byte you wrote, and rejects when the peer
+stopped reading first. It covers only the write direction: to receive the peer's
+reply before closing the stream or calling `node.shutdown()`, read the stream to
+`'end'` (for example with `once(stream, 'end')` or `for await (const chunk of stream)`).
 
 ## Shut down
 
@@ -557,6 +598,14 @@ defer node.Close()
 Set exactly one of `StateDir` or `Ephemeral` (`invalid_argument` otherwise).
 Never commit the state directory.
 
+`Name` is a requested name on the first registration. In an unlocked network, if
+another node already holds that name, the control plane assigns a numbered
+suffix (such as `api-2`) instead of failing; call `node.Name()` to read the
+assigned name. In a locked network, a collision fails with `name_taken`. An SDK
+node runs inside your Go process without a CLI daemon socket, so inspect and
+stop it with `node.Status()`, `node.Peers()`, and `node.Close()` instead of the
+CLI.
+
 ## Publish and serve
 
 ```go
@@ -598,7 +647,9 @@ url, err := node.Proxy()                            // HTTP CONNECT URL only
 ```
 
 Call `conn.WaitClosed()` after `CloseWrite()` to wait until the peer's
-transport acknowledges all written bytes:
+transport acknowledges all bytes you wrote. `WaitClosed()` covers only the write
+direction; read from `conn` until `io.EOF` before closing the connection or
+calling `node.Close()` if you expect a reply:
 
 ```go
 conn, err := node.Dial(ctx, "db", 5432)
@@ -607,6 +658,7 @@ defer conn.Close()
 if _, err := conn.Write(request); err != nil { return err }
 if err := conn.CloseWrite(); err != nil { return err }
 if err := conn.WaitClosed(); err != nil { return err }
+reply, err := io.ReadAll(conn)
 ```
 
 `Node.Close()` stops accepting new streams and waits up to
@@ -723,6 +775,13 @@ Pass either `stateDir` or `ephemeral = true` (`invalid_argument` otherwise).
 Keep the join key out of source control and logs. Call `node.shutdown()` from a
 coroutine; it suspends.
 
+`name` is a requested name on the first registration. In an unlocked network, if
+another node already holds that name, the control plane assigns a numbered
+suffix (such as `phone-app-2`) instead of failing; call `node.name()` (or
+`node.status().name`) to read the assigned name. In a locked network, a
+collision fails with `name_taken`. An SDK node runs inside your app process
+without a CLI daemon socket.
+
 ## Publish and serve
 
 ```kotlin
@@ -754,7 +813,9 @@ val proxy = node.proxy()                       // HTTP CONNECT and SOCKS5 on 127
 ```
 
 Run blocking `LatchetSocket` reads and writes on `Dispatchers.IO`, and close
-every socket when done.
+every socket when done. `waitClosed` confirms only that the peer's transport
+acknowledged every byte you wrote; read `inputStream` to EOF for the peer's
+reply.
 
 ### OkHttp and other HTTP clients
 
@@ -799,6 +860,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```kotlin
+val name = node.name()              // assigned node name (may carry a -2 suffix on collision)
 val status = node.status()          // state, node id, name, ip6, peers with path and rtt
 node.peers()
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
@@ -882,6 +944,13 @@ A node has to be told where its key lives: pass `stateDirectory`, or pass
 `invalid_argument`. Keep the join key out of source control and logs. Call
 `await node.shutdown()` when stopping.
 
+`name` is a requested name on the first registration. In an unlocked network, if
+another node already holds that name, the control plane assigns a numbered
+suffix (such as `phone-app-2`) instead of failing; call `try await node.name()`
+(or `try await node.status().name`) to read the assigned name. In a locked
+network, a collision fails with `name_taken`. An SDK node runs inside your app
+process without a CLI daemon socket.
+
 ## Publish and serve
 
 ```swift
@@ -914,7 +983,9 @@ let proxy = try await node.proxy()                    // HTTP CONNECT and SOCKS5
 ```
 
 Only one read may wait on a socket at a time; close the socket to interrupt a
-read in flight.
+read in flight. `waitClosed` confirms only that the peer's transport
+acknowledged every byte you wrote; read to EOF (`readToEnd()` or `chunks`) for
+the peer's reply.
 
 ### URLSession and other HTTP clients
 
@@ -964,6 +1035,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```swift
+let name = try await node.name()       // assigned node name (may carry a -2 suffix on collision)
 let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
@@ -1109,15 +1181,23 @@ and run `latchet up`:
 latchet up --name api --state-dir /tmp/state-api
 ```
 
-`latchet up` runs the daemon in the foreground. Once connected, it prints the
-network it joined; if no join key is present yet (such as while waiting on
-`--join-file`), it prints next steps (`latchet login` or `latchet up --join-file`).
+`latchet up` runs the daemon in the foreground. `--name` is a requested name on
+the first registration: in an unlocked network, if another node already holds
+that name, the control plane assigns a numbered suffix (such as `api-2`) and
+logs a warning; in a locked network, a collision fails with `name_taken`. Once
+connected, it prints the network it joined; if no join key is present yet (such
+as while waiting on `--join-file`), it prints next steps (`latchet login` or
+`latchet up --join-file`).
 When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
 installation already exists on the machine, `latchet up` exits non-zero and
 points to that service instead of starting a second daemon; pass `--state-dir`
 explicitly if you want another daemon.
 
-From another terminal, use the same state directory to inspect or stop the node:
+From another terminal, use the same state directory to inspect or stop a CLI
+daemon (embedded SDK nodes run inside their host application without a
+`daemon.sock`, so CLI commands pointed at an SDK state directory report
+`not_running` and name the running SDK process instead of inspecting or stopping
+it):
 
 ```sh
 latchet status --json --state-dir /tmp/state-api
@@ -1657,7 +1737,7 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 | `unauthorized` | This key is not allowed to perform that operation. | Register this node with a valid join key, or issue administration calls on the control host. |
 | `forbidden` | The network does not allow that operation for this node. | Ask an administrator to extend the network policy for this node. |
 | `not_found` | The requested object was not found. | Check the name or id and retry. |
-| `name_taken` | That name is already used by another node. | Pick another name that is not in use. |
+| `name_taken` | That name is already used by another node in a locked network, or all numbered suffixes are taken. | Pick another name that is not in use. |
 | `version_unsupported` | The two sides speak different protocol versions. | Upgrade the side that runs the older release so both run the same release. |
 | `frame_too_large` | A frame exceeded the maximum frame size. | Reduce the size of the payload to stay within the protocol limit. |
 | `rate_limited` | Too many requests were sent. | Wait a moment and retry; the client backs off automatically. |
@@ -1788,6 +1868,7 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Wait until the peer has the data | `wait_closed` | `wait_closed` | `waitClosed` | `WaitClosed` | `waitClosed` | `waitClosed` | `latchet_stream_wait_closed` |
 | Who is behind a local address | `whois` | `whois` | `whois` | `Whois` | `whois` | `whois` | `latchet_whois` |
 | Node snapshot | `status` | `status` | `status` | `Status` | `status` | `status` | `latchet_status_json` |
+| Assigned node name | `name` | `name` | `name` | `Name` | `name` | `name` | in `latchet_status_json` |
 | Visible members | `peers` | `peers` | `peers` | `Peers` | `peers` | `peers` | in `latchet_status_json` |
 | Routes this node may use | `routes` | `routes` | `routes` | not available | not available | not available | not available |
 | Mint a child join key | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
@@ -1817,6 +1898,16 @@ the missed count (Python and Node.js); read node status to catch up.
 
 **UDP size.** Maximum payload is 65,507 bytes; larger payloads fail with
 `frame_too_large`.
+
+**Node names.** `name` is a requested name on the first registration. In an
+unlocked network, if another node already holds that name, the control plane
+assigns the first free numbered suffix (such as `api-2`) instead of failing;
+read the assigned name from the node handle. In a locked network, a collision
+fails with `name_taken`.
+
+**Write acknowledgement.** `wait_closed` / `waitClosed` / `WaitClosed` waits
+only for the peer's transport to acknowledge every byte you wrote and closed on
+the send side. It does not wait for the peer's reply to arrive on the read side.
 
 **Errors.** Every failure returns a stable `code`, a `message`, and a `hint`.
 Branch on `code`; see [Handling errors](reference/error-codes.md).
@@ -1944,7 +2035,8 @@ defines optional packet-mode symbols.
 
 **Handles.** A node, listener, stream, service, UDP listener, and UDP
 association are each a 64-bit handle. Zero is never valid, and freed handles
-are never reused. Release each handle with its matching `_free` function.
+are never reused. Release each handle with its matching `_close` (reporting
+internal failures through `out_error`) or `_free` function.
 
 **Options.** Zero `latchet_options`, set `size` to `sizeof(latchet_options)`,
 and fill in the needed fields. Trailing bytes beyond what the loaded library
@@ -2025,21 +2117,26 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_shutdown`
 - `latchet_node_free`
 - `latchet_listen`
+- `latchet_listener_close`
 - `latchet_listener_free`
 - `latchet_accept`
 - `latchet_dial`
 - `latchet_dial_via`
 - `latchet_stream_wait_closed`
+- `latchet_stream_close`
 - `latchet_stream_free`
 - `latchet_expose`
 - `latchet_forward`
 - `latchet_proxy`
+- `latchet_service_close`
 - `latchet_service_free`
 - `latchet_bind_udp`
+- `latchet_udp_listener_close`
 - `latchet_udp_listener_free`
 - `latchet_udp_recv_from`
 - `latchet_udp_send_to`
 - `latchet_dial_udp`
+- `latchet_udp_socket_close`
 - `latchet_udp_socket_free`
 - `latchet_udp_send`
 - `latchet_udp_recv`

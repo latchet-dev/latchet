@@ -30,6 +30,17 @@ lives: `state_dir` keeps the key and the name across runs, `ephemeral=True` keep
 the key in memory. Passing neither raises `LatchetError` with `invalid_argument`.
 A state directory contains `node.key`; never commit it.
 
+`name` is a requested name on the first registration. In an unlocked network, if
+another node already holds that name, the control plane assigns a numbered
+suffix (such as `api-2`) instead of failing, and logs a warning when
+`LATCHET_LOG` is set; check `node.name` for the assigned name. In a locked
+network, a collision raises `name_taken`.
+
+An SDK node runs inside your Python process and does not open a CLI daemon
+socket (`daemon.sock`), so `latchet status`, `latchet down` and `latchet doctor`
+cannot inspect or stop it. Use `node.status()`, `node.peers()` and
+`node.shutdown()` from your application.
+
 The blocking flavour:
 
 ```python
@@ -64,11 +75,14 @@ await conn.write(b"select 1\n")
 # Closing only queues the FIN; wait for the peer's acknowledgement.
 await conn.close()
 await conn.wait_closed()
+reply = await conn.read(-1)
 ```
 
 `conn.close()` (or `conn.writer.close()`) closes the write side and keeps the
 read side open. `await conn.wait_closed()` returns once the peer's transport has
-acknowledged every byte written, and raises when the peer stopped reading first.
+acknowledged every byte you wrote, and raises when the peer stopped reading
+first. It covers only the write direction: read until `b""` (or `await conn.read(-1)`)
+to receive the peer's reply before calling `node.shutdown()`.
 
 ## Shut down
 

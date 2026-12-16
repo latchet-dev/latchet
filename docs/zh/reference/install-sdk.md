@@ -1,4 +1,4 @@
-<!-- source-sha256: ab29399eba35fe19ad6e578883c26734559deb50e27132615602aa72c8d4581f -->
+<!-- source-sha256: 0c8b9c2aed897b402d88046393d8a36cba559f91c48a554de7bdd623739d0885 -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
@@ -9,7 +9,16 @@ Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Ko
 pip install latchet
 ```
 
-需要 Python 3.9 或更新版本。预编译的 wheel 覆盖 Linux x86_64、aarch64 和 riscv64（glibc 2.31 或更新）、macOS x86_64 和 arm64、Windows x64 和 arm64。其他平台从源码包编译。
+需要 Python 3.9 或更新版本。预编译的 `cp39-abi3` wheel 覆盖以下平台：
+
+| 操作系统 | 架构 | libc / wheel 标签 |
+|---|---|---|
+| Linux（glibc 2.31+） | `x86_64`、`aarch64`、`riscv64` | `manylinux_2_31` |
+| Linux（musl 1.2+，Alpine） | `x86_64`、`aarch64` | `musllinux_1_2` |
+| macOS | `x86_64`、`arm64` | `macosx` |
+| Windows | `x64`、`arm64` | `win_amd64`、`win_arm64` |
+
+其他平台（例如 `riscv64` 上的 Alpine）会从源码包编译，需要 C 编译器、libc 头文件和 Rust 1.89 或更新版本（Alpine 上执行 `apk add gcc musl-dev libgcc rust cargo`）。
 
 ## Node.js
 

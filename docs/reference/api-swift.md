@@ -23,6 +23,13 @@ A node has to be told where its key lives: pass `stateDirectory`, or pass
 `invalid_argument`. Keep the join key out of source control and logs. Call
 `await node.shutdown()` when stopping.
 
+`name` is a requested name on the first registration. In an unlocked network, if
+another node already holds that name, the control plane assigns a numbered
+suffix (such as `phone-app-2`) instead of failing; call `try await node.name()`
+(or `try await node.status().name`) to read the assigned name. In a locked
+network, a collision fails with `name_taken`. An SDK node runs inside your app
+process without a CLI daemon socket.
+
 ## Publish and serve
 
 ```swift
@@ -55,7 +62,9 @@ let proxy = try await node.proxy()                    // HTTP CONNECT and SOCKS5
 ```
 
 Only one read may wait on a socket at a time; close the socket to interrupt a
-read in flight.
+read in flight. `waitClosed` confirms only that the peer's transport
+acknowledged every byte you wrote; read to EOF (`readToEnd()` or `chunks`) for
+the peer's reply.
 
 ### URLSession and other HTTP clients
 
@@ -105,6 +114,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```swift
+let name = try await node.name()       // assigned node name (may carry a -2 suffix on collision)
 let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw

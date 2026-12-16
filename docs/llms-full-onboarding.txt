@@ -180,9 +180,18 @@ For binary size and memory, see [SDK size and memory](resource-usage.md).
 pip install latchet
 ```
 
-Python 3.9 or newer. The wheels cover Linux x86_64, aarch64 and riscv64 (glibc
-2.31 or newer), macOS x86_64 and arm64, and Windows x64 and arm64. Other platforms
-build from the source package.
+Python 3.9 or newer. Prebuilt `cp39-abi3` wheels cover:
+
+| OS | Architecture | libc / wheel tag |
+|---|---|---|
+| Linux (glibc 2.31+) | `x86_64`, `aarch64`, `riscv64` | `manylinux_2_31` |
+| Linux (musl 1.2+, Alpine) | `x86_64`, `aarch64` | `musllinux_1_2` |
+| macOS | `x86_64`, `arm64` | `macosx` |
+| Windows | `x64`, `arm64` | `win_amd64`, `win_arm64` |
+
+Other platforms (for example Alpine on `riscv64`) build from the source
+distribution and need a C compiler, libc headers and Rust 1.89 or newer (on
+Alpine: `apk add gcc musl-dev libgcc rust cargo`).
 
 ## Node.js
 

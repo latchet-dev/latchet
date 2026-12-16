@@ -82,15 +82,23 @@ and run `latchet up`:
 latchet up --name api --state-dir /tmp/state-api
 ```
 
-`latchet up` runs the daemon in the foreground. Once connected, it prints the
-network it joined; if no join key is present yet (such as while waiting on
-`--join-file`), it prints next steps (`latchet login` or `latchet up --join-file`).
+`latchet up` runs the daemon in the foreground. `--name` is a requested name on
+the first registration: in an unlocked network, if another node already holds
+that name, the control plane assigns a numbered suffix (such as `api-2`) and
+logs a warning; in a locked network, a collision fails with `name_taken`. Once
+connected, it prints the network it joined; if no join key is present yet (such
+as while waiting on `--join-file`), it prints next steps (`latchet login` or
+`latchet up --join-file`).
 When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
 installation already exists on the machine, `latchet up` exits non-zero and
 points to that service instead of starting a second daemon; pass `--state-dir`
 explicitly if you want another daemon.
 
-From another terminal, use the same state directory to inspect or stop the node:
+From another terminal, use the same state directory to inspect or stop a CLI
+daemon (embedded SDK nodes run inside their host application without a
+`daemon.sock`, so CLI commands pointed at an SDK state directory report
+`not_running` and name the running SDK process instead of inspecting or stopping
+it):
 
 ```sh
 latchet status --json --state-dir /tmp/state-api

@@ -145,6 +145,55 @@ test('reports port_not_published for a port the peer does not publish', async ()
   assert.ok(error.hint.length > 0)
 })
 
+test('waitClosed confirms write delivery while read side finishes independently', async () => {
+  await waitForPeer(node, config.target)
+  const stream = await node.dial(config.target, config.targetEchoPort)
+  const chunks = []
+  const ended = new Promise((resolve, reject) => {
+    stream.on('data', (chunk) => chunks.push(chunk))
+    stream.on('end', resolve)
+    stream.on('error', reject)
+  })
+  stream.write('hello-wait-closed')
+  stream.end()
+  await stream.waitClosed()
+  await ended
+  assert.equal(Buffer.concat(chunks).toString(), 'hello-wait-closed')
+})
+
+test('closing a listener with a queued connection does not panic', async () => {
+  const sdk = await loadSdk()
+  const serverNode = await sdk.up({
+    join: labJoinToken(),
+    name: 'nodeqclsrv',
+    ephemeral: true,
+  })
+  try {
+    const server = await serverNode.listen(9198)
+    await waitForPeer(node, serverNode.name)
+    const conn = await node.dial(serverNode.name, 9198)
+    await new Promise((r) => setTimeout(r, 200))
+    await server.close()
+    conn.destroy()
+  } finally {
+    await serverNode.shutdown()
+  }
+})
+
+test('duplicate requested name assigns a numbered suffix', async () => {
+  const sdk = await loadSdk()
+  const base = `nodedup-${Date.now() % 100000}`
+  const first = await sdk.up({ join: labJoinToken(), name: base, ephemeral: true })
+  const second = await sdk.up({ join: labJoinToken(), name: base, ephemeral: true })
+  try {
+    assert.equal(first.name, base)
+    assert.equal(second.name, `${base}-2`)
+  } finally {
+    await second.shutdown()
+    await first.shutdown()
+  }
+})
+
 test('shuts down and refuses later calls', async () => {
   assert.equal(node.closed, false)
   await node.shutdown()

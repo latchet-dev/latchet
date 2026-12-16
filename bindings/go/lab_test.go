@@ -1003,3 +1003,113 @@ func residentKilobytes(t *testing.T) int {
 	}
 	return pages * os.Getpagesize() / 1024
 }
+
+// Closing a Listener while an un-accepted connection is queued used to drop
+// the queued stream on a CGO thread without a Tokio runtime and panic.
+func TestListenerCloseWithQueuedConnectionNoPanic(t *testing.T) {
+	server, client := labNodes(t)
+	listener, err := server.Listen(8220)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	serverName := labName(t, server)
+	conn := dialWithRetry(t, client, serverName, 8220)
+	defer conn.Close()
+	// Give the server accept loop time to enqueue the stream without Accept().
+	time.Sleep(300 * time.Millisecond)
+	if err := listener.Close(); err != nil {
+		t.Fatalf("listener.Close with queued connection failed: %v", err)
+	}
+}
+
+// WaitClosed returns promptly after CloseWrite on both ends and does not block
+// reading the peer's reply.
+func TestWaitClosedAfterCloseWrite(t *testing.T) {
+	server, client := labNodes(t)
+	listener, err := server.Listen(8221)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		req, err := io.ReadAll(conn)
+		if err != nil {
+			done <- err
+			return
+		}
+		if string(req) != "ping" {
+			done <- fmt.Errorf("unexpected request %q", req)
+			return
+		}
+		if _, err := conn.Write([]byte("pong")); err != nil {
+			done <- err
+			return
+		}
+		lconn := conn.(*Conn)
+		if err := lconn.CloseWrite(); err != nil {
+			done <- err
+			return
+		}
+		done <- lconn.WaitClosed()
+	}()
+
+	rawConn := dialWithRetry(t, client, labName(t, server), 8221)
+	defer rawConn.Close()
+	conn := rawConn.(*Conn)
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+	if err := conn.WaitClosed(); err != nil {
+		t.Fatalf("WaitClosed: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	reply, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read reply: %v", err)
+	}
+	if string(reply) != "pong" {
+		t.Fatalf("expected pong, got %q", reply)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("server failed: %v", err)
+	}
+}
+
+// Joining two nodes with the same requested name in an unlocked network
+// assigns a -2 suffix to the second node and exposes it on Name().
+func TestDuplicateNameAssignsSuffix(t *testing.T) {
+	if os.Getenv("LATCHET_LAB") == "" {
+		t.Skip("set LATCHET_LAB=1 inside the lab to run the network tests")
+	}
+	base := fmt.Sprintf("godup-%d", time.Now().UnixNano()%1_000_000)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	first, err := Up(ctx, Options{Name: base, Ephemeral: true})
+	if err != nil {
+		t.Fatalf("first up: %v", err)
+	}
+	defer first.Close()
+	second, err := Up(ctx, Options{Name: base, Ephemeral: true})
+	if err != nil {
+		t.Fatalf("second up: %v", err)
+	}
+	defer second.Close()
+	if got := labName(t, first); got != base {
+		t.Fatalf("expected first name %q, got %q", base, got)
+	}
+	if got := labName(t, second); got != base+"-2" {
+		t.Fatalf("expected second name %q, got %q", base+"-2", got)
+	}
+}

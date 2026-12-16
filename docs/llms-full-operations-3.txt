@@ -311,15 +311,24 @@ that names it; never fall back to the host's own network.
 
 ### `name_taken`
 
-**When it appears.** A node joins with a name that another node in the network
-already holds.
+**When it appears.** A node joined a locked network with a name another node
+already holds, or joined an unlocked network where the requested name and every
+numbered suffix (`<name>-2` through `<name>-99`) are already taken. In an
+unlocked network (the default), a name collision does not fail with
+`name_taken`: the control plane assigns the first free numbered suffix (for
+example `web-2`), logs a warning, and returns the assigned name on `node.name`
+(or `latchet status`).
 
 **How to confirm.** Check the **Nodes** tab of the panel (or, on a self-hosted
-server, run `latchet-server --data <dir> admin node list`) and look for the name;
-the join log shows the rejected registration.
+server, run `latchet-server --data <dir> admin node list`) and look for the name
+and its numbered variants. In a locked network, the join log shows the rejected
+registration.
 
-**What to do.** Start the node with another `--name`, or in a locked network ask
-the operator for a join key whose grant carries another name.
+**What to do.** Start the node with another `--name`, or remove old offline
+nodes that still hold the name. In a locked network, ask the operator for a join
+key whose grant carries another name. In an unlocked network, read `node.name`
+(or `latchet status --json`) after startup to see the name the network actually
+assigned.
 
 ### `version_unsupported`
 
@@ -976,24 +985,33 @@ values with what you passed. The message names the argument.
 
 ### `not_running`
 
-**When it appears.** No daemon is running in the selected state directory (or in
-the default user and installed service directories when `--state-dir` is
+**When it appears.** No CLI daemon is running in the selected state directory
+(or in the default user and installed service directories when `--state-dir` is
 omitted), or `latchet up` was run with `--state-dir` omitted on a machine whose
-installed system or per-user service is stopped. When an installed service is
-stopped and has no saved node identity (for example after removing
-`/var/lib/latchet`), `latchet status` reports that the service is stopped and
-not logged in rather than falling back to the user state directory.
+installed system or per-user service is stopped. This also happens when you
+point CLI commands (`status`, `down`, `doctor`) at the state directory of a
+running embedded SDK node: SDK nodes run inside the application process and do
+not open a CLI daemon socket (`daemon.sock`), so the CLI reports `not_running`
+and names the running SDK process (`sdk.lock`) instead of trying to stop or
+displace it. When an installed service is stopped and has no saved node
+identity (for example after removing `/var/lib/latchet`), `latchet status`
+reports that the service is stopped and not logged in rather than falling back
+to the user state directory.
 
 **How to confirm.** Run `latchet status --json`; the message names the directory
-checked.
+checked and says whether an embedded SDK process is holding that state
+directory.
 
-**What to do.** If the machine is not logged in yet, run `latchet login` (when a
-system or per-user service is installed, omitting `--state-dir` writes the node
-identity into that service's state directory and starts the service when
-permitted). Otherwise start the installed service using the command in the hint
-(for example `systemctl start latchet`), or start a separate foreground daemon
-with `latchet up --state-dir <dir>`. SDK processes join in-process and do not
-need the daemon.
+**What to do.** If the message says an SDK process is running with that state
+directory, inspect the node through the SDK (`node.status()`, `node.peers()`)
+and stop it from your application (`node.shutdown()`) or by stopping that
+process; do not run `latchet up` on the same state directory. If the machine is
+not logged in yet, run `latchet login` (when a system or per-user service is
+installed, omitting `--state-dir` writes the node identity into that service's
+state directory and starts the service when permitted). Otherwise start the
+installed service using the command in the hint (for example
+`systemctl start latchet`), or start a separate foreground daemon with
+`latchet up --state-dir <dir>`.
 
 ### `already_running`
 
