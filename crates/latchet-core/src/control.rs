@@ -18,9 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use latchet_proto::control::{
-    encode_request_frame, ConnectionEvent, EmptyParams, FrameDecoder, Method, MintChildKeyParams,
-    MintChildKeyResult, PushEvent, RegisterLock, RegisterParams, RegisterResult,
-    ReportEventsParams, ServerFrame, SetEndpointsParams, SetServicesParams,
+    encode_request_frame, AccessRequestUpdate, ConnectionEvent, EmptyParams, FrameDecoder,
+    ListAccessRequestsResult, Method, MintChildKeyParams, MintChildKeyResult, PushEvent,
+    RegisterLock, RegisterParams, RegisterResult, ReportEventsParams, RequestAccessParams,
+    RequestAccessResult, ServerFrame, SetEndpointsParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinSecret, JoinToken, NodeId, NodeName, Tag};
@@ -149,6 +150,8 @@ pub enum ControlEvent {
     ServerKeyPinned(NodeId),
     /// The key exchange group the control connection just negotiated.
     KeyExchange(Option<String>),
+    /// A decision update for an access request submitted by this node.
+    AccessRequestUpdate(Box<AccessRequestUpdate>),
 }
 
 /// Largest number of non-map events held for an application that is not
@@ -618,6 +621,38 @@ impl ControlHandle {
                 "The control server returned an invalid child key response.",
             )
         })
+    }
+
+    /// Submits an access request to the control plane for administrator review.
+    pub async fn request_access(
+        &self,
+        params: RequestAccessParams,
+    ) -> Result<RequestAccessResult, ErrorObject> {
+        params.validate()?;
+        let raw = self.request(Method::RequestAccess, &params).await?;
+        let parsed: RequestAccessResult = serde_json::from_str(raw.get()).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "The control server returned an invalid access request response.",
+            )
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Lists this node's own access requests from the control plane.
+    pub async fn list_access_requests(&self) -> Result<ListAccessRequestsResult, ErrorObject> {
+        let raw = self
+            .request(Method::ListAccessRequests, &EmptyParams {})
+            .await?;
+        let parsed: ListAccessRequestsResult = serde_json::from_str(raw.get()).map_err(|_| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                "The control server returned an invalid access request list.",
+            )
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
     }
 
     /// Logs out and stops the client task.
@@ -1264,6 +1299,11 @@ impl ControlClient {
                                     // loop.
                                     let _ = view.on_other_event();
                                     outbox.push(ControlEvent::NetmapRejected(error));
+                                    None
+                                }
+                                PushEvent::AccessRequestUpdate(update) => {
+                                    let _ = view.on_other_event();
+                                    outbox.push(ControlEvent::AccessRequestUpdate(update));
                                     None
                                 }
                                 PushEvent::Unknown { .. } => {
@@ -2765,7 +2805,8 @@ mod tests {
                 }
                 ControlEvent::State(_)
                 | ControlEvent::KeyExchange(_)
-                | ControlEvent::Endpoint(_) => {}
+                | ControlEvent::Endpoint(_)
+                | ControlEvent::AccessRequestUpdate(_) => {}
             }
         }
         assert!(identity, "the register result must be reported");
@@ -2952,7 +2993,8 @@ mod tests {
                 }
                 ControlEvent::State(_)
                 | ControlEvent::KeyExchange(_)
-                | ControlEvent::Endpoint(_) => {}
+                | ControlEvent::Endpoint(_)
+                | ControlEvent::AccessRequestUpdate(_) => {}
                 other => panic!("unexpected event: {other:?}"),
             }
         }
@@ -3006,7 +3048,8 @@ mod tests {
                 }
                 ControlEvent::State(_)
                 | ControlEvent::KeyExchange(_)
-                | ControlEvent::Endpoint(_) => {}
+                | ControlEvent::Endpoint(_)
+                | ControlEvent::AccessRequestUpdate(_) => {}
                 other => panic!("unexpected event: {other:?}"),
             }
         }

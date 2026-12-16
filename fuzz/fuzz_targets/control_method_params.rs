@@ -8,8 +8,8 @@
 //! that decodes back to the same value.
 
 use latchet_proto::control::{
-    MintChildKeyParams, RegisterParams, ReportEventsParams, Request, SetEndpointsParams,
-    SetServicesParams,
+    EmptyParams, MintChildKeyParams, RegisterParams, ReportEventsParams, Request,
+    RequestAccessParams, SetEndpointsParams, SetServicesParams,
 };
 use libfuzzer_sys::fuzz_target;
 use serde::de::DeserializeOwned;
@@ -59,6 +59,14 @@ fuzz_target!(|data: &[u8]| {
         Some(latchet_proto::control::Method::MintChildKey) => {
             check_params!(MintChildKeyParams, data, decoded)
         }
+        Some(latchet_proto::control::Method::RequestAccess) => {
+            check_params!(RequestAccessParams, data, decoded)
+        }
+        Some(latchet_proto::control::Method::ListAccessRequests) => {
+            if let Some(request) = decoded {
+                let _ = request.decode_params::<EmptyParams>();
+            }
+        }
         _ => {}
     }
 
@@ -67,4 +75,5 @@ fuzz_target!(|data: &[u8]| {
     check_params!(SetServicesParams, data, None::<&Request>);
     check_params!(ReportEventsParams, data, None::<&Request>);
     check_params!(MintChildKeyParams, data, None::<&Request>);
+    check_params!(RequestAccessParams, data, None::<&Request>);
 });

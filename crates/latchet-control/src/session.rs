@@ -53,6 +53,8 @@ pub(super) struct Session {
     pub(super) pings: RateLimiter,
     /// Spaces out `netmap_resync` requests from this connection.
     pub(super) resync: RateLimiter,
+    /// Spaces out `list_access_requests` requests from this connection.
+    pub(super) list_access_requests: RateLimiter,
     /// True while the node needs a whole map whatever the versions say.
     ///
     /// Set by `netmap_resync` and cleared once a map has been sent: the resync is
@@ -131,6 +133,7 @@ impl Session {
             last_report: None,
             pings: RateLimiter::new(super::limits::PING_BURST, super::limits::PING_REFILL),
             resync: RateLimiter::new(1, super::limits::NETMAP_RESYNC_INTERVAL),
+            list_access_requests: RateLimiter::new(1, super::limits::LIST_ACCESS_REQUESTS_INTERVAL),
             force_full: false,
             stages: Stages::new(),
         }
@@ -230,6 +233,9 @@ impl<H: Handler> ControlServer<H> {
         };
 
         let mut netmap_version = self.handler.subscribe(&network);
+        let mut access_updates = self
+            .handler
+            .subscribe_access_requests(&network, session.key);
         let mut network_closed = false;
         let mut building = None;
         let mut push_at: Option<Instant> = None;
@@ -369,6 +375,29 @@ impl<H: Handler> ControlServer<H> {
                                 self.handler.netmap_build_estimate(),
                                 self.handler.netmap_build_workers(),
                             ));
+                    }
+                }
+                // Only push access_request_update after watch_netmap has been answered,
+                // because 0.2.x nodes reject push events arriving before watch_netmap.
+                // write_netmap writes all netmap_part frames atomically before returning
+                // to this select, so updates are never interleaved inside a part sequence.
+                update = async {
+                    match &mut access_updates {
+                        Some(rx) => rx.recv().await,
+                        None => wait_forever().await,
+                    }
+                }, if session.watching && access_updates.is_some() => {
+                    match update {
+                        Some(update) => {
+                            if update.validate().is_ok() {
+                                session
+                                    .push_event(PushEvent::AccessRequestUpdate(Box::new(update)))
+                                    .await?;
+                            }
+                        }
+                        None => {
+                            access_updates = None;
+                        }
                     }
                 }
             }
@@ -805,6 +834,49 @@ impl<H: Handler> ControlServer<H> {
                     Ok(())
                 }
             },
+            Method::RequestAccess => {
+                match request.decode_params::<latchet_proto::control::RequestAccessParams>() {
+                    Ok(params) => {
+                        if let Err(error) = params.validate() {
+                            session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        match self.handler.request_access(session.key, params).await {
+                            Ok(result) => {
+                                let response = Response::ok_with(id, &result)
+                                    .map_err(|_| ConnectionError::Encoding)?;
+                                session.respond(response).await?;
+                            }
+                            Err(error) => session.respond_error(id, error).await?,
+                        }
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::ListAccessRequests => {
+                if request.decode_params::<EmptyParams>().is_err() {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
+                        .await?;
+                    return Ok(());
+                }
+                if !session.list_access_requests.try_acquire(Instant::now()) {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                match self.handler.list_access_requests(session.key).await {
+                    Ok(result) => {
+                        let response = Response::ok_with(id, &result)
+                            .map_err(|_| ConnectionError::Encoding)?;
+                        session.respond(response).await?;
+                    }
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
         }
     }
 

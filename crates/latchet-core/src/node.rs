@@ -18,7 +18,10 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use latchet_proto::control::{ConnectionEvent, EventResult, RegisterResult};
+use latchet_proto::control::{
+    AccessRequestUpdate, ConnectionEvent, EventResult, ListAccessRequestsResult, RegisterResult,
+    RequestAccessParams, RequestAccessResult,
+};
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
@@ -240,6 +243,8 @@ pub enum NodeEvent {
         /// How many streams were still unacknowledged.
         streams: usize,
     },
+    /// A decision update pushed by the control plane for one of this node's access requests.
+    AccessRequestUpdate(AccessRequestUpdate),
 }
 
 /// What the node knows about one peer.
@@ -656,6 +661,8 @@ struct Inner {
     connection: watch::Sender<ConnectionState>,
     /// Key exchange group of the current control connection, for status.
     control_kx: Mutex<Option<String>>,
+    /// Bounded cache of pushed access request decision updates, ordered oldest to newest.
+    access_request_updates: Mutex<Vec<AccessRequestUpdate>>,
     registered: RwLock<Option<RegisterResult>>,
     netmap: RwLock<Option<Arc<Netmap>>>,
     applied: AtomicU64,
@@ -1213,6 +1220,7 @@ impl Node {
                 control: Mutex::new(None),
                 events,
                 control_kx: Mutex::new(None),
+                access_request_updates: Mutex::new(Vec::new()),
                 udp_drops: UdpDropCounters::default(),
                 reports,
                 services: Mutex::new(BTreeMap::new()),
@@ -2445,6 +2453,38 @@ impl Node {
         Ok(result.token)
     }
 
+    /// Submits an access request to the control plane for administrator review.
+    pub async fn request_access(
+        &self,
+        params: RequestAccessParams,
+    ) -> Result<RequestAccessResult, ErrorObject> {
+        params.validate()?;
+        let handle = self.inner.control_handle().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "The control client is not running.",
+            )
+        })?;
+        handle.request_access(params).await
+    }
+
+    /// Queries this node's own access requests from the control plane.
+    pub async fn list_access_requests(&self) -> Result<ListAccessRequestsResult, ErrorObject> {
+        let handle = self.inner.control_handle().ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "The control client is not running.",
+            )
+        })?;
+        handle.list_access_requests().await
+    }
+
+    /// Returns the bounded local cache of pushed access request updates (newest first).
+    pub fn cached_access_request_updates(&self) -> Vec<AccessRequestUpdate> {
+        let updates = lock(&self.inner.access_request_updates);
+        updates.iter().rev().cloned().collect()
+    }
+
     fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
         read(&self.inner.network).clone().ok_or_else(|| {
             ErrorObject::new(
@@ -2764,6 +2804,18 @@ async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEven
             }
             ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(&inner, key),
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
+            ControlEvent::AccessRequestUpdate(update) => {
+                let update = *update;
+                {
+                    let mut cache = lock(&inner.access_request_updates);
+                    cache.retain(|existing| existing.id != update.id);
+                    if cache.len() >= latchet_proto::limits::MAX_CACHED_ACCESS_REQUEST_UPDATES {
+                        cache.remove(0);
+                    }
+                    cache.push(update.clone());
+                }
+                inner.emit(NodeEvent::AccessRequestUpdate(update));
+            }
         }
     }
 }

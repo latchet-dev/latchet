@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use latchet_core::tls::{client_config_control, Identity, NodeKey, SERVER_NAME};
 use latchet_proto::control::{
-    encode_frame, EmptyResult, FrameDecoder, Method, MintChildKeyParams, MintChildKeyResult,
-    PushEvent, RegisterParams, RegisterResult, ReportEventsParams, Request, Response,
-    SetEndpointsParams, SetServicesParams,
+    encode_frame, AccessRequestRecord, AccessRequestStatus, AccessRequestUpdate, EmptyResult,
+    FrameDecoder, ListAccessRequestsResult, Method, MintChildKeyParams, MintChildKeyResult,
+    PushEvent, RegisterParams, RegisterResult, ReportEventsParams, Request, RequestAccessParams,
+    RequestAccessResult, Response, SetEndpointsParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{NetworkId, NodeId, NodeName, Tag};
@@ -70,6 +71,11 @@ struct TestHandler {
     /// When set, `is_current_node` waits here before answering, so a test can
     /// hold a whole burst of concurrent lookups in flight at once.
     current_node_gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+    /// When true, `request_access` and `list_access_requests` behave as a new server.
+    /// When false (default), they return `unknown_method` like a 0.2.x server.
+    access_requests_enabled: Arc<Mutex<bool>>,
+    /// Per-node push senders for `access_request_update` events.
+    access_update_senders: Arc<Mutex<HashMap<NodeKey, tokio::sync::mpsc::Sender<AccessRequestUpdate>>>>,
 }
 
 impl TestHandler {
@@ -93,6 +99,60 @@ impl TestHandler {
 impl Handler for TestHandler {
     fn on_ping(&self, _key: NodeKey) {
         self.pings.fetch_add(1, Ordering::Relaxed);
+    }
+
+    async fn request_access(
+        &self,
+        _key: NodeKey,
+        params: RequestAccessParams,
+    ) -> Result<RequestAccessResult, ErrorObject> {
+        if !*self.access_requests_enabled.lock().unwrap() {
+            return Err(ErrorObject::from_code(ErrorCode::UnknownMethod));
+        }
+        params.validate()?;
+        Ok(RequestAccessResult {
+            id: "ar_test_1".into(),
+            status: AccessRequestStatus::Pending,
+            deduplicated: false,
+            created_at: 1000,
+            expires_at: 2000,
+        })
+    }
+
+    async fn list_access_requests(
+        &self,
+        _key: NodeKey,
+    ) -> Result<ListAccessRequestsResult, ErrorObject> {
+        if !*self.access_requests_enabled.lock().unwrap() {
+            return Err(ErrorObject::from_code(ErrorCode::UnknownMethod));
+        }
+        Ok(ListAccessRequestsResult {
+            requests: vec![AccessRequestRecord {
+                id: "ar_test_1".into(),
+                target: "db".into(),
+                proto: latchet_proto::policy::Proto::Tcp,
+                port: 5432,
+                reason: "run check".into(),
+                status: AccessRequestStatus::Pending,
+                note: None,
+                created_at: 1000,
+                expires_at: 2000,
+                decided_at: None,
+            }],
+        })
+    }
+
+    fn subscribe_access_requests(
+        &self,
+        _network: &NetworkId,
+        key: NodeKey,
+    ) -> Option<tokio::sync::mpsc::Receiver<AccessRequestUpdate>> {
+        if !*self.access_requests_enabled.lock().unwrap() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        self.access_update_senders.lock().unwrap().insert(key, tx);
+        Some(rx)
     }
 
     async fn is_current_node(&self, key: NodeKey) -> bool {
@@ -1940,4 +2000,139 @@ async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_conne
         clean_reply.get("notice").is_none(),
         "clean reconnect after previous sessions closed must not carry duplicate notice: {clean_reply}"
     );
+}
+
+#[tokio::test]
+async fn new_node_against_02x_server_gets_unknown_method_and_keeps_connection_open() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = Client::connect(server.addr, server.server_key).await;
+    client.register().await;
+
+    // 0.2.x server (access_requests_enabled == false) returns unknown_method and keeps session open.
+    client
+        .send(
+            2,
+            Method::RequestAccess,
+            serde_json::json!({"target": "db", "proto": "tcp", "port": 5432, "reason": "check"}),
+        )
+        .await;
+    match client.next().await {
+        Message::Response(Response::Err { id: 2, error }) => {
+            assert_eq!(error.code, ErrorCode::UnknownMethod);
+        }
+        other => panic!("expected unknown_method, got {}", describe(other)),
+    }
+
+    client.send(3, Method::ListAccessRequests, serde_json::json!({})).await;
+    match client.next().await {
+        Message::Response(Response::Err { id: 3, error }) => {
+            assert_eq!(error.code, ErrorCode::UnknownMethod);
+        }
+        other => panic!("expected unknown_method, got {}", describe(other)),
+    }
+
+    // Connection stays alive after unknown_method.
+    client.send(4, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { id: 4, .. })
+    ));
+}
+
+#[tokio::test]
+async fn access_request_update_waits_for_watch_netmap_and_list_is_rate_limited() {
+    let server = TestServer::start(Config::default()).await;
+    *server.handler.access_requests_enabled.lock().unwrap() = true;
+    let id_node = Identity::generate().unwrap();
+    let node_key = id_node.node_key();
+    let mut client = Client::connect_with(server.addr, server.server_key, id_node).await;
+    client.register().await;
+
+    // Enqueue a decision push BEFORE watch_netmap: server MUST NOT deliver it yet
+    // (protects 0.2.x nodes waiting in request_once(WatchNetmap)).
+    let update = AccessRequestUpdate {
+        id: "ar_01j9x7k2m4p8q3r6s5t1v0w2yz".into(),
+        target: "db".into(),
+        proto: latchet_proto::policy::Proto::Tcp,
+        port: 5432,
+        status: AccessRequestStatus::Denied,
+        note: Some("Use db-ro instead".into()),
+        created_at: 1000,
+        expires_at: 2000,
+        decided_at: Some(1050),
+    };
+    server
+        .handler
+        .access_update_senders
+        .lock()
+        .unwrap()
+        .get(&node_key)
+        .expect("subscriber registered")
+        .send(update.clone())
+        .await
+        .unwrap();
+
+    // Ping must answer without receiving an unsolicited access_request_update first.
+    client.send(2, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { id: 2, .. })
+    ));
+
+    // Request access succeeds and validates params.
+    client
+        .send(
+            3,
+            Method::RequestAccess,
+            serde_json::json!({"target": "db", "proto": "tcp", "port": 5432, "reason": "run check"}),
+        )
+        .await;
+    match client.next().await {
+        Message::Response(Response::Ok { id: 3, result }) => {
+            let parsed: RequestAccessResult = serde_json::from_value(result).unwrap();
+            assert!(parsed.validate().is_ok());
+            assert_eq!(parsed.id, "ar_test_1");
+        }
+        other => panic!("expected request_access Ok, got {}", describe(other)),
+    }
+
+    // List access requests succeeds once, then immediate second call is rate-limited (1/s).
+    client.send(4, Method::ListAccessRequests, serde_json::json!({})).await;
+    match client.next().await {
+        Message::Response(Response::Ok { id: 4, result }) => {
+            let parsed: ListAccessRequestsResult = serde_json::from_value(result).unwrap();
+            assert!(parsed.validate().is_ok());
+            assert_eq!(parsed.requests.len(), 1);
+        }
+        other => panic!("expected list_access_requests Ok, got {}", describe(other)),
+    }
+    client.send(5, Method::ListAccessRequests, serde_json::json!({})).await;
+    match client.next().await {
+        Message::Response(Response::Err { id: 5, error }) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!("expected rate_limited on second list, got {}", describe(other)),
+    }
+
+    // Now send watch_netmap: response arrives first, then the queued access_request_update and netmap.
+    client.send(6, Method::WatchNetmap, serde_json::json!({})).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { id: 6, .. })
+    ));
+    let mut saw_update = false;
+    let mut saw_netmap = false;
+    for _ in 0..2 {
+        match client.next().await {
+            Message::Event(PushEvent::AccessRequestUpdate(got)) => {
+                assert_eq!(*got, update);
+                saw_update = true;
+            }
+            Message::Event(PushEvent::Netmap(_)) => {
+                saw_netmap = true;
+            }
+            other => panic!("unexpected frame after watch_netmap: {}", describe(other)),
+        }
+    }
+    assert!(saw_update && saw_netmap);
 }

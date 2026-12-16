@@ -352,6 +352,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "access_request"
+path = "fuzz_targets/access_request.rs"
+test = false
+doc = false
+bench = false
+
 # The patched quinn-proto of the root workspace (see scripts/vendor-quinn-proto.sh).
 [patch.crates-io]
 quinn-proto = { path = "../third_party/quinn-proto" }
