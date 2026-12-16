@@ -68,9 +68,11 @@ class LatchetSocket internal constructor(
     }
 
     /**
-     * Waits until the peer has acknowledged everything written. Call
-     * [shutdownOutput] first, then this, then [close]: it tells you the peer
-     * got the data. It fails once the socket is closed.
+     * Waits until the peer has acknowledged everything written on the write
+     * side. Call [shutdownOutput] first, then this, then [close]: it tells you
+     * the peer received your data, not that you have read the peer's reply —
+     * keep reading until EOF before closing the socket or shutting down the
+     * node. It fails once the socket is closed.
      */
     suspend fun waitClosed(timeout: Duration = Duration.INFINITE) {
         val ms = timeoutMillis(timeout, MAX_TIMEOUT_MS)
@@ -103,7 +105,7 @@ class LatchetSocket internal constructor(
                 PlatformFd.adopt(native.fd)
             } catch (e: Throwable) {
                 Native.closeFd(native.fd)
-                Native.streamFree(native.stream)
+                runCatching { Native.streamFree(native.stream) }.onFailure { e.addSuppressed(it) }
                 throw e
             }
             return LatchetSocket(native, peer, port, streams)

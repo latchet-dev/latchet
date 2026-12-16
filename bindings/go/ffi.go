@@ -175,7 +175,17 @@ func ffiStreamWaitClosed(stream uint64, timeoutMS int32) *Error {
 	return nil
 }
 
-// ffiStreamFree releases a stream handle; the call has no error channel.
+// ffiStreamClose releases a stream handle and reports any internal failure.
+func ffiStreamClose(stream uint64) *Error {
+	var object *C.char
+	status := C.latchet_stream_close(C.latchet_stream(stream), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
+}
+
+// ffiStreamFree releases a stream handle when the caller is already discarding it.
 func ffiStreamFree(stream uint64) {
 	C.latchet_stream_free(C.latchet_stream(stream))
 }
@@ -191,9 +201,14 @@ func ffiShutdown(node uint64, timeoutMS int32) *Error {
 	return nil
 }
 
-// ffiNodeFree releases a node handle; the call has no error channel.
-func ffiNodeFree(node uint64) {
-	C.latchet_node_free(C.latchet_node(node))
+// ffiNodeClose stops a node, releases its handle, and reports any internal failure.
+func ffiNodeClose(node uint64) *Error {
+	var object *C.char
+	status := C.latchet_node_close(C.latchet_node(node), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
 }
 
 // ffiListen publishes a port.

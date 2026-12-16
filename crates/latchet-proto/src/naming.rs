@@ -188,6 +188,13 @@ pub const POLICY_FILE: &str = "policy.json";
 pub const ADMIN_SOCKET_FILE: &str = "admin.sock";
 /// CLI to daemon socket file name.
 pub const DAEMON_SOCKET_FILE: &str = "daemon.sock";
+/// Advisory lock file held by an embedded SDK process while running with a
+/// persistent state directory.
+pub const SDK_LOCK_FILE: &str = "sdk.lock";
+/// Metadata file holding the process id of the SDK process that holds
+/// [`SDK_LOCK_FILE`]. Kept separate from the lock file so Windows mandatory
+/// file locks do not prevent the CLI from reading the PID.
+pub const SDK_PID_FILE: &str = "sdk.pid";
 /// Approval log signing key file name in the server data directory.
 pub const AUDIT_KEY_FILE: &str = "audit.key";
 /// Approval log leaves file name in the server data directory.

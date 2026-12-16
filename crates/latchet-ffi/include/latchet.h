@@ -215,13 +215,27 @@ void latchet_string_free(char * text);
 int32_t latchet_up(const latchet_options * options, latchet_node * out_node, char ** out_error);
 
 /*
+ * Stops a node, releases its handle, and reports any internal failure instead
+ * of swallowing it.
+ *
+ * The call waits up to ten seconds for the node's shutdown. Releasing a
+ * handle that is not a live node succeeds and does nothing.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_up or zero. out_error
+ * may be null or point to a writable char *.
+ */
+int32_t latchet_node_close(latchet_node node, char ** out_error);
+
+/*
  * Stops a node and releases its handle.
  *
  * The call waits up to ten seconds for the node's shutdown. The shutdown
  * belongs to the node: if it takes longer, it still runs to its end after
  * this call returned. Releasing a handle that is not a live node does
- * nothing, so the call is safe to repeat. The call has no error channel: use
- * latchet_shutdown first when the outcome matters.
+ * nothing, so the call is safe to repeat. Prefer latchet_node_close when
+ * the caller can handle an error.
  *
  * Safety:
  *

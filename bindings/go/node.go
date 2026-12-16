@@ -281,7 +281,9 @@ func (n *Node) Close() error {
 	if failure := ffiShutdown(n.handle, int32((5 * time.Second).Milliseconds())); failure != nil && failure.Code == "internal" {
 		recordErr(failure)
 	}
-	ffiNodeFree(n.handle)
+	if failure := ffiNodeClose(n.handle); failure != nil {
+		recordErr(failure)
+	}
 	return firstErr
 }
 

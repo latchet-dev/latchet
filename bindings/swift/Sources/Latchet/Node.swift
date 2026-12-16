@@ -191,11 +191,16 @@ public final class Node: @unchecked Sendable {
 
     /// Stops a node nobody is going to use again, for example a join that was cancelled.
     static func release(_ handle: latchet_node) {
-        // The node owns its shutdown: a wait that runs out does not stop it.
+        // The node owns its shutdown: a wait that runs out does not stop it,
+        // but an internal panic during shutdown or release must never be ignored.
         var error: UnsafeMutablePointer<CChar>?
-        _ = latchet_shutdown(handle, 5_000, &error)
-        latchet_string_free(error)
-        latchet_node_free(handle)
+        let status = latchet_shutdown(handle, 5_000, &error)
+        let shutdownJson = takeString(error)
+        if status != LATCHET_OK && LatchetError(status: status, json: shutdownJson).code == "internal" {
+            fatalError("latchet node shutdown failed (\(status)): \(shutdownJson ?? "internal error")")
+        }
+        var closeError: UnsafeMutablePointer<CChar>?
+        checkClose(latchet_node_close(handle, &closeError), closeError, "node")
     }
 
     func forget(_ item: Releasable) {

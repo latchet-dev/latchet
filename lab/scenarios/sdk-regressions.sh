@@ -147,6 +147,23 @@ async def run_async():
         await t
         await ln.close()
 
+        # 1b. wait_closed does not hang when the peer stops reading / resets abruptly
+        ln_abort = await srv.listen(8305)
+        async def handle_abort():
+            ca, _ = await ln_abort.accept()
+            await ca.close()
+            del ca
+        ta = asyncio.create_task(handle_abort())
+        ca_cli = await cli.dial("reg-py-srv", 8305)
+        await ca_cli.write(b"x" * 65536)
+        await ta
+        await ca_cli.close()
+        try:
+            await asyncio.wait_for(ca_cli.wait_closed(), 5)
+        except Exception:
+            pass
+        await ln_abort.close()
+
         # 2. Queued un-accepted connection dropped without Tokio context
         ln2 = await srv.listen(8302)
         c2 = await cli.dial("reg-py-srv", 8302)
@@ -162,13 +179,17 @@ async def run_async():
         finally:
             await dup.shutdown()
 
-        # 4. CLI status / down / doctor / up report running SDK process cleanly
+        # 4. CLI status / down / doctor / up / logout / login report running SDK process cleanly
         pid = str(os.getpid())
+        key_file = f"{tmp}/py-srv/node.key"
+        assert os.path.exists(key_file), "expected node.key in py-srv state_dir"
         for subcmd, expected_code, hint_part in [
             ("status", "not_running", "node.status()"),
             ("down", "not_running", "shutdown()"),
             ("doctor", "not_running", "latchet doctor cannot query the live SDK node"),
             ("up", "already_running", "Stop the SDK process"),
+            ("logout", "already_running", "before running latchet logout"),
+            ("login", "already_running", "before signing in"),
         ]:
             proc = subprocess.run(
                 [cli_bin, "--state-dir", f"{tmp}/py-srv", subcmd, "--json"],
@@ -181,6 +202,24 @@ async def run_async():
             assert obj["code"] == expected_code, obj
             assert "SDK process" in obj["message"] and pid in obj["message"], obj
             assert hint_part in obj["hint"], obj
+        assert os.path.exists(key_file), "latchet logout deleted live SDK node.key!"
+
+        # Stale unlocked sdk.lock / sdk.pid must not falsely claim an SDK is running
+        stale_dir = f"{tmp}/stale-sdk"
+        os.makedirs(stale_dir, exist_ok=True)
+        open(f"{stale_dir}/sdk.lock", "w").close()
+        with open(f"{stale_dir}/sdk.pid", "w") as fh:
+            fh.write('{"pid":999999}\n')
+        proc = subprocess.run(
+            [cli_bin, "--state-dir", stale_dir, "status", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0
+        obj = json.loads(proc.stdout.strip())
+        assert obj["code"] == "not_running", obj
+        assert "SDK process" not in obj["message"], obj
 
         # SDK node is still alive and serving after CLI doctor/down ran
         ln3 = await srv.listen(8303)
@@ -344,6 +383,60 @@ node "$TMP/nd_cli.mjs" fresh
 node "$TMP/nd_cli.mjs" extras
 kill -TERM "$SRV_PID"; wait "$SRV_PID" || true
 node "$TMP/nd_cli.mjs" reused "$TMP/nd_srv.mjs" "$TMP/nd-srv"
+
+# Cross-language regression: Node client dialing a Python server across SIGTERM and SIGKILL restarts
+cat > "$TMP/py_srv.py" <<'EOF'
+import asyncio, os, signal, latchet
+
+async def main():
+    node = await latchet.up(name="reg-nd-srv", state_dir=os.environ["SRV_STATE"])
+    ln = await node.listen(8310)
+    stop = asyncio.Event()
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+    print("READY " + node.name, flush=True)
+
+    async def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = await ln.accept()
+            except Exception:
+                break
+            async def handle(c):
+                try:
+                    await c.read(-1)
+                    await c.write(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                    await c.close()
+                    await c.wait_closed()
+                except Exception:
+                    pass
+            asyncio.create_task(handle(conn))
+
+    task = asyncio.create_task(serve())
+    await stop.wait()
+    await ln.close()
+    task.cancel()
+    await node.shutdown()
+
+asyncio.run(main())
+EOF
+
+SRV_STATE="$TMP/py-nd-srv" "$TMP/venv/bin/python" "$TMP/py_srv.py" >"$TMP/py-srv1.log" 2>&1 &
+PY_PID=$!
+for _ in $(seq 1 40); do grep -q READY "$TMP/py-srv1.log" && break; sleep 0.2; done
+node "$TMP/nd_cli.mjs" fresh
+kill -TERM "$PY_PID"; wait "$PY_PID" || true
+
+SRV_STATE="$TMP/py-nd-srv" "$TMP/venv/bin/python" "$TMP/py_srv.py" >"$TMP/py-srv2.log" 2>&1 &
+PY_PID=$!
+for _ in $(seq 1 40); do grep -q READY "$TMP/py-srv2.log" && break; sleep 0.2; done
+node "$TMP/nd_cli.mjs" fresh
+kill -9 "$PY_PID"; wait "$PY_PID" 2>/dev/null || true
+
+SRV_STATE="$TMP/py-nd-srv" "$TMP/venv/bin/python" "$TMP/py_srv.py" >"$TMP/py-srv3.log" 2>&1 &
+PY_PID=$!
+for _ in $(seq 1 40); do grep -q READY "$TMP/py-srv3.log" && break; sleep 0.2; done
+node "$TMP/nd_cli.mjs" fresh
+kill -TERM "$PY_PID"; wait "$PY_PID" || true
 echo "NODE_OK"
 INNER
 then

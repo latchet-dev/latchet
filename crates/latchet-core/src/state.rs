@@ -33,14 +33,11 @@ use crate::sys;
 use crate::tls::{Identity, TlsError};
 
 pub use latchet_proto::naming::{
-    LOCAL_NAMES_FILE, NODE_CONFIG_FILE, NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE,
+    LOCAL_NAMES_FILE, NODE_CONFIG_FILE, NODE_KEY_FILE, SDK_LOCK_FILE, SDK_PID_FILE,
+    SERVER_KEY_NEXT_FILE, STATE_FILE,
 };
-/// Advisory lock file held by an embedded SDK process while running with a
-/// persistent state directory, so the CLI can distinguish a running SDK node
-/// from a stopped daemon.
-pub const SDK_LOCK_FILE: &str = "sdk.lock";
-/// Largest `sdk.lock` payload read when inspecting an active SDK process.
-const MAX_SDK_LOCK_BYTES: usize = 256;
+/// Largest `sdk.pid` payload read when inspecting an active SDK process.
+const MAX_SDK_PID_BYTES: usize = 256;
 /// Schema version written to [`STATE_FILE`].
 ///
 /// From release 0.2.0 on, `state.json`, `node-config.json` and `published.json`
@@ -732,6 +729,7 @@ pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorOb
         // feature still clean up stale connector files on logout.
         "cross-org-state.json",
         SDK_LOCK_FILE,
+        SDK_PID_FILE,
         STATE_FILE,
     ] {
         remove_saved_file(directory, name)?;
@@ -742,27 +740,20 @@ pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorOb
 /// An embedded SDK process currently holding a persistent state directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSdkProcess {
-    /// Process identifier recorded in `sdk.lock`, when readable.
+    /// Process identifier recorded in `sdk.pid`, when readable.
     pub pid: Option<u32>,
 }
 
 /// Held by an embedded SDK node for as long as it uses a state directory.
 ///
-/// The operating system releases the underlying file lock if the process exits
-/// abruptly, so a crashed SDK process never leaves a false positive behind.
+/// The operating system releases the underlying file lock when this guard
+/// drops or if the process exits abruptly, so a crashed SDK process never
+/// leaves a false positive behind. The lock file itself is intentionally left
+/// on disk when the guard drops to avoid an unlink race with a newly starting
+/// SDK process on the same directory.
 #[derive(Debug)]
 pub struct SdkProcessLock {
-    file: Option<fs::File>,
-    path: PathBuf,
-}
-
-impl Drop for SdkProcessLock {
-    fn drop(&mut self) {
-        // Release the OS lock before removing the file so Windows allows the
-        // unlink too.
-        drop(self.file.take());
-        let _ = fs::remove_file(&self.path);
-    }
+    _file: fs::File,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -771,34 +762,38 @@ struct SdkLockRecord {
 }
 
 /// Acquires the advisory `sdk.lock` file in `location` for an embedded SDK
-/// node. Returns `None` in ephemeral mode or when the lock cannot be taken.
+/// node and records the process id in `sdk.pid`. Returns `None` in ephemeral
+/// mode or when the lock cannot be taken.
 pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
-    use std::io::{Seek, SeekFrom, Write};
-
     let directory = location.path()?;
     let _ = sys::create_private_dir(directory);
-    let path = directory.join(SDK_LOCK_FILE);
-    let mut file = fs::OpenOptions::new()
+    let lock_path = directory.join(SDK_LOCK_FILE);
+    let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&path)
+        .open(&lock_path)
         .ok()?;
-    file.try_lock().ok()?;
-    let _ = file.set_len(0);
-    let _ = file.seek(SeekFrom::Start(0));
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            tracing::warn!(
+                path = %directory.display(),
+                "state directory is already locked by another running SDK process"
+            );
+            return None;
+        }
+        Err(fs::TryLockError::Error(_)) => return None,
+    }
     let record = SdkLockRecord {
         pid: std::process::id(),
     };
-    if let Ok(line) = serde_json::to_string(&record) {
-        let _ = writeln!(file, "{line}");
-        let _ = file.flush();
+    if let Ok(mut line) = serde_json::to_string(&record) {
+        line.push('\n');
+        let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
     }
-    Some(SdkProcessLock {
-        file: Some(file),
-        path,
-    })
+    Some(SdkProcessLock { _file: file })
 }
 
 /// Reports an embedded SDK process currently holding `state_dir`, or `None`
@@ -806,24 +801,30 @@ pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
 pub fn active_sdk_process(state_dir: &Path) -> Option<ActiveSdkProcess> {
     use std::io::Read;
 
-    let path = state_dir.join(SDK_LOCK_FILE);
-    let mut file = fs::OpenOptions::new().read(true).open(&path).ok()?;
+    let lock_path = state_dir.join(SDK_LOCK_FILE);
+    let file = fs::OpenOptions::new().read(true).open(&lock_path).ok()?;
     match file.try_lock_shared() {
         Ok(()) => {
             // No process holds an exclusive lock; the file is left over from
-            // a crashed process.
+            // a stopped or crashed process.
             let _ = file.unlock();
             None
         }
         Err(fs::TryLockError::WouldBlock) => {
-            let mut raw = Vec::new();
-            let pid = file
-                .by_ref()
-                .take(MAX_SDK_LOCK_BYTES as u64)
-                .read_to_end(&mut raw)
+            let pid = fs::OpenOptions::new()
+                .read(true)
+                .open(state_dir.join(SDK_PID_FILE))
                 .ok()
-                .and_then(|_| serde_json::from_slice::<SdkLockRecord>(&raw).ok())
-                .map(|record| record.pid);
+                .and_then(|mut pid_file| {
+                    let mut raw = Vec::new();
+                    pid_file
+                        .by_ref()
+                        .take(MAX_SDK_PID_BYTES as u64)
+                        .read_to_end(&mut raw)
+                        .ok()
+                        .and_then(|_| serde_json::from_slice::<SdkLockRecord>(&raw).ok())
+                        .map(|record| record.pid)
+                });
             Some(ActiveSdkProcess { pid })
         }
         Err(fs::TryLockError::Error(_)) => None,
@@ -1472,10 +1473,10 @@ mod tests {
 
         drop(held);
         assert_eq!(active_sdk_process(&path), None);
-        assert!(!path.join(SDK_LOCK_FILE).exists());
 
-        // An unlocked file left over from a crash must not report an active process.
-        fs::write(path.join(SDK_LOCK_FILE), "{\"pid\":999999}\n").expect("write stale lock");
+        // Unlocked lock/pid files left over from a crash must not report an active process.
+        fs::write(path.join(SDK_LOCK_FILE), "").expect("write stale lock");
+        fs::write(path.join(SDK_PID_FILE), "{\"pid\":999999}\n").expect("write stale pid");
         assert_eq!(active_sdk_process(&path), None);
         let _ = fs::remove_dir_all(&path);
     }

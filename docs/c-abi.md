@@ -44,8 +44,8 @@ except the static strings from `latchet_version()` and `latchet_commit()`.
 
 `latchet_shutdown()` initiates shutdown and waits up to the supplied timeout
 (`LATCHET_TIMEOUT` if still draining; repeat calls join the same shutdown).
-`latchet_node_free()` waits up to 10 seconds for shutdown and releases the
-handle.
+`latchet_node_close()` (and `latchet_node_free()`) waits up to 10 seconds for
+shutdown and releases the handle.
 
 ## Packet mode
 
@@ -91,6 +91,7 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_string_free`
 - `latchet_up`
 - `latchet_shutdown`
+- `latchet_node_close`
 - `latchet_node_free`
 - `latchet_listen`
 - `latchet_listener_close`

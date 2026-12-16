@@ -292,9 +292,11 @@ public final class LatchetSocket: @unchecked Sendable {
         try stream.shutdown(0)
     }
 
-    /// Waits until the peer has acknowledged everything written. Call
-    /// `shutdownWrite()` first, then this, then `close()`: it tells you the peer
-    /// got the data. It fails once the socket is closed.
+    /// Waits until the peer has acknowledged everything written on the write
+    /// side. Call `shutdownWrite()` first, then this, then `close()`: it tells
+    /// you the peer received your data, not that you have read the peer's reply
+    /// — keep reading until `nil` (EOF) before closing the connection or
+    /// shutting down the node. It fails once the socket is closed.
     public func waitClosed(timeout: TimeInterval? = nil) async throws {
         if isClosed { throw LatchetError.closed("connection") }
         let handle = native.stream

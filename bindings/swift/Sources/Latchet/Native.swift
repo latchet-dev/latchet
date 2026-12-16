@@ -31,8 +31,9 @@ func check(_ status: Int32, _ error: UnsafeMutablePointer<CChar>?) throws {
 }
 
 /// Checks a fallible FFI close call. Normal closes always return `LATCHET_OK`;
-/// any error means the Rust side panicked during teardown and must not be
-/// silently treated as success.
+/// any error means the Rust side panicked during teardown. Because Swift
+/// `close()` / `deinit` methods are non-throwing, `fatalError` fails fast
+/// rather than silently reporting an internal panic as success.
 func checkClose(_ status: Int32, _ error: UnsafeMutablePointer<CChar>?, _ what: String) {
     let json = takeString(error)
     if status != LATCHET_OK {

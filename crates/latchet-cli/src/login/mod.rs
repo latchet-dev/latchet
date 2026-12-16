@@ -892,6 +892,13 @@ async fn refuse_if_already_a_node(state_dir: &Path, ephemeral: bool) -> Result<(
         Err(_) => {}
     }
     if !ephemeral {
+        if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+            return Err(protocol::sdk_process_running_error(
+                state_dir,
+                &sdk,
+                protocol::SdkCliAction::Login,
+            ));
+        }
         match sys::state_dir::registration_state(state_dir) {
             Some(true) => {
                 return Err(ErrorObject::new(

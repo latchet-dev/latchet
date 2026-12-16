@@ -87,8 +87,11 @@ class UdpListener internal constructor(
     /** Unpublishes the port. A receive that is waiting fails with the code `closed`. */
     override fun close() {
         if (closed.getAndSet(true)) return
-        Native.udpListenerFree(handle)
-        node.forget(this)
+        try {
+            Native.udpListenerFree(handle)
+        } finally {
+            node.forget(this)
+        }
     }
 }
 
@@ -129,8 +132,11 @@ class UdpSocket internal constructor(
     /** Releases the association. A receive that is waiting returns null. */
     override fun close() {
         if (closed.getAndSet(true)) return
-        Native.udpSocketFree(handle)
-        node.forget(this)
+        try {
+            Native.udpSocketFree(handle)
+        } finally {
+            node.forget(this)
+        }
     }
 
     private companion object {

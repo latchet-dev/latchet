@@ -495,10 +495,12 @@ pub(crate) enum SdkCliAction {
     Inspect,
     Stop,
     Doctor,
+    Logout,
+    Login,
 }
 
-/// Builds a clear `not_running` error when no CLI daemon socket is present,
-/// while an embedded SDK process actively holds `state_dir`.
+/// Builds a clear error when no CLI daemon socket is present, while an
+/// embedded SDK process actively holds `state_dir`.
 pub(crate) fn sdk_process_running_error(
     state_dir: &Path,
     sdk: &latchet_core::state::ActiveSdkProcess,
@@ -512,23 +514,54 @@ pub(crate) fn sdk_process_running_error(
         "No CLI daemon is running for {}; an SDK process{pid_text} is running with this state directory.",
         state_dir.display()
     );
-    let hint = match action {
-        SdkCliAction::Inspect => String::from(
-            "SDK nodes run inside your application and do not open a CLI daemon socket. Inspect the node through the SDK (node.status() or node.peers()) instead of the CLI, and do not start latchet up on the same state directory.",
+    let (code, hint) = match action {
+        SdkCliAction::Inspect => (
+            ErrorCode::NotRunning,
+            String::from(
+                "SDK nodes run inside your application and do not open a CLI daemon socket. Inspect the node through the SDK (node.status() or node.peers()) instead of the CLI, and do not start latchet up on the same state directory.",
+            ),
         ),
-        SdkCliAction::Stop => match sdk.pid {
-            Some(pid) => format!(
-                "latchet down only stops a CLI daemon. Stop the SDK node by calling shutdown() in your application or stopping process {pid}."
+        SdkCliAction::Stop => (
+            ErrorCode::NotRunning,
+            match sdk.pid {
+                Some(pid) => format!(
+                    "latchet down only stops a CLI daemon. Stop the SDK node by calling shutdown() in your application or stopping process {pid}."
+                ),
+                None => String::from(
+                    "latchet down only stops a CLI daemon. Stop the SDK node by calling shutdown() in your application or stopping that process.",
+                ),
+            },
+        ),
+        SdkCliAction::Doctor => (
+            ErrorCode::NotRunning,
+            String::from(
+                "SDK nodes run inside your application and do not open a CLI daemon socket, so latchet doctor cannot query the live SDK node or reuse its saved key safely. Inspect the node through the SDK (node.status(), node.peers(), node.events()), or run latchet doctor with a separate state directory and join key to test network reachability.",
             ),
-            None => String::from(
-                "latchet down only stops a CLI daemon. Stop the SDK node by calling shutdown() in your application or stopping that process.",
-            ),
-        },
-        SdkCliAction::Doctor => String::from(
-            "SDK nodes run inside your application and do not open a CLI daemon socket, so latchet doctor cannot query the live SDK node or reuse its saved key safely. Inspect the node through the SDK (node.status(), node.peers(), node.events()), or run latchet doctor with a separate state directory and join key to test network reachability.",
+        ),
+        SdkCliAction::Logout => (
+            ErrorCode::AlreadyRunning,
+            match sdk.pid {
+                Some(pid) => format!(
+                    "Stop the SDK node (call shutdown() in your application or stop process {pid}) before running latchet logout on this state directory."
+                ),
+                None => String::from(
+                    "Stop the SDK node before running latchet logout on this state directory.",
+                ),
+            },
+        ),
+        SdkCliAction::Login => (
+            ErrorCode::AlreadyRunning,
+            match sdk.pid {
+                Some(pid) => format!(
+                    "Stop the SDK node (process {pid}) before signing in on this state directory, or pass a different --state-dir."
+                ),
+                None => String::from(
+                    "Stop the SDK node before signing in on this state directory, or pass a different --state-dir.",
+                ),
+            },
         ),
     };
-    ErrorObject::new(ErrorCode::NotRunning, message).with_hint(hint)
+    ErrorObject::new(code, message).with_hint(hint)
 }
 
 fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> ErrorObject {

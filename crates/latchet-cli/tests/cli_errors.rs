@@ -526,11 +526,14 @@ fn doctor_report_file_is_owner_only_0600() {
 }
 
 #[test]
-fn cli_reports_running_sdk_process_for_status_down_doctor_and_up() {
+fn cli_reports_running_sdk_process_for_status_down_doctor_up_logout_and_login() {
     let directory = support::TempDir::new("sdk-running");
     let location = latchet_core::state::StateLocation::directory(directory.path());
     let _sdk_lock =
         latchet_core::state::acquire_sdk_lock(&location).expect("acquire sdk process lock");
+    // Write a dummy saved key to verify logout does not touch state while an SDK owns it.
+    let key_path = directory.path().join(latchet_core::state::NODE_KEY_FILE);
+    std::fs::write(&key_path, b"dummy-key").expect("write dummy key");
     let dir = directory.path().to_str().expect("path");
     let pid = std::process::id().to_string();
 
@@ -555,6 +558,16 @@ fn cli_reports_running_sdk_process_for_status_down_doctor_and_up() {
             "already_running",
             "Stop the SDK process",
         ),
+        (
+            vec!["logout", "--json", "--state-dir", dir],
+            "already_running",
+            "before running latchet logout",
+        ),
+        (
+            vec!["login", "--json", "--state-dir", dir],
+            "already_running",
+            "before signing in",
+        ),
     ] {
         let (code, stdout, _stderr) = run(&args);
         assert_ne!(
@@ -575,4 +588,8 @@ fn cli_reports_running_sdk_process_for_status_down_doctor_and_up() {
             "{args:?}: expected {hint_needle:?} in hint, got {hint:?}"
         );
     }
+    assert!(
+        key_path.exists(),
+        "latchet logout must not remove saved keys while an SDK process holds the state dir"
+    );
 }

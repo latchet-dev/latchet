@@ -1309,6 +1309,7 @@ async fn start_gateway_node(data: &Path) -> Result<latchet_core::node::Node, Err
     let config = NodeConfig::new(location)
         .with_name(name)
         .with_token(token)
+        .with_daemon(true)
         .with_gateway(true);
     match tokio::time::timeout(
         GATEWAY_STARTUP_TIMEOUT,

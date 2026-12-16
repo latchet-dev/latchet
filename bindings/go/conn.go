@@ -83,7 +83,9 @@ func (c *Conn) Write(buffer []byte) (int, error) { return c.underlying.Write(buf
 func (c *Conn) Close() error {
 	c.closeOnce.Do(func() {
 		c.closeErr = c.underlying.Close()
-		ffiStreamFree(c.stream)
+		if failure := ffiStreamClose(c.stream); failure != nil && c.closeErr == nil {
+			c.closeErr = failure
+		}
 	})
 	return c.closeErr
 }
@@ -131,7 +133,9 @@ func (c *Conn) CloseWrite() error {
 //
 // CloseWrite() only queues a FIN; this waits for the peer's transport to confirm
 // it received the data, so calling CloseWrite and then WaitClosed tells you the
-// peer got everything. It reports an error when the peer stopped reading first.
+// peer got everything. WaitClosed only covers the write side: if you expect a
+// reply, keep reading until io.EOF before closing the connection or shutting
+// down the node. It reports an error when the peer stopped reading first.
 // Call it before Close: a closed connection has released its stream and reports
 // the invalid_argument code.
 func (c *Conn) WaitClosed() error {

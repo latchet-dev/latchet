@@ -160,9 +160,12 @@ JNIEXPORT jint JNICALL Java_dev_latchet_Native_shutdown(JNIEnv *env, jclass cls,
 }
 
 JNIEXPORT void JNICALL Java_dev_latchet_Native_nodeFree(JNIEnv *env, jclass cls, jlong node) {
-    (void)env;
     (void)cls;
-    latchet_node_free((latchet_node)node);
+    char *error = NULL;
+    int32_t status = latchet_node_close((latchet_node)node, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
 }
 
 JNIEXPORT jlong JNICALL Java_dev_latchet_Native_listen(JNIEnv *env, jclass cls, jlong node, jint port,

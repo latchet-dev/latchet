@@ -1637,6 +1637,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 Ok(_) => (false, true),
                 Err(error) if logout && error.code == ErrorCode::NotFound => (true, true),
                 Err(error) if logout && error.code == ErrorCode::NotRunning => {
+                    if let Some(sdk) = latchet_core::state::active_sdk_process(&state_dir) {
+                        return Err(protocol::sdk_process_running_error(
+                            &state_dir,
+                            &sdk,
+                            protocol::SdkCliAction::Logout,
+                        ));
+                    }
                     // Always restore any saved system proxy even if offline logout fails.
                     let dir = state_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {

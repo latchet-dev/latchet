@@ -782,13 +782,43 @@ pub unsafe extern "C" fn latchet_up(
     })
 }
 
+fn close_node_handle(node: LatchetNode) {
+    let taken = registry().take_node(node.raw());
+    if let Some(node) = taken {
+        let _ = block_on(
+            SHUTDOWN_TIMEOUT_MS as i32,
+            SHUTDOWN_TIMEOUT_MS,
+            "Shutting the node down",
+            node.shutdown(),
+        );
+    }
+}
+
+/// Stops a node, releases its handle, and reports any internal failure instead
+/// of swallowing it.
+///
+/// The call waits up to ten seconds for the node's shutdown. Releasing a
+/// handle that is not a live node succeeds and does nothing.
+///
+/// # Safety
+///
+/// The handle must be a value returned by `latchet_up` or zero. `out_error`
+/// may be null or point to a writable `char *`.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_node_close(node: LatchetNode, out_error: *mut *mut c_char) -> i32 {
+    call(out_error, || {
+        close_node_handle(node);
+        Ok(())
+    })
+}
+
 /// Stops a node and releases its handle.
 ///
 /// The call waits up to ten seconds for the node's shutdown. The shutdown
 /// belongs to the node: if it takes longer, it still runs to its end after
 /// this call returned. Releasing a handle that is not a live node does
-/// nothing, so the call is safe to repeat. The call has no error channel: use
-/// `latchet_shutdown` first when the outcome matters.
+/// nothing, so the call is safe to repeat. Prefer `latchet_node_close` when
+/// the caller can handle an error.
 ///
 /// # Safety
 ///
@@ -797,15 +827,7 @@ pub unsafe extern "C" fn latchet_up(
 #[no_mangle]
 pub unsafe extern "C" fn latchet_node_free(node: LatchetNode) {
     release(|| {
-        let taken = registry().take_node(node.raw());
-        if let Some(node) = taken {
-            let _ = block_on(
-                SHUTDOWN_TIMEOUT_MS as i32,
-                SHUTDOWN_TIMEOUT_MS,
-                "Shutting the node down",
-                node.shutdown(),
-            );
-        }
+        close_node_handle(node);
     });
 }
 

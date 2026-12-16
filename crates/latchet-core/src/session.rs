@@ -4541,6 +4541,7 @@ impl AsyncWrite for TcpStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if let Some(failure) = this.shared.failure() {
+            this.shared.set_send_end(SendEnd::Failed);
             return Poll::Ready(Err(io_error(failure.error())));
         }
         let mut guard = lock(&this.shared.send);

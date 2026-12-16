@@ -149,4 +149,7 @@ npm install "./latchet-${VERSION}.tgz"
 The Rust archive (`latchet-rust-${VERSION}.tar.gz`) is used with a `path`
 dependency on `crates/latchet` inside it; the Go archive
 (`latchet-go-${VERSION}.tar.gz`) is built with `make build` inside it and used
-through a `replace` line in `go.mod`.
+through a `replace` line in `go.mod`. For offline Alpine Linux (musl) hosts,
+download the `musllinux_1_2` wheel from PyPI on a connected machine with
+`pip download --only-binary=:all: --platform musllinux_1_2_x86_64 --python-version 39 --implementation cp --abi abi3 latchet`
+(or `musllinux_1_2_aarch64`) and copy the `.whl` file over.

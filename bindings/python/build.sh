@@ -178,6 +178,10 @@ build_for() {
     # Bundle the static C runtime so Windows wheels do not depend on VCRUNTIME140.
     extra_target_flags=" -C target-feature=+crt-static"
   elif [[ "$eff_target" == *-linux-musl ]]; then
+    if ! ldd --version 2>&1 | grep -qi musl; then
+      echo "build.sh: $eff_target requires a musl host (for example rust:1.89-alpine) to build a musllinux wheel" >&2
+      return 1
+    fi
     # musl links statically by default, which cannot produce a Python cdylib;
     # maturin/patchelf bundles libgcc_s.so.1 so the wheel loads on bare Alpine.
     extra_target_flags=" -C target-feature=-crt-static"

@@ -1,4 +1,4 @@
-<!-- source-sha256: 0c8b9c2aed897b402d88046393d8a36cba559f91c48a554de7bdd623739d0885 -->
+<!-- source-sha256: 117407ff851ae3e20189413dcbd57ff961047804e7765b2da3917cb4d4a38d61 -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
@@ -116,4 +116,4 @@ pip install "./latchet-${VERSION}-cp39-abi3-manylinux_2_31_x86_64.whl"
 npm install "./latchet-${VERSION}.tgz"
 ```
 
-Rust 源码包（`latchet-rust-${VERSION}.tar.gz`）解压后，在 `Cargo.toml` 里用 `path` 依赖指向里面的 `crates/latchet`；Go 源码包（`latchet-go-${VERSION}.tar.gz`）解压后在里面运行 `make build`，再用 `go.mod` 里的 `replace` 指向它。
+Rust 源码包（`latchet-rust-${VERSION}.tar.gz`）解压后，在 `Cargo.toml` 里用 `path` 依赖指向里面的 `crates/latchet`；Go 源码包（`latchet-go-${VERSION}.tar.gz`）解压后在里面运行 `make build`，再用 `go.mod` 里的 `replace` 指向它。离线的 Alpine Linux（musl）主机可以在联网机器上先从 PyPI 拉取 `musllinux_1_2` wheel（`pip download --only-binary=:all: --platform musllinux_1_2_x86_64 --python-version 39 --implementation cp --abi abi3 latchet`，ARM64 换用 `musllinux_1_2_aarch64`），再把 `.whl` 文件拷过去安装。
