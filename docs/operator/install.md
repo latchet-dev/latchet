@@ -190,6 +190,15 @@ See [Windows](node-networking.md#windows).
 
 ## Docker
 
+### Choose a Docker setup
+
+Pick the setup that matches what needs to reach what:
+
+- **Publish a container's service to other nodes:** run Latchet beside the app on the same Docker network (or as a sidecar with `network_mode: service:latchet`) and declare `LATCHET_EXPOSE`. No TUN device or extra capabilities are needed (`cap_drop: [ALL]`).
+- **Let one container reach other nodes:** attach the app to a Latchet sidecar (`network_mode: service:latchet`) and declare `LATCHET_FORWARD` for fixed ports on `127.0.0.1`, or enable TUN (`--tun` with `/dev/net/tun` and `NET_ADMIN`) to reach private DNS names directly.
+- **Let the whole host reach the private network from Docker:** run Latchet with `network_mode: host` and `--tun` (`/dev/net/tun`, `NET_ADMIN`), which configures host routes and DNS like a host CLI `--tun` install.
+- **Both:** combine `LATCHET_EXPOSE` with `LATCHET_FORWARD` or `--tun` in the same Latchet container.
+
 Set `LATCHET_JOIN` on first start using the official image
 `ghcr.io/latchet-dev/latchet:latest` (or pin a release tag such as `0.2.0`). The
 image is built for amd64, arm64 and riscv64. Keep the

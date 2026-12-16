@@ -1,4 +1,4 @@
-<!-- source-sha256: 62c49edfe598338ff9889615021b62d16de9e1c69a5bdd03df11d98967193a31 -->
+<!-- source-sha256: c0c8edfa361545716fba6062324be5c74150b0fa1ebdb5a2387639821bdf9822 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -121,6 +121,15 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 ## Docker
 
+### 选哪种做法
+
+按谁要访问谁来选对应写法：
+
+- **把容器里的服务提供给其他节点**：在同一个 Docker 网络里旁挂一个 Latchet 容器（或用 `network_mode: service:latchet` 做 sidecar），用 `LATCHET_EXPOSE` 声明要发布的端口；不需要 TUN 或额外权限（保持 `cap_drop: [ALL]`）。
+- **让某个容器访问其他节点**：把应用容器通过 `network_mode: service:latchet` 挂到 Latchet sidecar 上，访问固定端口用 `LATCHET_FORWARD` 转到 `127.0.0.1`，需要直接用私有域名访问就给 sidecar 开 `--tun`（加 `/dev/net/tun` 和 `NET_ADMIN`）。
+- **用 Docker 让整台宿主机访问私网**：给 Latchet 容器配 `network_mode: host` 并开启 `--tun`（加 `/dev/net/tun` 和 `NET_ADMIN`），效果等同在宿主机上装 `--tun` 版 CLI，会配置宿主机路由和 DNS。
+- **两者都要**：在同一个 Latchet 容器里同时配置 `LATCHET_EXPOSE` 和 `LATCHET_FORWARD`（或 `--tun`）。
+
 用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.2.0`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
 
 发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明：
@@ -172,7 +181,7 @@ docker run -d --name latchet-tun --restart unless-stopped -e LATCHET_JOIN \
 
 ## Kubernetes
 
-见[在 Kubernetes 里运行节点](kubernetes.md)（英文）。
+见[在 Kubernetes 里运行 Latchet 节点](kubernetes.md)。
 
 ## 校验下载包
 
