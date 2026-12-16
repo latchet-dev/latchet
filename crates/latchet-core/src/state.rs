@@ -659,6 +659,33 @@ pub fn clear_server_key_next(location: &StateLocation) -> Result<(), ErrorObject
     remove_saved_file(directory, SERVER_KEY_NEXT_FILE)
 }
 
+/// Forgets the saved identity (`state.json`, `node.key`, `server-key-next.json`)
+/// only when the `state.json` currently on disk still belongs to `expected`.
+///
+/// Used when the server reports `node_removed` or `node_expired` so a removed
+/// daemon never leaves a stale registration blocking re-login, while also never
+/// deleting a newer identity that a concurrent reinstall already wrote into the
+/// same directory. Saved node preferences (`node-config.json`) and any pinned
+/// network lock (`lock-state.json`) are left untouched.
+pub fn clear_identity_if_matches(
+    location: &StateLocation,
+    expected: NodeId,
+) -> Result<bool, ErrorObject> {
+    let Some(directory) = location.path() else {
+        return Ok(false);
+    };
+    let Some(saved) = load(location)? else {
+        return Ok(false);
+    };
+    if saved.node_id != expected {
+        return Ok(false);
+    }
+    for name in [NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE] {
+        remove_saved_file(directory, name)?;
+    }
+    Ok(true)
+}
+
 /// Forgets a registration after an explicit logout that the server accepted.
 pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorObject> {
     let Some(directory) = location.path() else {
@@ -1278,6 +1305,36 @@ mod tests {
             load_local_names(&location).expect("load").as_deref(),
             Some(&b"table 49"[..])
         );
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn clear_identity_if_matches_only_removes_matching_identity_and_keeps_preferences() {
+        let path = directory("clear-identity-match");
+        let location = StateLocation::directory(&path);
+        let identity = load_or_create_identity(&location).expect("identity");
+        let node_id = NodeId::from_bytes(identity.node_key());
+        let mut saved = sample_state();
+        saved.node_id = node_id;
+        save(&location, &saved).expect("save state");
+        save_preferences(
+            &location,
+            &NodePreferences {
+                router: true,
+                ..NodePreferences::default()
+            },
+        )
+        .expect("save prefs");
+
+        let other = NodeId::from_bytes([0xEE; 32]);
+        assert!(!clear_identity_if_matches(&location, other).expect("mismatch"));
+        assert!(path.join(STATE_FILE).exists());
+        assert!(path.join(NODE_KEY_FILE).exists());
+
+        assert!(clear_identity_if_matches(&location, node_id).expect("match"));
+        assert!(!path.join(STATE_FILE).exists());
+        assert!(!path.join(NODE_KEY_FILE).exists());
+        assert!(path.join(NODE_CONFIG_FILE).exists());
         let _ = fs::remove_dir_all(&path);
     }
 }

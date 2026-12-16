@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use latchet_cli::cli::EXIT_WILL_NOT_RETRY;
 use latchet_cli::daemon::protocol::Method as LocalMethod;
-use latchet_cli::daemon::view::StatusView;
 use latchet_cli::daemon::server::{serve, Handler as LocalHandler, HandlerFuture};
+use latchet_cli::daemon::view::StatusView;
 use latchet_cli::sys::socket::Listener as LocalListener;
 use latchet_core::state::{NodePreferences, NodeState, StateLocation};
 use latchet_core::tls::{self, Identity, NodeKey, PeerFilter};
@@ -34,7 +34,9 @@ use latchet_proto::control::{
     Response,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::{ControlEndpoint, JoinSecret, JoinToken, NetworkId, NodeId, NodeName};
+use latchet_proto::identity::{
+    ControlEndpoint, JoinSecret, JoinToken, NetworkId, NodeId, NodeName,
+};
 use latchet_proto::netmap::{Netmap, Network, RelayTicket, RelayTicketPayload, SelfNode};
 use ring::signature::KeyPair;
 use serde_json::{json, Value};
@@ -140,7 +142,10 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 }
 
-async fn write_response<W: AsyncWrite + Unpin>(writer: &mut W, response: Response) -> io::Result<()> {
+async fn write_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    response: Response,
+) -> io::Result<()> {
     let payload = response
         .encode()
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -211,14 +216,16 @@ async fn handle_conn(
     let (read_half, mut write_half) = tokio::io::split(tls);
     let mut reader = FrameReader::new(read_half);
     let mut watched = false;
+    let mut pending_rx: Option<oneshot::Receiver<()>> = None;
     loop {
         if watched {
-            if let ControlMode::PushRemovalOnSignal {
-                removal, trigger, ..
-            } = mode.as_ref()
-            {
-                let rx = trigger.lock().await.take();
-                if let Some(rx) = rx {
+            if pending_rx.is_none() {
+                if let ControlMode::PushRemovalOnSignal { trigger, .. } = mode.as_ref() {
+                    pending_rx = trigger.lock().await.take();
+                }
+            }
+            if let Some(rx) = pending_rx.as_mut() {
+                if let ControlMode::PushRemovalOnSignal { removal, .. } = mode.as_ref() {
                     tokio::select! {
                         _ = rx => {
                             let _ = write_event(&mut write_half, PushEvent::MapError { error: removal.clone() }).await;
@@ -318,7 +325,10 @@ fn wait_for_registered(state_dir: &Path, timeout: Duration) -> Value {
     panic!("daemon did not become registered within {timeout:?}");
 }
 
-fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+fn wait_for_exit(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().expect("try_wait") {

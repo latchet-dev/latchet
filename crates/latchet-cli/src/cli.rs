@@ -677,11 +677,16 @@ fn exit_on_panic() {
 pub const EXIT_WILL_NOT_RETRY: u8 = 78;
 
 /// Start failures that only the person at the machine can fix: no identity and
-/// no join key, or saved state this release cannot use.
+/// no join key, a removed or expired node identity, or saved state this release
+/// cannot use.
 fn start_cannot_succeed_by_retrying(code: ErrorCode) -> bool {
     matches!(
         code,
-        ErrorCode::JoinSecretRequired | ErrorCode::StateOld | ErrorCode::StateCorrupt
+        ErrorCode::JoinSecretRequired
+            | ErrorCode::StateOld
+            | ErrorCode::StateCorrupt
+            | ErrorCode::NodeRemoved
+            | ErrorCode::NodeExpired
     )
 }
 

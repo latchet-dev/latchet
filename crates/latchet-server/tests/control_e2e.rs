@@ -955,3 +955,64 @@ async fn a_registered_node_reconnects_to_the_restored_second_address() {
     node.shutdown().await;
     standby.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_name_key_replaces_existing_node_and_notifies_old_session() {
+    let harness = Harness::start("replace-name").await;
+
+    // First node joins as "workstation".
+    let k1 = harness.admin("key.create", json!({ "reusable": false }));
+    let t1 = JoinToken::parse(k1["token"].as_str().expect("token")).expect("join token");
+    let mut c1 = ControlConfig::from_token(&t1, node_identity());
+    c1.requested_name = Some(NodeName::parse("workstation").expect("name"));
+    let (mut old_node, old_joined) = Node::start(c1).await;
+    assert_eq!(old_joined.name.as_str(), "workstation");
+    let _ = old_node.netmap().await;
+
+    // An ordinary key (no replace_name) must still get a -2 suffix and never kick old_node.
+    let k_plain = harness.admin("key.create", json!({ "reusable": false }));
+    let t_plain = JoinToken::parse(k_plain["token"].as_str().expect("token")).expect("join token");
+    let mut c_plain = ControlConfig::from_token(&t_plain, node_identity());
+    c_plain.requested_name = Some(NodeName::parse("workstation").expect("name"));
+    let (plain_node, plain_joined) = Node::start(c_plain).await;
+    assert_eq!(plain_joined.name.as_str(), "workstation-2");
+    plain_node.shutdown().await;
+
+    // A reusable replace_name key is refused.
+    let bad = admin::request_blocking(
+        &harness.directory,
+        "key.create",
+        json!({ "reusable": true, "replace_name": "workstation" }),
+    );
+    assert!(bad.is_err(), "reusable replace_name key must be refused");
+
+    // A single-use replace_name key replaces the existing "workstation" cleanly
+    // and notifies the running old session with a replacement message.
+    let k_rep = harness.admin(
+        "key.create",
+        json!({ "reusable": false, "replace_name": "workstation" }),
+    );
+    let t_rep = JoinToken::parse(k_rep["token"].as_str().expect("token")).expect("join token");
+    let mut c_rep = ControlConfig::from_token(&t_rep, node_identity());
+    c_rep.requested_name = Some(NodeName::parse("workstation").expect("name"));
+    let (new_node, new_joined) = Node::start(c_rep).await;
+    assert_eq!(new_joined.name.as_str(), "workstation");
+
+    let end = tokio::time::timeout(Duration::from_secs(5), old_node.task)
+        .await
+        .expect("old node ends promptly")
+        .expect("task join");
+    match end {
+        ControlEnd::MembershipEnded(err) => {
+            assert_eq!(err.code, latchet_proto::errors::ErrorCode::NodeRemoved);
+            assert!(
+                err.message.to_ascii_lowercase().contains("replaced"),
+                "expected replacement message, got: {err:?}"
+            );
+        }
+        other => panic!("expected MembershipEnded(NodeRemoved), got {other:?}"),
+    }
+
+    new_node.shutdown().await;
+    harness.stop().await;
+}

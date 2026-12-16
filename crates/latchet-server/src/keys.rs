@@ -23,7 +23,9 @@ use latchet_core::tls::{Identity, TlsError};
 use latchet_proto::b64;
 use latchet_proto::discovery::{DiscoveryDocument, SHORT_SECRET_BYTES};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::{ControlEndpoint, JoinSecret, JoinToken, NetworkId, NodeId, Tag};
+use latchet_proto::identity::{
+    ControlEndpoint, JoinSecret, JoinToken, NetworkId, NodeId, NodeName, Tag,
+};
 use latchet_proto::limits::{MAX_DELEGATED_CHILDREN, MAX_MINT_TTL_SECS, MAX_TAGS_PER_NODE};
 use latchet_proto::netmap::{RelayTicket, RelayTicketPayload, ServerKeyNext};
 use latchet_proto::sign::relay_ticket_signing_input;
@@ -669,6 +671,10 @@ pub struct JoinKeyRecord {
     /// joining node's proof chain must name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_grant: Option<String>,
+    /// Single-use opt-in: when set, a registration matching this exact name may
+    /// replace an existing node with the same name in an unlocked network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_name: Option<NodeName>,
 }
 
 impl JoinKeyRecord {
@@ -822,6 +828,7 @@ pub fn create_join_key_with_secret(
         parent: None,
         node_expiry_at: None,
         lock_grant: None,
+        replace_name: None,
     };
     Ok((record, secret))
 }

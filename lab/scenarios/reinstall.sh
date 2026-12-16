@@ -25,8 +25,12 @@ scenario=reinstall
 step=setup
 work=
 fixture=
+out=
 cleanup() {
     local result=$?
+    if [ "$result" -ne 0 ] && [ -n "$out" ]; then
+        printf -- '--- last output at %s ---\n%s\n' "$step" "$out" >&2
+    fi
     lab_compose exec -T systemd systemctl disable --now latchet.service >/dev/null 2>&1 || true
     lab_compose exec -T systemd pkill -f '[d]evice_login_mock' >/dev/null 2>&1 || true
     lab_compose exec -T systemd pkill -f '[l]atchet up' >/dev/null 2>&1 || true
@@ -98,6 +102,7 @@ for n in json.load(sys.stdin)["nodes"]:
 
 stop_login_mock() {
     lab_compose exec -T systemd pkill -f '[d]evice_login_mock' || true
+    # shellcheck disable=SC2016
     lab_compose exec -T systemd sh -c 'for _ in $(seq 1 20); do pgrep -f "[d]evice_login_mock" >/dev/null || exit 0; sleep 0.2; done; exit 1'
 }
 
@@ -113,6 +118,7 @@ start_login_mock() { # NAME [replace]
     chmod 0644 "$work/login.key"
     # shellcheck disable=SC2016
     lab_exec_detached systemd sh -c 'exec python3 /lab/device_login_mock.py 127.0.0.1 7400 "$1" "$2" approve >/tmp/login-mock.log 2>&1' sh "$fixture/login.key" "$name"
+    # shellcheck disable=SC2016
     lab_compose exec -T systemd sh -c 'for _ in $(seq 1 20); do curl -s -o /dev/null http://127.0.0.1:7400/ && exit 0; sleep 0.2; done; exit 1'
 }
 
@@ -121,9 +127,11 @@ install_system_login() {
     lab_compose exec -T "$@" systemd sh -c 'export LATCHET_DOWNLOAD_BASE="$1"; export LATCHET_LOGIN_SERVER="http://127.0.0.1:7400"; curl -fsSL "$LATCHET_DOWNLOAD_BASE/get.sh" | sh -s --' sh "$wan_base/real" 2>&1
 }
 
+installer_home=/tmp/installer-home
+
 install_user_login() {
     # shellcheck disable=SC2016
-    lab_compose exec -T -u installer -e HOME=/home/installer systemd sh -c 'export LATCHET_DOWNLOAD_BASE="$1"; export LATCHET_LOGIN_SERVER="http://127.0.0.1:7400"; curl -fsSL "$LATCHET_DOWNLOAD_BASE/get.sh" | sh -s -- --user' sh "$wan_base/real" 2>&1
+    lab_compose exec -T -u installer -e "HOME=$installer_home" systemd sh -c 'export LATCHET_DOWNLOAD_BASE="$1"; export LATCHET_LOGIN_SERVER="http://127.0.0.1:7400"; curl -fsSL "$LATCHET_DOWNLOAD_BASE/get.sh" | sh -s -- --user' sh "$wan_base/real" 2>&1
 }
 
 wait_no_proc() { # pattern
@@ -215,29 +223,30 @@ lab_compose exec -T systemd test ! -e /tmp/old-online/state.json
 step='scenario-c-user-to-system'
 # Drain the 1-minute per-IP registration rate window before the final swap steps.
 sleep 60
-lab_compose exec -T systemd sh -c 'systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /var/lib/latchet /etc/systemd/system/latchet.service* /usr/local/bin/latchet; id installer >/dev/null 2>&1 || useradd -m installer; rm -rf /home/installer/.latchet /home/installer/.local'
+# shellcheck disable=SC2016
+lab_compose exec -T systemd sh -c 'systemctl disable --now latchet.service 2>/dev/null || true; rm -rf /var/lib/latchet /etc/systemd/system/latchet.service* /usr/local/bin/latchet; if id installer >/dev/null 2>&1; then usermod -d "$1" installer; else useradd -M -d "$1" installer; fi; rm -rf "$1"; mkdir -p "$1"; chown installer:installer "$1"; chmod 0700 "$1"' sh "$installer_home"
 lab_compose exec -T node_wan "$server" --data "$LATCHET_LAB_DATA" admin node remove box-d >/dev/null
 
 start_login_mock box-c
-out=$(install_user_login)
+out=$(install_user_login) || { printf '%s\n' "$out" >&2; exit 1; }
 grep -Fq 'Connected to lab net as box-c.' <<<"$out"
 id_c1=$(node_id_of box-c)
 [ -n "$id_c1" ]
 
 start_login_mock box-c
-out=$(install_system_login -e SUDO_USER=installer)
+out=$(install_system_login -e SUDO_USER=installer) || { printf '%s\n' "$out" >&2; exit 1; }
 grep -Fq 'Connected to lab net as box-c.' <<<"$out"
 id_c2=$(node_id_of box-c)
 [ -n "$id_c2" ] && [ "$id_c2" != "$id_c1" ]
 [ "$(node_names)" = "box-c" ]
 
 step='scenario-c-system-to-user'
-# /home/installer/.latchet still holds the old (now revoked) state.json;
+# $installer_home/.latchet still holds the old (now revoked) state.json;
 # get.sh --user must recover automatically, join as box-c, and cause the
 # running system daemon to exit cleanly.
-lab_compose exec -T systemd test -f /home/installer/.latchet/state.json
+lab_compose exec -T systemd test -f "$installer_home/.latchet/state.json"
 start_login_mock box-c
-out=$(install_user_login)
+out=$(install_user_login) || { printf '%s\n' "$out" >&2; exit 1; }
 grep -Fq 'Connected to lab net as box-c.' <<<"$out"
 id_c3=$(node_id_of box-c)
 [ -n "$id_c3" ] && [ "$id_c3" != "$id_c2" ]

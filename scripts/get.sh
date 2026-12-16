@@ -108,6 +108,7 @@ if [ "$tun" = true ] && [ "$ephemeral" = true ]; then
     fail 'An ephemeral node does not support --tun. Drop --ephemeral or --tun.'
 fi
 join_key=${join_key:-${LATCHET_JOIN:-}}
+initial_join_key=$join_key
 version=${version:-${LATCHET_VERSION:-}}
 unset LATCHET_JOIN
 case "$join_key" in
@@ -353,7 +354,8 @@ if [ "$signature_checked" = false ]; then
 fi
 tar -xzf "$work/$archive" -C "$work"
 
-if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; then
+run_device_login() {
+    login_bin=$1
     # The release build fills in the sign-in site that goes with the download
     # site; an address the caller already chose wins.
     default_login='@LATCHET_LOGIN_SERVER@'
@@ -373,7 +375,8 @@ if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; 
     esac
     # Sign in as the person running the installer, before anything is installed.
     # The key goes to a private file in the work directory, never to the output.
-    set -- "$work/latchet" login --state-dir "$state_dir" --env-file "$work/login.env"
+    rm -f "$work/login.env"
+    set -- "$login_bin" login --state-dir "$state_dir" --env-file "$work/login.env"
     if [ -n "$node_name" ]; then set -- "$@" --name "$node_name"; fi
     if [ -n "$node_kind" ]; then set -- "$@" --kind "$node_kind"; fi
     if [ -n "$network_id" ]; then set -- "$@" --network "$network_id"; fi
@@ -391,6 +394,10 @@ if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; 
     esac
     # The confirmation can take minutes; renew the sudo password window.
     if [ "$user_mode" = false ] && [ "$root" = false ]; then sudo -v; fi
+}
+
+if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; then
+    run_device_login "$work/latchet"
 fi
 
 if [ "$ephemeral" = true ]; then
@@ -508,11 +515,15 @@ write_bootstrap() {
 start_background() {
     state_run install -d -m 0700 "$state_dir"
     # Let an existing foreground node keep running across a binary upgrade,
-    # unless this run turns on a setting: then it starts again with it.
-    if state_run "$binary" --state-dir "$state_dir" status >/dev/null 2>&1; then
-        if [ "$set_router$set_tun$set_gateway$set_local_proxy" = falsefalsefalsefalse ]; then
-            return 0
-        fi
+    # unless this run turns on a setting or the node is no longer registered.
+    existing_status=$(state_run "$binary" --state-dir "$state_dir" status --json 2>/dev/null) || existing_status=
+    if [ -n "$existing_status" ]; then
+        case "$existing_status" in
+            *'"state":"registered"'*|*'"state": "registered"'*)
+                if [ "$set_router$set_tun$set_gateway$set_local_proxy" = falsefalsefalsefalse ]; then
+                    return 0
+                fi ;;
+        esac
         state_run "$binary" --state-dir "$state_dir" down >/dev/null 2>&1 || true
         waited=0
         while [ "$waited" -lt 30 ] && state_run "$binary" --state-dir "$state_dir" status >/dev/null 2>&1; do
@@ -806,6 +817,7 @@ check_command_path() {
 # service so the two nodes do not compete for ports or leave a stale command.
 if [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then retire_user_install; fi
 
+start_service() {
 case "$mode" in
     systemd)
         as_root install -m 0644 "$work/systemd/latchet.service" /etc/systemd/system/latchet.service
@@ -958,6 +970,8 @@ case "$mode" in
             start_background
         fi ;;
 esac
+}
+start_service
 
 if [ "$configured" = false ]; then
     para "Installed $binary." 'Supply a join key to connect.'
@@ -1086,13 +1100,36 @@ report_connect_failure() {
     fi
 }
 
-# Bound the whole wait, including a status call during a stuck startup.
-wait_for_status &
-poller=$!
-( sleep 60; kill "$poller" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &
-watchdog=$!
-wait "$poller" 2>/dev/null || true
-kill "$watchdog" 2>/dev/null || true
+run_wait_for_status() {
+    rm -f "$work/status" "$work/failed" "$work/exited"
+    # Bound the whole wait, including a status call during a stuck startup.
+    wait_for_status &
+    poller=$!
+    ( sleep 60; kill "$poller" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &
+    watchdog=$!
+    wait "$poller" 2>/dev/null || true
+    kill "$watchdog" 2>/dev/null || true
+}
+run_wait_for_status
+if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ -z "$initial_join_key" ] && [ "$ephemeral" = false ]; then
+    removed_on_server=false
+    if [ -s "$work/failed" ]; then
+        case "$(cat "$work/failed" 2>/dev/null || true)" in
+            *'"code":"node_removed"'*|*'"code": "node_removed"'*|*'"code":"node_expired"'*|*'"code": "node_expired"'*)
+                removed_on_server=true ;;
+        esac
+    fi
+    if [ "$removed_on_server" = false ] && ! state_run test -f "$state_dir/state.json"; then
+        removed_on_server=true
+    fi
+    if [ "$removed_on_server" = true ]; then
+        para 'This node was removed on the server. Signing in to rejoin...'
+        registered=false
+        run_device_login "$binary"
+        start_service
+        run_wait_for_status
+    fi
+fi
 [ -s "$work/status" ] || report_connect_failure
 if [ "$bootstrap" = true ]; then
     state_run rm -f "$bootstrap_file"
