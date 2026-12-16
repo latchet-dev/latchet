@@ -640,6 +640,15 @@ async fn refuse_if_already_a_node(
             );
         if ended {
             let _ = protocol::call_once(state_dir, Method::Down, json!({})).await;
+            for _ in 0..30 {
+                if protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({}))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             if !ephemeral {
                 if let Ok(node_id) = latchet_proto::identity::NodeId::from_hex(&status.node) {
                     let _ = latchet_core::state::clear_identity_if_matches(

@@ -2488,7 +2488,20 @@ impl Server {
                 state
                     .nodes
                     .iter()
-                    .find(|node| node.id != node_id && node.name == *target)
+                    .find(|node| {
+                        if node.id == node_id || node.name != *target {
+                            return false;
+                        }
+                        let active = node.expires_at.is_none_or(|expires| now < expires);
+                        if !active {
+                            return true;
+                        }
+                        let has_live_children = state.nodes.iter().any(|child| {
+                            child.parent == Some(node.id)
+                                && child.expires_at.is_none_or(|expires| now < expires)
+                        });
+                        node.tags.is_empty() && node.delegation.is_none() && !has_live_children
+                    })
                     .map(|node| node.id)
             })
         } else {
@@ -2600,12 +2613,10 @@ impl Server {
                 verified.name.clone()
             }
             None => {
-                if let Some(old_id) = replace_target {
-                    remove_node_and_children(state, old_id, TombstoneReason::Replaced, now);
-                }
                 let mut used_names: BTreeSet<String> = state
                     .nodes
                     .iter()
+                    .filter(|node| Some(node.id) != replace_target)
                     .map(|node| node.name.as_str().to_owned())
                     .collect();
                 // A name the effective policy still references belonged to a node
@@ -2626,6 +2637,7 @@ impl Server {
         if state
             .nodes
             .iter()
+            .filter(|node| Some(node.id) != replace_target)
             .any(|node| node_ip6(&state.network.id, &node.id) == derived_ip6)
         {
             return Err(ErrorObject::new(
@@ -2678,6 +2690,9 @@ impl Server {
             offers: Offers::default(),
         };
         state.join_keys[key_index].consume();
+        if let Some(old_id) = replace_target {
+            remove_node_and_children(state, old_id, TombstoneReason::Replaced, now);
+        }
         state.nodes.push(node);
         state.tombstones.retain(|entry| entry.id != node_id);
         if let (Some(lock), Some((_, proof))) = (state.lock.as_mut(), lock_data) {

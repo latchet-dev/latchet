@@ -34,6 +34,7 @@ cleanup() {
     lab_compose exec -T systemd systemctl disable --now latchet.service >/dev/null 2>&1 || true
     lab_compose exec -T systemd pkill -f '[d]evice_login_mock' >/dev/null 2>&1 || true
     lab_compose exec -T systemd pkill -f '[l]atchet up' >/dev/null 2>&1 || true
+    lab_compose exec -T systemd rm -rf /tmp/old-online /tmp/old-online.log /tmp/login-mock.log >/dev/null 2>&1 || true
     if [ -n "$fixture" ]; then
         # shellcheck disable=SC2016
         lab_compose exec -T node_wan sh -c '
@@ -179,6 +180,7 @@ lab_compose exec -T node_wan "$server" --data "$LATCHET_LAB_DATA" admin node rem
 lab_compose exec -T systemd test -f /var/lib/latchet/state.json
 start_login_mock box-a
 out=$(install_system_login)
+grep -Fq 'This node was removed on the server. Signing in to rejoin...' <<<"$out"
 grep -Fq 'Connected to lab net as box-a.' <<<"$out"
 id_a3=$(node_id_of box-a)
 [ -n "$id_a3" ] && [ "$id_a3" != "$id_a2" ]

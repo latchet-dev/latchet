@@ -1222,6 +1222,10 @@ fn print_removed(error: &ErrorObject, json_output: bool) {
             "expired",
             "This node's membership expired; run `latchet login` to rejoin.",
         )
+    } else if error.message.to_ascii_lowercase().contains("network")
+        && error.message.to_ascii_lowercase().contains("deleted")
+    {
+        ("removed", error.message.as_str())
     } else {
         (
             "removed",
@@ -1323,7 +1327,21 @@ fn spawn_event_pump(
                 return;
             }
         }
-        while let Some(event) = events.recv().await {
+        while let Some(item) = events.recv_or_lag().await {
+            let event = match item {
+                Ok(event) => event,
+                Err(_skipped) => {
+                    if let ConnectionState::Failed(error) = node.status().state {
+                        if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) {
+                            if let Some(tx) = removed_tx.take() {
+                                let _ = tx.send(error);
+                            }
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            };
             match event {
                 NodeEvent::Control(ConnectionState::Failed(error))
                     if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) =>

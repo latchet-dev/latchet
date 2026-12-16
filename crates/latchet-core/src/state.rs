@@ -674,13 +674,36 @@ pub fn clear_identity_if_matches(
     let Some(directory) = location.path() else {
         return Ok(false);
     };
+    let state_path = directory.join(STATE_FILE);
+    match fs::symlink_metadata(&state_path) {
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(false),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(ErrorObject::new(
+                ErrorCode::StateCorrupt,
+                format!(
+                    "The state file at {} could not be read: {error}",
+                    state_path.display()
+                ),
+            ))
+        }
+    }
     let Some(saved) = load(location)? else {
         return Ok(false);
     };
     if saved.node_id != expected {
         return Ok(false);
     }
-    for name in [NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE] {
+    // Remove state.json first so an interrupted deletion cannot leave a
+    // state.json without its matching node.key.
+    for name in [
+        STATE_FILE,
+        SERVER_KEY_NEXT_FILE,
+        NODE_KEY_FILE,
+        LOCAL_NAMES_FILE,
+        "cross-org-state.json",
+    ] {
         remove_saved_file(directory, name)?;
     }
     Ok(true)

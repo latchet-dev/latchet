@@ -1013,6 +1013,60 @@ async fn replace_name_key_replaces_existing_node_and_notifies_old_session() {
         other => panic!("expected MembershipEnded(NodeRemoved), got {other:?}"),
     }
 
+    // Active tagged nodes and delegating nodes must NOT be silently replaced
+    // even by a single-use replace_name key; they fall back to `-2`.
+    let k_tagged = harness.admin("key.create", json!({ "reusable": false, "tags": ["prod"] }));
+    let t_tagged =
+        JoinToken::parse(k_tagged["token"].as_str().expect("token")).expect("join token");
+    let mut c_tagged = ControlConfig::from_token(&t_tagged, node_identity());
+    c_tagged.requested_name = Some(NodeName::parse("prod-gw").expect("name"));
+    let (tagged_node, tagged_joined) = Node::start(c_tagged).await;
+    assert_eq!(tagged_joined.name.as_str(), "prod-gw");
+
+    let k_rep_tagged = harness.admin(
+        "key.create",
+        json!({ "reusable": false, "replace_name": "prod-gw" }),
+    );
+    let t_rep_tagged =
+        JoinToken::parse(k_rep_tagged["token"].as_str().expect("token")).expect("join token");
+    let mut c_rep_tagged = ControlConfig::from_token(&t_rep_tagged, node_identity());
+    c_rep_tagged.requested_name = Some(NodeName::parse("prod-gw").expect("name"));
+    let (fallback_tagged, fallback_tagged_joined) = Node::start(c_rep_tagged).await;
+    assert_eq!(
+        fallback_tagged_joined.name.as_str(),
+        "prod-gw-2",
+        "tagged active node must not be silently replaced"
+    );
+
+    let k_del = harness.admin(
+        "key.create",
+        json!({ "reusable": false, "delegable": { "max_children": 2, "max_ttl": 300, "tags": ["child"] } }),
+    );
+    let t_del = JoinToken::parse(k_del["token"].as_str().expect("token")).expect("join token");
+    let mut c_del = ControlConfig::from_token(&t_del, node_identity());
+    c_del.requested_name = Some(NodeName::parse("parent-box").expect("name"));
+    let (del_node, del_joined) = Node::start(c_del).await;
+    assert_eq!(del_joined.name.as_str(), "parent-box");
+
+    let k_rep_del = harness.admin(
+        "key.create",
+        json!({ "reusable": false, "replace_name": "parent-box" }),
+    );
+    let t_rep_del =
+        JoinToken::parse(k_rep_del["token"].as_str().expect("token")).expect("join token");
+    let mut c_rep_del = ControlConfig::from_token(&t_rep_del, node_identity());
+    c_rep_del.requested_name = Some(NodeName::parse("parent-box").expect("name"));
+    let (fallback_del, fallback_del_joined) = Node::start(c_rep_del).await;
+    assert_eq!(
+        fallback_del_joined.name.as_str(),
+        "parent-box-2",
+        "delegating active node must not be silently replaced"
+    );
+
+    fallback_del.shutdown().await;
+    del_node.shutdown().await;
+    fallback_tagged.shutdown().await;
+    tagged_node.shutdown().await;
     new_node.shutdown().await;
     harness.stop().await;
 }

@@ -108,7 +108,8 @@ if [ "$tun" = true ] && [ "$ephemeral" = true ]; then
     fail 'An ephemeral node does not support --tun. Drop --ephemeral or --tun.'
 fi
 join_key=${join_key:-${LATCHET_JOIN:-}}
-initial_join_key=$join_key
+had_initial_join_key=false
+if [ -n "$join_key" ]; then had_initial_join_key=true; fi
 version=${version:-${LATCHET_VERSION:-}}
 unset LATCHET_JOIN
 case "$join_key" in
@@ -354,15 +355,7 @@ if [ "$signature_checked" = false ]; then
 fi
 tar -xzf "$work/$archive" -C "$work"
 
-run_device_login() {
-    login_bin=$1
-    # The release build fills in the sign-in site that goes with the download
-    # site; an address the caller already chose wins.
-    default_login='@LATCHET_LOGIN_SERVER@'
-    case "$default_login" in
-        ''|'@'LATCHET_LOGIN_SERVER@) ;;
-        *) : "${LATCHET_LOGIN_SERVER:=$default_login}"; export LATCHET_LOGIN_SERVER ;;
-    esac
+stop_service_for_login() {
     # A service an earlier install left behind has no identity to run, so
     # nothing may keep restarting it while the person signs in, or after the
     # sign-in fails.
@@ -373,6 +366,19 @@ run_device_login() {
         useragent) launchctl bootout "gui/$uid/$agent_label" >/dev/null 2>&1 || true ;;
         background) state_run "$bin_dir/latchet" --state-dir "$state_dir" down >/dev/null 2>&1 || true ;;
     esac
+}
+
+run_device_login() {
+    login_bin=$1
+    login_context=${2:-install}
+    # The release build fills in the sign-in site that goes with the download
+    # site; an address the caller already chose wins.
+    default_login='@LATCHET_LOGIN_SERVER@'
+    case "$default_login" in
+        ''|'@'LATCHET_LOGIN_SERVER@) ;;
+        *) : "${LATCHET_LOGIN_SERVER:=$default_login}"; export LATCHET_LOGIN_SERVER ;;
+    esac
+    stop_service_for_login
     # Sign in as the person running the installer, before anything is installed.
     # The key goes to a private file in the work directory, never to the output.
     rm -f "$work/login.env"
@@ -382,7 +388,11 @@ run_device_login() {
     if [ -n "$network_id" ]; then set -- "$@" --network "$network_id"; fi
     # The sign-in prints its own paragraph: the link, the code, the wait.
     gap
-    "$@" || fail 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.'
+    if [ "$login_context" = rejoin ]; then
+        "$@" || fail 'Sign-in did not finish. Run the installer again to retry.'
+    else
+        "$@" || fail 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.'
+    fi
     join_key=$(sed -n 's/^LATCHET_JOIN=//p' "$work/login.env")
     node_name=$(sed -n 's/^LATCHET_NAME=//p' "$work/login.env")
     network_name=$(sed -n 's/^LATCHET_NETWORK=//p' "$work/login.env")
@@ -1111,7 +1121,7 @@ run_wait_for_status() {
     kill "$watchdog" 2>/dev/null || true
 }
 run_wait_for_status
-if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ -z "$initial_join_key" ] && [ "$ephemeral" = false ]; then
+if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_key" = false ] && [ "$ephemeral" = false ]; then
     removed_on_server=false
     if [ -s "$work/failed" ]; then
         case "$(cat "$work/failed" 2>/dev/null || true)" in
@@ -1124,8 +1134,18 @@ if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ -z "$initial_join_ke
     fi
     if [ "$removed_on_server" = true ]; then
         para 'This node was removed on the server. Signing in to rejoin...'
+        # Stop the old daemon first and clear any leftover stale identity files
+        # in case wait_for_status observed node_removed before the daemon finished
+        # cleaning them itself.
+        stop_service_for_login
+        state_run rm -f -- \
+            "$state_dir/state.json" \
+            "$state_dir/node.key" \
+            "$state_dir/server-key-next.json" \
+            "$state_dir/local-names.txt" \
+            "$state_dir/cross-org-state.json" || true
         registered=false
-        run_device_login "$binary"
+        run_device_login "$binary" rejoin
         start_service
         run_wait_for_status
     fi
