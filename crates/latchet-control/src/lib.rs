@@ -629,9 +629,9 @@ impl<H: Handler> ControlServer<H> {
                 .stages
                 .log(&key, "control stages before a first map");
         }
-        // Send close_notify so a well behaved peer sees a clean shutdown.
-        let _ = session.tls.shutdown().await;
-        self.handler.disconnected(key, session.counted).await;
+        // Remove this session from the active table before TLS shutdown and the
+        // async disconnect callback so an immediate single-node reconnect does
+        // not race the old entry and trigger a false duplicate-key notice.
         {
             let mut map = self.connections.lock().unwrap();
             if let Some(sessions) = map.get_mut(&key) {
@@ -641,6 +641,9 @@ impl<H: Handler> ControlServer<H> {
                 }
             }
         }
+        // Send close_notify so a well behaved peer sees a clean shutdown.
+        let _ = session.tls.shutdown().await;
+        self.handler.disconnected(key, session.counted).await;
         result
     }
 }

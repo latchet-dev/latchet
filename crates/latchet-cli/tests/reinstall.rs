@@ -781,15 +781,44 @@ impl LocalHandler for HealthyDaemonHandler {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bare_up_and_login_refuse_when_another_standard_daemon_is_running_and_status_warns() {
-    let dir = support::TempDir::new("reinstall-dual-daemon");
-    let fake_home = dir.path().join("home");
-    let xdg_state = dir.path().join("xdg");
-    let installer_dir = fake_home.join(".latchet");
-    let default_dir = xdg_state.join("latchet");
+    // Keep the temp root short so Unix socket paths (especially on macOS with
+    // `Library/Application Support/latchet/daemon.sock`) stay under the 103-byte
+    // `sun_path` limit.
+    struct ShortDir(std::path::PathBuf);
+    impl Drop for ShortDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = {
+        #[cfg(target_os = "macos")]
+        let base = std::path::PathBuf::from("/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let base = std::env::temp_dir();
+        let path = base.join(format!("lch-dd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("short temp root");
+        ShortDir(path)
+    };
+
+    let fake_home = root.0.join("h");
+    let xdg_state = root.0.join("x");
+    #[cfg(target_os = "macos")]
+    let (installer_dir, default_dir) = (
+        fake_home.join(".latchet"),
+        fake_home.join("Library/Application Support/latchet"),
+    );
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (installer_dir, default_dir) = (fake_home.join(".latchet"), xdg_state.join("latchet"));
+    #[cfg(windows)]
+    let (installer_dir, default_dir) = (
+        xdg_state.join("Latchet").join("state"),
+        xdg_state.join("latchet"),
+    );
     std::fs::create_dir_all(&installer_dir).expect("installer dir");
     std::fs::create_dir_all(&default_dir).expect("default dir");
 
-    // Start a live healthy daemon socket in the per-user installer dir (~/.latchet).
+    // Start a live healthy daemon socket in the per-user installer dir.
     let listener1 = LocalListener::bind(&installer_dir).expect("bind installer sock");
     let (_tx1, rx1) = watch::channel(false);
     let h1: Arc<dyn LocalHandler> = Arc::new(HealthyDaemonHandler {
@@ -799,7 +828,7 @@ async fn bare_up_and_login_refuse_when_another_standard_daemon_is_running_and_st
     });
     let task1 = tokio::spawn(serve(listener1, h1, rx1));
 
-    // Bare `latchet up` (no --state-dir -> would use XDG_STATE_HOME/latchet)
+    // Bare `latchet up` (no --state-dir -> uses platform default state dir)
     // must refuse with AlreadyRunning naming the other running daemon.
     let home_c = fake_home.clone();
     let xdg_c = xdg_state.clone();
@@ -808,6 +837,7 @@ async fn bare_up_and_login_refuse_when_another_standard_daemon_is_running_and_st
             .args(["up", "--json"])
             .env("HOME", &home_c)
             .env("XDG_STATE_HOME", &xdg_c)
+            .env("LOCALAPPDATA", &xdg_c)
             .env_remove("LATCHET_STATE_DIR")
             .env_remove("LATCHET_JOIN")
             .output()
@@ -838,6 +868,7 @@ async fn bare_up_and_login_refuse_when_another_standard_daemon_is_running_and_st
             .args(["login", "--no-browser", "--json"])
             .env("HOME", &home_c2)
             .env("XDG_STATE_HOME", &xdg_c2)
+            .env("LOCALAPPDATA", &xdg_c2)
             .env_remove("LATCHET_STATE_DIR")
             .env_remove("LATCHET_JOIN")
             .output()
@@ -869,6 +900,7 @@ async fn bare_up_and_login_refuse_when_another_standard_daemon_is_running_and_st
             .args(["status"])
             .env("HOME", &home_c3)
             .env("XDG_STATE_HOME", &xdg_c3)
+            .env("LOCALAPPDATA", &xdg_c3)
             .env_remove("LATCHET_STATE_DIR")
             .output()
             .expect("run bare latchet status")

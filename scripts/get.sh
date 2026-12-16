@@ -829,28 +829,49 @@ check_command_path() {
 # over the same name or hide the system service from `latchet status`.
 check_other_daemon_dir() {
     _alt=$1
+    _prefix=${2:-}
     [ -n "$_alt" ] || return 0
     [ "$_alt" != "$state_dir" ] || return 0
     if state_run test -S "$_alt/daemon.sock" 2>/dev/null &&
         state_run "$binary" --state-dir "$_alt" status --json >/dev/null 2>&1; then
         para "Another Latchet daemon is running in $_alt. Stop it so this machine runs only one node:"
-        indented "latchet --state-dir $(quoted "$_alt") down"
+        indented "${_prefix}latchet --state-dir $(quoted "$_alt") down"
     fi
 }
 warn_other_running_daemon() {
     [ "$ephemeral" = false ] || return 0
+    _root_prefix=
+    if [ "$root" = false ]; then _root_prefix='sudo '; fi
     if [ "$user_mode" = false ]; then
         if [ "$platform" = darwin ]; then
-            check_other_daemon_dir "${HOME:-}/Library/Application Support/latchet"
+            if [ -n "${HOME:-}" ]; then
+                check_other_daemon_dir "$HOME/Library/Application Support/latchet"
+            fi
         else
             _xdg_alt="${XDG_STATE_HOME:-${HOME:-/root}/.local/state}/latchet"
-            check_other_daemon_dir "$_xdg_alt"
+            _xdg_prefix=
+            if [ "$_xdg_alt" = /root/.local/state/latchet ]; then _xdg_prefix=$_root_prefix; fi
+            check_other_daemon_dir "$_xdg_alt" "$_xdg_prefix"
             if [ "$_xdg_alt" != /root/.local/state/latchet ]; then
-                check_other_daemon_dir /root/.local/state/latchet
+                check_other_daemon_dir /root/.local/state/latchet "$_root_prefix"
+            fi
+            _caller_user=${SUDO_USER:-${DOAS_USER:-}}
+            if [ "$root" = true ] && [ -n "$_caller_user" ] && [ "$_caller_user" != root ]; then
+                _caller_home=$(user_home_of "$_caller_user" || true)
+                if [ -n "$_caller_home" ] && [ "$_caller_home/.local/state/latchet" != "$_xdg_alt" ]; then
+                    check_other_daemon_dir "$_caller_home/.local/state/latchet"
+                fi
             fi
         fi
     else
-        check_other_daemon_dir /var/lib/latchet
+        if [ "$platform" = darwin ]; then
+            if [ -n "${HOME:-}" ]; then
+                check_other_daemon_dir "$HOME/Library/Application Support/latchet"
+            fi
+        elif [ -n "${XDG_STATE_HOME:-${HOME:-}}" ]; then
+            check_other_daemon_dir "${XDG_STATE_HOME:-$HOME/.local/state}/latchet"
+        fi
+        check_other_daemon_dir /var/lib/latchet "$_root_prefix"
     fi
 }
 

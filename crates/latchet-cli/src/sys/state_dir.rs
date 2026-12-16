@@ -230,8 +230,8 @@ fn other_running_daemons_with(
             continue;
         }
         match probe(&dir) {
-            DaemonProbe::Running | DaemonProbe::PermissionDenied => others.push(dir),
-            DaemonProbe::NotRunning => {}
+            DaemonProbe::Running => others.push(dir),
+            DaemonProbe::PermissionDenied | DaemonProbe::NotRunning => {}
         }
     }
     others
@@ -413,5 +413,28 @@ mod tests {
             },
         );
         assert_eq!(others, vec![system]);
+    }
+
+    #[test]
+    fn other_running_daemons_ignores_permission_denied_dir() {
+        let user = PathBuf::from("/home/u/.local/state/latchet");
+        let installer = PathBuf::from("/home/u/.latchet");
+        let system = PathBuf::from("/var/lib/latchet");
+        // On Unix a stopped 0700 root:root /var/lib/latchet returns EACCES to
+        // non-root callers even when no daemon is running; never treat it as live.
+        let others = other_running_daemons_with(
+            &user,
+            Some(user.clone()),
+            Some(installer),
+            Some(system.clone()),
+            |dir| {
+                if dir == system {
+                    DaemonProbe::PermissionDenied
+                } else {
+                    DaemonProbe::NotRunning
+                }
+            },
+        );
+        assert!(others.is_empty());
     }
 }

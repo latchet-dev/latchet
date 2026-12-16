@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise reinstall and same-name re-login scenarios (a-d):
+# Exercise reinstall, dual-daemon, and duplicate-key scenarios (a-f):
 #   a) Already-joined node -> re-run get.sh (keeping same state dir):
 #      - healthy node upgrades in place without losing identity;
 #      - removed-on-server node clears stale identity, avoids systemd restart
@@ -318,5 +318,6 @@ out=$(lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-a 
 grep -Fq 'control  registered' <<<"$out"
 lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-b down >/dev/null 2>&1 || true
 lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-a down >/dev/null 2>&1 || true
+wait_no_proc '/tmp/dup-'
 
 stop_login_mock
