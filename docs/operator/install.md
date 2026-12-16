@@ -195,8 +195,8 @@ See [Windows](node-networking.md#windows).
 Pick the setup that matches what needs to reach what:
 
 - **Publish a container's service to other nodes:** run Latchet beside the app on the same Docker network (or as a sidecar with `network_mode: service:latchet`) and declare `LATCHET_EXPOSE`. No TUN device or extra capabilities are needed (`cap_drop: [ALL]`).
-- **Let one container reach other nodes:** attach the app to a Latchet sidecar (`network_mode: service:latchet`) and declare `LATCHET_FORWARD` for fixed ports on `127.0.0.1`, or enable TUN (`--tun` with `/dev/net/tun` and `NET_ADMIN`) to reach private DNS names directly.
-- **Let the whole host reach the private network from Docker:** run Latchet with `network_mode: host` and `--tun` (`/dev/net/tun`, `NET_ADMIN`), which configures host routes and DNS like a host CLI `--tun` install.
+- **Let one container reach other nodes:** attach the app to a Latchet sidecar (`network_mode: service:latchet`) and declare `LATCHET_FORWARD` for fixed ports on `127.0.0.1`, or run the sidecar with `--tun` (`--user 0`, `/dev/net/tun`, `NET_ADMIN`, plus the TUN DNS configuration below) to reach peers over the shared TUN interface.
+- **Let the whole host reach the private network from Docker:** run Latchet with `network_mode: host` and `--tun` (`--user 0`, `/dev/net/tun`, `NET_ADMIN`) to create the TUN device and routes in the host network namespace; host DNS / `/etc/hosts` integration requires the host mounts or DNS settings described below (or installing the CLI directly on the host with `--tun`).
 - **Both:** combine `LATCHET_EXPOSE` with `LATCHET_FORWARD` or `--tun` in the same Latchet container.
 
 Set `LATCHET_JOIN` on first start using the official image
