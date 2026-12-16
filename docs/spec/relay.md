@@ -2,7 +2,10 @@
 
 Relays forward opaque packets between nodes without reading or storing
 application payloads. Pre-authentication exchanges keep zero per-client
-protocol state and never amplify packet sizes.
+protocol state and never amplify packet sizes. Daemon-hosted peer relays reuse
+the UDP subset of this protocol (`0x20`, `0x21`, `0x23..0x2A`) on their
+existing data-plane socket with domain-separated tickets; see
+[Peer relay](peer-relay.md).
 
 ## 1. Transport and identity
 
@@ -174,7 +177,9 @@ Strict JSON `<= 512` bytes requiring `node`, `net`, `exp`, plus optional:
 | `cp` | integer `0..255` constraint profile (valid only with `mh: true`) |
 
 `ticket_sig` covers `relay-ticket/1 || 0x00 || payload_bytes`
-([signing purposes](README.md#ed25519-signing-purposes)).
+([signing purposes](README.md#ed25519-signing-purposes)). Platform relays MUST
+reject `peer-relay-ticket/1` tickets, and peer relays MUST reject
+`relay-ticket/1` tickets ([Peer relay](peer-relay.md) section 4).
 
 ## 7. Sessions and forwarding
 
@@ -188,6 +193,11 @@ default `5`) sets the relay's announced keepalive cadence.
   `src`).
 * Cross-network forwarding (`src.net != dst.net`) is strictly forbidden.
 * Relays MUST NOT inspect, alter, cache, or queue `SEND` payloads.
+* Peer-relay chaining ([Peer relay](peer-relay.md) section 6) carries
+  encapsulated peer-relay messages inside standard platform `SEND` / `RECV`
+  (and `0x2B` / `0x2C` multihop) payloads `<= 1350` bytes; platform relays
+  forward those payloads opaquely without modification. Peer relays never join
+  inter-relay `0x30..0x35` links or accept `0x2B` / `0x2C` / `0x2D`.
 
 ### 7.1 `NAT_PROBE`
 

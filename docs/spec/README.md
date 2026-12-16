@@ -18,6 +18,7 @@ to be interpreted as described in RFC 2119.
 | [PROXY protocol version 2 header](local-services.md) | Forwarded local TCP connections: the PROXY protocol v2 header and TLVs |
 | [Path layer](path.md) | Path layer: UDP demultiplexing, PING/PONG/CALLME, relay encapsulation |
 | [Relay](relay.md) | Relay messages, cookie, authentication, forwarding, TCP fallback |
+| [Peer relay](peer-relay.md) | Daemon-hosted peer relays: eligibility, socket reuse, scoped tickets, chaining, path selection, opt-out, limits, crate boundary |
 | [Protocol version](compat.md) | The one protocol version, ALPN rules, and how a version mismatch is rejected |
 | [Network lock (experimental)](lock.md) | Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations |
 | [Approval log](approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
@@ -39,12 +40,13 @@ literally in the fields that use them.
 | network | One set of nodes, relays and a policy, administered by one server |
 | server | The control plane. Issues join keys, compiles policy and hands out the network map and relay tickets |
 | relay | Forwards opaque packets between nodes that cannot reach each other directly |
+| peer relay | An eligible daemon node that forwards opaque packets for its own network over its existing data-plane UDP socket |
 | node | A process that joined the network through the SDK or the daemon |
 | peer | Another node in the same network, as seen by a node |
 | NodeId | A node's identity: its ed25519 public key |
 | control channel | The mTLS/TCP connection from a node to the server |
 | session | The QUIC connection between two nodes |
-| path | The route a packet takes between two nodes: direct, relayed over UDP, or relayed over TCP/TLS |
+| path | The route a packet takes between two nodes: direct, peer-relayed (direct or chained), relayed over UDP, or relayed over TCP/TLS |
 | stream | A QUIC bidirectional stream carrying one application connection |
 | endpoint | A candidate UDP address where a node can be reached |
 | service | A TCP or UDP port a node has published to the network |
@@ -140,7 +142,8 @@ policy documents unless stated) follows RFC 8259 with these restrictions:
   requires a strict schema. Strict means an unknown member is rejected in the
   object that carries it and in every nested object: request `params` (including
   the objects inside arrays such as `candidates` and `services`), the `data` of
-  `netmap`, `netmap_delta`, `netmap_part` and `map_error` events (including every
+  `netmap`, `netmap_delta`, `netmap_part`, `map_error`, `peer_relays`, and
+  `peer_relay_punch` events (including every
   nested peer, relay, service and endpoint object), the policy document, the
   join key payload and the discovery document. Only response `result` objects
   and the response and event envelopes are lenient;
@@ -224,6 +227,7 @@ layouts below without an added separator.
 | Purpose | Tag or existing prefix | Signed bytes after the tag and separator or existing prefix |
 |---|---|---|
 | Relay ticket | Tag `relay-ticket/1` | Exact JSON payload bytes as transmitted, before base64url encoding where used. See [netmap §1.4](netmap.md#14-relay_ticket) and [relay §6](relay.md#6-ticket). |
+| Peer relay ticket | Tag `peer-relay-ticket/1` | Exact JSON payload bytes as transmitted (`node`, `net`, `relay`, `exp`), before base64url encoding where used. See [peer relay §4](peer-relay.md#4-peer-relay-ticket). |
 | Routing table | `routing-table/1` \|\| `0x00` \|\| exact payload bytes | The multihop routing table a relay loads with `--routing-table`. |
 | Relay link authentication | Tag `relay-link-auth/1` | Cookie (16 bytes), initiator relay public key (32 bytes), responder relay public key (32 bytes), and request nonce (16 bytes). See [relay §2.3](relay.md#23-inter-relay-links). |
 | Relay link confirmation | Tag `relay-link-ok/1` | Request nonce (16 bytes), initiator relay public key (32 bytes), responder relay public key (32 bytes), and family-tagged observed address. See [relay §2.3](relay.md#23-inter-relay-links). |

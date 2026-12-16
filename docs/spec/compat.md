@@ -87,7 +87,13 @@ with its control plane.
 ## 4. Optional content
 
 The wire protocol has no capability negotiation. Every member and method in
-this specification is part of version 2, and every implementation of version 2
-implements all of them. Members marked optional are omitted when they have no
-value (for example `names` when no custom name is visible to the receiver), not
-because the receiver might not understand them.
+this specification is part of version 2. Members marked optional are omitted
+when they have no value (for example `names` when no custom name is visible to
+the receiver), not because the receiver might not understand them.
+
+Additive client-to-server methods and server push events added within version 2
+(such as `set_peer_relay`, `report_paths`, `peer_relay_wake`, `peer_relays`,
+and `peer_relay_punch` in [Peer relay](peer-relay.md) section 5 and section 11)
+degrade without breaking the connection: an older server answers an unknown
+method with `unknown_method` and keeps the connection open, and an older node
+ignores an unknown event name.

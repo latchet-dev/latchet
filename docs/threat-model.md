@@ -116,6 +116,62 @@ relay forwarded byte rate (unlimited by default). A network that exceeds its
 byte cap drops packets; a network beyond its session cap is refused at AUTH
 with `rate_limited`.
 
+### 4.1 A compromised peer relay
+
+An eligible daemon node may act as a peer relay for other nodes in its own
+network ([Peer relay](spec/peer-relay.md)). A peer relay runs the same
+ciphertext-only, zero-pre-auth-state, anti-amplification forwarding core as a
+platform relay, scoped strictly to its own network via `peer-relay-ticket/1`
+tickets.
+
+Compromising a node that hosts peer relaying gives an attacker:
+
+- **Transport metadata for flows that traverse it.** The peer relay sees the
+  32-byte `NodeId` of each client that authenticates on it and the destination
+  `NodeId` of each forwarded `SEND`, the source IP address and UDP port of
+  directly connected clients (or the platform relay ID for chained clients),
+  ciphertext datagram sizes, packet timing, counts, direction, and session
+  duration, plus the ticket fields (`node`, `net`, `relay`, `exp`). It does NOT
+  see platform ticket claims (`aud`, `mh`, `cp`), application plaintext, node
+  names, tags, published ports, or policy rules.
+- **Reduced peer-graph hiding for relayed flows.** Normally a compromised node
+  learns only about peers that share a policy rule or route with it. When a
+  peer relay forwards for two nodes `A` and `B` with which it has no policy
+  relationship, it learns that `A`'s and `B`'s `NodeId`s belong to the same
+  network and are exchanging ciphertext of observed timing and volume. Networks
+  requiring strict metadata isolation between segments can exclude untrusted
+  nodes or turn peer relay off at the administrator level (local
+  `latchet set --relay=off` and admin exclusion switches only narrow).
+- **Denial of service on its own relay path.** Dropping, delaying, reordering,
+  or corrupting ciphertext, emitting spurious `PEER_GONE`, or refusing `AUTH`.
+  Clients detect stalls within 2 seconds, fail over automatically to direct
+  UDP, another peer relay, or a platform relay, and place the host in
+  exponential cooldown (30 s to 600 s).
+- **Misrouting within its session table.** Delivering a packet to the wrong
+  authenticated client or spoofing `RECV.src`. Receiving nodes reject mismatched
+  ciphertext cryptographically via pinned QUIC/TLS 1.3 keys and Ed25519
+  signatures on all path control messages.
+
+What a compromised peer relay **cannot** do:
+
+- **Read, modify, or forge application payload** (end-to-end QUIC/TLS 1.3 with
+  pinned node keys and post-quantum hybrid key exchange where supported).
+- **Bypass access control or reach ports on relayed peers.** Hosting peer
+  relaying adds zero `allow_in`/`allow_out` entries and never inserts the peer
+  relay into clients' `peers[]` list.
+- **Impersonate any peer or platform relay**, or **mint or replay tickets** for
+  another relay or network (`peer-relay-ticket/1` is signed by the server key
+  and bound to `net` and `relay`; `AUTH.node_sig` binds `relay_key`, `cookie`,
+  and `nonce`).
+- **Poison reflexive endpoint discovery.** Clients ignore `observed_addr`
+  reported by a peer relay when publishing `set_endpoints` candidates.
+- **Exhaust its own host or amplify floods** beyond its built-in bounds (64
+  sessions, 10 MiB/s total / 5 MiB/s per-session caps, `< 256 KiB` host tables,
+  non-blocking drop-on-limit, zero pre-auth per-client state, replies no larger
+  than requests).
+- **Subvert the network lock.** Under a locked network, membership and policy
+  still depend solely on offline network-key signatures (section 10).
+
 ## 5. A compromised gateway (public ingress)
 
 A gateway is an ordinary node that also listens on a public port and forwards
@@ -266,7 +322,7 @@ source address in its connection events.
 - Off-network routed targets and TUN exit routes are IPv4-only.
 - Control and relay endpoints support IPv4 and IPv6.
 - An outbound proxy sees destination, timing and traffic volume; pinned TLS excludes proxies that terminate TLS.
-- The control plane sees network metadata, and the relay sees transport metadata; neither sees application payload.
+- The control plane sees network metadata, and platform or peer relays see transport metadata for flows that traverse them; none of them sees application payload. A peer relay can observe `NodeId`s, source addresses, timing, and volume for same-network flows routed through it even when it shares no policy rule with those peers; administrators can exclude nodes or disable peer relay per network ([Peer relay](spec/peer-relay.md)).
 - Network lock is experimental and off by default; see [network lock](#10-when-the-network-lock-is-enabled) before relying on it.
 - Packet sizes and timing are visible on the path.
 - Ticket and identity expiry depend on synchronized clocks.

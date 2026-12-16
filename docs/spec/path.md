@@ -13,7 +13,7 @@ relay-encapsulated datagrams ([Relay](relay.md)).
 | `0x02` | path `PONG` | section 3 |
 | `0x03` | path `CALLME` | section 3 |
 | `0x04`..`0x0F` | reserved path control | drop silently |
-| `0x20`..`0x2F` | relay message | section 6; accept only from a relay address in the current netmap, otherwise drop |
+| `0x20`..`0x2F` | relay message | section 6; relay-to-node types (`0x21`, `0x24`, `0x25`, `0x27`, `0x28`, `0x2A`, `0x2E`) are accepted only from a platform or peer relay address known to the node; node-to-relay types (`0x20`, `0x23`, `0x26`, `0x29`) are dispatched to the peer-relay host handler when active on a daemon node ([Peer relay](peer-relay.md) section 3.1), otherwise dropped silently |
 | anything else | unknown | drop silently |
 
 A QUIC packet that arrives directly is handed to the QUIC engine only when its
@@ -139,8 +139,10 @@ failure drops the datagram silently with no response:
   `SEND` messages for 60 seconds and accepts a `PEER_GONE` only if it echoes one
   of them (each entry matches once), so a forged or late `PEER_GONE` is ignored.
 * Relayed packets from a peer arrive in `RECV` (`0x27 || src[32] || payload`).
-* Relayed QUIC payloads are capped at `1350` bytes so the 49-byte `SEND` header
-  (or 41-byte `MULTIHOP_SEND` header) fits within the relay's `1400`-byte
-  datagram ceiling.
+* Relayed QUIC payloads are capped at `1350` bytes on platform relays so the
+  49-byte `SEND` header (or 41-byte `MULTIHOP_SEND` header) fits within the
+  relay's `1400`-byte datagram ceiling. On peer-relay paths (direct or chained
+  with a platform relay), relayed QUIC payloads are capped at `1280` bytes
+  ([Peer relay](peer-relay.md) section 3.2 and section 6).
 * Relay TCP/TLS fallback frames each relay message with a 2-byte big-endian
   length (`1..1400`) inside TLS ([Relay](relay.md)).

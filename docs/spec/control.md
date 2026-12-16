@@ -84,12 +84,16 @@ Failure:
 ~~~
 
 * Defined events are `netmap` (section 7), `map_error` (section 7.1),
-  `netmap_delta` (section 7.2), and `netmap_part` (section 7.3). Receivers MUST
+  `netmap_delta` (section 7.2), `netmap_part` (section 7.3), `peer_relays`
+  ([Peer relay](peer-relay.md) section 5.4), and `peer_relay_punch`
+  ([Peer relay](peer-relay.md) section 5.5). Receivers MUST
   ignore unknown event names and unknown envelope members. The `data` of
-  `netmap`, `netmap_delta`, `netmap_part` and `map_error` is strict: an unknown
+  `netmap`, `netmap_delta`, `netmap_part`, `map_error`, `peer_relays`, and
+  `peer_relay_punch` is strict: an unknown
   member at any depth makes the event undecodable, so a receiver cannot
   apply it (an unknown member in `netmap_delta` or `netmap_part` is a protocol
-  violation that drops the control connection).
+  violation that drops the control connection; an invalid `peer_relays` or
+  `peer_relay_punch` event is discarded without dropping the connection).
 
 ## 4. Connection lifecycle
 
@@ -362,6 +366,13 @@ whatever the answer.
 
 Errors: `internal`.
 
+### 6.11 Peer relay methods
+
+Three additive protocol version 2 methods support daemon-hosted peer relays:
+`set_peer_relay`, `report_paths`, and `peer_relay_wake`. Their parameter
+schemas, rate limits, and 0.2.x fallback behavior are specified in
+[Peer relay](peer-relay.md) section 5 and section 11.
+
 There are no other control methods. Unknown methods return `unknown_method` and
 keep the connection open; control channels never mutate policy, remove nodes, or
 create public ingress.
@@ -432,7 +443,8 @@ ticket refreshes or non-peer fields change.
 | `count` | integer | `1..64` | Total parts in sequence |
 | `data` | string | unpadded base64url, at most 700000 decoded bytes (933334 chars) | Raw event JSON payload slice |
 
-Parts `0..count-1` MUST arrive consecutively with no intervening event.
+Parts `0..count-1` MUST arrive consecutively with no intervening event
+(including `peer_relays` and `peer_relay_punch`).
 Concatenating decoded `data` yields one serialized `netmap` or `netmap_delta`
 event payload (at most 32 MiB). Out-of-order, interrupted, >32 MiB, or timed-out
 (30 s) sequences are discarded and trigger `netmap_resync`.
