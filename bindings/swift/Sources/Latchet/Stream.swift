@@ -315,6 +315,7 @@ public final class LatchetSocket: @unchecked Sendable {
         lock.unlock()
         guard first else { return }
         stream.close()
-        latchet_stream_free(native.stream)
+        var error: UnsafeMutablePointer<CChar>?
+        checkClose(latchet_stream_close(native.stream, &error), error, "stream")
     }
 }

@@ -181,7 +181,10 @@ public final class Node: @unchecked Sendable {
             // UDP receives and accepts that are already waiting wake up when
             // their handle is released, so release those before the node.
             for item in owned { item.close() }
-            for service in held { latchet_service_free(service) }
+            for service in held {
+                var error: UnsafeMutablePointer<CChar>?
+                checkClose(latchet_service_close(service, &error), error, "service")
+            }
             Node.release(handle)
         }
     }
@@ -469,6 +472,11 @@ public final class Node: @unchecked Sendable {
         return try Status(json: json)
     }
 
+    /// The name the control plane assigned to this node (may carry a numeric suffix if the requested name was taken).
+    public func name() async throws -> String? {
+        try await status().name
+    }
+
     /// The members this node can see.
     public func peers() async throws -> [PeerStatus] {
         try await status().peers
@@ -644,7 +652,8 @@ public final class Listener: @unchecked Sendable, Releasable {
             return !was
         }
         guard first else { return }
-        latchet_listener_free(handle)
+        var error: UnsafeMutablePointer<CChar>?
+        checkClose(latchet_listener_close(handle, &error), error, "listener")
         node?.forget(self)
     }
 }

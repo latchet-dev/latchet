@@ -1761,5 +1761,35 @@ async fn new_inbound_connection_replaces_stale_accepted_connection() {
     echo.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_listener_with_queued_stream_outside_tokio_runtime_does_not_panic() {
+    let pair = start_pair(
+        NodePlan::new("server").allow_in(vec![tcp(9011)]),
+        NodePlan::new("client")
+            .allow_out(vec![tcp(9011)])
+            .peer_services(vec![service(Proto::Tcp, 9011)]),
+    )
+    .await;
+
+    let listener = pair.a.layer.listen_tcp(9011).expect("listen");
+    let client = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 9011))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    // Give the server side a moment to enqueue the accepted stream without calling accept().
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Dropping both the listener (holding the queued stream) and the client
+    // stream on a plain OS thread with no Tokio runtime must never panic.
+    let drop_listener = std::thread::spawn(move || drop(listener));
+    drop_listener
+        .join()
+        .expect("dropping TcpListener with queued stream outside Tokio runtime must not panic");
+    let drop_client = std::thread::spawn(move || drop(client));
+    drop_client
+        .join()
+        .expect("dropping TcpStream outside Tokio runtime must not panic");
+}
+
 #[path = "support/udp_small_bench.rs"]
 mod udp_small_bench;

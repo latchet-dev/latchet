@@ -212,9 +212,9 @@ func Up(ctx context.Context, options Options) (*Node, error) {
 // never carried data returns immediately.
 //
 // The node runs the shutdown itself; Close waits for it for a bounded time and
-// then releases the node. Close always returns nil: use the node's status
-// before closing when the outcome of a transfer matters, or WaitClosed on the
-// connection that carried it.
+// then releases the node. Close returns nil on normal shutdown and reports any
+// internal failure; use the node's status before closing when the outcome of a
+// transfer matters, or WaitClosed on the connection that carried it.
 //
 // It is safe to call more than once and from several goroutines; only the
 // first call does the work and later calls return at once. Connections
@@ -234,8 +234,14 @@ func (n *Node) Close() error {
 	}
 	n.listeners = nil
 	n.listenersMu.Unlock()
+	var firstErr error
+	recordErr := func(err error) {
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
+	}
 	for _, listener := range streams {
-		_ = listener.Close()
+		recordErr(listener.Close())
 	}
 
 	// UDP handles are closed before the node, so a receive that is already
@@ -253,27 +259,30 @@ func (n *Node) Close() error {
 	n.udpSockets = nil
 	n.udpMu.Unlock()
 	for _, listener := range datagrams {
-		_ = listener.Close()
+		recordErr(listener.Close())
 	}
 	for _, socket := range associations {
-		_ = socket.Close()
+		recordErr(socket.Close())
 	}
 
 	n.servicesMu.Lock()
 	for _, service := range n.services {
-		ffiServiceFree(service)
+		if failure := ffiServiceClose(service); failure != nil {
+			recordErr(failure)
+		}
 	}
 	n.services = nil
 	n.servicesMu.Unlock()
 
 	// The node owns its shutdown: this call starts it and waits, and the free
 	// below waits for the same shutdown a little longer before it releases the
-	// handle. Neither wait running out stops the shutdown itself. The handle
-	// field is never written after Up, so a concurrent call cannot observe a
-	// half-cleared node.
-	_ = ffiShutdown(n.handle, int32((5 * time.Second).Milliseconds()))
+	// handle. Neither wait running out stops the shutdown itself, but an
+	// internal error (such as a caught panic) is never swallowed as success.
+	if failure := ffiShutdown(n.handle, int32((5 * time.Second).Milliseconds())); failure != nil && failure.Code == "internal" {
+		recordErr(failure)
+	}
 	ffiNodeFree(n.handle)
-	return nil
+	return firstErr
 }
 
 // Shutdown is Close under the name the other SDKs use.

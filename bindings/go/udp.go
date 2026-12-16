@@ -32,6 +32,7 @@ type UDPListener struct {
 
 	closed    atomic.Bool
 	closeOnce sync.Once
+	closeErr  error
 }
 
 // BindUDP publishes a UDP port to the network.
@@ -141,10 +142,12 @@ func (l *UDPListener) Close() error {
 	}
 	l.closeOnce.Do(func() {
 		l.closed.Store(true)
-		ffiUDPListenerFree(l.handle)
+		if failure := ffiUDPListenerClose(l.handle); failure != nil {
+			l.closeErr = failure
+		}
 		l.node.forgetUDPListener(l)
 	})
-	return nil
+	return l.closeErr
 }
 
 func (l *UDPListener) callTimeout() (int32, bool) {
@@ -199,6 +202,7 @@ type UDPSocket struct {
 
 	closed    atomic.Bool
 	closeOnce sync.Once
+	closeErr  error
 }
 
 // DialUDP opens a UDP association to a port another member published.
@@ -323,10 +327,12 @@ func (s *UDPSocket) Close() error {
 	}
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
-		ffiUDPSocketFree(s.handle)
+		if failure := ffiUDPSocketClose(s.handle); failure != nil {
+			s.closeErr = failure
+		}
 		s.node.forgetUDPSocket(s)
 	})
-	return nil
+	return s.closeErr
 }
 
 func (s *UDPSocket) callTimeout() (int32, bool) {

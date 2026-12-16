@@ -1522,6 +1522,9 @@ struct Inner {
     /// layer's own tasks run on. Keeping it here keeps the thread alive for
     /// the layer's lifetime.
     plane: Option<Arc<crate::dataplane::DataPlane>>,
+    /// The Tokio runtime handle captured when the layer started, so drop paths
+    /// and synchronous callers never depend on an ambient thread-local runtime.
+    runtime: tokio::runtime::Handle,
 }
 
 /// What a graceful shutdown delivered before its deadline.
@@ -1712,6 +1715,7 @@ impl SessionLayer {
         let layer = Arc::new(Self {
             inner: Arc::new(Inner {
                 plane: plane.clone(),
+                runtime: runtime.clone(),
                 self_key,
                 transport: transport.clone(),
                 netmap,
@@ -2269,13 +2273,13 @@ impl Inner {
                 .into_iter()
                 .filter(|stream| Arc::ptr_eq(&stream.connection, &entry.state))
                 .collect();
-            tokio::spawn(async move {
+            drop(self.spawn_on_plane(async move {
                 tokio::time::sleep(DEPARTED_PEER_GRACE).await;
                 for stream in streams {
                     stream.revoke(StreamFailure::Unreachable);
                 }
                 conn.close(CLOSE_PEER_UNKNOWN, b"");
-            });
+            }));
         }
 
         // Drop cached connections to peers that paused so later dials fail
@@ -2578,7 +2582,8 @@ impl Inner {
         self.spawn_on_plane(async move { inner.connection_task(conn, state).await })
     }
 
-    /// Runs a session task on the layer's data plane when there is one.
+    /// Runs a session task on the layer's data plane when there is one,
+    /// falling back to the runtime handle captured at layer start.
     fn spawn_on_plane<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: std::future::Future + Send + 'static,
@@ -2586,7 +2591,7 @@ impl Inner {
     {
         match self.plane.as_ref() {
             Some(plane) => plane.spawn_task(future),
-            None => tokio::spawn(future),
+            None => self.runtime.spawn(future),
         }
     }
 
@@ -2594,9 +2599,10 @@ impl Inner {
     /// that start the stream pumps and the UDP lifetimes.
     fn spawner(self: &Arc<Self>) -> Spawn {
         let plane = self.plane.clone();
+        let runtime = self.runtime.clone();
         Arc::new(move |future: Spawned| match plane.as_ref() {
             Some(plane) => plane.spawn_task(future),
-            None => tokio::spawn(future),
+            None => runtime.spawn(future),
         })
     }
 
@@ -4769,7 +4775,7 @@ impl fmt::Debug for UdpAssociation {
 // ---------------------------------------------------------------- internals
 
 /// The spawner the layer's tasks use: the data plane when there is one, the
-/// ambient runtime otherwise.
+/// layer's captured Tokio runtime otherwise.
 type Spawn = Arc<dyn Fn(Spawned) -> JoinHandle<()> + Send + Sync>;
 
 /// A session task ready to hand to a spawner.

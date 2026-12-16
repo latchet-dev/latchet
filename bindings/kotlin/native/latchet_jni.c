@@ -179,9 +179,12 @@ JNIEXPORT jlong JNICALL Java_dev_latchet_Native_listen(JNIEnv *env, jclass cls, 
 }
 
 JNIEXPORT void JNICALL Java_dev_latchet_Native_listenerFree(JNIEnv *env, jclass cls, jlong listener) {
-    (void)env;
     (void)cls;
-    latchet_listener_free((latchet_listener)listener);
+    char *error = NULL;
+    int32_t status = latchet_listener_close((latchet_listener)listener, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
 }
 
 /* NativeStream(long stream, int fd, byte[] peerJson) */
@@ -335,9 +338,12 @@ JNIEXPORT jobject JNICALL Java_dev_latchet_Native_proxy(JNIEnv *env, jclass cls,
 }
 
 JNIEXPORT void JNICALL Java_dev_latchet_Native_serviceFree(JNIEnv *env, jclass cls, jlong service) {
-    (void)env;
     (void)cls;
-    latchet_service_free((latchet_service)service);
+    char *error = NULL;
+    int32_t status = latchet_service_close((latchet_service)service, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
 }
 
 JNIEXPORT jlong JNICALL Java_dev_latchet_Native_bindUdp(JNIEnv *env, jclass cls, jlong node, jint port,
@@ -354,9 +360,12 @@ JNIEXPORT jlong JNICALL Java_dev_latchet_Native_bindUdp(JNIEnv *env, jclass cls,
 }
 
 JNIEXPORT void JNICALL Java_dev_latchet_Native_udpListenerFree(JNIEnv *env, jclass cls, jlong listener) {
-    (void)env;
     (void)cls;
-    latchet_udp_listener_free((latchet_udp_listener)listener);
+    char *error = NULL;
+    int32_t status = latchet_udp_listener_close((latchet_udp_listener)listener, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
 }
 
 /* NativeDatagram(byte[] data, byte[] peerJson) */
@@ -435,9 +444,12 @@ JNIEXPORT jlong JNICALL Java_dev_latchet_Native_dialUdp(JNIEnv *env, jclass cls,
 }
 
 JNIEXPORT void JNICALL Java_dev_latchet_Native_udpSocketFree(JNIEnv *env, jclass cls, jlong socket) {
-    (void)env;
     (void)cls;
-    latchet_udp_socket_free((latchet_udp_socket)socket);
+    char *error = NULL;
+    int32_t status = latchet_udp_socket_close((latchet_udp_socket)socket, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
 }
 
 JNIEXPORT void JNICALL Java_dev_latchet_Native_udpSend(JNIEnv *env, jclass cls, jlong socket, jbyteArray data) {
@@ -582,9 +594,12 @@ JNIEXPORT void JNICALL Java_dev_latchet_Native_streamWaitClosed(JNIEnv *env, jcl
 }
 
 JNIEXPORT void JNICALL Java_dev_latchet_Native_streamFree(JNIEnv *env, jclass cls, jlong stream) {
-    (void)env;
     (void)cls;
-    latchet_stream_free((latchet_stream)stream);
+    char *error = NULL;
+    int32_t status = latchet_stream_close((latchet_stream)stream, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
 }
 
 /* shutdown(2) on a stream descriptor: how is 0 read, 1 write, 2 both. */

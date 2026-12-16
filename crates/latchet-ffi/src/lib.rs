@@ -454,7 +454,12 @@ fn call(out_error: *mut *mut c_char, body: impl FnOnce() -> Result<(), FfiError>
 
 #[inline(never)]
 fn release_dyn(body: &mut dyn FnMut()) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err() {
+        // A void C release function cannot return an error or unwind across
+        // the ABI; write a diagnostic so a defect inside a free function is
+        // never silent.
+        eprintln!("latchet-ffi: caught a panic inside a release function");
+    }
 }
 
 /// Runs a release function, which has no way to report a failure, without
@@ -848,25 +853,49 @@ pub unsafe extern "C" fn latchet_listen(
     })
 }
 
+fn close_listener_handle(listener: LatchetListener) {
+    if let Some(state) = registry().take_listener(listener.raw()) {
+        state
+            .task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .abort();
+    }
+}
+
+/// Stops publishing a port and releases the listener handle, reporting any
+/// internal failure through `out_error`.
+///
+/// A connection already handed out stays open until its descriptor is closed.
+/// Closing an invalid or already-closed handle succeeds without error.
+///
+/// # Safety
+///
+/// The handle must be a value returned by `latchet_listen` or zero, and
+/// `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_listener_close(
+    listener: LatchetListener,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        close_listener_handle(listener);
+        Ok(())
+    })
+}
+
 /// Stops publishing a port and releases the listener handle.
 ///
 /// A connection already handed out stays open until its descriptor is closed.
-/// Releasing an invalid handle does nothing.
+/// Releasing an invalid handle does nothing. Prefer `latchet_listener_close`
+/// when the caller can handle an error.
 ///
 /// # Safety
 ///
 /// The handle must be a value returned by `latchet_listen` or zero.
 #[no_mangle]
 pub unsafe extern "C" fn latchet_listener_free(listener: LatchetListener) {
-    release(|| {
-        if let Some(state) = registry().take_listener(listener.raw()) {
-            state
-                .task
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .abort();
-        }
-    });
+    release(|| close_listener_handle(listener));
 }
 
 /// Waits for the next connection on a published port and hands it to the
@@ -1191,6 +1220,37 @@ pub unsafe extern "C" fn latchet_proxy(
     })
 }
 
+fn close_service_handle(service: LatchetService) {
+    // The entry leaves the table before it is dropped, so the registry lock is
+    // not held while the service stops. Dropping the SDK handle is what stops
+    // the service.
+    let taken = registry().take_service(service.raw());
+    drop(taken);
+}
+
+/// Releases a local service handle, reporting any internal failure through
+/// `out_error`.
+///
+/// Exposing and forwarding stop taking new connections; the proxy stops
+/// listening. Closing an invalid or already-closed handle succeeds without
+/// error.
+///
+/// # Safety
+///
+/// The handle must be a value returned by `latchet_expose`, `latchet_forward` or
+/// `latchet_proxy`, or zero, and `out_error` must be null or writable for one
+/// string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_service_close(
+    service: LatchetService,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        close_service_handle(service);
+        Ok(())
+    })
+}
+
 /// Releases a local service handle.
 ///
 /// Exposing and forwarding stop taking new connections; the proxy stops
@@ -1202,13 +1262,7 @@ pub unsafe extern "C" fn latchet_proxy(
 /// `latchet_proxy`, or zero.
 #[no_mangle]
 pub unsafe extern "C" fn latchet_service_free(service: LatchetService) {
-    release(|| {
-        // The entry leaves the table before it is dropped, so the registry
-        // lock is not held while the service stops. Dropping the SDK handle is
-        // what stops the service.
-        let taken = registry().take_service(service.raw());
-        drop(taken);
-    });
+    release(|| close_service_handle(service));
 }
 
 /// Publishes a UDP port to the network.
@@ -1250,6 +1304,36 @@ pub unsafe extern "C" fn latchet_bind_udp(
     })
 }
 
+fn close_udp_listener_handle(listener: LatchetUdpListener) {
+    let taken = registry().take_udp_listener(listener.raw());
+    if let Some(listener) = taken {
+        // The close is what wakes a pending receive; the port is unpublished
+        // when the last reference to the listener goes.
+        listener.close();
+    }
+}
+
+/// Stops publishing a UDP port and releases its handle, reporting any internal
+/// failure through `out_error`.
+///
+/// A receive that is already waiting wakes up and reports the `cancelled`
+/// error. Closing an invalid or already-closed handle succeeds without error.
+///
+/// # Safety
+///
+/// The handle must be a value returned by `latchet_bind_udp` or zero, and
+/// `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_udp_listener_close(
+    listener: LatchetUdpListener,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        close_udp_listener_handle(listener);
+        Ok(())
+    })
+}
+
 /// Stops publishing a UDP port and releases its handle.
 ///
 /// A receive that is already waiting wakes up and reports the `cancelled`
@@ -1260,14 +1344,7 @@ pub unsafe extern "C" fn latchet_bind_udp(
 /// The handle must be a value returned by `latchet_bind_udp` or zero.
 #[no_mangle]
 pub unsafe extern "C" fn latchet_udp_listener_free(listener: LatchetUdpListener) {
-    release(|| {
-        let taken = registry().take_udp_listener(listener.raw());
-        if let Some(listener) = taken {
-            // The close is what wakes a pending receive; the port is
-            // unpublished when the last reference to the listener goes.
-            listener.close();
-        }
-    });
+    release(|| close_udp_listener_handle(listener));
 }
 
 /// Waits for the next datagram on a published UDP port.
@@ -1397,6 +1474,36 @@ pub unsafe extern "C" fn latchet_dial_udp(
     })
 }
 
+fn close_udp_socket_handle(socket: LatchetUdpSocket) {
+    let taken = registry().take_udp_socket(socket.raw());
+    if let Some(socket) = taken {
+        // Ending the association is what wakes a pending receive.
+        socket.close();
+    }
+}
+
+/// Releases a UDP association, reporting any internal failure through
+/// `out_error`.
+///
+/// A receive that is already waiting wakes up and reports the end of the
+/// association. Closing an invalid or already-closed handle succeeds without
+/// error.
+///
+/// # Safety
+///
+/// The handle must be a value returned by `latchet_dial_udp` or zero, and
+/// `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_udp_socket_close(
+    socket: LatchetUdpSocket,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        close_udp_socket_handle(socket);
+        Ok(())
+    })
+}
+
 /// Releases a UDP association.
 ///
 /// A receive that is already waiting wakes up and reports the end of the
@@ -1407,13 +1514,7 @@ pub unsafe extern "C" fn latchet_dial_udp(
 /// The handle must be a value returned by `latchet_dial_udp` or zero.
 #[no_mangle]
 pub unsafe extern "C" fn latchet_udp_socket_free(socket: LatchetUdpSocket) {
-    release(|| {
-        let taken = registry().take_udp_socket(socket.raw());
-        if let Some(socket) = taken {
-            // Ending the association is what wakes a pending receive.
-            socket.close();
-        }
-    });
+    release(|| close_udp_socket_handle(socket));
 }
 
 /// Sends one datagram over a UDP association.
@@ -1706,6 +1807,33 @@ pub unsafe extern "C" fn latchet_stream_wait_closed(
     })
 }
 
+fn close_stream_handle(stream: LatchetStream) {
+    let taken = registry().take_stream(stream.raw());
+    drop(taken);
+}
+
+/// Releases a stream handle, reporting any internal failure through
+/// `out_error`.
+///
+/// This releases the handle only; the descriptor stays open until the caller
+/// closes it. Closing an invalid or already-closed handle succeeds without
+/// error.
+///
+/// # Safety
+///
+/// The handle must be a value this library returned or zero, and `out_error`
+/// must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_stream_close(
+    stream: LatchetStream,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        close_stream_handle(stream);
+        Ok(())
+    })
+}
+
 /// Releases a stream handle.
 ///
 /// This releases the handle only. The descriptor is the caller's and stays
@@ -1717,10 +1845,7 @@ pub unsafe extern "C" fn latchet_stream_wait_closed(
 /// The handle must be a value this library returned or zero.
 #[no_mangle]
 pub unsafe extern "C" fn latchet_stream_free(stream: LatchetStream) {
-    release(|| {
-        let taken = registry().take_stream(stream.raw());
-        drop(taken);
-    });
+    release(|| close_stream_handle(stream));
 }
 
 /// Stops a node but keeps its handle valid until it is released.
@@ -1950,5 +2075,46 @@ mod tests {
     #[test]
     fn a_panic_inside_a_release_does_not_unwind() {
         release(|| panic!("a defect inside a release function"));
+    }
+
+    /// A panic inside a fallible FFI operation (such as close) is never
+    /// swallowed as success: it returns STATUS_ERROR with code "internal".
+    #[test]
+    fn a_panic_inside_call_returns_internal_error_instead_of_ok() {
+        let mut error: *mut c_char = std::ptr::null_mut();
+        let status = call(&mut error, || panic!("simulated panic in close"));
+        assert_eq!(status, crate::error::STATUS_ERROR);
+        assert!(!error.is_null(), "a caught panic must populate out_error");
+        // SAFETY: error was allocated by call() above.
+        let text = unsafe { std::ffi::CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(text.contains("\"code\":\"internal\""), "{text}");
+        // SAFETY: released once.
+        unsafe { latchet_string_free(error) };
+
+        // Fallible close functions accept zero/invalid handles idempotently.
+        unsafe {
+            assert_eq!(
+                latchet_listener_close(LatchetListener::from_raw(0), std::ptr::null_mut()),
+                STATUS_OK
+            );
+            assert_eq!(
+                latchet_service_close(LatchetService::from_raw(0), std::ptr::null_mut()),
+                STATUS_OK
+            );
+            assert_eq!(
+                latchet_udp_listener_close(LatchetUdpListener::from_raw(0), std::ptr::null_mut()),
+                STATUS_OK
+            );
+            assert_eq!(
+                latchet_udp_socket_close(LatchetUdpSocket::from_raw(0), std::ptr::null_mut()),
+                STATUS_OK
+            );
+            assert_eq!(
+                latchet_stream_close(LatchetStream::from_raw(0), std::ptr::null_mut()),
+                STATUS_OK
+            );
+        }
     }
 }

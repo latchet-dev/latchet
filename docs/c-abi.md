@@ -11,7 +11,8 @@ defines optional packet-mode symbols.
 
 **Handles.** A node, listener, stream, service, UDP listener, and UDP
 association are each a 64-bit handle. Zero is never valid, and freed handles
-are never reused. Release each handle with its matching `_free` function.
+are never reused. Release each handle with its matching `_close` (reporting
+internal failures through `out_error`) or `_free` function.
 
 **Options.** Zero `latchet_options`, set `size` to `sizeof(latchet_options)`,
 and fill in the needed fields. Trailing bytes beyond what the loaded library
@@ -92,21 +93,26 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_shutdown`
 - `latchet_node_free`
 - `latchet_listen`
+- `latchet_listener_close`
 - `latchet_listener_free`
 - `latchet_accept`
 - `latchet_dial`
 - `latchet_dial_via`
 - `latchet_stream_wait_closed`
+- `latchet_stream_close`
 - `latchet_stream_free`
 - `latchet_expose`
 - `latchet_forward`
 - `latchet_proxy`
+- `latchet_service_close`
 - `latchet_service_free`
 - `latchet_bind_udp`
+- `latchet_udp_listener_close`
 - `latchet_udp_listener_free`
 - `latchet_udp_recv_from`
 - `latchet_udp_send_to`
 - `latchet_dial_udp`
+- `latchet_udp_socket_close`
 - `latchet_udp_socket_free`
 - `latchet_udp_send`
 - `latchet_udp_recv`
