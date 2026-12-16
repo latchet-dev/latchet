@@ -6,7 +6,7 @@ accepts these global flags:
 | Flag | Meaning |
 |---|---|
 | `--json` | Print one JSON object instead of human text. Every value below is the JSON form. |
-| `--state-dir <dir>` | State directory for the daemon socket and node identity (also read from `LATCHET_STATE_DIR`). `latchet up` defaults to the platform user state directory. Client commands check user directories first and fall back to the system service directory (`/var/lib/latchet` on Linux/macOS, `%ProgramFiles%\Latchet\state` on Windows) when omitted. |
+| `--state-dir <dir>` | State directory for the daemon socket and node identity (also read from `LATCHET_STATE_DIR`). `latchet up` defaults to the platform user state directory, and refuses to start a second daemon when a system (`/var/lib/latchet` on Linux/macOS, `%ProgramFiles%\Latchet\state` on Windows) or per-user (`~/.latchet`, `%LOCALAPPDATA%\Latchet\state`) installation is already present unless `--state-dir` is explicit. Client commands check user directories first and fall back to the system service directory when omitted. |
 | `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. |
 
 Errors, also with `--json`, are one object printed on standard output, with
@@ -75,6 +75,14 @@ and run `latchet up`:
 ```sh
 latchet up --name api --state-dir /tmp/state-api
 ```
+
+`latchet up` runs the daemon in the foreground. Once connected, it prints the
+network it joined; if no join key is present yet (such as while waiting on
+`--join-file`), it prints next steps (`latchet login` or `latchet up --join-file`).
+When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
+installation already exists on the machine, `latchet up` exits non-zero and
+points to that service instead of starting a second daemon; pass `--state-dir`
+explicitly if you want another daemon.
 
 From another terminal, use the same state directory to inspect or stop the node:
 

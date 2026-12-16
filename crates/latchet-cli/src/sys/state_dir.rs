@@ -1,9 +1,10 @@
 //! Where a daemon keeps its state when the command line names no directory.
 //!
 //! `latchet up` uses the platform user state directory unless `--state-dir` or
-//! `LATCHET_STATE_DIR` is set. Client commands check the user state directories
-//! first and fall back to the system-wide service directory so an installed
-//! service works without repeating `--state-dir`.
+//! `LATCHET_STATE_DIR` is set, and refuses to start a second daemon when a
+//! system or per-user installation already exists. Client commands check the
+//! user state directories first and fall back to the system-wide service
+//! directory so an installed service works without repeating `--state-dir`.
 
 use std::path::{Path, PathBuf};
 
@@ -91,6 +92,232 @@ pub fn system_stopped_hint() -> &'static str {
     {
         "Check the Latchet task in Task Scheduler, then start it."
     }
+}
+
+/// Command that starts an installed system service on this platform.
+pub fn system_start_command() -> &'static str {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "systemctl start latchet"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist"
+    }
+    #[cfg(windows)]
+    {
+        "Start-ScheduledTask -TaskName Latchet"
+    }
+}
+
+/// Command that inspects the system service when the caller lacks permission
+/// to reach its socket directly.
+pub fn system_status_command() -> &'static str {
+    #[cfg(unix)]
+    {
+        "sudo latchet status"
+    }
+    #[cfg(windows)]
+    {
+        "latchet status (from an administrator PowerShell)"
+    }
+}
+
+/// Command that starts an installed per-user daemon on this platform.
+pub fn user_start_command(service_installed: bool, state_dir: &Path) -> String {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if service_installed {
+            return String::from("systemctl --user start latchet");
+        }
+        format!("latchet up --state-dir {}", state_dir.display())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if service_installed {
+            return String::from(
+                "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.latchet.agent.plist",
+            );
+        }
+        format!("latchet up --state-dir {}", state_dir.display())
+    }
+    #[cfg(windows)]
+    {
+        let _ = service_installed;
+        format!("latchet up --state-dir \"{}\"", state_dir.display())
+    }
+}
+
+/// Which installer-managed daemon was found on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstalledScope {
+    /// System-wide service (`/var/lib/latchet` on Unix, `%ProgramFiles%\Latchet\state` on Windows).
+    System,
+    /// Per-user installation (`~/.latchet` on Unix, `%LOCALAPPDATA%\Latchet\state` on Windows).
+    User,
+}
+
+/// Whether an installed daemon is answering on its local control endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstalledState {
+    /// A live daemon answered on the control endpoint.
+    Running,
+    /// A socket or state directory exists, but this user cannot inspect it.
+    PermissionDenied,
+    /// An installation exists (service unit, socket, or registration), but no daemon answered.
+    Stopped,
+}
+
+/// An existing system or per-user installation detected on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledDaemon {
+    /// Whether this is the system service or the per-user installation.
+    pub scope: InstalledScope,
+    /// State directory owned by that installation.
+    pub state_dir: PathBuf,
+    /// Live state of the installed daemon.
+    pub state: InstalledState,
+    /// Whether `state.json` exists in `state_dir`. `None` when permission prevented checking.
+    pub registered: Option<bool>,
+    /// Whether a platform service unit or scheduled task is present.
+    pub service_installed: bool,
+}
+
+/// Whether `dir` holds a node registration (`state.json`).
+///
+/// Returns `None` when the caller lacks permission to inspect `dir`.
+pub fn registration_state(dir: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(dir.join(latchet_proto::naming::STATE_FILE)) {
+        Ok(_) => Some(true),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
+        Err(_) => Some(false),
+    }
+}
+
+fn system_service_installed() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        [
+            "/etc/systemd/system/latchet.service",
+            "/usr/lib/systemd/system/latchet.service",
+            "/lib/systemd/system/latchet.service",
+        ]
+        .iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::symlink_metadata("/Library/LaunchDaemons/com.latchet.daemon.plist").is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let task_file = super::tun::system_directory().join("Tasks").join("Latchet");
+        if std::fs::symlink_metadata(task_file).is_ok() {
+            return true;
+        }
+        super::tool::run_command_timeout(
+            "schtasks",
+            &["/Query", "/TN", "\\Latchet"],
+            std::time::Duration::from_secs(2),
+        )
+        .is_ok_and(|result| result.success)
+    }
+}
+
+fn user_service_installed() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut paths = Vec::new();
+        if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+            paths.push(PathBuf::from(config).join("systemd/user/latchet.service"));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            paths.push(PathBuf::from(home).join(".config/systemd/user/latchet.service"));
+        }
+        paths
+            .iter()
+            .any(|path| std::fs::symlink_metadata(path).is_ok())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(home) = std::env::var_os("HOME") else {
+            return false;
+        };
+        std::fs::symlink_metadata(
+            PathBuf::from(home).join("Library/LaunchAgents/com.latchet.agent.plist"),
+        )
+        .is_ok()
+    }
+    #[cfg(windows)]
+    {
+        false
+    }
+}
+
+/// Detects an existing system or per-user installation so `latchet up` without
+/// `--state-dir` does not silently launch a second daemon beside it.
+pub fn detect_installed_daemon() -> Option<InstalledDaemon> {
+    detect_installed_daemon_with(
+        system_state_dir(),
+        system_service_installed(),
+        user_installer_state_dir(),
+        user_service_installed(),
+        socket::probe,
+        has_daemon_socket,
+        registration_state,
+    )
+}
+
+fn detect_installed_daemon_with(
+    system_dir: Option<PathBuf>,
+    system_service: bool,
+    user_installer_dir: Option<PathBuf>,
+    user_service: bool,
+    probe: impl Fn(&Path) -> DaemonProbe,
+    has_socket: impl Fn(&Path) -> bool,
+    registration: impl Fn(&Path) -> Option<bool>,
+) -> Option<InstalledDaemon> {
+    let mut found = Vec::with_capacity(2);
+    for (scope, maybe_dir, service_installed) in [
+        (InstalledScope::System, system_dir, system_service),
+        (InstalledScope::User, user_installer_dir, user_service),
+    ] {
+        let Some(dir) = maybe_dir else {
+            continue;
+        };
+        let probed = probe(&dir);
+        let socket_present = has_socket(&dir);
+        let registered = registration(&dir);
+        let installed = probed != DaemonProbe::NotRunning
+            || socket_present
+            || registered == Some(true)
+            || service_installed;
+        if !installed {
+            continue;
+        }
+        let state = match probed {
+            DaemonProbe::Running => InstalledState::Running,
+            DaemonProbe::PermissionDenied => InstalledState::PermissionDenied,
+            DaemonProbe::NotRunning => InstalledState::Stopped,
+        };
+        found.push(InstalledDaemon {
+            scope,
+            state_dir: dir,
+            state,
+            registered,
+            service_installed,
+        });
+    }
+    found
+        .iter()
+        .find(|entry| entry.state == InstalledState::Running)
+        .or_else(|| {
+            found
+                .iter()
+                .find(|entry| entry.state == InstalledState::PermissionDenied)
+        })
+        .or_else(|| found.first())
+        .cloned()
 }
 
 /// Filename checked by [`has_daemon_socket`] inside a state directory.
@@ -344,5 +571,158 @@ mod tests {
             |_| false,
         );
         assert_eq!(resolved, Some(user));
+    }
+
+    #[test]
+    fn detect_installed_daemon_reports_running_system_service() {
+        let system = PathBuf::from("/var/lib/latchet");
+        let found = detect_installed_daemon_with(
+            Some(system.clone()),
+            true,
+            Some(PathBuf::from("/root/.latchet")),
+            false,
+            |dir| {
+                if dir == system {
+                    DaemonProbe::Running
+                } else {
+                    DaemonProbe::NotRunning
+                }
+            },
+            |dir| dir == system,
+            |dir| Some(dir == system),
+        );
+        assert_eq!(
+            found,
+            Some(InstalledDaemon {
+                scope: InstalledScope::System,
+                state_dir: system,
+                state: InstalledState::Running,
+                registered: Some(true),
+                service_installed: true,
+            })
+        );
+    }
+
+    #[test]
+    fn detect_installed_daemon_reports_stopped_system_install_from_unit_socket_or_state() {
+        let system = PathBuf::from("/var/lib/latchet");
+        let from_unit = detect_installed_daemon_with(
+            Some(system.clone()),
+            true,
+            None,
+            false,
+            |_| DaemonProbe::NotRunning,
+            |_| false,
+            |_| Some(false),
+        );
+        assert_eq!(
+            from_unit,
+            Some(InstalledDaemon {
+                scope: InstalledScope::System,
+                state_dir: system.clone(),
+                state: InstalledState::Stopped,
+                registered: Some(false),
+                service_installed: true,
+            })
+        );
+
+        let from_socket = detect_installed_daemon_with(
+            Some(system.clone()),
+            false,
+            None,
+            false,
+            |_| DaemonProbe::NotRunning,
+            |dir| dir == system,
+            |_| Some(false),
+        );
+        assert_eq!(
+            from_socket.map(|d| (d.scope, d.state, d.registered)),
+            Some((InstalledScope::System, InstalledState::Stopped, Some(false)))
+        );
+
+        let from_registration = detect_installed_daemon_with(
+            Some(system.clone()),
+            false,
+            None,
+            false,
+            |_| DaemonProbe::NotRunning,
+            |_| false,
+            |dir| Some(dir == system),
+        );
+        assert_eq!(
+            from_registration.map(|d| (d.scope, d.state, d.registered)),
+            Some((InstalledScope::System, InstalledState::Stopped, Some(true)))
+        );
+    }
+
+    #[test]
+    fn detect_installed_daemon_handles_permission_denied_and_user_install() {
+        let system = PathBuf::from("/var/lib/latchet");
+        let user = PathBuf::from("/home/u/.latchet");
+
+        let denied = detect_installed_daemon_with(
+            Some(system.clone()),
+            true,
+            Some(user.clone()),
+            false,
+            |dir| {
+                if dir == system {
+                    DaemonProbe::PermissionDenied
+                } else {
+                    DaemonProbe::NotRunning
+                }
+            },
+            |dir| dir == system,
+            |dir| if dir == system { None } else { Some(false) },
+        );
+        assert_eq!(
+            denied,
+            Some(InstalledDaemon {
+                scope: InstalledScope::System,
+                state_dir: system.clone(),
+                state: InstalledState::PermissionDenied,
+                registered: None,
+                service_installed: true,
+            })
+        );
+
+        // Running user install takes precedence over a stopped system install.
+        let user_running = detect_installed_daemon_with(
+            Some(system.clone()),
+            true,
+            Some(user.clone()),
+            true,
+            |dir| {
+                if dir == user {
+                    DaemonProbe::Running
+                } else {
+                    DaemonProbe::NotRunning
+                }
+            },
+            |dir| dir == user,
+            |dir| Some(dir == user),
+        );
+        assert_eq!(
+            user_running,
+            Some(InstalledDaemon {
+                scope: InstalledScope::User,
+                state_dir: user.clone(),
+                state: InstalledState::Running,
+                registered: Some(true),
+                service_installed: true,
+            })
+        );
+
+        // Clean host returns None.
+        let clean = detect_installed_daemon_with(
+            Some(system),
+            false,
+            Some(user),
+            false,
+            |_| DaemonProbe::NotRunning,
+            |_| false,
+            |_| Some(false),
+        );
+        assert_eq!(clean, None);
     }
 }

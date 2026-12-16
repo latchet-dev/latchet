@@ -377,7 +377,9 @@ async fn run_session(
             let Some(path) = options.join_file.as_deref() else {
                 unreachable!("missing immediate token implies join_file is configured");
             };
-            match wait_for_join_file(path, shutdown_rx.clone()).await {
+            match wait_for_join_file(path, options.state_secret.is_some(), shutdown_rx.clone())
+                .await
+            {
                 JoinResolution::Token(token) => {
                     let _ = phase_tx.send(HandlerPhase::Starting(waiting.clone()));
                     token
@@ -663,13 +665,13 @@ async fn stop_before_ready(
     let _ = serve.await;
 }
 
-/// Points a first start with no key at `latchet login`.
+/// Points a first start with no key at `latchet login` or a join key.
 fn missing_key_hint(error: ErrorObject, had_key: bool) -> ErrorObject {
     if had_key || error.code != ErrorCode::JoinSecretRequired {
         return error;
     }
     error.with_hint(
-        "Run latchet login to sign in with your account, or pass a join key with --join or LATCHET_JOIN.",
+        "Run latchet login to sign in with your account, or pass a join key with LATCHET_JOIN, --join, or latchet up --join-file <path>.",
     )
 }
 
@@ -704,7 +706,27 @@ fn read_immediate_join_token(
     None
 }
 
-async fn wait_for_join_file(path: &Path, mut shutdown_rx: watch::Receiver<bool>) -> JoinResolution {
+fn waiting_for_join_lines(path: &Path, state_secret: bool) -> Vec<String> {
+    if state_secret {
+        return vec![
+            String::from(
+                "latchet: no join key yet. Create the Secret: printf '%s' \"$LATCHET_JOIN\" | kubectl -n latchet create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin",
+            ),
+            String::from("latchet: this pod picks the key up by itself within a minute or two."),
+        ];
+    }
+    vec![format!(
+        "latchet: no join key yet (waiting for {}). Next: run latchet login, or write a join key to that file (latchet up --join-file {}).",
+        path.display(),
+        path.display(),
+    )]
+}
+
+async fn wait_for_join_file(
+    path: &Path,
+    state_secret: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinResolution {
     let mut last_logged: Option<Instant> = None;
     loop {
         if let Ok(raw) = std::fs::read_to_string(path) {
@@ -717,10 +739,9 @@ async fn wait_for_join_file(path: &Path, mut shutdown_rx: watch::Receiver<bool>)
             .map(|when| when.elapsed() >= JOIN_FILE_LOG_INTERVAL)
             .unwrap_or(true);
         if should_log {
-            eprintln!(
-                "latchet: no join key yet. Create the Secret: printf '%s' \"$LATCHET_JOIN\" | kubectl -n latchet create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin"
-            );
-            eprintln!("latchet: this pod picks the key up by itself within a minute or two.");
+            for line in waiting_for_join_lines(path, state_secret) {
+                eprintln!("{line}");
+            }
             last_logged = Some(Instant::now());
         }
         tokio::select! {
@@ -1133,6 +1154,30 @@ fn bind_error(error: &std::io::Error) -> ErrorObject {
     }
 }
 
+fn started_lines(status: &StatusView, state_dir: &Path) -> Vec<String> {
+    let running = match &status.name {
+        Some(name) => format!(
+            "{} is running as {name} on {}; state in {}",
+            latchet_proto::naming::PRODUCT_NAME,
+            status.socket,
+            state_dir.display()
+        ),
+        None => format!(
+            "{} is running on {}; state in {}",
+            latchet_proto::naming::PRODUCT_NAME,
+            status.socket,
+            state_dir.display()
+        ),
+    };
+    let detail = match &status.network {
+        Some(network) => format!("Connected to network {} ({}).", network.suffix, network.id),
+        None => String::from(
+            "Not joined to any network yet. Next: run latchet login, or pass a join key with latchet up --join-file <path>.",
+        ),
+    };
+    vec![running, detail]
+}
+
 fn print_started(state: &DaemonState, json_output: bool) {
     let status = state.status();
     if json_output {
@@ -1142,19 +1187,8 @@ fn print_started(state: &DaemonState, json_output: bool) {
         }
         return;
     }
-    match &status.name {
-        Some(name) => println!(
-            "{} is running as {name} on {}; state in {}",
-            latchet_proto::naming::PRODUCT_NAME,
-            status.socket,
-            state.inner.state_dir.display()
-        ),
-        _ => println!(
-            "{} is running on {}; state in {}",
-            latchet_proto::naming::PRODUCT_NAME,
-            status.socket,
-            state.inner.state_dir.display()
-        ),
+    for line in started_lines(&status, &state.inner.state_dir) {
+        println!("{line}");
     }
 }
 
@@ -2899,6 +2933,11 @@ mod tests {
         let error = ErrorObject::from_code(ErrorCode::JoinSecretRequired);
         let hinted = missing_key_hint(error.clone(), false);
         assert!(hinted.hint.contains("latchet login"), "{}", hinted.hint);
+        assert!(
+            hinted.hint.contains("latchet up --join-file"),
+            "{}",
+            hinted.hint
+        );
         // A rejected key keeps the server's own hint.
         assert_eq!(
             missing_key_hint(error, true).hint,
@@ -2906,6 +2945,80 @@ mod tests {
         );
         let other = ErrorObject::from_code(ErrorCode::StateCorrupt);
         assert_eq!(missing_key_hint(other.clone(), false).hint, other.hint);
+    }
+
+    #[test]
+    fn started_lines_reports_connected_network_or_next_step() {
+        use crate::daemon::view::{ControlView, NetworkView};
+
+        let mut status = StatusView {
+            version: String::from("0.2.0"),
+            commit: None,
+            node: String::from("node1"),
+            name: Some(String::from("alice")),
+            ip6: None,
+            network: None,
+            control: ControlView {
+                state: String::from("connecting"),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            },
+            control_kx: None,
+            notice: None,
+            ready: false,
+            map_version: 0,
+            peers: 0,
+            published: 0,
+            state_dir: String::from("/tmp/state"),
+            socket: String::from("/tmp/state/daemon.sock"),
+            started_unix: 1,
+            router: false,
+            routes_waiting: Vec::new(),
+            tun: None,
+            access: Default::default(),
+            saved: Default::default(),
+            settings: None,
+        };
+        let state_dir = Path::new("/tmp/state");
+        let unjoined = started_lines(&status, state_dir);
+        assert_eq!(unjoined.len(), 2);
+        assert!(unjoined[0].contains("alice"), "{}", unjoined[0]);
+        assert!(unjoined[1].contains("latchet login"), "{}", unjoined[1]);
+        assert!(
+            unjoined[1].contains("latchet up --join-file"),
+            "{}",
+            unjoined[1]
+        );
+
+        status.network = Some(NetworkView {
+            id: String::from("net_demo"),
+            suffix: String::from("latchet.internal"),
+        });
+        let joined = started_lines(&status, state_dir);
+        assert_eq!(joined.len(), 2);
+        assert!(
+            joined[1].contains("Connected to network latchet.internal (net_demo)."),
+            "{}",
+            joined[1]
+        );
+    }
+
+    #[test]
+    fn waiting_for_join_lines_guides_both_standalone_and_kubernetes_runs() {
+        let path = Path::new("/tmp/join.token");
+        let standalone = waiting_for_join_lines(path, false).join("\n");
+        assert!(standalone.contains("no join key yet"), "{standalone}");
+        assert!(standalone.contains("latchet login"), "{standalone}");
+        assert!(
+            standalone.contains("latchet up --join-file /tmp/join.token"),
+            "{standalone}"
+        );
+
+        let k8s = waiting_for_join_lines(path, true).join("\n");
+        assert!(k8s.contains("no join key yet"), "{k8s}");
+        assert!(k8s.contains("kubectl"), "{k8s}");
     }
 
     #[test]
