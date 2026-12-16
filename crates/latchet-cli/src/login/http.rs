@@ -13,7 +13,6 @@ use std::time::Duration;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 /// The largest response body or header block read.
@@ -165,7 +164,7 @@ impl Server {
     }
 
     async fn exchange(&self, path: &str, body: &str) -> Result<Response, HttpError> {
-        let stream = TcpStream::connect((self.host.as_str(), self.port))
+        let stream = latchet_core::egress::connect_tcp((self.host.as_str(), self.port))
             .await
             .map_err(|error| HttpError::Connect(error.to_string()))?;
         let request = format!(

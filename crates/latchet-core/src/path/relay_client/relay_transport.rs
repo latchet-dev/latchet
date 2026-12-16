@@ -95,6 +95,41 @@ impl TcpLink {
             }
             None => within(timeout, crate::egress::connect_tcp(addr)).await?,
         };
+        Self::from_stream(relay_key, stream, timeout, shutdown).await
+    }
+
+    /// Connects to the first reachable relay TCP address using Happy Eyeballs
+    /// and performs the pinned TLS handshake, returning the link and the peer
+    /// address that answered.
+    ///
+    /// When the TCP connection succeeds but the TLS handshake fails, the peer
+    /// address is still returned in the error tuple so the caller can remove
+    /// that address and try any remaining candidates.
+    pub(crate) async fn connect_any(
+        relay_key: NodeKey,
+        addrs: &[SocketAddr],
+        timeout: Duration,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(Self, Option<SocketAddr>), (Option<SocketAddr>, io::Error)> {
+        let stream = within(
+            timeout,
+            crate::egress::connect_tcp_addrs(addrs.iter().copied()),
+        )
+        .await
+        .map_err(|error| (None, error))?;
+        let peer = stream.peer_addr().ok();
+        match Self::from_stream(relay_key, stream, timeout, shutdown).await {
+            Ok(link) => Ok((link, peer)),
+            Err(error) => Err((peer, error)),
+        }
+    }
+
+    async fn from_stream(
+        relay_key: NodeKey,
+        stream: TcpStream,
+        timeout: Duration,
+        shutdown: watch::Receiver<bool>,
+    ) -> io::Result<Self> {
         let config = client_config_relay_fallback(relay_key).map_err(|error| {
             io::Error::other(format!("the relay TLS configuration is unusable: {error}"))
         })?;

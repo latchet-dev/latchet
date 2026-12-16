@@ -1071,7 +1071,7 @@ async fn probe_relay_tcp(
                 .connect(&target, RELAY_PROBE_TIMEOUT)
                 .await
                 .map_err(|error| error.to_string())?,
-            None => tokio::net::TcpStream::connect(address.as_str())
+            None => latchet_core::egress::connect_tcp(address.as_str())
                 .await
                 .map_err(|error| error.to_string())?,
         };

@@ -491,22 +491,20 @@ impl LocalTarget {
             Self::Addr(addr) => return crate::egress::connect_tcp(addr).await,
             Self::Name(host, port) => (host.as_str(), *port),
         };
-        let addresses =
+        let addresses: Vec<std::net::SocketAddr> =
             tokio::time::timeout(LOCAL_RESOLVE_TIMEOUT, tokio::net::lookup_host((host, port)))
                 .await
                 .map_err(|_| {
                     std::io::Error::new(std::io::ErrorKind::TimedOut, "the name lookup timed out")
-                })??;
-        let mut last = None;
-        for address in addresses {
-            match crate::egress::connect_tcp(address).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) => last = Some(error),
-            }
+                })??
+                .collect();
+        if addresses.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the name has no address",
+            ));
         }
-        Err(last.unwrap_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "the name has no address")
-        }))
+        crate::egress::connect_tcp_addrs(addresses).await
     }
 }
 
@@ -1549,30 +1547,25 @@ async fn connect_direct(
         .with_hint("Check the name, or connect without the proxy.")
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let addresses = tokio::net::lookup_host((host, port))
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|_| not_found())?;
-    let mut refused = None;
-    for address in addresses {
-        if refused_address(address) {
-            continue;
-        }
-        match tokio::net::TcpStream::connect(address).await {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(Box::new(stream));
-            }
-            Err(error) => refused = Some(error),
-        }
+        .map_err(|_| not_found())?
+        .filter(|address| !refused_address(*address))
+        .collect();
+    if addresses.is_empty() {
+        return Err(not_found());
     }
-    Err(match refused {
-        Some(error) => ErrorObject::new(
-            ErrorCode::PeerUnreachable,
-            format!("The connection to {host}:{port} failed: {error}."),
-        )
-        .with_hint("Check that the address is reachable from this machine."),
-        None => not_found(),
-    })
+    let stream = crate::egress::connect_tcp_addrs(addresses)
+        .await
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::PeerUnreachable,
+                format!("The connection to {host}:{port} failed: {error}."),
+            )
+            .with_hint("Check that the address is reachable from this machine.")
+        })?;
+    let _ = stream.set_nodelay(true);
+    Ok(Box::new(stream))
 }
 
 /// Resolves a proxy target and opens a session stream to it.
