@@ -185,22 +185,18 @@ impl Harness {
     /// The configuration a restarted node uses: the stored server endpoint and
     /// key, its own identity, and no join key to send again.
     fn reconnect_config(&self, identity: Arc<Identity>) -> ControlConfig {
-        ControlConfig {
-            endpoint: latchet_proto::identity::ControlEndpoint::parse(&self.address.to_string())
+        let mut config = ControlConfig::from_saved(
+            latchet_proto::identity::ControlEndpoint::parse(&self.address.to_string())
                 .expect("endpoint"),
-            additional_endpoints: Vec::new(),
-            server_keys: latchet_core::server_key::ServerKeyTrust::new(self.server_key, None),
+            Vec::new(),
+            self.server_key,
             identity,
-            join_secret: None,
-            requested_name: None,
-            ephemeral: false,
-            hostname: "test-host".to_owned(),
-            os: "linux".to_owned(),
-            arch: "x86_64".to_owned(),
-            version: "0.1.0".to_owned(),
-            proxy: None,
-            lock_proof: None,
-        }
+        );
+        config.hostname = "test-host".to_owned();
+        config.os = "linux".to_owned();
+        config.arch = "x86_64".to_owned();
+        config.version = "0.1.0".to_owned();
+        config
     }
 
     async fn stop(mut self) {
