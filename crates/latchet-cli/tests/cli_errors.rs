@@ -524,3 +524,55 @@ fn doctor_report_file_is_owner_only_0600() {
         mode
     );
 }
+
+#[test]
+fn cli_reports_running_sdk_process_for_status_down_doctor_and_up() {
+    let directory = support::TempDir::new("sdk-running");
+    let location = latchet_core::state::StateLocation::directory(directory.path());
+    let _sdk_lock =
+        latchet_core::state::acquire_sdk_lock(&location).expect("acquire sdk process lock");
+    let dir = directory.path().to_str().expect("path");
+    let pid = std::process::id().to_string();
+
+    for (args, expected_code, hint_needle) in [
+        (
+            vec!["status", "--json", "--state-dir", dir],
+            "not_running",
+            "node.status()",
+        ),
+        (
+            vec!["down", "--json", "--state-dir", dir],
+            "not_running",
+            "shutdown()",
+        ),
+        (
+            vec!["doctor", "--json", "--state-dir", dir],
+            "not_running",
+            "latchet doctor cannot query the live SDK node",
+        ),
+        (
+            vec!["up", "--json", "--state-dir", dir],
+            "already_running",
+            "Stop the SDK process",
+        ),
+    ] {
+        let (code, stdout, _stderr) = run(&args);
+        assert_ne!(
+            code, 0,
+            "{args:?} must fail when SDK process owns state dir"
+        );
+        let error: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|err| panic!("expected JSON error for {args:?}: {err}\n{stdout}"));
+        assert_eq!(error["code"], expected_code, "{args:?}: {error}");
+        let message = error["message"].as_str().expect("message");
+        assert!(
+            message.contains("SDK process") && message.contains(&pid),
+            "{args:?}: expected SDK process and pid in message, got {message:?}"
+        );
+        let hint = error["hint"].as_str().expect("hint");
+        assert!(
+            hint.contains(hint_needle),
+            "{args:?}: expected {hint_needle:?} in hint, got {hint:?}"
+        );
+    }
+}

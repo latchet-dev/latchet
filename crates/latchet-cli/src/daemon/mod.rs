@@ -436,7 +436,7 @@ async fn run_session(
     } else {
         StateLocation::directory(state_dir.clone())
     };
-    let mut config = NodeConfig::new(location);
+    let mut config = NodeConfig::new(location).with_daemon(true);
     if let Some(name) = &options.name {
         let name = match NodeName::parse(name) {
             Ok(name) => name,

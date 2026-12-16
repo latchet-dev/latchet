@@ -1171,6 +1171,24 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
         }
         let state_dir = resolve_state_dir(cli.state_dir.as_deref())?;
+        if !args.ephemeral {
+            if let Some(sdk) = latchet_core::state::active_sdk_process(&state_dir) {
+                let pid_text = sdk
+                    .pid
+                    .map(|pid| format!(" (pid {pid})"))
+                    .unwrap_or_default();
+                return Err(ErrorObject::new(
+                    ErrorCode::AlreadyRunning,
+                    format!(
+                        "An SDK process{pid_text} is already running with {}.",
+                        state_dir.display()
+                    ),
+                )
+                .with_hint(
+                    "Stop the SDK process before starting a CLI daemon on the same state directory, or pass a different --state-dir.",
+                ));
+            }
+        }
         if !explicit_state_dir && !args.ephemeral {
             refuse_if_other_standard_daemon_running(&state_dir)?;
         }
@@ -1644,6 +1662,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     }
                 }
                 Err(error) if !logout && error.code == ErrorCode::NotRunning => {
+                    if let Some(sdk) = latchet_core::state::active_sdk_process(&state_dir) {
+                        return Err(protocol::sdk_process_running_error(
+                            &state_dir,
+                            &sdk,
+                            protocol::SdkCliAction::Stop,
+                        ));
+                    }
                     let dir = state_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = crate::sys::system_proxy::restore(Some(&dir));
@@ -2158,6 +2183,13 @@ async fn collect_doctor(
         }
         Err(error) if error.code == ErrorCode::PermissionDenied => return Err(error),
         Err(_) => {
+            if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+                return Err(protocol::sdk_process_running_error(
+                    state_dir,
+                    &sdk,
+                    protocol::SdkCliAction::Doctor,
+                ));
+            }
             // An installed system service whose daemon is stopped must report
             // that real state instead of quietly spinning up a throwaway node.
             if join.is_none()
@@ -2378,7 +2410,7 @@ async fn standalone_doctor(
         let _ = token;
         StateLocation::memory()
     };
-    let mut config = NodeConfig::new(location);
+    let mut config = NodeConfig::new(location).with_daemon(true);
     if saved.is_none() {
         if let Some(token) = &token {
             config = config.with_token(token.clone());

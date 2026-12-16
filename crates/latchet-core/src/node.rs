@@ -469,6 +469,10 @@ pub struct NodeConfig {
     /// Optional informational hostname sent during registration instead of the
     /// operating system host name (1..=253 printable ASCII `0x21..=0x7e`).
     pub hostname: Option<String>,
+    /// True when started by the CLI daemon or CLI tooling rather than an
+    /// embedded SDK process. Embedded SDK nodes hold `sdk.lock` in their state
+    /// directory so CLI commands can tell them apart from a stopped daemon.
+    pub daemon: bool,
 }
 
 impl NodeConfig {
@@ -487,7 +491,14 @@ impl NodeConfig {
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             data_plane_thread: false,
             hostname: None,
+            daemon: false,
         }
+    }
+
+    /// Marks this node as owned by the CLI daemon rather than an embedded SDK.
+    pub fn with_daemon(mut self, daemon: bool) -> Self {
+        self.daemon = daemon;
+        self
     }
 
     /// Runs the cross-organization mode with the objects in this directory.
@@ -705,6 +716,10 @@ struct Inner {
     /// binding can adjust it after the node started.
     shutdown_timeout_ms: AtomicU64,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Advisory lock held by an embedded SDK node on its state directory until
+    /// shutdown so the CLI can distinguish a running SDK process from a stopped
+    /// daemon.
+    sdk_lock: Mutex<Option<state::SdkProcessLock>>,
     #[cfg(feature = "transport-probe")]
     probe_transport: path::ProbeTransportMode,
 }
@@ -1217,6 +1232,12 @@ impl Node {
         let (map_version, _) = watch::channel(0u64);
         let (silent, _) = watch::channel(false);
 
+        let sdk_lock = if config.daemon {
+            None
+        } else {
+            state::acquire_sdk_lock(&config.location)
+        };
+
         let node = Node {
             inner: Arc::new(Inner {
                 identity,
@@ -1259,6 +1280,7 @@ impl Node {
                     config.shutdown_timeout.as_millis().min(u64::MAX as u128) as u64,
                 ),
                 tasks: Mutex::new(Vec::new()),
+                sdk_lock: Mutex::new(sdk_lock),
                 #[cfg(feature = "transport-probe")]
                 probe_transport,
             }),
@@ -2653,6 +2675,7 @@ impl Node {
             gateway.shutdown();
         }
         self.inner.connection.send_replace(ConnectionState::Stopped);
+        *lock(&self.inner.sdk_lock) = None;
         if logout {
             logout_result
         } else {

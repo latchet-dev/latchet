@@ -741,6 +741,7 @@ async fn register_for_installed_service(
     }
 
     let mut config = NodeConfig::new(location)
+        .with_daemon(true)
         .with_join(credential)
         .with_name(parsed_name)
         .with_router(args.router);

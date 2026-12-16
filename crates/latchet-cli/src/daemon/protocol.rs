@@ -489,7 +489,52 @@ fn permission_denied_error(state_dir: &Path, system_dir: Option<&Path>) -> Error
     }
 }
 
+/// What CLI operation failed because an embedded SDK process owns the state directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SdkCliAction {
+    Inspect,
+    Stop,
+    Doctor,
+}
+
+/// Builds a clear `not_running` error when no CLI daemon socket is present,
+/// while an embedded SDK process actively holds `state_dir`.
+pub(crate) fn sdk_process_running_error(
+    state_dir: &Path,
+    sdk: &latchet_core::state::ActiveSdkProcess,
+    action: SdkCliAction,
+) -> ErrorObject {
+    let pid_text = sdk
+        .pid
+        .map(|pid| format!(" (pid {pid})"))
+        .unwrap_or_default();
+    let message = format!(
+        "No CLI daemon is running for {}; an SDK process{pid_text} is running with this state directory.",
+        state_dir.display()
+    );
+    let hint = match action {
+        SdkCliAction::Inspect => String::from(
+            "SDK nodes run inside your application and do not open a CLI daemon socket. Inspect the node through the SDK (node.status() or node.peers()) instead of the CLI, and do not start latchet up on the same state directory.",
+        ),
+        SdkCliAction::Stop => match sdk.pid {
+            Some(pid) => format!(
+                "latchet down only stops a CLI daemon. Stop the SDK node by calling shutdown() in your application or stopping process {pid}."
+            ),
+            None => String::from(
+                "latchet down only stops a CLI daemon. Stop the SDK node by calling shutdown() in your application or stopping that process.",
+            ),
+        },
+        SdkCliAction::Doctor => String::from(
+            "SDK nodes run inside your application and do not open a CLI daemon socket, so latchet doctor cannot query the live SDK node or reuse its saved key safely. Inspect the node through the SDK (node.status(), node.peers(), node.events()), or run latchet doctor with a separate state directory and join key to test network reachability.",
+        ),
+    };
+    ErrorObject::new(ErrorCode::NotRunning, message).with_hint(hint)
+}
+
 fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> ErrorObject {
+    if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+        return sdk_process_running_error(state_dir, &sdk, SdkCliAction::Inspect);
+    }
     let user_installer_dir = crate::sys::state_dir::user_installer_state_dir();
     let system_service = crate::sys::state_dir::system_service_installed();
     let user_service = crate::sys::state_dir::user_service_installed();
