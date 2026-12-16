@@ -2571,7 +2571,10 @@ impl DaemonState {
         value(json!({ "stopped": true }))
     }
 
-    async fn request_access(&self, params: RequestAccessDaemonParams) -> Result<Value, ErrorObject> {
+    async fn request_access(
+        &self,
+        params: RequestAccessDaemonParams,
+    ) -> Result<Value, ErrorObject> {
         let proto = match params.proto.as_str() {
             "tcp" => Proto::Tcp,
             "udp" => Proto::Udp,
@@ -2583,7 +2586,11 @@ impl DaemonState {
                 .with_hint("Use tcp or udp."))
             }
         };
-        let mut target = params.target.trim().trim_end_matches('.').to_ascii_lowercase();
+        let mut target = params
+            .target
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if let Some(suffix) = self
             .inner
             .node
@@ -2947,12 +2954,17 @@ struct RequestAccessDaemonParams {
 }
 
 fn annotate_access_request_error(error: ErrorObject) -> ErrorObject {
-    if matches!(error.code, ErrorCode::UnknownMethod | ErrorCode::Unsupported) {
+    if matches!(
+        error.code,
+        ErrorCode::UnknownMethod | ErrorCode::Unsupported
+    ) {
         return ErrorObject::new(
             error.code,
             "This control server does not support node-side access requests.",
         )
-        .with_hint("Upgrade the control server or ask an administrator to allow this access in policy.");
+        .with_hint(
+            "Upgrade the control server or ask an administrator to allow this access in policy.",
+        );
     }
     error
 }

@@ -1472,7 +1472,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             list,
             id,
         } => {
-            let mode = parse_request_args(target.as_deref(), reason.as_deref(), udp, list, id.as_deref())?;
+            let mode = parse_request_args(
+                target.as_deref(),
+                reason.as_deref(),
+                udp,
+                list,
+                id.as_deref(),
+            )?;
             match mode {
                 RequestAction::Submit {
                     target,
@@ -4544,7 +4550,8 @@ mod tests {
             }
         );
 
-        let udp = parse_request_args(Some("db:514"), Some("Send syslog"), true, false, None).unwrap();
+        let udp =
+            parse_request_args(Some("db:514"), Some("Send syslog"), true, false, None).unwrap();
         assert_eq!(
             udp,
             RequestAction::Submit {

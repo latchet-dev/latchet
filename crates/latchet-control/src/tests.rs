@@ -75,7 +75,8 @@ struct TestHandler {
     /// When false (default), they return `unknown_method` like a 0.2.x server.
     access_requests_enabled: Arc<Mutex<bool>>,
     /// Per-node push senders for `access_request_update` events.
-    access_update_senders: Arc<Mutex<HashMap<NodeKey, tokio::sync::mpsc::Sender<AccessRequestUpdate>>>>,
+    access_update_senders:
+        Arc<Mutex<HashMap<NodeKey, tokio::sync::mpsc::Sender<AccessRequestUpdate>>>>,
 }
 
 impl TestHandler {
@@ -2023,7 +2024,9 @@ async fn new_node_against_02x_server_gets_unknown_method_and_keeps_connection_op
         other => panic!("expected unknown_method, got {}", describe(other)),
     }
 
-    client.send(3, Method::ListAccessRequests, serde_json::json!({})).await;
+    client
+        .send(3, Method::ListAccessRequests, serde_json::json!({}))
+        .await;
     match client.next().await {
         Message::Response(Response::Err { id: 3, error }) => {
             assert_eq!(error.code, ErrorCode::UnknownMethod);
@@ -2097,7 +2100,9 @@ async fn access_request_update_waits_for_watch_netmap_and_list_is_rate_limited()
     }
 
     // List access requests succeeds once, then immediate second call is rate-limited (1/s).
-    client.send(4, Method::ListAccessRequests, serde_json::json!({})).await;
+    client
+        .send(4, Method::ListAccessRequests, serde_json::json!({}))
+        .await;
     match client.next().await {
         Message::Response(Response::Ok { id: 4, result }) => {
             let parsed: ListAccessRequestsResult = serde_json::from_value(result).unwrap();
@@ -2106,16 +2111,23 @@ async fn access_request_update_waits_for_watch_netmap_and_list_is_rate_limited()
         }
         other => panic!("expected list_access_requests Ok, got {}", describe(other)),
     }
-    client.send(5, Method::ListAccessRequests, serde_json::json!({})).await;
+    client
+        .send(5, Method::ListAccessRequests, serde_json::json!({}))
+        .await;
     match client.next().await {
         Message::Response(Response::Err { id: 5, error }) => {
             assert_eq!(error.code, ErrorCode::RateLimited);
         }
-        other => panic!("expected rate_limited on second list, got {}", describe(other)),
+        other => panic!(
+            "expected rate_limited on second list, got {}",
+            describe(other)
+        ),
     }
 
     // Now send watch_netmap: response arrives first, then the queued access_request_update and netmap.
-    client.send(6, Method::WatchNetmap, serde_json::json!({})).await;
+    client
+        .send(6, Method::WatchNetmap, serde_json::json!({}))
+        .await;
     assert!(matches!(
         client.next().await,
         Message::Response(Response::Ok { id: 6, .. })

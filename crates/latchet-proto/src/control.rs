@@ -1267,7 +1267,9 @@ pub fn validate_access_request_target(target: &str) -> Result<(), ErrorObject> {
         return Err(invalid("target must not start or end with a dot"));
     }
     if target.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return Err(invalid("target must be a node or custom name, not an IP address"));
+        return Err(invalid(
+            "target must be a node or custom name, not an IP address",
+        ));
     }
     let mut last_label = "";
     for label in target.split('.') {
@@ -1394,10 +1396,7 @@ impl RequestAccessResult {
     /// Validates the server response fields per control spec §6.11.
     pub fn validate(&self) -> Result<(), ErrorObject> {
         validate_access_request_id(&self.id).map_err(|_| {
-            ErrorObject::new(
-                ErrorCode::Internal,
-                "request_access result id is invalid",
-            )
+            ErrorObject::new(ErrorCode::Internal, "request_access result id is invalid")
         })?;
         if self.status != AccessRequestStatus::Pending {
             return Err(ErrorObject::new(
@@ -2683,7 +2682,10 @@ mod tests {
         ] {
             let mut params = valid.clone();
             params.target = target.into();
-            assert!(params.validate().is_ok(), "expected valid target {target:?}");
+            assert!(
+                params.validate().is_ok(),
+                "expected valid target {target:?}"
+            );
         }
 
         for bad_target in [
@@ -2715,7 +2717,10 @@ mod tests {
 
         let mut bad_port = valid.clone();
         bad_port.port = 0;
-        assert_eq!(bad_port.validate().unwrap_err().code, ErrorCode::InvalidParams);
+        assert_eq!(
+            bad_port.validate().unwrap_err().code,
+            ErrorCode::InvalidParams
+        );
 
         for bad_reason in [
             "",
@@ -2800,7 +2805,10 @@ mod tests {
         assert_eq!(PushEvent::decode(missing_decided), Err(FrameError::Schema));
 
         let expired_with_decided = br#"{"event":"access_request_update","data":{"id":"ar_1","target":"db","proto":"tcp","port":5432,"status":"expired","created_at":1,"expires_at":2,"decided_at":2}}"#;
-        assert_eq!(PushEvent::decode(expired_with_decided), Err(FrameError::Schema));
+        assert_eq!(
+            PushEvent::decode(expired_with_decided),
+            Err(FrameError::Schema)
+        );
 
         let blank_note = br#"{"event":"access_request_update","data":{"id":"ar_1","target":"db","proto":"tcp","port":5432,"status":"denied","note":"   ","created_at":1,"expires_at":2,"decided_at":2}}"#;
         assert_eq!(PushEvent::decode(blank_note), Err(FrameError::Schema));
