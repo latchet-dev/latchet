@@ -1,4 +1,4 @@
-<!-- source-sha256: 14106562b3a84b56d5ccd6fcd973d8cd099bcea022db6868c25903b05b7e3f56 -->
+<!-- source-sha256: daff90f0be08b6595b41942029ff739956eacaec732b48e5d34681c662d366fc -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -120,6 +120,15 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 用 `-Tun` 时，安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
 
 ## Docker
+
+### 选哪种做法
+
+按谁要访问谁来选对应写法：
+
+- **把容器里的服务提供给其他节点**：在同一个 Docker 网络里旁挂一个 Latchet 容器（或用 `network_mode: service:latchet` 做 sidecar），用 `LATCHET_EXPOSE` 声明要发布的端口；不需要 TUN 或额外权限（保持 `cap_drop: [ALL]`）。
+- **让某个容器访问其他节点**：把应用容器通过 `network_mode: service:latchet` 挂到 Latchet sidecar 上，访问固定端口用 `LATCHET_FORWARD` 转到 `127.0.0.1`，需要通过共享 TUN 网卡与 DNS 访问其他节点就给 sidecar 开 `--tun --dns=resolv-conf`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN`、`LATCHET_STATE_DIR=/var/lib/latchet-tun`，见[只给其他容器使用](#只给其他容器使用network_mode-servicelatchet)）。
+- **用 Docker 让整台宿主机访问私网**：给 Latchet 容器配 `network_mode: host` 并开启 `--tun`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN`、`LATCHET_STATE_DIR=/var/lib/latchet-tun`，并挂载 `/etc/hosts` 或配合 `/etc/resolv.conf` 与 `--dns=resolv-conf`，见[宿主机全局访问私网](#宿主机全局访问私网network_mode-host)）。
+- **两者都要**：在同一个 Latchet 容器里同时配置 `LATCHET_EXPOSE` 和 `LATCHET_FORWARD`（或 `--tun`）。
 
 用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.2.0`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
 
@@ -270,7 +279,7 @@ Docker 重启容器时会重建它的网络命名空间，所以重启 `latchet`
 
 ## Kubernetes
 
-见[在 Kubernetes 里运行节点](kubernetes.md)（英文）。
+见[在 Kubernetes 里运行 Latchet 节点](kubernetes.md)。
 
 ## 校验下载包
 

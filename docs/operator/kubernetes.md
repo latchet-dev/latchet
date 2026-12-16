@@ -8,6 +8,15 @@ Create a join key on the **Join keys** tab of your network at
 commands below. On a self-hosted server, create it with `latchet-server`
 instead.
 
+## Choose a setup
+
+Pick the setup that matches what needs to reach what:
+
+- **Publish a cluster service to other nodes:** deploy the chart or manifest below and list each service under `config.expose` in `values.yaml` (or `expose <port> --target <svc>.<ns>.svc.cluster.local:<port>` in the `latchet-config` `ConfigMap`).
+- **Let pods reach other private nodes:** run Latchet as a sidecar container in the same pod with `forward <port> <node>:<port>` (`LATCHET_FORWARD`) on `127.0.0.1`, or embed the SDK in the application image.
+- **Route a cluster or VPC subnet:** set `config.router: true` in `values.yaml` (or `router on` in `latchet-config`) so the node forwards traffic for policy-allowed routes.
+- **Both:** declare `expose` together with `forward` (in a sidecar) or `router` in the same configuration.
+
 ## Install with Helm (recommended)
 
 ```sh
