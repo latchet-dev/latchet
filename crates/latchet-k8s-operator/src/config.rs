@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use latchet_proto::identity::{NodeName, Tag};
+use latchet_proto::identity::{NodeId, NodeName, Tag};
 use latchet_proto::naming;
 use latchet_proto::policy::Proto;
 use ring::digest::{digest, SHA256};
@@ -193,6 +193,8 @@ pub struct K8sService {
     pub name: String,
     /// `metadata.uid`.
     pub uid: String,
+    /// `metadata.resourceVersion` for optimistic concurrency on finalizer patches.
+    pub resource_version: Option<String>,
     /// `metadata.deletionTimestamp` is present.
     pub deleting: bool,
     /// `metadata.finalizers`.
@@ -271,6 +273,11 @@ impl K8sService {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let resource_version = meta
+            .get("resourceVersion")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let deleting = meta
             .get("deletionTimestamp")
             .and_then(Value::as_str)
@@ -379,6 +386,7 @@ impl K8sService {
             namespace,
             name,
             uid,
+            resource_version,
             deleting,
             finalizers,
             annotations,
@@ -780,13 +788,17 @@ fn validate_target_node(host: &str) -> Result<(), String> {
     if host.is_empty() || host.len() > 253 {
         return Err("target node name must be 1..=253 characters".to_owned());
     }
-    // Accept either a single NodeName label, a 64-hex NodeId, or a dot-separated DNS name.
-    let trimmed = host.trim_end_matches('.');
+    let lowered = host.to_ascii_lowercase();
+    // Accept a 64-hex NodeId, a single NodeName label, or a dot-separated DNS name.
+    if NodeId::from_hex(&lowered).is_ok() {
+        return Ok(());
+    }
+    let trimmed = lowered.trim_end_matches('.');
     if trimmed.is_empty() {
         return Err("target node name must not be empty".to_owned());
     }
     for label in trimmed.split('.') {
-        if NodeName::parse(&label.to_ascii_lowercase()).is_err() {
+        if NodeName::parse(label).is_err() {
             return Err(format!("`{host}` is not a valid private node or DNS name"));
         }
     }
@@ -1066,5 +1078,16 @@ mod tests {
         assert!(validate_k8s_label_name(&proxy, "proxy").is_ok());
         let node = default_node_name(&long_ns, &long_svc);
         assert!(node.as_str().len() <= 63);
+    }
+
+    #[test]
+    fn egress_target_accepts_node_id_and_dns_names() {
+        let hex_id = "ab".repeat(32);
+        let (host, port) = parse_egress_target(&format!("{hex_id}:5432")).unwrap();
+        assert_eq!(host, hex_id);
+        assert_eq!(port, Some(5432));
+        let (fqdn, port2) = parse_egress_target("db.latchet.internal:5432").unwrap();
+        assert_eq!(fqdn, "db.latchet.internal");
+        assert_eq!(port2, Some(5432));
     }
 }

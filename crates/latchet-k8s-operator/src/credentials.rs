@@ -273,7 +273,8 @@ impl HostedCloudTokenProvider {
     ) -> Result<(u16, Vec<u8>), String> {
         let token = self.read_token()?;
         let path = format!("{}{}", self.base_path.trim_end_matches('/'), suffix);
-        let addr = format!("{}:{}", self.host, self.port);
+        let addr = format_connect_addr(&self.host, self.port);
+        let host_header = format_host_header(&self.host, self.port);
         let fut = async {
             let tcp = TcpStream::connect(&addr)
                 .await
@@ -284,8 +285,7 @@ impl HostedCloudTokenProvider {
                 .await
                 .map_err(|e| format!("cloud API TLS handshake failed: {e}"))?;
             let mut head = format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
-                self.host,
+                "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
                 token.as_str()
             );
             if let Some(payload) = body {
@@ -439,6 +439,27 @@ fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host.to_owned(), port, path))
 }
 
+fn format_connect_addr(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn format_host_header(host: &str, port: u16) -> String {
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == 443 {
+        formatted_host
+    } else {
+        format!("{formatted_host}:{port}")
+    }
+}
+
 fn parse_simple_http(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
     let header_end = raw
         .windows(4)
@@ -446,15 +467,31 @@ fn parse_simple_http(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
         .ok_or_else(|| "incomplete HTTP response from cloud API".to_owned())?;
     let head = std::str::from_utf8(&raw[..header_end])
         .map_err(|_| "non-UTF-8 HTTP headers from cloud API".to_owned())?;
-    let status = head
-        .split("\r\n")
+    let mut lines = head.split("\r\n");
+    let status = lines
         .next()
         .unwrap_or_default()
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| "unreadable HTTP status from cloud API".to_owned())?;
-    Ok((status, raw[header_end + 4..].to_vec()))
+    let mut chunked = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+    let body_slice = &raw[header_end + 4..];
+    let body = if chunked {
+        crate::k8s::decode_chunked_bounded(body_slice, MAX_CLOUD_RESPONSE_BYTES)?
+    } else {
+        body_slice.to_vec()
+    };
+    Ok((status, body))
 }
 
 #[cfg(test)]
@@ -574,5 +611,29 @@ mod tests {
 
         server.await.unwrap();
         let _ = std::fs::remove_file(&token_file);
+    }
+
+    #[test]
+    fn cloud_http_supports_chunked_responses_and_ipv6_authorities() {
+        let raw = b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{\"key_id\":\"jk1\"}\r\n0\r\n\r\n";
+        let (status, body) = parse_simple_http(raw).unwrap();
+        assert_eq!(status, 201);
+        assert_eq!(body, br#"{"key_id":"jk1"}"#);
+
+        let (host, port, path) = parse_https_url("https://[::1]:8443/api").unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8443);
+        assert_eq!(path, "/api");
+        assert_eq!(format_connect_addr(&host, port), "[::1]:8443");
+        assert_eq!(format_host_header(&host, port), "[::1]:8443");
+        assert_eq!(format_host_header(&host, 443), "[::1]");
+        assert_eq!(
+            format_host_header("app.latchet.dev", 443),
+            "app.latchet.dev"
+        );
+        assert_eq!(
+            format_host_header("app.latchet.dev", 8443),
+            "app.latchet.dev:8443"
+        );
     }
 }

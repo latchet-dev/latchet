@@ -546,7 +546,10 @@ import json, sys
 items = json.load(sys.stdin).get("items", [])
 assert len(items) == 0, [i["metadata"]["name"] for i in items]
 '
-! kc -n default get endpoints private-db >/dev/null 2>&1
+if kc -n default get endpoints private-db >/dev/null 2>&1; then
+    echo 'managed Endpoints private-db still exists after deletion' >&2
+    exit 1
+fi
 # Only external peer k8s-a remains on the control server.
 server_nodes_json | python3 -c '
 import json, sys

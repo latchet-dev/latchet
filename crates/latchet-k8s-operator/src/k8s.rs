@@ -1,8 +1,9 @@
-//! Zero-dependency in-cluster Kubernetes API client over TLS 1.3 / HTTP 1.1.
+//! Zero-dependency in-cluster Kubernetes API client over HTTPS (HTTP/1.1).
 //!
-//! Uses `tokio-rustls` pinned to the cluster ServiceAccount CA certificate and
-//! reloads the projected ServiceAccount bearer token on every request so token
-//! rotations succeed without restarting the operator.
+//! Uses `tokio-rustls` (safe default TLS 1.2/1.3) pinned to the cluster
+//! ServiceAccount CA certificate and reloads the projected ServiceAccount
+//! bearer token on every request so token rotations succeed without restarting
+//! the operator.
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const WATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(270);
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_WATCH_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
 
 /// HTTP response from the Kubernetes API server.
 #[derive(Debug, Clone)]
@@ -163,11 +166,13 @@ impl K8sClient {
             .map_err(|e| format!("Kubernetes API watch flush failed: {e}"))?;
 
         let mut reader = BufReader::new(tls);
-        let mut status_line = String::new();
-        tokio::time::timeout(REQUEST_TIMEOUT, reader.read_line(&mut status_line))
-            .await
-            .map_err(|_| "Kubernetes API watch status timed out".to_owned())?
-            .map_err(|e| format!("Kubernetes API watch status read failed: {e}"))?;
+        let status_line = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            read_line_bounded(&mut reader, MAX_HTTP_HEADER_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| "Kubernetes API watch status timed out".to_owned())??
+        .ok_or_else(|| "Kubernetes API watch closed before status line".to_owned())?;
         let status = status_line
             .split_whitespace()
             .nth(1)
@@ -175,14 +180,23 @@ impl K8sClient {
             .ok_or_else(|| "unreadable Kubernetes API watch status line".to_owned())?;
 
         let mut chunked = false;
+        let mut header_count = 0usize;
         loop {
-            let mut line = String::new();
-            let n = tokio::time::timeout(REQUEST_TIMEOUT, reader.read_line(&mut line))
-                .await
-                .map_err(|_| "Kubernetes API watch headers timed out".to_owned())?
-                .map_err(|e| format!("Kubernetes API watch header read failed: {e}"))?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+            let line = tokio::time::timeout(
+                REQUEST_TIMEOUT,
+                read_line_bounded(&mut reader, MAX_HTTP_HEADER_LINE_BYTES),
+            )
+            .await
+            .map_err(|_| "Kubernetes API watch headers timed out".to_owned())??;
+            let Some(line) = line else {
                 break;
+            };
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            header_count += 1;
+            if header_count > MAX_HTTP_HEADERS {
+                return Err("Kubernetes API watch returned too many HTTP headers".to_owned());
             }
             if let Some((k, v)) = line.split_once(':') {
                 if k.trim().eq_ignore_ascii_case("transfer-encoding")
@@ -199,22 +213,23 @@ impl K8sClient {
         let mut line_buf = Vec::new();
         loop {
             let chunk_bytes = if chunked {
-                let mut size_line = String::new();
-                let read = tokio::select! {
+                let size_line = tokio::select! {
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             return Ok(());
                         }
                         continue;
                     }
-                    res = tokio::time::timeout(WATCH_IDLE_TIMEOUT, reader.read_line(&mut size_line)) => {
-                        res.map_err(|_| "Kubernetes API watch timed out".to_owned())?
-                            .map_err(|e| format!("Kubernetes API watch read failed: {e}"))?
+                    res = tokio::time::timeout(
+                        WATCH_IDLE_TIMEOUT,
+                        read_line_bounded(&mut reader, MAX_HTTP_HEADER_LINE_BYTES),
+                    ) => {
+                        res.map_err(|_| "Kubernetes API watch timed out".to_owned())??
                     }
                 };
-                if read == 0 {
+                let Some(size_line) = size_line else {
                     return Ok(());
-                }
+                };
                 let hex_size = size_line.split(';').next().unwrap_or_default().trim();
                 let size = usize::from_str_radix(hex_size, 16)
                     .map_err(|_| "invalid chunk size in Kubernetes watch stream".to_owned())?;
@@ -234,6 +249,9 @@ impl K8sClient {
                     .await
                     .map_err(|_| "Kubernetes watch chunk trailer timed out".to_owned())?
                     .map_err(|e| format!("Kubernetes watch chunk trailer failed: {e}"))?;
+                if crlf != *b"\r\n" {
+                    return Err("Kubernetes watch chunk missing CRLF trailer".to_owned());
+                }
                 chunk
             } else {
                 let mut tmp = vec![0u8; 8192];
@@ -395,35 +413,75 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
     }
     let body_slice = &raw[header_end + 4..];
     let body = if chunked {
-        decode_chunked(body_slice)?
+        decode_chunked_bounded(body_slice, MAX_RESPONSE_BYTES)?
     } else {
         body_slice.to_vec()
     };
     Ok((status, body))
 }
 
-fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
+/// Reads one `\n`-terminated UTF-8 line from `reader` without exceeding `max_bytes`.
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut out = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("HTTP line read failed: {e}"))?;
+        if available.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > max_bytes {
+                return Err(format!("HTTP line exceeded {max_bytes}-byte limit"));
+            }
+            out.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = available.len();
+        if out.len() + take > max_bytes {
+            return Err(format!("HTTP line exceeded {max_bytes}-byte limit"));
+        }
+        out.extend_from_slice(available);
+        reader.consume(take);
+    }
+    String::from_utf8(out)
+        .map(Some)
+        .map_err(|_| "non-UTF-8 HTTP header or chunk size line".to_owned())
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` payload bounded by `max_bytes`.
+pub(crate) fn decode_chunked_bounded(
+    mut input: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
         let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
-            return Err("Kubernetes API returned a truncated chunked response".to_owned());
+            return Err("truncated chunked HTTP response".to_owned());
         };
         let size_line = std::str::from_utf8(&input[..crlf])
-            .map_err(|_| "Kubernetes API returned an invalid chunk size".to_owned())?;
+            .map_err(|_| "invalid chunk size in HTTP response".to_owned())?;
         let hex_size = size_line.split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(hex_size, 16)
-            .map_err(|_| "Kubernetes API returned an unreadable chunk size".to_owned())?;
+            .map_err(|_| "unreadable chunk size in HTTP response".to_owned())?;
         input = &input[crlf + 2..];
         if size == 0 {
             break;
         }
-        if size > MAX_RESPONSE_BYTES - out.len() {
-            return Err(format!(
-                "Kubernetes API response exceeded {MAX_RESPONSE_BYTES} bytes"
-            ));
+        if size > max_bytes - out.len() {
+            return Err(format!("HTTP response exceeded {max_bytes} bytes"));
         }
         if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
-            return Err("Kubernetes API returned a malformed chunk body".to_owned());
+            return Err("malformed chunk body in HTTP response".to_owned());
         }
         out.extend_from_slice(&input[..size]);
         input = &input[size + 2..];
@@ -525,12 +583,32 @@ mod tests {
     fn chunked_decoder_rejects_oversized_and_overflow_chunks() {
         for size in ["ffffffffffffffff", "fffffffffffffffe", "900000"] {
             let body = format!("{size}\r\nab\r\n0\r\n\r\n");
-            assert!(decode_chunked(body.as_bytes()).is_err(), "{size}");
+            assert!(
+                decode_chunked_bounded(body.as_bytes(), MAX_RESPONSE_BYTES).is_err(),
+                "{size}"
+            );
         }
         assert_eq!(
-            decode_chunked(b"4\r\n{}\r\n\r\n0\r\n\r\n").unwrap(),
+            decode_chunked_bounded(b"4\r\n{}\r\n\r\n0\r\n\r\n", MAX_RESPONSE_BYTES).unwrap(),
             b"{}\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_enforces_byte_limit() {
+        let mut ok_reader = BufReader::new(&b"HTTP/1.1 200 OK\r\n"[..]);
+        assert_eq!(
+            read_line_bounded(&mut ok_reader, 32)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("HTTP/1.1 200 OK\r\n")
+        );
+        assert_eq!(read_line_bounded(&mut ok_reader, 32).await.unwrap(), None);
+
+        let long = vec![b'a'; 64];
+        let mut bad_reader = BufReader::new(&long[..]);
+        assert!(read_line_bounded(&mut bad_reader, 32).await.is_err());
     }
 
     #[test]

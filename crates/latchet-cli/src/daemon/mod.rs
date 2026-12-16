@@ -1983,7 +1983,9 @@ impl DaemonState {
                 let locals = params
                     .ports
                     .iter()
-                    .map(|port| format!("127.0.0.1:{port}"))
+                    .map(|port| {
+                        std::net::SocketAddr::new(self.inner.forward_bind, *port).to_string()
+                    })
                     .collect();
                 (locals, params.udp, false)
             }

@@ -297,22 +297,16 @@ pub fn build_deployment(
         plan.ports
             .iter()
             .map(|p| {
-                let mut obj = Map::new();
-                if !p.name.is_empty() {
-                    obj.insert("name".to_owned(), Value::String(p.name.clone()));
-                }
-                obj.insert(
-                    "containerPort".to_owned(),
-                    Value::Number(serde_json::Number::from(p.proxy_listen_port)),
-                );
-                obj.insert(
-                    "protocol".to_owned(),
-                    Value::String(match p.proto {
-                        Proto::Tcp => "TCP".to_owned(),
-                        Proto::Udp => "UDP".to_owned(),
-                    }),
-                );
-                Value::Object(obj)
+                // Omit `name`: Kubernetes restricts containerPort.name to 15 chars
+                // (IANA_SVC_NAME) whereas Service.spec.ports[].name allows 63 chars,
+                // and both Endpoints and NetworkPolicy target the numeric port.
+                json!({
+                    "containerPort": p.proxy_listen_port,
+                    "protocol": match p.proto {
+                        Proto::Tcp => "TCP",
+                        Proto::Udp => "UDP",
+                    },
+                })
             })
             .collect()
     } else {
@@ -699,5 +693,32 @@ mod tests {
         let ep = build_egress_endpoints(&plan, Some("10.42.0.9"));
         assert_eq!(ep["subsets"][0]["addresses"][0]["ip"], "10.42.0.9");
         assert_eq!(ep["subsets"][0]["ports"][0]["port"], 10080);
+
+        // Long Service port names (> 15 chars) must be omitted from containerPort
+        // (Kubernetes IANA_SVC_NAME cap) while still preserved in Endpoints.
+        let long_port_svc = K8sService::from_json(&json!({
+            "metadata": {
+                "namespace": "app",
+                "name": "pg-primary",
+                "uid": "uid-3",
+                "annotations": { "latchet.dev/target": "db:5432" }
+            },
+            "spec": {
+                "ports": [{"name": "postgres-primary-tcp", "port": 5432, "protocol": "TCP"}]
+            }
+        }))
+        .unwrap();
+        let ServiceDisposition::Manage(long_plan) = long_port_svc.classify("lab") else {
+            panic!("expected manage");
+        };
+        let long_dep = build_deployment(&cfg, &long_plan, "latchet-operator-join", "LATCHET_JOIN");
+        let port_obj = &long_dep["spec"]["template"]["spec"]["containers"][0]["ports"][0];
+        assert!(port_obj.get("name").is_none());
+        assert_eq!(port_obj["containerPort"], 5432);
+        let long_ep = build_egress_endpoints(&long_plan, Some("10.42.0.10"));
+        assert_eq!(
+            long_ep["subsets"][0]["ports"][0]["name"],
+            "postgres-primary-tcp"
+        );
     }
 }

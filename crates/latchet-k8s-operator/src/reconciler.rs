@@ -102,25 +102,60 @@ impl<A: K8sApi> Reconciler<A> {
                     clear_lb_status,
                 } => {
                     cleaned_proxies.insert(proxy_name.clone());
-                    let done = self
+                    match self
                         .teardown_proxy(&proxy_name, &proxy_pods, Some((&svc, clear_lb_status)))
-                        .await?;
-                    if done {
-                        if has_finalizer {
-                            self.remove_finalizer(&svc).await?;
+                        .await
+                    {
+                        Ok(true) => {
+                            if has_finalizer {
+                                if let Err(error) = self.remove_finalizer(&svc).await {
+                                    warn!(
+                                        namespace = %svc.namespace,
+                                        service = %svc.name,
+                                        proxy = %proxy_name,
+                                        %error,
+                                        "failed removing Service finalizer; will retry"
+                                    );
+                                    summary.needs_fast_requeue = true;
+                                }
+                            }
                         }
-                    } else {
-                        summary.needs_fast_requeue = true;
+                        Ok(false) => {
+                            summary.needs_fast_requeue = true;
+                        }
+                        Err(error) => {
+                            warn!(
+                                namespace = %svc.namespace,
+                                service = %svc.name,
+                                proxy = %proxy_name,
+                                %error,
+                                "failed tearing down proxy for Service; will retry"
+                            );
+                            summary.needs_fast_requeue = true;
+                        }
                     }
                 }
                 ServiceDisposition::Manage(plan) => {
                     summary.active_services += 1;
                     active_proxies.insert(plan.proxy_name.clone());
-                    let converged = self
+                    match self
                         .reconcile_service(&svc, &plan, &status_maps, &proxy_pods)
-                        .await?;
-                    if !converged {
-                        summary.needs_fast_requeue = true;
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            summary.needs_fast_requeue = true;
+                        }
+                        Err(error) => {
+                            warn!(
+                                namespace = %svc.namespace,
+                                service = %svc.name,
+                                proxy = %plan.proxy_name,
+                                %error,
+                                "failed reconciling Service; continuing with remaining Services"
+                            );
+                            summary.needs_fast_requeue = true;
+                        }
                     }
                 }
             }
@@ -130,9 +165,19 @@ impl<A: K8sApi> Reconciler<A> {
         for orphan in existing_proxies {
             if !active_proxies.contains(&orphan) && !cleaned_proxies.contains(&orphan) {
                 info!(proxy = %orphan, "cleaning up orphaned Latchet proxy resources");
-                let done = self.teardown_proxy(&orphan, &proxy_pods, None).await?;
-                if !done {
-                    summary.needs_fast_requeue = true;
+                match self.teardown_proxy(&orphan, &proxy_pods, None).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        summary.needs_fast_requeue = true;
+                    }
+                    Err(error) => {
+                        warn!(
+                            proxy = %orphan,
+                            %error,
+                            "failed cleaning up orphaned proxy; will retry"
+                        );
+                        summary.needs_fast_requeue = true;
+                    }
                 }
             }
         }
@@ -266,6 +311,23 @@ impl<A: K8sApi> Reconciler<A> {
             .await?;
             if ready_ip.is_none() {
                 converged = false;
+            }
+        } else {
+            // If a Service switched from Egress to Expose/LoadBalancer in place,
+            // clean up any previously operator-managed Endpoints object.
+            let ep_path = format!(
+                "/api/v1/namespaces/{}/endpoints/{}",
+                plan.namespace, plan.name
+            );
+            let ep = self.api.request("GET", &ep_path, None, None).await?;
+            if ep.status == 200
+                && ep
+                    .body
+                    .pointer("/metadata/labels/app.kubernetes.io~1managed-by")
+                    .and_then(Value::as_str)
+                    == Some(MANAGED_BY_VALUE)
+            {
+                self.delete_if_present(&ep_path).await?;
             }
         }
 
@@ -424,7 +486,12 @@ impl<A: K8sApi> Reconciler<A> {
             finalizers.push(FINALIZER.to_owned());
         }
         let path = format!("/api/v1/namespaces/{}/services/{}", svc.namespace, svc.name);
-        let patch = json!({ "metadata": { "finalizers": finalizers } });
+        let mut meta = serde_json::Map::new();
+        meta.insert("finalizers".to_owned(), json!(finalizers));
+        if let Some(rv) = &svc.resource_version {
+            meta.insert("resourceVersion".to_owned(), Value::String(rv.clone()));
+        }
+        let patch = json!({ "metadata": Value::Object(meta) });
         let resp = self
             .api
             .request(
@@ -446,7 +513,12 @@ impl<A: K8sApi> Reconciler<A> {
             .cloned()
             .collect();
         let path = format!("/api/v1/namespaces/{}/services/{}", svc.namespace, svc.name);
-        let patch = json!({ "metadata": { "finalizers": remaining } });
+        let mut meta = serde_json::Map::new();
+        meta.insert("finalizers".to_owned(), json!(remaining));
+        if let Some(rv) = &svc.resource_version {
+            meta.insert("resourceVersion".to_owned(), Value::String(rv.clone()));
+        }
+        let patch = json!({ "metadata": Value::Object(meta) });
         let resp = self
             .api
             .request(
@@ -772,6 +844,7 @@ mod tests {
     struct FakeK8s {
         objects: Mutex<BTreeMap<String, Value>>,
         writes: Mutex<Vec<String>>,
+        fail_paths: Mutex<BTreeSet<String>>,
     }
 
     impl FakeK8s {
@@ -816,6 +889,12 @@ mod tests {
                     Some((p, q)) => (p, Some(q)),
                     None => (path.as_str(), None),
                 };
+                if self.fail_paths.lock().unwrap().contains(base_path) {
+                    return Ok(ApiResponse {
+                        status: 409,
+                        body: json!({"message": "injected conflict"}),
+                    });
+                }
 
                 if method == "GET" {
                     if let Some(obj) = store.get(base_path) {
@@ -1268,5 +1347,69 @@ mod tests {
             api.get(svc_path).unwrap()["metadata"]["finalizers"],
             json!([])
         );
+    }
+
+    #[tokio::test]
+    async fn single_service_failure_does_not_block_other_services() {
+        let api = Arc::new(FakeK8s::default());
+        let creds = Arc::new(
+            StaticJoinKeyProvider::new(
+                "latchet-operator-join".to_owned(),
+                "LATCHET_JOIN".to_owned(),
+            )
+            .unwrap(),
+        );
+        let rec = Reconciler::new(Arc::clone(&api), creds, test_cfg());
+
+        // First service (alphabetically `aaa`) will hit an injected 409 on finalizer PATCH.
+        api.insert(
+            "/api/v1/namespaces/default/services/aaa-broken",
+            json!({
+                "metadata": {
+                    "namespace": "default",
+                    "name": "aaa-broken",
+                    "uid": "uid-broken",
+                    "resourceVersion": "10",
+                    "annotations": { "latchet.dev/expose": "true" }
+                },
+                "spec": {
+                    "clusterIP": "10.43.0.30",
+                    "ports": [{"port": 80, "protocol": "TCP"}]
+                }
+            }),
+        );
+        api.insert(
+            "/api/v1/namespaces/default/services/zzz-healthy",
+            json!({
+                "metadata": {
+                    "namespace": "default",
+                    "name": "zzz-healthy",
+                    "uid": "uid-healthy",
+                    "resourceVersion": "11",
+                    "annotations": { "latchet.dev/expose": "true" }
+                },
+                "spec": {
+                    "clusterIP": "10.43.0.31",
+                    "ports": [{"port": 80, "protocol": "TCP"}]
+                }
+            }),
+        );
+        api.fail_paths
+            .lock()
+            .unwrap()
+            .insert("/api/v1/namespaces/default/services/aaa-broken".to_owned());
+
+        let summary = rec.reconcile_all().await.unwrap();
+        assert_eq!(summary.active_services, 2);
+        assert!(summary.needs_fast_requeue);
+
+        let healthy_proxy = proxy_resource_name("default", "zzz-healthy");
+        let healthy_names = ProxyResourceNames::for_proxy(&healthy_proxy);
+        assert!(api
+            .get(&format!(
+                "/apis/apps/v1/namespaces/latchet-system/deployments/{}",
+                healthy_names.deployment
+            ))
+            .is_some());
     }
 }

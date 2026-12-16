@@ -16,7 +16,6 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "latchet-operator.selectorLabels" . | nindent 8 }}
         {{- include "latchet-operator.labels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ $fullname }}
@@ -66,6 +65,9 @@ spec:
             - {{ .Values.joinSecret.key | quote }}
             {{- end }}
           {{- if .Values.probes.enabled }}
+          {{- $resync := int .Values.resyncSeconds }}
+          {{- $readyAge := add $resync 30 }}
+          {{- $liveAge := add (mul $resync 2) 60 }}
           livenessProbe:
             exec:
               command:
@@ -74,7 +76,7 @@ spec:
                 - --ready-file
                 - /var/run/latchet-operator/ready
                 - --max-age-secs
-                - "120"
+                - {{ $liveAge | quote }}
             initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
@@ -87,7 +89,7 @@ spec:
                 - --ready-file
                 - /var/run/latchet-operator/ready
                 - --max-age-secs
-                - "60"
+                - {{ $readyAge | quote }}
             initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}

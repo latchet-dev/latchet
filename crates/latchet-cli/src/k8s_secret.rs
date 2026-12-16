@@ -64,7 +64,23 @@ impl K8sSecretStore {
         secret_name: String,
         namespace_override: Option<String>,
     ) -> Result<Self, ErrorObject> {
-        validate_k8s_name(&secret_name, "Secret name", 253, true)?;
+        Self::from_env_for(
+            secret_name,
+            namespace_override,
+            "Secret name",
+            "--state-secret",
+            "--state-secret-namespace",
+        )
+    }
+
+    fn from_env_for(
+        resource_name: String,
+        namespace_override: Option<String>,
+        name_label: &str,
+        flag_name: &str,
+        ns_flag_name: &str,
+    ) -> Result<Self, ErrorObject> {
+        validate_k8s_name(&resource_name, name_label, 253, true)?;
         let namespace = match namespace_override {
             Some(ns) if !ns.trim().is_empty() => ns.trim().to_owned(),
             _ => {
@@ -78,9 +94,9 @@ impl K8sSecretStore {
                                 ns_path.display()
                             ),
                         )
-                        .with_hint(
-                            "Mount the ServiceAccount token (automountServiceAccountToken: true) or set --state-secret-namespace.",
-                        )
+                        .with_hint(format!(
+                            "Mount the ServiceAccount token (automountServiceAccountToken: true) or set {ns_flag_name}."
+                        ))
                     })?
                     .trim()
                     .to_owned()
@@ -88,7 +104,7 @@ impl K8sSecretStore {
         };
         validate_k8s_name(&namespace, "namespace", 63, false)?;
 
-        let (api_addr, host) = resolve_api_endpoint()?;
+        let (api_addr, host) = resolve_api_endpoint(flag_name)?;
         let server_name = server_name_for_host(&host)?;
 
         let ca_path = std::env::var_os("LATCHET_K8S_CA_FILE")
@@ -125,7 +141,7 @@ impl K8sSecretStore {
             api_addr,
             server_name,
             namespace,
-            secret_name,
+            secret_name: resource_name,
             token_path,
             tls: TlsConnector::from(Arc::new(client_config)),
         })
@@ -435,7 +451,13 @@ impl K8sStatusPublisher {
         namespace_override: Option<String>,
     ) -> Result<Self, ErrorObject> {
         // Reuse the same in-cluster TLS, CA, token, and name-validation setup.
-        let store = K8sSecretStore::from_env(configmap_name, namespace_override)?;
+        let store = K8sSecretStore::from_env_for(
+            configmap_name,
+            namespace_override,
+            "ConfigMap name",
+            "--status-configmap",
+            "--status-configmap-namespace",
+        )?;
         Ok(Self { store })
     }
 
@@ -640,7 +662,7 @@ fn validate_k8s_name(
     Ok(())
 }
 
-fn resolve_api_endpoint() -> Result<(String, String), ErrorObject> {
+fn resolve_api_endpoint(flag_name: &str) -> Result<(String, String), ErrorObject> {
     if let Ok(override_addr) = std::env::var("LATCHET_K8S_API_ADDR") {
         let trimmed = override_addr.trim();
         if !trimmed.is_empty() {
@@ -651,16 +673,16 @@ fn resolve_api_endpoint() -> Result<(String, String), ErrorObject> {
     let host = std::env::var("KUBERNETES_SERVICE_HOST").map_err(|_| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,
-            "KUBERNETES_SERVICE_HOST is not set; --state-secret requires a Kubernetes pod environment.",
+            format!("KUBERNETES_SERVICE_HOST is not set; {flag_name} requires a Kubernetes pod environment."),
         )
-        .with_hint("Run inside Kubernetes or omit --state-secret to store state on disk.")
+        .with_hint(format!("Run inside Kubernetes or omit {flag_name}."))
     })?;
     let port = std::env::var("KUBERNETES_SERVICE_PORT").map_err(|_| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,
-            "KUBERNETES_SERVICE_PORT is not set; --state-secret requires a Kubernetes pod environment.",
+            format!("KUBERNETES_SERVICE_PORT is not set; {flag_name} requires a Kubernetes pod environment."),
         )
-        .with_hint("Run inside Kubernetes or omit --state-secret to store state on disk.")
+        .with_hint(format!("Run inside Kubernetes or omit {flag_name}."))
     })?;
     let host = host.trim().to_owned();
     let port = port.trim();

@@ -326,6 +326,10 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
         if *shutdown_rx.borrow() {
             break;
         }
+        // Drain coalesced wakeups BEFORE reconciling so any watch event that
+        // arrives while `reconcile_all` is running stays queued for the next turn.
+        while wake_rx.try_recv().is_ok() {}
+
         let next_wait = match reconciler.reconcile_all().await {
             Ok(summary) => {
                 write_ready_heartbeat(&cli.ready_file);
@@ -340,9 +344,6 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
                 Duration::from_secs(3)
             }
         };
-
-        // Drain any coalesced wakeups queued during the reconcile pass.
-        while wake_rx.try_recv().is_ok() {}
 
         tokio::select! {
             changed = shutdown_rx.changed() => {
