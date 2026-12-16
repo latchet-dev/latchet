@@ -14,7 +14,7 @@ to be interpreted as described in RFC 2119.
 
 * **Default on, opt-out only narrows.** Peer-relay hosting is enabled by default
   on eligible daemon nodes. Both the local node operator
-  (`latchet set --relay=off`) and the network administrator (server admin CLI or
+  (`latchet set relay off`) and the network administrator (server admin CLI or
   hosted panel/API) may opt a node out. Opt-out switches ONLY narrow: neither
   side can force an ineligible or opted-out node to host peer relaying.
 * **Automatic candidate selection.** The control plane picks peer-relay
@@ -46,7 +46,7 @@ hold:
    MAY use peer relays, MUST announce `offer_host: false`, and MUST NOT host
    peer relaying.
 2. **Local consent.** `R`'s local relay setting is `on` (the daemon default).
-   Nodes opted out via `latchet set --relay=off`, `latchet up --relay=off`, or
+   Nodes opted out via `latchet set relay off`, `latchet up --relay=off`, or
    declarative config `relay: false` MUST announce `offer_host: false`.
 3. **Administrator permission.** Neither the network-wide peer-relay switch nor
    the per-node exclusion for `R` is set to off by an administrator.
@@ -168,7 +168,7 @@ platform-relay chaining.
 A peer relay behind a NAT works without manual port forwarding:
 
 1. **Direct attempt first.** Client `A` sends `HELLO` (`0x20`) directly to the
-   peer relay `R`'s published UDP candidates (`addrs` from `peer_relays`). If
+   peer relay `R`'s published UDP candidates (`udp` from `peer_relays`). If
    `R` already holds an open direct path to `A` (Tier 1), has a public IP, or
    sits behind an endpoint-independent NAT with an open mapping, `R` replies
    directly with `CHALLENGE` (`0x21`) in one RTT.
@@ -287,7 +287,7 @@ the pre-authentication defense in `latchet-relay`):
   default). Clients re-authenticate on the existing peer-relay session when
   remaining lifetime drops below 600 seconds and a newer ticket is available.
 * **Revocation / opt-out:**
-  * Local opt-out (`latchet set --relay=off`) tears down all hosted sessions on
+  * Local opt-out (`latchet set relay off`) tears down all hosted sessions on
     `R` immediately (`<= 1 s`).
   * Admin exclusion pushes `host_allowed: false` to `R` and removes `R` from
     peers' `peer_relays` lists; `R` MUST tear down all hosted sessions within
@@ -694,11 +694,9 @@ or platform relays as a client.
 
 ### 8.1 Local machine opt-out (`latchet` CLI)
 
-* **Runtime setting:** `latchet set --relay=off` opts the local daemon out of
-  hosting; `latchet set --relay=on` restores local consent. The positional form
-  `latchet set relay off|on` (matching existing settings `router`, `tun`,
-  `gateway`, and `local-proxy`) MUST be accepted as a mutually exclusive
-  equivalent CLI form.
+* **Runtime setting:** `latchet set relay off` opts the local daemon out of
+  hosting; `latchet set relay on` restores local consent (consistent with
+  existing settings `router`, `tun`, `gateway`, and `local-proxy`).
 * **Start-time / declarative override:** `latchet up --relay=off` (or
   `--relay=on`) and declarative config (`relay off` in line-oriented config or
   `"relay": false` in JSON config) declare the setting. Consistent with existing
@@ -707,7 +705,7 @@ or platform relays as a client.
 * **Persistence:** Stored in `node-config.json` as optional `relay: bool`
   (omitted / absent defaults to `true`, preserving full forward/backward
   compatibility with 0.2.x `node-config.json` files).
-* **Immediate effect:** Switching `--relay=off` immediately clears the local
+* **Immediate effect:** Switching `relay` to `off` immediately clears the local
   peer-relay session table, stops answering host-side `0x20`/`0x23`/`0x26`/
   `0x29` frames, and sends `set_peer_relay { capable: true, offer_host: false }`
   to the control plane.
@@ -738,7 +736,7 @@ Admin controls exist ONLY on the server's owner-only local Unix admin socket
   each node's peer-relay state (`forwarding`, `standby`, `disabled_local`,
   `excluded_admin`, `ineligible`) with an admin toggle (`PATCH /api/v1/networks/{network_id}/nodes/{node_id}`,
   body `{"peer_relay_allowed": false|true}`). Turning it on only removes the
-  admin exclusion; it never overrides a node's local `--relay=off` or SDK/mobile
+  admin exclusion; it never overrides a node's local `relay off` or SDK/mobile
   ineligibility.
 * **Network-wide control:** Network settings expose a **"Peer relays"** toggle
   (`PATCH /api/v1/networks/{network_id}/settings`, body
@@ -766,7 +764,7 @@ never queued):
 | Pre-auth unproven global datagram rate | 500 pkt/s (burst 1,000) | 2,000 pkt/s |
 | Pre-auth source table capacity (`source_table_capacity`, keyed by `PreAuthSourceKey::{UdpIp(IpAddr), PlatformPeer(NodeId)}`) | 256 | 512 |
 | Pre-auth per-source datagrams / `HELLO`s | 50/s (burst 100) / 10/s (burst 20) | 100/s / 20/s |
-| Failed `AUTH` attempts per source IP per minute | 10 / min | 10 / min |
+| Failed `AUTH` attempts per source key per minute | 10 / min | 10 / min |
 | `PEER_GONE` rate | 1/s per `(src, dst)`, 10/s per `src`, pair table 32 | 1/s / 10/s |
 | Control-triggered NAT punch outbound rate | 10 pkt/s global (burst 20), `<= 4` addrs/event | 10 pkt/s |
 | TCP/TLS fallback connections (`max_tcp_connections`) | 0 (disabled) | 0 |
@@ -809,7 +807,7 @@ Host self-protection rules:
 |---|---|
 | `forwarding` | Hosting is active and `active_sessions > 0` |
 | `standby` | Hosting is active and ready, `active_sessions == 0` |
-| `disabled_local` | Opted out locally (`latchet set --relay=off` or start flag/config) |
+| `disabled_local` | Opted out locally (`latchet set relay off` or start flag/config) |
 | `excluded_admin` | Excluded by administrator (per-node or network-wide) |
 | `ineligible` | Online but not currently qualified (UDP unreachable, paused, or 0.2.x server) |
 
@@ -820,7 +818,7 @@ Human-readable `latchet status` shows a single summary line, for example:
 
 * `Peer relay: forwarding (3/64 sessions, 403 KiB/s of 10 MiB/s cap, 20.0 MiB relayed)`
 * `Peer relay: standby (on, 0/64 sessions, 10 MiB/s cap)`
-* `Peer relay: off (disabled locally; run latchet set --relay=on to enable)`
+* `Peer relay: off (disabled locally; run latchet set relay on to enable)`
 * `Peer relay: off (excluded by administrator)`
 
 In `latchet peers` and `latchet peers --json`, a peer currently reached via a
@@ -840,7 +838,7 @@ only and MUST NOT appear in control-plane `netmap` wire payloads.
    post-quantum hybrid key exchange (`X25519MLKEM768` where supported).
 2. **Zero per-client state before authentication.** Before `AUTH` succeeds, the
    peer-relay host stores zero per-client protocol state. `HELLO` returns only a
-   stateless 16-byte HMAC-SHA256 cookie; the fixed-capacity source IP limiter is
+   stateless 16-byte HMAC-SHA256 cookie; the fixed-capacity source limiter is
    charged only after a valid cookie proves return-routability (with a coarse
    global unproven bucket bounding spoofed floods).
 3. **Strict anti-amplification.** Every pre-auth and control reply is no larger
@@ -888,7 +886,7 @@ section 8.3). See also [Threat model](../threat-model.md).
   10.2).
 * **Disrupt availability on its own path** by dropping, delaying, reordering, or
   corrupting ciphertext, forging `PEER_GONE`, or refusing `AUTH`. Clients detect
-  stalls within **2 seconds**, fail over automatically to direct UDP, another
+  stalls within **2 to 5 seconds**, fail over automatically to direct UDP, another
   peer relay, or a platform relay, and place the host in exponential cooldown
   (`30 s..600 s`).
 * **Misroute ciphertext or forge `RECV.src`** among its sessions. Receiving
@@ -986,10 +984,10 @@ Tailscale's operational constraints:
 
 | Aspect | Tailscale Peer Relays | Latchet Peer Relay | Why Latchet's design is safe |
 |---|---|---|---|
-| **Activation** | Manual opt-in per relay (`--relay-server-port`) plus explicit ACL `grants` required before use | On by default for eligible daemons; automatic control-plane selection; local (`latchet set --relay=off`) and admin opt-outs only narrow | Hosting grants zero application policy (`allow_in`/`allow_out`); either opt-out tears down hosted sessions within seconds |
+| **Activation** | Manual opt-in per relay (`--relay-server-port`) plus explicit ACL `grants` required before use | On by default for eligible daemons; automatic control-plane selection; local (`latchet set relay off`) and admin opt-outs only narrow | Hosting grants zero application policy (`allow_in`/`allow_out`); either opt-out tears down hosted sessions within seconds |
 | **Listening ports** | Dedicated static UDP port per peer relay plus manual router port forwarding / cloud firewall rule | Zero extra ports: reuses the node's existing data-plane UDP socket via disjoint first-byte demux | No new internet-facing listening port added to the host |
 | **Relay behind NAT** | Relay node itself must be directly reachable on its configured UDP port; fails behind restricted NAT without port forwarding | Works behind NAT via existing verified direct paths (Tier 1) or control-coordinated bounded NAT punching (Tier 2/3) | Punch triggers are server-authorized, capped at 4 validated endpoints, rate-limited on server and host, keep zero pre-auth state, and never amplify |
 | **Platform relay / multi-hop chaining** | Single-hop UDP peer relay only; independent fallback to TCP DERP | Chains with platform relays and `0x2B`/`0x2C` multi-hop (`A --UDP--> R --Platform--> B`), capped at 1 peer relay + 1 platform path | End-to-end QUIC/TLS 1.3 ciphertext stays pinned to peer keys; peer relay never joins the trusted inter-relay `0x2C` backbone; unmodified 0.2.x platform relays enforce network isolation |
 | **Ticket & auth scoping** | ACL capability grants + VNI allocation | Control-signed domain-separated `peer-relay-ticket/1` bound to `(node, net, relay, exp)`, 30 min default lifetime, stateless HMAC-SHA256 cookie, `node_sig` bound to `relay_key` | Prevents cross-network, cross-relay, and platform-vs-peer ticket confusion; zero state before `AUTH`; anti-amplification on every reply |
 | **SDK / mobile footprint** | Shared client architecture; operators must avoid enabling on constrained devices | Structurally daemon-only; SDKs and mobile builds never link `latchet-relay-core` | Zero SDK binary growth and zero mobile battery impact by construction |
-| **Host resource caps & failover** | Relies mainly on ACL scoping for access control | Built-in tight host caps (`64` sessions, `10 MiB/s` total, `5 MiB/s` per session, `< 256 KiB` tables, non-blocking drop) + 2 s QUIC stall failover + `30 s..600 s` cooldown | Bounds host CPU/RAM/uplink impact and recovers quickly from overloaded or malicious peer relays without trusting peer-relay `observed_addr` |
+| **Host resource caps & failover** | Relies mainly on ACL scoping for access control | Built-in tight host caps (`64` sessions, `10 MiB/s` total, `5 MiB/s` per session, `< 256 KiB` tables, non-blocking drop) + 2–5 s QUIC stall failover + `30 s..600 s` cooldown | Bounds host CPU/RAM/uplink impact and recovers quickly from overloaded or malicious peer relays without trusting peer-relay `observed_addr` |

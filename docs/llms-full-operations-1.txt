@@ -1064,7 +1064,7 @@ Compromising a node that hosts peer relaying gives an attacker:
   network and are exchanging ciphertext of observed timing and volume. Networks
   requiring strict metadata isolation between segments can exclude untrusted
   nodes or turn peer relay off at the administrator level (local
-  `latchet set --relay=off` and admin exclusion switches only narrow).
+  `latchet set relay off` and admin exclusion switches only narrow).
 - **Denial of service on its own relay path.** Dropping, delaying, reordering,
   or corrupting ciphertext, emitting spurious `PEER_GONE`, or refusing `AUTH`.
   Clients detect stalls within 2 to 5 seconds (`clamp(max(2 s, 3 * srtt), 2 s, 5 s)`),
