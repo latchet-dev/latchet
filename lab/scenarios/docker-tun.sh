@@ -46,10 +46,16 @@ host_lock_fd=
 host_instance_tag="$(python3 -c 'import hashlib; print(hashlib.sha256(b"/var/lib/latchet-tun").hexdigest()[:8])')"
 
 cleanup_stale_resources() {
+    local stale
     docker stop -t 15 "$host_tun_ctr" >/dev/null 2>&1 || true
     docker rm -f "$host_tun_ctr" "$neg1_ctr" "$neg2_ctr" "$neg3_ctr" "$server_ctr" >/dev/null 2>&1 || true
     if [ -n "$work" ] && [ -f "$work/compose.yml" ]; then
         docker compose -p "$compose_project" -f "$work/compose.yml" down --remove-orphans >/dev/null 2>&1 || true
+    fi
+    stale="$(docker ps -aq --filter "label=com.docker.compose.project=${compose_project}" 2>/dev/null || true)"
+    if [ -n "$stale" ]; then
+        # shellcheck disable=SC2086
+        docker rm -f $stale >/dev/null 2>&1 || true
     fi
     docker volume rm \
         "$server_vol" \
@@ -60,7 +66,10 @@ cleanup_stale_resources() {
 }
 
 strip_leftover_hosts_block() {
-    if [ -w /etc/hosts ] && grep -q "# latchet\[${host_instance_tag}\]:" /etc/hosts 2>/dev/null; then
+    if ! grep -q "# latchet\[${host_instance_tag}\]:" /etc/hosts 2>/dev/null; then
+        return 0
+    fi
+    if [ -w /etc/hosts ]; then
         python3 - "$host_instance_tag" <<'PY' || true
 import pathlib, sys
 tag = sys.argv[1]
@@ -82,6 +91,19 @@ for line in lines:
         out.append(line)
 p.write_text("".join(out), encoding="utf-8")
 PY
+    elif docker image inspect "$cli_image" >/dev/null 2>&1; then
+        docker run --rm --user 0 --entrypoint sh -v /etc/hosts:/etc/hosts "$cli_image" -c '
+tag="$1"
+begin="# latchet[$tag]: managed host names below, do not edit"
+end="# latchet[$tag]: end of managed host names"
+tmp="$(mktemp)"
+awk -v b="$begin" -v e="$end" '\''
+  $0 == b { skip=1; next }
+  skip && $0 == e { skip=0; next }
+  !skip { print }
+'\'' /etc/hosts > "$tmp" && cat "$tmp" > /etc/hosts
+rm -f "$tmp"
+' sh "$host_instance_tag" >/dev/null 2>&1 || true
     fi
 }
 
@@ -235,8 +257,17 @@ if ! docker image inspect "$web_image" >/dev/null 2>&1; then
 fi
 
 step='server-init'
-docker network create "$net" >/dev/null
-subnet="$(docker network inspect -f '{{(index .IPAM.Config 0).Subnet}}' "$net")"
+# Explicitly specify --subnet so `docker run --ip` works on Docker < 29.0.4
+# (including GitHub Actions ubuntu-latest with Docker 28.x).
+subnet=
+for octet in $(( (slot * 3 + 10) % 240 + 10 )) $(seq 10 250); do
+    candidate="10.251.${octet}.0/24"
+    if docker network create --subnet "$candidate" "$net" >/dev/null 2>&1; then
+        subnet="$candidate"
+        break
+    fi
+done
+[ -n "$subnet" ] || { echo "could not allocate subnet for $net" >&2; exit 1; }
 server_ip="$(python3 -c 'import ipaddress,sys; net=ipaddress.ip_network(sys.argv[1]); print(net.network_address + 11)' "$subnet")"
 init_json="$(docker run --rm -v "${server_vol}:/data" "$server_image" \
     --json --data /data init --listen 0.0.0.0:17300 --relay 0.0.0.0:17301 --advertise "$server_ip")"
@@ -289,7 +320,7 @@ PY
 docker rm -f "$neg2_ctr" >/dev/null
 
 # 3) Root + cap-drop ALL + cap-add NET_ADMIN on default /var/lib/latchet must hint LATCHET_STATE_DIR=/var/lib/latchet-tun.
-neg3_out="$(docker run --name "$neg3_ctr" --network "$net" \
+neg3_out="$(timeout 30 docker run --name "$neg3_ctr" --network "$net" \
     --user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true \
     --device /dev/net/tun \
     -e LATCHET_JOIN="$join_key" -e LATCHET_NAME="neg-statedir-${slot}" \
