@@ -1,4 +1,4 @@
-# Latchet CLI and daemon image (glibc build), built entirely from local artifacts.
+# Latchet CLI and daemon image (glibc build) with iproute2 for TUN mode.
 # Non-TUN mode runs unprivileged as `latchet` (uid 10001) with cap_drop: [ALL].
 # TUN mode runs with `--user 0 --cap-drop ALL --cap-add NET_ADMIN
 # --security-opt no-new-privileges:true --device /dev/net/tun` and
@@ -16,7 +16,6 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update \
 
 COPY latchet /usr/local/bin/latchet
 ENV LATCHET_STATE_DIR=/var/lib/latchet
-VOLUME ["/var/lib/latchet"]
 USER latchet
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/latchet", "status", "--ready"]

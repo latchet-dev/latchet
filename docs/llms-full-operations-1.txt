@@ -1716,7 +1716,7 @@ Runs the TUN device in the Linux host's network namespace so every program on
 the host reaches peers by name, like installing the CLI directly on the host.
 **Warning:** this modifies the host's routing table (adds `latchet0` and routes
 for the local address block and approved route targets) and edits the host's
-`/etc/hosts` (plus `/etc/resolv.conf` if you mount it).
+`/etc/hosts` (plus `/etc/resolv.conf` if you mount it with `--dns=resolv-conf`).
 
 Mounting `/etc/hosts:/etc/hosts` works on every Linux host (including hosts
 running `systemd-resolved`) for node names and exact custom names. On hosts

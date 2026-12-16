@@ -2210,7 +2210,7 @@ pub fn block_route_failure(error: io::Error) -> BridgeStartError {
     if error.kind() == io::ErrorKind::AddrInUse {
         return BridgeStartError::BlockTaken(error.to_string());
     }
-    if error.kind() == io::ErrorKind::NotFound {
+    if error.kind() == io::ErrorKind::NotFound && crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
         return BridgeStartError::Failed(
             ErrorObject::new(
                 ErrorCode::IoError,

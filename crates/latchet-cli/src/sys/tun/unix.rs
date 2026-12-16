@@ -88,7 +88,16 @@ fn proc_cap_info(status: &str) -> (bool, bool) {
         .is_some_and(|id| id == "0");
     let cap_net_admin_in_bnd = field("CapBnd:")
         .and_then(|mut caps| caps.next())
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .and_then(|hex| {
+            // Take the low 64 bits so future kernels with wider capability
+            // masks never fail to parse CAP_NET_ADMIN (bit 12).
+            let low = hex
+                .len()
+                .checked_sub(16)
+                .and_then(|start| hex.get(start..))
+                .unwrap_or(hex);
+            u64::from_str_radix(low, 16).ok()
+        })
         .is_some_and(|mask| (mask & CAP_NET_ADMIN_MASK) != 0);
     (euid_is_root, cap_net_admin_in_bnd)
 }
@@ -175,20 +184,11 @@ fn permission_hint_for(
     container: bool,
     proc_status: &str,
 ) -> String {
-    if container {
-        let (euid_is_root, has_net_admin_bnd) = proc_cap_info(proc_status);
-        if !euid_is_root && has_net_admin_bnd {
-            return String::from(
-                "This container runs as a non-root user, so --cap-add NET_ADMIN does not take effect. Run with --user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun -e LATCHET_STATE_DIR=/var/lib/latchet-tun.",
-            );
-        }
-        return String::from(
-            "Run the container with --user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun -e LATCHET_STATE_DIR=/var/lib/latchet-tun.",
-        );
-    }
     // Running the script again replaces the unit and the binary, so only a
     // unit it wrote is sent there; a hand-written or packaged one is not.
-    // The script cannot give a user unit the capability.
+    // The script cannot give a user unit the capability. This takes precedence
+    // over container detection so systemd-in-container installs keep getting
+    // the installer hint.
     let installed_service = under_systemd
         && drop_in.lines().any(|line| line.starts_with(INSTALLER_MARK))
         && cgroup.lines().any(|line| {
@@ -198,12 +198,22 @@ fn permission_hint_for(
                 && !path.contains("/user@")
         });
     if installed_service {
-        format!(
+        return format!(
             "Run the install script again with --tun: curl -fsSL {download_base} | sh -s -- --tun"
-        )
-    } else {
-        String::from("Start the daemon as root or with the CAP_NET_ADMIN capability.")
+        );
     }
+    if container {
+        let (euid_is_root, has_net_admin_bnd) = proc_cap_info(proc_status);
+        if !euid_is_root && has_net_admin_bnd {
+            return String::from(
+                "This container runs as a non-root user, so CAP_NET_ADMIN (--cap-add NET_ADMIN) does not take effect. Run with --user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun -e LATCHET_STATE_DIR=/var/lib/latchet-tun.",
+            );
+        }
+        return String::from(
+            "Grant CAP_NET_ADMIN and pass /dev/net/tun: run the container with --user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun -e LATCHET_STATE_DIR=/var/lib/latchet-tun.",
+        );
+    }
+    String::from("Start the daemon as root or with the CAP_NET_ADMIN capability.")
 }
 
 /// How to get TUN mode back after the device failed without a hint of its own.
@@ -436,19 +446,51 @@ mod tests {
             non_root_with_bnd,
         );
         assert!(hint.contains("non-root"), "{hint}");
+        assert!(hint.contains("CAP_NET_ADMIN"), "{hint}");
         assert!(hint.contains("--user 0"), "{hint}");
         assert!(hint.contains("--cap-add NET_ADMIN"), "{hint}");
         assert!(
             hint.contains("LATCHET_STATE_DIR=/var/lib/latchet-tun"),
             "{hint}"
         );
+        assert!(!hint.contains("without --tun"), "{hint}");
+        for platform in ["Linux", "macOS", "Windows"] {
+            assert!(!hint.contains(platform), "{hint}");
+        }
+
+        // Wider-than-64-bit CapBnd still detects bit 12.
+        let wide_bnd = "Uid:\t10001\t10001\t10001\t10001\nCapBnd:\t000000010000000000001000\n";
+        let hint = super::permission_hint_for(false, "", "", "https://get.example", true, wide_bnd);
+        assert!(hint.contains("non-root"), "{hint}");
 
         let root_no_cap = "Uid:\t0\t0\t0\t0\nCapBnd:\t0000000000000000\n";
         let hint =
             super::permission_hint_for(false, "", "", "https://get.example", true, root_no_cap);
         assert!(!hint.contains("non-root"), "{hint}");
+        assert!(hint.contains("CAP_NET_ADMIN"), "{hint}");
         assert!(hint.contains("--cap-add NET_ADMIN"), "{hint}");
         assert!(hint.contains("--device /dev/net/tun"), "{hint}");
+        assert!(!hint.contains("without --tun"), "{hint}");
+        for platform in ["Linux", "macOS", "Windows"] {
+            assert!(!hint.contains(platform), "{hint}");
+        }
+
+        // An installer-managed systemd unit inside a container keeps the installer hint.
+        let installed =
+            "# Written by the Latchet install script; it replaces this file.\n[Service]\n";
+        let hint = super::permission_hint_for(
+            true,
+            "0::/system.slice/latchet.service\n",
+            installed,
+            "https://get.example",
+            true,
+            root_no_cap,
+        );
+        assert_eq!(
+            hint,
+            "Run the install script again with --tun: curl -fsSL https://get.example | sh -s -- --tun"
+        );
+        assert!(!hint.contains("CAP_NET_ADMIN"), "{hint}");
 
         let open_err =
             super::open_failure_for(&std::io::Error::from(std::io::ErrorKind::NotFound), true);

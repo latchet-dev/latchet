@@ -67,9 +67,9 @@ services:
       LATCHET_STATE_DIR: /var/lib/latchet-tun
       LATCHET_JOIN: "${LATCHET_JOIN:-}"
     volumes:
-      - latchet-cli-state:/var/lib/latchet-tun
+      - latchet-cli-tun-state:/var/lib/latchet-tun
 
 volumes:
   latchet-server-data:
   latchet-relay-data:
-  latchet-cli-state:
+  latchet-cli-tun-state:

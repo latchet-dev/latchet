@@ -1,4 +1,4 @@
-<!-- source-sha256: 71a54c8a16bfb2dc24f52e8dcae586658fcb502fcc344397f61f30da090d60c6 -->
+<!-- source-sha256: 14106562b3a84b56d5ccd6fcd973d8cd099bcea022db6868c25903b05b7e3f56 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
