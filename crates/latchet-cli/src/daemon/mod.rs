@@ -112,6 +112,8 @@ pub struct UpOptions {
     pub gateway: bool,
     /// Serve routed requests to external targets.
     pub router: bool,
+    /// Explicitly allow or disallow peer-relay hosting at start (`--relay=on|off`).
+    pub relay: Option<bool>,
     /// Run the cross-organization mode with the objects in this directory.
     pub cross_org_dir: Option<PathBuf>,
     /// Firewall mark for every socket the daemon opens.
@@ -528,6 +530,19 @@ async fn run_session(
         }
     };
 
+    let want_relay = options
+        .relay
+        .or(initial_desired.relay)
+        .unwrap_or_else(|| saved.relay_enabled());
+    let mut peer_relay_host_slot: Option<Arc<crate::peer_relay::DaemonPeerRelayHost>> = None;
+    node.install_peer_relay_host_with(|local_id, seed| {
+        let host = crate::peer_relay::DaemonPeerRelayHost::new(local_id, seed, want_relay);
+        peer_relay_host_slot = Some(Arc::clone(&host));
+        host
+    });
+    let peer_relay_host = peer_relay_host_slot.expect("daemon peer-relay host installed");
+    node.set_peer_relay_offer_host(want_relay);
+
     if let Some((store, digest)) = &secret_sync {
         let mut guard = digest.lock().await;
         if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
@@ -598,6 +613,7 @@ async fn run_session(
     let state = DaemonState {
         inner: Arc::new(StateInner {
             node: node.clone(),
+            peer_relay_host,
             state_dir: state_dir.clone(),
             socket_address,
             started_unix,
@@ -1236,6 +1252,7 @@ impl WaitingStatus {
             access: Default::default(),
             saved: Default::default(),
             settings: None,
+            peer_relay: None,
         }
     }
 
@@ -1674,6 +1691,7 @@ pub struct DaemonState {
 
 struct StateInner {
     node: Node,
+    peer_relay_host: Arc<crate::peer_relay::DaemonPeerRelayHost>,
     state_dir: PathBuf,
     socket_address: String,
     started_unix: u64,
@@ -1711,6 +1729,11 @@ impl DaemonState {
         };
         view.access = self.inner.access.view();
         view.settings = self.settings_view().ok();
+        view.peer_relay = view::peer_relay_view(
+            &self.inner.node,
+            self.inner.node.peer_relay_offer_host(),
+            !self.inner.persist,
+        );
         view
     }
 
@@ -1739,6 +1762,12 @@ impl DaemonState {
         if let Some(want_router) = desired.router {
             if self.inner.node.is_router() != want_router {
                 self.inner.node.set_router(want_router)?;
+            }
+        }
+        if let Some(want_relay) = desired.relay {
+            if self.inner.node.peer_relay_offer_host() != want_relay {
+                self.inner.peer_relay_host.set_local_enabled(want_relay);
+                self.inner.node.set_peer_relay_offer_host(want_relay);
             }
         }
 
@@ -2787,6 +2816,7 @@ impl DaemonState {
             tun: self.inner.access.wants_tun(),
             gateway: self.inner.declared.iter().any(|name| name == "gateway") || saved.gateway,
             local_proxy: self.inner.access.local_proxy().address.clone(),
+            relay: self.inner.node.peer_relay_offer_host(),
             declared: self.inner.declared.clone(),
             error: self
                 .inner
@@ -2815,6 +2845,20 @@ impl DaemonState {
         }
         if let settings::Change::Router(on) = change {
             self.inner.node.set_router(on)?;
+            *self.inner.setting_error.lock().expect("setting error") = None;
+            return value(json!({ "name": change.name(), "restart": false }));
+        }
+        if let settings::Change::Relay(on) = change {
+            if self.inner.persist {
+                let before = self.saved_preferences()?;
+                let after = change.applied_to(before);
+                if after != before {
+                    let location = StateLocation::directory(self.inner.state_dir.clone());
+                    latchet_core::state::save_preferences(&location, &after)?;
+                }
+            }
+            self.inner.peer_relay_host.set_local_enabled(on);
+            self.inner.node.set_peer_relay_offer_host(on);
             *self.inner.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));
         }
@@ -3421,6 +3465,7 @@ mod tests {
             access: Default::default(),
             saved: Default::default(),
             settings: None,
+            peer_relay: None,
         };
         let state_dir = Path::new("/tmp/state");
         let unjoined = started_lines(&status, state_dir);

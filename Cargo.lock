@@ -423,6 +423,7 @@ dependencies = [
  "latchet-audit",
  "latchet-core",
  "latchet-proto",
+ "latchet-relay-core",
  "latchet-tun",
  "rcgen",
  "ring",

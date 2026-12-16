@@ -1259,6 +1259,7 @@ mod tests {
             ephemeral: false,
             gateway: false,
             router: false,
+            relay: None,
             cross_org_dir: None,
             bypass_mark: None,
             exit_node: false,

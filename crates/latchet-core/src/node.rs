@@ -1679,6 +1679,23 @@ impl Node {
         }
     }
 
+    /// Builds and installs a daemon-only peer-relay host using this node's Ed25519
+    /// identity without exposing the raw seed outside the constructor closure.
+    pub fn install_peer_relay_host_with<F>(&self, build: F)
+    where
+        F: FnOnce(NodeId, &[u8; 32]) -> Arc<dyn path::peer_relay::PeerRelayHost>,
+    {
+        let host = build(self.inner.node_id(), &self.inner.identity.to_seed());
+        self.install_peer_relay_host(host);
+    }
+
+    /// True unless the current control connection returned `unknown_method` on `set_peer_relay`.
+    pub fn peer_relay_server_supported(&self) -> bool {
+        self.inner
+            .peer_relay_server_supported
+            .load(Ordering::Acquire)
+    }
+
     /// Sets whether this node offers to host peer relays for other nodes in the network.
     ///
     /// Defaults to `false` (SDK/client-only). The CLI daemon enables it unless opted out locally.

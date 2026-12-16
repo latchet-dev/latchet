@@ -90,6 +90,15 @@ pub enum Switch {
     Off,
 }
 
+/// Whether the daemon offers to host peer relays (`--relay=on|off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RelayMode {
+    /// Offer to host peer relays for other nodes in the network (default).
+    On,
+    /// Never host peer relays on this node (client-only).
+    Off,
+}
+
 /// What starts a node: shared by `up` and `login`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct UpArgs {
@@ -175,6 +184,12 @@ pub struct UpArgs {
     /// forwarded until an administrator approves a route through this node.
     #[arg(long)]
     pub router: bool,
+    /// Offer or refuse to host peer relays for other nodes in the network (default: on).
+    ///
+    /// Passing `--relay=off` or `--relay=on` declares the setting for this run so
+    /// `latchet set relay` cannot override it.
+    #[arg(long, env = "LATCHET_RELAY", value_enum, value_name = "on|off")]
+    pub relay: Option<RelayMode>,
     /// Run the cross-organization mode with the objects in this directory.
     ///
     /// Needs --router: the connector judges every routed request against
@@ -315,16 +330,16 @@ pub enum Command {
     },
     /// Show the routes this node may use, and the router of each.
     Routes,
-    /// Change a setting of this node: router, tun, gateway or local-proxy.
+    /// Change a setting of this node: router, tun, gateway, local-proxy or relay.
     ///
     /// The setting is saved in the state directory and kept at the next start.
-    /// router switches at once; the others start the node again inside the
+    /// router and relay switch at once; the others start the node again inside the
     /// daemon, which takes a few seconds and keeps its identity. tun and
     /// gateway need the permission the installer grants with --tun and
     /// --gateway. A setting that the start command or config file declares is
     /// changed there instead.
     Set {
-        /// router, tun, gateway or local-proxy.
+        /// router, tun, gateway, local-proxy or relay.
         #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
         name: String,
         /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
@@ -1098,6 +1113,7 @@ pub(crate) async fn start_up(
         ephemeral,
         gateway,
         router,
+        relay,
         cross_org_dir,
         bypass_mark,
         exit_node,
@@ -1131,6 +1147,7 @@ pub(crate) async fn start_up(
         json,
         gateway,
         router,
+        relay: relay.map(|mode| matches!(mode, RelayMode::On)),
         cross_org_dir,
         bypass_mark,
         exit_node,
@@ -2661,6 +2678,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             access: Default::default(),
             saved: Default::default(),
             settings: None,
+            peer_relay: None,
         },
         self_node: None,
         relays: Vec::new(),
@@ -3079,6 +3097,7 @@ fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
         ("tun", on_off(settings.tun)),
         ("gateway", on_off(settings.gateway)),
         ("local-proxy", local_proxy),
+        ("relay", on_off(settings.relay)),
     ]
     .iter()
     .map(|(name, value)| {
@@ -3224,6 +3243,7 @@ fn set_saved(
         tun: saved.tun,
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
+        relay: saved.relay_enabled(),
         ..Default::default()
     };
     if json {
@@ -3314,6 +3334,9 @@ fn print_status(json: bool, status: &StatusView) {
         Some(settings) => println!("settings {}", settings_text(settings)),
         None => println!("router   {}", if status.router { "on" } else { "off" }),
     }
+    if let Some(pr) = &status.peer_relay {
+        println!("{}", peer_relay_status_line(pr));
+    }
     for view in &status.saved.expose {
         println!(
             "saved    publishes {}:{} -> {}",
@@ -3385,6 +3408,64 @@ pub(crate) fn note_text(note: &crate::tun_names::Note) -> String {
         line.push_str(&note.todo);
     }
     line
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_human_rate(bps: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bps as f64;
+    if b >= MIB {
+        let mib = b / MIB;
+        if (mib - mib.round()).abs() < 0.05 {
+            format!("{:.0} MiB/s", mib)
+        } else {
+            format!("{mib:.1} MiB/s")
+        }
+    } else if b >= KIB {
+        format!("{:.0} KiB/s", b / KIB)
+    } else {
+        format!("{bps} B/s")
+    }
+}
+
+fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView) -> String {
+    match pr.state.as_str() {
+        "forwarding" => format!(
+            "Peer relay: forwarding ({}/{} sessions, {} of {} cap, {} relayed)",
+            pr.active_sessions,
+            pr.max_sessions,
+            format_human_rate(pr.rate_bps),
+            format_human_rate(pr.cap_bps),
+            format_human_bytes(pr.forwarded_bytes_in.saturating_add(pr.forwarded_bytes_out)),
+        ),
+        "standby" => format!(
+            "Peer relay: standby (on, {}/{} sessions, {} cap)",
+            pr.active_sessions,
+            pr.max_sessions,
+            format_human_rate(pr.cap_bps),
+        ),
+        "disabled_local" => {
+            String::from("Peer relay: off (disabled locally; run latchet set relay on to enable)")
+        }
+        "excluded_admin" => String::from("Peer relay: off (excluded by administrator)"),
+        _ => String::from("Peer relay: ineligible"),
+    }
 }
 
 fn control_text(control: &ControlView) -> String {
@@ -4021,6 +4102,11 @@ mod tests {
         assert!(Cli::try_parse_from(["latchet", "set", "exit-node", "on"]).is_err());
         assert!(Cli::try_parse_from(["latchet", "set", "router"]).is_err());
         assert!(Cli::try_parse_from(["latchet", "set"]).is_err());
+        // Only `latchet set relay off|on` is accepted; `--relay=` on `set` is explicitly refused.
+        assert!(Cli::try_parse_from(["latchet", "set", "--relay=off"]).is_err());
+        assert!(Cli::try_parse_from(["latchet", "set", "--relay", "off"]).is_err());
+        assert!(Cli::try_parse_from(["latchet", "up", "--relay=off"]).is_ok());
+        assert!(Cli::try_parse_from(["latchet", "up", "--relay=on"]).is_ok());
     }
 
     #[test]

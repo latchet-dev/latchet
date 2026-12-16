@@ -294,6 +294,17 @@ pub struct NodePreferences {
     /// keeps its address across restarts. Written as 32 hex characters.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "seed_hex")]
     pub local_addr_seed: Option<[u8; 16]>,
+    /// Whether the daemon offers to host peer relays. Absent (`None`) defaults
+    /// to `true` for compatibility with 0.2.x `node-config.json` files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<bool>,
+}
+
+impl NodePreferences {
+    /// Effective local peer-relay host preference (`true` when absent).
+    pub fn relay_enabled(&self) -> bool {
+        self.relay.unwrap_or(true)
+    }
 }
 
 mod seed_hex {
@@ -1189,12 +1200,19 @@ mod tests {
             local_proxy: Some("127.0.0.1:7378".parse().expect("addr")),
             local_block: Some("198.19.0.0".parse().expect("block")),
             local_addr_seed: Some([0xab; 16]),
+            relay: Some(false),
         };
         save_preferences(&location, &every).expect("save every setting");
         assert_eq!(load_preferences(&location).expect("load every"), every);
+        assert!(!load_preferences(&location)
+            .expect("load every")
+            .relay_enabled());
         // A new registration of the same key keeps the choice; logging out forgets it.
         clear_registration(&location).expect("logout");
         assert!(!load_preferences(&location).expect("after logout").router);
+        assert!(load_preferences(&location)
+            .expect("after logout")
+            .relay_enabled());
         // A member this release does not know came from a newer one: a rollback
         // still reads the file and ignores it.
         fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":true,\"x\":1}").expect("write");

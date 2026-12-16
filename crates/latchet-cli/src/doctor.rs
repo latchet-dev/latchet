@@ -2424,6 +2424,7 @@ mod tests {
             access: Default::default(),
             saved: Default::default(),
             settings: None,
+            peer_relay: None,
         }
     }
 
