@@ -1251,6 +1251,10 @@ mod tests {
             forward: Vec::new(),
             state_secret: None,
             state_secret_namespace: None,
+            hostname: None,
+            forward_bind: None,
+            status_configmap: None,
+            status_configmap_namespace: None,
         };
         let options = LoginOptions {
             no_browser: true,

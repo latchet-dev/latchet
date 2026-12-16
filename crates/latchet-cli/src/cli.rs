@@ -223,6 +223,26 @@ pub struct UpArgs {
     /// Namespace of the Kubernetes Secret (defaults to the pod's ServiceAccount namespace).
     #[arg(long, env = "LATCHET_STATE_SECRET_NAMESPACE", value_name = "NAMESPACE")]
     pub state_secret_namespace: Option<String>,
+    /// Informational hostname reported during registration instead of the OS hostname.
+    #[arg(long, env = "LATCHET_HOSTNAME", value_name = "HOSTNAME")]
+    pub hostname: Option<String>,
+    /// Bind address for TCP and UDP forwards instead of 127.0.0.1.
+    ///
+    /// Intended for Kubernetes operator egress proxies that listen on their pod IP
+    /// behind a NetworkPolicy. Unspecified (0.0.0.0 / ::), multicast, and broadcast
+    /// addresses are refused.
+    #[arg(long, env = "LATCHET_FORWARD_BIND", value_name = "IP", value_parser = parse_forward_bind)]
+    pub forward_bind: Option<std::net::IpAddr>,
+    /// Mirror public node identity (name, suffix, Latchet IP, online) to a Kubernetes ConfigMap.
+    #[arg(long, env = "LATCHET_STATUS_CONFIGMAP", value_name = "CONFIGMAP")]
+    pub status_configmap: Option<String>,
+    /// Namespace of the status ConfigMap (defaults to the pod's ServiceAccount namespace).
+    #[arg(
+        long,
+        env = "LATCHET_STATUS_CONFIGMAP_NAMESPACE",
+        value_name = "NAMESPACE"
+    )]
+    pub status_configmap_namespace: Option<String>,
 }
 
 /// What the tool can do.
@@ -780,6 +800,31 @@ fn parse_mark(text: &str) -> Result<u32, String> {
     }
 }
 
+/// Validates an explicit forward listener bind address.
+///
+/// Unspecified (`0.0.0.0`, `::`), multicast, and IPv4 broadcast addresses are
+/// refused so operator-managed proxies bind only to a concrete pod or loopback IP.
+fn parse_forward_bind(text: &str) -> Result<std::net::IpAddr, String> {
+    let trimmed = text.trim();
+    let ip: std::net::IpAddr = trimmed.parse().map_err(|_| {
+        "write a literal IPv4 or IPv6 address such as 127.0.0.1 or a pod IP".to_owned()
+    })?;
+    if ip.is_unspecified() {
+        return Err(
+            "unspecified addresses (0.0.0.0, ::) are not allowed; pass a specific IP".to_owned(),
+        );
+    }
+    if ip.is_multicast() {
+        return Err("multicast addresses are not allowed".to_owned());
+    }
+    if let std::net::IpAddr::V4(v4) = ip {
+        if v4.is_broadcast() {
+            return Err("broadcast addresses are not allowed".to_owned());
+        }
+    }
+    Ok(ip)
+}
+
 /// Refuses option combinations that cannot work, before anything starts.
 fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
     let UpArgs {
@@ -941,6 +986,10 @@ pub(crate) async fn start_up(
         forward,
         state_secret,
         state_secret_namespace,
+        hostname,
+        forward_bind,
+        status_configmap,
+        status_configmap_namespace,
     } = args;
     let router_env = std::env::var("LATCHET_ROUTER").ok();
     let static_config =
@@ -949,6 +998,7 @@ pub(crate) async fn start_up(
         join,
         join_file,
         name,
+        hostname,
         tun,
         dns: dns.is_some(),
         dns_resolv_conf: dns == Some(DnsMode::ResolvConf),
@@ -967,6 +1017,9 @@ pub(crate) async fn start_up(
         static_config,
         state_secret,
         state_secret_namespace,
+        forward_bind: forward_bind.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        status_configmap,
+        status_configmap_namespace,
     })
     .await?;
     Ok(ExitCode::SUCCESS)
@@ -4299,5 +4352,24 @@ mod tests {
             "{}",
             user_stopped.hint
         );
+    }
+
+    #[test]
+    fn forward_bind_accepts_specific_ips_and_refuses_wildcards() {
+        assert_eq!(
+            parse_forward_bind("127.0.0.1").expect("loopback"),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            parse_forward_bind("10.42.0.15").expect("pod ip"),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 42, 0, 15))
+        );
+        assert!(parse_forward_bind("fd00::5").is_ok());
+        assert!(parse_forward_bind("0.0.0.0").is_err());
+        assert!(parse_forward_bind("::").is_err());
+        assert!(parse_forward_bind("255.255.255.255").is_err());
+        assert!(parse_forward_bind("224.0.0.1").is_err());
+        assert!(parse_forward_bind("ff02::1").is_err());
+        assert!(parse_forward_bind("example.com").is_err());
     }
 }

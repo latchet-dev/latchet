@@ -53,7 +53,7 @@ use crate::daemon::view::{
     DialCheckView, EventView, EventsView, ExposeView, ForwardView, LocalDnsView, LocalProxyView,
     PingView, StatusView,
 };
-use crate::k8s_secret::{K8sSecretStore, StateDigest};
+use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
 use crate::sys::{socket, tun_bridge};
 
 /// Most connection events the daemon keeps for `latchet events`.
@@ -82,6 +82,8 @@ pub struct UpOptions {
     pub join_file: Option<PathBuf>,
     /// Requested node name.
     pub name: Option<String>,
+    /// Optional informational hostname reported during registration.
+    pub hostname: Option<String>,
     /// Create the TUN device and answer traffic to the network's local addresses from local applications.
     pub tun: bool,
     /// Answer DNS queries on its address in the local address block for the network suffix.
@@ -125,6 +127,12 @@ pub struct UpOptions {
     pub state_secret: Option<String>,
     /// Optional Kubernetes namespace override for `state_secret`.
     pub state_secret_namespace: Option<String>,
+    /// Bind address for TCP and UDP forward listeners (defaults to 127.0.0.1).
+    pub forward_bind: std::net::IpAddr,
+    /// Optional Kubernetes ConfigMap name used to mirror public node status.
+    pub status_configmap: Option<String>,
+    /// Optional Kubernetes namespace override for `status_configmap`.
+    pub status_configmap_namespace: Option<String>,
 }
 
 /// Starts the local proxy and, where it can, the DNS on the same address.
@@ -358,6 +366,14 @@ async fn run_session(
         None => None,
     };
 
+    let status_publisher = match &options.status_configmap {
+        Some(cm_name) => Some(K8sStatusPublisher::from_env(
+            cm_name.clone(),
+            options.status_configmap_namespace.clone(),
+        )?),
+        None => None,
+    };
+
     if let Some(limit) = socket::path_over_limit(&state_dir) {
         return Err(protocol::path_too_long_error(
             ErrorCode::InvalidArgument,
@@ -431,6 +447,9 @@ async fn run_session(
             }
         };
         config = config.with_name(name);
+    }
+    if let Some(hostname) = &options.hostname {
+        config = config.with_hostname(hostname.clone());
     }
     if let Some(token) = &join_token {
         let credential = match JoinCredential::parse(token) {
@@ -575,6 +594,7 @@ async fn run_session(
             bus,
             access,
             persist: !options.ephemeral,
+            forward_bind: options.forward_bind,
             declared,
             restart: Mutex::new(None),
             setting_error: Mutex::new(failed_change),
@@ -641,6 +661,9 @@ async fn run_session(
         )
     });
 
+    let status_watcher = status_publisher
+        .map(|publisher| spawn_status_sync(publisher, node.clone(), shutdown_rx.clone()));
+
     let mut removed_reason: Option<ErrorObject> = None;
     let waiting = wait_shutdown(shutdown_rx);
     let stop = async {
@@ -658,6 +681,9 @@ async fn run_session(
         task.abort();
     }
     if let Some(task) = secret_watcher {
+        task.abort();
+    }
+    if let Some(task) = status_watcher {
         task.abort();
     }
     pump.abort();
@@ -1063,6 +1089,50 @@ fn spawn_secret_sync(
                     let mut guard = digest.lock().await;
                     if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
                         tracing::warn!(error = %error.message, "could not sync node state to Kubernetes Secret");
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn node_status_snapshot(node: &Node) -> Option<NodeStatusSnapshot> {
+    let map = node.netmap()?;
+    let name = map.self_node.name.as_str().to_owned();
+    let suffix = map.network.suffix.clone();
+    let fqdn = format!("{name}.{suffix}");
+    let online = node.status().state.is_registered();
+    Some(NodeStatusSnapshot {
+        name,
+        suffix,
+        fqdn,
+        ip6: map.self_node.ip6.to_string(),
+        node_id: map.self_node.key.to_string(),
+        online,
+    })
+}
+
+fn spawn_status_sync(
+    publisher: K8sStatusPublisher,
+    node: Node,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last = None;
+        let mut interval = tokio::time::interval(SECRET_SYNC_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    if let Some(snapshot) = node_status_snapshot(&node) {
+                        if let Err(error) = publisher.publish_if_changed(&snapshot, &mut last).await {
+                            tracing::warn!(error = %error.message, "could not update Kubernetes status ConfigMap");
+                        }
                     }
                 }
             }
@@ -1498,6 +1568,8 @@ struct StateInner {
     /// Whether the node keeps state on disk, which is where the ports and
     /// forwards added by commands are saved.
     persist: bool,
+    /// Bind address used by TCP and UDP forward listeners (defaults to 127.0.0.1).
+    forward_bind: std::net::IpAddr,
     /// Settings the start command or the config file declares.
     declared: Vec<String>,
     /// Set when `latchet set` saved a change that needs a new start: the
@@ -1637,18 +1709,18 @@ impl DaemonState {
     ) -> Result<(), ErrorObject> {
         let forward = match (&spec.key, &spec.target) {
             (ForwardKey::Tcp(local_port), ForwardTarget::Peer { node, port }) => {
-                let listen = format!("127.0.0.1:{local_port}");
+                let listen = std::net::SocketAddr::new(self.inner.forward_bind, *local_port);
                 let handle = self
                     .inner
                     .node
-                    .forward_tcp(listen, Target::from(node.clone()), *port)
+                    .forward_tcp(listen.to_string(), Target::from(node.clone()), *port)
                     .await?;
                 let local = handle.local_addr();
                 Forwarded::tcp(handle, local, node.clone(), *port).with_declarative(spec.clone())
             }
             (ForwardKey::Udp(local_port), ForwardTarget::Peer { node, port }) => {
                 let peer = self.inner.node.resolve(&Target::from(node.clone()))?;
-                let local = std::net::SocketAddr::from(([127, 0, 0, 1], *local_port));
+                let local = std::net::SocketAddr::new(self.inner.forward_bind, *local_port);
                 let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
                     ErrorObject::new(
                         ErrorCode::IoError,
@@ -1678,11 +1750,16 @@ impl DaemonState {
                     .with_declarative(spec.clone())
             }
             (ForwardKey::Tcp(local_port), ForwardTarget::Via { router, host, port }) => {
-                let listen = format!("127.0.0.1:{local_port}");
+                let listen = std::net::SocketAddr::new(self.inner.forward_bind, *local_port);
                 let handle = self
                     .inner
                     .node
-                    .forward_tcp_via(listen, Target::from(router.clone()), host, *port)
+                    .forward_tcp_via(
+                        listen.to_string(),
+                        Target::from(router.clone()),
+                        host,
+                        *port,
+                    )
                     .await?;
                 let local = handle.local_addr();
                 Forwarded::via(handle, local, router.clone(), host.clone(), *port)
@@ -2239,7 +2316,7 @@ impl DaemonState {
         udp: bool,
     ) -> Result<Forwarded, ErrorObject> {
         if udp {
-            let local = std::net::SocketAddr::from(([127, 0, 0, 1], local_port));
+            let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
             let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
                 ErrorObject::new(
                     ErrorCode::IoError,
@@ -2258,11 +2335,12 @@ impl DaemonState {
             };
             Ok(Forwarded::udp(socket, self.inner.node.clone(), peer, &view))
         } else {
+            let listen = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
             let handle = self
                 .inner
                 .node
                 .forward_tcp(
-                    format!("127.0.0.1:{local_port}"),
+                    listen.to_string(),
                     Target::from(node.to_owned()),
                     remote_port,
                 )
@@ -2280,11 +2358,15 @@ impl DaemonState {
             .resolve(&Target::from(params.node.clone()))?;
         match endpoint {
             ForwardEndpoint::Tcp(local_port) => {
-                let listen = format!("127.0.0.1:{local_port}");
+                let listen = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
                 let handle = self
                     .inner
                     .node
-                    .forward_tcp(listen, Target::from(params.node.clone()), params.port)
+                    .forward_tcp(
+                        listen.to_string(),
+                        Target::from(params.node.clone()),
+                        params.port,
+                    )
                     .await?;
                 let local = handle.local_addr();
                 let view = ForwardView {
@@ -2303,7 +2385,7 @@ impl DaemonState {
                 Ok(view)
             }
             ForwardEndpoint::Udp(local_port) => {
-                let local = std::net::SocketAddr::from(([127, 0, 0, 1], local_port));
+                let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
                 let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
                     ErrorObject::new(
                         ErrorCode::IoError,
@@ -2350,12 +2432,12 @@ impl DaemonState {
     }
 
     async fn forward_via(&self, params: ForwardViaParams) -> Result<ForwardView, ErrorObject> {
-        let listen = format!("127.0.0.1:{}", params.local_port);
+        let listen = std::net::SocketAddr::new(self.inner.forward_bind, params.local_port);
         let handle = self
             .inner
             .node
             .forward_tcp_via(
-                listen,
+                listen.to_string(),
                 Target::from(params.node.clone()),
                 &params.host,
                 params.port,

@@ -466,6 +466,9 @@ pub struct NodeConfig {
     /// runtime. Off by default; the daemon enables it with
     /// LATCHET_DATA_PLANE_THREAD=1 when the operator asks for it.
     pub data_plane_thread: bool,
+    /// Optional informational hostname sent during registration instead of the
+    /// operating system host name (1..=253 printable ASCII `0x21..=0x7e`).
+    pub hostname: Option<String>,
 }
 
 impl NodeConfig {
@@ -483,6 +486,7 @@ impl NodeConfig {
             no_proxy: None,
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
             data_plane_thread: false,
+            hostname: None,
         }
     }
 
@@ -520,6 +524,12 @@ impl NodeConfig {
     /// Requests a node name at the first registration.
     pub fn with_name(mut self, name: NodeName) -> Self {
         self.name = Some(name);
+        self
+    }
+
+    /// Sets the informational hostname reported during registration.
+    pub fn with_hostname(mut self, hostname: impl Into<String>) -> Self {
+        self.hostname = Some(hostname.into());
         self
     }
 
@@ -641,6 +651,7 @@ struct Inner {
     /// path layer so a rotation reaches all three.
     server_keys: Arc<ServerKeyTrust>,
     requested_name: Option<NodeName>,
+    hostname: Option<String>,
     /// True when this node serves routed requests.
     router: AtomicBool,
     /// The power mode the host set, applied again when the peer network
@@ -1185,6 +1196,19 @@ impl Node {
         // reconnect attempt.
         let proxy = proxy_settings(&config)?.map(Arc::new);
 
+        if let Some(hostname) = &config.hostname {
+            if hostname.is_empty()
+                || hostname.len() > latchet_proto::limits::MAX_HOSTNAME_LEN
+                || !hostname.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "The configured hostname must be 1 to 253 printable ASCII characters with no spaces.",
+                )
+                .with_hint("Use printable ASCII characters (0x21..=0x7e) up to 253 bytes."));
+            }
+        }
+
         let (control_events, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (reports, report_rx) = mpsc::channel(REPORT_QUEUE);
@@ -1200,6 +1224,7 @@ impl Node {
                 join,
                 server_keys,
                 requested_name: locked_name.or(config.name),
+                hostname: config.hostname,
                 router: AtomicBool::new(wants_router),
                 power_mode: Mutex::new(None),
                 silent,
@@ -3023,6 +3048,9 @@ async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent
         }
         if let Some(name) = &inner.requested_name {
             config = config.with_name(name.clone());
+        }
+        if let Some(hostname) = &inner.hostname {
+            config.hostname = hostname.clone();
         }
 
         let (handle, task) = ControlClient::new(config).start(events.clone());

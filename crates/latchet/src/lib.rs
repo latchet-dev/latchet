@@ -925,6 +925,7 @@ impl Builder {
                 .shutdown_timeout
                 .unwrap_or(latchet_core::node::DEFAULT_SHUTDOWN_TIMEOUT),
             data_plane_thread: data_plane_thread_from_env(),
+            hostname: None,
         };
         let inner = latchet_core::node::Node::start(config)
             .await
