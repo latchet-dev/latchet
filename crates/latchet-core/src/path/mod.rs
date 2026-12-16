@@ -403,8 +403,14 @@ pub struct PathLayer {
     platform_relay_ids: RwLock<HashMap<NodeId, RelayId>>,
     /// Fast-path flag: true when any peer uses an active peer relay or failover dual-send.
     peer_relay_active: AtomicBool,
-    /// True when peer-relay candidates exist so `home_relay_loop` runs 250ms ticks.
+    /// True when peer-relay candidates exist (so dialing/connected peers can activate them).
+    peer_relay_has_candidates: AtomicBool,
+    /// True when peer-relay client work is active so `home_relay_loop` runs 250ms ticks
+    /// (false at idle so idle nodes sleep at 5s `HOME_RELAY_TICK`).
     peer_relay_fast_tick: AtomicBool,
+    /// Peers currently dialing (sent QUIC packets before `connection_opened`), so cold-dial
+    /// peer-relay activation works even when direct and platform relays are unreachable.
+    peer_relay_dialing: Mutex<HashMap<PeerKey, std::time::Instant>>,
     /// The runtime the layer's own tasks run on, recorded by start().
     runtime: OnceLock<tokio::runtime::Handle>,
     /// The layer itself, for tasks that must not keep it alive.
@@ -707,6 +713,21 @@ impl Sender for PathLayer {
             }
             return;
         }
+        if self.peer_relay_has_candidates.load(Ordering::Relaxed) {
+            let now = std::time::Instant::now();
+            let newly_dialing = {
+                let mut dialing = self.peer_relay_dialing.lock().expect("peer relay dialing");
+                let is_new = !dialing.contains_key(&peer);
+                if dialing.len() < 128 || !is_new {
+                    dialing.insert(peer, now);
+                }
+                is_new
+            };
+            if newly_dialing {
+                self.peer_relay_fast_tick.store(true, Ordering::Release);
+                self.relay_notify.notify_one();
+            }
+        }
         self.send_relayed(peer, datagram);
     }
 
@@ -758,6 +779,10 @@ impl Sender for PathLayer {
 
     fn connection_opened(&self, peer: PeerKey) {
         let out = {
+            self.peer_relay_dialing
+                .lock()
+                .expect("peer relay dialing")
+                .remove(&peer);
             let mut connected = self.connected.lock().expect("connected peers");
             let count = connected.entry(peer).or_insert(0);
             *count += 1;
@@ -769,6 +794,10 @@ impl Sender for PathLayer {
             let mut direct = self.direct.lock().expect("direct path");
             direct.on_peer_active(std::time::Instant::now(), NodeId::from_bytes(peer))
         };
+        if self.peer_relay_has_candidates.load(Ordering::Relaxed) {
+            self.peer_relay_fast_tick.store(true, Ordering::Release);
+            self.relay_notify.notify_one();
+        }
         self.dispatch_path_messages(out);
     }
 
@@ -904,7 +933,9 @@ impl PathLayer {
             platform_relay_keys: RwLock::new(HashMap::new()),
             platform_relay_ids: RwLock::new(HashMap::new()),
             peer_relay_active: AtomicBool::new(false),
+            peer_relay_has_candidates: AtomicBool::new(false),
             peer_relay_fast_tick: AtomicBool::new(false),
+            peer_relay_dialing: Mutex::new(HashMap::new()),
             runtime: OnceLock::new(),
             this: OnceLock::new(),
             host_read: tokio::sync::Mutex::new(()),
@@ -1191,8 +1222,14 @@ impl PathLayer {
             let local_net = pr.local_net();
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
-            self.peer_relay_fast_tick
-                .store(pr.has_candidates(), Ordering::Release);
+            let has_cand = pr.has_candidates();
+            self.peer_relay_has_candidates
+                .store(has_cand, Ordering::Release);
+            if !has_cand {
+                self.peer_relay_fast_tick.store(false, Ordering::Release);
+            } else if pr.has_live_work() {
+                self.peer_relay_fast_tick.store(true, Ordering::Release);
+            }
             drop(pr);
             if let Some(host) = self
                 .peer_relay_host
@@ -2259,8 +2296,21 @@ impl PathLayer {
             let changed = pr.apply_peer_relays(event);
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
-            self.peer_relay_fast_tick
-                .store(pr.has_candidates(), Ordering::Release);
+            let has_cand = pr.has_candidates();
+            self.peer_relay_has_candidates
+                .store(has_cand, Ordering::Release);
+            if !has_cand {
+                self.peer_relay_fast_tick.store(false, Ordering::Release);
+            } else if pr.has_live_work()
+                || !self.connected.lock().expect("connected peers").is_empty()
+                || !self
+                    .peer_relay_dialing
+                    .lock()
+                    .expect("peer relay dialing")
+                    .is_empty()
+            {
+                self.peer_relay_fast_tick.store(true, Ordering::Release);
+            }
             (changed, pr.local_net())
         };
         if let Some(allowed) = changed {
@@ -2314,6 +2364,9 @@ impl PathLayer {
                     let actions = pr.on_wake_event(event.node, relay_key, now);
                     self.peer_relay_active
                         .store(pr.has_active_or_dual(), Ordering::Release);
+                    if pr.has_live_work() {
+                        self.peer_relay_fast_tick.store(true, Ordering::Release);
+                    }
                     actions
                 };
                 self.execute_peer_relay_actions(actions);
@@ -2334,6 +2387,8 @@ impl PathLayer {
             let mut pr = self.peer_relay.lock().expect("peer relay");
             pr.on_server_unsupported();
             self.peer_relay_active.store(false, Ordering::Release);
+            self.peer_relay_has_candidates
+                .store(false, Ordering::Release);
             self.peer_relay_fast_tick.store(false, Ordering::Release);
         }
         if let Some(host) = self
@@ -2593,13 +2648,22 @@ impl PathLayer {
     /// Evaluates peer-relay client handshakes, probes, stall detection, and composite-cost
     /// path selection without nesting locks.
     fn evaluate_peer_relay(&self, now: std::time::Instant) {
-        let connected_keys: Vec<PeerKey> = self
+        let mut connected_keys: Vec<PeerKey> = self
             .connected
             .lock()
             .expect("connected peers")
             .keys()
             .copied()
             .collect();
+        {
+            let mut dialing = self.peer_relay_dialing.lock().expect("peer relay dialing");
+            dialing.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(15));
+            for &key in dialing.keys() {
+                if !connected_keys.contains(&key) {
+                    connected_keys.push(key);
+                }
+            }
+        }
         let peer_homes: HashMap<PeerKey, Option<RelayId>> = {
             let peers = self.peers.lock().expect("peer table");
             connected_keys
@@ -2664,13 +2728,19 @@ impl PathLayer {
                 }
             })
             .collect();
+        let has_peers = !inputs.is_empty();
         let actions = {
             let mut pr = self.peer_relay.lock().expect("peer relay");
             let actions = pr.tick(now, &inputs, &ready_platform_relays);
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
-            self.peer_relay_fast_tick
-                .store(pr.has_candidates(), Ordering::Release);
+            let has_cand = pr.has_candidates();
+            self.peer_relay_has_candidates
+                .store(has_cand, Ordering::Release);
+            self.peer_relay_fast_tick.store(
+                has_cand && (has_peers || pr.has_live_work()),
+                Ordering::Release,
+            );
             actions
         };
         self.execute_peer_relay_actions(actions);

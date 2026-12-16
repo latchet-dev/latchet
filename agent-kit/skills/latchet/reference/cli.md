@@ -115,13 +115,15 @@ latchet uninstall --purge --yes --json              # also log out and delete st
 In containers and Kubernetes, declare these at startup:
 
 * `--config <file>` (`LATCHET_CONFIG`): line-based config (`expose ...`,
-  `forward ...`, `router on|off`, `local-proxy [<address>:<port>]`) or JSON (`"local_proxy"`),
+  `forward ...`, `router on|off`, `relay on|off`, `local-proxy [<address>:<port>]`) or JSON (`"local_proxy"`, `"relay"`),
   watched for live reloads (including Kubernetes ConfigMap updates) without
   restarting. The `local-proxy` address is read once, at start.
 * `--expose <spec>` (`LATCHET_EXPOSE`) and `--forward <spec>` (`LATCHET_FORWARD`):
   repeatable CLI flags or semicolon/newline-separated environment variables with
   the arguments of `latchet expose add` and `latchet forward add`.
 * `LATCHET_ROUTER`: `on`/`off` (`true`/`false`, `1`/`0`).
+* `--relay <on|off>` (`LATCHET_RELAY`): enable or disable peer-relay hosting at
+  start (default `on` for daemons).
 * `--join-file <file>` (`LATCHET_JOIN_FILE`): on the first start, wait for a
   mounted Secret file to become non-empty.
 * `--state-secret <secret>` (`LATCHET_STATE_SECRET`, optional
@@ -135,30 +137,38 @@ Change a setting of a node with `latchet set <setting> <value>`:
 ```sh
 latchet set router on --state-dir /tmp/connector1     # no restart needed
 latchet set router off --state-dir /tmp/connector1    # refuses from the next request
+latchet set relay off                                 # stop peer-relay hosting immediately
+latchet set relay on                                  # re-enable peer-relay hosting
 latchet set tun on
 latchet set gateway on
 latchet set local-proxy on                            # or off, or 127.0.0.1:<port>
 ```
 
-The four settings are `router`, `tun`, `gateway` and `local-proxy`. Each one is
-saved in the state directory and kept at the next start. `router` switches at once.
+The five settings are `router`, `relay`, `tun`, `gateway` and `local-proxy`. Each one is
+saved in the state directory and kept at the next start. `router` and `relay` switch at once
+without restarting the daemon (`relay` defaults to `on` for eligible daemons; setting `relay off`
+tears down hosted peer-relay sessions immediately and cannot be overridden by an administrator).
 The other three make the daemon start the node again inside its own process, which
 takes a few seconds and keeps the identity of the node. If the new setting cannot
 start, for example because there is no permission for TUN, the node goes back to
 the previous settings and `latchet set` prints why. `tun` and `gateway` need the
 permission the installer grants with `--tun` and `--gateway`. A setting that the
-start command (`latchet up --tun`, `--gateway`, `--router`, `--local-proxy`,
-`LATCHET_ROUTER`, `LATCHET_LOCAL_PROXY`) or the `--config` file declares wins at
+start command (`latchet up --tun`, `--gateway`, `--router`, `--relay`, `--local-proxy`,
+`LATCHET_ROUTER`, `LATCHET_RELAY`, `LATCHET_LOCAL_PROXY`) or the `--config` file declares wins at
 every start, and `latchet set` refuses to change it; change it where the node is
 started. A node started with `--ephemeral` saves no settings, so `latchet set`
 refuses there too. With no daemon running, `latchet set` saves the setting, and
 the node uses it when it starts.
 
 `latchet status` prints one line with the current values, for example
-`settings router off, tun off, gateway off, local-proxy off`. A setting declared at
+`settings router off, tun off, gateway off, local-proxy off, relay on`, plus a
+`Peer relay:` line showing aggregate hosting state (`forwarding`, `standby`,
+`disabled_local`, `excluded_admin`, or `ineligible`) without exposing relayed peer
+identities. A setting declared at
 start shows ` (start option)` after its value. In `status --json` they are under
 `settings`, with `declared` listing the declared ones and `error` saying why the
-last change could not be applied.
+last change could not be applied, and aggregate peer-relay counters are under
+`peer_relay`.
 
 To start with a setting instead, pass the flag:
 
@@ -206,9 +216,21 @@ Output of `latchet status --json`, trimmed to the fields explained below:
   "access": {"mode": "tun", "wanted": "tun"},
   "settings": {
     "router": false,
+    "relay": true,
     "tun": true,
     "gateway": false,
     "local_proxy": "127.0.0.1:7378"
+  },
+  "peer_relay": {
+    "enabled_local": true,
+    "allowed_admin": true,
+    "state": "standby",
+    "active_sessions": 0,
+    "max_sessions": 64,
+    "bytes_relayed": 0,
+    "rate_bps": 0,
+    "cap_bps": 10485760,
+    "dropped_rate_limit": 0
   },
   "saved": {
     "expose": [{"proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8080"}],

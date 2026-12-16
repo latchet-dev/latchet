@@ -62,6 +62,20 @@ update without restarting.
 The administration commands use a local socket in the data directory, so they
 run on the server host, as the user that owns the directory.
 
+To exclude an individual daemon from hosting peer relays, or to toggle peer
+relays for the entire network:
+
+```sh
+latchet-server --data /var/lib/latchet admin node peer-relay <node-name-or-id> off
+latchet-server --data /var/lib/latchet admin node peer-relay <node-name-or-id> on
+latchet-server --data /var/lib/latchet admin relay peer-relay off
+latchet-server --data /var/lib/latchet admin relay peer-relay on
+```
+
+Excluding a node or disabling peer relays takes effect on online daemons within
+seconds without restarting them. Administrator `on` never overrides a daemon's
+local `latchet set relay off` opt-out.
+
 With Docker Compose, `packaging/docker/compose.yml` runs the server and a
 standalone relay (on the host network). Create the network without the
 built-in relay, start the server, start the relay with the server key printed

@@ -472,6 +472,9 @@ pub struct ActivePeerRelay {
     pub stall_quic_base: Option<(u64, u64, Instant)>,
     /// Whether this path has carried established bidirectional traffic.
     pub established: bool,
+    /// Grace window while Quinn steps MTU down from a higher prior-path MTU (e.g. 1350/1400)
+    /// to <= 1280 bytes so locally dropped oversized packets are not blamed on the peer relay.
+    pub oversized_drop_until: Option<Instant>,
 }
 
 /// Cooldown entry for a peer relay that failed or stalled (§7.4).
@@ -584,6 +587,17 @@ impl PeerRelayManager {
     /// True if any peer currently routes through a peer relay or is in failover dual-send.
     pub fn has_active_or_dual(&self) -> bool {
         !self.active.is_empty() || !self.failover_dual_until.is_empty()
+    }
+
+    /// True if any peer-relay session or peer route currently needs 250 ms polling
+    /// (false at idle so `home_relay_loop` keeps its 5 s idle cadence).
+    pub fn has_live_work(&self) -> bool {
+        !self.active.is_empty()
+            || !self.failover_dual_until.is_empty()
+            || self
+                .relays
+                .values()
+                .any(|e| !matches!(e.state, RelayLinkState::Idle))
     }
 
     /// Marks a peer as non-peer-relay-capable (`peer_relay_wake` returned `unsupported`, §7.1).
@@ -1230,6 +1244,9 @@ impl PeerRelayManager {
         let peer_id = NodeId::from_bytes(peer);
         let relay_key = self.active.get(&peer_id)?.relay_key;
         if datagram.len() > MAX_PEER_RELAY_PAYLOAD {
+            if let Some(active) = self.active.get_mut(&peer_id) {
+                active.oversized_drop_until = Some(now + Duration::from_secs(3));
+            }
             return None;
         }
         let action = self.encode_peer_relay_send(relay_key, peer_id, datagram, now)?;
@@ -1575,13 +1592,18 @@ impl PeerRelayManager {
                     .tx_without_rx_since
                     .is_some_and(|since| now.saturating_duration_since(since) >= limit);
                 if let Some(q) = input.quic {
-                    self.metrics
-                        .entry((relay_key, peer))
-                        .or_default()
-                        .update_from_quic(q);
+                    let mtu_stepping_down =
+                        active.oversized_drop_until.is_some_and(|until| now < until);
+                    let m = self.metrics.entry((relay_key, peer)).or_default();
+                    if mtu_stepping_down {
+                        // Do not charge locally dropped >1280B MTU-transition packets as peer-relay loss.
+                        m.quic_baseline = Some(q);
+                    } else {
+                        m.update_from_quic(q);
+                    }
                     match active.stall_quic_base {
                         Some((base_acks, base_lost, since)) => {
-                            if q.acks_rx > base_acks {
+                            if q.acks_rx > base_acks || mtu_stepping_down {
                                 active.stall_quic_base = Some((q.acks_rx, q.lost_packets, now));
                             } else if q.lost_packets > base_lost
                                 && now.saturating_duration_since(since) >= limit
@@ -1741,11 +1763,11 @@ impl PeerRelayManager {
             let cost = srtt.map(|s| composite_cost_ms(s, loss, bias));
             // When neither direct nor platform relay is ready, allow an authenticated peer relay
             // immediately (cold dial over peer relay, e.g. blocked platform relay scenario!).
-            let effective_cost = cost.unwrap_or(if !input.direct_ready && !input.platform_ready {
-                50.0 + bias
-            } else {
-                continue;
-            });
+            let effective_cost = match cost {
+                Some(c) => c,
+                None if !input.direct_ready && !input.platform_ready => 50.0 + bias,
+                None => continue,
+            };
             let replace = match &best_pr {
                 None => true,
                 Some((_, _, _, cur_cost, cur_loss, _)) => {
@@ -1822,6 +1844,7 @@ impl PeerRelayManager {
                                 tx_without_rx_since: None,
                                 stall_quic_base: None,
                                 established: false,
+                                oversized_drop_until: None,
                             },
                         );
                     }
@@ -1848,6 +1871,7 @@ impl PeerRelayManager {
                     tx_without_rx_since: None,
                     stall_quic_base: None,
                     established: false,
+                    oversized_drop_until: None,
                 },
             );
             return;
@@ -1870,6 +1894,7 @@ impl PeerRelayManager {
                     tx_without_rx_since: None,
                     stall_quic_base: None,
                     established: false,
+                    oversized_drop_until: None,
                 },
             );
         }
@@ -1933,7 +1958,10 @@ impl PeerRelayManager {
         {
             return None;
         }
-        let mut pong = Pong::new(ping.tx_id, self.local, src, EndpointAddr::unspecified());
+        // Echo `ping.target_addr` (already validated by `Ping::decode` as a valid non-zero
+        // EndpointAddr) so `Pong::decode` accepts the frame; receivers ignore `observed_addr`
+        // on relayed PONGs (§3.3, §7.2).
+        let mut pong = Pong::new(ping.tx_id, self.local, src, ping.target_addr);
         let sig = self.signer.sign(&pong.signing_bytes());
         pong.sig.copy_from_slice(sig.as_ref());
         Some(pong.encode())
@@ -2293,6 +2321,7 @@ mod tests {
                 tx_without_rx_since: None,
                 stall_quic_base: None,
                 established: false,
+                oversized_drop_until: None,
             },
         );
         // Send a packet so its nonce is tracked.
@@ -2330,5 +2359,111 @@ mod tests {
         assert!(!mgr.active.contains_key(&nid(&peer)));
         assert!(mgr.is_in_cooldown(nid(&relay), t0 + Duration::from_millis(2100)));
         assert!(mgr.in_failover_dual_send(*nid(&peer).as_bytes(), t0 + Duration::from_millis(2500)));
+    }
+
+    #[test]
+    fn relayed_ping_pong_round_trip_decodes_and_confirms_selection() {
+        let server = kp(31);
+        let node_a = kp(32);
+        let node_b = kp(33);
+        let relay = kp(34);
+        let net = NetworkId::from_bytes([0xCC; 16]);
+        let trust = ServerKeyTrust::new(nid(&server), None);
+        let mut mgr_a = PeerRelayManager::new(nid(&node_a), &[32u8; 32], trust.clone());
+        let mut mgr_b = PeerRelayManager::new(nid(&node_b), &[33u8; 32], trust);
+        mgr_a.local_net = Some(net);
+        mgr_b.local_net = Some(net);
+        mgr_a.known_peers.insert(nid(&node_b));
+        mgr_b.known_peers.insert(nid(&node_a));
+
+        let addr: SocketAddr = "203.0.113.19:50000".parse().unwrap();
+        let make_ev = |client: NodeId| PeerRelaysEvent {
+            version: 1,
+            host_allowed: false,
+            relays: vec![PeerRelayCandidate {
+                id: peer_relay_id(nid(&relay)),
+                key: nid(&relay),
+                udp: vec![EndpointAddr::from_socket_addr(addr).unwrap()],
+                home_relay: None,
+                peers: vec![],
+                ticket: sign_ticket(&server, client, net, nid(&relay), unix_secs() + 1800),
+            }],
+        };
+        mgr_a.apply_peer_relays(make_ev(nid(&node_a)));
+        mgr_b.apply_peer_relays(make_ev(nid(&node_b)));
+
+        let t0 = Instant::now();
+        for mgr in [&mut mgr_a, &mut mgr_b] {
+            mgr.relays.get_mut(&nid(&relay)).unwrap().state = RelayLinkState::ReadyDirect {
+                addr,
+                keepalive: Duration::from_secs(10),
+                last_rx: t0,
+                last_keepalive_sent: None,
+                keepalive_nonce: None,
+                missed_keepalives: 0,
+                session_ticket_exp: unix_secs() + 1800,
+                last_used: t0,
+            };
+        }
+
+        // Complete 3 relayed PING/PONG round trips (1 ms each) vs 120 ms platform relay.
+        for i in 0..3u64 {
+            let t_send = t0 + Duration::from_secs(i * 3);
+            let ping_action = mgr_a
+                .send_relayed_ping(nid(&relay), nid(&node_b), t_send)
+                .expect("relayed ping");
+            let ClientAction::SendUdp { bytes: send_a, .. } = ping_action else {
+                panic!("expected SendUdp");
+            };
+            let (_, _, ping_payload) = RelaySend::decode_parts(&send_a).unwrap();
+            let recv_at_b = RelayMessage::Recv(latchet_proto::relay::Recv {
+                src: nid(&node_a),
+                payload: ping_payload.to_vec(),
+            })
+            .encode()
+            .unwrap();
+            let b_actions = mgr_b.on_udp_message(nid(&relay), addr, &recv_at_b, t_send);
+            assert_eq!(b_actions.len(), 1, "B must reply with a valid PONG");
+            let ClientAction::SendUdp { bytes: send_b, .. } = &b_actions[0] else {
+                panic!("expected SendUdp PONG");
+            };
+            let (_, _, pong_payload) = RelaySend::decode_parts(send_b).unwrap();
+            let recv_at_a = RelayMessage::Recv(latchet_proto::relay::Recv {
+                src: nid(&node_b),
+                payload: pong_payload.to_vec(),
+            })
+            .encode()
+            .unwrap();
+            mgr_a.on_udp_message(
+                nid(&relay),
+                addr,
+                &recv_at_a,
+                t_send + Duration::from_millis(1),
+            );
+        }
+
+        let m = mgr_a
+            .metrics
+            .get(&(nid(&relay), nid(&node_b)))
+            .expect("metrics recorded");
+        assert!(m.is_confirmed(), "3 valid PONGs must confirm the path");
+        assert!(m.srtt_ms.unwrap() < 5.0);
+
+        let inputs = vec![PeerEvalInput {
+            peer: nid(&node_b),
+            direct_ready: false,
+            direct_rtt_ms: None,
+            direct_loss_pct: None,
+            platform_ready: true,
+            platform_tcp: false,
+            platform_rtt_ms: Some(120.0),
+            platform_loss_pct: Some(0.0),
+            quic: None,
+        }];
+        mgr_a.tick(t0 + Duration::from_secs(10), &inputs, &HashSet::new());
+        let active = mgr_a
+            .active_path_info(*nid(&node_b).as_bytes())
+            .expect("peer relay must be selected over 120ms platform relay");
+        assert_eq!(active.kind, PathKind::PeerRelay(peer_relay_id(nid(&relay))));
     }
 }

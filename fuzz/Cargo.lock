@@ -340,6 +340,7 @@ dependencies = [
  "latchet-audit",
  "latchet-core",
  "latchet-proto",
+ "latchet-relay-core",
  "latchet-tun",
  "ring",
  "rustls",
@@ -423,6 +424,16 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "latchet-relay-core"
+version = "0.2.0"
+dependencies = [
+ "latchet-proto",
+ "ring",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

@@ -34,6 +34,7 @@ struct HostInner {
     /// Control-plane authorization (`peer_relays.host_allowed`).
     admin_allowed: bool,
     local_net: Option<NetworkId>,
+    server_keys: Vec<NodeId>,
     engine: Option<ForwardEngine<()>>,
     clock: SystemClock,
     punch_bucket: TokenBucket,
@@ -63,11 +64,34 @@ impl HostInner {
         }
     }
 
+    fn ensure_engine(&mut self) -> Option<&mut ForwardEngine<()>> {
+        if !self.effective_allowed() {
+            return None;
+        }
+        if self.engine.is_none() {
+            let net = self.local_net?;
+            if self.server_keys.is_empty() {
+                return None;
+            }
+            let engine = ForwardEngine::new_peer_relay(
+                self.server_keys.clone(),
+                net,
+                self.local_node,
+                &self.signing_seed,
+                self.limits,
+            )
+            .ok()?;
+            self.engine = Some(engine);
+        }
+        self.engine.as_mut()
+    }
+
     fn clear_if_disallowed(&mut self) {
         if !self.effective_allowed() {
             if let Some(engine) = self.engine.as_mut() {
                 engine.clear_sessions();
             }
+            self.engine = None;
             self.rate_bps = 0;
         }
     }
@@ -107,6 +131,7 @@ impl DaemonPeerRelayHost {
                 local_enabled,
                 admin_allowed: false,
                 local_net: None,
+                server_keys: Vec::new(),
                 engine: None,
                 clock,
                 punch_bucket: TokenBucket::new(PUNCH_BURST, PUNCH_RATE_PPS),
@@ -147,7 +172,7 @@ impl DaemonPeerRelayHost {
         }
         let now_ms = inner.clock.now_millis();
         let unix_secs = inner.clock.unix_secs();
-        let Some(engine) = inner.engine.as_mut() else {
+        let Some(engine) = inner.ensure_engine() else {
             return;
         };
         let outcome = engine.handle_in_place(source_key, &mut buf[..len], now_ms, unix_secs, || ());
@@ -186,20 +211,14 @@ impl PeerRelayHost for DaemonPeerRelayHost {
         if let Some(net) = local_net {
             let net_changed = inner.local_net != Some(net);
             inner.local_net = Some(net);
-            if !server_keys.is_empty() {
-                if net_changed || inner.engine.is_none() {
-                    if let Ok(engine) = ForwardEngine::new_peer_relay(
-                        server_keys.to_vec(),
-                        net,
-                        inner.local_node,
-                        &inner.signing_seed,
-                        inner.limits,
-                    ) {
-                        inner.engine = Some(engine);
-                    }
-                } else if let Some(engine) = inner.engine.as_ref() {
-                    let _ = engine.set_server_keys(server_keys.to_vec());
-                }
+            if net_changed {
+                inner.engine = None;
+            }
+        }
+        if !server_keys.is_empty() {
+            inner.server_keys = server_keys.to_vec();
+            if let Some(engine) = inner.engine.as_ref() {
+                let _ = engine.set_server_keys(inner.server_keys.clone());
             }
         }
         inner.clear_if_disallowed();
@@ -249,7 +268,7 @@ impl PeerRelayHost for DaemonPeerRelayHost {
         }
         let now_ms = inner.clock.now_millis();
         let unix_secs = inner.clock.unix_secs();
-        if inner.engine.is_none() {
+        if inner.ensure_engine().is_none() {
             return;
         }
         for &target in addrs.iter().take(MAX_PEER_RELAY_UDP_ADDRS) {

@@ -3452,7 +3452,7 @@ fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView) -> String {
             pr.max_sessions,
             format_human_rate(pr.rate_bps),
             format_human_rate(pr.cap_bps),
-            format_human_bytes(pr.forwarded_bytes_in.saturating_add(pr.forwarded_bytes_out)),
+            format_human_bytes(pr.bytes_relayed),
         ),
         "standby" => format!(
             "Peer relay: standby (on, {}/{} sessions, {} cap)",
