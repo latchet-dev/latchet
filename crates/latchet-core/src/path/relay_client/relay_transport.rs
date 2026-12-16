@@ -99,28 +99,28 @@ impl TcpLink {
     }
 
     /// Connects to the first reachable relay TCP address using Happy Eyeballs
-    /// and performs the pinned TLS handshake, returning the link and the peer
-    /// address that answered.
+    /// and performs the pinned TLS handshake, returning the link and the exact
+    /// candidate address from `addrs` that answered.
     ///
-    /// When the TCP connection succeeds but the TLS handshake fails, the peer
-    /// address is still returned in the error tuple so the caller can remove
-    /// that address and try any remaining candidates.
+    /// When the TCP connection succeeds but the TLS handshake fails, the exact
+    /// winning candidate address is still returned in the error tuple so the
+    /// caller can remove it and try any remaining candidates even if the peer
+    /// closed immediately after accept.
     pub(crate) async fn connect_any(
         relay_key: NodeKey,
         addrs: &[SocketAddr],
         timeout: Duration,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<(Self, Option<SocketAddr>), (Option<SocketAddr>, io::Error)> {
-        let stream = within(
+    ) -> Result<(Self, SocketAddr), (Option<SocketAddr>, io::Error)> {
+        let (stream, peer) = within(
             timeout,
-            crate::egress::connect_tcp_addrs(addrs.iter().copied()),
+            crate::egress::connect_tcp_addrs_with_peer(addrs.iter().copied()),
         )
         .await
         .map_err(|error| (None, error))?;
-        let peer = stream.peer_addr().ok();
         match Self::from_stream(relay_key, stream, timeout, shutdown).await {
             Ok(link) => Ok((link, peer)),
-            Err(error) => Err((peer, error)),
+            Err(error) => Err((Some(peer), error)),
         }
     }
 
