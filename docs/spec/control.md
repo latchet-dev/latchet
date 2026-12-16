@@ -369,9 +369,11 @@ Errors: `internal`.
 ### 6.11 Peer relay methods
 
 Three additive protocol version 2 methods support daemon-hosted peer relays:
-`set_peer_relay`, `report_paths`, and `peer_relay_wake`. Their parameter
-schemas, rate limits, and 0.2.x fallback behavior are specified in
-[Peer relay](peer-relay.md) section 5 and section 11.
+`set_peer_relay` (called only after `watch_netmap` succeeds), `report_paths`,
+and `peer_relay_wake`. Servers MUST NOT push `peer_relays` or
+`peer_relay_punch` before `watch_netmap` succeeds or between consecutive
+`netmap_part` events. Parameter schemas, rate limits, and 0.2.x fallback
+behavior are specified in [Peer relay](peer-relay.md) section 5 and section 11.
 
 There are no other control methods. Unknown methods return `unknown_method` and
 keep the connection open; control channels never mutate policy, remove nodes, or

@@ -56,13 +56,15 @@ hold:
    candidate in `set_endpoints` and passes the control plane's reachability
    check (section 2.2).
 
-Effective hosting state is therefore the logical conjunction:
+Effective hosting state is therefore the logical conjunction (matching
+`host_allowed` in section 5.4):
 
 ~~~
-host_active = is_daemon && !is_mobile && !paused
+host_active = is_daemon && !is_mobile && online && !paused
               && local_relay_enabled
               && admin_network_peer_relay_enabled
               && !admin_node_excluded
+              && server_eligible
 ~~~
 
 ### 2.2 Automatic candidate selection by the control plane
@@ -96,10 +98,16 @@ using platform TCP/TLS fallback only), is automatically disqualified.
 
 To bound client probing and host load:
 
-* For any client node, the control plane selects at most **4** peer-relay
-  candidates in a `peer_relays` event, ranked by tier (Tier 1 > Tier 2 > Tier 3),
-  sum of reported direct RTTs where known, and load spreading (preferring hosts
-  with fewer currently assigned clients).
+* For any client node, the control plane proactively selects at most **4**
+  peer-relay candidates in a `peer_relays` event, ranked by tier
+  (Tier 1 > Tier 2 > Tier 3), sum of reported direct RTTs where known, and load
+  spreading (preferring hosts with fewer currently assigned clients). When a
+  Tier 1 or Tier 2 candidate `R` is selected for a pair `(A, B)`, the server
+  SHOULD assign `R` symmetrically to both `A` and `B`. On-demand wake requests
+  (section 5.3) MAY temporarily add up to **4** additional peer-relay entries
+  for the woken peer (at most **8** entries total in `peer_relays.relays[]`),
+  ensuring the woken peer always holds `R` and a valid ticket even when `R` was
+  not in its proactive Top-4 set.
 * The control plane SHOULD avoid concentrating an entire large network onto one
   peer relay when multiple eligible daemons exist, spreading assignments across
   eligible candidates deterministically.
@@ -145,10 +153,10 @@ Verification of worst-case datagram sizes across all legs:
 |---|---|---:|---:|
 | `A -> R` direct UDP | `0x26 SEND` (49) + payload (1280) | 1329 | 1400 |
 | `R -> B` direct UDP | `0x27 RECV` (33) + payload (1280) | 1313 | 1400 |
-| `R -> P` chained platform `SEND` | outer `0x26` (49) + inner `0x27` (33) + payload (1280) | 1362 | 1400 |
-| `R -> P_entry` chained `0x2B` -> `0x2C` | `0x2C TRANSIT` (86) + inner `0x27` (33) + payload (1280) | 1399 | 1436 |
-| `B -> P` chained platform `SEND` | outer `0x26` (49) + inner `0x26` (49) + payload (1280) | 1378 | 1400 |
-| `B -> P_exit` chained `0x2B` -> `0x2C` | `0x2C TRANSIT` (86) + inner `0x26` (49) + payload (1280) | 1415 | 1436 |
+| `R -> P_r` chained platform `SEND` (`R -> B`) | outer `0x26` (49) + inner `0x27` (33) + payload (1280) | 1362 | 1400 |
+| `B -> P_r` chained platform `SEND` (`B -> R`) | outer `0x26` (49) + inner `0x26` (49) + payload (1280) | 1378 | 1400 |
+| `B -> P_entry` chained `0x2B MULTIHOP_SEND` (`B -> R`) | outer `0x2B` (41) + inner `0x26` (49) + payload (1280) | 1370 | 1400 |
+| `P_entry -> P_exit (= P_r)` inter-relay `0x2C TRANSIT` | `0x2C TRANSIT` (86) + inner `0x26` (49) + payload (1280) | 1415 | 1436 |
 
 Using one fixed 1280-byte ceiling across direct and chained peer-relay legs
 exceeds QUIC v1's 1200-byte minimum datagram requirement while eliminating
@@ -173,10 +181,14 @@ A peer relay behind a NAT works without manual port forwarding:
      `B` is in `A.peers[]`.
    * The control plane sends a `peer_relay_punch` event (section 5.5) to `R`
      carrying `A`'s `NodeId`, `nonce`, and up to **4** of `A`'s validated
-     unicast UDP candidates (`addrs` from `A`'s `set_endpoints`, filtered so any
-     globally routable IPv4/IPv6 candidate MUST match `A`'s control-connection
-     source IP address; private/ULA `host` candidates are included only when
-     `A` and `R` share the same control-connection source IP).
+     unicast UDP candidates (`addrs` from `A`'s `set_endpoints`). Both the
+     control plane when building `addrs` and `R` before sending MUST reject
+     unspecified (`0.0.0.0`, `::`), loopback (`127.0.0.0/8`, `::1`),
+     link-local (`169.254.0.0/16`, `fe80::/10`), multicast, broadcast
+     (`255.255.255.255`), port `0`, and any of `R`'s own local or published
+     addresses. Any globally routable IPv4/IPv6 candidate MUST match `A`'s
+     control-connection source IP address; private/ULA `host` candidates are
+     included only when `A` and `R` share the same control-connection source IP.
    * Upon receiving `peer_relay_punch`, if hosting is active and within `R`'s
      outbound punch rate limit (section 9.1), `R` emits one stateless
      `CHALLENGE` (`0x21`, 40 bytes IPv4 / 52 bytes IPv6) from its data-plane
@@ -230,25 +242,36 @@ Rules:
 ### 4.2 Verification order
 
 On receiving `AUTH` (`0x23`), a peer-relay host MUST verify in exact order so
-unauthenticated packets fail cheaply before any Ed25519 verification:
+unauthenticated packets fail cheaply before any Ed25519 verification (matching
+the pre-authentication defense in `latchet-relay`):
 
 1. `cookie` matches `(source, AUTH.node)` in the current or previous 30-second
-   time slice; else `AUTH_ERR(0x01 bad_cookie)`.
-2. `ticket_sig` verifies under a trusted server key (`ServerKeyTrust`: current,
+   time slice; else `AUTH_ERR(0x01 bad_cookie)` (does NOT charge the per-source
+   limiter or auth-failure budget, because an unverified cookie may come from a
+   spoofed source IP).
+2. `PreAuthLimiter` per-source datagram rate and `10/min` failed-`AUTH` gate
+   (keyed by `PreAuthSourceKey::{UdpIp(IpAddr), PlatformPeer(NodeId)}`, section
+   9.1); if exceeded, drop silently BEFORE performing any Ed25519 signature
+   verification.
+3. `ticket_sig` verifies under a trusted server key (`ServerKeyTrust`: current,
    announced next, or rotation-grace previous key) over
-   `"peer-relay-ticket/1" || 0x00 || payload_bytes`; else
+   `"peer-relay-ticket/1" || 0x00 || payload_bytes`; else record an auth failure
+   and reply `AUTH_ERR(0x02 ticket_invalid)`.
+4. Ticket payload decodes as strict JSON (`<= 512` bytes) with valid `node`,
+   `net`, `relay`, and `exp`; else record an auth failure and reply
    `AUTH_ERR(0x02 ticket_invalid)`.
-3. Ticket payload decodes as strict JSON (`<= 512` bytes) with valid `node`,
-   `net`, `relay`, and `exp`; else `AUTH_ERR(0x02 ticket_invalid)`.
-4. Scope check: `ticket.net == local_network_id`,
+5. Scope check: `ticket.net == local_network_id`,
    `ticket.relay == local_node_id`, and `ticket.node != local_node_id`; else
-   `AUTH_ERR(0x02 ticket_invalid)`.
-5. `ticket.node == AUTH.node`; else `AUTH_ERR(0x04 node_mismatch)`.
-6. `ticket.exp > unix_secs`; else `AUTH_ERR(0x03 ticket_expired)`.
-7. `node_sig` verifies under `AUTH.node` over
+   record an auth failure and reply `AUTH_ERR(0x02 ticket_invalid)`.
+6. `ticket.node == AUTH.node`; else record an auth failure and reply
+   `AUTH_ERR(0x04 node_mismatch)`.
+7. `ticket.exp > unix_secs`; else record an auth failure and reply
+   `AUTH_ERR(0x03 ticket_expired)`.
+8. `node_sig` verifies under `AUTH.node` over
    `"latchet-relay-auth" || cookie[16] || local_node_id[32] || nonce[16]`; else
-   `AUTH_ERR(0x05 node_sig_invalid)`.
-8. Session capacity and per-source rate limits permit admission; else
+   record an auth failure and reply `AUTH_ERR(0x05 node_sig_invalid)`.
+9. Session capacity (`max_sessions`) permits admission (re-authenticating an
+   existing session does not consume a new slot); else reply
    `AUTH_ERR(0x06 rate_limited)`.
 
 ### 4.3 Issuance, lifetime, refresh, and revocation
@@ -260,9 +283,9 @@ unauthenticated packets fail cheaply before any Ed25519 verification:
 * **Lifetime:** Default lifetime is **1800 seconds** (30 minutes; server
   configurable in `60..3600` seconds).
 * **Refresh:** The control plane pushes refreshed tickets at
-  `max(lifetime - 600, lifetime / 2, 5)` seconds (900 seconds by default).
-  Clients re-authenticate on the existing peer-relay session when remaining
-  lifetime drops below 600 seconds and a newer ticket is available.
+  `max(lifetime.saturating_sub(600), lifetime / 2, 5)` seconds (900 seconds by
+  default). Clients re-authenticate on the existing peer-relay session when
+  remaining lifetime drops below 600 seconds and a newer ticket is available.
 * **Revocation / opt-out:**
   * Local opt-out (`latchet set --relay=off`) tears down all hosted sessions on
     `R` immediately (`<= 1 s`).
@@ -281,13 +304,17 @@ methods and push events so `register`, `set_endpoints`, `set_services`,
 exact 0.2.x strict schemas ([Control channel](control.md),
 [Protocol version](compat.md)).
 
-Servers MUST NOT interleave `peer_relays` or `peer_relay_punch` events between
-consecutive `netmap_part` events ([Control channel](control.md) section 7.3).
+Servers MUST NOT send `peer_relays` or `peer_relay_punch` before the client's
+`watch_netmap` request has succeeded, SHOULD send the initial `peer_relays`
+event only after pushing the initial `netmap` event, and MUST NOT interleave
+`peer_relays` or `peer_relay_punch` events between consecutive `netmap_part`
+events ([Control channel](control.md) section 7.3).
 
 ### 5.1 `set_peer_relay` (client -> server method)
 
-Sent by a peer-relay-capable node after `register` and whenever its local
-hosting consent changes.
+Sent by a peer-relay-capable node ONLY after `watch_netmap` succeeds (inside
+the main control event loop, never before `watch_netmap` finishes) and whenever
+its local hosting consent changes.
 
 Parameters (strict):
 
@@ -344,6 +371,15 @@ Behaviour:
   caller and that `peer` is in the caller's compiled `peers[]` (preserving the
   minimised network map invariant). If either check fails, the server returns
   `forbidden` without revealing non-visible nodes.
+* If `peer` is in the caller's `peers[]` but is NOT `peer_relay_capable` (for
+  example a 0.2.x node), the server returns `unsupported` so the caller stops
+  attempting peer-relay paths to that peer without penalizing `relay`.
+* If `peer` is online and `peer_relay_capable` and `relay` is not yet in
+  `peer`'s currently pushed `peer_relays` list (for example due to regional
+  Top-4 asymmetry), the server first pushes an updated `peer_relays` event to
+  `peer` adding `relay` with a fresh `peer-relay-ticket/1` (within the 8-entry
+  `relays[]` ceiling), and then sends `peer_relay_punch` (kind `"wake"`) to
+  `peer`.
 * The server sends `peer_relay_punch` (kind `"punch"`) to `relay` (if `relay`
   is online and hosting) and `peer_relay_punch` (kind `"wake"`) to `peer` (if
   `peer` is online and `peer_relay_capable`).
@@ -352,8 +388,8 @@ Behaviour:
 
 Result: `{}`.
 
-Errors: `invalid_params`, `forbidden`, `rate_limited`, `unknown_method` (on
-0.2.x servers), `internal`.
+Errors: `invalid_params`, `forbidden`, `unsupported`, `rate_limited`,
+`unknown_method` (on 0.2.x servers), `internal`.
 
 ### 5.4 `peer_relays` (server -> client event)
 
@@ -387,7 +423,7 @@ Data schema (strict, `#[serde(deny_unknown_fields)]`):
 |---|---|---|---|
 | `version` | integer | `1..(2^53-1)` | Monotonic per-connection `peer_relays` revision; nodes ignore non-increasing versions |
 | `host_allowed` | bool | required | `true` iff the server permits this node to host peer relaying (`offer_host && admin_allowed && eligible`). When `false`, the node MUST stop accepting new hosted sessions and drop existing hosted sessions within 5 seconds |
-| `relays` | array of object | `0..4` entries, sorted ascending by `key`, unique | Peer-relay candidates this node may use as a client |
+| `relays` | array of object | `0..8` entries (up to 4 proactive plus up to 4 on-demand wake entries), sorted ascending by `key`, unique | Peer-relay candidates this node may use as a client |
 
 Each entry in `relays[]` (strict):
 
@@ -396,15 +432,31 @@ Each entry in `relays[]` (strict):
 | `id` | string | `"pr-"` + first 16 lowercase hex chars of `key` | Stable display/path identifier matching `RelayId` grammar, never colliding with platform relay IDs and never revealing a non-peer's node name |
 | `key` | string | 64 lowercase hex | Peer-relay NodeId; MUST NOT equal `self.key` |
 | `udp` | array of string | `1..4` entries | Validated unicast UDP candidates (`<ip>:<port>` or `[<ipv6>]:<port>`), no duplicates |
-| `home_relay` | string or null | optional | Platform relay ID where `R` is reachable for chaining (section 6); MUST match an entry in `netmap.relays[]` or `null` |
-| `peers` | array of string | `0..256` entries, sorted ascending, unique | Optional scoping hint listing `peers[]` keys that `R` is specifically selected for (all entries MUST be peer-relay-capable peers in `netmap.peers[]`; empty means general candidate for any peer-relay-capable peer in `netmap.peers[]`) |
+| `home_relay` | string or null | optional | Platform relay ID where `R` is reachable for chaining (section 6); `null` when unavailable |
+| `peers` | array of string | `0..256` entries, sorted ascending, unique | Optional scoping hint listing `peer_relay_capable` peer keys that `R` is specifically selected for. When ALL visible peers in the receiver's `netmap.peers[]` are `peer_relay_capable`, empty `[]` means general candidate; whenever ANY visible peer in `netmap.peers[]` is NOT `peer_relay_capable` (mixed 0.2.x network), the server MUST populate `peers` explicitly with ONLY `peer_relay_capable` peer keys (and omit `R` or send `relays: []` when none exist) |
 | `ticket` | object | `{"payload": base64url, "sig": base64url}` | Control-plane-signed `peer-relay-ticket/1` ticket where `node == self.key`, `net == network.id`, and `relay == entry.key` |
 
-Validation: before applying `peer_relays`, the node MUST verify strict schema,
-bounds, `entry.key != self.key`, `entry.id == "pr-" + entry.key[0..16]`, valid
-`home_relay`, and `ticket` signature and claims under `ServerKeyTrust`. If
-validation fails, the node rejects the event and retains its previous valid
-peer-relay state without dropping the control connection.
+Validation (layered so `host_allowed: false` revocation never fails on transient
+`netmap` skew):
+
+1. Validate top-level strict schema (`version`, `host_allowed`, `relays` count
+   `0..8`, unique ascending `key`). If invalid, discard the whole event without
+   dropping the control connection. If `version <= last_applied_version`, ignore
+   it.
+2. Immediately apply `host_allowed` and advance `last_applied_version`. When
+   `host_allowed` is `false`, the node MUST stop accepting new hosted sessions
+   and tear down active hosted sessions within 5 seconds regardless of any
+   per-entry validation outcome below.
+3. Validate each entry in `relays[]` independently: strict entry schema,
+   `entry.key != self.key`, `entry.id == "pr-" + entry.key[0..16]`, valid `udp`
+   unicast addresses (`1..4`, no duplicates), and `ticket` signature and claims
+   (`node == self.key`, `net == network.id`, `relay == entry.key`) under
+   `ServerKeyTrust`. Any entry failing these checks is dropped individually.
+4. Reconcile `home_relay` and `peers` against the node's currently applied
+   `netmap` (and re-reconcile whenever a new `netmap` applies): if `home_relay`
+   is not present in the current `netmap.relays[]`, treat it as `null` (direct
+   UDP only until the matching `netmap` arrives); silently filter out any key in
+   `entry.peers` not present in the current `netmap.peers[]`.
 
 ### 5.5 `peer_relay_punch` (server -> client event)
 
@@ -416,7 +468,7 @@ Data schema (strict, `#[serde(deny_unknown_fields)]`):
 | `node` | string | 64 lowercase hex | For `"punch"`: client NodeId (`A`). For `"wake"`: requesting peer NodeId (`A`, MUST exist in `B`'s `netmap.peers[]`) |
 | `relay` | string | 64 lowercase hex | Peer-relay NodeId (`R`). For `"punch"`: MUST equal `self.key`. For `"wake"`: MUST appear in `B`'s current `peer_relays` list |
 | `nonce` | string | optional, 32 lowercase hex | Required for `"punch"` (16-byte `HELLO` nonce); omitted for `"wake"` |
-| `addrs` | array of string | optional, `1..4` unicast UDP endpoints | Required for `"punch"`; omitted for `"wake"` |
+| `addrs` | array of string | optional, `1..4` validated unicast UDP endpoints (excluding unspecified, loopback, link-local, multicast, broadcast, port 0, and `R`'s own addresses) | Required for `"punch"`; omitted for `"wake"` |
 
 Invalid or unauthorized `peer_relay_punch` events MUST be dropped silently.
 
@@ -435,37 +487,43 @@ peer nodes into the inter-relay backbone.
    `0x26 SEND(dst=B, payload)` to `R`; `R` rewrites the header in place to
    `0x27 RECV(src=A, payload)` and sends it to `B`'s UDP session address.
 2. **Chained peer relay + platform relay (including platform multihop):**
-   `A --(UDP)--> R --(Platform Relay P_r [--> 0x2C --> P_exit])--> B`
+   `A --(UDP)--> R --(Platform Relay P_r)--> B` (and on the `B -> R` leg,
+   optionally `B --(0x2B MULTIHOP_SEND via P_entry --0x2C TRANSIT--> P_r)--> R`)
    * Example: `A` (in mainland China) has a clean direct UDP path to `R` (an
      edge/nearby daemon node) but cannot reach overseas platform relays cleanly;
-     `R` has a healthy platform-relay session on `P_r`; `B` (overseas) is
-     reachable via `P_r` directly or via `P_exit` using `0x2B MULTIHOP_SEND` ->
-     `0x2C TRANSIT`.
+     `R` has a healthy platform-relay session on `P_r` (`R`'s `home_relay`); `B`
+     (overseas) holds an authenticated session on `P_r` (UDP or TCP/TLS — every
+     node connects to all relays in `netmap.relays[]`), and when `B`'s own
+     `home_relay` `P_entry != P_r` has an eligible multihop offer `(P_entry, P_r)`,
+     `B` MAY send its `B -> R` leg via `0x2B MULTIHOP_SEND(exit=wire_id(P_r), dst=R, ...)`.
    * **How `B` attaches to `R` over the platform relay:** If `B` cannot reach
      `R` directly over UDP (after 1 second of unanswered direct `HELLO`s) and
      `R` advertises a non-null `home_relay = P_r` in `peer_relays`, `B` runs the
      standard peer-relay handshake (`HELLO` `0x20`, `AUTH` `0x23`, `KEEPALIVE`
      `0x29`, `SEND` `0x26`) with `R` **encapsulated as the opaque payload** of
-     `B`'s platform-relay `0x26 SEND(dst=R, ...)` (or `0x2B MULTIHOP_SEND(exit=wire_id(P_r), dst=R, ...)` when platform multihop applies between `B`'s `home_relay` and `P_r`).
+     `B`'s platform-relay `0x26 SEND(dst=R, ...)` to `P_r` (or `0x2B MULTIHOP_SEND(exit=wire_id(P_r), dst=R, ...)` when platform multihop applies from `B`'s `home_relay` to `P_r`).
    * **Demultiplexing inside platform `RECV`:**
      * Normally, the payload inside a platform relay's `0x27 RECV(src, payload)`
        starts with `0x40..0xFF` (QUIC) or `0x01..0x03` (path control).
      * When `R` (with hosting active) receives `0x27 RECV(src=B, payload)` from
        an authenticated platform relay `P_r` and `payload[0]` is a node-to-relay
-       message (`0x20`, `0x23`, `0x26`, `0x29`), `R` passes `payload` into its
-       peer-relay `ForwardEngine` with session key
-       `SourceKey::ViaPlatformRelay { relay: P_r, peer: B }`, verifying
-       `AUTH.node == B` (so `B` cannot spoof another node's `src` over the
-       platform relay).
+       message (`0x20`, `0x23`, `0x26`, `0x29`), `R` verifies `HELLO.node == B`
+       (for `0x20`) and `AUTH.node == B` (for `0x23`), dropping silently on
+       mismatch so `B` cannot spoof or probe as another node over the platform
+       relay. `R` passes `payload` into its peer-relay `ForwardEngine` with
+       session key `SourceKey::ViaPlatformRelay { relay: P_r, peer: B }`.
      * For a chained session, `R` sets `observed_addr` in `CHALLENGE`,
        `AUTH_OK`, and `KEEPALIVE_ACK` to `0x04 || 0.0.0.0 || 0` ("no address
        observed", [Path layer](path.md) section 2) and binds the stateless
        HMAC-SHA256 cookie to `0x00 || P_r_key[32] || B_node_id[32] || time_slice u32_be`
        (domain-separated by leading `0x00` from IPv4 `0x04` and IPv6 `0x06`
        cookies).
-     * `R` sends responses (`0x21`, `0x24`, `0x25`, `0x27`, `0x28`, `0x2A`) back
-       to `B` as the opaque payload of `R`'s platform-relay `0x26 SEND(dst=B, ...)`
-       (or `0x2B MULTIHOP_SEND` if `R` routes `B` via platform multihop).
+     * Because `B` is NOT in `R.peers[]` and `0x27 RECV` carries no peer
+       `home_relay`, `R` ALWAYS sends responses (`0x21`, `0x24`, `0x25`,
+       `0x27`, `0x28`, `0x2A`) back to `B` on that same platform relay `P_r` as
+       the opaque payload of `R`'s `0x26 SEND(dst=B, ...)` (so `B` MUST hold an
+       authenticated UDP or TCP/TLS session on `P_r`). `R` never needs to learn
+       `B`'s `home_relay`.
      * When `B` receives `0x27 RECV(src=R, payload)` from an authenticated
        platform relay and `payload[0]` is a relay-to-node message (`0x21`,
        `0x24`, `0x25`, `0x27`, `0x28`, `0x2A`), `B` verifies that `R` is in
@@ -498,7 +556,7 @@ Clients select per-peer paths continuously across three classes: **direct UDP**,
 **peer relay** (direct or chained), and **platform relay** (UDP single-hop,
 `0x2B` multihop, or TCP/TLS fallback).
 
-### 7.1 Lazy activation
+### 7.1 Lazy activation and wake grace window
 
 Clients do NOT keep idle sessions open to every peer relay at all times. A
 client activates a peer-relay candidate `R` for peer `P` only when:
@@ -509,22 +567,57 @@ client activates a peer-relay candidate `R` for peer `P` only when:
 * the client received an authorized `peer_relay_punch` (`kind: "wake"`) naming
   `R` and a visible peer `P`.
 
+When initiating activation of `R` for peer `P`, the client sends
+`peer_relay_wake` (section 5.3) and enters a **3-second wake grace window**
+(covering the 300 ms NAT punch delay, 1 s chained fallback timer, and `P`'s
+handshake RTT). During the wake grace window, `PEER_GONE(dst=P)` from `R` does
+NOT count as a failover and does NOT trigger cooldown; the client retries its
+probe `PING` after 500 ms until `P` authenticates on `R` or the 3-second grace
+expires. If `peer_relay_wake` returns `unsupported`, the client marks `P` as
+non-peer-relay-capable for that control connection and stops attempting peer
+relays for `P`.
+
 When no active QUIC connection uses `R` for 60 seconds, the client stops sending
 `KEEPALIVE` to `R` and lets the session expire naturally.
 
 ### 7.2 Measurement and composite path cost
 
 Each candidate path maintains smoothed RTT (`srtt_ms`, EWMA $\alpha = 1/4$) and
-packet loss percentage (`loss_pct` in `0.0..100.0`, computed over a sliding
-window of the last 8 end-to-end probes or live QUIC ACK/loss deltas from
-`QuicStatsQuery`):
+packet loss percentage (`loss_pct` in `0.0..100.0`):
 
 * **Direct UDP:** measured via direct `PING`/`PONG` and live QUIC stats.
-* **Peer relay `R`:** end-to-end RTT and loss to `P` measured via signed path
-  `PING`/`PONG` carried inside `R`'s `SEND`/`RECV`, and via live QUIC
-  `PeerQuicStats` (`rtt_us`, `lost_packets`, `acks_rx`) while active.
-* **Platform relay:** measured via relayed `PING`/`PONG`, relay keepalive RTT,
-  and live QUIC `PeerQuicStats`.
+* **Relayed end-to-end probes (peer relay and platform relay):**
+  * To measure end-to-end RTT and 8-probe sliding-window `loss_pct` through a
+    peer relay `R` (or platform relay `P_r`), the sender sends a signed path
+    `PING` (`0x01`) inside `SEND(dst=P, PING)` on that relay, setting
+    `PING.target_addr` to the relay's active UDP (or TCP) endpoint address so it
+    satisfies `Ping::decode` non-unspecified validation.
+  * A receiver that accepts a `PING` inside an authenticated peer-relay `RECV`
+    (verifying framing, `from == RECV.src` in `peers[]`, `to == self.key`,
+    `|ts - now| <= 60 s`, and Ed25519 signature — skipping the direct-candidate
+    `target_addr` match rule of [Path layer](path.md) section 4 step 3) MUST
+    reply with a signed `PONG` (`0x02`) setting `observed_addr` to
+    `0x04 || 0.0.0.0 || 0` **through that same peer relay `R`** (never via a
+    different platform `home_relay`).
+  * When a `PONG` arrives inside an authenticated relay `RECV(src=P, payload)`
+    from relay `R` (peer or platform), it MUST NOT enter `DirectPath` candidate
+    binding or reflexive discovery. Instead, the relay path prober verifies
+    framing, `from == RECV.src` in `peers[]`, `to == self.key`, Ed25519
+    signature, and single-use `tx_id` matching an outstanding relayed `PING`
+    sent to `(relay_id, from)` within 60 s, then updates that relay path's
+    `srtt_ms` and `loss_pct`.
+  * Signed `CALLME` (`0x03`) messages arriving inside an authenticated
+    peer-relay `RECV` MAY also be accepted under the same validation and rate
+    limits as platform-relayed `CALLME` ([Path layer](path.md) section 4 and
+    section 5), allowing direct hole-punching recovery even when no platform
+    relay is reachable.
+* **Active QUIC path stats:** `PeerQuicStats` is extended with
+  `sent_packets: u64` (from Quinn `stats.path.sent_packets`) alongside `rtt_us`,
+  `lost_packets`, and `acks_rx`. While a path carries an active QUIC flow,
+  `loss_pct` is updated from `(delta_lost / delta_sent) * 100.0` only when a
+  measurement window carries at least `delta_sent >= 20` packets (avoiding noise
+  under idle keepalives); `acks_rx` is used solely for `MIN_ACKS_FOR_SRTT = 3`
+  SRTT confirmation and NEVER as a loss denominator.
 
 Every healthy candidate path is scored by a single effective cost (lower wins):
 
@@ -560,9 +653,10 @@ To prevent route oscillation under jitter:
 * **Continuous direct recovery:** Direct UDP probing (`DirectPath`) keeps
   running while a peer relay is active. When a direct path becomes newly
   verified after previously having no direct path, it is evaluated immediately
-  once confirmed without waiting out the 30-second hold window, subject to the
-  cost comparison (so a severely lossy direct path does not displace a clean
-  peer relay).
+  once confirmed — bypassing both the 30-second hold window and the 20% / 10 ms
+  hysteresis margin — and upgrades whenever `direct_cost_ms <= active_cost_ms`
+  (so a healthy direct path always replaces a peer relay, while a severely lossy
+  direct path does not displace a clean peer relay).
 
 ### 7.4 Fast failover and cooldown
 
@@ -570,13 +664,19 @@ A client MUST fail over immediately (bypassing the hold window) to the next best
 healthy path (direct UDP, another peer relay, or platform relay) when any of the
 following occur on active peer relay `R`:
 
-1. **`PEER_GONE`:** Received for `(R, P)` matching an outstanding `SEND` nonce.
+1. **`PEER_GONE` outside wake grace:** Received for `(R, P)` matching an
+   outstanding `SEND` nonce after `R` has carried an established active path for
+   `P`, OR upon expiration of the 3-second wake grace window (section 7.1) with
+   `P` still absent on `R`.
 2. **Relay session loss:** `AUTH_ERR`, `3` missed `KEEPALIVE_ACK`s (15 s at
    default 5 s keepalive), or `R` removed from `peer_relays`.
-3. **QUIC stall / blackhole (`2000 ms`):** Outbound QUIC packets are sent over
-   `R` for **2 seconds** with zero inbound packets from `P` on `R` (or zero QUIC
-   ACK progress while QUIC reports new packet losses). This bounds the impact of
-   a crashed, overloaded, or silently dropping malicious peer relay.
+3. **QUIC stall / blackhole (`clamp(max(2000 ms, 3 * srtt_ms), 2000 ms, 5000 ms)`):**
+   Outbound QUIC packets are sent over `R` for the stall window (`2000 ms` on
+   normal paths, scaling up to at most `5000 ms` on high-RTT cross-border
+   chained paths where `srtt_ms > 667 ms`) with zero inbound packets from `P` on
+   `R` (or zero QUIC ACK progress while QUIC reports new packet losses). This
+   bounds the impact of a crashed, overloaded, or silently dropping malicious
+   peer relay without false trips on high-RTT links.
 4. **Dual-send transition:** On failover from a suspect peer relay to a fallback
    path, small packets (`<= DUAL_SEND_MAX_LEN`) MAY be dual-sent on the fallback
    path for up to 2 seconds; QUIC discards duplicates by packet number.
@@ -595,11 +695,13 @@ or platform relays as a client.
 ### 8.1 Local machine opt-out (`latchet` CLI)
 
 * **Runtime setting:** `latchet set --relay=off` opts the local daemon out of
-  hosting; `latchet set --relay=on` restores local consent. (The positional form
-  `latchet set relay off|on` matches existing settings `router`, `tun`,
-  `gateway`, `local-proxy` and MAY be accepted as an equivalent alias.)
-* **Start-time / declarative override:** `latchet up --relay=off` (or config
-  file `relay: false`) declares the setting. Consistent with existing
+  hosting; `latchet set --relay=on` restores local consent. The positional form
+  `latchet set relay off|on` (matching existing settings `router`, `tun`,
+  `gateway`, and `local-proxy`) MUST be accepted as a mutually exclusive
+  equivalent CLI form.
+* **Start-time / declarative override:** `latchet up --relay=off` (or
+  `--relay=on`) and declarative config (`relay off` in line-oriented config or
+  `"relay": false` in JSON config) declare the setting. Consistent with existing
   `latchet set` rules, a declared setting wins at every start and `latchet set`
   refuses to change it with `invalid_argument` and an actionable hint.
 * **Persistence:** Stored in `node-config.json` as optional `relay: bool`
@@ -662,7 +764,7 @@ never queued):
 | Per-session forwarded byte rate (`session_bytes_per_sec`) | 5 MiB/s (burst 1 MiB) | `<= total_bytes_per_sec` |
 | Per-session packet rate (`session_packets_per_sec`) | 5,000 pkt/s (burst 500) | 20,000 pkt/s |
 | Pre-auth unproven global datagram rate | 500 pkt/s (burst 1,000) | 2,000 pkt/s |
-| Pre-auth source IP table capacity (`source_table_capacity`) | 256 | 512 |
+| Pre-auth source table capacity (`source_table_capacity`, keyed by `PreAuthSourceKey::{UdpIp(IpAddr), PlatformPeer(NodeId)}`) | 256 | 512 |
 | Pre-auth per-source datagrams / `HELLO`s | 50/s (burst 100) / 10/s (burst 20) | 100/s / 20/s |
 | Failed `AUTH` attempts per source IP per minute | 10 / min | 10 / min |
 | `PEER_GONE` rate | 1/s per `(src, dst)`, 10/s per `src`, pair table 32 | 1/s / 10/s |
@@ -676,9 +778,10 @@ Host self-protection rules:
 * **Non-blocking socket sharing:** Peer-relay sends MUST use non-blocking
   `try_send_to`; on `WouldBlock` or any kernel send error the relayed datagram
   is dropped immediately so the host's own QUIC sessions are never delayed.
-* **No payload buffering:** Forwarded `SEND` datagrams are rewritten in place to
-  `RECV` on the receive buffer with zero per-packet heap allocation for UDP
-  forwarding.
+* **No payload buffering:** Forwarded `SEND` datagrams are rewritten in place
+  to `RECV` on mutable receive buffers (or into a fixed stack buffer
+  `[u8; 1400]` when the coalesced receive path hands out an immutable slice),
+  with zero per-packet heap allocation on the UDP forwarding hot path.
 
 ### 9.2 Visibility in `latchet status` and `latchet peers`
 
@@ -723,7 +826,9 @@ Human-readable `latchet status` shows a single summary line, for example:
 In `latchet peers` and `latchet peers --json`, a peer currently reached via a
 peer relay reports `path` as `peer-relay:<id>` (direct peer relay) or
 `peer-relay-chained:<id>` (chained via platform relay), where `<id>` is
-`pr-<16 lowercase hex>`.
+`pr-<16 lowercase hex>`. The corresponding `PathKind::PeerRelay(RelayId)` and
+`PathKind::PeerRelayChained(RelayId)` variants are local display/status types
+only and MUST NOT appear in control-plane `netmap` wire payloads.
 
 ## 10. Security invariants and malicious peer relay model
 
@@ -813,9 +918,9 @@ behavior:
 
 | Deployment pair | Deterministic behavior |
 |---|---|
-| **New node + 0.2.x server** | Node registers with `protocol: 2` and calls `set_peer_relay`. The 0.2.x server responds `unknown_method` and keeps the connection open ([Control channel](control.md) section 8). The node disables peer-relay client and host features for that connection (no `report_paths`, no `peer_relay_wake`, `status` shows `ineligible`), does not reconnect, and operates identically to 0.2.x. |
-| **0.2.x node + new server** | The 0.2.x node never calls `set_peer_relay`. The server marks it `peer_relay_capable = false, offer_host = false`, NEVER selects it as a peer relay, NEVER places peer relays in `netmap.relays[]`, NEVER changes `netmap` or `netmap.relay_ticket`, and NEVER sends `peer_relays` or `peer_relay_punch`. Even if an unknown event arrived, 0.2.x ignores unknown event names without closing the connection. |
-| **New node `A` + 0.2.x node `B` (on new server)** | Server omits 0.2.x `B` from peer-relay `peers` scoping and never sends `peer_relay_wake` to `B`. `A` and `B` communicate via direct UDP or platform relays exactly as in 0.2.x, while `A` can still use peer relays to reach other new nodes `C`. |
+| **New node + 0.2.x server** | Node registers with `protocol: 2`, calls `watch_netmap`, and after `watch_netmap` succeeds calls `set_peer_relay` inside the main event loop. The 0.2.x server responds `unknown_method` and keeps the connection open ([Control channel](control.md) section 8). The node disables peer-relay client and host features for that connection (no `report_paths`, no `peer_relay_wake`, `status` shows `ineligible`), does not reconnect, and operates identically to 0.2.x. |
+| **0.2.x node + new server** | The 0.2.x node never calls `set_peer_relay`. The server marks it `peer_relay_capable = false, offer_host = false`, NEVER selects it as a peer relay, NEVER places peer relays in `netmap.relays[]`, NEVER changes `netmap` or `netmap.relay_ticket`, and NEVER sends `peer_relays` or `peer_relay_punch`. Even if an unknown event arrived after `watch_netmap`, 0.2.x ignores unknown event names without closing the connection. |
+| **New node `A` + 0.2.x node `B` (on new server)** | Whenever any visible peer in `A`'s `netmap.peers[]` is not `peer_relay_capable`, the server populates `peer_relays.relays[].peers` explicitly with ONLY `peer_relay_capable` peers (never empty wildcard `[]`), omitting 0.2.x `B`, and returns `unsupported` if `A` calls `peer_relay_wake` naming `B`. `A` and `B` communicate via direct UDP or platform relays exactly as in 0.2.x, while `A` can still use peer relays to reach other new nodes `C`. |
 | **New node + 0.2.x platform relay** | Chained peer-relay traffic rides inside standard `0x26 SEND` / `0x27 RECV` (and `0x2B` / `0x2C` multihop) with payloads `<= 1350` bytes. Unmodified 0.2.x platform relays carry chained peer-relay traffic transparently. |
 
 ## 12. New Apache-2.0 crate boundary (`latchet-relay-core`)
@@ -832,11 +937,26 @@ workspace crate `crates/latchet-relay-core` licensed under **Apache-2.0** with
 | `clock.rs` (`Clock`, `SystemClock`) | `crates/latchet-relay-core` | Apache-2.0 |
 | `cookie.rs` (`CookieSecret`: UDP node cookies, chained platform-relay cookies, inter-relay link cookies) | `crates/latchet-relay-core` | Apache-2.0 |
 | `auth.rs` (`Authenticator`, `Grant`, `TicketMode::{Platform, PeerRelay}`) | `crates/latchet-relay-core` | Apache-2.0 |
-| `limit.rs` core (`TokenBucket`, `SessionRates`, `PeerGoneRates`, `SourceEntry`, `PreAuthLimiter`, `NetworkTable`, `TotalByteLimiter`, `ForwardLimits`) | `crates/latchet-relay-core` | Apache-2.0 |
+| `config.rs` core (`ForwardLimits`, `SESSION_EXPIRY_SECS`, `check_server_keys`) | `crates/latchet-relay-core` | Apache-2.0 |
+| `limit.rs` core (`TokenBucket`, `SessionRates`, `PeerGoneRates`, `SourceEntry`, `PreAuthLimiter` keyed by `PreAuthSourceKey::{UdpIp(IpAddr), PlatformPeer(NodeId)}`, `NetworkTable`, `TotalByteLimiter`) | `crates/latchet-relay-core` | Apache-2.0 |
 | `session.rs` core (`Session<O>`, `SessionTable<O>`, `Inserted<O>`, `SourceKey`) — synchronous, no `tokio` | `crates/latchet-relay-core` | Apache-2.0 |
-| `engine.rs` (`ForwardEngine<O>`: `HELLO`/`AUTH`/`SEND`/`KEEPALIVE` state machine, in-place `SEND -> RECV`, `PEER_GONE`, expiry, `ForwardStats`) | `crates/latchet-relay-core` | Apache-2.0 |
+| `engine.rs` (`ForwardEngine<O>`: `HELLO`/`AUTH`/`SEND`/`KEEPALIVE` state machine, in-place `SEND -> RECV`, `PEER_GONE`, expiry, `ForwardStats`, plus `canonical_sockaddr` moved from `link.rs`) | `crates/latchet-relay-core` | Apache-2.0 |
 | `error.rs` (`CoreError`: config validation and RNG errors only) | `crates/latchet-relay-core` | Apache-2.0 |
-| Standalone binary (`main.rs`), `SO_REUSEPORT` UDP batch loops (`server.rs`), TCP/TLS fallback + `OutQueue`/`Frame`, multihop `0x2B`/`0x2C` + `0x30..0x35` links (`multihop.rs`, `link.rs`, `RelayPairTable`, `DemandTable`), `NAT_PROBE` (`nat_probe.rs`), local stats Unix socket (`stats_socket.rs`), `advertise.rs`, `key.rs` | Remains in `crates/latchet-relay` | AGPL-3.0-only |
+| Standalone binary (`main.rs`), `RelayConfig` / `DEFAULT_LISTEN` / `DEFAULT_ROUTING_TABLE_POLL_SECS` / `RelayLimits` (wrapping `ForwardLimits` plus `max_tcp_connections` and multihop pair limits), `SO_REUSEPORT` UDP batch loops (`server.rs`), TCP/TLS fallback + `OutQueue`/`Frame`, multihop `0x2B`/`0x2C` + `0x30..0x35` links (`multihop.rs`, `link.rs`, `RelayPairTable`, `DemandTable`), `NAT_PROBE` (`nat_probe.rs`), local stats Unix socket (`stats_socket.rs`), `advertise.rs`, `key.rs` | Remains in `crates/latchet-relay` | AGPL-3.0-only |
+
+`ForwardLimits` parameterizes all values that differ between platform relays
+and daemon peer relays (removing hardcoded constants from `latchet-relay`):
+
+* `unproven_packets_per_sec` / `unproven_packets_burst` (replacing the
+  hardcoded `10_000` floor in `PreAuthLimiter::new`: platform default derived
+  from `source_table_capacity * preauth_packets_per_sec` with `10_000` floor;
+  peer-relay default `500` / burst `1_000`);
+* `peer_gone_pair_capacity` (replacing hardcoded `PEER_GONE_PAIR_CAPACITY = 64`:
+  platform default `64`, peer-relay default `32`);
+* `max_payload` (platform default `1350`, peer-relay default `1280`);
+* `max_tcp_connections` and multihop `pair_*` / `max_relay_pairs` stay in AGPL
+  `latchet-relay::RelayLimits` so `ForwardLimits::validate()` never requires a
+  TCP listener.
 
 ### 12.2 Dependencies and SDK isolation
 

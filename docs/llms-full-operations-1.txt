@@ -1067,9 +1067,9 @@ Compromising a node that hosts peer relaying gives an attacker:
   `latchet set --relay=off` and admin exclusion switches only narrow).
 - **Denial of service on its own relay path.** Dropping, delaying, reordering,
   or corrupting ciphertext, emitting spurious `PEER_GONE`, or refusing `AUTH`.
-  Clients detect stalls within 2 seconds, fail over automatically to direct
-  UDP, another peer relay, or a platform relay, and place the host in
-  exponential cooldown (30 s to 600 s).
+  Clients detect stalls within 2 to 5 seconds (`clamp(max(2 s, 3 * srtt), 2 s, 5 s)`),
+  fail over automatically to direct UDP, another peer relay, or a platform relay,
+  and place the host in exponential cooldown (30 s to 600 s).
 - **Misrouting within its session table.** Delivering a packet to the wrong
   authenticated client or spoofing `RECV.src`. Receiving nodes reject mismatched
   ciphertext cryptographically via pinned QUIC/TLS 1.3 keys and Ed25519
