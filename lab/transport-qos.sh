@@ -42,7 +42,7 @@ for svc in $NODES; do
 done
 
 init_json="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" init --listen 0.0.0.0:7300 --advertise "${LAB_NET_WAN}.20" --relay-bytes-per-second 104857600 --relay-packets-per-second 200000 2>&1)"
-TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])')"
+TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])')"
 mkdir -p "$LAB_SECRETS_DIR"
 printf '%s' "$TOKEN" | lab_compose exec -T node_wan sh -c 'umask 077; cat > /lab-secrets/join.token'
 lab_exec_detached node_wan sh -c "$SERVER --data $DATA run >/tmp/server.log 2>&1"

@@ -61,7 +61,7 @@ def server_json(*args, timeout=15):
 
 def init():
     return server_json("init", "--listen", "127.0.0.1:7300", "--advertise", "127.0.0.1",
-                       "--no-relay")["join_token"]
+                       "--no-relay")["join_key"]
 
 
 def start_server():

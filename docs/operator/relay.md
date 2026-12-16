@@ -22,7 +22,9 @@ latchet-server --data /var/lib/latchet run
 For an existing embedded relay, set `--relay-advertise` to the public relay
 address in the server's service definition and restart the server.
 
-For a standalone relay, start it with the control server's public key:
+For a standalone relay, start it with the control server's public key (flags
+`--server-key` and `--advertise` can also be set via `LATCHET_SERVER_KEY` and
+`LATCHET_RELAY_ADVERTISE`):
 
 ```sh
 latchet-relay run --server-key '<server-public-key>' \
@@ -30,7 +32,10 @@ latchet-relay run --server-key '<server-public-key>' \
 ```
 
 In Docker, run `latchet-relay` with `network_mode: host` (not bridge port
-mapping) and mount a persistent volume for `relay.key`.
+mapping) and mount a persistent named volume at `/data` for `relay.key`. The
+official image runs as user `latchet` (uid `10001`) with `/data` pre-owned by
+`10001:10001`; if you bind-mount a host directory instead of a named volume,
+`chown 10001:10001` that directory first.
 
 Register the key and addresses from the `relay-key`, `relay-udp`, and
 `relay-tcp` startup lines on the control server:

@@ -1912,8 +1912,9 @@ impl Server {
         // list is validated here so a bad --advertise fails init instead of
         // failing the node that later reads the token.
         let endpoints = control_endpoints(&config).map_err(|message| {
-            ErrorObject::new(ErrorCode::InvalidArgument, message)
-                .with_hint("Pass a valid --advertise host and --listen address.")
+            ErrorObject::new(ErrorCode::InvalidArgument, message).with_hint(
+                "Pass --advertise as a hostname or IP address, optionally with :port (for example net.example.com or net.example.com:7300).",
+            )
         })?;
         let (endpoint, additional_endpoints) = endpoints
             .split_first()
@@ -2194,9 +2195,10 @@ pub(crate) fn validate_relay_address(text: &str) -> Result<SocketAddr, ErrorObje
 
 /// The control endpoints advertised in join keys: the primary one first.
 ///
-/// The first host becomes the token's `u` member and the rest its `m` member,
-/// each with the control listen port: one network serves all of its addresses
-/// on one port. A token carries at most [MAX_JOIN_TOKEN_ENDPOINTS] additional
+/// Each `--advertise` value may be a bare hostname/IP (which uses the `--listen`
+/// port) or an explicit `host:port` (such as `net.example.com:7300` or
+/// `[2001:db8::1]:7300`). The first becomes the token's `u` member and the rest
+/// its `m` member. A token carries at most [MAX_JOIN_TOKEN_ENDPOINTS] additional
 /// addresses and never the same address twice.
 pub(crate) fn control_endpoints(config: &ServerConfig) -> Result<Vec<ControlEndpoint>, String> {
     let port = config
@@ -2205,21 +2207,35 @@ pub(crate) fn control_endpoints(config: &ServerConfig) -> Result<Vec<ControlEndp
         .map(|(_, port)| port)
         .ok_or_else(|| "The listen address must be written as address:port.".to_owned())?;
     let mut endpoints: Vec<ControlEndpoint> = Vec::new();
-    for host in std::iter::once(&config.advertise).chain(config.advertise_extra.iter()) {
-        let host = if host.is_empty() {
+    for raw in std::iter::once(&config.advertise).chain(config.advertise_extra.iter()) {
+        let host = if raw.is_empty() {
             "localhost"
         } else {
-            host.as_str()
+            raw.as_str()
         };
-        // An IPv6 advertise host goes into the endpoint in brackets, which is the
-        // text form an IPv6 endpoint has everywhere else.
-        let host = if host.parse::<std::net::Ipv6Addr>().is_ok() && !host.starts_with('[') {
-            format!("[{host}]")
+        let endpoint = if let Ok(endpoint) = ControlEndpoint::parse(host) {
+            endpoint
         } else {
-            host.to_owned()
+            let candidate = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host}]:{port}")
+            } else if host.starts_with('[')
+                && host.ends_with(']')
+                && host[1..host.len() - 1]
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok()
+            {
+                format!("{host}:{port}")
+            } else if host.contains(':') {
+                return Err(format!(
+                    "The --advertise value {host:?} is not a valid host or host:port."
+                ));
+            } else {
+                format!("{host}:{port}")
+            };
+            ControlEndpoint::parse(&candidate).map_err(|_| {
+                format!("The --advertise value {host:?} is not a valid host or host:port.")
+            })?
         };
-        let endpoint = ControlEndpoint::parse(&format!("{host}:{port}"))
-            .map_err(|error| format!("The advertised control endpoint is not valid: {error}."))?;
         if endpoints.contains(&endpoint) {
             return Err(format!(
                 "The advertised control endpoint {endpoint} is listed more than once."

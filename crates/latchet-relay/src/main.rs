@@ -60,7 +60,13 @@ struct RunArgs {
     ///
     /// Repeatable: during a server key rotation a relay may trust the current
     /// key, the announced next one and the previous one, at most four.
-    #[arg(long, value_name = "HEX")]
+    /// Also read from LATCHET_SERVER_KEY (comma-separated for multiple keys).
+    #[arg(
+        long,
+        value_name = "HEX",
+        env = "LATCHET_SERVER_KEY",
+        value_delimiter = ','
+    )]
     server_key: Vec<String>,
 
     /// Relay pool name. Tickets must list this pool when configured.
@@ -72,8 +78,9 @@ struct RunArgs {
     #[arg(long, value_name = "ADDR", default_value = DEFAULT_LISTEN)]
     listen: String,
 
-    /// Address nodes use for UDP and TCP/TLS. Required when a listener uses a wildcard address.
-    #[arg(long, value_name = "HOST:PORT")]
+    /// Address nodes use for UDP and TCP/TLS. Required when a listener uses a
+    /// wildcard address. Also read from LATCHET_RELAY_ADVERTISE.
+    #[arg(long, value_name = "HOST:PORT", env = "LATCHET_RELAY_ADVERTISE")]
     advertise: Option<String>,
 
     /// Key file that holds this relay's ed25519 seed. It is created on the
@@ -297,12 +304,31 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("latchet-relay: {error}");
-            if matches!(error, RelayError::Advertise(_)) {
-                eprintln!("hint: Set --advertise to a reachable IPv4 address or hostname and port, and check its DNS record.");
-            } else {
-                eprintln!(
-                    "hint: Check the listen address, the key file and the keys, then try again."
-                );
+            match &error {
+                RelayError::Advertise(_) => {
+                    eprintln!(
+                        "hint: Set --advertise HOST:PORT (or LATCHET_RELAY_ADVERTISE=HOST:PORT) to a reachable IPv4 address or hostname and port, and check its DNS record."
+                    );
+                }
+                RelayError::KeyFile(io_err)
+                    if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    eprintln!(
+                        "hint: Make the key file directory writable by the user running latchet-relay (in the official container, uid 10001 / user latchet: mount a fresh named volume at /data or chown 10001:10001), then try again."
+                    );
+                }
+                RelayError::Config(message)
+                    if message.contains("server key") || message.contains("--server-key") =>
+                {
+                    eprintln!(
+                        "hint: Pass --server-key <64-hex> or set LATCHET_SERVER_KEY to the server key printed by `latchet-server init`."
+                    );
+                }
+                _ => {
+                    eprintln!(
+                        "hint: Check the listen address, the key file and the keys, then try again."
+                    );
+                }
             }
             ExitCode::FAILURE
         }
@@ -318,25 +344,36 @@ async fn dispatch(cli: Cli) -> Result<(), RelayError> {
 async fn run(args: RunArgs) -> Result<(), RelayError> {
     let mut server_keys = Vec::with_capacity(args.server_key.len());
     for text in &args.server_key {
-        let key = NodeId::from_hex(text.trim()).map_err(|_| {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = NodeId::from_hex(trimmed).map_err(|_| {
             RelayError::Config("a --server-key value must be 64 lowercase hexadecimal characters")
         })?;
         server_keys.push(key);
     }
     if server_keys.is_empty() {
         return Err(RelayError::Config(
-            "at least one --server-key is needed to verify relay tickets",
+            "no server key was provided (--server-key or LATCHET_SERVER_KEY is required to verify relay tickets)",
         ));
     }
     let listen = parse_address(&args.listen, "--listen")?;
     let tcp_listen = args.tcp_listen(listen)?;
-    let advertised = match args.advertise.as_deref() {
+    let advertise_arg = args
+        .advertise
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let advertised = match advertise_arg {
         Some(text) => Some(advertise::resolve(text).await?),
         None => {
             for address in std::iter::once(listen).chain(tcp_listen) {
                 // A zero listen port is allocated at bind time.
                 if advertise::endpoint(SocketAddr::new(address.ip(), 1)).is_none() {
-                    return Err(RelayError::Advertise(address.to_string()));
+                    return Err(RelayError::Advertise(format!(
+                        "{address} (wildcard listener requires --advertise or LATCHET_RELAY_ADVERTISE)"
+                    )));
                 }
             }
             None

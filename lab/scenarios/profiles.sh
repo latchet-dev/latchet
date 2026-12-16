@@ -242,7 +242,7 @@ pass_step "services-ready"
 # --- control plane ---------------------------------------------------------
 
 out="$(pexec net "$SERVER_BIN" --json --data "$DATA" init --listen 0.0.0.0:7300 --advertise "${LAB_NET_PROFILES}.10" 2>&1)"
-token="$(printf '%s' "$out" | json_field join_token)"
+token="$(printf '%s' "$out" | json_field join_key)"
 server_key="$(printf '%s' "$out" | json_field server_key)"
 if [ -z "$token" ] || [ -z "$server_key" ]; then
     lab_result "$SCENARIO" false "server init failed: $(printf '%s' "$out" | tail -2 | tr '\n' ' ')"

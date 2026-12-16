@@ -124,7 +124,7 @@ SOURCE_SHA_RE = re.compile(r"<!--\s*source-sha256:\s*([0-9a-f]{64})\s*-->")
 LATCHET_SUBCOMMANDS = {
     "up", "login", "status", "peers", "services", "expose", "forward", "routes", "set",
     "proxy", "local-proxy", "ping", "down", "logout", "uninstall", "admin", "events", "doctor", "audit", "cross-org",
-    "help", "--version", "-V", "--help", "-h",
+    "version", "help", "--version", "-V", "--help", "-h",
 }
 LATCHET_SERVER_SUBCOMMANDS = {
     "init", "run", "restore", "admin", "help", "--version", "-V", "--help", "-h",

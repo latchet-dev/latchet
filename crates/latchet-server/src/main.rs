@@ -91,12 +91,13 @@ enum Command {
         /// Forwarded bytes per session per second for the embedded relay.
         #[arg(long, default_value_t = DEFAULT_RELAY_BYTES_PER_SECOND)]
         relay_bytes_per_second: u64,
-        /// Host name or address written into join keys.
+        /// Host name, IP address, or host:port written into join keys.
         ///
-        /// Repeatable: the first address becomes the token's primary control
-        /// endpoint and each further address becomes one additional endpoint a
-        /// node tries when the earlier ones do not answer.
-        #[arg(long)]
+        /// Uses the --listen port when the port is omitted. Repeatable: the
+        /// first address becomes the token's primary control endpoint and each
+        /// further address becomes one additional endpoint a node tries when
+        /// the earlier ones do not answer.
+        #[arg(long, value_name = "HOST[:PORT]")]
         advertise: Vec<String>,
         /// Smallest lead time a server key rotation may have, in seconds.
         ///
@@ -924,8 +925,8 @@ fn init(
             "packets_per_second": limits.packets_per_second,
             "bytes_per_second": limits.bytes_per_second,
         },
-        "join_key": report.join_key_id,
-        "join_token": report.token,
+        "join_key_id": report.join_key_id,
+        "join_key": report.token,
         "lock": options.network_key_out.is_some(),
         "network_key_file": options.network_key_out,
     });
@@ -949,7 +950,7 @@ fn init(
                 path.display()
             );
         }
-        println!("join key: {}", report.join_key_id);
+        println!("join key id: {}", report.join_key_id);
         println!(
             "join key (shown once, pass it as {}):",
             naming::JOIN_TOKEN_ENV

@@ -5,9 +5,10 @@ isolated Latchet proxy nodes. Each managed Service runs its own non-root proxy
 `Deployment` with its own in-memory Ed25519 identity, its own node name, and
 its own Latchet IP.
 
-Policy stays deny-by-default. The operator cannot edit network policy or
-approve access; an administrator allows traffic to or from each service node
-with `node:<name>` rules on the control plane.
+Access rules still control every connection: the operator cannot edit network
+policy or approve access. On a tightened or empty-policy network, an
+administrator allows traffic to or from each service node with `node:<name>`
+rules on the control plane.
 
 ## How credentials work
 

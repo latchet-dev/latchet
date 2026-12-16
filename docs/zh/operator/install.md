@@ -1,4 +1,4 @@
-<!-- source-sha256: 0d059e1cdbde70a2aedf9fe6ccf7a6561c2b0efbda617d3625a3927fd1d29b9f -->
+<!-- source-sha256: ee8116eac14b2c47a23b5562e840ec46dbd5fd0f687b087c7968db345f0b74bd -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -130,7 +130,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 - **用 Docker 让整台宿主机访问私网**：给 Latchet 容器配 `network_mode: host` 并开启 `--tun`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN`、`LATCHET_STATE_DIR=/var/lib/latchet-tun`，并挂载 `/etc/hosts` 或配合 `/etc/resolv.conf` 与 `--dns=resolv-conf`，见[宿主机全局访问私网](#宿主机全局访问私网network_mode-host)）。
 - **两者都要**：在同一个 Latchet 容器里同时配置 `LATCHET_EXPOSE` 和 `LATCHET_FORWARD`（或 `--tun`）。
 
-用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.2.0`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
+用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.2.0`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构，默认以非 root 用户 `latchet`（uid `10001`）运行，环境变量 `LATCHET_STATE_DIR` 默认指向 `/var/lib/latchet`（属主 `10001:10001`）。把命名卷挂到 `/var/lib/latchet` 就能在重建容器时保留节点身份；如果改用宿主机目录挂载或自定义 `--state-dir`，请先对该目录执行 `chown 10001:10001`。
 
 发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明：
 

@@ -91,7 +91,7 @@ seed_args() {
 }
 
 init_json="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" init --listen 0.0.0.0:7300 --advertise "$WAN" 2>&1)"
-TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])' 2>/dev/null)"
+TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])' 2>/dev/null)"
 if [ -z "$TOKEN" ]; then
     echo '{"event":"flood","ok":false,"detail":"server init failed"}'
     exit 1

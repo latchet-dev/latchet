@@ -84,7 +84,7 @@ step=multi-address-token
 lab_exec node_wan sh -c "rm -rf '$DATA'"
 lab_exec node_wan sh -c "umask 077; $SERVER --json --data '$DATA' init --listen 0.0.0.0:7300 \
     --no-relay --advertise '$PRIMARY_ADDR' --advertise '$STANDBY_ADDR' > /tmp/node-init.json
-    python3 -c 'import json; print(json.load(open(\"/tmp/node-init.json\"))[\"join_token\"])' > /lab-secrets/join.token"
+    python3 -c 'import json; print(json.load(open(\"/tmp/node-init.json\"))[\"join_key\"])' > /lab-secrets/join.token"
 lab_exec node_wan python3 -c '
 import base64, json, sys
 with open("/lab-secrets/join.token") as f:

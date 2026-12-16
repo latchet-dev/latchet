@@ -271,7 +271,7 @@ done
 server_ip="$(python3 -c 'import ipaddress,sys; net=ipaddress.ip_network(sys.argv[1]); print(net.network_address + 11)' "$subnet")"
 init_json="$(docker run --rm -v "${server_vol}:/data" "$server_image" \
     --json --data /data init --listen 0.0.0.0:17300 --relay 0.0.0.0:17301 --advertise "$server_ip")"
-join_key="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["join_token"])' "$init_json")"
+join_key="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["join_key"])' "$init_json")"
 
 docker run -d --name "$server_ctr" --network "$net" --ip "$server_ip" \
     -v "${server_vol}:/data" \

@@ -25,14 +25,21 @@ fn run(arguments: &[&str]) -> (i32, String, String) {
 
 #[test]
 fn version_outputs_product_version_and_commit_in_text_and_json() {
-    let (code, stdout, stderr) = run(&["--version"]);
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(
-        stdout.trim(),
-        format!("latchet {}", latchet_proto::naming::VERSION_WITH_COMMIT)
-    );
+    for args in [vec!["--version"], vec!["version"]] {
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(code, 0, "{args:?} stderr: {stderr}");
+        assert_eq!(
+            stdout.trim(),
+            format!("latchet {}", latchet_proto::naming::VERSION_WITH_COMMIT)
+        );
+    }
 
-    for args in [["--version", "--json"], ["--json", "--version"]] {
+    for args in [
+        ["--version", "--json"],
+        ["--json", "--version"],
+        ["version", "--json"],
+        ["--json", "version"],
+    ] {
         let (code, stdout, stderr) = run(&args);
         assert_eq!(code, 0, "{args:?} stderr: {stderr}");
         let value: Value = serde_json::from_str(stdout.trim()).expect("version JSON object");

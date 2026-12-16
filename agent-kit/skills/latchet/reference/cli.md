@@ -103,6 +103,7 @@ it):
 latchet status --json --state-dir /tmp/state-api
 latchet status --live --state-dir /tmp/state-api    # exit 0 while daemon is healthy
 latchet status --ready --state-dir /tmp/state-api   # exit 0 when the node can reach peers
+latchet version --json                              # print version and commit (same as --version --json)
 latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api

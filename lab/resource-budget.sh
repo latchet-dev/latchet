@@ -67,7 +67,7 @@ for service in node_a node_a2 "${BACKGROUND[@]}"; do
 done
 
 init_json="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" init --listen 0.0.0.0:7300 --advertise ${LAB_NET_WAN}.20 2>&1)"
-TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])' 2>/dev/null)"
+TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])' 2>/dev/null)"
 [ -n "$TOKEN" ] || { note "server init failed"; exit 1; }
 printf '%s' "$TOKEN" | lab_compose exec -T node_wan sh -c 'umask 077; cat > /lab-secrets/join.token'
 # Many nodes register from the same few addresses; the limits that protect a

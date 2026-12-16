@@ -1,4 +1,4 @@
-<!-- source-sha256: e4e9c7c727db158d8b096c4a210afa94896bde5ac7b0fc1b1231b476087ce0dd -->
+<!-- source-sha256: 454d9b91bb40c30c1dbf8929c39d0586eb31528ca85e3b6c98af0f6bb1117892 -->
 # 快速开始
 
 把两个 Python 进程接入你的网络，并让一个进程访问另一个进程提供的 HTTP 服务。需要 Python 3.9 或更新版本，以及一个邮箱地址。
@@ -6,7 +6,7 @@
 ## 1. 打开你的网络
 
 1. 打开 <https://app.latchet.dev>，用邮箱地址登录。
-2. 打开面板为你创建好的网络。
+2. 打开面板为你创建好的网络。未发布的端口不可达；面板创建的第一个网络默认带有一条允许网内节点互相访问已发布端口的规则，方便你立刻跑通本指南（之后按[策略指南](reference/policy-guide.md)收紧权限）。
 
 ## 2. 创建两把加入密钥
 
@@ -98,7 +98,7 @@ SDK 的调用见 [Python 参考](reference/api-python.md)。其他语言见[安�
 
 这个演示在你本机运行自己的控制服务器，接入两个节点，再从一个节点访问另一个节点发布的服务。它用的是这台服务器给出的加入密钥，不是托管服务的密钥。
 
-请在同一个 Bash 会话里做完。需要 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）、`latchet-server`（见[运行控制服务器](operator/server.md#run-a-server)）、Python 3 和 `curl`。
+请在同一个 Bash 会话里做完。需要 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）、`latchet-server`（从容器镜像 `ghcr.io/latchet-dev/latchet-server` 获取或用 Rust 源码构建，见[运行控制服务器](operator/server.md#run-a-server)；安装脚本只装 `latchet` 客户端）、Python 3 和 `curl`。
 
 ### 1. 准备临时工作目录
 
@@ -118,12 +118,12 @@ trap cleanup EXIT
 
 ### 2. 创建网络
 
-初始化网络并启动控制服务器。加入密钥放在 `LATCHET_JOIN` 里，不写进文件。
+初始化网络并启动控制服务器。加入密钥放在 `LATCHET_JOIN` 里，不写进文件。和托管面板的第一个网络一样，新初始化的网络默认带有一条允许网内互通已发布端口的规则；接入正式环境前请用 `admin policy propose` 和 `admin policy apply` 收紧规则。
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
     --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["join_token"])')"
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["join_key"])')"
 latchet-server --data "$DEMO/server" run > "$DEMO/server.log" 2>&1 &
 pids+=("$!")
 ```
@@ -172,7 +172,7 @@ mkdir "$DEMO/www"
 printf 'hello from Latchet\n' > "$DEMO/www/index.html"
 python3 -m http.server 18080 --bind 127.0.0.1 --directory "$DEMO/www" > "$DEMO/web.log" 2>&1 &
 pids+=("$!")
-wait_for curl -fsS -o /dev/null http://127.0.0.1:18080/
+wait_for curl -fs -o /dev/null http://127.0.0.1:18080/
 latchet expose add 18080 --target 127.0.0.1:18080 --state-dir "$DEMO/alice"
 latchet forward add 18081 alice:18080 --state-dir "$DEMO/bob"
 curl -fsS http://127.0.0.1:18081/

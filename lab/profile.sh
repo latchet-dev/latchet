@@ -135,7 +135,7 @@ relay)
         lab_compose exec -T "$service" rm -rf /tmp/srv /tmp/server.log /tmp/listen.log >/dev/null 2>&1 || true
     done
     init_json="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" init --listen 0.0.0.0:7300 --relay 0.0.0.0:7301 --no-relay --advertise ${LAB_NET_WAN}.20 --relay-packets-per-second 200000 --relay-bytes-per-second 50000000 2>&1)"
-    TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])' 2>/dev/null)"
+    TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])' 2>/dev/null)"
     SERVER_KEY="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["server_key"])' 2>/dev/null)"
     [ -n "$TOKEN" ] || { echo "server init failed" >&2; exit 1; }
     printf '%s' "$TOKEN" | lab_compose exec -T node_wan sh -c 'umask 077; cat > /lab-secrets/join.token'

@@ -1,9 +1,9 @@
-<!-- source-sha256: 592523cfc31248e78f0894a133c2bc82f686173042d03b3cec649d6ae9680b90 -->
+<!-- source-sha256: 7c2cee99caffbf8a029561bdfb3ddca7e8977705e808a936825eb3070df00cf0 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个受管 `Service` 对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
 
-网络策略保持默认拒绝。operator 没有修改策略或批准访问的权限，管理员需要在控制面通过 `node:<名字>` 规则放行对应服务节点的流量。
+访问规则仍然决定每条连接是否放行：operator 没有修改策略或批准访问的权限。在收紧过策略或初始无规则的网络里，管理员需要在控制面通过 `node:<名字>` 规则放行对应服务节点的流量。
 
 ## 凭据方式
 

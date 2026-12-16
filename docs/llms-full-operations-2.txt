@@ -147,9 +147,10 @@ isolated Latchet proxy nodes. Each managed Service runs its own non-root proxy
 `Deployment` with its own in-memory Ed25519 identity, its own node name, and
 its own Latchet IP.
 
-Policy stays deny-by-default. The operator cannot edit network policy or
-approve access; an administrator allows traffic to or from each service node
-with `node:<name>` rules on the control plane.
+Access rules still control every connection: the operator cannot edit network
+policy or approve access. On a tightened or empty-policy network, an
+administrator allows traffic to or from each service node with `node:<name>`
+rules on the control plane.
 
 ## How credentials work
 
@@ -334,10 +335,14 @@ The control server is `latchet-server`. The relay carries traffic when two nodes
 cannot reach each other directly. It is built into the server, or runs on its
 own as `latchet-relay`.
 
-Use the container images `ghcr.io/latchet-dev/latchet-server` and
-`ghcr.io/latchet-dev/latchet-relay` (tagged with the release). Or build them
-from the [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet)
-repository (`crates/latchet-server` and `crates/latchet-relay`):
+Use the official container images `ghcr.io/latchet-dev/latchet-server` and
+`ghcr.io/latchet-dev/latchet-relay` (tagged with the release; amd64, arm64, and
+riscv64). The one-line installer at `https://get.latchet.dev` installs only the
+`latchet` client, not the server or relay. To run bare binaries on a Linux host
+without building from source, extract `/usr/local/bin/latchet-server` (or
+`latchet-relay`) from the matching container image, or build them from the
+[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) repository
+(`crates/latchet-server` and `crates/latchet-relay`):
 
 ```sh
 cargo build --release -p latchet-server -p latchet-relay
@@ -350,9 +355,19 @@ latchet-server --data /var/lib/latchet init --advertise net.example.com
 latchet-server --data /var/lib/latchet run
 ```
 
-`init` prints the server key and a first join key (`--json` prints them as
-JSON). `--advertise` is the name or address written into join keys; repeat it
-for a standby (see [Running a standby control plane](reference/cold-standby.md)).
+`init` prints the server key, the first join key ID (`k1`), and the first join
+key (`--json` prints them as `server_key`, `join_key_id`, and `join_key`).
+`--advertise` is the hostname, IP address, or `host:port` written into join
+keys (when the port is omitted, the `--listen` port is used); repeat it for a
+standby (see [Running a standby control plane](reference/cold-standby.md)).
+
+An unpublished port on a node is unreachable, and access rules decide which
+nodes can reach a published port. A network created by `latchet-server init`
+starts with one allow-all rule (`*` to `*` on all ports) so your first nodes
+can reach each other right away. Before putting production services on the
+network, replace that starting rule with least-privilege rules using
+`admin policy propose` and `admin policy apply` (see
+[Policy guide](reference/policy-guide.md#self-hosted)).
 
 Open TCP 7300 for nodes to reach the server, and UDP and TCP 7301 for the
 built-in relay. Run `latchet-server run` under systemd or another supervisor.
@@ -364,20 +379,29 @@ Make a join key for each node or group of nodes and install the nodes with it
 latchet-server --data /var/lib/latchet admin key create --tags web
 ```
 
+To change the domain suffix that node names live under (default
+`latchet.internal`), run `admin suffix set <suffix>` (for example
+`latchet-server --data /var/lib/latchet admin suffix set int.example.com`).
+Online nodes receive the new suffix automatically in their next network map
+update without restarting.
+
 The administration commands use a local socket in the data directory, so they
 run on the server host, as the user that owns the directory.
 
 With Docker Compose, `packaging/docker/compose.yml` runs the server and a
 standalone relay (on the host network). Create the network without the
-built-in relay, start both, then register the relay with the `relay-key` line it
-prints:
+built-in relay, start the server, start the relay with the server key printed
+by `init` and the reachable relay `HOST:PORT`, then register the relay with the
+`relay-key` line it prints:
 
 ```sh
 docker compose -f packaging/docker/compose.yml run --rm server \
     --data /data init --no-relay --advertise net.example.com
 docker compose -f packaging/docker/compose.yml up -d server
 LATCHET_SERVER_KEY='<server-key>' \
+    LATCHET_RELAY_ADVERTISE='net.example.com:7301' \
     docker compose -f packaging/docker/compose.yml up -d relay
+docker compose -f packaging/docker/compose.yml logs relay
 docker compose -f packaging/docker/compose.yml exec server latchet-server \
     --data /data admin relay add main '<relay-key>' \
     --udp net.example.com:7301 --tcp net.example.com:7301
@@ -501,7 +525,9 @@ latchet-server --data /var/lib/latchet run
 For an existing embedded relay, set `--relay-advertise` to the public relay
 address in the server's service definition and restart the server.
 
-For a standalone relay, start it with the control server's public key:
+For a standalone relay, start it with the control server's public key (flags
+`--server-key` and `--advertise` can also be set via `LATCHET_SERVER_KEY` and
+`LATCHET_RELAY_ADVERTISE`):
 
 ```sh
 latchet-relay run --server-key '<server-public-key>' \
@@ -509,7 +535,10 @@ latchet-relay run --server-key '<server-public-key>' \
 ```
 
 In Docker, run `latchet-relay` with `network_mode: host` (not bridge port
-mapping) and mount a persistent volume for `relay.key`.
+mapping) and mount a persistent named volume at `/data` for `relay.key`. The
+official image runs as user `latchet` (uid `10001`) with `/data` pre-owned by
+`10001:10001`; if you bind-mount a host directory instead of a named volume,
+`chown 10001:10001` that directory first.
 
 Register the key and addresses from the `relay-key`, `relay-udp`, and
 `relay-tcp` startup lines on the control server:

@@ -1342,9 +1342,11 @@ impl Node {
 
     /// The network this node joined, once registered.
     pub fn network(&self) -> Option<Network> {
-        read(&self.inner.registered)
-            .as_ref()
-            .map(|result| result.network.clone())
+        self.netmap().map(|map| map.network.clone()).or_else(|| {
+            read(&self.inner.registered)
+                .as_ref()
+                .map(|result| result.network.clone())
+        })
     }
 
     /// The network map in force, if one has been applied.
@@ -1420,8 +1422,13 @@ impl Node {
         let registered = read(&self.inner.registered).clone();
         let map = self.netmap();
         let ip6 = map.as_ref().map(|map| map.self_node.ip6);
+        let network = map
+            .as_ref()
+            .map(|map| map.network.clone())
+            .or_else(|| registered.as_ref().map(|result| result.network.clone()));
         let session = read(&self.inner.network).clone();
         let peers = map
+            .as_ref()
             .map(|map| {
                 map.peers
                     .iter()
@@ -1443,7 +1450,7 @@ impl Node {
             node_id: self.inner.node_id(),
             name: registered.as_ref().map(|result| result.name.clone()),
             ip6,
-            network: registered.as_ref().map(|result| result.network.clone()),
+            network,
             map_version: self.map_version(),
             control_kx: lock(&self.inner.control_kx).clone(),
             notice: registered.as_ref().and_then(RegisterResult::display_notice),
@@ -3007,6 +3014,33 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
     let sinks: Vec<Arc<dyn NetmapSink>> = read(&inner.sinks).clone();
     for sink in sinks {
         sink.apply_netmap(&map);
+    }
+    // Keep cached registration metadata and saved node state in sync when a
+    // network-wide setting such as the domain suffix changes while online.
+    let updated_registration = {
+        let mut guard = write(&inner.registered);
+        if let Some(registered) = guard.as_mut() {
+            if registered.network != map.network {
+                registered.network = map.network.clone();
+                Some(registered.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(registered) = updated_registration {
+        let mut state = NodeState::from_registration(
+            inner.node_id(),
+            inner.server_keys.pinned(),
+            &registered,
+            &lock(&inner.join.endpoints),
+        );
+        state.lock_required = inner.session_admission.is_some();
+        if let Err(error) = state::save(&inner.location, &state) {
+            warn!(%error, "the updated network suffix could not be saved");
+        }
     }
     *write(&inner.netmap) = Some(map);
     inner.applied.store(version, Ordering::Release);

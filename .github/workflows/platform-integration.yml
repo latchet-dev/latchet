@@ -102,7 +102,7 @@ jobs:
           wsl.exe -- /usr/local/bin/latchet-server --json --data /root/latchet-server init \
               --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
               > "$D/network.json"
-          LATCHET_JOIN="$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_token"])' "$DW\\network.json")"
+          LATCHET_JOIN="$(python -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_key"])' "$DW\\network.json")"
           export LATCHET_JOIN
           wsl.exe -- /usr/local/bin/latchet-server --data /root/latchet-server run \
               > "$D/server.log" 2>&1 &
@@ -185,7 +185,7 @@ jobs:
           "$BIN/latchet-server" --json --data "$D/server" init \
               --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
               > "$D/network.json"
-          LATCHET_JOIN="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_token"])' "$D/network.json")"
+          LATCHET_JOIN="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_key"])' "$D/network.json")"
           export LATCHET_JOIN
           "$BIN/latchet-server" --data "$D/server" run > "$D/server.log" 2>&1 &
 
@@ -260,7 +260,7 @@ jobs:
           "$BIN/latchet-server" --json --data "$D/server" init \
               --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
               > "$D/network.json"
-          LATCHET_JOIN="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_token"])' "$D/network.json")"
+          LATCHET_JOIN="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["join_key"])' "$D/network.json")"
           export LATCHET_JOIN
           "$BIN/latchet-server" --data "$D/server" run > "$D/server.log" 2>&1 &
 
@@ -354,3 +354,6 @@ jobs:
 
       - name: Run release-image Docker TUN scenario
         run: bash lab/scenarios/docker-tun.sh
+
+      - name: Run release-image self-hosted Compose scenario
+        run: bash lab/scenarios/selfhost-compose.sh

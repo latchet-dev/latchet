@@ -54,7 +54,7 @@ in_box_quiet() { docker exec "$NAME" sh -c "$1" >/dev/null 2>&1; }
 # No relay: this run measures the control plane, and a restarted relay listener
 # would only add a way for the restart to fail on a port that is bound again.
 init_json="$(in_box "$BIN/latchet-server --json --data $DATA init --listen 127.0.0.1:7300 --no-relay --advertise 127.0.0.1" 2>&1)"
-token="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])' 2>/dev/null)"
+token="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])' 2>/dev/null)"
 [ -n "$token" ] || { echo "server init failed: $init_json" >&2; exit 1; }
 printf '%s' "$token" | docker exec -i "$NAME" sh -c 'umask 077; cat > /tmp/join.token'
 start_server() {

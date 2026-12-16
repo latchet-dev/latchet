@@ -1235,3 +1235,92 @@ async fn same_key_ephemeral_replacement_reclaims_name_and_evicts_old_session() {
     new_node.shutdown().await;
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_suffix_set_propagates_to_already_online_node_status_and_state() {
+    use latchet_core::node::{Node as CoreNode, NodeConfig, Target};
+    use latchet_core::state::{self, StateLocation};
+
+    let harness = Harness::start("suffix").await;
+    let state_dir = harness.directory.join("node-state");
+    std::fs::create_dir_all(&state_dir).expect("node state dir");
+
+    let k1 = harness.admin("key.create", json!({ "reusable": false }));
+    let token = JoinToken::parse(k1["token"].as_str().expect("token")).expect("join token");
+
+    let cfg = NodeConfig::new(StateLocation::directory(state_dir.clone()))
+        .with_token(token)
+        .with_name(NodeName::parse("alpha").expect("name"));
+    let node = CoreNode::start(cfg).await.expect("node start");
+
+    assert_eq!(
+        node.status().network.expect("initial network").suffix,
+        latchet_proto::naming::DOMAIN_SUFFIX
+    );
+    assert_eq!(
+        node.network().expect("initial network").suffix,
+        latchet_proto::naming::DOMAIN_SUFFIX
+    );
+    let before_version = node.map_version();
+
+    let updated = harness.admin("suffix.set", json!({ "suffix": "int.example.com" }));
+    assert_eq!(updated["suffix"], "int.example.com");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if node.map_version() > before_version {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("online node receives updated netmap after suffix.set");
+
+    assert_eq!(
+        node.status()
+            .network
+            .expect("updated status network")
+            .suffix,
+        "int.example.com",
+        "status().network.suffix must update live without restarting the node"
+    );
+    assert_eq!(
+        node.network().expect("updated node network").suffix,
+        "int.example.com",
+        "node.network().suffix must update live without restarting the node"
+    );
+    let saved = state::load(&StateLocation::directory(state_dir))
+        .expect("load saved state")
+        .expect("saved state exists");
+    assert_eq!(saved.network.suffix, "int.example.com");
+
+    // Also join a second node and verify the already-online node resolves peer.<new-suffix>.
+    let k2 = harness.admin("key.create", json!({ "reusable": false }));
+    let t2 = JoinToken::parse(k2["token"].as_str().expect("token2")).expect("join token2");
+    let cfg2 = NodeConfig::new(StateLocation::Memory)
+        .with_token(t2)
+        .with_name(NodeName::parse("beta").expect("name"));
+    let node2 = CoreNode::start(cfg2).await.expect("node2 start");
+    assert_eq!(
+        node2.status().network.expect("node2 network").suffix,
+        "int.example.com"
+    );
+
+    let beta_id = node2.node_id();
+    let resolved = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(id) = node.resolve(&Target::Name("beta.int.example.com".to_owned())) {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("online node resolves peer under new suffix");
+    assert_eq!(resolved, beta_id);
+
+    node2.shutdown().await.expect("node2 shutdown");
+    node.shutdown().await.expect("node shutdown");
+    harness.stop().await;
+}

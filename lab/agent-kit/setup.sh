@@ -119,7 +119,7 @@ ak_compose exec -T net sh -c "rm -rf $DATA /tmp/server.out /tmp/server.log; mkdi
 init="$(ak_exec net "$SERVER" --json --data "$DATA" init \
     --listen 0.0.0.0:7300 --relay 0.0.0.0:7301 --advertise net)" \
     || die "latchet-server init failed"
-token="$(printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])' 2>/dev/null)"
+token="$(printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])' 2>/dev/null)"
 [ -n "$token" ] || die "the control plane printed no join key"
 umask 077
 printf '%s' "$token" > "$SECRETS/join.token"

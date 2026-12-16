@@ -40,7 +40,7 @@ in_box() { docker exec "$NAME" sh -c "$1"; }
 admin_status() { in_box "$BIN/latchet-server --json --data $DATA admin status 2>/dev/null"; }
 
 init_json="$(in_box "$BIN/latchet-server --json --data $DATA init --listen 127.0.0.1:7300 --relay 127.0.0.1:7301 --advertise 127.0.0.1" 2>&1)"
-token="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])' 2>/dev/null)"
+token="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])' 2>/dev/null)"
 [ -n "$token" ] || { echo "server init failed: $init_json" >&2; exit 1; }
 printf '%s' "$token" | docker exec -i "$NAME" sh -c 'umask 077; cat > /tmp/join.token'
 docker exec -d "$NAME" sh -c "$BIN/latchet-server --data $DATA run --registration-attempts-per-minute 1000000 --max-unregistered 100000 >/tmp/server.log 2>&1"

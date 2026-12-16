@@ -110,7 +110,7 @@ start)
         wait_for "$DIR/proxy.log" "apple-net-proxy: listening" 30
 
         init=$("$server" --json --data "$DIR/server" init "${init_args[@]}")
-        ( umask 077; printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"], end="")' > "$DIR/join.token" )
+        ( umask 077; printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"], end="")' > "$DIR/join.token" )
         [ -s "$DIR/join.token" ] || { echo "apple-network: server init gave no join key" >&2; exit 1; }
 
         nohup "$server" --data "$DIR/server" run --relay-advertise "$RELAY_ADVERTISE" \
@@ -129,7 +129,7 @@ start)
         extra_advertise=()
         [ "${LATCHET_NETWORK_LAN:-}" = 1 ] && extra_advertise=(--advertise 10.0.2.2)
         init=$("$server" --json --data "$DIR/server" init --listen "$CONTROL" --relay "$RELAY" --advertise "$ADVERTISE" ${extra_advertise[@]+"${extra_advertise[@]}"})
-        ( umask 077; printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"], end="")' > "$DIR/join.token" )
+        ( umask 077; printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"], end="")' > "$DIR/join.token" )
         [ -s "$DIR/join.token" ] || { echo "apple-network: server init gave no join key" >&2; exit 1; }
 
         nohup "$server" --data "$DIR/server" run > "$DIR/server.out" 2> "$DIR/server.log" < /dev/null &

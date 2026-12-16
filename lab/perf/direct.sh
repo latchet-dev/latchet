@@ -16,7 +16,7 @@ TOKEN_FILE=/tmp/prof-token
 
 rm -rf "$DATA" "$TOKEN_FILE"
 init="$(/latchet-target/x86_64-unknown-linux-gnu/release/latchet-server --json --data "$DATA" init --listen 127.0.0.1:7300 --relay 127.0.0.1:7301 --advertise 127.0.0.1 2>&1)"
-TOKEN="$(printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])')"
+TOKEN="$(printf '%s' "$init" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])')"
 printf '%s' "$TOKEN" >"$TOKEN_FILE"
 $SERVER --data "$DATA" run >/tmp/prof-server.log 2>&1 &
 server_pid=$!

@@ -136,15 +136,23 @@ means this machine cannot reach it, with or without the proxy. Run `latchet doct
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Policy guide
 
-Policy decides which node may reach which node on which port. It is enforced by
-the destination node on every stream, and publishing a port is a second,
-independent check: a connection needs both an allowed rule and a published port.
+A port that is not published is unreachable. Access rules decide which node may
+reach which node on a published port. Policy is enforced by the destination node
+on every stream, and publishing a port is a second, independent check: a
+connection needs both a matching rule and a published port.
 
-The policy is a **full document**, not a patch. A proposal replaces it. Two
-properties follow:
+The policy is a **full document**, not a patch. A proposal replaces it:
 
-- the policy is deny-by-default: no matching rule means no access;
+- if no rule in the document matches a connection, access is denied;
 - there are no deny rules and no rule order. The union of rules is the policy.
+
+**Starting policy:** the first network created in the hosted panel and a
+self-hosted network created by `latchet-server init` start with one open rule
+(`{"src": ["*"], "dst": ["*"], "ports": ["*"]}`) so initial nodes can reach each
+other's published ports right away. A network created through the hosted API
+starts with no rules. To tighten an open starting network, replace the document
+with least-privilege rules using the workflow below (or `admin policy propose`
+and `admin policy apply` under [Self-hosted](reference/policy-guide.md#self-hosted)).
 
 ## The document
 
@@ -1668,9 +1676,12 @@ Pick the setup that matches what needs to reach what:
 
 Set `LATCHET_JOIN` on first start using the official image
 `ghcr.io/latchet-dev/latchet:latest` (or pin a release tag such as `0.2.0`). The
-image is built for amd64, arm64 and riscv64. Keep the
-`/var/lib/latchet` volume across container replacements to preserve node
-identity.
+image is built for amd64, arm64 and riscv64. It runs as the non-root user
+`latchet` (uid `10001`) with `LATCHET_STATE_DIR=/var/lib/latchet` already set
+and owned by `10001:10001`. Mount a named volume at `/var/lib/latchet` (and
+omit `--state-dir`) to preserve node identity across container replacements; if
+you bind-mount a host directory or pass a custom `--state-dir`, `chown 10001:10001`
+that directory first.
 
 Declare exposed services, local forwards, and router consent through environment
 variables (`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`) or a mounted

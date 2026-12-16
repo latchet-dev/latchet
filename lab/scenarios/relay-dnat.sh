@@ -67,7 +67,7 @@ lab_exec node_d sh -c 'printf "%s %s\n" "$1" "$2" >> /etc/hosts' sh "$PUBLIC" "$
 step=embedded-init
 lab_exec node_d sh -ec 'umask 077; "$1" --json --data "$2" init --listen "$3:7300" \
     --advertise "$4" --relay "$3:7301" --relay-advertise "$5:7301" > /tmp/s48-init.json
-    python3 -c '\''import json; print(json.load(open("/tmp/s48-init.json"))["join_token"])'\'' > /lab-secrets/join.token' \
+    python3 -c '\''import json; print(json.load(open("/tmp/s48-init.json"))["join_key"])'\'' > /lab-secrets/join.token' \
     sh "$SERVER" "$DATA" "$PRIVATE" "$PUBLIC" "$RELAY_HOST"
 
 step=unresolvable-address

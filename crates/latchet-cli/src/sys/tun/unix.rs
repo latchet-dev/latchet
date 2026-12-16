@@ -102,9 +102,10 @@ fn proc_cap_info(status: &str) -> (bool, bool) {
     (euid_is_root, cap_net_admin_in_bnd)
 }
 
-/// Hint when opening the state directory failed with permission denied inside
-/// a container running as uid 0 with dropped capabilities against the non-root
-/// `/var/lib/latchet` directory.
+/// Hint when opening the state directory fails with permission denied inside
+/// a container: either uid 0 with dropped capabilities against the non-root
+/// `/var/lib/latchet` directory, or the default non-root `latchet` user
+/// (uid 10001) against an unwritable mount or custom `--state-dir`.
 #[cfg(not(target_os = "macos"))]
 pub fn state_dir_permission_hint(state_dir: &std::path::Path, error: &io::Error) -> Option<String> {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -118,18 +119,20 @@ fn state_dir_permission_hint_for(
     container: bool,
     proc_status: &str,
 ) -> Option<String> {
-    if !container
-        || kind != io::ErrorKind::PermissionDenied
-        || state_dir != std::path::Path::new("/var/lib/latchet")
-    {
+    if !container || kind != io::ErrorKind::PermissionDenied {
         return None;
     }
     let (euid_is_root, _) = proc_cap_info(proc_status);
-    if !euid_is_root {
+    if euid_is_root {
+        if state_dir == std::path::Path::new("/var/lib/latchet") {
+            return Some(String::from(
+                "With --user 0 --cap-drop ALL --cap-add NET_ADMIN, /var/lib/latchet is owned by the non-root latchet user. Set -e LATCHET_STATE_DIR=/var/lib/latchet-tun and mount the volume at /var/lib/latchet-tun instead.",
+            ));
+        }
         return None;
     }
     Some(String::from(
-        "With --user 0 --cap-drop ALL --cap-add NET_ADMIN, /var/lib/latchet is owned by the non-root latchet user. Set -e LATCHET_STATE_DIR=/var/lib/latchet-tun and mount the volume at /var/lib/latchet-tun instead.",
+        "This container runs as user latchet (uid 10001). Mount a named volume at /var/lib/latchet (the default LATCHET_STATE_DIR), or chown the state directory to 10001:10001.",
     ))
 }
 
@@ -522,6 +525,16 @@ mod tests {
             "Uid:\t0\t0\t0\t0\n",
         )
         .is_none());
+
+        let nonroot_hint = super::state_dir_permission_hint_for(
+            std::path::Path::new("/state"),
+            std::io::ErrorKind::PermissionDenied,
+            true,
+            "Uid:\t10001\t10001\t10001\t10001\n",
+        )
+        .expect("non-root container on unwritable state dir gets a hint");
+        assert!(nonroot_hint.contains("10001"), "{nonroot_hint}");
+        assert!(nonroot_hint.contains("/var/lib/latchet"), "{nonroot_hint}");
     }
 
     use std::net::Ipv4Addr;

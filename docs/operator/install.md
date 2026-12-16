@@ -206,9 +206,12 @@ Pick the setup that matches what needs to reach what:
 
 Set `LATCHET_JOIN` on first start using the official image
 `ghcr.io/latchet-dev/latchet:latest` (or pin a release tag such as `0.2.0`). The
-image is built for amd64, arm64 and riscv64. Keep the
-`/var/lib/latchet` volume across container replacements to preserve node
-identity.
+image is built for amd64, arm64 and riscv64. It runs as the non-root user
+`latchet` (uid `10001`) with `LATCHET_STATE_DIR=/var/lib/latchet` already set
+and owned by `10001:10001`. Mount a named volume at `/var/lib/latchet` (and
+omit `--state-dir`) to preserve node identity across container replacements; if
+you bind-mount a host directory or pass a custom `--state-dir`, `chown 10001:10001`
+that directory first.
 
 Declare exposed services, local forwards, and router consent through environment
 variables (`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`) or a mounted

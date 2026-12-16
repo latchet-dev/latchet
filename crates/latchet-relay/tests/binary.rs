@@ -216,3 +216,61 @@ fn the_binary_reports_product_version_and_commit() {
         )
     );
 }
+
+#[test]
+fn the_binary_reads_server_key_and_advertise_from_env() {
+    let directory = temporary_directory("env");
+    let key_file = directory.join("relay.key");
+    let second_key = "2222222222222222222222222222222222222222222222222222222222222222";
+    let child = Command::new(env!("CARGO_BIN_EXE_latchet-relay"))
+        .env("LATCHET_SERVER_KEY", format!("{SERVER_KEY},{second_key}"))
+        .env("LATCHET_RELAY_ADVERTISE", "127.0.0.1:17301")
+        .args([
+            OsString::from("run"),
+            OsString::from("--listen"),
+            OsString::from("0.0.0.0:0"),
+            OsString::from("--key-file"),
+            key_file.into_os_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start relay with env vars");
+    let mut relay = RelayProcess { child };
+    let lines = relay.read_startup();
+    assert_eq!(line_value(&lines, "relay-udp: "), "127.0.0.1:17301");
+    assert_eq!(line_value(&lines, "relay-tcp: "), "127.0.0.1:17301");
+    drop(relay);
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+#[test]
+fn the_binary_reports_clear_errors_for_missing_env_key_and_wildcard_advertise() {
+    let output = Command::new(env!("CARGO_BIN_EXE_latchet-relay"))
+        .env("LATCHET_SERVER_KEY", "")
+        .args(["run", "--listen", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run relay without server key");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--server-key") && stderr.contains("LATCHET_SERVER_KEY"),
+        "expected actionable server key error, got: {stderr}"
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_latchet-relay"))
+        .env("LATCHET_SERVER_KEY", SERVER_KEY)
+        .env("LATCHET_RELAY_ADVERTISE", "")
+        .args(["run", "--listen", "0.0.0.0:7301"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run relay with wildcard listen and empty advertise");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--advertise") && stderr.contains("LATCHET_RELAY_ADVERTISE"),
+        "expected actionable advertise error, got: {stderr}"
+    );
+}

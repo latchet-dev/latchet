@@ -1,15 +1,23 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Policy guide
 
-Policy decides which node may reach which node on which port. It is enforced by
-the destination node on every stream, and publishing a port is a second,
-independent check: a connection needs both an allowed rule and a published port.
+A port that is not published is unreachable. Access rules decide which node may
+reach which node on a published port. Policy is enforced by the destination node
+on every stream, and publishing a port is a second, independent check: a
+connection needs both a matching rule and a published port.
 
-The policy is a **full document**, not a patch. A proposal replaces it. Two
-properties follow:
+The policy is a **full document**, not a patch. A proposal replaces it:
 
-- the policy is deny-by-default: no matching rule means no access;
+- if no rule in the document matches a connection, access is denied;
 - there are no deny rules and no rule order. The union of rules is the policy.
+
+**Starting policy:** the first network created in the hosted panel and a
+self-hosted network created by `latchet-server init` start with one open rule
+(`{"src": ["*"], "dst": ["*"], "ports": ["*"]}`) so initial nodes can reach each
+other's published ports right away. A network created through the hosted API
+starts with no rules. To tighten an open starting network, replace the document
+with least-privilege rules using the workflow below (or `admin policy propose`
+and `admin policy apply` under [Self-hosted](#self-hosted)).
 
 ## The document
 

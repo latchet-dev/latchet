@@ -89,7 +89,7 @@ docker run -d --name "$SERVER" --network "$CTRL_NET" --ip 10.99.1.2 \
     -v "$BIN_DIR":/latchet-target/x86_64-unknown-linux-gnu/release:ro \
     "$IMAGE" sleep infinity >/dev/null || fatal "the server container did not start"
 init="$(docker exec "$SERVER" "$SERVER_BIN" --json --data /tmp/srv init --listen 0.0.0.0:7300 --advertise 10.99.1.2)"
-root_token="$(printf '%s' "$init" | json_field join_token)"
+root_token="$(printf '%s' "$init" | json_field join_key)"
 [ -n "$root_token" ] || fatal "the control plane did not initialise: $init"
 docker exec -d "$SERVER" sh -c "$SERVER_BIN --data /tmp/srv run >/tmp/server.out 2>/tmp/server.log"
 deadline=$((SECONDS + 60))

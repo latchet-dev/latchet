@@ -289,6 +289,8 @@ pub enum Command {
         #[arg(long, conflicts_with = "live")]
         ready: bool,
     },
+    /// Print the Latchet version and build commit.
+    Version,
     /// List the peers this node can see.
     Peers,
     /// Show published ports of this node and of its peers.
@@ -678,6 +680,14 @@ pub fn main() -> ExitCode {
             error.exit();
         }
     };
+    if matches!(cli.command, Command::Version) {
+        if cli.json {
+            print_json(&version_json());
+        } else {
+            println!("latchet {}", naming::VERSION_WITH_COMMIT);
+        }
+        return ExitCode::SUCCESS;
+    }
     init_logging();
     if matches!(cli.command, Command::Up { .. } | Command::Login { .. }) {
         // Keep the daemon in a single glibc arena so `malloc_trim` can return
@@ -1205,7 +1215,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         _ => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
     };
     match cli.command {
-        Command::Up { .. } => unreachable!("handled above"),
+        Command::Up { .. } | Command::Version => unreachable!("handled above"),
         Command::Login {
             server,
             no_browser,
