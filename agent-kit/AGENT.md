@@ -36,6 +36,19 @@ review in the panel's **Access** tab (see [Add Latchet to a project](skills/latc
 self-hosted commands are in its [Self-hosted](skills/latchet/reference/workflow.md#self-hosted) section).
 Any command accepts `--help`; every command has `--json`.
 
+## Choose the setup
+
+Before editing or running commands, decide from the project files and the user's
+request which applies (ask one concrete question only if it is still unclear):
+
+- **Publish a service:** expose the port on this node (`latchet expose add`,
+  `LATCHET_EXPOSE`, or SDK serve) and keep the app on `127.0.0.1`.
+- **Reach other nodes:** forward a peer port (`latchet forward add`,
+  `LATCHET_FORWARD`) or dial through the SDK.
+- **Whole machine or container access:** use TUN or the local proxy (see the
+  table below).
+- **Both:** combine publishing and reaching on the same node.
+
 ## Where to read next
 
 Read only the file the task needs.
@@ -43,6 +56,7 @@ Read only the file the task needs.
 | Task | Read |
 |---|---|
 | Add Latchet to a project, step by step | [Add Latchet to a project](skills/latchet/reference/workflow.md) |
+| Let a whole machine or container reach the private network (TUN, local proxy) | [Userspace or TUN](<DOCS_URL>/operator/install.md#userspace-or-tun), [TUN mode in Docker](<DOCS_URL>/operator/install.md#tun-mode-in-docker), [Local proxy](<DOCS_URL>/operator/local-proxy.md) |
 | Every CLI command and its JSON output | [Command line reference](skills/latchet/reference/cli.md) |
 | Write or review a policy, explain a denial | [Policy guide](skills/latchet/reference/policy-guide.md) |
 | Policy for a well-known service | [Service profiles](skills/latchet/reference/profiles.md) |
