@@ -25,7 +25,6 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 const DEFAULT_SA_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
@@ -313,16 +312,18 @@ impl K8sSecretStore {
         }
 
         let fut = async {
-            let tcp = TcpStream::connect(&self.api_addr).await.map_err(|error| {
-                ErrorObject::new(
-                    ErrorCode::IoError,
-                    format!(
-                        "Could not connect to Kubernetes API at {}: {error}.",
-                        self.api_addr
-                    ),
-                )
-                .with_hint("Check KUBERNETES_SERVICE_HOST and cluster network policy.")
-            })?;
+            let tcp = latchet_core::egress::connect_tcp(&self.api_addr)
+                .await
+                .map_err(|error| {
+                    ErrorObject::new(
+                        ErrorCode::IoError,
+                        format!(
+                            "Could not connect to Kubernetes API at {}: {error}.",
+                            self.api_addr
+                        ),
+                    )
+                    .with_hint("Check KUBERNETES_SERVICE_HOST and cluster network policy.")
+                })?;
             let mut stream = self
                 .tls
                 .connect(self.server_name.clone(), tcp)

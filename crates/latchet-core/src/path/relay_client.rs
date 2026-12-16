@@ -636,80 +636,134 @@ async fn tcp_authenticate(
     config: &mut ClientConfig,
     credentials: &Credentials,
 ) -> Result<Session, AuthFailure> {
-    for addr in config.tcp_addrs.clone() {
+    if config.proxy.is_some() {
+        for addr in config.tcp_addrs.clone() {
+            if stopping(config) {
+                return Err(AuthFailure::Retry);
+            }
+            let link = match TcpLink::connect(
+                config.relay_key,
+                addr,
+                config.fallback.tcp_connect_timeout,
+                config.shutdown.clone(),
+                config.proxy.as_deref(),
+            )
+            .await
+            {
+                Ok(link) => link,
+                Err(error) => {
+                    debug!(relay = %config.id, %addr, %error, "the relay TCP fallback could not connect");
+                    continue;
+                }
+            };
+            match authenticate_tcp_link(config, credentials, link, Some(addr)).await {
+                Ok(Some(session)) => return Ok(session),
+                Ok(None) => continue,
+                Err(failure) => return Err(failure),
+            }
+        }
+        return Err(AuthFailure::Retry);
+    }
+
+    let mut remaining = config.tcp_addrs.clone();
+    while !remaining.is_empty() {
         if stopping(config) {
             return Err(AuthFailure::Retry);
         }
-        let mut link = match TcpLink::connect(
+        let (link, peer) = match TcpLink::connect_any(
             config.relay_key,
-            addr,
+            &remaining,
             config.fallback.tcp_connect_timeout,
             config.shutdown.clone(),
-            config.proxy.as_deref(),
         )
         .await
         {
-            Ok(link) => link,
-            Err(error) => {
-                debug!(relay = %config.id, %addr, %error, "the relay TCP fallback could not connect");
+            Ok(connected) => connected,
+            Err((Some(peer), error)) => {
+                debug!(relay = %config.id, addr = %peer, %error, "the relay TCP fallback failed TLS handshake");
+                remaining.retain(|candidate| *candidate != peer);
                 continue;
             }
+            Err((None, error)) => {
+                debug!(relay = %config.id, %error, "the relay TCP fallback could not connect");
+                break;
+            }
         };
-        let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
-        let hello = RelayMessage::Hello(Hello {
-            nonce: hello_nonce,
-            node: credentials.local_id,
-        });
-        if link.send(&hello).await.is_err() {
-            continue;
+        if let Some(addr) = peer {
+            remaining.retain(|candidate| *candidate != addr);
+        } else {
+            remaining.clear();
         }
-        let sent_at = Instant::now();
-        let deadline = sent_at + config.fallback.udp_handshake_timeout;
-        let Some(challenge) = wait_tcp_challenge(config, &mut link, deadline, hello_nonce).await
-        else {
-            debug!(relay = %config.id, %addr, "the relay TCP fallback did not answer");
-            continue;
-        };
-        let auth_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
-        let auth = match build_auth(credentials, &challenge, auth_nonce) {
-            AuthBuild::Ready(message) => *message,
-            AuthBuild::NoTicket => {
-                debug!(relay = %config.id, "no relay ticket yet");
-                return Err(AuthFailure::Retry);
-            }
-            AuthBuild::BadTicket => {
-                debug!(relay = %config.id, "the relay ticket is not usable");
-                return Err(AuthFailure::Retry);
-            }
-        };
-        if link.send(&auth).await.is_err() {
-            continue;
-        }
-        let rtt = sent_at.elapsed();
-        match wait_tcp_auth(config, &mut link, credentials, auth_nonce).await {
-            Some(Ok(auth_ok)) => {
-                debug!(relay = %config.id, %addr, "relay TCP fallback session established");
-                return Ok(Session {
-                    expires_at: ticket_expires_at(config).unwrap_or(0),
-                    link: Link::Tcp(link),
-                    keepalive: keepalive_of(&auth_ok),
-                    observed: auth_ok.observed_addr,
-                    rtt: Some(rtt),
-                    replies: PendingReplies::default(),
-                });
-            }
-            Some(Err(code)) => {
-                debug!(
-                    relay = %config.id,
-                    code = %code.name(),
-                    "the relay refused authentication over TCP"
-                );
-                return Err(AuthFailure::Retry);
-            }
-            None => continue,
+        match authenticate_tcp_link(config, credentials, link, peer).await {
+            Ok(Some(session)) => return Ok(session),
+            Ok(None) => continue,
+            Err(failure) => return Err(failure),
         }
     }
     Err(AuthFailure::Retry)
+}
+
+/// Runs the Hello/Challenge/Auth exchange on an already connected relay TCP
+/// link. Returns `Ok(None)` when this link did not answer and the caller may
+/// try another address.
+async fn authenticate_tcp_link(
+    config: &mut ClientConfig,
+    credentials: &Credentials,
+    mut link: TcpLink,
+    addr: Option<SocketAddr>,
+) -> Result<Option<Session>, AuthFailure> {
+    let hello_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
+    let hello = RelayMessage::Hello(Hello {
+        nonce: hello_nonce,
+        node: credentials.local_id,
+    });
+    if link.send(&hello).await.is_err() {
+        return Ok(None);
+    }
+    let sent_at = Instant::now();
+    let deadline = sent_at + config.fallback.udp_handshake_timeout;
+    let Some(challenge) = wait_tcp_challenge(config, &mut link, deadline, hello_nonce).await else {
+        debug!(relay = %config.id, ?addr, "the relay TCP fallback did not answer");
+        return Ok(None);
+    };
+    let auth_nonce = request_nonce().ok_or(AuthFailure::Retry)?;
+    let auth = match build_auth(credentials, &challenge, auth_nonce) {
+        AuthBuild::Ready(message) => *message,
+        AuthBuild::NoTicket => {
+            debug!(relay = %config.id, "no relay ticket yet");
+            return Err(AuthFailure::Retry);
+        }
+        AuthBuild::BadTicket => {
+            debug!(relay = %config.id, "the relay ticket is not usable");
+            return Err(AuthFailure::Retry);
+        }
+    };
+    if link.send(&auth).await.is_err() {
+        return Ok(None);
+    }
+    let rtt = sent_at.elapsed();
+    match wait_tcp_auth(config, &mut link, credentials, auth_nonce).await {
+        Some(Ok(auth_ok)) => {
+            debug!(relay = %config.id, ?addr, "relay TCP fallback session established");
+            Ok(Some(Session {
+                expires_at: ticket_expires_at(config).unwrap_or(0),
+                link: Link::Tcp(link),
+                keepalive: keepalive_of(&auth_ok),
+                observed: auth_ok.observed_addr,
+                rtt: Some(rtt),
+                replies: PendingReplies::default(),
+            }))
+        }
+        Some(Err(code)) => {
+            debug!(
+                relay = %config.id,
+                code = %code.name(),
+                "the relay refused authentication over TCP"
+            );
+            Err(AuthFailure::Retry)
+        }
+        None => Ok(None),
+    }
 }
 
 /// The keepalive interval the relay asked for, clamped to a sane minimum.

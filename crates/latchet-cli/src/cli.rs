@@ -2224,7 +2224,7 @@ async fn control_reachable_within(endpoint: &str, limit: Duration) -> bool {
             Ok(Ok(_))
         ),
         _ => matches!(
-            tokio::time::timeout(limit, tokio::net::TcpStream::connect(endpoint)).await,
+            tokio::time::timeout(limit, latchet_core::egress::connect_tcp(endpoint)).await,
             Ok(Ok(_))
         ),
     }
