@@ -45,6 +45,14 @@ pub fn fallback_permission_hint() -> String {
     String::from("Start the daemon from a PowerShell opened as Administrator.")
 }
 
+/// Hint when opening the state directory failed with permission denied.
+pub fn state_dir_permission_hint(
+    _state_dir: &std::path::Path,
+    _error: &io::Error,
+) -> Option<String> {
+    None
+}
+
 /// How to get TUN mode back after the device failed without a hint of its own.
 pub const FALLBACK_DEVICE_HINT: &str =
     "Run the installer again with -Tun. It puts a checked wintun.dll next to latchet.exe.";

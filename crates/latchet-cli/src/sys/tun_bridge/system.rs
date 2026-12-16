@@ -191,14 +191,8 @@ pub async fn start_system(
             ErrorCode::PermissionDenied,
             format!("Starting TUN mode needs permission to create the TUN device: {error}."),
         )
-        .with_hint(
-            "Run the command as root, or start the daemon without --tun to use the library API instead.",
-        ),
-        _ => ErrorObject::new(
-            ErrorCode::IoError,
-            format!("The TUN device could not be created: {error}."),
-        )
-        .with_hint("Check that the system provides /dev/net/tun."),
+        .with_hint(crate::sys::tun::fallback_permission_hint()),
+        _ => crate::sys::tun::open_failure(&error),
     })?;
     let device_name = device.name().to_owned();
     guard.set_device(&device_name);

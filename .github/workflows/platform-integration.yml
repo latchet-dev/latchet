@@ -337,3 +337,20 @@ jobs:
             echo "::error::db still resolves right after the daemon stopped"; exit 1
           fi
           echo "resolver configuration is clean"
+
+  linux-docker-tun:
+    name: Linux release Docker image TUN (host & service:latchet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Build release CLI, server and relay
+        run: cargo build --locked --release -p latchet-cli -p latchet-server -p latchet-relay
+
+      - name: Run release-image Docker TUN scenario
+        run: bash lab/scenarios/docker-tun.sh

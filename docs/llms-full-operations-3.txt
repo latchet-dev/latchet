@@ -133,11 +133,18 @@ do not reach it. `latchet status --json` has the same in `access`:
   (`sudo latchet up --tun`).
   If the node runs as the service the install script set up on Linux, run the
   script again with `--tun`; the hint in `status` and `doctor` has the command.
+  In Docker, the default image user is non-root (`latchet`, uid 10001), so
+  `--cap-add NET_ADMIN` alone does not take effect; run with
+  `--user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun`
+  and `-e LATCHET_STATE_DIR=/var/lib/latchet-tun` (see
+  [TUN mode in Docker](operator/install.md#tun-mode-in-docker)).
 * `no_free_block`: all four blocks of local addresses are in use by other
   software on this host. `access.blocked` lists each block and what holds it. Stop
   that program, or remove its route or interface.
-* `device_failed`: the TUN device could not be created. On Linux check that
-  `/dev/net/tun` exists; on Windows run the installer with `-Tun` again.
+* `device_failed`: the TUN device could not be created or configured. On Linux
+  check that `/dev/net/tun` exists and `ip` (`iproute2`) is installed; in Docker
+  pass `--device /dev/net/tun` (or `devices: ["/dev/net/tun"]` in Compose); on
+  Windows run the installer with `-Tun` again.
 
 The next start tries TUN mode again; the node does not switch back by itself in
 the same run. When something cannot be changed, use the proxy on purpose: see
@@ -145,14 +152,23 @@ the same run. When something cannot be changed, use the proxy on purpose: see
 
 ### Docker, WSL and Clash
 
-* **Docker.** Containers do not use the host's resolver rules. Start the daemon
-  with `--dns --dns-listen <bridge address>:53` and give the containers that
-  address as their only DNS server (see [tun-dns-containers](troubleshooting.md#tun-dns-containers));
-  public names are passed on to the host's own name servers.
-  The address of the DNS answerer inside the block can change; the
-  `--dns-listen` address does not. A Docker network that covers one of the four
-  blocks makes Latchet take the next block, and your containers keep their
-  routes.
+* **Docker.** When the daemon runs on the host, containers do not use the host's
+  resolver rules. Start the daemon with `--dns --dns-listen <bridge address>:53`
+  and give the containers that address as their only DNS server (see
+  [Containers on the same host](operator/node-networking.md#containers-on-the-same-host));
+  public names are passed on to the host's own name servers. The address of the
+  DNS answerer inside the block can change; the `--dns-listen` address does not.
+  A Docker network that covers one of the four blocks makes Latchet take the
+  next block, and your containers keep their routes.
+  To run TUN mode inside the `latchet` container itself (either for the host via
+  `network_mode: host` or for app containers via `network_mode: service:latchet`),
+  use `--user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun`
+  with `LATCHET_STATE_DIR=/var/lib/latchet-tun`; see
+  [TUN mode in Docker](operator/install.md#tun-mode-in-docker). In
+  `network_mode: host`, bind-mount `/etc/hosts:/etc/hosts` for node names, and
+  only bind-mount `/etc/resolv.conf:/etc/resolv.conf` with `--dns=resolv-conf`
+  when the host's `/etc/resolv.conf` is a regular file (not a `systemd-resolved`
+  symlink).
 * **WSL.** The daemon runs inside the Linux distribution and changes only that
   distribution. Windows programs do not see the names. To use names from Windows
   programs, run Latchet on Windows.

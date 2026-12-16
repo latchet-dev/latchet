@@ -316,13 +316,17 @@ async fn run_session(
             .map_err(|error| bypass_mark_error(mark, &error))?;
     }
     latchet_core::sys::create_private_dir(&state_dir).map_err(|error| {
-        ErrorObject::new(
+        let err = ErrorObject::new(
             ErrorCode::IoError,
             format!(
                 "The state directory {} could not be created: {error}.",
                 state_dir.display()
             ),
-        )
+        );
+        match crate::sys::tun::state_dir_permission_hint(&state_dir, &error) {
+            Some(hint) => err.with_hint(hint),
+            None => err,
+        }
     })?;
 
     let secret_sync = match &options.state_secret {

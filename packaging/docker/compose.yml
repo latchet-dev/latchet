@@ -47,20 +47,27 @@ services:
     volumes:
       - latchet-relay-data:/data
 
-  # The daemon with TUN mode is optional and needs the host TUN device. The
-  # daemon socket is published only inside the compose network.
+  # The daemon with TUN mode is optional and needs the host TUN device.
+  # Runs as uid 0 with every capability dropped except NET_ADMIN, so
+  # /dev/net/tun, `ip`, /etc/hosts, and /etc/resolv.conf work while keeping
+  # no-new-privileges enabled. Attach other containers with
+  # `network_mode: service:cli-tun` to share this TUN interface and DNS.
   cli-tun:
     image: ghcr.io/latchet-dev/latchet:0.2.0
     container_name: latchet-package-cli
     profiles: ["tun"]
     restart: unless-stopped
+    user: "0"
+    cap_drop: [ALL]
     cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
     devices: ["/dev/net/tun"]
-    command: ["--state-dir", "/var/lib/latchet", "up", "--tun"]
+    command: ["up", "--tun", "--dns=resolv-conf"]
     environment:
+      LATCHET_STATE_DIR: /var/lib/latchet-tun
       LATCHET_JOIN: "${LATCHET_JOIN:-}"
     volumes:
-      - latchet-cli-state:/var/lib/latchet
+      - latchet-cli-state:/var/lib/latchet-tun
 
 volumes:
   latchet-server-data:

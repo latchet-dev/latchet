@@ -405,7 +405,12 @@ impl Runner {
         if let Some(settings) = &self.tun {
             remove_stale_resolver(settings).await;
         }
-        warn!(reason_code = fallback.code(), %reason, "TUN mode is off; the local proxy carries the applications");
+        warn!(
+            reason_code = fallback.code(),
+            %reason,
+            hint = hint.as_deref().unwrap_or(""),
+            "TUN mode is off; the local proxy carries the applications"
+        );
         if let Some(listen) = self.proxy_dns_on_bridge.take() {
             // The bridge answered the proxy's DNS; now the proxy answers it.
             let started = match crate::sys::local_dns::start(self.node.clone(), listen).await {
@@ -459,10 +464,19 @@ impl Runner {
             let view = self.shared.view();
             println!(
                 "{}",
-                json!({ "event": "tun_off", "reason_code": view.reason_code, "reason": view.reason, "local_proxy": view.local_proxy })
+                json!({
+                    "event": "tun_off",
+                    "reason_code": view.reason_code,
+                    "reason": view.reason,
+                    "hint": view.hint,
+                    "local_proxy": view.local_proxy,
+                })
             );
         } else {
             println!("{line}");
+            if let Some(hint) = self.shared.view().hint.filter(|hint| !hint.is_empty()) {
+                println!("hint: {hint}");
+            }
         }
     }
 

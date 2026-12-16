@@ -80,6 +80,53 @@ Both containers share `127.0.0.1`. `LATCHET_EXPOSE` publishes the app's
 loopback port, and `LATCHET_FORWARD` makes other nodes reachable by the app on
 `127.0.0.1`.
 
+### TUN mode for app containers
+
+When the app container needs to reach peers directly by their private DNS names
+(without listing each port in `LATCHET_FORWARD`), enable TUN mode inside the
+`latchet` container's own network namespace. Both containers share `latchet0`,
+`/etc/hosts`, and `/etc/resolv.conf`, while the host's routes and DNS stay
+untouched:
+
+```yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:0.2.0
+    user: "0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    devices: ["/dev/net/tun"]
+    command: ["up", "--tun", "--dns=resolv-conf"]
+    environment:
+      LATCHET_STATE_DIR: /var/lib/latchet-tun
+      LATCHET_JOIN_FILE: /run/secrets/latchet_join
+      LATCHET_NAME: worker
+    secrets: [latchet_join]
+    volumes:
+      - latchet-tun-state:/var/lib/latchet-tun
+    restart: unless-stopped
+
+  app:
+    build: .
+    network_mode: service:latchet
+    depends_on:
+      latchet:
+        condition: service_healthy
+    restart: unless-stopped
+
+secrets:
+  latchet_join:
+    file: ./secrets/latchet_join
+
+volumes:
+  latchet-tun-state:
+```
+
+If you restart the `latchet` container, Docker recreates its network namespace,
+so restart `app` afterwards (`docker compose restart latchet && docker compose restart app`)
+to re-attach it.
+
 ## What goes wrong
 
 | Symptom | Cause | Fix |

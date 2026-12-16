@@ -909,6 +909,11 @@ queries are in flight, each upstream gets 1.5 seconds, and only sources in priva
 address ranges are served. `latchet status --json`
 shows the address in use as `tun.dns_listen`.
 
+To run Latchet TUN itself inside Docker instead of installing the CLI on the
+host, see [TUN mode in Docker](operator/install.md#tun-mode-in-docker) for both host-wide
+access (`network_mode: host`) and container-only access
+(`network_mode: service:latchet`).
+
 ## Declarative node configuration
 
 `latchet up` accepts exposed ports, local forwards, and router consent
