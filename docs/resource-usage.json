@@ -213,12 +213,12 @@
         "without_bytes": 2898594
       },
       "linux-amd64": {
-        "archive_bytes": 11577988,
-        "increment_bytes": 7254699,
-        "stripped_increment_bytes": 6600428,
-        "stripped_with_bytes": 8534032,
+        "archive_bytes": 11322918,
+        "increment_bytes": 7143163,
+        "stripped_increment_bytes": 6485740,
+        "stripped_with_bytes": 8419344,
         "stripped_without_bytes": 1933604,
-        "with_bytes": 10146312,
+        "with_bytes": 10034776,
         "without_bytes": 2891613
       }
     },
@@ -232,10 +232,10 @@
       },
       "linux-x64-gnu": {
         "addon_name": "latchet-node.linux-x64-gnu.node",
-        "native_addon_bytes": 5548120,
-        "package_tgz_bytes": 2632756,
+        "native_addon_bytes": 5343320,
+        "package_tgz_bytes": 2531650,
         "platform_tag": "linux-x64-gnu",
-        "unpacked_bytes": 5602350
+        "unpacked_bytes": 5397934
       }
     },
     "packages": {
@@ -248,10 +248,10 @@
         "native_entries": [
           "latchet/_latchet.abi3.so"
         ],
-        "native_lib_bytes": 5631440,
+        "native_lib_bytes": 5409800,
         "platform_tag": "manylinux_2_34_x86_64",
-        "unpacked_bytes": 5788161,
-        "wheel_bytes": 2644862,
+        "unpacked_bytes": 5566807,
+        "wheel_bytes": 2540017,
         "wheel_name": "latchet-0.2.0-cp39-abi3-manylinux_2_34_x86_64.whl"
       }
     },
@@ -265,35 +265,35 @@
         "without_bytes": 437152
       },
       "aarch64-pc-windows-msvc": {
-        "default_increment_bytes": 6607872,
-        "default_with_bytes": 7159296,
+        "default_increment_bytes": 6227968,
+        "default_with_bytes": 6779392,
         "default_without_bytes": 551424,
-        "increment_bytes": 4141568,
-        "with_bytes": 4559872,
+        "increment_bytes": 3912704,
+        "with_bytes": 4331008,
         "without_bytes": 418304
       },
       "aarch64-unknown-linux-gnu": {
-        "default_increment_bytes": 6549104,
-        "default_with_bytes": 7176464,
+        "default_increment_bytes": 6266000,
+        "default_with_bytes": 6893360,
         "default_without_bytes": 627360,
-        "increment_bytes": 3579928,
-        "with_bytes": 4035256,
+        "increment_bytes": 3387416,
+        "with_bytes": 3842744,
         "without_bytes": 455328
       },
       "x86_64-pc-windows-msvc": {
-        "default_increment_bytes": 7981568,
-        "default_with_bytes": 8582656,
+        "default_increment_bytes": 7501312,
+        "default_with_bytes": 8102400,
         "default_without_bytes": 601088,
-        "increment_bytes": 4777472,
-        "with_bytes": 5225472,
+        "increment_bytes": 4511744,
+        "with_bytes": 4959744,
         "without_bytes": 448000
       },
       "x86_64-unknown-linux-gnu": {
-        "default_increment_bytes": 7306824,
-        "default_with_bytes": 7975264,
+        "default_increment_bytes": 7003264,
+        "default_with_bytes": 7671704,
         "default_without_bytes": 668440,
-        "increment_bytes": 4083768,
-        "with_bytes": 4580176,
+        "increment_bytes": 3878968,
+        "with_bytes": 4375376,
         "without_bytes": 496408
       }
     },
@@ -308,9 +308,9 @@
         "archive_bytes": 6857024
       },
       "linux-x86_64": {
-        "archive_bytes": 13051452,
-        "increment_bytes": 5202920,
-        "with_bytes": 5210776,
+        "archive_bytes": 12796446,
+        "increment_bytes": 5084136,
+        "with_bytes": 5091992,
         "without_bytes": 7856
       },
       "macos-arm64": {

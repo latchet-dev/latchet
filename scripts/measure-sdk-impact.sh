@@ -8,6 +8,7 @@
 #   --out PATH                 Output JSON path (default: <repo>/target/size-impact.json)
 #   --rust-targets LIST        Space-separated Rust target triples (default: host triple)
 #   --rust-profile MODE        repo | default | both (default: repo)
+#   --crate-attribution PATH   Write Rust SDK per-crate/module symbol attribution JSON (repo profile)
 #   --python-wheel PATH        Prebuilt .whl file to inspect instead of building
 #   --node-package PATH        Prebuilt .tgz file to inspect instead of building
 #   --android-aar PATH         Prebuilt .aar file to package into the Android app
@@ -22,6 +23,7 @@ ONLY="rust,python,node,go,android,swift"
 OUT=""
 RUST_TARGETS=""
 RUST_PROFILE="repo"
+CRATE_ATTR_OUT=""
 PYTHON_WHEEL=""
 NODE_PACKAGE=""
 ANDROID_AAR=""
@@ -36,6 +38,7 @@ while [ $# -gt 0 ]; do
         --out) OUT="${2:?--out needs a file path}"; shift 2 ;;
         --rust-targets) RUST_TARGETS="${2:?--rust-targets needs triples}"; shift 2 ;;
         --rust-profile) RUST_PROFILE="${2:?--rust-profile needs repo|default|both}"; shift 2 ;;
+        --crate-attribution) CRATE_ATTR_OUT="${2:?--crate-attribution needs a file path}"; shift 2 ;;
         --python-wheel) PYTHON_WHEEL="${2:?--python-wheel needs a path}"; shift 2 ;;
         --node-package) NODE_PACKAGE="${2:?--node-package needs a path}"; shift 2 ;;
         --android-aar) ANDROID_AAR="${2:?--android-aar needs a path}"; shift 2 ;;
@@ -290,10 +293,36 @@ EOF
         cp "$REPO/Cargo.lock" "$host_dir/with/Cargo.lock"
 
         local tdir_wo="$host_dir/target-$mode-wo" tdir_w="$host_dir/target-$mode-w"
-        (cd "$host_dir/without" && CARGO_TARGET_DIR="$tdir_wo" run_cargo_for_target "$target" build --release --target "$target" --offline --quiet 2>/dev/null || \
-            CARGO_TARGET_DIR="$tdir_wo" run_cargo_for_target "$target" build --release --target "$target" --quiet)
-        (cd "$host_dir/with" && CARGO_TARGET_DIR="$tdir_w" run_cargo_for_target "$target" build --release --target "$target" --offline --quiet 2>/dev/null || \
-            CARGO_TARGET_DIR="$tdir_w" run_cargo_for_target "$target" build --release --target "$target" --quiet)
+        local nm_bin=""
+        if [ "$mode" = repo ] && [ -n "$CRATE_ATTR_OUT" ]; then
+            nm_bin="$(select_elf_nm "$target")"
+        fi
+        local keep_symbols=0
+        if [ -n "$nm_bin" ]; then
+            # Keep symbol tables on Linux ELF build artifacts for GNU nm
+            # attribution; the copied binaries below are still stripped before
+            # measuring file size. Never disable stripping on Windows/Darwin
+            # where strip_binary cannot strip PE executables or GNU nm is absent.
+            keep_symbols=1
+        fi
+        build_host_crate() {
+            local dir="$1" tdir="$2"
+            if [ "$keep_symbols" = 1 ]; then
+                (
+                    cd "$dir" || exit 1
+                    CARGO_PROFILE_RELEASE_STRIP=false CARGO_TARGET_DIR="$tdir" run_cargo_for_target "$target" build --release --target "$target" --offline --quiet 2>/dev/null || \
+                        CARGO_PROFILE_RELEASE_STRIP=false CARGO_TARGET_DIR="$tdir" run_cargo_for_target "$target" build --release --target "$target" --quiet
+                )
+            else
+                (
+                    cd "$dir" || exit 1
+                    CARGO_TARGET_DIR="$tdir" run_cargo_for_target "$target" build --release --target "$target" --offline --quiet 2>/dev/null || \
+                        CARGO_TARGET_DIR="$tdir" run_cargo_for_target "$target" build --release --target "$target" --quiet
+                )
+            fi
+        }
+        build_host_crate "$host_dir/without" "$tdir_wo"
+        build_host_crate "$host_dir/with" "$tdir_w"
 
         local bin_wo="$tdir_wo/$target/release/host-without$exe"
         local bin_w="$tdir_w/$target/release/host-with$exe"
@@ -306,6 +335,84 @@ EOF
         sz_wo="$(file_size "$copy_wo")"
         sz_w="$(file_size "$copy_w")"
         delta=$((sz_w - sz_wo))
+        if [ -n "$nm_bin" ]; then
+            mkdir -p "$(dirname "$CRATE_ATTR_OUT")"
+            python3 - "$nm_bin" "$bin_wo" "$bin_w" "$target" "$sz_wo" "$sz_w" "$delta" "$CRATE_ATTR_OUT" <<'PY'
+import collections, json, pathlib, re, subprocess, sys
+
+nm_bin, bin_wo, bin_w, target, sz_wo, sz_w, delta, out_path = sys.argv[1:9]
+
+def classify(name: str) -> tuple[str, str]:
+    clean = re.sub(r"::h[0-9a-f]{16}$", "", name)
+    if clean.startswith("<"):
+        type_match = re.match(r"^<(\w+)::(\w+)", clean)
+        if type_match:
+            c, mod = type_match.group(1), type_match.group(2)
+            return c, f"{c}::{mod}"
+        trait_match = re.search(r" as (\w+)(?:::(\w+))?", clean)
+        if trait_match:
+            c, mod = trait_match.group(1), trait_match.group(2) or "<root>"
+            return c, f"{c}::{mod}"
+    if "::" in clean:
+        parts = clean.split("::")
+        c = parts[0].lstrip("_") or parts[0]
+        mod = parts[1] if len(parts) > 1 else "<root>"
+        if c == "latchet_core" and len(parts) > 2 and parts[1] in ("path", "transport", "sys"):
+            mod = f"{parts[1]}::{parts[2]}"
+        return c, f"{c}::{mod}"
+    if clean.startswith(("ring_core_", "GFp_", "x25519_", "fiat_", "ecp_nistz", "nistz")):
+        return "ring", "ring::<c_asm>"
+    if "graviola" in clean or "mlkem" in clean or "kyber" in clean:
+        return "graviola", "graviola::<asm>"
+    return "<other>", "<other>"
+
+def read_syms(path: str):
+    out = subprocess.check_output(
+        [nm_bin, "--print-size", "--demangle", "-t", "d", path],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    )
+    by_crate = collections.Counter()
+    by_mod = collections.Counter()
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) != 4:
+            continue
+        _, sz_s, typ, name = parts
+        if typ not in "TtWwRrDdVv":
+            continue
+        try:
+            sz = int(sz_s)
+        except ValueError:
+            continue
+        if sz <= 0:
+            continue
+        c, m = classify(name)
+        by_crate[c] += sz
+        by_mod[m] += sz
+    return by_crate, by_mod
+
+c_wo, m_wo = read_syms(bin_wo)
+c_w, m_w = read_syms(bin_w)
+crate_delta = {
+    k: c_w[k] - c_wo.get(k, 0)
+    for k in set(c_w) | set(c_wo)
+    if c_w[k] - c_wo.get(k, 0) != 0
+}
+latchet_mods = {
+    k: v for k, v in sorted(m_w.items(), key=lambda kv: (-kv[1], kv[0])) if k.startswith("latchet")
+}
+payload = {
+    "target": target,
+    "without_bytes": int(sz_wo),
+    "with_bytes": int(sz_w),
+    "increment_bytes": int(delta),
+    "crate_delta": dict(sorted(crate_delta.items(), key=lambda kv: (-kv[1], kv[0]))),
+    "latchet_modules": latchet_mods,
+}
+pathlib.Path(out_path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+PY
+        fi
         python3 - "$out_json" "$mode" "$sz_wo" "$sz_w" "$delta" <<'PY'
 import json, pathlib, sys
 path, mode, wo, w, delta = sys.argv[1:6]
@@ -324,6 +431,33 @@ PY
     write_kv rust "$target" "$out_json"
 }
 
+select_elf_nm() {
+    local target="$1"
+    # Crate attribution relies on GNU nm reading Linux ELF symbol sizes and
+    # stripping the measured copy afterwards. Skip non-Linux targets (Windows
+    # PE strip_binary is a no-op; macOS ships BSD/LLVM nm without --print-size).
+    case "$target" in
+        *-unknown-linux-*) ;;
+        *) return 0 ;;
+    esac
+    local host_triple candidate=""
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    if [ "$target" = "$host_triple" ]; then
+        candidate="nm"
+    else
+        local arch="${target%%-*}"
+        if command -v "${arch}-linux-gnu-nm" >/dev/null 2>&1; then
+            candidate="${arch}-linux-gnu-nm"
+        elif command -v "${arch}-linux-musl-nm" >/dev/null 2>&1; then
+            candidate="${arch}-linux-musl-nm"
+        fi
+    fi
+    if [ -n "$candidate" ] && command -v "$candidate" >/dev/null 2>&1 && \
+       "$candidate" --help 2>&1 | grep -q -- '--print-size'; then
+        printf '%s' "$candidate"
+    fi
+}
+
 measure_rust() {
     if ! command -v cargo >/dev/null 2>&1; then
         skip_or_fail rust "cargo not found on PATH"
@@ -333,7 +467,14 @@ measure_rust() {
     if [ -z "$targets" ]; then
         targets="$(rustc -vV | sed -n 's/^host: //p')"
     fi
-    local target
+    local count=0 target
+    for target in $targets; do
+        count=$((count + 1))
+    done
+    if [ -n "$CRATE_ATTR_OUT" ] && [ "$count" -gt 1 ]; then
+        echo "measure-sdk-impact: --crate-attribution supports a single Rust target (got $count)" >&2
+        exit 2
+    fi
     for target in $targets; do
         measure_rust_target "$target"
     done

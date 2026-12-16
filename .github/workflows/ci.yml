@@ -257,3 +257,117 @@ jobs:
             Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
           }
+
+  sdk-size:
+    name: SDK size budget & attribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.25"
+          cache: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils patchelf
+          python3 -m venv "$RUNNER_TEMP/py"
+          "$RUNNER_TEMP/py/bin/pip" install --no-cache-dir "maturin>=1.8,<2"
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Measure current SDK sizes & crate attribution
+        run: |
+          scripts/measure-sdk-impact.sh \
+            --only rust,python,node,go \
+            --rust-profile both \
+            --crate-attribution "$RUNNER_TEMP/current-crates.json" \
+            --out "$RUNNER_TEMP/current-size.json"
+      - name: Measure baseline (main) Rust SDK for crate delta
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          BASE_REF=""
+          if [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_REF="$PR_BASE_SHA"
+          else
+            if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+              MB="$(git merge-base HEAD origin/main 2>/dev/null || true)"
+              if [ -n "$MB" ] && [ "$MB" != "$HEAD_SHA" ]; then
+                BASE_REF="$MB"
+              fi
+            fi
+            if [ -z "$BASE_REF" ] && [ -n "$BEFORE_SHA" ] && \
+               [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && \
+               git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              BASE_REF="$BEFORE_SHA"
+            elif [ -z "$BASE_REF" ] && git rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then
+              BASE_REF="$(git rev-parse HEAD~1)"
+            fi
+          fi
+          BASE_SIZE="$RUNNER_TEMP/baseline-size.json"
+          BASE_CRATES="$RUNNER_TEMP/baseline-crates.json"
+          if [ -n "$BASE_REF" ] && [ "$(git rev-parse "$BASE_REF")" != "$HEAD_SHA" ]; then
+            BASE_WT="$RUNNER_TEMP/base-worktree"
+            git worktree remove --force "$BASE_WT" 2>/dev/null || true
+            git worktree prune 2>/dev/null || true
+            git worktree add --detach "$BASE_WT" "$BASE_REF"
+            trap 'git worktree remove --force "$BASE_WT" 2>/dev/null || true; git worktree prune 2>/dev/null || true' EXIT
+            if [ -f "$BASE_WT/docs/resource-usage.json" ]; then
+              cp "$BASE_WT/docs/resource-usage.json" "$BASE_SIZE"
+            elif [ -f docs/resource-usage.json ]; then
+              cp docs/resource-usage.json "$BASE_SIZE"
+            fi
+            scripts/measure-sdk-impact.sh \
+              --repo "$BASE_WT" \
+              --only rust \
+              --rust-profile both \
+              --crate-attribution "$BASE_CRATES" \
+              --out "$RUNNER_TEMP/baseline-rust.json"
+            python3 - "$BASE_SIZE" "$RUNNER_TEMP/baseline-rust.json" <<'PY'
+          import json, pathlib, sys
+          base_path, rust_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          rust_data = json.loads(rust_path.read_text(encoding="utf-8"))
+          if base_path.is_file():
+              base_data = json.loads(base_path.read_text(encoding="utf-8"))
+              si = base_data.get("size_impact") if isinstance(base_data.get("size_impact"), dict) else base_data
+          else:
+              si = {}
+          si.setdefault("rust", {}).update(rust_data.get("rust") or {})
+          base_path.write_text(json.dumps(si, indent=2) + "\n", encoding="utf-8")
+          PY
+          elif [ -f docs/resource-usage.json ]; then
+            cp docs/resource-usage.json "$BASE_SIZE"
+          fi
+      - name: Check SDK size budgets & write report
+        run: |
+          ARGS=(
+            --budgets scripts/size-budgets.json
+            --size-json "$RUNNER_TEMP/current-size.json"
+            --crate-attribution "$RUNNER_TEMP/current-crates.json"
+            --report-md "$RUNNER_TEMP/sdk-size-report.md"
+          )
+          if [ -f "$RUNNER_TEMP/baseline-size.json" ]; then
+            ARGS+=(--baseline-size-json "$RUNNER_TEMP/baseline-size.json")
+          fi
+          if [ -f "$RUNNER_TEMP/baseline-crates.json" ]; then
+            ARGS+=(--baseline-crate-attribution "$RUNNER_TEMP/baseline-crates.json")
+          fi
+          set +e
+          python3 scripts/check-size-budgets.py "${ARGS[@]}"
+          RC=$?
+          set -e
+          if [ -f "$RUNNER_TEMP/sdk-size-report.md" ]; then
+            cat "$RUNNER_TEMP/sdk-size-report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$RC"

@@ -2,7 +2,9 @@
 """Check SDK size increments, release artifacts, and idle memory increments against budgets.
 
 Usage:
-  scripts/check-size-budgets.py [--budgets PATH] [--size-json PATH] [--release-dir PATH]
+  scripts/check-size-budgets.py [--budgets PATH] [--size-json PATH] [--baseline-size-json PATH]
+                                [--crate-attribution PATH] [--baseline-crate-attribution PATH]
+                                [--report-md PATH] [--release-dir PATH]
                                 [--installer-dir PATH] [--sdk-dir PATH] [--memory-json PATH]
                                 [--resource-json PATH] [--validate-budgets]
                                 [--strict] [--self-test]
@@ -547,6 +549,158 @@ def check_resource_json(res_data: dict, budgets: dict, strict: bool = False) -> 
     return problems
 
 
+def _unwrap_size_json(data: dict) -> dict:
+    if isinstance(data.get("size_impact"), dict):
+        return data["size_impact"]
+    return data
+
+
+def _extract_size_rows(size_data: dict, budgets: dict) -> list[tuple[str, str, int, int | None]]:
+    """Return `(label, field, value_bytes, budget_bytes)` rows for reporting."""
+    rows: list[tuple[str, str, int, int | None]] = []
+    sdk_budgets = budgets.get("sdk_size_increments", {})
+
+    def add(label: str, metrics: dict, field: str, cfg: dict | None, limit_key: str) -> None:
+        if field not in metrics:
+            return
+        limit = cfg.get(limit_key) if isinstance(cfg, dict) else None
+        rows.append((label, field, int(metrics[field]), limit if _positive_int(limit) else None))
+
+    for triple, metrics in sorted(size_data.get("rust", {}).items()):
+        cfg = sdk_budgets.get("rust", {}).get(triple)
+        add(f"rust[{triple}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        add(f"rust[{triple}]", metrics, "default_increment_bytes", cfg, "max_default_increment_bytes")
+
+    for plat, metrics in sorted(size_data.get("python", {}).items()):
+        cfg = _lookup_platform_budget(
+            sdk_budgets.get("python", {}), plat, _normalize_python_platform(plat)
+        )
+        add(f"python[{plat}]", metrics, "native_lib_bytes", cfg, "max_native_lib_bytes")
+        add(f"python[{plat}]", metrics, "wheel_bytes", cfg, "max_wheel_bytes")
+
+    for tag, metrics in sorted(size_data.get("node", {}).items()):
+        cfg = sdk_budgets.get("node", {}).get(tag)
+        add(f"node[{tag}]", metrics, "native_addon_bytes", cfg, "max_native_addon_bytes")
+        add(f"node[{tag}]", metrics, "package_tgz_bytes", cfg, "max_package_tgz_bytes")
+
+    for plat, metrics in sorted(size_data.get("go", {}).items()):
+        cfg = sdk_budgets.get("go", {}).get(plat)
+        add(f"go[{plat}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        add(f"go[{plat}]", metrics, "stripped_increment_bytes", cfg, "max_stripped_increment_bytes")
+        add(f"go[{plat}]", metrics, "archive_bytes", cfg, "max_archive_bytes")
+
+    android_cfg = sdk_budgets.get("android", {})
+    for abi, metrics in sorted(size_data.get("android", {}).items()):
+        cfg = android_cfg.get(abi)
+        add(f"android[{abi}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        add(f"android[{abi}]", metrics, "native_so_uncompressed_bytes", cfg, "max_native_so_bytes")
+        add(f"android[{abi}]", metrics, "aar_bytes", android_cfg, "max_aar_bytes")
+
+    for plat, metrics in sorted(size_data.get("swift", {}).items()):
+        cfg = sdk_budgets.get("swift", {}).get(plat)
+        add(f"swift[{plat}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        add(f"swift[{plat}]", metrics, "archive_bytes", cfg, "max_archive_bytes")
+
+    return rows
+
+
+def _lookup_baseline_metric(baseline: dict | None, label: str, field: str) -> int | None:
+    if not isinstance(baseline, dict):
+        return None
+    m = re.fullmatch(r"([a-z]+)\[(.+)\]", label)
+    if not m:
+        return None
+    sdk, key = m.group(1), m.group(2)
+    sec = baseline.get(sdk)
+    if not isinstance(sec, dict):
+        return None
+    entry = sec.get(key)
+    if entry is None and sdk == "python":
+        # Match across manylinux platform tag bumps on the same architecture.
+        want = set(_normalize_python_platform(key))
+        for bkey, bval in sec.items():
+            if want & set(_normalize_python_platform(bkey)):
+                entry = bval
+                break
+    if isinstance(entry, dict) and isinstance(entry.get(field), int):
+        return entry[field]
+    return None
+
+
+def _fmt_bytes(val: int) -> str:
+    return f"{val:,} B ({val / 1048576:.2f} MiB)"
+
+
+def _fmt_delta(delta: int, base: int) -> str:
+    pct = (delta / base * 100.0) if base else 0.0
+    return f"{delta:+,} B ({pct:+.2f}%)"
+
+
+def build_size_report_md(
+    size_data: dict,
+    budgets: dict,
+    baseline_size: dict | None = None,
+    crate_attr: dict | None = None,
+    baseline_crate_attr: dict | None = None,
+) -> str:
+    """Format a Markdown report of SDK size deltas vs baseline and per-crate attribution."""
+    lines = ["## SDK Size Report", ""]
+    rows = _extract_size_rows(size_data, budgets)
+    if rows:
+        lines.append("| SDK / Target | Metric | Baseline | Current | Delta vs Baseline | Budget | Status |")
+        lines.append("|---|---|---:|---:|---:|---:|---|")
+        for label, field, val, limit in rows:
+            base = _lookup_baseline_metric(baseline_size, label, field)
+            base_s = _fmt_bytes(base) if base is not None else "—"
+            delta_s = _fmt_delta(val - base, base) if base is not None else "—"
+            if limit is None:
+                budget_s = "missing"
+                status = "FAIL"
+            else:
+                headroom = (limit - val) / limit * 100.0
+                budget_s = _fmt_bytes(limit)
+                status = f"PASS ({headroom:+.2f}%)" if val <= limit else f"FAIL ({val - limit:+,} B)"
+            lines.append(
+                f"| `{label}` | `{field}` | {base_s} | {_fmt_bytes(val)} | {delta_s} | {budget_s} | {status} |"
+            )
+        lines.append("")
+
+    if isinstance(crate_attr, dict):
+        target = crate_attr.get("target", "unknown")
+        cur_crates = crate_attr.get("crate_delta") or {}
+        base_crates = (baseline_crate_attr or {}).get("crate_delta") if isinstance(baseline_crate_attr, dict) else None
+
+        if isinstance(base_crates, dict):
+            lines.append(f"### Rust SDK Crate Delta vs Baseline (`{target}`)")
+            lines.append("")
+            diffs = []
+            for crate in set(cur_crates) | set(base_crates):
+                c_val = int(cur_crates.get(crate, 0))
+                b_val = int(base_crates.get(crate, 0))
+                d = c_val - b_val
+                if d != 0:
+                    diffs.append((d, crate, b_val, c_val))
+            diffs.sort(key=lambda item: (-abs(item[0]), item[1]))
+            if diffs:
+                lines.append("| Crate | Baseline (B) | Current (B) | Delta (B) |")
+                lines.append("|---|---:|---:|---:|")
+                for d, crate, b_val, c_val in diffs[:20]:
+                    lines.append(f"| `{crate}` | {b_val:,} | {c_val:,} | {d:+,} |")
+            else:
+                lines.append("No per-crate symbol size changes relative to baseline.")
+            lines.append("")
+
+        lines.append(f"### Rust SDK Top Crates by Linked Symbol Size (`{target}`)")
+        lines.append("")
+        lines.append("| Crate | Linked Delta (B) |")
+        lines.append("|---|---:|")
+        for crate, sz in sorted(cur_crates.items(), key=lambda kv: (-kv[1], kv[0]))[:15]:
+            lines.append(f"| `{crate}` | {int(sz):+,} |")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
 def run_self_test() -> int:
     budgets = {
         "sdk_size_increments": {
@@ -726,8 +880,19 @@ def run_self_test() -> int:
         probs = check_installer_dir(inst_dir, budgets)
         assert probs and "size=1501" in probs[0], "over-budget installer archive must fail"
 
+    # Report generation with baseline diff and crate attribution.
+    base_size = {
+        "rust": {"x86_64-unknown-linux-gnu": {"increment_bytes": 1100}},
+        "python": {"manylinux_2_34_x86_64": {"native_lib_bytes": 550, "wheel_bytes": 750}},
+    }
+    base_attr = {"target": "x86_64-unknown-linux-gnu", "crate_delta": {"latchet_core": 900, "rustls": 200}}
+    cur_attr = {"target": "x86_64-unknown-linux-gnu", "crate_delta": {"latchet_core": 800, "rustls": 200}}
+    md = build_size_report_md(ok_size, budgets, base_size, cur_attr, base_attr)
+    assert "rust[x86_64-unknown-linux-gnu]" in md and "-100 B" in md, "report must include baseline delta"
+    assert "Crate Delta vs Baseline" in md and "`latchet_core`" in md, "report must include crate attribution delta"
+
     print(
-        "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, and missing-entry gates verified)"
+        "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, missing-entry, and attribution gates verified)"
     )
     return 0
 
@@ -736,6 +901,10 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--budgets", type=pathlib.Path, default=DEFAULT_BUDGETS)
     parser.add_argument("--size-json", type=pathlib.Path)
+    parser.add_argument("--baseline-size-json", type=pathlib.Path)
+    parser.add_argument("--crate-attribution", type=pathlib.Path)
+    parser.add_argument("--baseline-crate-attribution", type=pathlib.Path)
+    parser.add_argument("--report-md", type=pathlib.Path)
     parser.add_argument("--release-dir", type=pathlib.Path)
     parser.add_argument("--installer-dir", type=pathlib.Path)
     parser.add_argument("--binary", action="append", default=[], metavar="TRIPLE=PATH",
@@ -773,9 +942,30 @@ def main(argv: list[str]) -> int:
     if args.validate_budgets:
         problems.extend(validate_budgets_config(budgets))
     if args.size_json:
-        problems.extend(
-            check_size_json(json.loads(args.size_json.read_text(encoding="utf-8")), budgets, strict=args.strict)
-        )
+        size_data = _unwrap_size_json(json.loads(args.size_json.read_text(encoding="utf-8")))
+        problems.extend(check_size_json(size_data, budgets, strict=args.strict))
+        if args.baseline_size_json or args.crate_attribution or args.report_md:
+            base_size = (
+                _unwrap_size_json(json.loads(args.baseline_size_json.read_text(encoding="utf-8")))
+                if args.baseline_size_json and args.baseline_size_json.is_file()
+                else None
+            )
+            cur_attr = (
+                json.loads(args.crate_attribution.read_text(encoding="utf-8"))
+                if args.crate_attribution and args.crate_attribution.is_file()
+                else None
+            )
+            base_attr = (
+                json.loads(args.baseline_crate_attribution.read_text(encoding="utf-8"))
+                if args.baseline_crate_attribution and args.baseline_crate_attribution.is_file()
+                else None
+            )
+            report = build_size_report_md(size_data, budgets, base_size, cur_attr, base_attr)
+            print(report)
+            if args.report_md:
+                args.report_md.parent.mkdir(parents=True, exist_ok=True)
+                with args.report_md.open("a", encoding="utf-8") as handle:
+                    handle.write(report + "\n")
     if args.release_dir:
         problems.extend(check_release_dir(args.release_dir, budgets, strict=args.strict))
     if args.installer_dir:
