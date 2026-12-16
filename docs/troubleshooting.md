@@ -41,11 +41,12 @@ Run `latchet doctor` (with `sudo` for a system install) or
   intercepted.
 * **`relay`**: reached a relay over UDP or TCP/TLS fallback (`relay_unavailable`).
 * **`path`**: direct or relayed peer path.
-* **`connect:<peer>:<port>`**: dials the target service and reports the error code
+* **`connect:<peer>:<port>`**: dials the target service on another peer and reports the error code
   (`peer_unreachable`, `policy_denied`, `port_not_published`, or
   `service_unavailable`). If no policy rule covers both nodes, the peer is absent
   from the list of peers, so `connect:<peer>:<port>` reports `not_found` while **`policy`**
-  reports `policy_denied`.
+  warns that no peers are visible. Passing this node's own name reports `invalid_argument`:
+  run `--connect` from another node instead.
 
 ### Stuck on relay instead of a direct connection
 
@@ -223,7 +224,7 @@ Pass a path to override the default `latchet-doctor-report.json` (for example
   recent non-allowed error codes.
 * **Excludes:** private keys, join keys (`latchet1.` / `latchet1_`), API tokens
   (`lct_`), PEM blocks, URL passwords, and home directory usernames.
-* **Local only:** printed to stdout before writing, never sent over the network,
+* **Local only:** printed to stdout before writing, written with mode `0600` (owner-readable only), never sent over the network,
   and capped at 256 KiB.
 
 ## Protocol and request errors
@@ -1144,11 +1145,14 @@ relay or control check when paths stay missing.
 **When it appears.** Every run. It reports how many peers the policy relates this
 node to.
 
-**How to confirm.** Run `latchet doctor --json`; a `fail` means the policy gives
-this node no peer at all, so it can reach nothing.
+**How to confirm.** Run `latchet doctor --json`; a `warn` means no other nodes
+are visible to this node yet (either this is the first node in a new network, or
+no policy rule allows it to reach any peer). The first node in an empty network
+still reports `ok: true`.
 
-**What to do.** Ask an administrator to add an allow rule for this node. Access
-that no rule allows is denied by default.
+**What to do.** If this is the first node in the network, add a second one.
+Otherwise ask an administrator to add an allow rule for this node; access that
+no rule allows is denied by default.
 
 ### services
 
@@ -1159,18 +1163,26 @@ checks that each peer really publishes the ports it advertises.
 peer and port and carries the code from the dial.
 
 **What to do.** Follow the code: `port_not_published` means the peer stopped
-publishing the port. A port the policy does not allow this node to reach is not an
-error: the message counts it as denied by default, and `latchet doctor --connect
-<node>:<port>` still reports it as `policy_denied` when you ask for it.
+publishing the port, `service_unavailable` means the peer publishes the port but
+its local backend service is not reachable, and `peer_paused` means the peer is
+paused in silent power mode. A port the policy does not allow this node to reach
+is not an error: the message counts it as denied by default, and `latchet doctor
+--connect <node>:<port>` still reports it as `policy_denied` when you ask for it.
 
 ### connect
 
-**When it appears.** Once per `--connect <node>:<port>` you pass. The check name is
-`connect:<node>:<port>`, so a script can tell several probes apart.
+**When it appears.** Once per `--connect <node>:<port>` (or `udp:<node>:<port>` /
+`tcp:<node>:<port>`) you pass. The check name is `connect:<node>:<port>` (or
+`connect:<proto>:<node>:<port>` when a protocol is specified explicitly), so a
+script can tell several probes apart.
 
-**How to confirm.** Run `latchet doctor --json --connect db:5432`; the check
-performs a real dial through the network and reports the outcome and the elapsed
-time.
+**How to confirm.** Run `latchet doctor --json --connect db:5432` from a peer
+node; the check performs a real dial through the network and reports the outcome
+and the elapsed time. When no protocol is written, `doctor` probes UDP
+automatically if the peer publishes only UDP on that port, and TCP otherwise.
+Passing this node's own name fails with `invalid_argument` because `--connect`
+tests reaching another peer across the network (use `latchet services` on the
+local node instead).
 
 **What to do.** Follow the code the check carries. A successful check proves the
 whole path, the policy and the published port.
@@ -1336,12 +1348,24 @@ start it. It reports whether this host has IPv6 enabled.
 
 **How to confirm.** Run `latchet doctor --json`. A `warn` means IPv6 is disabled on
 the host, so other nodes cannot be reached by their IPv6 address through the TUN
-device. Names are not affected. If the daemon turned IPv6 off for a run because a
-route took the network's IPv6 addresses, `latchet status` shows a note for it.
+device; in that case Latchet omits IPv6 (`AAAA` and hosts) entries, so names
+resolve to IPv4 only and are not affected. If the daemon turned IPv6 off for a
+run because a route took the network's IPv6 addresses, `latchet status` shows a
+note for it.
+
+When IPv6 is enabled on the host, Latchet publishes both IPv4 and IPv6 addresses
+for node names. If a local firewall (`ip6tables` or `nftables`) drops outbound
+IPv6 packets on the TUN interface while IPv6 stays enabled, `tun-ipv6` still
+reports `ok` (firewall rules are not inspected); dual-stack clients such as
+`curl` fall back to IPv4 after a short delay, while single-family tools such as
+`ping <name>` prefer IPv6 and time out.
 
 **What to do.** Enable IPv6 (`net.ipv6.conf.all.disable_ipv6=0` and
 `net.ipv6.conf.default.disable_ipv6=0`) if you need to reach nodes by IPv6 address,
-or keep using their names.
+or keep using their names when IPv6 is disabled. If a local firewall blocks IPv6
+on the TUN interface, allow IPv6 on that interface, pass `-4` (for example
+`ping -4 <name>`), or disable IPv6 on the host/interface and restart Latchet so
+names resolve to IPv4 only.
 
 ### local-proxy
 

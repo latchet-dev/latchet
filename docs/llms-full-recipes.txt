@@ -325,8 +325,15 @@ Submit the draft as a proposal under **Access** in the panel or through the API,
 
 ## 6. Verify
 
+From another node that the policy allows to reach `api:8000` (for example `web`, not `api` itself and not reusing `api`'s SDK state directory):
+
 ```sh
-latchet doctor --json --connect api:8000     # a real dial through the network
+latchet doctor --json --connect api:8000     # a real dial from a calling peer
+```
+
+On the Go service repository:
+
+```sh
 go test ./...                               # the project's own tests
 ```
 

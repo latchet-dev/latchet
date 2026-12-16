@@ -1523,6 +1523,11 @@ With `--user`, the node starts when you log in: a systemd user service on
 Linux, a LaunchAgent on macOS. If Linux has no user systemd, the node runs in
 the background and does not start again after a reboot. A user service stops
 when your last session ends, because the installer does not turn on lingering.
+The installer puts `latchet` in `~/.local/bin` and does not edit your shell
+profile; if `~/.local/bin` is not already on `PATH`, run the command the
+installer prints (for example
+`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`) and open a new
+terminal, or call `~/.local/bin/latchet` directly.
 
 With `--local-proxy`, a node installed with `--user` also points the system's
 automatic proxy setting (PAC) at the proxy, so browsers open private DNS names

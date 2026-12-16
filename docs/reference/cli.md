@@ -11,7 +11,7 @@ accepts these global flags:
 | `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. |
 
 Errors, also with `--json`, are one object printed on standard output, with
-exit status 1:
+exit status 1 (including command-line argument and subcommand parse errors, which report `invalid_argument`):
 
 ```json
 {
@@ -312,7 +312,10 @@ latchet forward                    # list the forwards of this node
 ```
 
 `del` is also `rm` or `remove`, and the lists are also `latchet expose ls` (or
-`list`) and `latchet forward ls`.
+`list`) and `latchet forward ls`. To change the target of an existing published
+port or local forward, delete it first and add the new one (for example
+`latchet expose del 8000 && latchet expose add 8000 --target 127.0.0.1:9000`, or
+`latchet forward del 18000 && latchet forward add 18000 api:8080`).
 
 A node started with `--ephemeral` saves nothing: its ports and forwards last
 until the daemon stops. `latchet logout` deletes them with the rest of
@@ -542,8 +545,10 @@ cross-organization authorization signatures (see
 }
 ```
 
+`--connect <node>:<port>` tests reaching another peer across the network (not this node itself; run `latchet services` to verify a local port). It automatically probes UDP when the peer publishes only UDP on that port; pass `udp:<node>:<port>` or `tcp:<node>:<port>` to force a transport protocol.
+
 Pass `--report [<path>]` to write a redacted diagnostic JSON file (default
-`latchet-doctor-report.json`, capped at 256 KiB; never sent over the network).
+`latchet-doctor-report.json`, mode `0600` owner-only, capped at 256 KiB; never sent over the network).
 
 ## Uninstall
 

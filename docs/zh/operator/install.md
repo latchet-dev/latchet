@@ -1,4 +1,4 @@
-<!-- source-sha256: daff90f0be08b6595b41942029ff739956eacaec732b48e5d34681c662d366fc -->
+<!-- source-sha256: 0d059e1cdbde70a2aedf9fe6ccf7a6561c2b0efbda617d3625a3927fd1d29b9f -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -38,7 +38,7 @@ sudo latchet status
 | `--kind <computer|server>` | 覆盖自动判断的节点类型（`computer` 默认开启 TUN，`server` 默认基础接入）。 |
 | `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
 
-用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。
+用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。安装脚本把 `latchet` 放到 `~/.local/bin`，不会自动改你的 shell 配置文件；如果 `~/.local/bin` 还没在 `PATH` 里，照着安装脚本最后打印的命令执行一次（比如 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`）再重开终端，或者直接用 `~/.local/bin/latchet` 调用。
 
 `--local-proxy` 配合 `--user` 安装时，Latchet 还会把系统的自动代理（PAC）指向这个代理，浏览器就能直接打开私有域名。Linux GNOME 和 KDE 上只对当前用户生效，macOS 上对整台机器生效。已有系统代理时不会覆盖。系统安装、root 运行和 `--ephemeral` 节点不改系统代理，只打印 PAC 地址。`curl` 和 `git` 要用的话，运行 `eval "$(latchet local-proxy --env)"`。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
 
