@@ -66,12 +66,14 @@ while (($#)); do
   esac
 done
 
-# Every platform the SDK supports: Linux (musl binaries, manylinux wheels), macOS
-# and Windows for the SDKs.
+# Every platform the SDK supports: Linux (glibc manylinux and musl musllinux
+# wheels), macOS and Windows for the SDKs.
 supported=(
   x86_64-unknown-linux-gnu
   aarch64-unknown-linux-gnu
   riscv64gc-unknown-linux-gnu
+  x86_64-unknown-linux-musl
+  aarch64-unknown-linux-musl
   x86_64-apple-darwin
   aarch64-apple-darwin
   x86_64-pc-windows-msvc
@@ -175,6 +177,10 @@ build_for() {
   if [[ "$eff_target" == *-pc-windows-msvc ]]; then
     # Bundle the static C runtime so Windows wheels do not depend on VCRUNTIME140.
     extra_target_flags=" -C target-feature=+crt-static"
+  elif [[ "$eff_target" == *-linux-musl ]]; then
+    # musl links statically by default, which cannot produce a Python cdylib;
+    # maturin/patchelf bundles libgcc_s.so.1 so the wheel loads on bare Alpine.
+    extra_target_flags=" -C target-feature=-crt-static"
   fi
   local status=0
   (

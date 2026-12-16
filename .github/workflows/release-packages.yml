@@ -70,6 +70,12 @@ jobs:
           - os: ubuntu-latest
             target: riscv64gc-unknown-linux-gnu
             manylinux: manylinux_2_31
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            manylinux: musllinux_1_2
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            manylinux: musllinux_1_2
           - os: macos-15
             target: x86_64-apple-darwin
             manylinux: off
@@ -92,12 +98,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install maturin
+        if: "!endsWith(matrix.target, '-linux-musl')"
         run: pip install "maturin>=1.16,<2"
       # zig links against an older glibc than the runner's, so the wheel needs
       # the same glibc 2.31 as the CLI instead of the runner's newer one. The
       # riscv64 link needs zig 0.14, whose glibc headers include riscv64.
       - name: Install zig for the manylinux link
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !endsWith(matrix.target, '-linux-musl')
         run: |
           if [ "${{ matrix.target }}" = riscv64gc-unknown-linux-gnu ]; then
             pip install "ziglang==0.14.1"
@@ -112,11 +119,26 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: "1.89.0"
         run: |
-          extra=()
-          if [ "${{ matrix.manylinux }}" != "off" ]; then
-            extra+=(--compatibility "${{ matrix.manylinux }}")
+          set -euo pipefail
+          if [[ "${{ matrix.target }}" == *-linux-musl ]]; then
+            # Build musllinux wheels natively inside Alpine so the extension links
+            # against musl (not glibc) and loads on bare Alpine without libgcc.
+            docker run --rm -e RUSTUP_TOOLCHAIN=1.89.0 -v "$PWD:/work" -w /work/bindings/python \
+              rust:1.89-alpine@sha256:4b800f2e72e04be908e5f634c504c741bd943b763d1d8ad7b096cc340e1b5b46 \
+              sh -c 'set -euo pipefail; apk add --no-cache -q bash musl-dev gcc python3 py3-pip patchelf; python3 -m venv /tmp/build-venv; /tmp/build-venv/bin/pip install --no-cache-dir -q "maturin>=1.16,<2"; PATH="/tmp/build-venv/bin:$PATH" bash build.sh --target "$1" --out-dir dist/python --compatibility "$2"' \
+              -- "${{ matrix.target }}" "${{ matrix.manylinux }}"
+            sudo chown -R "$(id -u):$(id -g)" bindings/python
+            # Verify the wheel installs and imports on bare Alpine with no extra apk packages.
+            docker run --rm -v "$PWD/bindings/python/dist/python:/wheels:ro" \
+              python:3.12-alpine \
+              sh -c 'set -euo pipefail; pip install --no-cache-dir --no-deps /wheels/latchet-*.whl; python3 -c "import latchet; print(latchet.__version__, latchet.__commit__)"'
+          else
+            extra=()
+            if [ "${{ matrix.manylinux }}" != "off" ]; then
+              extra+=(--compatibility "${{ matrix.manylinux }}")
+            fi
+            bindings/python/build.sh --target "${{ matrix.target }}" --out-dir dist/python "${extra[@]}"
           fi
-          bindings/python/build.sh --target "${{ matrix.target }}" --out-dir dist/python "${extra[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: python-wheels-${{ matrix.target }}
@@ -605,13 +627,13 @@ jobs:
           pattern: python-*
           path: dist/python
           merge-multiple: true
-      # A release is all seven wheels and the source archive, or nothing: PyPI
+      # A release is all nine wheels and the source archive, or nothing: PyPI
       # files cannot be replaced once uploaded.
       - name: Check the complete set is present
         run: |
           set -euo pipefail
           ls -1 dist/python
-          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 manylinux_2_31_riscv64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
+          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 manylinux_2_31_riscv64 musllinux_1_2_x86_64 musllinux_1_2_aarch64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
             ls dist/python | grep -Eq -- "-cp39-abi3-${tag}\.whl$" || { echo "missing wheel: $tag"; exit 1; }
           done
           ls dist/python | grep -Eq '^latchet-[0-9][^/]*\.tar\.gz$' || { echo "missing source archive"; exit 1; }
@@ -656,13 +678,13 @@ jobs:
           pattern: python-*
           path: dist/python
           merge-multiple: true
-      # A release is all seven wheels and the source archive, or nothing: PyPI
+      # A release is all nine wheels and the source archive, or nothing: PyPI
       # files cannot be replaced once uploaded.
       - name: Check the complete set is present
         run: |
           set -euo pipefail
           ls -1 dist/python
-          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 manylinux_2_31_riscv64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
+          for tag in manylinux_2_31_x86_64 manylinux_2_31_aarch64 manylinux_2_31_riscv64 musllinux_1_2_x86_64 musllinux_1_2_aarch64 'macosx_.*_x86_64' 'macosx_.*_arm64' win_amd64 win_arm64; do
             ls dist/python | grep -Eq -- "-cp39-abi3-${tag}\.whl$" || { echo "missing wheel: $tag"; exit 1; }
           done
           ls dist/python | grep -Eq '^latchet-[0-9][^/]*\.tar\.gz$' || { echo "missing source archive"; exit 1; }
