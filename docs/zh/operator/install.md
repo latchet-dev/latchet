@@ -1,4 +1,4 @@
-<!-- source-sha256: 97f654c0284d7f6f2d570483d7dcf81ce1ae874762d00b9df316ca6b8899f3dd -->
+<!-- source-sha256: 44471da22b8b9d6dd6eafe3308dec557ffdb22ea790f9bc2709bb626979da79c -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -126,8 +126,8 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 按谁要访问谁来选对应写法：
 
 - **把容器里的服务提供给其他节点**：在同一个 Docker 网络里旁挂一个 Latchet 容器（或用 `network_mode: service:latchet` 做 sidecar），用 `LATCHET_EXPOSE` 声明要发布的端口；不需要 TUN 或额外权限（保持 `cap_drop: [ALL]`）。
-- **让某个容器访问其他节点**：把应用容器通过 `network_mode: service:latchet` 挂到 Latchet sidecar 上，访问固定端口用 `LATCHET_FORWARD` 转到 `127.0.0.1`，需要通过共享 TUN 网卡访问其他节点就给 sidecar 开 `--tun`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN` 并按文档配置 TUN DNS）。
-- **用 Docker 让整台宿主机访问私网**：给 Latchet 容器配 `network_mode: host` 并开启 `--tun`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN`），在宿主机网络命名空间里建 TUN 网卡和路由；宿主机的私有域名解析还需按文档配合宿主挂载或 DNS 配置（或直接在宿主机安装 `--tun` 版 CLI）。
+- **让某个容器访问其他节点**：把应用容器通过 `network_mode: service:latchet` 挂到 Latchet sidecar 上，访问固定端口用 `LATCHET_FORWARD` 转到 `127.0.0.1`，需要通过共享 TUN 网卡访问其他节点就给 sidecar 开 `--tun`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN`；应用容器要解析私有域名还需把 DNS 指向 Latchet 的 TUN DNS 应答器或改用 `--local-proxy`，见 [TUN DNS 集成](node-networking.md#tun-dns-integration)）。
+- **用 Docker 让整台宿主机访问私网**：给 Latchet 容器配 `network_mode: host` 并开启 `--tun`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN`），在宿主机网络命名空间里建 TUN 网卡、路由和 DNS 应答器；容器不会自动改写宿主机 DNS 或 `/etc/hosts`（可用 `--dns-listen` 让宿主机指向该应答器，见 [TUN DNS 集成](node-networking.md#tun-dns-integration)，或直接在宿主机安装 `--tun` 版 CLI）。
 - **两者都要**：在同一个 Latchet 容器里同时配置 `LATCHET_EXPOSE` 和 `LATCHET_FORWARD`（或 `--tun`）。
 
 用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.2.0`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
