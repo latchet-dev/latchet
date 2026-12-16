@@ -2064,16 +2064,15 @@ async fn access_request_update_waits_for_watch_netmap_and_list_is_rate_limited()
         expires_at: 2000,
         decided_at: Some(1050),
     };
-    server
+    let tx = server
         .handler
         .access_update_senders
         .lock()
         .unwrap()
         .get(&node_key)
         .expect("subscriber registered")
-        .send(update.clone())
-        .await
-        .unwrap();
+        .clone();
+    tx.send(update.clone()).await.unwrap();
 
     // Ping must answer without receiving an unsolicited access_request_update first.
     client.send(2, Method::Ping, ping_params()).await;

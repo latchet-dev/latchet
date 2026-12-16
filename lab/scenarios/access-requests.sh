@@ -114,7 +114,7 @@ fi
 
 # Apply a narrow baseline rule allowing only tcp:9999 so node B is visible to
 # node A, while tcp:8000 is explicitly denied by policy.
-lab_compose exec -T control sh -c "cat > /tmp/base-policy.json <<'EOF'
+lab_compose exec -T node_wan sh -c "cat > /tmp/base-policy.json <<'EOF'
 {
   \"rules\": [
     {\"src\": [\"node:a\"], \"dst\": [\"node:b\"], \"ports\": [\"tcp:9999\"]}
@@ -123,9 +123,9 @@ lab_compose exec -T control sh -c "cat > /tmp/base-policy.json <<'EOF'
   \"endpoints\": []
 }
 EOF"
-base_prop="$(lab_compose exec -T control "$SERVER" --data "$DATA" admin policy propose /tmp/base-policy.json --json 2>&1)"
+base_prop="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin policy propose /tmp/base-policy.json 2>&1)"
 base_pid="$(json_field "$base_prop" "['id']")"
-lab_compose exec -T control "$SERVER" --data "$DATA" admin policy apply "$base_pid" --yes-i-reviewed "$base_pid" --json >/dev/null 2>&1
+lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin policy apply "$base_pid" --yes-i-reviewed "$base_pid" >/dev/null 2>&1
 
 # Wait until node A sees node B in its peers list.
 deadline=$((SECONDS + 20))
@@ -182,14 +182,14 @@ else
 fi
 
 # 6. Admin lists and approves the request -> generates Pending proposal (still no grant!).
-admin_list="$(lab_compose exec -T control "$SERVER" --data "$DATA" admin requests list --json 2>&1)"
+admin_list="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin requests list 2>&1)"
 if printf '%s' "$admin_list" | grep -q "\"id\": \"$req1_id\""; then
     pass_step "admin-list"
 else
     fail_step "admin-list" "missing $req1_id"
 fi
 
-approve_out="$(lab_compose exec -T control "$SERVER" --data "$DATA" admin requests approve "$req1_id" --json 2>&1)"
+approve_out="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin requests approve "$req1_id" 2>&1)"
 prop_id="$(json_field "$approve_out" "['proposal']['id']")"
 prop_status="$(json_field "$approve_out" "['proposal']['status']")"
 if [ -n "$prop_id" ] && [ "$prop_status" = "pending" ]; then
@@ -207,7 +207,7 @@ else
 fi
 
 # 7. Admin applies the generated proposal via existing flow -> node A reaches b:8000.
-lab_compose exec -T control "$SERVER" --data "$DATA" admin policy apply "$prop_id" --yes-i-reviewed "$prop_id" --json >/dev/null 2>&1
+lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin policy apply "$prop_id" --yes-i-reviewed "$prop_id" >/dev/null 2>&1
 lab_compose exec -T node_a "$LATCHET" forward add 18000 b:8000 --json --state-dir /tmp/state-a >/dev/null 2>&1
 
 reachable=false
@@ -228,7 +228,7 @@ fi
 # 8. Submit a second request, deny it with a note, verify node receives live push and status query.
 req2="$(lab_compose exec -T node_a "$LATCHET" request b:8001 --reason "Need admin port" --json --state-dir /tmp/state-a 2>&1)"
 req2_id="$(json_field "$req2" "['id']")"
-deny_out="$(lab_compose exec -T control "$SERVER" --data "$DATA" admin requests deny "$req2_id" --note "Use port 8000 instead" --json 2>&1)"
+deny_out="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin requests deny "$req2_id" --note "Use port 8000 instead" 2>&1)"
 if [ "$(json_field "$deny_out" "['status']")" = "denied" ]; then
     pass_step "admin-deny"
 else
@@ -270,7 +270,7 @@ else
 fi
 
 # 9. Verify audit log on server contains requested, approved, and denied records.
-audit_ok="$(lab_compose exec -T control python3 -c "
+audit_ok="$(lab_compose exec -T node_wan python3 -c "
 import json
 actions = set()
 for line in open('$DATA/access-requests-audit.jsonl'):

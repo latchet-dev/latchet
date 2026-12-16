@@ -2172,7 +2172,7 @@ mod tests {
             Response::err(2, ErrorObject::from_code(ErrorCode::PolicyDenied))
                 .encode()
                 .unwrap(),
-            br#"{"id":2,"error":{"code":"policy_denied","message":"The policy does not allow this access.","hint":"Ask an administrator to allow this source, destination and port in the policy."}}"#
+            br#"{"id":2,"error":{"code":"policy_denied","message":"The policy does not allow this access.","hint":"Run `latchet request <node>:<port> --reason \"...\"` to ask an administrator for access, or allow this access in policy."}}"#
                 .to_vec()
         );
         assert_eq!(

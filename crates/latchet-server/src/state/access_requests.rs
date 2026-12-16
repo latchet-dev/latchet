@@ -402,8 +402,8 @@ impl Server {
 
     /// Handles a node's `request_access` control method.
     ///
-    /// Never modifies policy, never grants access, and never reveals whether
-    /// `params.target` matches an existing peer or custom name.
+    /// Submitting a request leaves active policy untouched and does not reveal
+    /// whether `params.target` matches an existing peer or custom name.
     pub fn request_access(
         &self,
         key: [u8; 32],
