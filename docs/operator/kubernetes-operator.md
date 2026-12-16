@@ -165,7 +165,7 @@ Allowed pods reach the remote private node through ordinary Kubernetes DNS
 | `latchet.dev/proxy-protocol` | Expose, LoadBalancer | Set `"true"` to prepend PROXY protocol v2 headers on TCP targets |
 | `latchet.dev/allow-from` | Egress (`target`) | Comma-separated `key=value` pod labels allowed by the egress `NetworkPolicy` |
 | `latchet.dev/tags` | Hosted cloud mode | Comma-separated tags requested within the operator token's allowed scope (ignored in static join-secret mode) |
-| `latchet.dev/replicas` | All modes | Must be `"1"`; higher values are refused until [Multi-replica services (draft)](../spec/multi-replica-services.md) is implemented |
+| `latchet.dev/replicas` | All modes | Must be `"1"`; higher values are refused until [Multi-replica services](../spec/multi-replica-services.md) is implemented |
 
 ## Security model
 

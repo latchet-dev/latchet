@@ -1,4 +1,4 @@
-<!-- source-sha256: 768d1624b82e512d078c965b5a1f034c5caa34b7aaaf833e635540130d8c3dc3 -->
+<!-- source-sha256: 592523cfc31248e78f0894a133c2bc82f686173042d03b3cec649d6ae9680b90 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个受管 `Service` 对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -132,7 +132,7 @@ spec:
 | `latchet.dev/proxy-protocol` | Expose、LoadBalancer | 设为 `"true"` 时给 TCP 目标流量加上 PROXY protocol v2 头 |
 | `latchet.dev/allow-from` | 出向（`target`） | 逗号分隔的 `key=value` Pod 标签，用于收窄出向 `NetworkPolicy` 来源 |
 | `latchet.dev/tags` | 托管云模式 | 在 operator 令牌允许范围内申请的标签，静态加入密钥模式下忽略 |
-| `latchet.dev/replicas` | 所有模式 | 目前必须为 `"1"`，大于 1 会被拒绝，待 [Multi-replica services (draft)](../spec/multi-replica-services.md) 定稿后实现 |
+| `latchet.dev/replicas` | 所有模式 | 目前必须为 `"1"`，大于 1 会被拒绝，待 [Multi-replica services](../spec/multi-replica-services.md) 实现后支持 |
 
 ## 安全边界
 
