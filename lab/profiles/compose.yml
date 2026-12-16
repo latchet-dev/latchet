@@ -83,6 +83,10 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: latchet-lab-password
       POSTGRES_DB: latchet
+    # Cover the image's VOLUME /var/lib/postgresql/data with tmpfs so stopping
+    # the fixture without -v leaves no anonymous volumes behind.
+    tmpfs:
+      - /var/lib/postgresql/data
     volumes:
       - ../../target:/latchet-target:ro
       - ../../target/${LAB_WORK_SUBDIR:-lab-work}/profiles/lab-secrets:/lab-secrets:ro
@@ -158,6 +162,10 @@ services:
       GITEA__server__ROOT_URL: http://${LAB_NET_PROFILES:-172.43.0}.48:3000/
       GITEA__security__INSTALL_LOCK: "true"
       GITEA__database__DB_TYPE: sqlite3
+    # gitea/gitea declares VOLUME /data; keep it in tmpfs so compose down
+    # leaves no anonymous volume behind.
+    tmpfs:
+      - /data
     networks:
       profiles:
         ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.48
@@ -174,6 +182,12 @@ services:
     environment:
       MINIO_ROOT_USER: latchet-lab
       MINIO_ROOT_PASSWORD: latchet-lab-minio-secret
+    # The Bitnami MinIO image runs as UID 1001 and declares VOLUMEs at
+    # /bitnami/minio/data and /certs; match its UID on tmpfs so it can write
+    # without creating anonymous volumes.
+    tmpfs:
+      - /bitnami/minio/data:uid=1001,gid=0,mode=0775
+      - /certs:uid=1001,gid=0,mode=0775
     networks:
       profiles:
         ipv4_address: ${LAB_NET_PROFILES:-172.43.0}.49

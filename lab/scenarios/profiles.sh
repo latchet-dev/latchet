@@ -173,6 +173,8 @@ cleanup() {
     pcompose down --remove-orphans >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # --- fixture ---------------------------------------------------------------
 

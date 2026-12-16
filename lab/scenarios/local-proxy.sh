@@ -454,12 +454,12 @@ dns:
 EOF
 chmod -R a+rX "$work"
 node_a_id="$(lab_compose ps -q node_a)"
-if docker run --rm --network "container:$node_a_id" -v "$work/mihomo:/cfg:ro" --entrypoint /mihomo "$MIHOMO_IMAGE" -t -d /tmp/mihomo -f /cfg/config.yaml >"$work/mihomo.test" 2>&1; then
+if docker run --rm --network "container:$node_a_id" --tmpfs /root/.config/mihomo -v "$work/mihomo:/cfg:ro" --entrypoint /mihomo "$MIHOMO_IMAGE" -t -d /tmp/mihomo -f /cfg/config.yaml >"$work/mihomo.test" 2>&1; then
     pass_step "mihomo.config-test"
 else
     fail_step "mihomo.config-test" "$(tail -3 "$work/mihomo.test" | tr '\n' ' ' | head -c 200)"
 fi
-docker run -d --name "$MIHOMO_NAME" --network "container:$node_a_id" -v "$work/mihomo:/cfg:ro" --entrypoint /mihomo "$MIHOMO_IMAGE" -d /tmp/mihomo -f /cfg/config.yaml >/dev/null 2>&1
+docker run --rm -d --name "$MIHOMO_NAME" --network "container:$node_a_id" --tmpfs /root/.config/mihomo -v "$work/mihomo:/cfg:ro" --entrypoint /mihomo "$MIHOMO_IMAGE" -d /tmp/mihomo -f /cfg/config.yaml >/dev/null 2>&1
 through_mihomo() { via --proxy "http://127.0.0.1:7890" "$@"; }
 if until_ok 40 through_mihomo "https://$NAME:8443/"; then
     body="$(through_mihomo -w '\nverify=%{ssl_verify_result}\n' "https://$NAME:8443/" 2>&1 | tr -d '\r')"
@@ -513,7 +513,7 @@ if docker run --rm -v "$work/singbox:/cfg:ro" "$SINGBOX_IMAGE" check -c /cfg/con
 else
     fail_step "sing-box.config-check" "$(tail -3 "$work/singbox.check" | tr '\n' ' ' | head -c 200)"
 fi
-docker run -d --name "$SINGBOX_NAME" --network "container:$node_a_id" -v "$work/singbox:/cfg:ro" "$SINGBOX_IMAGE" run -c /cfg/config.json -D /tmp/singbox >/dev/null 2>&1
+docker run --rm -d --name "$SINGBOX_NAME" --network "container:$node_a_id" -v "$work/singbox:/cfg:ro" "$SINGBOX_IMAGE" run -c /cfg/config.json -D /tmp/singbox >/dev/null 2>&1
 through_singbox() { via --proxy "socks5h://127.0.0.1:7891" "$@"; }
 if until_ok 40 through_singbox "https://$NAME:8443/"; then
     body="$(through_singbox -w '\nverify=%{ssl_verify_result}\n' "https://$NAME:8443/" 2>&1 | tr -d '\r')"
