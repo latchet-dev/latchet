@@ -25,3 +25,4 @@ pub mod system_proxy;
 pub mod tool;
 pub mod tun;
 pub mod tun_bridge;
+pub mod uninstall;

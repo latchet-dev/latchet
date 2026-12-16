@@ -21,7 +21,7 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 7
 - [Go SDK quick reference](reference/api-go.md): Go SDK: join, listen and serve net/http, dial, forward, proxy, routes and delegation.
 - [Kotlin SDK quick reference](reference/api-kotlin.md): Kotlin SDK for Android and the JVM: coroutine calls, socket streams, UDP, forward, proxy, OkHttp and mobile limits.
 - [Swift SDK quick reference](reference/api-swift.md): Swift SDK for iOS and macOS: async calls, DispatchIO streams, UDP, forward, proxy, URLSession and mobile limits.
-- [Command line reference](reference/cli.md): The latchet command line: login, daemon, settings, status, expose, forward, routes, proxy, local-proxy, doctor, events, JSON output.
+- [Command line reference](reference/cli.md): The latchet command line: login, daemon, settings, status, expose, forward, routes, proxy, local-proxy, doctor, events, uninstall, JSON output.
 - [Add Latchet to a project](reference/workflow.md): Add Latchet to a project: probe, choose the integration, edit, draft a policy, verify, report.
 - [Guardrails](reference/guardrails.md): The hard safety limits for an agent working on a Latchet project.
 - [Recipe: a FastAPI or ASGI service on the network](reference/recipe-fastapi.md): FastAPI and ASGI services on the network.

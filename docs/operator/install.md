@@ -246,106 +246,67 @@ checks, see [Verify a release](../verify.md).
 
 ## Uninstall
 
-Stops the node, removes its service, and deletes the binary and local state.
-
-### Linux
-
-System install (omit `sudo` if already root):
+Run `latchet uninstall`:
 
 ```sh
-sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
-if command -v systemctl >/dev/null 2>&1; then
-    sudo systemctl disable --now latchet.service 2>/dev/null || true
-fi
-sudo rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d
-sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
-if command -v systemctl >/dev/null 2>&1; then
-    sudo systemctl daemon-reload 2>/dev/null || true
-fi
+# System install on Linux or macOS (omit sudo if already root)
+sudo latchet uninstall
+
+# Per-user install (--user)
+latchet uninstall
 ```
 
-User install (`--user`):
+On Windows, run `latchet uninstall` in an elevated PowerShell for a system
+install, or in a normal PowerShell for a `-User` install.
+
+`latchet uninstall` automatically detects whether Latchet was installed
+system-wide or for the current user (pass `--user` or `--system` to choose
+explicitly). It stops and removes the background service (systemd unit,
+launchd daemon or LaunchAgent, or Windows scheduled task), disconnects the node,
+restores any system proxy setting Latchet changed, cleans up TUN DNS and routing
+leftovers, and removes the `latchet` binary. When system uninstall needs root or
+administrator privileges, the command says so instead of escalating privileges
+itself.
+
+Your state directory (node identity and settings) is kept by default, and the
+command prints where it stays. Pass `--purge` to log out of the network and
+delete the state directory and installer configuration (such as `/etc/latchet`)
+as well:
 
 ```sh
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user disable --now latchet.service 2>/dev/null || true
-fi
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
-"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
-rm -rf "$HOME/.config/systemd/user/latchet.service"
-rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
+sudo latchet uninstall --purge
 ```
 
-### macOS
-
-System install:
+In scripts or CI, pass `--yes` (and `--json` for structured output) to skip the
+confirmation prompt:
 
 ```sh
-sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true
-sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
-sudo rm -rf /Library/LaunchDaemons/com.latchet.daemon.plist
-sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
-```
-
-User install (`--user`):
-
-```sh
-launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
-"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
-rm -rf "$HOME/Library/LaunchAgents/com.latchet.agent.plist"
-rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
-```
-
-### Windows
-
-System install (in an elevated PowerShell):
-
-```powershell
-$exe = "$env:ProgramFiles\Latchet\latchet.exe"
-if (Test-Path $exe) {
-    & $exe logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
-}
-Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
-Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue
-Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-# TUN mode leaves a DNS rule and a block in the hosts file if the daemon was
-# killed; remove them if they are still there.
-Get-DnsClientNrptRule | Where-Object Comment -like 'latchet*: managed rule*' | Remove-DnsClientNrptRule -Force
-$hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
-$skip = $false
-$lines = @(Get-Content -LiteralPath $hosts | ForEach-Object {
-    if ($_.Trim() -like '# latchet*: managed host names below, do not edit') { $skip = $true }
-    if (-not $skip) { $_ }
-    if ($_.Trim() -like '# latchet*: end of managed host names') { $skip = $false }
-})
-[IO.File]::WriteAllLines($hosts, [string[]]$lines)
-Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
-```
-
-User install (`-User`):
-
-```powershell
-$exe = "$env:LOCALAPPDATA\Latchet\latchet.exe"
-if (Test-Path $exe) {
-    & $exe logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
-}
-Get-Process -Name latchet -ErrorAction SilentlyContinue |
-    Where-Object Path -EQ $exe |
-    Stop-Process -Force -ErrorAction SilentlyContinue
-if (Test-Path $exe) {
-    & $exe local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
-}
-Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
+latchet uninstall --purge --yes --json
 ```
 
 ### What is deleted and what is kept
 
-* **Deleted:** the `latchet` binary, systemd unit / launchd plist / LaunchAgent /
-  Windows scheduled task, the DNS rule and the hosts file block that Windows TUN mode
-  leaves behind, local state directory (`node.key`, `state.json`, daemon
-  socket, logs), and `/etc/latchet`.
-* **Kept:** application code and data, other services, and the node's entry on
-  the server (remove it on the **Nodes** tab of the panel at
-  <https://app.latchet.dev>, or on a self-hosted server with
+* **Deleted by default:** the `latchet` binary and its background service
+  (systemd unit and drop-ins, launchd plist, or Windows scheduled task and
+  launcher). Modified system proxy settings are restored, and TUN DNS/routing
+  leftovers are cleaned up. Symlinks and files not installed by Latchet are left
+  untouched.
+* **Kept by default (deleted only with `--purge`):** the state directory
+  (`/var/lib/latchet`, `~/.latchet`, `%ProgramFiles%\Latchet\state`, or
+  `%LOCALAPPDATA%\Latchet\state`) and `/etc/latchet`.
+* **Always kept:** application code and data, other services, any non-Latchet
+  files, and the node's entry on the server (remove it on the **Nodes** tab of
+  the panel at <https://app.latchet.dev>, or on a self-hosted server with
   `latchet-server admin node remove <node-name>`).
+
+### Manual uninstall (fallback)
+
+If the `latchet` binary is missing or damaged and cannot run `latchet uninstall`,
+remove the installed files by hand:
+
+* **Linux (system):** `sudo systemctl disable --now latchet.service 2>/dev/null || true`, then remove `/etc/systemd/system/latchet.service`, `/etc/systemd/system/latchet.service.d`, `/usr/local/bin/latchet`, and (if purging) `/var/lib/latchet` and `/etc/latchet`, followed by `sudo systemctl daemon-reload`.
+* **Linux (`--user`):** `systemctl --user disable --now latchet.service 2>/dev/null || true`, then remove `~/.config/systemd/user/latchet.service`, `~/.local/bin/latchet`, and (if purging) `~/.latchet`.
+* **macOS (system):** `sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true`, then remove `/Library/LaunchDaemons/com.latchet.daemon.plist`, `/usr/local/bin/latchet`, and (if purging) `/var/lib/latchet`, `/etc/latchet`, and `/var/log/latchet.log`.
+* **macOS (`--user`):** `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`, then remove `~/Library/LaunchAgents/com.latchet.agent.plist`, `~/.local/bin/latchet`, and (if purging) `~/.latchet`.
+* **Windows (system, elevated PowerShell):** `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`, stop any running `latchet` process, remove any NRPT rules matching `latchet*: managed rule*` and the `# latchet*: managed host names` block from `%SystemRoot%\System32\drivers\etc\hosts`, and remove `%ProgramFiles%\Latchet` (keep its `state` subfolder if you want to preserve node identity).
+* **Windows (`-User`):** stop any running `%LOCALAPPDATA%\Latchet\latchet.exe` process, restore your browser proxy settings if they still point to `http://127.0.0.1:7378/latchet/proxy.pac`, and remove `%LOCALAPPDATA%\Latchet` (keep its `state` subfolder if you want to preserve node identity).

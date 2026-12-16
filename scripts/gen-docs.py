@@ -85,7 +85,7 @@ REFERENCES = [
     ("api-go.md", "Go SDK: join, listen and serve net/http, dial, forward, proxy, routes and delegation."),
     ("api-kotlin.md", "Kotlin SDK for Android and the JVM: coroutine calls, socket streams, UDP, forward, proxy, OkHttp and mobile limits."),
     ("api-swift.md", "Swift SDK for iOS and macOS: async calls, DispatchIO streams, UDP, forward, proxy, URLSession and mobile limits."),
-    ("cli.md", "The latchet command line: login, daemon, settings, status, expose, forward, routes, proxy, local-proxy, doctor, events, JSON output."),
+    ("cli.md", "The latchet command line: login, daemon, settings, status, expose, forward, routes, proxy, local-proxy, doctor, events, uninstall, JSON output."),
     ("workflow.md", "Add Latchet to a project: probe, choose the integration, edit, draft a policy, verify, report."),
     ("guardrails.md", "The hard safety limits for an agent working on a Latchet project."),
     ("recipe-fastapi.md", "FastAPI and ASGI services on the network."),

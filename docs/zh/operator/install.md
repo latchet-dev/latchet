@@ -1,4 +1,4 @@
-<!-- source-sha256: 5a5114bec5c349dd066f92340530dba9bc73d844c7bb8668547bf5662b16ef80 -->
+<!-- source-sha256: 870104aba1cd59347d6765ba8d4fcc00b759d3e0051c2cc5dba61c168950cc7f -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -176,100 +176,45 @@ docker run -d --name latchet-tun --restart unless-stopped -e LATCHET_JOIN \
 
 ## 卸载
 
-停止节点，移除自启服务，删除二进制和本地状态目录。
-
-### Linux
-
-系统安装（已经是 root 就省掉 `sudo`）：
+运行 `latchet uninstall`：
 
 ```sh
-sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
-if command -v systemctl >/dev/null 2>&1; then
-    sudo systemctl disable --now latchet.service 2>/dev/null || true
-fi
-sudo rm -rf /etc/systemd/system/latchet.service /etc/systemd/system/latchet.service.d
-sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
-if command -v systemctl >/dev/null 2>&1; then
-    sudo systemctl daemon-reload 2>/dev/null || true
-fi
+# Linux 或 macOS 上的系统安装（已经是 root 就省掉 sudo）
+sudo latchet uninstall
+
+# 用户安装（--user）
+latchet uninstall
 ```
 
-用户安装（`--user`）：
+Windows 上，系统安装在管理员 PowerShell 里运行 `latchet uninstall`，`-User` 安装在普通 PowerShell 里运行。
+
+`latchet uninstall` 会自动识别本机是系统安装还是用户安装（也可以用 `--user` 或 `--system` 显式指定）。它会停掉并移除后台自启服务（systemd unit、launchd daemon / LaunchAgent 或 Windows 计划任务）、断开节点、恢复被 Latchet 改过的系统代理、清理 TUN 留下的 DNS 和路由改动，再删除 `latchet` 程序本身。需要 root 或管理员权限而当前没有时，命令会直接说明怎么用 `sudo` 或提权 PowerShell 重跑，不会自行提权。
+
+状态目录（节点身份和设置）默认保留，命令会用一句话告诉你保留在哪里。加上 `--purge` 才会退出网络（logout）并一并删除状态目录和安装配置（例如 `/etc/latchet`）：
 
 ```sh
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user disable --now latchet.service 2>/dev/null || true
-fi
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
-"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
-rm -rf "$HOME/.config/systemd/user/latchet.service"
-rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
+sudo latchet uninstall --purge
 ```
 
-### macOS
-
-系统安装：
+脚本或 CI 里可以加上 `--yes` 跳过确认提示（`--json` 输出结构化结果）：
 
 ```sh
-sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true
-sudo latchet logout --state-dir /var/lib/latchet 2>/dev/null || true
-sudo rm -rf /Library/LaunchDaemons/com.latchet.daemon.plist
-sudo rm -rf /usr/local/bin/latchet /var/lib/latchet /etc/latchet
-```
-
-用户安装（`--user`）：
-
-```sh
-launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true
-"$HOME/.local/bin/latchet" logout --state-dir "$HOME/.latchet" 2>/dev/null || true
-"$HOME/.local/bin/latchet" local-proxy --restore-system-proxy --state-dir "$HOME/.latchet" 2>/dev/null || true
-rm -rf "$HOME/Library/LaunchAgents/com.latchet.agent.plist"
-rm -rf "$HOME/.local/bin/latchet" "$HOME/.latchet"
-```
-
-### Windows
-
-系统安装（在提权的 PowerShell 里）：
-
-```powershell
-$exe = "$env:ProgramFiles\Latchet\latchet.exe"
-if (Test-Path $exe) {
-    & $exe logout --state-dir "$env:ProgramFiles\Latchet\state" 2>$null
-}
-Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue
-Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue
-Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-# 守护进程被强杀时，TUN 模式会留下一条 DNS 规则和 hosts 文件里的一段内容；
-# 还在的话在这里清掉。
-Get-DnsClientNrptRule | Where-Object Comment -like 'latchet*: managed rule*' | Remove-DnsClientNrptRule -Force
-$hosts = "$env:SystemRoot\System32\drivers\etc\hosts"
-$skip = $false
-$lines = @(Get-Content -LiteralPath $hosts | ForEach-Object {
-    if ($_.Trim() -like '# latchet*: managed host names below, do not edit') { $skip = $true }
-    if (-not $skip) { $_ }
-    if ($_.Trim() -like '# latchet*: end of managed host names') { $skip = $false }
-})
-[IO.File]::WriteAllLines($hosts, [string[]]$lines)
-Remove-Item -LiteralPath "$env:ProgramFiles\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
-```
-
-用户安装（`-User`）：
-
-```powershell
-$exe = "$env:LOCALAPPDATA\Latchet\latchet.exe"
-if (Test-Path $exe) {
-    & $exe logout --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
-}
-Get-Process -Name latchet -ErrorAction SilentlyContinue |
-    Where-Object Path -EQ $exe |
-    Stop-Process -Force -ErrorAction SilentlyContinue
-if (Test-Path $exe) {
-    & $exe local-proxy --restore-system-proxy --state-dir "$env:LOCALAPPDATA\Latchet\state" 2>$null
-}
-Remove-Item -LiteralPath "$env:LOCALAPPDATA\Latchet" -Recurse -Force -ErrorAction SilentlyContinue
+latchet uninstall --purge --yes --json
 ```
 
 ### 删除内容与保留内容
 
-* **会删**：`latchet` 二进制；systemd unit、launchd plist、LaunchAgent、Windows 计划任务；Windows TUN 模式留下的 DNS 规则和 hosts 文件里的标记块；本地状态目录（`node.key`、`state.json`、守护进程 socket、日志）；`/etc/latchet`。
-* **不动**：应用代码和数据、其他服务，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server admin node remove <node-name>` 删除）。
+* **默认会删**：`latchet` 二进制和后台自启服务（systemd unit 及 drop-in、launchd plist、或 Windows 计划任务和启动脚本）。同时恢复被改过的系统代理并清理 TUN 残留的 DNS/路由改动。符号链接和非 Latchet 安装的文件一律不动。
+* **默认保留（仅 `--purge` 删除）**：状态目录（`/var/lib/latchet`、`~/.latchet`、`%ProgramFiles%\Latchet\state` 或 `%LOCALAPPDATA%\Latchet\state`）和 `/etc/latchet`。
+* **始终不动**：应用代码和数据、其他服务、非 Latchet 文件，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server admin node remove <node-name>` 删除）。
+
+### 手动卸载（兜底）
+
+如果 `latchet` 程序已损坏或缺失，跑不了 `latchet uninstall`，可以按以下方式手动清理：
+
+* **Linux（系统安装）**：运行 `sudo systemctl disable --now latchet.service 2>/dev/null || true`，删掉 `/etc/systemd/system/latchet.service`、`/etc/systemd/system/latchet.service.d`、`/usr/local/bin/latchet`，需要彻底清理时再删 `/var/lib/latchet` 和 `/etc/latchet`，最后运行 `sudo systemctl daemon-reload`。
+* **Linux（`--user`）**：运行 `systemctl --user disable --now latchet.service 2>/dev/null || true`，删掉 `~/.config/systemd/user/latchet.service`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
+* **macOS（系统安装）**：运行 `sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true`，删掉 `/Library/LaunchDaemons/com.latchet.daemon.plist`、`/usr/local/bin/latchet`，需要彻底清理时再删 `/var/lib/latchet`、`/etc/latchet` 和 `/var/log/latchet.log`。
+* **macOS（`--user`）**：运行 `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`，删掉 `~/Library/LaunchAgents/com.latchet.agent.plist`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
+* **Windows（系统安装，管理员 PowerShell）**：运行 `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`，停掉运行中的 `latchet` 进程，清理备注匹配 `latchet*: managed rule*` 的 NRPT 规则和 `%SystemRoot%\System32\drivers\etc\hosts` 里的 `# latchet*: managed host names` 标记块，再删掉 `%ProgramFiles%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。
+* **Windows（`-User`）**：停掉运行中的 `%LOCALAPPDATA%\Latchet\latchet.exe` 进程，如浏览器自动代理仍指向 `http://127.0.0.1:7378/latchet/proxy.pac` 则将其恢复，再删掉 `%LOCALAPPDATA%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。

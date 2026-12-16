@@ -360,6 +360,31 @@ pub enum Command {
     Logout,
     /// Stop the daemon of this state directory; the node stays registered.
     Down,
+    /// Uninstall Latchet from this machine.
+    ///
+    /// Automatically detects whether Latchet was installed system-wide or for
+    /// the current user (--user), stops and removes the background service,
+    /// disconnects the node from the network, restores any modified system
+    /// proxy, cleans up TUN DNS and routing leftovers, and removes the
+    /// installed binary.
+    ///
+    /// The state directory (node identity and settings) is kept by default;
+    /// pass --purge to log out and delete the state directory and system
+    /// configuration too.
+    Uninstall {
+        /// Uninstall the per-user installation instead of auto-detecting.
+        #[arg(long, conflicts_with = "system")]
+        user: bool,
+        /// Uninstall the system-wide installation instead of auto-detecting.
+        #[arg(long, conflicts_with = "user")]
+        system: bool,
+        /// Log out and also delete the state directory and system configuration (such as /etc/latchet).
+        #[arg(long)]
+        purge: bool,
+        /// Run without asking for confirmation.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// Read statistics from the local daemon.
     Admin {
         #[command(subcommand)]
@@ -940,6 +965,29 @@ pub(crate) async fn start_up(
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
+    if let Command::Uninstall {
+        user,
+        system,
+        purge,
+        yes,
+    } = cli.command
+    {
+        let scope = if user {
+            Some(crate::sys::uninstall::InstallScope::User)
+        } else if system {
+            Some(crate::sys::uninstall::InstallScope::System)
+        } else {
+            None
+        };
+        return crate::uninstall::run(crate::uninstall::UninstallOptions {
+            scope,
+            state_dir: cli.state_dir,
+            purge,
+            yes,
+            json: cli.json,
+        })
+        .await;
+    }
     let state_dir = match &cli.command {
         Command::Up { .. } | Command::Login { .. } => resolve_state_dir(cli.state_dir.as_deref())?,
         Command::Doctor { .. } => {
@@ -1449,6 +1497,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 }
             }
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Uninstall { .. } => {
+            unreachable!("uninstall is handled before state_dir resolution")
         }
         Command::Admin {
             command: AdminCommand::Stats,
@@ -3910,5 +3961,66 @@ mod tests {
             }
         }
         assert!(Cli::try_parse_from(["latchet", "local-proxy", "on", "--env"]).is_err());
+    }
+
+    #[test]
+    fn uninstall_flags_parse_and_user_conflicts_with_system() {
+        let bare = Cli::try_parse_from(["latchet", "uninstall"]).expect("bare uninstall");
+        match bare.command {
+            Command::Uninstall {
+                user,
+                system,
+                purge,
+                yes,
+            } => {
+                assert!(!user && !system && !purge && !yes);
+                assert!(!bare.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let full = Cli::try_parse_from([
+            "latchet",
+            "uninstall",
+            "--user",
+            "--purge",
+            "--yes",
+            "--json",
+            "--state-dir",
+            "/tmp/my-latchet",
+        ])
+        .expect("full user uninstall");
+        assert!(full.json);
+        assert_eq!(
+            full.state_dir.as_deref(),
+            Some(Path::new("/tmp/my-latchet"))
+        );
+        match full.command {
+            Command::Uninstall {
+                user,
+                system,
+                purge,
+                yes,
+            } => {
+                assert!(user && !system && purge && yes);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let short_y = Cli::try_parse_from(["latchet", "uninstall", "--system", "-y"])
+            .expect("system uninstall with -y");
+        match short_y.command {
+            Command::Uninstall {
+                user,
+                system,
+                purge,
+                yes,
+            } => {
+                assert!(!user && system && !purge && yes);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["latchet", "uninstall", "--user", "--system"]).is_err());
     }
 }

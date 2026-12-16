@@ -1114,6 +1114,8 @@ latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
+latchet uninstall                                   # remove service and binary, keep state
+latchet uninstall --purge --yes --json              # also log out and delete state/config
 ```
 
 In containers and Kubernetes, declare these at startup:
@@ -1556,6 +1558,62 @@ cross-organization authorization signatures (see
 
 Pass `--report [<path>]` to write a redacted diagnostic JSON file (default
 `latchet-doctor-report.json`, capped at 256 KiB; never sent over the network).
+
+## Uninstall
+
+`latchet uninstall` removes a Latchet installation on Linux, macOS, or Windows:
+
+```sh
+sudo latchet uninstall                              # system install (keeps state directory)
+latchet uninstall                                   # auto-detects per-user or system install
+latchet uninstall --user --purge --yes --json       # non-interactive purge with JSON output
+```
+
+Options:
+
+* `--user` / `--system`: pick the per-user or system-wide installation explicitly
+  instead of auto-detecting.
+* `--purge`: log out of the network and also delete the state directory and
+  installer configuration (such as `/etc/latchet`). Without `--purge`, the state
+  directory (node identity and settings) is kept and its path is printed.
+* `--yes` (`-y`): skip the interactive confirmation prompt (required with
+  `--json` and in non-interactive shells).
+* `--state-dir <dir>`: override the state directory (validated against system,
+  home, and non-Latchet directories).
+
+It stops and removes the background service (systemd unit, launchd plist, or
+Windows scheduled task), disconnects the node, restores any system proxy setting
+Latchet changed, cleans up TUN DNS and routing leftovers, and deletes the
+`latchet` binary. Symbolic links and files not installed by Latchet are left
+untouched and listed under `skipped`. When a system-wide uninstall lacks root or
+administrator privileges, it exits with `permission_denied` and prints how to
+run with `sudo` or an Administrator PowerShell without escalating privileges
+itself.
+
+Output of `latchet uninstall --yes --json`:
+
+```json
+{
+  "scope": "user",
+  "purge": false,
+  "uninstalled": true,
+  "nothing_to_do": false,
+  "daemon_stopped": true,
+  "logged_out": false,
+  "service_removed": true,
+  "system_proxy": "restored",
+  "tun_cleaned": false,
+  "binary_removed": true,
+  "binary_deferred": false,
+  "state_dir": "/home/alice/.latchet",
+  "state_dir_kept": true,
+  "state_dir_removed": false,
+  "config_dir_removed": false,
+  "removed": ["/home/alice/.config/systemd/user/latchet.service", "/home/alice/.local/bin/latchet"],
+  "skipped": [],
+  "warnings": []
+}
+```
 
 
 <!-- source: https://docs.latchet.dev/reference/error-codes.md -->
