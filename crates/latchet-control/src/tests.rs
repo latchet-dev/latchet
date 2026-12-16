@@ -1807,9 +1807,12 @@ async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_conne
     let seed = [0x6du8; 32];
 
     // First session registers cleanly with no notice.
-    let mut first =
-        Client::connect_with(server.addr, server.server_key, Identity::from_seed(&seed).unwrap())
-            .await;
+    let mut first = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
     first
         .send(
             1,
@@ -1829,9 +1832,12 @@ async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_conne
     // Second concurrent session with the exact same key registers while the first
     // is still live: it must receive a duplicate-key notice without revoking the
     // first session.
-    let mut second =
-        Client::connect_with(server.addr, server.server_key, Identity::from_seed(&seed).unwrap())
-            .await;
+    let mut second = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
     second
         .send(
             1,
@@ -1861,9 +1867,12 @@ async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_conne
 
     // Third concurrent connection exceeds max_connections_per_node (=2) and must
     // return RateLimited with a duplicate-key hint rather than an opaque error.
-    let mut third =
-        Client::connect_with(server.addr, server.server_key, Identity::from_seed(&seed).unwrap())
-            .await;
+    let mut third = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
     third
         .send(
             1,
@@ -1880,7 +1889,10 @@ async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_conne
                 "third connection refusal should mention duplicate node key: {error:?}"
             );
         }
-        other => panic!("expected RateLimited for 3rd connection, got {}", describe(other)),
+        other => panic!(
+            "expected RateLimited for 3rd connection, got {}",
+            describe(other)
+        ),
     }
 
     // After both live sessions close cleanly, a subsequent reconnect gets no notice.
@@ -1907,9 +1919,12 @@ async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_conne
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    let mut clean =
-        Client::connect_with(server.addr, server.server_key, Identity::from_seed(&seed).unwrap())
-            .await;
+    let mut clean = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
     clean
         .send(
             1,

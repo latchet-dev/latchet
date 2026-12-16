@@ -1101,30 +1101,33 @@ async fn duplicate_key_two_active_clients_surface_notice_without_revoking() {
     );
 
     // Presenting the live key again WITH a fresh join key is refused with
-    // InvalidParams and a duplicate-key hint, without revoking node1.
+    // InvalidParams (transient reconnect state on the client) without consuming
+    // the join key or revoking node1.
     let k2 = harness.admin("key.create", json!({ "reusable": false }));
     let t2 = JoinToken::parse(k2["token"].as_str().expect("token")).expect("join token");
     let id3 = Arc::new(Identity::from_seed(&shared_seed).expect("identity 3"));
     let c3 = ControlConfig::from_token(&t2, id3);
     let (events_tx, mut events_rx) = mpsc::channel(32);
-    let (_handle3, task3) = ControlClient::new(c3).start(events_tx);
+    let (handle3, task3) = ControlClient::new(c3).start(events_tx);
     let task3 = tokio::spawn(task3);
-    let end3 = tokio::time::timeout(Duration::from_secs(5), task3)
-        .await
-        .expect("refused promptly")
-        .expect("task join");
-    let _ = events_rx.try_recv();
-    match end3 {
-        ControlEnd::Failed(err) => {
-            assert_eq!(err.code, latchet_proto::errors::ErrorCode::InvalidParams);
-            assert!(
-                err.hint.to_ascii_lowercase().contains("node.key")
-                    || err.hint.to_ascii_lowercase().contains("state"),
-                "expected duplicate-key recovery hint, got: {err:?}"
-            );
+    let mut saw_invalid_params = false;
+    for _ in 0..10 {
+        if let ControlEvent::State(latchet_core::control::ControlState::Reconnecting {
+            code: Some(latchet_proto::errors::ErrorCode::InvalidParams),
+            ..
+        }) = next_event(&mut events_rx).await
+        {
+            saw_invalid_params = true;
+            break;
         }
-        other => panic!("expected Failed(InvalidParams), got {other:?}"),
     }
+    assert!(
+        saw_invalid_params,
+        "live key with fresh join secret must be refused with InvalidParams"
+    );
+    handle3.shutdown();
+    drop(handle3);
+    let _ = tokio::time::timeout(Duration::from_secs(5), task3).await;
 
     // Verify node1 was NEVER revoked and is still online.
     let listed = harness.admin("node.list", json!({}));
@@ -1132,6 +1135,12 @@ async fn duplicate_key_two_active_clients_surface_notice_without_revoking() {
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0]["name"].as_str(), Some("dup-box"));
     assert_eq!(nodes[0]["online"].as_bool(), Some(true));
+
+    // Verify k2 was NOT burned (a different fresh node can still join with it).
+    let (fresh_node, fresh_joined) =
+        Node::start(ControlConfig::from_token(&t2, node_identity())).await;
+    assert!(!fresh_joined.name.as_str().is_empty());
+    fresh_node.shutdown().await;
 
     node2.shutdown().await;
     node1.shutdown().await;

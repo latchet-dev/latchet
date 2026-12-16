@@ -189,6 +189,54 @@ fn resolve_client_state_dir_with(
     user_dir.or_else(|| candidates.into_iter().next())
 }
 
+/// Returns standard state directories other than `selected` where a Latchet
+/// daemon is currently running (or present but owned by another user, e.g. the
+/// system service).
+pub fn other_running_daemons(selected: &Path) -> Vec<PathBuf> {
+    other_running_daemons_with(
+        selected,
+        default_state_dir(),
+        user_installer_state_dir(),
+        system_state_dir(),
+        socket::probe,
+    )
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn other_running_daemons_with(
+    selected: &Path,
+    user_dir: Option<PathBuf>,
+    user_installer_dir: Option<PathBuf>,
+    system_dir: Option<PathBuf>,
+    probe: impl Fn(&Path) -> DaemonProbe,
+) -> Vec<PathBuf> {
+    let mut others = Vec::new();
+    for dir in [user_dir, user_installer_dir, system_dir]
+        .into_iter()
+        .flatten()
+    {
+        if paths_match(&dir, selected)
+            || others.iter().any(|seen: &PathBuf| paths_match(seen, &dir))
+        {
+            continue;
+        }
+        match probe(&dir) {
+            DaemonProbe::Running | DaemonProbe::PermissionDenied => others.push(dir),
+            DaemonProbe::NotRunning => {}
+        }
+    }
+    others
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +392,26 @@ mod tests {
             |_| false,
         );
         assert_eq!(resolved, Some(user));
+    }
+
+    #[test]
+    fn other_running_daemons_reports_live_system_or_installer_daemon() {
+        let user = PathBuf::from("/root/.local/state/latchet");
+        let installer = PathBuf::from("/root/.latchet");
+        let system = PathBuf::from("/var/lib/latchet");
+        let others = other_running_daemons_with(
+            &user,
+            Some(user.clone()),
+            Some(installer),
+            Some(system.clone()),
+            |dir| {
+                if dir == system {
+                    DaemonProbe::Running
+                } else {
+                    DaemonProbe::NotRunning
+                }
+            },
+        );
+        assert_eq!(others, vec![system]);
     }
 }

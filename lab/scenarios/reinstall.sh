@@ -34,7 +34,7 @@ cleanup() {
     lab_compose exec -T systemd systemctl disable --now latchet.service >/dev/null 2>&1 || true
     lab_compose exec -T systemd pkill -f '[d]evice_login_mock' >/dev/null 2>&1 || true
     lab_compose exec -T systemd pkill -f '[l]atchet up' >/dev/null 2>&1 || true
-    lab_compose exec -T systemd rm -rf /tmp/old-online /tmp/old-online.log /tmp/login-mock.log >/dev/null 2>&1 || true
+    lab_compose exec -T systemd rm -rf /tmp/old-online /tmp/old-online.log /tmp/login-mock.log /tmp/dup-a /tmp/dup-b /tmp/dup-a.log /tmp/dup-b.log /tmp/root-up.log /root/.local/state/latchet >/dev/null 2>&1 || true
     if [ -n "$fixture" ]; then
         # shellcheck disable=SC2016
         lab_compose exec -T node_wan sh -c '
@@ -43,7 +43,7 @@ cleanup() {
     fi
     if [ -n "$work" ]; then rm -rf -- "$work"; fi
     if [ "$result" -eq 0 ]; then
-        lab_result "$scenario" true 'reinstall scenarios a-d (stale state recovery, same-name replacement, user/system swap, online/offline old daemon) passed'
+        lab_result "$scenario" true 'reinstall scenarios a-f (stale state recovery, same-name replacement, user/system swap, online/offline old daemon, dual-daemon guard, duplicate-key notice) passed'
     else
         lab_result "$scenario" false "failed at $step"
     fi
@@ -256,5 +256,67 @@ id_c3=$(node_id_of box-c)
 wait_no_proc '/var/lib/latchet'
 lab_compose exec -T systemd test ! -e /var/lib/latchet/state.json
 lab_compose exec -T systemd journalctl -u latchet.service -n 20 --no-pager -o cat | grep -Fq '"reason":"replaced"'
+
+# --- Scenario (e): dual daemons on same host (/root/.local/state/latchet vs /var/lib/latchet) ---
+step='scenario-e-dual-daemon-guard'
+sleep 60
+lab_compose exec -T systemd sh -c 'systemctl disable --now latchet.service 2>/dev/null || true; pkill -f "[l]atchet up" 2>/dev/null || true; rm -rf /var/lib/latchet /root/.local/state/latchet /root/.latchet /tmp/dup-a /tmp/dup-b'
+lab_compose exec -T node_wan "$server" --data "$LATCHET_LAB_DATA" admin node remove box-c >/dev/null || true
+
+start_login_mock box-e
+out=$(install_system_login) || { printf '%s\n' "$out" >&2; exit 1; }
+grep -Fq 'Connected to lab net as box-e.' <<<"$out"
+# While system service in /var/lib/latchet is running, bare `latchet up` (no --state-dir,
+# which would default to /root/.local/state/latchet) MUST refuse with already_running.
+set +e
+out=$(lab_compose exec -T systemd /usr/local/bin/latchet up --json 2>&1)
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -Fq '"code":"already_running"' <<<"$out"
+grep -Fq '/var/lib/latchet' <<<"$out"
+
+# If a second daemon IS explicitly started in /root/.local/state/latchet alongside
+# /var/lib/latchet, bare `latchet status` warns on stderr about the second daemon.
+k_e2=$(key --max-uses 1)
+# shellcheck disable=SC2016
+lab_compose exec -T -d systemd sh -c 'LATCHET_JOIN="$1" exec /usr/local/bin/latchet up --state-dir /root/.local/state/latchet --name box-e-extra --json >/tmp/root-up.log 2>&1' sh "$k_e2"
+for _ in $(seq 1 30); do
+    lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /root/.local/state/latchet status --ready >/dev/null 2>&1 && break
+    sleep 0.5
+done
+out=$(lab_compose exec -T systemd /usr/local/bin/latchet status 2>&1)
+grep -Fq 'warning: another Latchet daemon is also running in /var/lib/latchet' <<<"$out"
+# And re-running get.sh warns about the extra daemon in /root/.local/state/latchet.
+out=$(install_system_login) || { printf '%s\n' "$out" >&2; exit 1; }
+grep -Fq 'Another Latchet daemon is running in /root/.local/state/latchet.' <<<"$out"
+lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /root/.local/state/latchet down >/dev/null 2>&1 || true
+wait_no_proc '/root/.local/state/latchet'
+
+# --- Scenario (f): duplicate node.key across two state directories/processes ---
+step='scenario-f-duplicate-key'
+lab_compose exec -T systemd systemctl stop latchet.service
+lab_compose exec -T systemd rm -rf /tmp/dup-a /tmp/dup-b
+k_dup=$(key --max-uses 1)
+# shellcheck disable=SC2016
+lab_compose exec -T -d systemd sh -c 'LATCHET_JOIN="$1" exec /usr/local/bin/latchet up --state-dir /tmp/dup-a --name box-dup --json >/tmp/dup-a.log 2>&1' sh "$k_dup"
+for _ in $(seq 1 30); do
+    lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-a status --ready >/dev/null 2>&1 && break
+    sleep 0.5
+done
+lab_compose exec -T systemd sh -c 'mkdir -p /tmp/dup-b && chmod 0700 /tmp/dup-b && cp /tmp/dup-a/node.key /tmp/dup-a/state.json /tmp/dup-b/'
+# shellcheck disable=SC2016
+lab_compose exec -T -d systemd sh -c 'exec /usr/local/bin/latchet up --state-dir /tmp/dup-b --json >/tmp/dup-b.log 2>&1'
+for _ in $(seq 1 30); do
+    lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-b status --ready >/dev/null 2>&1 && break
+    sleep 0.5
+done
+out=$(lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-b status 2>&1)
+grep -Fq 'Duplicate node key detected' <<<"$out"
+# First daemon MUST NOT be revoked and remains registered.
+out=$(lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-a status 2>&1)
+grep -Fq 'control  registered' <<<"$out"
+lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-b down >/dev/null 2>&1 || true
+lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-a down >/dev/null 2>&1 || true
 
 stop_login_mock

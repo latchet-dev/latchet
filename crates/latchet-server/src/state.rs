@@ -2393,6 +2393,9 @@ impl Server {
                 return Err(ErrorObject::new(
                     ErrorCode::InvalidParams,
                     "A registered node must not send a join key.",
+                )
+                .with_hint(
+                    "If this state directory was copied from another machine or process, remove state.json and node.key so it generates a fresh identity, then join again.",
                 ));
             }
             // A locked network re-verifies the member's chain on every

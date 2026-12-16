@@ -21,6 +21,7 @@ mod tests;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -427,13 +428,23 @@ impl PeerFilter for AcceptAnyKey {
     }
 }
 
+/// One active registered control session tracked per node key.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveSession {
+    pub(crate) id: u64,
+    pub(crate) peer_ip: IpAddr,
+    pub(crate) hostname: String,
+    pub(crate) last_activity: Instant,
+}
+
 /// The control channel listener.
 pub struct ControlServer<H: Handler> {
     identity: Box<dyn Fn() -> Arc<Identity> + Send + Sync>,
     handler: Arc<H>,
     config: Config,
     unregistered: Arc<Semaphore>,
-    connections: Arc<std::sync::Mutex<HashMap<NodeKey, u32>>>,
+    connections: Arc<std::sync::Mutex<HashMap<NodeKey, Vec<ActiveSession>>>>,
+    next_session_id: AtomicU64,
     registration_attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
     node_reconnects: Arc<std::sync::Mutex<HashMap<NodeKey, (u32, Instant)>>>,
     /// Registers per source address the handler answered "not current" for.
@@ -454,6 +465,7 @@ impl<H: Handler> ControlServer<H> {
             config,
             unregistered,
             connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_session_id: AtomicU64::new(0),
             registration_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             node_reconnects: Arc::new(std::sync::Mutex::new(HashMap::new())),
             current_misses: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -607,7 +619,8 @@ impl<H: Handler> ControlServer<H> {
         }
         debug!(node = %session::short_key(&key), %peer, "control connection accepted");
 
-        let mut session = session::Session::new(key, peer, tls);
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut session = session::Session::new(session_id, key, peer, tls);
         session.stages.accepted = accepted;
         session.stages.handshake = Some(accepted.elapsed());
         let result = self.run_session(&mut session, &mut pending).await;
@@ -621,9 +634,9 @@ impl<H: Handler> ControlServer<H> {
         self.handler.disconnected(key, session.counted).await;
         {
             let mut map = self.connections.lock().unwrap();
-            if let Some(count) = map.get_mut(&key) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
+            if let Some(sessions) = map.get_mut(&key) {
+                sessions.retain(|active| active.id != session.session_id);
+                if sessions.is_empty() {
                     map.remove(&key);
                 }
             }

@@ -945,6 +945,7 @@ pub(crate) async fn start_up(
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
+    let explicit_state_dir = cli.state_dir.is_some();
     let state_dir = match &cli.command {
         Command::Up { .. } | Command::Login { .. } => resolve_state_dir(cli.state_dir.as_deref())?,
         Command::Doctor { .. } => {
@@ -957,6 +958,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
     match cli.command {
         Command::Up { args } => {
             check_up_args(&args)?;
+            if !explicit_state_dir && !args.ephemeral {
+                refuse_if_other_standard_daemon_running(&state_dir)?;
+            }
             start_up(args, state_dir, join, json).await
         }
         Command::Login {
@@ -968,6 +972,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             args,
         } => {
             check_up_args(&args)?;
+            if !explicit_state_dir && !args.ephemeral && env_file.is_none() {
+                refuse_if_other_standard_daemon_running(&state_dir)?;
+            }
             let options = LoginOptions {
                 no_browser,
                 env_file,
@@ -1013,6 +1020,9 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 });
             }
             print_status(json, &status);
+            if !explicit_state_dir && !json {
+                warn_other_running_daemons(&state_dir, &status.node).await;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Peers => {
@@ -1625,6 +1635,55 @@ fn resolve_state_dir(given: Option<&Path>) -> Result<PathBuf, ErrorObject> {
         )
         .with_hint("Pass --state-dir DIRECTORY.")
     })
+}
+
+/// Refuses an implicit `latchet up` / `latchet login` when another daemon is
+/// already running in another standard state directory (for example the system
+/// service in `/var/lib/latchet` while running bare `latchet up` as root, which
+/// would otherwise start a second node in `/root/.local/state/latchet`).
+fn refuse_if_other_standard_daemon_running(selected: &Path) -> Result<(), ErrorObject> {
+    if let Some(other) = sys::state_dir::other_running_daemons(selected)
+        .into_iter()
+        .next()
+    {
+        return Err(ErrorObject::new(
+            ErrorCode::AlreadyRunning,
+            format!(
+                "Another Latchet daemon is already running in {}.",
+                other.display()
+            ),
+        )
+        .with_hint(format!(
+            "Avoid running two daemons on the same machine. Check the existing node with `latchet status`, stop it first, or pass `--state-dir {}` explicitly if you intend to run a second daemon.",
+            selected.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Warns on stderr when bare `latchet status` discovers additional running
+/// daemons in other standard state directories on the same machine, and flags
+/// when two daemons share the exact same node key.
+async fn warn_other_running_daemons(selected: &Path, selected_node: &str) {
+    for other in sys::state_dir::other_running_daemons(selected) {
+        let same_key = protocol::call_typed_once::<StatusView>(&other, Method::Status, json!({}))
+            .await
+            .ok()
+            .is_some_and(|view| !selected_node.is_empty() && view.node == selected_node);
+        if same_key {
+            eprintln!(
+                "warning: another Latchet daemon is also running in {} using the same node key (showing {}); stop one daemon or wipe one state directory so they do not conflict.",
+                other.display(),
+                selected.display()
+            );
+        } else {
+            eprintln!(
+                "warning: another Latchet daemon is also running in {} (showing {}); stop one daemon so they do not conflict.",
+                other.display(),
+                selected.display()
+            );
+        }
+    }
 }
 
 fn resolve_client_state_dir(

@@ -1192,6 +1192,9 @@ fn print_started(state: &DaemonState, json_output: bool) {
             state.inner.state_dir.display()
         ),
     }
+    if let Some(notice) = &status.notice {
+        eprintln!("{}: notice: {notice}", latchet_proto::naming::BINARY_NAME);
+    }
 }
 
 fn print_stopped(json_output: bool) {
@@ -1211,6 +1214,18 @@ fn is_replaced_error(error: &ErrorObject) -> bool {
                 .contains("rejoined with a new identity"))
 }
 
+fn is_network_deleted_error(error: &ErrorObject) -> Option<&str> {
+    let msg_lc = error.message.to_ascii_lowercase();
+    if msg_lc.contains("network") && msg_lc.contains("deleted") {
+        return Some(error.message.as_str());
+    }
+    let hint_lc = error.hint.to_ascii_lowercase();
+    if hint_lc.contains("network") && hint_lc.contains("deleted") {
+        return Some(error.hint.as_str());
+    }
+    None
+}
+
 fn print_removed(error: &ErrorObject, json_output: bool) {
     let (reason, message) = if is_replaced_error(error) {
         (
@@ -1222,10 +1237,8 @@ fn print_removed(error: &ErrorObject, json_output: bool) {
             "expired",
             "This node's membership expired; run `latchet login` to rejoin.",
         )
-    } else if error.message.to_ascii_lowercase().contains("network")
-        && error.message.to_ascii_lowercase().contains("deleted")
-    {
-        ("removed", error.message.as_str())
+    } else if let Some(deleted_msg) = is_network_deleted_error(error) {
+        ("removed", deleted_msg)
     } else {
         (
             "removed",

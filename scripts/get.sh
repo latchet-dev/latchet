@@ -823,6 +823,37 @@ check_command_path() {
     fi
 }
 
+# Warns when a daemon started outside the system service (for example bare
+# `latchet up` in ~/.local/state/latchet or /root/.local/state/latchet) is
+# still running alongside this install, so two daemons do not silently fight
+# over the same name or hide the system service from `latchet status`.
+check_other_daemon_dir() {
+    _alt=$1
+    [ -n "$_alt" ] || return 0
+    [ "$_alt" != "$state_dir" ] || return 0
+    if state_run test -S "$_alt/daemon.sock" 2>/dev/null &&
+        state_run "$binary" --state-dir "$_alt" status --json >/dev/null 2>&1; then
+        para "Another Latchet daemon is running in $_alt. Stop it so this machine runs only one node:"
+        indented "latchet --state-dir $(quoted "$_alt") down"
+    fi
+}
+warn_other_running_daemon() {
+    [ "$ephemeral" = false ] || return 0
+    if [ "$user_mode" = false ]; then
+        if [ "$platform" = darwin ]; then
+            check_other_daemon_dir "${HOME:-}/Library/Application Support/latchet"
+        else
+            _xdg_alt="${XDG_STATE_HOME:-${HOME:-/root}/.local/state}/latchet"
+            check_other_daemon_dir "$_xdg_alt"
+            if [ "$_xdg_alt" != /root/.local/state/latchet ]; then
+                check_other_daemon_dir /root/.local/state/latchet
+            fi
+        fi
+    else
+        check_other_daemon_dir /var/lib/latchet
+    fi
+}
+
 # Stop and remove any earlier per-user install before starting the system
 # service so the two nodes do not compete for ports or leave a stale command.
 if [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then retire_user_install; fi
@@ -1205,7 +1236,10 @@ if [ "$user_mode" = true ]; then
             fi ;;
     esac
 fi
-if [ "$ephemeral" = false ]; then check_command_path; fi
+if [ "$ephemeral" = false ]; then
+    check_command_path
+    warn_other_running_daemon
+fi
 proxy_note=
 if [ "$local_proxy" = true ]; then
     proxy_note=$(state_run "$binary" --state-dir "$state_dir" local-proxy --summary 2>/dev/null || true)
