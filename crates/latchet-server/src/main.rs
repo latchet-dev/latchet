@@ -346,6 +346,7 @@ enum AuditCommand {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum KeyCommand {
     /// Create a join key and print its token once.
@@ -393,6 +394,10 @@ enum KeyCommand {
         /// name a policy resolves to. Only meaningful with --network-key.
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
+        /// Allow this single-use key to replace an existing node with this exact
+        /// name in an unlocked network.
+        #[arg(long, value_name = "NAME")]
+        replace_name: Option<String>,
         /// Print a short join key instead of the full token.
         ///
         /// The node downloads the connection details from the discovery
@@ -1889,6 +1894,7 @@ async fn key_command(
             yes_delegable,
             network_key,
             name,
+            replace_name,
             short: _,
             discovery_domain,
             discovery_out,
@@ -1986,6 +1992,9 @@ async fn key_command(
             });
             if let Some(domain) = &discovery_domain {
                 params["discovery_domain"] = json!(domain);
+            }
+            if let Some(target) = &replace_name {
+                params["replace_name"] = json!(target);
             }
             // Opened before the key exists, so a path that cannot be written
             // fails the command without creating a key whose token is lost.

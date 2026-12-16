@@ -630,6 +630,56 @@ if ($out -like "*A system-wide Latchet is also installed in $sysDirTest and was 
 } else {
     Write-Output "FAIL ps1 path user-none: $out"; $failures++
 }
+# Reinstall helpers: stale identity cleanup, server-removal detection, and dual-daemon warning.
+$staleDir = Join-Path $root 'stale-state'
+[void][IO.Directory]::CreateDirectory($staleDir)
+foreach ($f in 'state.json', 'node.key', 'server-key-next.json', 'local-names.txt', 'cross-org-state.json', 'node-config.json') {
+    Set-Content -LiteralPath (Join-Path $staleDir $f) -Value '{}'
+}
+$staleLog = Join-Path $root 'stale-daemon.log'
+Set-Content -LiteralPath $staleLog -Value '{"code":"node_removed","message":"removed"}'
+if ((Test-LatchetRemovedOnServer -LogPath $staleLog -StateDir $staleDir -FailedCode '') -and
+    (Test-LatchetRemovedOnServer -LogPath '' -StateDir $staleDir -FailedCode 'node_expired') -and
+    (-not (Test-LatchetRemovedOnServer -LogPath '' -StateDir $staleDir -FailedCode ''))) {
+    Write-Output 'PASS ps1 reinstall: Test-LatchetRemovedOnServer detects log, failed_code, and live state'
+} else {
+    Write-Output 'FAIL ps1 reinstall: Test-LatchetRemovedOnServer mismatch'; $failures++
+}
+Clear-LatchetStaleIdentity -StateDir $staleDir
+$leftStale = @('state.json', 'node.key', 'server-key-next.json', 'local-names.txt', 'cross-org-state.json' | Where-Object { Test-Path -LiteralPath (Join-Path $staleDir $_) })
+if ($leftStale.Count -eq 0 -and (Test-Path -LiteralPath (Join-Path $staleDir 'node-config.json')) -and
+    (Test-LatchetRemovedOnServer -LogPath '' -StateDir $staleDir -FailedCode '')) {
+    Write-Output 'PASS ps1 reinstall: Clear-LatchetStaleIdentity removes identity files and keeps node-config.json'
+} else {
+    Write-Output "FAIL ps1 reinstall: leftover=$($leftStale -join ',')"; $failures++
+}
+$warnLocal = Join-Path $root 'warn-local'
+$warnCaller = Join-Path $root 'warn-caller'
+$warnProg = Join-Path $root 'warn-prog'
+$warnSysState = Join-Path (Join-Path $warnProg 'Latchet') 'state'
+$warnCallerDefault = Join-Path $warnCaller 'latchet'
+$script:printed = $false
+$out = (Write-LatchetOtherDaemonWarning -IsUser $false -IsEphemeral $false -InstalledExe $sysExeTest -SelectedStateDir $warnSysState -LocalAppData $warnLocal -CallerLocalAppData $warnCaller -ProgramFilesDir $warnProg -Probe { param($d) $d -eq $warnCallerDefault }) -join ' '
+if ($out -like "*Another Latchet daemon is running in $warnCallerDefault*" -and $out -like "*down --state-dir `"$warnCallerDefault`"*") {
+    Write-Output 'PASS ps1 other-daemon: system install warns about caller default-dir daemon'
+} else {
+    Write-Output "FAIL ps1 other-daemon system: $out"; $failures++
+}
+$warnUserState = Join-Path (Join-Path $warnLocal 'Latchet') 'state'
+$script:printed = $false
+$out = (Write-LatchetOtherDaemonWarning -IsUser $true -IsEphemeral $false -InstalledExe $userExeTest -SelectedStateDir $warnUserState -LocalAppData $warnLocal -ProgramFilesDir $warnProg -Probe { param($d) $d -eq $warnSysState }) -join ' '
+if ($out -like "*Another Latchet daemon is running in $warnSysState*" -and $out -like '*administrator PowerShell*') {
+    Write-Output 'PASS ps1 other-daemon: user install warns about running system daemon'
+} else {
+    Write-Output "FAIL ps1 other-daemon user: $out"; $failures++
+}
+$script:printed = $false
+$out = (Write-LatchetOtherDaemonWarning -IsUser $false -IsEphemeral $true -InstalledExe $sysExeTest -SelectedStateDir $warnSysState -LocalAppData $warnLocal -CallerLocalAppData $warnCaller -ProgramFilesDir $warnProg -Probe { param($d) $true }) -join ' '
+if (-not $out) {
+    Write-Output 'PASS ps1 other-daemon: ephemeral install stays silent'
+} else {
+    Write-Output "FAIL ps1 other-daemon ephemeral: $out"; $failures++
+}
 Remove-Item -LiteralPath $root -Recurse -Force
 if ($failures) { exit 1 }
 Write-Output 'get.ps1 tests passed'

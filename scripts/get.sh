@@ -115,6 +115,8 @@ if [ "$tun" = true ] && [ "$ephemeral" = true ]; then
     fail 'An ephemeral node does not support --tun. Drop --ephemeral or --tun.'
 fi
 join_key=${join_key:-${LATCHET_JOIN:-}}
+had_initial_join_key=false
+if [ -n "$join_key" ]; then had_initial_join_key=true; fi
 version=${version:-${LATCHET_VERSION:-}}
 unset LATCHET_JOIN
 case "$join_key" in
@@ -416,14 +418,7 @@ if [ "$signature_checked" = false ]; then
 fi
 tar -xzf "$work/$archive" -C "$work"
 
-if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; then
-    # The release build fills in the sign-in site that goes with the download
-    # site; an address the caller already chose wins.
-    default_login='@LATCHET_LOGIN_SERVER@'
-    case "$default_login" in
-        ''|'@'LATCHET_LOGIN_SERVER@) ;;
-        *) : "${LATCHET_LOGIN_SERVER:=$default_login}"; export LATCHET_LOGIN_SERVER ;;
-    esac
+stop_service_for_login() {
     # A service an earlier install left behind has no identity to run, so
     # nothing may keep restarting it while the person signs in, or after the
     # sign-in fails.
@@ -434,15 +429,33 @@ if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; 
         useragent) launchctl bootout "gui/$uid/$agent_label" >/dev/null 2>&1 || true ;;
         background) state_run "$bin_dir/latchet" --state-dir "$state_dir" down >/dev/null 2>&1 || true ;;
     esac
+}
+
+run_device_login() {
+    login_bin=$1
+    login_context=${2:-install}
+    # The release build fills in the sign-in site that goes with the download
+    # site; an address the caller already chose wins.
+    default_login='@LATCHET_LOGIN_SERVER@'
+    case "$default_login" in
+        ''|'@'LATCHET_LOGIN_SERVER@) ;;
+        *) : "${LATCHET_LOGIN_SERVER:=$default_login}"; export LATCHET_LOGIN_SERVER ;;
+    esac
+    stop_service_for_login
     # Sign in as the person running the installer, before anything is installed.
     # The key goes to a private file in the work directory, never to the output.
-    set -- "$work/latchet" login --state-dir "$state_dir" --env-file "$work/login.env"
+    rm -f "$work/login.env"
+    set -- "$login_bin" login --state-dir "$state_dir" --env-file "$work/login.env"
     if [ -n "$node_name" ]; then set -- "$@" --name "$node_name"; fi
     if [ -n "$node_kind" ] || [ "$effective_kind" = server ]; then set -- "$@" --kind "$effective_kind"; fi
     if [ -n "$network_id" ]; then set -- "$@" --network "$network_id"; fi
     # The sign-in prints its own paragraph: the link, the code, the wait.
     gap
-    "$@" || fail 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.'
+    if [ "$login_context" = rejoin ]; then
+        "$@" || fail 'Sign-in did not finish. Run the installer again to retry.'
+    else
+        "$@" || fail 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.'
+    fi
     join_key=$(sed -n 's/^LATCHET_JOIN=//p' "$work/login.env")
     node_name=$(sed -n 's/^LATCHET_NAME=//p' "$work/login.env")
     network_name=$(sed -n 's/^LATCHET_NETWORK=//p' "$work/login.env")
@@ -454,6 +467,10 @@ if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; 
     esac
     # The confirmation can take minutes; renew the sudo password window.
     if [ "$user_mode" = false ] && [ "$root" = false ]; then sudo -v; fi
+}
+
+if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; then
+    run_device_login "$work/latchet"
 fi
 
 if [ "$ephemeral" = true ]; then
@@ -571,11 +588,15 @@ write_bootstrap() {
 start_background() {
     state_run install -d -m 0700 "$state_dir"
     # Let an existing foreground node keep running across a binary upgrade,
-    # unless this run turns on a setting: then it starts again with it.
-    if state_run "$binary" --state-dir "$state_dir" status >/dev/null 2>&1; then
-        if [ "$set_router$set_tun$set_gateway$set_local_proxy" = falsefalsefalsefalse ]; then
-            return 0
-        fi
+    # unless this run turns on a setting or the node is no longer registered.
+    existing_status=$(state_run "$binary" --state-dir "$state_dir" status --json 2>/dev/null) || existing_status=
+    if [ -n "$existing_status" ]; then
+        case "$existing_status" in
+            *'"state":"registered"'*|*'"state": "registered"'*)
+                if [ "$set_router$set_tun$set_gateway$set_local_proxy" = falsefalsefalsefalse ]; then
+                    return 0
+                fi ;;
+        esac
         state_run "$binary" --state-dir "$state_dir" down >/dev/null 2>&1 || true
         waited=0
         while [ "$waited" -lt 30 ] && state_run "$binary" --state-dir "$state_dir" status >/dev/null 2>&1; do
@@ -865,10 +886,63 @@ check_command_path() {
     fi
 }
 
+# Warns when a daemon started outside the system service (for example bare
+# `latchet up` in ~/.local/state/latchet or /root/.local/state/latchet) is
+# still running alongside this install, so two daemons do not silently fight
+# over the same name or hide the system service from `latchet status`.
+check_other_daemon_dir() {
+    _alt=$1
+    _prefix=${2:-}
+    [ -n "$_alt" ] || return 0
+    [ "$_alt" != "$state_dir" ] || return 0
+    if state_run test -S "$_alt/daemon.sock" 2>/dev/null &&
+        state_run "$binary" --state-dir "$_alt" status --json >/dev/null 2>&1; then
+        para "Another Latchet daemon is running in $_alt. Stop it so this machine runs only one node:"
+        indented "${_prefix}latchet --state-dir $(quoted "$_alt") down"
+    fi
+}
+warn_other_running_daemon() {
+    [ "$ephemeral" = false ] || return 0
+    _root_prefix=
+    if [ "$root" = false ]; then _root_prefix='sudo '; fi
+    if [ "$user_mode" = false ]; then
+        if [ "$platform" = darwin ]; then
+            if [ -n "${HOME:-}" ]; then
+                check_other_daemon_dir "$HOME/Library/Application Support/latchet"
+            fi
+        else
+            _xdg_alt="${XDG_STATE_HOME:-${HOME:-/root}/.local/state}/latchet"
+            _xdg_prefix=
+            if [ "$_xdg_alt" = /root/.local/state/latchet ]; then _xdg_prefix=$_root_prefix; fi
+            check_other_daemon_dir "$_xdg_alt" "$_xdg_prefix"
+            if [ "$_xdg_alt" != /root/.local/state/latchet ]; then
+                check_other_daemon_dir /root/.local/state/latchet "$_root_prefix"
+            fi
+            _caller_user=${SUDO_USER:-${DOAS_USER:-}}
+            if [ "$root" = true ] && [ -n "$_caller_user" ] && [ "$_caller_user" != root ]; then
+                _caller_home=$(user_home_of "$_caller_user" || true)
+                if [ -n "$_caller_home" ] && [ "$_caller_home/.local/state/latchet" != "$_xdg_alt" ]; then
+                    check_other_daemon_dir "$_caller_home/.local/state/latchet"
+                fi
+            fi
+        fi
+    else
+        if [ "$platform" = darwin ]; then
+            if [ -n "${HOME:-}" ]; then
+                check_other_daemon_dir "$HOME/Library/Application Support/latchet"
+            fi
+        elif [ -n "${XDG_STATE_HOME:-${HOME:-}}" ]; then
+            check_other_daemon_dir "${XDG_STATE_HOME:-$HOME/.local/state}/latchet"
+        fi
+        check_other_daemon_dir /var/lib/latchet "$_root_prefix"
+    fi
+}
+
 # Stop and remove any earlier per-user install before starting the system
 # service so the two nodes do not compete for ports or leave a stale command.
 if [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then retire_user_install; fi
 
+start_service() {
 case "$mode" in
     systemd)
         as_root install -m 0644 "$work/systemd/latchet.service" /etc/systemd/system/latchet.service
@@ -1021,6 +1095,8 @@ case "$mode" in
             start_background
         fi ;;
 esac
+}
+start_service
 
 if [ "$configured" = false ]; then
     para "Installed $binary." 'Supply a join key to connect.'
@@ -1149,13 +1225,46 @@ report_connect_failure() {
     fi
 }
 
-# Bound the whole wait, including a status call during a stuck startup.
-wait_for_status &
-poller=$!
-( sleep 60; kill "$poller" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &
-watchdog=$!
-wait "$poller" 2>/dev/null || true
-kill "$watchdog" 2>/dev/null || true
+run_wait_for_status() {
+    rm -f "$work/status" "$work/failed" "$work/exited"
+    # Bound the whole wait, including a status call during a stuck startup.
+    wait_for_status &
+    poller=$!
+    ( sleep 60; kill "$poller" 2>/dev/null || true ) </dev/null >/dev/null 2>&1 &
+    watchdog=$!
+    wait "$poller" 2>/dev/null || true
+    kill "$watchdog" 2>/dev/null || true
+}
+run_wait_for_status
+if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_key" = false ] && [ "$ephemeral" = false ]; then
+    removed_on_server=false
+    if [ -s "$work/failed" ]; then
+        case "$(cat "$work/failed" 2>/dev/null || true)" in
+            *'"code":"node_removed"'*|*'"code": "node_removed"'*|*'"code":"node_expired"'*|*'"code": "node_expired"'*)
+                removed_on_server=true ;;
+        esac
+    fi
+    if [ "$removed_on_server" = false ] && ! state_run test -f "$state_dir/state.json"; then
+        removed_on_server=true
+    fi
+    if [ "$removed_on_server" = true ]; then
+        para 'This node was removed on the server. Signing in to rejoin...'
+        # Stop the old daemon first and clear any leftover stale identity files
+        # in case wait_for_status observed node_removed before the daemon finished
+        # cleaning them itself.
+        stop_service_for_login
+        state_run rm -f -- \
+            "$state_dir/state.json" \
+            "$state_dir/node.key" \
+            "$state_dir/server-key-next.json" \
+            "$state_dir/local-names.txt" \
+            "$state_dir/cross-org-state.json" || true
+        registered=false
+        run_device_login "$binary" rejoin
+        start_service
+        run_wait_for_status
+    fi
+fi
 [ -s "$work/status" ] || report_connect_failure
 if [ "$bootstrap" = true ]; then
     state_run rm -f "$bootstrap_file"
@@ -1211,7 +1320,10 @@ if [ "$user_mode" = true ]; then
             fi ;;
     esac
 fi
-if [ "$ephemeral" = false ]; then check_command_path; fi
+if [ "$ephemeral" = false ]; then
+    check_command_path
+    warn_other_running_daemon
+fi
 proxy_note=
 if [ "$local_proxy" = true ]; then
     proxy_note=$(state_run "$binary" --state-dir "$state_dir" local-proxy --summary 2>/dev/null || true)

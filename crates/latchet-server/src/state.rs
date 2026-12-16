@@ -305,6 +305,8 @@ fn tags_digest(tags: &[Tag]) -> [u8; 32] {
 pub enum TombstoneReason {
     /// An operator removed the node.
     Removed,
+    /// A newer registration replaced an earlier node of the same name.
+    Replaced,
     /// The node expired or an ephemeral node was cleaned up.
     Expired,
 }
@@ -322,10 +324,15 @@ pub struct Tombstone {
 
 impl Tombstone {
     fn error(&self) -> ErrorObject {
-        ErrorObject::from_code(match self.reason {
-            TombstoneReason::Removed => ErrorCode::NodeRemoved,
-            TombstoneReason::Expired => ErrorCode::NodeExpired,
-        })
+        match self.reason {
+            TombstoneReason::Removed => ErrorObject::from_code(ErrorCode::NodeRemoved),
+            TombstoneReason::Replaced => ErrorObject::new(
+                ErrorCode::NodeRemoved,
+                "This node was replaced by a newer registration.",
+            )
+            .with_hint("This machine rejoined with a new identity; the old process is exiting."),
+            TombstoneReason::Expired => ErrorObject::from_code(ErrorCode::NodeExpired),
+        }
     }
 }
 
@@ -2386,6 +2393,9 @@ impl Server {
                 return Err(ErrorObject::new(
                     ErrorCode::InvalidParams,
                     "A registered node must not send a join key.",
+                )
+                .with_hint(
+                    "If this state directory was copied from another machine or process, remove state.json and node.key so it generates a fresh identity, then join again.",
                 ));
             }
             // A locked network re-verifies the member's chain on every
@@ -2444,9 +2454,6 @@ impl Server {
                 return Err(tombstone.error());
             }
         }
-        if state.nodes.len() >= MAX_NODES {
-            return Err(ErrorObject::from_code(ErrorCode::NodeLimit));
-        }
         let Some(secret) = params.join_secret.as_ref() else {
             // A saved identity reconnecting without a join key is not a new
             // node: the server no longer knows it (tombstone pruned or state
@@ -2462,6 +2469,54 @@ impl Server {
             .ok_or_else(|| ErrorObject::from_code(ErrorCode::JoinSecretInvalid))?;
         state.join_keys[key_index].check(now)?;
         let join_key = state.join_keys[key_index].clone();
+        // Optional single-use same-name replacement (unlocked networks only):
+        // validate before the MAX_NODES check so replacing an existing node at
+        // capacity succeeds without requiring an extra slot.
+        let replace_target = if state.lock.is_none() {
+            join_key.replace_name.as_ref().and_then(|target| {
+                let matches_request = match params.name.as_ref() {
+                    Some(requested) => requested == target,
+                    None => truncate_label(&sanitize_name(&params.hostname)) == target.as_str(),
+                };
+                if !matches_request {
+                    return None;
+                }
+                if policy_node_names(&state.policy_document).contains(target.as_str())
+                    || service_labels(&state.names, &state.network.suffix)
+                        .iter()
+                        .any(|label| label == target.as_str())
+                {
+                    return None;
+                }
+                state
+                    .nodes
+                    .iter()
+                    .find(|node| {
+                        if node.id == node_id || node.name != *target {
+                            return false;
+                        }
+                        let active = node.expires_at.is_none_or(|expires| now < expires);
+                        if !active {
+                            return true;
+                        }
+                        let has_live_children = state.nodes.iter().any(|child| {
+                            child.parent == Some(node.id)
+                                && child.expires_at.is_none_or(|expires| now < expires)
+                        });
+                        node.tags.is_empty() && node.delegation.is_none() && !has_live_children
+                    })
+                    .map(|node| node.id)
+            })
+        } else {
+            None
+        };
+        let effective_count = state
+            .nodes
+            .len()
+            .saturating_sub(usize::from(replace_target.is_some()));
+        if effective_count >= MAX_NODES {
+            return Err(ErrorObject::from_code(ErrorCode::NodeLimit));
+        }
         // A child key is only usable while the parent that minted it is in
         // the network, and only while that node is below its child limit.
         if let Some(parent_id) = join_key.parent {
@@ -2564,6 +2619,7 @@ impl Server {
                 let mut used_names: BTreeSet<String> = state
                     .nodes
                     .iter()
+                    .filter(|node| Some(node.id) != replace_target)
                     .map(|node| node.name.as_str().to_owned())
                     .collect();
                 // A name the effective policy still references belonged to a node
@@ -2584,6 +2640,7 @@ impl Server {
         if state
             .nodes
             .iter()
+            .filter(|node| Some(node.id) != replace_target)
             .any(|node| node_ip6(&state.network.id, &node.id) == derived_ip6)
         {
             return Err(ErrorObject::new(
@@ -2636,6 +2693,9 @@ impl Server {
             offers: Offers::default(),
         };
         state.join_keys[key_index].consume();
+        if let Some(old_id) = replace_target {
+            remove_node_and_children(state, old_id, TombstoneReason::Replaced, now);
+        }
         state.nodes.push(node);
         state.tombstones.retain(|entry| entry.id != node_id);
         if let (Some(lock), Some((_, proof))) = (state.lock.as_mut(), lock_data) {
@@ -3087,10 +3147,41 @@ impl Server {
         &self,
         request: JoinKeyRequest,
     ) -> Result<(JoinKeyRecord, latchet_proto::identity::JoinSecret), ErrorObject> {
+        self.create_join_key_replacing(request, None)
+    }
+
+    /// Creates a join key that may optionally replace an existing node holding
+    /// `replace_name` (single-use, non-delegable, unlocked networks only).
+    pub fn create_join_key_replacing(
+        &self,
+        request: JoinKeyRequest,
+        replace_name: Option<NodeName>,
+    ) -> Result<(JoinKeyRecord, latchet_proto::identity::JoinSecret), ErrorObject> {
         let now = unix_now();
         self.update(true, false, move |state| {
+            if replace_name.is_some() {
+                if state.lock.is_some() {
+                    return Err(ErrorObject::new(
+                        ErrorCode::Unsupported,
+                        "A locked network does not support --replace-name join keys.",
+                    ));
+                }
+                if request.reusable || request.max_uses.is_some_and(|uses| uses > 1) {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidArgument,
+                        "A --replace-name join key must be single-use.",
+                    ));
+                }
+                if request.delegable.is_some() {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidArgument,
+                        "A --replace-name join key cannot be delegable.",
+                    ));
+                }
+            }
             let id = state.next_join_key_id;
-            let (record, secret) = keys::create_join_key(id, request, now)?;
+            let (mut record, secret) = keys::create_join_key(id, request, now)?;
+            record.replace_name = replace_name;
             state.next_join_key_id = id.saturating_add(1);
             state.join_keys.push(record.clone());
             Ok((record, secret))

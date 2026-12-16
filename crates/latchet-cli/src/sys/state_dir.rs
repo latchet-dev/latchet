@@ -649,6 +649,55 @@ fn resolve_client_state_dir_with(
     user_dir.or_else(|| candidates.into_iter().next())
 }
 
+/// Returns standard state directories other than `selected` where a Latchet
+/// daemon is currently running. Directories that return `PermissionDenied`
+/// (such as a stopped `0700` root-owned `/var/lib/latchet`) are ignored so
+/// non-root callers are not falsely blocked or warned.
+pub fn other_running_daemons(selected: &Path) -> Vec<PathBuf> {
+    other_running_daemons_with(
+        selected,
+        default_state_dir(),
+        user_installer_state_dir(),
+        system_state_dir(),
+        socket::probe,
+    )
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn other_running_daemons_with(
+    selected: &Path,
+    user_dir: Option<PathBuf>,
+    user_installer_dir: Option<PathBuf>,
+    system_dir: Option<PathBuf>,
+    probe: impl Fn(&Path) -> DaemonProbe,
+) -> Vec<PathBuf> {
+    let mut others = Vec::new();
+    for dir in [user_dir, user_installer_dir, system_dir]
+        .into_iter()
+        .flatten()
+    {
+        if paths_match(&dir, selected)
+            || others.iter().any(|seen: &PathBuf| paths_match(seen, &dir))
+        {
+            continue;
+        }
+        match probe(&dir) {
+            DaemonProbe::Running => others.push(dir),
+            DaemonProbe::PermissionDenied | DaemonProbe::NotRunning => {}
+        }
+    }
+    others
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1051,5 +1100,49 @@ mod tests {
             |_| Some(false),
         );
         assert_eq!(clean, None);
+    }
+
+    #[test]
+    fn other_running_daemons_reports_live_system_or_installer_daemon() {
+        let user = PathBuf::from("/root/.local/state/latchet");
+        let installer = PathBuf::from("/root/.latchet");
+        let system = PathBuf::from("/var/lib/latchet");
+        let others = other_running_daemons_with(
+            &user,
+            Some(user.clone()),
+            Some(installer),
+            Some(system.clone()),
+            |dir| {
+                if dir == system {
+                    DaemonProbe::Running
+                } else {
+                    DaemonProbe::NotRunning
+                }
+            },
+        );
+        assert_eq!(others, vec![system]);
+    }
+
+    #[test]
+    fn other_running_daemons_ignores_permission_denied_dir() {
+        let user = PathBuf::from("/home/u/.local/state/latchet");
+        let installer = PathBuf::from("/home/u/.latchet");
+        let system = PathBuf::from("/var/lib/latchet");
+        // On Unix a stopped 0700 root:root /var/lib/latchet returns EACCES to
+        // non-root callers even when no daemon is running; never treat it as live.
+        let others = other_running_daemons_with(
+            &user,
+            Some(user.clone()),
+            Some(installer),
+            Some(system.clone()),
+            |dir| {
+                if dir == system {
+                    DaemonProbe::PermissionDenied
+                } else {
+                    DaemonProbe::NotRunning
+                }
+            },
+        );
+        assert!(others.is_empty());
     }
 }

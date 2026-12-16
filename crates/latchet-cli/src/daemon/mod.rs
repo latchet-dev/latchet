@@ -30,10 +30,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ring::digest::{digest, SHA256};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
-use latchet_core::node::{Node, NodeConfig, NodeEvent, Target};
+use latchet_core::node::{ConnectionState, Node, NodeConfig, NodeEvent, Target};
 use latchet_core::services::{ExposeOptions, LocalTarget};
 use latchet_core::state::StateLocation;
 use latchet_proto::discovery::JoinCredential;
@@ -451,10 +451,28 @@ async fn run_session(
     config.data_plane_thread =
         std::env::var("LATCHET_DATA_PLANE_THREAD").ok().as_deref() == Some("1");
 
+    let saved_node_id = if options.ephemeral {
+        None
+    } else {
+        latchet_core::state::load(&config.location)
+            .ok()
+            .flatten()
+            .map(|state| state.node_id)
+    };
     let node = match Node::start(config).await {
         Ok(node) => node,
         Err(error) => {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+            if join_token.is_none()
+                && matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
+            {
+                if let Some(expected) = saved_node_id {
+                    let _ = latchet_core::state::clear_identity_if_matches(
+                        &StateLocation::directory(state_dir.clone()),
+                        expected,
+                    );
+                }
+            }
             return Err(missing_key_hint(error, join_token.is_some()));
         }
     };
@@ -524,7 +542,8 @@ async fn run_session(
     // that just moved a large transfer does not stay that big.
     tokio::spawn(crate::sys::malloc::release_when_idle());
 
-    let pump = spawn_event_pump(&node, Arc::clone(&bus));
+    let (removed_tx, mut removed_rx) = oneshot::channel::<ErrorObject>();
+    let pump = spawn_event_pump(&node, Arc::clone(&bus), removed_tx);
     let state = DaemonState {
         inner: Arc::new(StateInner {
             node: node.clone(),
@@ -601,11 +620,15 @@ async fn run_session(
         )
     });
 
+    let mut removed_reason: Option<ErrorObject> = None;
     let waiting = wait_shutdown(shutdown_rx);
     let stop = async {
         tokio::select! {
             _ = crate::sys::signal::shutdown() => {}
             _ = waiting => {}
+            Ok(error) = &mut removed_rx => {
+                removed_reason = Some(error);
+            }
         }
     };
     until_stopped(stop, serve, &shutdown_tx).await;
@@ -619,13 +642,26 @@ async fn run_session(
     pump.abort();
     access_task.stop().await;
     let _ = node.shutdown().await;
+    if let Some(error) = &removed_reason {
+        if !options.ephemeral {
+            let _ = latchet_core::state::clear_identity_if_matches(
+                &StateLocation::directory(state_dir.clone()),
+                node.node_id(),
+            );
+        }
+        print_removed(error, options.json);
+    }
     if let Some((store, digest)) = &secret_sync {
         let mut guard = digest.lock().await;
         if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
             tracing::warn!(error = %error.message, "final Kubernetes Secret state flush failed");
         }
     }
-    let restart = state.inner.restart.lock().expect("restart").take();
+    let restart = if removed_reason.is_some() {
+        None
+    } else {
+        state.inner.restart.lock().expect("restart").take()
+    };
     print_stopped(options.json);
     Ok(match restart {
         Some(previous) => SessionEnd::Restart(previous),
@@ -1190,6 +1226,9 @@ fn print_started(state: &DaemonState, json_output: bool) {
     for line in started_lines(&status, &state.inner.state_dir) {
         println!("{line}");
     }
+    if let Some(notice) = &status.notice {
+        eprintln!("{}: notice: {notice}", latchet_proto::naming::BINARY_NAME);
+    }
 }
 
 fn print_stopped(json_output: bool) {
@@ -1198,6 +1237,61 @@ fn print_stopped(json_output: bool) {
         return;
     }
     println!("{} stopped", latchet_proto::naming::PRODUCT_NAME);
+}
+
+fn is_replaced_error(error: &ErrorObject) -> bool {
+    error.code == ErrorCode::NodeRemoved
+        && (error.message.to_ascii_lowercase().contains("replaced")
+            || error
+                .hint
+                .to_ascii_lowercase()
+                .contains("rejoined with a new identity"))
+}
+
+fn is_network_deleted_error(error: &ErrorObject) -> Option<&str> {
+    let msg_lc = error.message.to_ascii_lowercase();
+    if msg_lc.contains("network") && msg_lc.contains("deleted") {
+        return Some(error.message.as_str());
+    }
+    let hint_lc = error.hint.to_ascii_lowercase();
+    if hint_lc.contains("network") && hint_lc.contains("deleted") {
+        return Some(error.hint.as_str());
+    }
+    None
+}
+
+fn print_removed(error: &ErrorObject, json_output: bool) {
+    let (reason, message) = if is_replaced_error(error) {
+        (
+            "replaced",
+            "This machine rejoined with a new identity; exiting old daemon.",
+        )
+    } else if error.code == ErrorCode::NodeExpired {
+        (
+            "expired",
+            "This node's membership expired; run `latchet login` to rejoin.",
+        )
+    } else if let Some(deleted_msg) = is_network_deleted_error(error) {
+        ("removed", deleted_msg)
+    } else {
+        (
+            "removed",
+            "This node was removed in the panel; run `latchet login` to rejoin.",
+        )
+    };
+    if json_output {
+        println!(
+            "{}",
+            json!({
+                "event": "removed",
+                "reason": reason,
+                "code": error.code.as_str(),
+                "message": message,
+            })
+        );
+        return;
+    }
+    eprintln!("{}: {message}", latchet_proto::naming::BINARY_NAME);
 }
 
 fn unix_now() -> u64 {
@@ -1262,12 +1356,48 @@ impl EventBus {
     }
 }
 
-fn spawn_event_pump(node: &Node, bus: Arc<EventBus>) -> JoinHandle<()> {
+fn spawn_event_pump(
+    node: &Node,
+    bus: Arc<EventBus>,
+    removed_tx: oneshot::Sender<ErrorObject>,
+) -> JoinHandle<()> {
     let node = node.clone();
     tokio::spawn(async move {
+        let mut removed_tx = Some(removed_tx);
         let mut events = node.events();
-        while let Some(event) = events.recv().await {
+        // Catch a terminal removal that arrived before the broadcast receiver subscribed.
+        if let ConnectionState::Failed(error) = node.status().state {
+            if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) {
+                if let Some(tx) = removed_tx.take() {
+                    let _ = tx.send(error);
+                }
+                return;
+            }
+        }
+        while let Some(item) = events.recv_or_lag().await {
+            let event = match item {
+                Ok(event) => event,
+                Err(_skipped) => {
+                    if let ConnectionState::Failed(error) = node.status().state {
+                        if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) {
+                            if let Some(tx) = removed_tx.take() {
+                                let _ = tx.send(error);
+                            }
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            };
             match event {
+                NodeEvent::Control(ConnectionState::Failed(error))
+                    if matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired) =>
+                {
+                    if let Some(tx) = removed_tx.take() {
+                        let _ = tx.send(error);
+                    }
+                    return;
+                }
                 NodeEvent::Connection(connection) => bus.push(EventView {
                     seq: 0,
                     ts: connection.ts,

@@ -837,12 +837,41 @@ fn service_saved_json(
     value
 }
 
-/// Stops early when this machine is already a node, so nobody signs in for nothing.
+/// Stops early when this machine is already a live node, so nobody signs in
+/// for nothing. A running daemon whose membership already ended (`node_removed`
+/// or `node_expired`) is stopped and its dead identity cleared so re-login can
+/// proceed without manual cleanup.
 async fn refuse_if_already_a_node(state_dir: &Path, ephemeral: bool) -> Result<(), ErrorObject> {
     match protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({})).await {
-        Ok(_) => {
+        Ok(status) => {
+            let ended = status.control.state == "failed"
+                && matches!(
+                    status.control.code.as_deref(),
+                    Some("node_removed" | "node_expired")
+                );
+            if ended {
+                let _ = protocol::call_once(state_dir, Method::Down, json!({})).await;
+                for _ in 0..30 {
+                    if protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({}))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if !ephemeral {
+                    if let Ok(node_id) = latchet_proto::identity::NodeId::from_hex(&status.node) {
+                        let _ = latchet_core::state::clear_identity_if_matches(
+                            &latchet_core::state::StateLocation::directory(state_dir.to_path_buf()),
+                            node_id,
+                        );
+                    }
+                }
+                return Ok(());
+            }
             return Err(ErrorObject::new(
-                ErrorCode::InvalidArgument,
+                ErrorCode::AlreadyRunning,
                 "This machine is already a node.",
             )
             .with_hint("To sign in as a new node, run latchet logout first, then latchet login."));

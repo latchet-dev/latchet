@@ -256,6 +256,7 @@ $state = Join-Path $installDir 'state'
 $exe = Join-Path $installDir 'latchet.exe'
 $stateFile = Join-Path $state 'state.json'
 $registered = Test-Path -LiteralPath $stateFile -PathType Leaf
+$hadInitialJoinKey = [bool]$Key
 $networkName = ''
 $oldVersion = ''
 $newVersion = ''
@@ -504,6 +505,9 @@ function Wait-LatchetStatus {
         if ($LASTEXITCODE -eq 0) {
             $status = $result | ConvertFrom-Json
             if ($status.control.state -eq 'registered') { return $status }
+            if ($status.control.state -eq 'failed' -and $status.control.code -in @('node_removed', 'node_expired')) {
+                throw ("failed:{0}" -f $status.control.code)
+            }
         }
         # A daemon that already exited will not connect; its log says why.
         if ($Daemon -and $Daemon.HasExited) { throw 'The node stopped before it connected.' }
@@ -750,6 +754,135 @@ function Write-LatchetPathNote {
     }
 }
 
+# Clears leftover node identity files when the server removed or expired this
+# node and the installer is signing in again to rejoin.
+function Clear-LatchetStaleIdentity {
+    param([string]$StateDir)
+    foreach ($name in 'state.json', 'node.key', 'server-key-next.json', 'local-names.txt', 'cross-org-state.json') {
+        Remove-Item -LiteralPath (Join-Path $StateDir $name) -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# True when the daemon reported node_removed/node_expired or already cleared
+# state.json after removal, so a rerun without a join key can sign in again.
+function Test-LatchetRemovedOnServer {
+    param(
+        [string]$LogPath,
+        [string]$StateDir,
+        [string]$FailedCode = ''
+    )
+    if ($FailedCode -in @('node_removed', 'node_expired')) { return $true }
+    if ($LogPath -and (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
+        foreach ($line in (Get-Content -LiteralPath $LogPath -Tail 40 -ErrorAction SilentlyContinue)) {
+            try { $entry = $line | ConvertFrom-Json } catch { continue }
+            if ($entry.code -in @('node_removed', 'node_expired')) { return $true }
+        }
+    }
+    if ($StateDir -and -not (Test-Path -LiteralPath (Join-Path $StateDir 'state.json') -PathType Leaf)) {
+        return $true
+    }
+    return $false
+}
+
+# Warns when another standard state directory on this machine has a running
+# Latchet daemon (for example a manual foreground daemon alongside the
+# installed system or per-user node).
+function Write-LatchetOtherDaemonWarning {
+    param(
+        [bool]$IsUser = [bool]$User,
+        [bool]$IsEphemeral = [bool]$Ephemeral,
+        [string]$InstalledExe = $exe,
+        [string]$SelectedStateDir = $state,
+        [string]$LocalAppData = [Environment]::GetFolderPath('LocalApplicationData'),
+        [string]$CallerLocalAppData = $(if ($global:LatchetCallerLocalAppData) { $global:LatchetCallerLocalAppData } else { '' }),
+        [string]$ProgramFilesDir = [Environment]::GetFolderPath('ProgramFiles'),
+        [scriptblock]$Probe = $null
+    )
+    if ($IsEphemeral) { return }
+    $candidates = @()
+    if ($IsUser) {
+        if ($LocalAppData) { $candidates += @{ Dir = (Join-Path $LocalAppData 'latchet'); Admin = $false } }
+        if ($ProgramFilesDir) { $candidates += @{ Dir = (Join-Path (Join-Path $ProgramFilesDir 'Latchet') 'state'); Admin = $true } }
+    } else {
+        if ($CallerLocalAppData) { $candidates += @{ Dir = (Join-Path $CallerLocalAppData 'latchet'); Admin = $false } }
+        if ($LocalAppData) { $candidates += @{ Dir = (Join-Path $LocalAppData 'latchet'); Admin = $false } }
+    }
+    $seen = @{}
+    $selectedFull = try { [IO.Path]::GetFullPath($SelectedStateDir).TrimEnd('\', '/').ToLowerInvariant() } catch { $SelectedStateDir.ToLowerInvariant() }
+    foreach ($item in $candidates) {
+        $dir = $item.Dir
+        if (-not $dir) { continue }
+        $full = try { [IO.Path]::GetFullPath($dir).TrimEnd('\', '/').ToLowerInvariant() } catch { $dir.ToLowerInvariant() }
+        if ($full -eq $selectedFull -or $seen.ContainsKey($full)) { continue }
+        $seen[$full] = $true
+        $running = $false
+        if ($Probe) {
+            $running = [bool](& $Probe $dir)
+        } else {
+            $ErrorActionPreference = 'Continue'
+            & $InstalledExe status --state-dir $dir --json 2>$null | Out-Null
+            $running = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = 'Stop'
+        }
+        if ($running) {
+            if ($item.Admin) {
+                Write-LatchetParagraph "Another Latchet daemon is running in $dir. Stop it from an administrator PowerShell so this machine runs one node:"
+            } else {
+                Write-LatchetParagraph "Another Latchet daemon is running in $dir. Stop it so this machine runs one node:"
+            }
+            Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $InstalledExe, $dir)
+        }
+    }
+}
+
+# Runs interactive browser sign-in via `latchet login --env-file` and returns
+# the granted join key, node name, and network name.
+function Invoke-LatchetDeviceLogin {
+    param(
+        [string]$LoginExe,
+        [string]$DownloadDir,
+        [string]$Context = 'install'
+    )
+    # The release build fills in the sign-in site that goes with the download
+    # site; an address the caller already chose wins.
+    $defaultLogin = '@LATCHET_LOGIN_SERVER@'
+    if (-not $env:LATCHET_LOGIN_SERVER -and $defaultLogin -and $defaultLogin -ne ('@' + 'LATCHET_LOGIN_SERVER@')) {
+        $env:LATCHET_LOGIN_SERVER = $defaultLogin
+    }
+    # A task an earlier install left behind has no identity to run; it must not
+    # run while the person signs in, or after the sign-in fails.
+    if (-not $User) { Stop-ScheduledTask -TaskName 'Latchet' -TaskPath '\' -ErrorAction SilentlyContinue }
+    $loginFile = Join-Path $DownloadDir 'login.env'
+    Remove-Item -LiteralPath $loginFile -Force -ErrorAction SilentlyContinue
+    $loginArguments = @('login', '--state-dir', $state, '--env-file', $loginFile)
+    if ($Name) { $loginArguments += @('--name', $Name) }
+    if ($Kind -or $effectiveKind -ceq 'server') { $loginArguments += @('--kind', $effectiveKind) }
+    if ($Network) { $loginArguments += @('--network', $Network) }
+    $ErrorActionPreference = 'Continue'
+    # The sign-in prints its own paragraph: the link, the code, the wait.
+    Write-LatchetGap
+    & $LoginExe @loginArguments
+    $loginExit = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($loginExit -ne 0) {
+        if ($Context -eq 'rejoin') {
+            throw 'Sign-in did not finish. Run the installer again to retry.'
+        }
+        throw 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.'
+    }
+    $grantedKey = ''
+    $grantedName = ''
+    $grantedNetwork = ''
+    foreach ($line in Get-Content -LiteralPath $loginFile) {
+        if ($line -cmatch '\ALATCHET_JOIN=(latchet1[._][A-Za-z0-9._-]+)\z') { $grantedKey = $Matches[1] }
+        if ($line -cmatch '\ALATCHET_NAME=([a-z0-9][a-z0-9-]*)\z') { $grantedName = $Matches[1] }
+        if ($line -cmatch '\ALATCHET_NETWORK=(.+)\z') { $grantedNetwork = $Matches[1] }
+    }
+    Remove-Item -LiteralPath $loginFile -Force -ErrorAction SilentlyContinue
+    if (-not $grantedKey -or -not $grantedName) { throw 'The sign-in did not return a usable key. Run the installer again.' }
+    return @{ Key = $grantedKey; Name = $grantedName; Network = $grantedNetwork }
+}
+
 $launcherSource = @'
 param([string]$Operation = 'Start', [string]$ResultPath)
 $ErrorActionPreference = 'Stop'
@@ -859,6 +992,10 @@ switch ($Operation) {
                 $status = $json | ConvertFrom-Json
                 if ($status.control.state -eq 'registered') {
                     $result = @{ configured = $true; connected = $true; name = $status.name } | ConvertTo-Json -Compress
+                    break
+                }
+                if ($status.control.state -eq 'failed' -and $status.control.code -in @('node_removed', 'node_expired')) {
+                    $result = @{ configured = $true; connected = $false; failed_code = $status.control.code } | ConvertTo-Json -Compress
                     break
                 }
             }
@@ -985,34 +1122,10 @@ try {
     if (-not $Key -and -not $registered) {
         # Sign in as the person running the installer, before anything is installed.
         # The key goes to a file in the private download folder, never to the output.
-        # The release build fills in the sign-in site that goes with the download
-        # site; an address the caller already chose wins.
-        $defaultLogin = '@LATCHET_LOGIN_SERVER@'
-        if (-not $env:LATCHET_LOGIN_SERVER -and $defaultLogin -and $defaultLogin -ne ('@' + 'LATCHET_LOGIN_SERVER@')) {
-            $env:LATCHET_LOGIN_SERVER = $defaultLogin
-        }
-        # A task an earlier install left behind has no identity to run; it must not
-        # run while the person signs in, or after the sign-in fails.
-        if (-not $User) { Stop-ScheduledTask -TaskName 'Latchet' -TaskPath '\' -ErrorAction SilentlyContinue }
-        $loginFile = Join-Path $download 'login.env'
-        $loginArguments = @('login', '--state-dir', $state, '--env-file', $loginFile)
-        if ($Name) { $loginArguments += @('--name', $Name) }
-        if ($Kind -or $effectiveKind -ceq 'server') { $loginArguments += @('--kind', $effectiveKind) }
-        if ($Network) { $loginArguments += @('--network', $Network) }
-        $ErrorActionPreference = 'Continue'
-        # The sign-in prints its own paragraph: the link, the code, the wait.
-        Write-LatchetGap
-        & $verifiedExe @loginArguments
-        $loginExit = $LASTEXITCODE
-        $ErrorActionPreference = 'Stop'
-        if ($loginExit -ne 0) { throw 'Sign-in did not finish, so nothing was installed. Run the installer again to retry.' }
-        foreach ($line in Get-Content -LiteralPath $loginFile) {
-            if ($line -cmatch '\ALATCHET_JOIN=(latchet1[._][A-Za-z0-9._-]+)\z') { $Key = $Matches[1] }
-            if ($line -cmatch '\ALATCHET_NAME=([a-z0-9][a-z0-9-]*)\z') { $nodeName = $Matches[1] }
-            if ($line -cmatch '\ALATCHET_NETWORK=(.+)\z') { $networkName = $Matches[1] }
-        }
-        Remove-Item -LiteralPath $loginFile -Force
-        if (-not $Key -or -not $nodeName) { throw 'The sign-in did not return a usable key. Run the installer again.' }
+        $login = Invoke-LatchetDeviceLogin -LoginExe $verifiedExe -DownloadDir $download -Context 'install'
+        $Key = $login.Key
+        $nodeName = $login.Name
+        $networkName = $login.Network
     }
 
     if ($User) {
@@ -1030,31 +1143,48 @@ try {
         }
         Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
         Set-LatchetSettings
-        $arguments = @('--json', 'up', '--state-dir', ('"{0}"' -f $state))
-        if ($nodeName) { $arguments += @('--name', $nodeName) }
-        if ($Ephemeral) {
-            # An ephemeral node saves nothing, so it takes its settings as options.
-            $arguments += '--ephemeral'
-            if ($Router) { $arguments += '--router' }
-            if ($LocalProxy) { $arguments += '--local-proxy' }
-        }
-        $env:LATCHET_JOIN = $Key
-        try {
-            $daemonLog = Join-Path $installDir 'daemon.log'
-            $daemon = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $daemonLog
-        } finally {
-            Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
-        }
-        try {
-            $status = Wait-LatchetStatus $exe $state $daemon
-        } catch {
-            if (-not $daemon.HasExited) { $daemon.Kill() }
-            $reported = Get-LatchetDaemonError $daemonLog
-            if ($reported) { throw $reported }
-            throw
+        $daemonLog = Join-Path $installDir 'daemon.log'
+        $status = $null
+        for ($attempt = 0; $attempt -lt 2; $attempt++) {
+            $arguments = @('--json', 'up', '--state-dir', ('"{0}"' -f $state))
+            if ($nodeName) { $arguments += @('--name', $nodeName) }
+            if ($Ephemeral) {
+                # An ephemeral node saves nothing, so it takes its settings as options.
+                $arguments += '--ephemeral'
+                if ($Router) { $arguments += '--router' }
+                if ($LocalProxy) { $arguments += '--local-proxy' }
+            }
+            $env:LATCHET_JOIN = $Key
+            try {
+                $daemon = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $daemonLog
+            } finally {
+                Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
+            }
+            try {
+                $status = Wait-LatchetStatus $exe $state $daemon
+                break
+            } catch {
+                $waitError = $_
+                if (-not $daemon.HasExited) { $daemon.Kill() }
+                $failedCode = if ($waitError.Exception.Message -match '\Afailed:(node_removed|node_expired)\z') { $Matches[1] } else { '' }
+                if ($attempt -eq 0 -and $registered -and -not $hadInitialJoinKey -and -not $Ephemeral -and (Test-LatchetRemovedOnServer -LogPath $daemonLog -StateDir $state -FailedCode $failedCode)) {
+                    Write-LatchetParagraph 'This node was removed on the server. Signing in to rejoin...'
+                    Clear-LatchetStaleIdentity -StateDir $state
+                    $registered = $false
+                    $login = Invoke-LatchetDeviceLogin -LoginExe $exe -DownloadDir $download -Context 'rejoin'
+                    $Key = $login.Key
+                    $nodeName = $login.Name
+                    $networkName = $login.Network
+                    continue
+                }
+                $reported = Get-LatchetDaemonError $daemonLog
+                if ($reported) { throw $reported }
+                throw $waitError
+            }
         }
         Write-LatchetResult $status
         Write-LatchetPathNote
+        Write-LatchetOtherDaemonWarning
         Write-LatchetParagraph 'The node runs in the background. To stop it:'
         Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
         return
@@ -1101,12 +1231,43 @@ try {
             throw
         }
         $status = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Status -ResultPath $resultPath
+        if (-not $status.connected -and $registered -and -not $hadInitialJoinKey -and -not $Ephemeral) {
+            $failedCode = if ($status.PSObject.Properties['failed_code']) { [string]$status.failed_code } else { '' }
+            if (Test-LatchetRemovedOnServer -LogPath (Join-Path $installDir 'daemon.log') -StateDir $state -FailedCode $failedCode) {
+                Write-LatchetParagraph 'This node was removed on the server. Signing in to rejoin...'
+                if ((Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue).State -eq 'Running') {
+                    try {
+                        [void](Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Stop -ResultPath $resultPath)
+                    } catch { }
+                    Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
+                }
+                Clear-LatchetStaleIdentity -StateDir $state
+                $registered = $false
+                $login = Invoke-LatchetDeviceLogin -LoginExe $exe -DownloadDir $download -Context 'rejoin'
+                $Key = $login.Key
+                $nodeName = $login.Name
+                $networkName = $login.Network
+                $join = @{ key = $Key; name = $nodeName } | ConvertTo-Json -Compress
+                [IO.File]::WriteAllText($joinFile, $join)
+                Remove-Item -LiteralPath (Join-Path $installDir 'daemon.log'), (Join-Path $installDir 'daemon.log.1') -ErrorAction SilentlyContinue
+                [IO.File]::WriteAllText($firstStart, '')
+                try {
+                    Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+                } catch {
+                    Remove-Item -LiteralPath $firstStart -Force -ErrorAction SilentlyContinue
+                    throw
+                }
+                $status = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Status -ResultPath $resultPath
+            }
+        }
         if (-not $status.configured) {
             Write-LatchetParagraph "Installed $exe." 'Set LATCHET_JOIN and run the installer again to join.'
             Write-LatchetPathNote
+            Write-LatchetOtherDaemonWarning
         } elseif ($status.connected) {
             Write-LatchetResult $status
             Write-LatchetPathNote
+            Write-LatchetOtherDaemonWarning
             Write-LatchetParagraph 'The node starts at boot. To stop it:'
             Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
         } else {

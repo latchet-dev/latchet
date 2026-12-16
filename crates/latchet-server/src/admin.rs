@@ -321,6 +321,9 @@ pub struct KeyCreateParams {
     /// publishes at the domain; the server itself serves nothing new.
     #[serde(default)]
     pub discovery_domain: Option<String>,
+    /// Optional exact node name that this single-use key may replace on join.
+    #[serde(default)]
+    pub replace_name: Option<String>,
 }
 
 /// The delegation scope requested by the operator.
@@ -414,7 +417,22 @@ fn key_create(server: &Server, params: Value) -> Result<Value, ErrorObject> {
         max_uses: params.max_uses,
         delegable,
     };
+    let replace_name = match params.replace_name.as_deref() {
+        Some(text) => Some(NodeName::parse(text).map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("The replace_name {text:?} is not valid: {error}."),
+            )
+        })?),
+        None => None,
+    };
     let locked = params.lock_grant.is_some();
+    if replace_name.is_some() && (locked || server.lock_state().is_some()) {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            "A locked network does not support --replace-name join keys.",
+        ));
+    }
     let discovery_domain = match params.discovery_domain.as_deref() {
         Some(text) => Some(DiscoveryDomain::parse(text).map_err(|error| {
             ErrorObject::new(
@@ -434,6 +452,12 @@ fn key_create(server: &Server, params: Value) -> Result<Value, ErrorObject> {
         )
         .with_hint(
             "Create the key without --short; the full join key carries the lock material.",
+        ));
+    }
+    if replace_name.is_some() && discovery_domain.is_some() {
+        return Err(ErrorObject::new(
+            ErrorCode::Unsupported,
+            "Short join keys do not support --replace-name.",
         ));
     }
     if locked && has_delegable {
@@ -467,7 +491,7 @@ fn key_create(server: &Server, params: Value) -> Result<Value, ErrorObject> {
                     .map_err(|_| internal())?;
                 server.create_join_key_with_secret(request, secret)?
             }
-            None => server.create_join_key(request)?,
+            None => server.create_join_key_replacing(request, replace_name)?,
         },
     };
     let config = server.config();

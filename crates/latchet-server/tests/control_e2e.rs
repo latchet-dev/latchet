@@ -955,3 +955,194 @@ async fn a_registered_node_reconnects_to_the_restored_second_address() {
     node.shutdown().await;
     standby.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_name_key_replaces_existing_node_and_notifies_old_session() {
+    let harness = Harness::start("replace-name").await;
+
+    // First node joins as "workstation".
+    let k1 = harness.admin("key.create", json!({ "reusable": false }));
+    let t1 = JoinToken::parse(k1["token"].as_str().expect("token")).expect("join token");
+    let mut c1 = ControlConfig::from_token(&t1, node_identity());
+    c1.requested_name = Some(NodeName::parse("workstation").expect("name"));
+    let (mut old_node, old_joined) = Node::start(c1).await;
+    assert_eq!(old_joined.name.as_str(), "workstation");
+    let _ = old_node.netmap().await;
+
+    // An ordinary key (no replace_name) must still get a -2 suffix and never kick old_node.
+    let k_plain = harness.admin("key.create", json!({ "reusable": false }));
+    let t_plain = JoinToken::parse(k_plain["token"].as_str().expect("token")).expect("join token");
+    let mut c_plain = ControlConfig::from_token(&t_plain, node_identity());
+    c_plain.requested_name = Some(NodeName::parse("workstation").expect("name"));
+    let (plain_node, plain_joined) = Node::start(c_plain).await;
+    assert_eq!(plain_joined.name.as_str(), "workstation-2");
+    plain_node.shutdown().await;
+
+    // A reusable replace_name key is refused.
+    let bad = admin::request_blocking(
+        &harness.directory,
+        "key.create",
+        json!({ "reusable": true, "replace_name": "workstation" }),
+    );
+    assert!(bad.is_err(), "reusable replace_name key must be refused");
+
+    // A single-use replace_name key replaces the existing "workstation" cleanly
+    // and notifies the running old session with a replacement message.
+    let k_rep = harness.admin(
+        "key.create",
+        json!({ "reusable": false, "replace_name": "workstation" }),
+    );
+    let t_rep = JoinToken::parse(k_rep["token"].as_str().expect("token")).expect("join token");
+    let mut c_rep = ControlConfig::from_token(&t_rep, node_identity());
+    c_rep.requested_name = Some(NodeName::parse("workstation").expect("name"));
+    let (new_node, new_joined) = Node::start(c_rep).await;
+    assert_eq!(new_joined.name.as_str(), "workstation");
+
+    let end = tokio::time::timeout(Duration::from_secs(5), old_node.task)
+        .await
+        .expect("old node ends promptly")
+        .expect("task join");
+    match end {
+        ControlEnd::MembershipEnded(err) => {
+            assert_eq!(err.code, latchet_proto::errors::ErrorCode::NodeRemoved);
+            assert!(
+                err.message.to_ascii_lowercase().contains("replaced"),
+                "expected replacement message, got: {err:?}"
+            );
+        }
+        other => panic!("expected MembershipEnded(NodeRemoved), got {other:?}"),
+    }
+
+    // Active tagged nodes and delegating nodes must NOT be silently replaced
+    // even by a single-use replace_name key; they fall back to `-2`.
+    let k_tagged = harness.admin("key.create", json!({ "reusable": false, "tags": ["prod"] }));
+    let t_tagged =
+        JoinToken::parse(k_tagged["token"].as_str().expect("token")).expect("join token");
+    let mut c_tagged = ControlConfig::from_token(&t_tagged, node_identity());
+    c_tagged.requested_name = Some(NodeName::parse("prod-gw").expect("name"));
+    let (tagged_node, tagged_joined) = Node::start(c_tagged).await;
+    assert_eq!(tagged_joined.name.as_str(), "prod-gw");
+
+    let k_rep_tagged = harness.admin(
+        "key.create",
+        json!({ "reusable": false, "replace_name": "prod-gw" }),
+    );
+    let t_rep_tagged =
+        JoinToken::parse(k_rep_tagged["token"].as_str().expect("token")).expect("join token");
+    let mut c_rep_tagged = ControlConfig::from_token(&t_rep_tagged, node_identity());
+    c_rep_tagged.requested_name = Some(NodeName::parse("prod-gw").expect("name"));
+    let (fallback_tagged, fallback_tagged_joined) = Node::start(c_rep_tagged).await;
+    assert_eq!(
+        fallback_tagged_joined.name.as_str(),
+        "prod-gw-2",
+        "tagged active node must not be silently replaced"
+    );
+
+    let k_del = harness.admin(
+        "key.create",
+        json!({ "reusable": false, "delegable": { "max_children": 2, "max_ttl": 300, "tags": ["child"] } }),
+    );
+    let t_del = JoinToken::parse(k_del["token"].as_str().expect("token")).expect("join token");
+    let mut c_del = ControlConfig::from_token(&t_del, node_identity());
+    c_del.requested_name = Some(NodeName::parse("parent-box").expect("name"));
+    let (del_node, del_joined) = Node::start(c_del).await;
+    assert_eq!(del_joined.name.as_str(), "parent-box");
+
+    let k_rep_del = harness.admin(
+        "key.create",
+        json!({ "reusable": false, "replace_name": "parent-box" }),
+    );
+    let t_rep_del =
+        JoinToken::parse(k_rep_del["token"].as_str().expect("token")).expect("join token");
+    let mut c_rep_del = ControlConfig::from_token(&t_rep_del, node_identity());
+    c_rep_del.requested_name = Some(NodeName::parse("parent-box").expect("name"));
+    let (fallback_del, fallback_del_joined) = Node::start(c_rep_del).await;
+    assert_eq!(
+        fallback_del_joined.name.as_str(),
+        "parent-box-2",
+        "delegating active node must not be silently replaced"
+    );
+
+    fallback_del.shutdown().await;
+    del_node.shutdown().await;
+    fallback_tagged.shutdown().await;
+    tagged_node.shutdown().await;
+    new_node.shutdown().await;
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_key_two_active_clients_surface_notice_without_revoking() {
+    let harness = Harness::start("dup-key").await;
+    let k1 = harness.admin("key.create", json!({ "reusable": false }));
+    let t1 = JoinToken::parse(k1["token"].as_str().expect("token")).expect("join token");
+    let shared_seed = [0x44u8; 32];
+    let id1 = Arc::new(Identity::from_seed(&shared_seed).expect("identity 1"));
+    let mut c1 = ControlConfig::from_token(&t1, id1);
+    c1.requested_name = Some(NodeName::parse("dup-box").expect("name"));
+    let (node1, joined1) = Node::start(c1).await;
+    assert_eq!(joined1.name.as_str(), "dup-box");
+    assert!(
+        joined1.display_notice().is_none(),
+        "first live client should have no duplicate notice"
+    );
+
+    // Second live client starts with the EXACT same node key (copied state dir).
+    let id2 = Arc::new(Identity::from_seed(&shared_seed).expect("identity 2"));
+    let mut c2 = ControlConfig::from_token(&t1, id2);
+    c2.join_secret = None;
+    let (node2, joined2) = Node::start(c2).await;
+    let notice = joined2
+        .display_notice()
+        .expect("second concurrent client with same key must get duplicate-key notice");
+    assert!(
+        notice.to_ascii_lowercase().contains("duplicate node key"),
+        "expected duplicate-key notice, got: {notice}"
+    );
+
+    // Presenting the live key again WITH a fresh join key is refused with
+    // InvalidParams (transient reconnect state on the client) without consuming
+    // the join key or revoking node1.
+    let k2 = harness.admin("key.create", json!({ "reusable": false }));
+    let t2 = JoinToken::parse(k2["token"].as_str().expect("token")).expect("join token");
+    let id3 = Arc::new(Identity::from_seed(&shared_seed).expect("identity 3"));
+    let c3 = ControlConfig::from_token(&t2, id3);
+    let (events_tx, mut events_rx) = mpsc::channel(32);
+    let (handle3, task3) = ControlClient::new(c3).start(events_tx);
+    let task3 = tokio::spawn(task3);
+    let mut saw_invalid_params = false;
+    for _ in 0..10 {
+        if let ControlEvent::State(latchet_core::control::ControlState::Reconnecting {
+            code: Some(latchet_proto::errors::ErrorCode::InvalidParams),
+            ..
+        }) = next_event(&mut events_rx).await
+        {
+            saw_invalid_params = true;
+            break;
+        }
+    }
+    assert!(
+        saw_invalid_params,
+        "live key with fresh join secret must be refused with InvalidParams"
+    );
+    handle3.shutdown();
+    drop(handle3);
+    let _ = tokio::time::timeout(Duration::from_secs(5), task3).await;
+
+    // Verify node1 was NEVER revoked and is still online.
+    let listed = harness.admin("node.list", json!({}));
+    let nodes = listed["nodes"].as_array().expect("nodes array");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["name"].as_str(), Some("dup-box"));
+    assert_eq!(nodes[0]["online"].as_bool(), Some(true));
+
+    // Verify k2 was NOT burned (a different fresh node can still join with it).
+    let (fresh_node, fresh_joined) =
+        Node::start(ControlConfig::from_token(&t2, node_identity())).await;
+    assert!(!fresh_joined.name.as_str().is_empty());
+    fresh_node.shutdown().await;
+
+    node2.shutdown().await;
+    node1.shutdown().await;
+    harness.stop().await;
+}
