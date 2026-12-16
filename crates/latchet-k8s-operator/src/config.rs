@@ -1,0 +1,1070 @@
+//! Operator configuration, Service annotations, and desired proxy plan parsing.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use latchet_proto::identity::{NodeName, Tag};
+use latchet_proto::naming;
+use latchet_proto::policy::Proto;
+use ring::digest::{digest, SHA256};
+use serde_json::Value;
+
+/// LoadBalancer class handled by this operator.
+pub const LOAD_BALANCER_CLASS: &str = "latchet.dev/lb";
+/// Finalizer added to managed Services so proxy pods log out before deletion finishes.
+pub const FINALIZER: &str = "latchet.dev/finalizer";
+
+/// Annotation enabling cluster Service publishing into the private network.
+pub const ANN_EXPOSE: &str = "latchet.dev/expose";
+/// Annotation configuring cluster-to-private-node egress forwarding (`<node>:<port>` or `<node>`).
+pub const ANN_TARGET: &str = "latchet.dev/target";
+/// Optional annotation overriding the default `<service>-<namespace>` node name.
+pub const ANN_NODE_NAME: &str = "latchet.dev/node-name";
+/// Optional annotation enabling PROXY protocol v2 on exposed TCP ports.
+pub const ANN_PROXY_PROTOCOL: &str = "latchet.dev/proxy-protocol";
+/// Optional comma-separated `key=value` pod label selector for egress NetworkPolicy.
+pub const ANN_ALLOW_FROM: &str = "latchet.dev/allow-from";
+/// Optional comma-separated tags (honored only with a scoped cloud token provider).
+pub const ANN_TAGS: &str = "latchet.dev/tags";
+/// Optional replica count annotation (values above 1 are rejected until multi-replica spec lands).
+pub const ANN_REPLICAS: &str = "latchet.dev/replicas";
+
+/// Label marking all resources created and owned by this operator.
+pub const LABEL_MANAGED_BY: &str = "app.kubernetes.io/managed-by";
+/// Value of [`LABEL_MANAGED_BY`].
+pub const MANAGED_BY_VALUE: &str = "latchet-operator";
+/// Label identifying one proxy group inside the proxy namespace.
+pub const LABEL_PROXY: &str = "latchet.dev/proxy";
+/// Label recording the owner Service's namespace.
+pub const LABEL_SVC_NAMESPACE: &str = "latchet.dev/service-namespace";
+/// Label recording the owner Service's name.
+pub const LABEL_SVC_NAME: &str = "latchet.dev/service-name";
+/// Label recording the owner Service's UID.
+pub const LABEL_SVC_UID: &str = "latchet.dev/service-uid";
+/// Label recording the proxy mode (`expose`, `loadbalancer`, or `egress`).
+pub const LABEL_MODE: &str = "latchet.dev/mode";
+/// Label recording the role of a managed object (`proxy`, `config`, `status`, `rbac`, `netpol`).
+pub const LABEL_ROLE: &str = "latchet.dev/role";
+
+/// Default container image for proxy pods.
+pub fn default_proxy_image() -> String {
+    format!("{}:{}", naming::CONTAINER_IMAGE, naming::PRODUCT_VERSION)
+}
+
+/// Runtime settings for the operator process.
+#[derive(Debug, Clone)]
+pub struct OperatorConfig {
+    /// Human-readable cluster name reported in proxy node hostnames.
+    pub cluster_name: String,
+    /// Namespace where the operator creates isolated proxy Deployments and ConfigMaps.
+    pub proxy_namespace: String,
+    /// Optional single namespace to watch (`None` watches Services cluster-wide).
+    pub watch_namespace: Option<String>,
+    /// Container image run inside each managed proxy Deployment.
+    pub proxy_image: String,
+    /// Image pull policy for proxy pods (`IfNotPresent`, `Always`, `Never`).
+    pub proxy_image_pull_policy: String,
+    /// CPU request for proxy containers (e.g. `25m`).
+    pub proxy_cpu_request: String,
+    /// Memory request for proxy containers (e.g. `32Mi`).
+    pub proxy_memory_request: String,
+    /// Memory limit for proxy containers (e.g. `256Mi`).
+    pub proxy_memory_limit: String,
+    /// Periodic full reconciliation interval in seconds.
+    pub resync_seconds: u64,
+    /// Whether to write `NetworkPolicy` resources (enabled by default).
+    pub manage_network_policies: bool,
+}
+
+impl OperatorConfig {
+    /// Validates static configuration before contacting Kubernetes.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.cluster_name.is_empty()
+            || self.cluster_name.len() > 63
+            || !self
+                .cluster_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "cluster name `{}` must be 1..=63 ASCII letters, digits, '-', '_', or '.'",
+                self.cluster_name
+            ));
+        }
+        validate_k8s_label_name(&self.proxy_namespace, "proxy namespace")?;
+        if let Some(ns) = &self.watch_namespace {
+            validate_k8s_label_name(ns, "watch namespace")?;
+        }
+        if self.proxy_image.trim().is_empty() {
+            return Err("proxy image must not be empty".to_owned());
+        }
+        if !matches!(
+            self.proxy_image_pull_policy.as_str(),
+            "Always" | "IfNotPresent" | "Never"
+        ) {
+            return Err(format!(
+                "invalid image pull policy `{}` (expected Always, IfNotPresent, or Never)",
+                self.proxy_image_pull_policy
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Which workflow a managed Kubernetes Service uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyMode {
+    /// `latchet.dev/expose: "true"` publishing a cluster Service to the private network.
+    Expose,
+    /// `type: LoadBalancer` + `loadBalancerClass: latchet.dev/lb` with status writeback.
+    LoadBalancer,
+    /// `latchet.dev/target: "<node>:<port>"` giving cluster pods access to a private node.
+    Egress,
+}
+
+impl ProxyMode {
+    /// Stable lowercase mode name used in Kubernetes labels and logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ProxyMode::Expose => "expose",
+            ProxyMode::LoadBalancer => "loadbalancer",
+            ProxyMode::Egress => "egress",
+        }
+    }
+
+    /// True when this proxy publishes cluster ports into the private network.
+    pub const fn is_ingress_to_cluster(self) -> bool {
+        matches!(self, ProxyMode::Expose | ProxyMode::LoadBalancer)
+    }
+}
+
+/// One port mapping handled by a proxy pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServicePortPlan {
+    /// Optional port name from the Service spec (used in Endpoints).
+    pub name: String,
+    /// Transport protocol.
+    pub proto: Proto,
+    /// Port exposed on the Kubernetes Service (or overlay port in expose/LB mode).
+    pub service_port: u16,
+    /// Unprivileged port the egress proxy pod binds on its pod IP.
+    pub proxy_listen_port: u16,
+    /// Destination port on the remote private node (egress mode) or Service port (expose mode).
+    pub target_port: u16,
+}
+
+/// Fully validated reconciliation plan for one managed Kubernetes Service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServicePlan {
+    /// Service namespace.
+    pub namespace: String,
+    /// Service name.
+    pub name: String,
+    /// Service UID.
+    pub uid: String,
+    /// Deterministic Kubernetes resource prefix (`<= 63` RFC 1123 chars) in `proxy_namespace`.
+    pub proxy_name: String,
+    /// Requested Latchet node name in the private network.
+    pub node_name: NodeName,
+    /// Informational hostname reported during registration (`k8s-svc:<cluster>/<ns>/<svc>`).
+    pub registration_hostname: String,
+    /// Operating mode.
+    pub mode: ProxyMode,
+    /// Service ClusterIP (when concrete, needed for UDP expose targets).
+    pub cluster_ip: Option<IpAddr>,
+    /// Enable PROXY protocol v2 on TCP expose ports.
+    pub proxy_protocol: bool,
+    /// Remote private network target node name (egress mode only).
+    pub egress_target_node: Option<String>,
+    /// Optional pod label selector restricting egress sources inside `namespace`.
+    pub allow_from_labels: BTreeMap<String, String>,
+    /// Optional tags requested via `latchet.dev/tags` (enforced only by scoped cloud tokens).
+    pub requested_tags: Vec<Tag>,
+    /// Ports to publish or forward.
+    pub ports: Vec<ServicePortPlan>,
+}
+
+/// Minimal view of a Kubernetes `v1/Service` extracted from API JSON.
+#[derive(Debug, Clone)]
+pub struct K8sService {
+    /// `metadata.namespace`.
+    pub namespace: String,
+    /// `metadata.name`.
+    pub name: String,
+    /// `metadata.uid`.
+    pub uid: String,
+    /// `metadata.deletionTimestamp` is present.
+    pub deleting: bool,
+    /// `metadata.finalizers`.
+    pub finalizers: Vec<String>,
+    /// `metadata.annotations`.
+    pub annotations: BTreeMap<String, String>,
+    /// `spec.type` (defaults to `ClusterIP`).
+    pub service_type: String,
+    /// `spec.loadBalancerClass`.
+    pub load_balancer_class: Option<String>,
+    /// `spec.clusterIP`.
+    pub cluster_ip: Option<String>,
+    /// `spec.selector`.
+    pub selector: BTreeMap<String, String>,
+    /// `spec.ports`.
+    pub ports: Vec<K8sServicePort>,
+    /// Existing `status.loadBalancer.ingress` entries.
+    pub lb_ingress: Vec<(Option<String>, Option<String>)>,
+}
+
+/// One entry in `Service.spec.ports`.
+#[derive(Debug, Clone)]
+pub struct K8sServicePort {
+    /// Port name (may be empty for single-port Services).
+    pub name: String,
+    /// `TCP` or `UDP` (Kubernetes defaults to `TCP`).
+    pub protocol: String,
+    /// Service port number.
+    pub port: u16,
+    /// Explicit numeric `targetPort`, if set as an integer.
+    pub target_port: Option<u16>,
+}
+
+/// Result of classifying a Kubernetes `Service`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceDisposition {
+    /// Not managed by Latchet (and carries no Latchet finalizer).
+    Ignored,
+    /// Service is being deleted or no longer opts into Latchet; tear down its proxy.
+    Cleanup {
+        /// Deterministic proxy resource prefix to remove.
+        proxy_name: String,
+        /// True when the Service still carries `FINALIZER`.
+        has_finalizer: bool,
+        /// True when `status.loadBalancer` should be cleared (Service still alive and not deleting).
+        clear_lb_status: bool,
+    },
+    /// Service opted into Latchet, but its annotations or spec are invalid.
+    Invalid {
+        /// Human-readable error explaining what to fix.
+        reason: String,
+    },
+    /// Service is managed and valid.
+    Manage(Box<ServicePlan>),
+}
+
+impl K8sService {
+    /// Parses a Kubernetes `v1/Service` JSON object.
+    pub fn from_json(value: &Value) -> Result<Self, String> {
+        let meta = value
+            .get("metadata")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "Service JSON missing metadata".to_owned())?;
+        let namespace = meta
+            .get("namespace")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Service metadata missing namespace".to_owned())?
+            .to_owned();
+        let name = meta
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Service metadata missing name".to_owned())?
+            .to_owned();
+        let uid = meta
+            .get("uid")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let deleting = meta
+            .get("deletionTimestamp")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let finalizers = meta
+            .get("finalizers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let annotations = meta
+            .get("annotations")
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let spec = value.get("spec").and_then(Value::as_object);
+        let service_type = spec
+            .and_then(|s| s.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("ClusterIP")
+            .to_owned();
+        let load_balancer_class = spec
+            .and_then(|s| s.get("loadBalancerClass"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let cluster_ip = spec
+            .and_then(|s| s.get("clusterIP"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let selector = spec
+            .and_then(|s| s.get("selector"))
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ports = spec
+            .and_then(|s| s.get("ports"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let port_u64 = item.get("port")?.as_u64()?;
+                        let port = u16::try_from(port_u64).ok()?;
+                        if port == 0 {
+                            return None;
+                        }
+                        let protocol = item
+                            .get("protocol")
+                            .and_then(Value::as_str)
+                            .unwrap_or("TCP")
+                            .to_ascii_uppercase();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let target_port = item
+                            .get("targetPort")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u16::try_from(v).ok())
+                            .filter(|&p| p > 0);
+                        Some(K8sServicePort {
+                            name,
+                            protocol,
+                            port,
+                            target_port,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let lb_ingress = value
+            .pointer("/status/loadBalancer/ingress")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|entry| {
+                        let ip = entry
+                            .get("ip")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let host = entry
+                            .get("hostname")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        (host, ip)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(Self {
+            namespace,
+            name,
+            uid,
+            deleting,
+            finalizers,
+            annotations,
+            service_type,
+            load_balancer_class,
+            cluster_ip,
+            selector,
+            ports,
+            lb_ingress,
+        })
+    }
+
+    /// True when `FINALIZER` is present on this Service.
+    pub fn has_finalizer(&self) -> bool {
+        self.finalizers.iter().any(|f| f == FINALIZER)
+    }
+
+    /// Classifies this Service into ignored, cleanup, invalid, or a concrete proxy plan.
+    pub fn classify(&self, cluster_name: &str) -> ServiceDisposition {
+        let proxy_name = proxy_resource_name(&self.namespace, &self.name);
+        let has_finalizer = self.has_finalizer();
+
+        let is_lb = self.service_type == "LoadBalancer"
+            && self.load_balancer_class.as_deref() == Some(LOAD_BALANCER_CLASS);
+        let is_expose = self
+            .annotations
+            .get(ANN_EXPOSE)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let raw_target = self
+            .annotations
+            .get(ANN_TARGET)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+
+        let opted_in = is_lb || is_expose || raw_target.is_some();
+
+        if self.deleting || !opted_in {
+            if has_finalizer {
+                return ServiceDisposition::Cleanup {
+                    proxy_name,
+                    has_finalizer: true,
+                    clear_lb_status: !self.deleting
+                        && !self.lb_ingress.is_empty()
+                        && self.load_balancer_class.as_deref() == Some(LOAD_BALANCER_CLASS),
+                };
+            }
+            return ServiceDisposition::Ignored;
+        }
+
+        // Validate mutually exclusive modes.
+        if raw_target.is_some() && (is_lb || is_expose) {
+            return ServiceDisposition::Invalid {
+                reason: format!(
+                    "Service {}/{} cannot combine `{ANN_TARGET}` with `{ANN_EXPOSE}` or `loadBalancerClass: {LOAD_BALANCER_CLASS}`.",
+                    self.namespace, self.name
+                ),
+            };
+        }
+
+        // Reject multi-replica requests explicitly until the multi-replica spec is implemented.
+        if let Some(raw_replicas) = self.annotations.get(ANN_REPLICAS) {
+            match raw_replicas.trim().parse::<u32>() {
+                Ok(1) => {}
+                Ok(n) => {
+                    return ServiceDisposition::Invalid {
+                        reason: format!(
+                            "Service {}/{} sets `{ANN_REPLICAS}={n}`, but multi-replica proxies are not implemented yet (only 1 is supported).",
+                            self.namespace, self.name
+                        ),
+                    };
+                }
+                Err(_) => {
+                    return ServiceDisposition::Invalid {
+                        reason: format!(
+                            "Service {}/{} has invalid `{ANN_REPLICAS}` value `{raw_replicas}`.",
+                            self.namespace, self.name
+                        ),
+                    };
+                }
+            }
+        }
+
+        let mode = if raw_target.is_some() {
+            ProxyMode::Egress
+        } else if is_lb {
+            ProxyMode::LoadBalancer
+        } else {
+            ProxyMode::Expose
+        };
+
+        let node_name = match self.annotations.get(ANN_NODE_NAME).map(|s| s.trim()) {
+            Some(custom) if !custom.is_empty() => match NodeName::parse(custom) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    return ServiceDisposition::Invalid {
+                        reason: format!(
+                            "Service {}/{} has invalid `{ANN_NODE_NAME}` value `{custom}` (must be a lowercase DNS label 1..=63 chars).",
+                            self.namespace, self.name
+                        ),
+                    };
+                }
+            },
+            _ => default_node_name(&self.namespace, &self.name),
+        };
+
+        let proxy_protocol = self
+            .annotations
+            .get(ANN_PROXY_PROTOCOL)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+
+        let requested_tags = match parse_tags(self.annotations.get(ANN_TAGS).map(String::as_str)) {
+            Ok(tags) => tags,
+            Err(reason) => {
+                return ServiceDisposition::Invalid {
+                    reason: format!("Service {}/{}: {reason}", self.namespace, self.name),
+                };
+            }
+        };
+
+        if self.ports.is_empty() {
+            return ServiceDisposition::Invalid {
+                reason: format!(
+                    "Service {}/{} declares no ports to publish or forward.",
+                    self.namespace, self.name
+                ),
+            };
+        }
+
+        let cluster_ip = self
+            .cluster_ip
+            .as_deref()
+            .filter(|ip| !ip.is_empty() && !ip.eq_ignore_ascii_case("none"))
+            .and_then(|ip| ip.parse::<IpAddr>().ok());
+
+        let registration_hostname =
+            registration_hostname(cluster_name, &self.namespace, &self.name);
+
+        match mode {
+            ProxyMode::Expose | ProxyMode::LoadBalancer => {
+                let mut ports = Vec::with_capacity(self.ports.len());
+                for sp in &self.ports {
+                    let proto = match sp.protocol.as_str() {
+                        "TCP" => Proto::Tcp,
+                        "UDP" => Proto::Udp,
+                        other => {
+                            return ServiceDisposition::Invalid {
+                                reason: format!(
+                                    "Service {}/{} uses unsupported protocol `{other}` (only TCP and UDP are supported).",
+                                    self.namespace, self.name
+                                ),
+                            };
+                        }
+                    };
+                    if proto == Proto::Udp && cluster_ip.is_none() {
+                        return ServiceDisposition::Invalid {
+                            reason: format!(
+                                "Service {}/{} exposes UDP port {} without a concrete ClusterIP (headless UDP Services are not supported).",
+                                self.namespace, self.name, sp.port
+                            ),
+                        };
+                    }
+                    ports.push(ServicePortPlan {
+                        name: sp.name.clone(),
+                        proto,
+                        service_port: sp.port,
+                        proxy_listen_port: sp.port,
+                        target_port: sp.port,
+                    });
+                }
+                ServiceDisposition::Manage(Box::new(ServicePlan {
+                    namespace: self.namespace.clone(),
+                    name: self.name.clone(),
+                    uid: self.uid.clone(),
+                    proxy_name,
+                    node_name,
+                    registration_hostname,
+                    mode,
+                    cluster_ip,
+                    proxy_protocol,
+                    egress_target_node: None,
+                    allow_from_labels: BTreeMap::new(),
+                    requested_tags,
+                    ports,
+                }))
+            }
+            ProxyMode::Egress => {
+                if !self.selector.is_empty() {
+                    return ServiceDisposition::Invalid {
+                        reason: format!(
+                            "Egress Service {}/{} must omit `spec.selector` so the operator can manage its Endpoints (use `{ANN_ALLOW_FROM}` to restrict source pods via NetworkPolicy).",
+                            self.namespace, self.name
+                        ),
+                    };
+                }
+                if proxy_protocol {
+                    return ServiceDisposition::Invalid {
+                        reason: format!(
+                            "Service {}/{}: `{ANN_PROXY_PROTOCOL}` applies only to exposed services, not `{ANN_TARGET}` egress.",
+                            self.namespace, self.name
+                        ),
+                    };
+                }
+                let raw_target = raw_target.expect("egress mode requires target");
+                let (target_node, explicit_port) = match parse_egress_target(raw_target) {
+                    Ok(parsed) => parsed,
+                    Err(reason) => {
+                        return ServiceDisposition::Invalid {
+                            reason: format!(
+                                "Service {}/{} has invalid `{ANN_TARGET}`: {reason}",
+                                self.namespace, self.name
+                            ),
+                        };
+                    }
+                };
+                if explicit_port.is_some() && self.ports.len() > 1 {
+                    return ServiceDisposition::Invalid {
+                        reason: format!(
+                            "Service {}/{} has {} ports with single-port `{ANN_TARGET}={raw_target}`; omit `:PORT` in `{ANN_TARGET}` to forward each Service port 1:1.",
+                            self.namespace,
+                            self.name,
+                            self.ports.len()
+                        ),
+                    };
+                }
+                let allow_from_labels = match parse_label_selector(
+                    self.annotations.get(ANN_ALLOW_FROM).map(String::as_str),
+                ) {
+                    Ok(labels) => labels,
+                    Err(reason) => {
+                        return ServiceDisposition::Invalid {
+                            reason: format!(
+                                "Service {}/{} has invalid `{ANN_ALLOW_FROM}`: {reason}",
+                                self.namespace, self.name
+                            ),
+                        };
+                    }
+                };
+                let mut ports = Vec::with_capacity(self.ports.len());
+                let mut used_listen_ports = std::collections::BTreeSet::new();
+                for (index, sp) in self.ports.iter().enumerate() {
+                    let proto = match sp.protocol.as_str() {
+                        "TCP" => Proto::Tcp,
+                        "UDP" => Proto::Udp,
+                        other => {
+                            return ServiceDisposition::Invalid {
+                                reason: format!(
+                                    "Service {}/{} uses unsupported protocol `{other}`.",
+                                    self.namespace, self.name
+                                ),
+                            };
+                        }
+                    };
+                    let remote_port = explicit_port.unwrap_or(sp.port);
+                    let listen_port = pick_unprivileged_port(
+                        sp.target_port.unwrap_or(sp.port),
+                        index,
+                        &mut used_listen_ports,
+                    );
+                    ports.push(ServicePortPlan {
+                        name: sp.name.clone(),
+                        proto,
+                        service_port: sp.port,
+                        proxy_listen_port: listen_port,
+                        target_port: remote_port,
+                    });
+                }
+                ServiceDisposition::Manage(Box::new(ServicePlan {
+                    namespace: self.namespace.clone(),
+                    name: self.name.clone(),
+                    uid: self.uid.clone(),
+                    proxy_name,
+                    node_name,
+                    registration_hostname,
+                    mode,
+                    cluster_ip,
+                    proxy_protocol: false,
+                    egress_target_node: Some(target_node),
+                    allow_from_labels,
+                    requested_tags,
+                    ports,
+                }))
+            }
+        }
+    }
+}
+
+/// Deterministic RFC 1123 resource name for one `(namespace, service)` pair (`<= 63` chars).
+pub fn proxy_resource_name(namespace: &str, service: &str) -> String {
+    let hash = short_hash(&format!("{namespace}/{service}"));
+    let prefix = "latchet-svc-";
+    // Reserve space for `-<8hex>` and suffixes like `-status` (7 chars) or `-netpol` (7 chars).
+    let max_slug = 63 - prefix.len() - 1 - hash.len() - 7;
+    let raw = format!("{service}-{namespace}");
+    let slug = sanitize_label_prefix(&raw, max_slug);
+    format!("{prefix}{slug}-{hash}")
+}
+
+/// Default Latchet node name `<service>-<namespace>`, truncated with a hash if longer than 63 chars.
+pub fn default_node_name(namespace: &str, service: &str) -> NodeName {
+    let raw = format!("{service}-{namespace}");
+    if let Ok(name) = NodeName::parse(&raw) {
+        return name;
+    }
+    let hash = short_hash(&format!("{namespace}/{service}"));
+    let slug = sanitize_label_prefix(&raw, 63 - 1 - hash.len());
+    let candidate = format!("{slug}-{hash}");
+    NodeName::parse(&candidate).expect("sanitized fallback node name is always valid")
+}
+
+/// Informational registration hostname `k8s-svc:<cluster>/<namespace>/<service>` (<= 253 ASCII).
+pub fn registration_hostname(cluster: &str, namespace: &str, service: &str) -> String {
+    let full = format!("k8s-svc:{cluster}/{namespace}/{service}");
+    if full.len() <= 253 {
+        full
+    } else {
+        full[..253].to_owned()
+    }
+}
+
+fn short_hash(input: &str) -> String {
+    let d = digest(&SHA256, input.as_bytes());
+    hex::encode(&d.as_ref()[..4])
+}
+
+fn sanitize_label_prefix(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    let mut prev_dash = false;
+    for byte in raw.bytes() {
+        let b = byte.to_ascii_lowercase();
+        let ch = if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_dash = false;
+            b as char
+        } else if !prev_dash {
+            prev_dash = true;
+            '-'
+        } else {
+            continue;
+        };
+        if out.len() >= max_len {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "svc".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn pick_unprivileged_port(
+    preferred: u16,
+    index: usize,
+    used: &mut std::collections::BTreeSet<u16>,
+) -> u16 {
+    let candidate = if preferred >= 1024 {
+        preferred
+    } else {
+        10000u16.saturating_add(preferred)
+    };
+    if used.insert(candidate) {
+        return candidate;
+    }
+    let mut fallback = 20000u16.saturating_add(index as u16);
+    while !used.insert(fallback) {
+        fallback = fallback.saturating_add(1);
+    }
+    fallback
+}
+
+/// Validates an egress target (`<node>:<port>` or `<node>`), forbidding whitespace and control chars.
+fn parse_egress_target(raw: &str) -> Result<(String, Option<u16>), String> {
+    if raw.is_empty() || raw.len() > 260 {
+        return Err("target must be 1..=260 characters".to_owned());
+    }
+    if raw
+        .bytes()
+        .any(|b| !matches!(b, 0x21..=0x7e) || b == b';' || b == b'"' || b == b'\'')
+    {
+        return Err("target must contain only printable non-whitespace characters".to_owned());
+    }
+    let (host, port) = match raw.rsplit_once(':') {
+        Some((h, p)) => {
+            let parsed_port = p
+                .parse::<u16>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("invalid port `{p}` in target `{raw}`"))?;
+            (h, Some(parsed_port))
+        }
+        None => (raw, None),
+    };
+    validate_target_node(host)?;
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+fn validate_target_node(host: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err("target node name must be 1..=253 characters".to_owned());
+    }
+    // Accept either a single NodeName label, a 64-hex NodeId, or a dot-separated DNS name.
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Err("target node name must not be empty".to_owned());
+    }
+    for label in trimmed.split('.') {
+        if NodeName::parse(&label.to_ascii_lowercase()).is_err() {
+            return Err(format!("`{host}` is not a valid private node or DNS name"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_tags(raw: Option<&str>) -> Result<Vec<Tag>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut tags = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tag =
+            Tag::parse(trimmed).map_err(|_| format!("invalid tag `{trimmed}` in `{ANN_TAGS}`"))?;
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    if tags.len() > 16 {
+        return Err(format!("`{ANN_TAGS}` may list at most 16 tags"));
+    }
+    Ok(tags)
+}
+
+fn parse_label_selector(raw: Option<&str>) -> Result<BTreeMap<String, String>, String> {
+    let Some(raw) = raw else {
+        return Ok(BTreeMap::new());
+    };
+    let mut map = BTreeMap::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err(format!("selector `{trimmed}` must use `key=value` format"));
+        };
+        let k = k.trim();
+        let v = v.trim();
+        validate_k8s_label_key(k)?;
+        validate_k8s_label_value(v)?;
+        map.insert(k.to_owned(), v.to_owned());
+    }
+    Ok(map)
+}
+
+pub(crate) fn validate_k8s_label_name(value: &str, what: &str) -> Result<(), String> {
+    let ok = !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value
+            .as_bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !ok {
+        return Err(format!(
+            "`{value}` is not a valid Kubernetes {what} (RFC 1123 label)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_k8s_label_key(key: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 253 + 1 + 63 {
+        return Err(format!("invalid label key `{key}`"));
+    }
+    let (prefix, name) = match key.split_once('/') {
+        Some((p, n)) => (Some(p), n),
+        None => (None, key),
+    };
+    if let Some(p) = prefix {
+        if p.is_empty()
+            || p.len() > 253
+            || !p
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            || p.contains("..")
+            || p.starts_with('.')
+            || p.ends_with('.')
+        {
+            return Err(format!("invalid label key prefix `{p}`"));
+        }
+    }
+    validate_k8s_label_segment(name, "label key name")
+}
+
+fn validate_k8s_label_value(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    validate_k8s_label_segment(value, "label value")
+}
+
+fn validate_k8s_label_segment(seg: &str, what: &str) -> Result<(), String> {
+    let ok = !seg.is_empty()
+        && seg.len() <= 63
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && seg
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && seg.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric);
+    if !ok {
+        return Err(format!("invalid Kubernetes {what} `{seg}`"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn classifies_expose_loadbalancer_and_egress_services() {
+        let expose = K8sService::from_json(&json!({
+            "metadata": {
+                "namespace": "shop",
+                "name": "web",
+                "uid": "uid-1",
+                "annotations": { "latchet.dev/expose": "true" }
+            },
+            "spec": {
+                "type": "ClusterIP",
+                "clusterIP": "10.43.0.10",
+                "ports": [{"name": "http", "port": 80, "protocol": "TCP"}]
+            }
+        }))
+        .unwrap();
+        let ServiceDisposition::Manage(plan) = expose.classify("prod") else {
+            panic!("expected manage");
+        };
+        assert_eq!(plan.mode, ProxyMode::Expose);
+        assert_eq!(plan.node_name.as_str(), "web-shop");
+        assert_eq!(plan.registration_hostname, "k8s-svc:prod/shop/web");
+        assert_eq!(plan.ports.len(), 1);
+        assert_eq!(plan.ports[0].service_port, 80);
+
+        let lb = K8sService::from_json(&json!({
+            "metadata": {
+                "namespace": "shop",
+                "name": "api",
+                "uid": "uid-2",
+                "annotations": { "latchet.dev/node-name": "shop-api" }
+            },
+            "spec": {
+                "type": "LoadBalancer",
+                "loadBalancerClass": "latchet.dev/lb",
+                "clusterIP": "10.43.0.11",
+                "ports": [{"port": 8443, "protocol": "TCP"}]
+            }
+        }))
+        .unwrap();
+        let ServiceDisposition::Manage(lb_plan) = lb.classify("prod") else {
+            panic!("expected manage lb");
+        };
+        assert_eq!(lb_plan.mode, ProxyMode::LoadBalancer);
+        assert_eq!(lb_plan.node_name.as_str(), "shop-api");
+
+        let egress = K8sService::from_json(&json!({
+            "metadata": {
+                "namespace": "app",
+                "name": "private-db",
+                "uid": "uid-3",
+                "annotations": {
+                    "latchet.dev/target": "db:5432",
+                    "latchet.dev/allow-from": "app=backend,tier=api"
+                }
+            },
+            "spec": {
+                "type": "ClusterIP",
+                "ports": [{"name": "pg", "port": 80, "protocol": "TCP"}]
+            }
+        }))
+        .unwrap();
+        let ServiceDisposition::Manage(egress_plan) = egress.classify("prod") else {
+            panic!("expected manage egress");
+        };
+        assert_eq!(egress_plan.mode, ProxyMode::Egress);
+        assert_eq!(egress_plan.egress_target_node.as_deref(), Some("db"));
+        assert_eq!(egress_plan.ports[0].service_port, 80);
+        // Port 80 is remapped to an unprivileged listen port for uid 10001.
+        assert_eq!(egress_plan.ports[0].proxy_listen_port, 10080);
+        assert_eq!(egress_plan.ports[0].target_port, 5432);
+        assert_eq!(
+            egress_plan.allow_from_labels.get("app").map(String::as_str),
+            Some("backend")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_combinations_and_other_load_balancer_classes() {
+        let other_lb = K8sService::from_json(&json!({
+            "metadata": {"namespace": "default", "name": "aws-lb", "uid": "u1"},
+            "spec": {
+                "type": "LoadBalancer",
+                "loadBalancerClass": "service.k8s.aws/nlb",
+                "ports": [{"port": 80}]
+            }
+        }))
+        .unwrap();
+        assert_eq!(other_lb.classify("c"), ServiceDisposition::Ignored);
+
+        let conflict = K8sService::from_json(&json!({
+            "metadata": {
+                "namespace": "default",
+                "name": "bad",
+                "uid": "u2",
+                "annotations": {
+                    "latchet.dev/expose": "true",
+                    "latchet.dev/target": "db:5432"
+                }
+            },
+            "spec": {"ports": [{"port": 5432}]}
+        }))
+        .unwrap();
+        assert!(matches!(
+            conflict.classify("c"),
+            ServiceDisposition::Invalid { .. }
+        ));
+
+        let multi_rep = K8sService::from_json(&json!({
+            "metadata": {
+                "namespace": "default",
+                "name": "web",
+                "uid": "u3",
+                "annotations": {
+                    "latchet.dev/expose": "true",
+                    "latchet.dev/replicas": "3"
+                }
+            },
+            "spec": {"ports": [{"port": 80}]}
+        }))
+        .unwrap();
+        assert!(matches!(
+            multi_rep.classify("c"),
+            ServiceDisposition::Invalid { .. }
+        ));
+
+        let egress_with_selector = K8sService::from_json(&json!({
+            "metadata": {
+                "namespace": "default",
+                "name": "db",
+                "uid": "u4",
+                "annotations": {"latchet.dev/target": "db:5432"}
+            },
+            "spec": {
+                "selector": {"app": "wrong"},
+                "ports": [{"port": 5432}]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            egress_with_selector.classify("c"),
+            ServiceDisposition::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn long_service_names_stay_within_rfc1123_limits() {
+        let long_ns = "a".repeat(50);
+        let long_svc = "b".repeat(50);
+        let proxy = proxy_resource_name(&long_ns, &long_svc);
+        assert!(proxy.len() + 7 <= 63, "{proxy}");
+        assert!(validate_k8s_label_name(&proxy, "proxy").is_ok());
+        let node = default_node_name(&long_ns, &long_svc);
+        assert!(node.as_str().len() <= 63);
+    }
+}

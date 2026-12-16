@@ -1,0 +1,9 @@
+#![forbid(unsafe_code)]
+//! Latchet Kubernetes operator library.
+
+pub mod config;
+pub mod credentials;
+pub mod k8s;
+pub mod reconciler;
+pub mod resources;
+pub mod sys;

@@ -13,6 +13,7 @@ members = [
     "crates/latchet-ffi",
     "crates/latchet-control",
     "crates/latchet-server",
+    "crates/latchet-k8s-operator",
 ]
 exclude = ["third_party"]
 

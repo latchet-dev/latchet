@@ -501,6 +501,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "latchet-k8s-operator"
+version = "0.2.0"
+dependencies = [
+ "base64",
+ "clap",
+ "hex",
+ "latchet-proto",
+ "rcgen",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "latchet-policy"
 version = "0.2.0"
 dependencies = [
