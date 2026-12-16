@@ -606,7 +606,7 @@ mod tests {
         );
         assert_eq!(read_line_bounded(&mut ok_reader, 32).await.unwrap(), None);
 
-        let long = vec![b'a'; 64];
+        let long = [b'a'; 64];
         let mut bad_reader = BufReader::new(&long[..]);
         assert!(read_line_bounded(&mut bad_reader, 32).await.is_err());
     }
