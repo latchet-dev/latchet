@@ -1292,11 +1292,14 @@ impl Node {
                 Err(error)
             }
             Err(_) => {
-                let outbound_proxy = node
-                    .inner
-                    .proxy
-                    .as_ref()
-                    .map(|proxy| proxy.proxy().to_string());
+                let endpoints = lock(&node.inner.join.endpoints).clone();
+                let outbound_proxy = node.inner.proxy.as_ref().and_then(|proxy| {
+                    let hits_proxy = endpoints.iter().any(|endpoint| {
+                        crate::proxy::TargetAddr::new(endpoint.host().to_owned(), endpoint.port())
+                            .is_ok_and(|target| proxy.uses_proxy_for(&target))
+                    });
+                    hits_proxy.then(|| proxy.proxy().to_string())
+                });
                 let _ = node.shutdown().await;
                 Err(startup_timeout_error(refused, outbound_proxy.as_deref()))
             }

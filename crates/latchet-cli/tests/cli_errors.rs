@@ -427,6 +427,8 @@ fn up_with_explicit_state_dir_and_no_key_exits_78_with_login_and_join_file_hint(
 #[test]
 fn json_parse_errors_output_stable_json_and_exit_one() {
     for args in [
+        vec!["--json"],
+        vec!["--json", "audit"],
         vec!["--json", "bogus-x"],
         vec!["--json", "status", "--bogus-flag"],
         vec!["--json", "expose", "add"],
@@ -442,12 +444,28 @@ fn json_parse_errors_output_stable_json_and_exit_one() {
         let error: Value = serde_json::from_str(stdout.trim())
             .unwrap_or_else(|e| panic!("{args:?}: expected JSON on stdout ({e}), got: {stdout:?}"));
         assert_eq!(error["code"], "invalid_argument", "{args:?}: {error}");
+        let message = error["message"].as_str().expect("message");
+        assert!(!message.is_empty(), "{args:?}: empty message in {error}");
         assert!(
-            error["message"]
-                .as_str()
-                .is_some_and(|text| !text.is_empty()),
-            "{args:?}: empty message in {error}"
+            !message.contains(":."),
+            "{args:?}: malformed punctuation in {error}"
         );
+        if args == vec!["--json"] || args == vec!["--json", "audit"] {
+            assert!(
+                message.contains("subcommand"),
+                "{args:?}: expected missing subcommand message in {error}"
+            );
+            assert!(
+                !message.contains("Private network"),
+                "{args:?}: unexpected about blurb in {error}"
+            );
+        }
+        if args == vec!["--json", "expose", "add"] {
+            assert!(
+                message.contains("<PORTS>"),
+                "{args:?}: expected missing arg name in {error}"
+            );
+        }
         assert!(
             error["hint"].as_str().is_some_and(|text| !text.is_empty()),
             "{args:?}: empty hint in {error}"
@@ -459,6 +477,24 @@ fn json_parse_errors_output_stable_json_and_exit_one() {
             "{args:?}: bad docs_url in {error}"
         );
     }
+
+    // --json --help still prints help and exits 0.
+    let (help_code, help_out, _help_err) = run(&["--json", "--help"]);
+    assert_eq!(help_code, 0);
+    assert!(help_out.contains("Usage:"), "{help_out}");
+
+    // --json --version prints structured version JSON and exits 0.
+    let (ver_code, ver_out, ver_err) = run(&["--json", "--version"]);
+    assert_eq!(ver_code, 0);
+    assert!(ver_err.trim().is_empty(), "{ver_err}");
+    let ver: Value = serde_json::from_str(ver_out.trim()).expect("version JSON");
+    assert!(ver["version"].is_string(), "{ver}");
+
+    // --json after `--` is not treated as the global --json flag.
+    let (sep_code, sep_out, sep_err) = run(&["status", "--", "--json"]);
+    assert_ne!(sep_code, 0);
+    assert!(sep_out.trim().is_empty(), "{sep_out}");
+    assert!(sep_err.contains("unexpected argument"), "{sep_err}");
 }
 
 #[cfg(unix)]

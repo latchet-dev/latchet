@@ -843,6 +843,7 @@ pub fn doctor_snapshot(
             fix_hint: probed.fix_hint,
         }
     });
+    let (outbound_proxy, outbound_proxy_has_auth, outbound_no_proxy) = daemon_outbound_proxy();
     DoctorSnapshot {
         status: status_view(node, state_dir, socket, publications, tun, started_unix),
         self_node,
@@ -868,9 +869,9 @@ pub fn doctor_snapshot(
         router,
         routes_in,
         icmp_support,
-        outbound_proxy: daemon_outbound_proxy().0,
-        outbound_proxy_has_auth: daemon_outbound_proxy().1,
-        outbound_no_proxy: daemon_outbound_proxy().2,
+        outbound_proxy,
+        outbound_proxy_has_auth,
+        outbound_no_proxy,
         control_endpoint: None,
         server_key: None,
     }

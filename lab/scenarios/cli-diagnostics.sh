@@ -42,11 +42,12 @@ cleanup() {
             pkill -9 -f '[l]atchet up' >/dev/null 2>&1
             pkill -9 -f '[c]d-port-holder' >/dev/null 2>&1
             pkill -9 -f '[c]d-udp-echo' >/dev/null 2>&1
+            pkill -9 -f '[c]d-http-ok' >/dev/null 2>&1
             rm -rf /tmp/cd-* /tmp/cd-report.json
             true
         " >/dev/null 2>&1 || true
     done
-    lab_compose exec -T node_wan sh -c "rm -f /tmp/cd-unreadable.json; true" >/dev/null 2>&1 || true
+    lab_compose exec -T node_wan sh -c "rm -rf /tmp/cd-unreadable.json /tmp/cd-login; true" >/dev/null 2>&1 || true
 }
 trap 'finish; cleanup' EXIT
 
@@ -411,7 +412,7 @@ fi
 
 # --- 9. --json parse errors output valid JSON with exit 1 ------------------
 parse_rc=0
-parse_out="$(lab_compose exec -T node_a "$LATCHET" --json bogus-subcmd 2>/tmp/cd-parse.err)" || parse_rc=$?
+parse_out="$(lab_compose exec -T node_a sh -c '"$1" --json bogus-subcmd 2>/tmp/cd-parse.err' sh "$LATCHET")" || parse_rc=$?
 parse_err="$(lab_compose exec -T node_a cat /tmp/cd-parse.err 2>/dev/null || true)"
 if [ "$parse_rc" -eq 1 ] && [ -z "$parse_err" ] && printf '%s' "$parse_out" | python3 -c '
 import json, sys

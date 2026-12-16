@@ -198,7 +198,7 @@ impl Server {
                 .ok()
                 .and_then(|guard| guard.clone())
                 .is_some_and(|cert| latchet_core::tls::peer_key_from_certificate(&cert).is_ok());
-            Some(alpn_matched || cert_is_latchet)
+            Some(alpn_matched && cert_is_latchet)
         };
         tokio::time::timeout(Duration::from_secs(3), probe)
             .await

@@ -755,17 +755,42 @@ fn print_value(json_output: bool, value: &Value, human: impl FnOnce()) {
 }
 
 fn clap_error_message(error: &clap::Error) -> String {
+    if error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        return String::from("A subcommand is required.");
+    }
     let rendered = error.render().to_string();
-    let first = rendered
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
+    let mut lines = rendered.lines();
+    let first_raw = lines
+        .find(|line| !line.trim().is_empty())
         .unwrap_or("The command line arguments are not valid.");
-    let stripped = first.strip_prefix("error:").map(str::trim).unwrap_or(first);
-    if stripped.ends_with('.') {
-        stripped.to_owned()
+    let first = first_raw
+        .trim()
+        .strip_prefix("error:")
+        .map(str::trim)
+        .unwrap_or_else(|| first_raw.trim());
+    let mut message = first.to_owned();
+    if message.ends_with(':') {
+        let mut details = Vec::new();
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("Usage:")
+                || trimmed.starts_with("For more information")
+            {
+                break;
+            }
+            details.push(trimmed);
+        }
+        if details.is_empty() {
+            message = message.trim_end_matches(':').trim().to_owned();
+        } else {
+            message = format!("{message} {}", details.join(", "));
+        }
+    }
+    if message.ends_with('.') {
+        message
     } else {
-        format!("{stripped}.")
+        format!("{message}.")
     }
 }
 
@@ -3102,6 +3127,38 @@ mod tests {
             "read error hint should not ask for writable: {}",
             err.hint
         );
+    }
+
+    #[test]
+    fn clap_error_message_handles_missing_subcommand_and_required_args() {
+        let missing_sub = Cli::try_parse_from(["latchet-server", "--json"])
+            .err()
+            .expect("missing subcommand");
+        let missing_sub_msg = clap_error_message(&missing_sub);
+        assert!(
+            missing_sub_msg.contains("subcommand"),
+            "expected missing subcommand message: {missing_sub_msg}"
+        );
+        assert!(
+            !missing_sub_msg.contains("Self-hostable"),
+            "unexpected about blurb: {missing_sub_msg}"
+        );
+
+        let missing_admin_sub = Cli::try_parse_from(["latchet-server", "--json", "admin"])
+            .err()
+            .expect("missing admin subcommand");
+        let missing_admin_msg = clap_error_message(&missing_admin_sub);
+        assert!(
+            missing_admin_msg.contains("subcommand"),
+            "expected missing subcommand message: {missing_admin_msg}"
+        );
+
+        let missing_arg = Cli::try_parse_from(["latchet-server", "--json", "restore"])
+            .err()
+            .expect("missing --from");
+        let msg = clap_error_message(&missing_arg);
+        assert!(msg.contains("--from"), "expected missing arg name: {msg}");
+        assert!(!msg.contains(":."), "unexpected punctuation: {msg}");
     }
 
     #[test]

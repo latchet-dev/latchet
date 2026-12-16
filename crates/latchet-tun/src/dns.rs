@@ -402,7 +402,7 @@ impl Records {
         let own = std::iter::once(map.self_node.name.as_str());
         for name in own.chain(map.peers.iter().map(|peer| peer.name.as_str())) {
             let short = name.to_ascii_lowercase();
-            if mapping::normalize(&short).is_some() {
+            if short != "localhost" && mapping::normalize(&short).is_some() {
                 records.names.insert(short.clone(), None);
             }
             let fqdn = format!("{short}.{}", records.suffix);

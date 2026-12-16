@@ -1360,6 +1360,50 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test]
+    async fn authorize_against_plain_ed25519_tls_without_control_alpn_keeps_tls_invalid() {
+        let identity = latchet_core::tls::Identity::generate().expect("identity");
+        let mut server_cfg =
+            rustls::ServerConfig::builder_with_provider(latchet_core::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("tls 1.3")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![identity.certificate().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(identity.to_pkcs8().to_vec().into()),
+                )
+                .expect("plain ed25519 tls config");
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(stream).await;
+                });
+            }
+        });
+
+        let https_server =
+            Server::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("https server");
+        let err = authorize(&https_server, Some("server"), None)
+            .await
+            .expect_err("untrusted plain TLS server must fail");
+        assert_eq!(
+            err.code,
+            ErrorCode::TlsInvalid,
+            "plain TLS server without control ALPN must not be misclassified as unsupported: {err:?}"
+        );
+        task.abort();
+    }
+
     #[test]
     fn no_device_login_points_at_join_keys() {
         let error = no_device_login();

@@ -1334,6 +1334,15 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                             })
                         }
                         Method::LocalProxy => return value(LocalProxyView::default()),
+                        Method::DialCheck => {
+                            return Err(ErrorObject::new(
+                                ErrorCode::ControlUnavailable,
+                                "The daemon is still connecting to the control plane.",
+                            )
+                            .with_hint(
+                                "Wait for the control check to pass, inspect the daemon log, and retry.",
+                            ));
+                        }
                         Method::Down => return waiting.stop(),
                         _ => {
                             // Keep operational calls waiting while Node::start initializes
@@ -2508,9 +2517,9 @@ impl DaemonState {
         peer: latchet_proto::identity::NodeId,
         udp: bool,
     ) -> Result<Forwarded, ErrorObject> {
-        self.check_forward_not_duplicate(&format!("127.0.0.1:{local_port}"), udp, false)?;
+        let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
+        self.check_forward_not_duplicate(&local.to_string(), udp, false)?;
         if udp {
-            let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
             let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
                 ErrorObject::new(
                     ErrorCode::IoError,
@@ -2529,12 +2538,11 @@ impl DaemonState {
             };
             Ok(Forwarded::udp(socket, self.inner.node.clone(), peer, &view))
         } else {
-            let listen = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
             let handle = self
                 .inner
                 .node
                 .forward_tcp(
-                    listen.to_string(),
+                    local.to_string(),
                     Target::from(node.to_owned()),
                     remote_port,
                 )

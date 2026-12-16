@@ -775,17 +775,42 @@ fn init_logging() {
 }
 
 fn clap_error_message(error: &clap::Error) -> String {
+    if error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        return String::from("A subcommand is required.");
+    }
     let rendered = error.render().to_string();
-    let first = rendered
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
+    let mut lines = rendered.lines();
+    let first_raw = lines
+        .find(|line| !line.trim().is_empty())
         .unwrap_or("The command line arguments are not valid.");
-    let stripped = first.strip_prefix("error:").map(str::trim).unwrap_or(first);
-    if stripped.ends_with('.') {
-        stripped.to_owned()
+    let first = first_raw
+        .trim()
+        .strip_prefix("error:")
+        .map(str::trim)
+        .unwrap_or_else(|| first_raw.trim());
+    let mut message = first.to_owned();
+    if message.ends_with(':') {
+        let mut details = Vec::new();
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("Usage:")
+                || trimmed.starts_with("For more information")
+            {
+                break;
+            }
+            details.push(trimmed);
+        }
+        if details.is_empty() {
+            message = message.trim_end_matches(':').trim().to_owned();
+        } else {
+            message = format!("{message} {}", details.join(", "));
+        }
+    }
+    if message.ends_with('.') {
+        message
     } else {
-        format!("{stripped}.")
+        format!("{message}.")
     }
 }
 
@@ -2618,16 +2643,20 @@ impl doctor::Prober for NoProber {
 }
 
 fn parse_connect_target(value: &str) -> Result<doctor::ConnectTarget, ErrorObject> {
-    let (explicit_proto, rest) = if let Some(tail) = value.strip_prefix("tcp:") {
-        (Some("tcp"), tail)
-    } else if let Some(tail) = value.strip_prefix("udp:") {
-        (Some("udp"), tail)
-    } else if let Some(head) = value.strip_suffix("/tcp") {
-        (Some("tcp"), head)
-    } else if let Some(head) = value.strip_suffix("/udp") {
-        (Some("udp"), head)
-    } else {
-        (None, value)
+    let (explicit_proto, rest) = match value.strip_prefix("tcp:") {
+        Some(tail) if tail.contains(':') => (Some("tcp"), tail),
+        _ => match value.strip_prefix("udp:") {
+            Some(tail) if tail.contains(':') => (Some("udp"), tail),
+            _ => {
+                if let Some(head) = value.strip_suffix("/tcp") {
+                    (Some("tcp"), head)
+                } else if let Some(head) = value.strip_suffix("/udp") {
+                    (Some("udp"), head)
+                } else {
+                    (None, value)
+                }
+            }
+        },
     };
     let (node, port) = parse_target(rest)?;
     Ok(match explicit_proto {
@@ -4491,5 +4520,38 @@ mod tests {
         assert!(parse_forward_bind("224.0.0.1").is_err());
         assert!(parse_forward_bind("ff02::1").is_err());
         assert!(parse_forward_bind("example.com").is_err());
+    }
+
+    #[test]
+    fn parse_connect_target_supports_explicit_protocols_and_tcp_udp_node_names() {
+        let auto = parse_connect_target("web:8080").expect("plain");
+        assert_eq!(auto.node, "web");
+        assert_eq!(auto.port, 8080);
+        assert_eq!(auto.proto, None);
+
+        let udp_prefix = parse_connect_target("udp:dns:5353").expect("udp prefix");
+        assert_eq!(udp_prefix.node, "dns");
+        assert_eq!(udp_prefix.port, 5353);
+        assert_eq!(udp_prefix.proto.as_deref(), Some("udp"));
+
+        let tcp_suffix = parse_connect_target("api:8443/tcp").expect("tcp suffix");
+        assert_eq!(tcp_suffix.node, "api");
+        assert_eq!(tcp_suffix.port, 8443);
+        assert_eq!(tcp_suffix.proto.as_deref(), Some("tcp"));
+
+        let udp_suffix = parse_connect_target("metrics:9090/udp").expect("udp suffix");
+        assert_eq!(udp_suffix.node, "metrics");
+        assert_eq!(udp_suffix.port, 9090);
+        assert_eq!(udp_suffix.proto.as_deref(), Some("udp"));
+
+        let node_named_tcp = parse_connect_target("tcp:8080").expect("node named tcp");
+        assert_eq!(node_named_tcp.node, "tcp");
+        assert_eq!(node_named_tcp.port, 8080);
+        assert_eq!(node_named_tcp.proto, None);
+
+        let node_named_udp = parse_connect_target("udp:9090").expect("node named udp");
+        assert_eq!(node_named_udp.node, "udp");
+        assert_eq!(node_named_udp.port, 9090);
+        assert_eq!(node_named_udp.proto, None);
     }
 }

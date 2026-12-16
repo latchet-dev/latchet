@@ -426,6 +426,32 @@ mod tests {
     }
 
     #[test]
+    fn environment_proxy_check_describes_command_line_programs() {
+        let env_proxy = SystemProxy {
+            set: true,
+            source: String::from("environment"),
+            settings: vec![String::from("https_proxy=http://10.0.0.1:3128")],
+        };
+        let found = detected(env_proxy, None);
+        let list = checks(&view(), &found, Some(true));
+        let proxy_app = list
+            .iter()
+            .find(|check| check.name == "proxy-app")
+            .expect("proxy-app check");
+        assert_eq!(proxy_app.verdict, Verdict::Warn);
+        assert!(
+            proxy_app.message.contains("environment"),
+            "expected environment wording: {}",
+            proxy_app.message
+        );
+        assert!(
+            !proxy_app.message.contains("system proxy sends browser"),
+            "unexpected browser-only wording: {}",
+            proxy_app.message
+        );
+    }
+
+    #[test]
     fn disabled_local_proxy_view_roundtrips_through_json() {
         let disabled = LocalProxyView::default();
         let encoded = serde_json::to_string(&disabled).expect("serialize");
