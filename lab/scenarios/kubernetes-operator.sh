@@ -1,0 +1,555 @@
+#!/usr/bin/env bash
+# End-to-end Kubernetes operator test in a real k3s cluster with Helm and
+# zero `kubectl exec` on any Latchet or operator pod.
+#
+# Checks:
+#   helm-install-operator     install packaging/helm/latchet-operator with reusable
+#                             ephemeral join key Secret, verify least-privilege RBAC
+#                             (zero secret/exec permissions) and shell-less probes
+#   default-deny-enforced     apply annotation-expose, LoadBalancer, and egress
+#                             Services; verify each gets its own isolated proxy node
+#                             and identity, and all cross-node traffic stays denied
+#                             until an administrator applies explicit policy rules
+#   annotation-expose         after admin policy allows node:k8s-a -> node:hello-web-default,
+#                             node_a reaches cluster nginx through hello-web-default:80
+#   loadbalancer-status       type: LoadBalancer + loadBalancerClass: latchet.dev/lb
+#                             writes back hostname + Latchet IP to status.loadBalancer
+#                             and serves traffic; foreign loadBalancerClass is ignored
+#   egress-network-policy     latchet.dev/target + latchet.dev/allow-from lets matching
+#                             pod (app=backend) reach private node_a backend via Service
+#                             DNS while non-matching pod (app=intruder) is blocked by
+#                             NetworkPolicy
+#   clean-deletion            removing annotation and deleting LoadBalancer + egress
+#                             Services removes all proxy resources, Endpoints, and
+#                             NetworkPolicies and leaves zero operator nodes on the server
+#
+# Usage: lab/scenarios/kubernetes-operator.sh
+set -euo pipefail
+# The lab helper path is resolved relative to this scenario.
+# shellcheck source=/dev/null
+source "$(dirname "$0")/../lib.sh"
+
+scenario=kubernetes-operator
+step=setup
+k3s_image="${LATCHET_K3S_IMAGE:-rancher/k3s:v1.31.4-k3s1}"
+web_image="${LATCHET_K8S_WEB_IMAGE:-nginx:1.30.7-alpine}"
+helm_image="${LATCHET_HELM_IMAGE:-alpine/helm:3.17.3}"
+sysctl_helper="${LATCHET_K8S_SYSCTL_IMAGE:-alpine:3.22}"
+cli_image=latchet-cli:k8s-op-lab
+op_image=latchet-k8s-operator:k8s-op-lab
+k3s="${LATCHET_LAB_PROJECT}-k3s-op"
+work=
+sysctl_before=
+
+bridge_sysctl() {
+    docker run --rm --privileged --net=host --name "${LATCHET_LAB_PROJECT}-k3s-op-sysctl" "$sysctl_helper" sh -c '
+        for k in iptables ip6tables; do
+            printf "%s=" "$k"
+            cat "/proc/sys/net/bridge/bridge-nf-call-$k" 2>/dev/null || echo absent
+        done' | paste -sd' ' -
+}
+
+restore_bridge_sysctl() {
+    local want_ipv4 want_ipv6
+    [ -n "$sysctl_before" ] || return 0
+    want_ipv4=${sysctl_before#iptables=}
+    want_ipv4=${want_ipv4%% *}
+    want_ipv6=${sysctl_before##*ip6tables=}
+    [ "$want_ipv4" = absent ] && want_ipv4=0
+    [ "$want_ipv6" = absent ] && want_ipv6=0
+    docker run --rm --privileged --net=host --name "${LATCHET_LAB_PROJECT}-k3s-op-sysctl" "$sysctl_helper" sh -c '
+        for k in iptables ip6tables; do
+            if [ "$k" = iptables ]; then v=$1; else v=$2; fi
+            if [ -e "/proc/sys/net/bridge/bridge-nf-call-$k" ]; then
+                echo "$v" > "/proc/sys/net/bridge/bridge-nf-call-$k"
+            fi
+        done' sh "$want_ipv4" "$want_ipv6" >/dev/null
+}
+
+cleanup() {
+    local result=$?
+    if [ "$result" -ne 0 ]; then
+        kc -n latchet-system get pods -o wide >&2 2>&1 || true
+        kc -n latchet-system logs -l app.kubernetes.io/name=latchet-operator --tail 60 >&2 2>&1 || true
+        kc -n latchet-system logs -l app.kubernetes.io/name=latchet-proxy --tail 30 >&2 2>&1 || true
+        kc -n default get svc,ep,pods -o wide >&2 2>&1 || true
+        kc -n latchet-system get networkpolicy -o yaml >&2 2>&1 || true
+        docker logs --tail 30 "$k3s" >&2 2>&1 || true
+    fi
+    docker rm -fv "$k3s" >/dev/null 2>&1 || true
+    if restore_bridge_sysctl; then
+        echo "bridge sysctl after: $(bridge_sysctl) (before: ${sysctl_before:-not recorded})" >&2
+    else
+        echo 'the bridge sysctls could not be restored' >&2
+    fi
+    docker image rm "$cli_image" "$op_image" >/dev/null 2>&1 || true
+    lab_compose exec -T node_a sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1; pkill -9 -f 'k8s_op_backend.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
+    if [ -n "$work" ]; then rm -r -- "$work"; fi
+    if [ "$result" -eq 0 ]; then
+        lab_result "$scenario" true 'Helm operator install, default-deny, annotation expose, LoadBalancer status writeback, egress + NetworkPolicy enforcement, and zero-residual deletion all passed'
+    else
+        lab_result "$scenario" false "failed at $step"
+    fi
+}
+trap cleanup EXIT
+
+kc() { docker exec -i "$k3s" kubectl "$@"; }
+helm_k3s() {
+    docker run --rm --network "container:$k3s" \
+        -v "$work/kubeconfig:/kubeconfig:ro" \
+        -v "$ROOT_DIR/packaging/helm/latchet-operator:/chart:ro" \
+        -e KUBECONFIG=/kubeconfig \
+        "$helm_image" "$@"
+}
+
+node_ready() { kc get nodes | grep -q ' Ready '; }
+
+wait_for() { # SECONDS DESCRIPTION COMMAND...
+    local limit=$1 what=$2
+    shift 2
+    local deadline=$((SECONDS + limit))
+    while ! "$@" >/dev/null 2>&1; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "timed out waiting for $what" >&2
+            return 1
+        fi
+        sleep 2
+    done
+}
+
+server_nodes_json() {
+    lab_compose exec -T node_wan "$(lab_binary latchet-server)" --json --data "$LATCHET_LAB_DATA" admin node list
+}
+
+server_has_online_node() {
+    local want="$1"
+    server_nodes_json | python3 -c '
+import json, sys
+want = sys.argv[1]
+data = json.load(sys.stdin)
+for n in data.get("nodes", []):
+    if n.get("name") == want and n.get("online"):
+        sys.exit(0)
+sys.exit(1)
+' "$want"
+}
+
+server_lacks_node() {
+    local want="$1"
+    server_nodes_json | python3 -c '
+import json, sys
+want = sys.argv[1]
+data = json.load(sys.stdin)
+for n in data.get("nodes", []):
+    if n.get("name") == want:
+        sys.exit(1)
+sys.exit(0)
+' "$want"
+}
+
+server_node_info() {
+    local want="$1"
+    server_nodes_json | python3 -c '
+import json, sys
+want = sys.argv[1]
+data = json.load(sys.stdin)
+for n in data.get("nodes", []):
+    if n.get("name") == want:
+        tags = ",".join(n.get("tags") or [])
+        print(n.get("key", ""), str(n.get("ephemeral", False)).lower(), tags)
+        sys.exit(0)
+sys.exit(1)
+' "$want"
+}
+
+peer_ip6() {
+    local want="$1"
+    lab_compose exec -T node_a "$binary" peers --json --state-dir /tmp/k8s-op-a | python3 -c '
+import json, sys
+want = sys.argv[1]
+data = json.load(sys.stdin)
+for p in data.get("peers", []):
+    if p.get("name") == want and p.get("online"):
+        print(p.get("ip6", ""))
+        sys.exit(0)
+sys.exit(1)
+' "$want"
+}
+
+apply_policy_file() {
+    local json_body="$1"
+    printf '%s\n' "$json_body" | lab_compose exec -T node_wan sh -c 'cat > /tmp/k8s-op-policy.json'
+    local proposal_id
+    proposal_id=$(lab_control_policy_propose /tmp/k8s-op-policy.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+    lab_control_policy_apply "$proposal_id" >/dev/null
+}
+
+peer_has_port() {
+    local want_name="$1" want_port="$2"
+    lab_compose exec -T node_a "$binary" peers --json --state-dir /tmp/k8s-op-a | python3 -c '
+import json, sys
+want, port = sys.argv[1], sys.argv[2]
+data = json.load(sys.stdin)
+for p in data.get("peers", []):
+    if p.get("name") == want and p.get("online"):
+        ports = {s["proto"] + ":" + str(s["port"]) for s in p.get("services", [])}
+        if port in ports:
+            sys.exit(0)
+sys.exit(1)
+' "$want_name" "$want_port"
+}
+
+lb_status_present() {
+    local want_host="$1"
+    kc -n default get svc hello-lb -o json | python3 -c '
+import json, sys
+want_host = sys.argv[1]
+svc = json.load(sys.stdin)
+ing = svc.get("status", {}).get("loadBalancer", {}).get("ingress") or []
+if len(ing) == 1 and ing[0].get("hostname") == want_host and ing[0].get("ip"):
+    print(ing[0]["ip"])
+    sys.exit(0)
+sys.exit(1)
+' "$want_host"
+}
+
+egress_ep_ready() {
+    kc -n default get endpoints private-db -o json | python3 -c '
+import json, sys
+ep = json.load(sys.stdin)
+subsets = ep.get("subsets") or []
+if subsets and subsets[0].get("addresses") and subsets[0].get("ports"):
+    sys.exit(0)
+sys.exit(1)
+'
+}
+
+run_cluster_http_probe() {
+    local pod_name="$1" label_app="$2" url="$3"
+    kc -n default delete pod "$pod_name" --ignore-not-found --wait=true >/dev/null 2>&1 || true
+    kc -n default apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $pod_name
+  namespace: default
+  labels:
+    app: $label_app
+spec:
+  restartPolicy: Never
+  containers:
+    - name: probe
+      image: $sysctl_helper
+      command: ["wget", "-qO-", "-T", "5", "$url"]
+EOF
+    local phase deadline=$((SECONDS + 60))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        phase=$(kc -n default get pod "$pod_name" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+        if [ "$phase" = Succeeded ] || [ "$phase" = Failed ]; then
+            break
+        fi
+        sleep 1
+    done
+    local out
+    out=$(kc -n default logs "$pod_name" 2>/dev/null || true)
+    kc -n default delete pod "$pod_name" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+    printf '%s' "$out"
+    [ "$phase" = Succeeded ]
+}
+
+lab_reset
+lab_network_init
+lab_server_start
+lab_wait_for_text node_wan /tmp/server.log "embedded relay listening" 60
+binary=$(lab_binary latchet)
+op_binary=$(lab_binary latchet-k8s-operator)
+wan_network="${LATCHET_LAB_PROJECT}_wan"
+
+# Create a reusable ephemeral join key specifically for the operator proxies.
+step='operator-join-key'
+op_join_token=$(lab_control_key_create --reusable --ephemeral --tags k8s-svc | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+[ -n "$op_join_token" ]
+
+# Start with strict default-deny (empty rules).
+step='default-deny-policy'
+apply_policy_file '{"rules":[],"tests":[],"endpoints":[]}'
+
+step='images'
+work=$(mktemp -d "$LAB_SECRETS_DIR/kubernetes-op.XXXXXXXX")
+chmod 0755 "$work"
+fixture="/lab-secrets/${work##*/}"
+mkdir -p "$work/cli-image" "$work/op-image"
+lab_compose exec -T node_wan cp "$binary" "$fixture/cli-image/latchet"
+lab_compose exec -T node_wan chmod 0755 "$fixture/cli-image/latchet"
+lab_compose exec -T node_wan cp "$op_binary" "$fixture/op-image/latchet-k8s-operator"
+lab_compose exec -T node_wan chmod 0755 "$fixture/op-image/latchet-k8s-operator"
+docker build -q -t "$cli_image" -f "$ROOT_DIR/packaging/docker/cli.Dockerfile" "$work/cli-image" >/dev/null
+docker build -q -t "$op_image" -f "$ROOT_DIR/packaging/docker/operator.Dockerfile" "$work/op-image" >/dev/null
+docker image inspect "$k3s_image" >/dev/null 2>&1 || docker pull -q "$k3s_image" >/dev/null
+docker image inspect "$web_image" >/dev/null 2>&1 || docker pull -q "$(lab_registry_prefix)$web_image" >/dev/null
+docker image inspect "$helm_image" >/dev/null 2>&1 || docker pull -q "$(lab_registry_prefix)$helm_image" >/dev/null
+docker image inspect "$sysctl_helper" >/dev/null 2>&1 || docker pull -q "$(lab_registry_prefix)$sysctl_helper" >/dev/null
+docker save --platform linux/amd64 -o "$work/cli.tar" "$cli_image"
+docker save --platform linux/amd64 -o "$work/op.tar" "$op_image"
+docker save --platform linux/amd64 -o "$work/web.tar" "$web_image"
+docker save --platform linux/amd64 -o "$work/alpine.tar" "$sysctl_helper"
+
+step='cluster'
+sysctl_before=$(bridge_sysctl)
+echo "bridge sysctl before: $sysctl_before" >&2
+docker run -d --name "$k3s" --privileged --network "$wan_network" \
+    --tmpfs /run --tmpfs /var/run --tmpfs /var/lib/rancher/k3s \
+    "$k3s_image" server --disable traefik --disable servicelb \
+    --disable metrics-server \
+    --kubelet-arg=eviction-hard='nodefs.available<1%,imagefs.available<1%' \
+    --kubelet-arg=image-gc-high-threshold=100 >/dev/null
+wait_for 240 'the k3s node to be Ready' node_ready
+restore_bridge_sysctl
+docker cp "$k3s:/etc/rancher/k3s/k3s.yaml" "$work/kubeconfig"
+chmod 0644 "$work/kubeconfig"
+for tar in cli.tar op.tar web.tar alpine.tar; do
+    docker cp "$work/$tar" "$k3s:/tmp/$tar"
+    docker exec "$k3s" ctr -n k8s.io images import "/tmp/$tar" >/dev/null
+done
+
+# Start external peer node_a and a private HTTP backend on 127.0.0.1:15432.
+step='external-peer'
+lab_exec_detached node_a sh -c "cat > /tmp/k8s_op_backend.py <<'PY'
+import http.server, socketserver
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain')
+        self.end_headers()
+        self.wfile.write(b'private-peer-ok\n')
+    def log_message(self, *args):
+        pass
+socketserver.TCPServer.allow_reuse_address = True
+socketserver.TCPServer(('127.0.0.1', 15432), H).serve_forever()
+PY
+exec python3 /tmp/k8s_op_backend.py >/tmp/k8s-op-backend.out 2>/tmp/k8s-op-backend.err"
+lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) exec $binary up --state-dir /tmp/k8s-op-a --name k8s-a --expose '15432 --target 127.0.0.1:15432' >/tmp/k8s-op-a.out 2>/tmp/k8s-op-a.log"
+wait_for 60 'node_a daemon socket' lab_check node_a test -S /tmp/k8s-op-a/daemon.sock
+wait_for 60 'k8s-a online on server' server_has_online_node k8s-a
+
+step='helm-install-operator'
+kc create namespace latchet-system >/dev/null
+printf '%s' "$op_join_token" | kc -n latchet-system create secret generic latchet-operator-join \
+    --from-file=LATCHET_JOIN=/dev/stdin >/dev/null
+helm_k3s install latchet-operator /chart \
+    --namespace latchet-system \
+    --set clusterName=lab-k3s \
+    --set image.repository=docker.io/library/latchet-k8s-operator \
+    --set image.tag=k8s-op-lab \
+    --set image.pullPolicy=Never \
+    --set proxyImage.repository=docker.io/library/latchet-cli \
+    --set proxyImage.tag=k8s-op-lab \
+    --set proxyImage.pullPolicy=Never >/dev/null
+kc -n latchet-system rollout status deployment/latchet-operator --timeout=120s >/dev/null
+
+# Verify least-privilege operator RBAC (zero secrets, zero pods/exec).
+step='operator-rbac-and-hardening'
+kc -n latchet-system get role latchet-operator-proxies -o json | python3 -c '
+import json, sys
+role = json.load(sys.stdin)
+for r in role["rules"]:
+    assert "secrets" not in r["resources"], r
+    assert "pods/exec" not in r["resources"], r
+'
+kc get clusterrole latchet-operator-services -o json | python3 -c '
+import json, sys
+cr = json.load(sys.stdin)
+for r in cr["rules"]:
+    assert "secrets" not in r["resources"], r
+    assert "pods/exec" not in r["resources"], r
+'
+kc -n latchet-system get pod -l app.kubernetes.io/name=latchet-operator -o json | python3 -c '
+import json, sys
+pod = json.load(sys.stdin)["items"][0]
+assert pod["spec"]["securityContext"]["runAsNonRoot"] is True
+assert pod["spec"]["securityContext"]["runAsUser"] == 10001
+c = pod["spec"]["containers"][0]
+assert c["securityContext"]["allowPrivilegeEscalation"] is False
+assert c["securityContext"]["readOnlyRootFilesystem"] is True
+assert c["securityContext"]["capabilities"]["drop"] == ["ALL"]
+'
+
+# Apply the three example workflows + one foreign LoadBalancer Service that must be ignored.
+step='apply-services'
+kc apply -f - >/dev/null < "$ROOT_DIR/packaging/kubernetes/operator-examples/01-expose-service.yaml"
+kc apply -f - >/dev/null < "$ROOT_DIR/packaging/kubernetes/operator-examples/02-loadbalancer-service.yaml"
+kc -n default apply -f - >/dev/null <<'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: foreign-lb
+  namespace: default
+spec:
+  type: LoadBalancer
+  loadBalancerClass: example.com/other
+  ports:
+    - port: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: private-db
+  namespace: default
+  annotations:
+    latchet.dev/target: "k8s-a:15432"
+    latchet.dev/allow-from: "app=backend"
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 80
+      protocol: TCP
+EOF
+kc -n default rollout status deployment/hello-web --timeout=120s >/dev/null
+kc -n default rollout status deployment/hello-lb --timeout=120s >/dev/null
+restore_bridge_sysctl
+
+# Wait for all three independent service nodes to register on latchet-server.
+step='independent-nodes'
+wait_for 180 'hello-web-default online' server_has_online_node hello-web-default
+wait_for 180 'hello-lb online' server_has_online_node hello-lb
+wait_for 180 'private-db-default online' server_has_online_node private-db-default
+read -r web_key web_eph web_tags < <(server_node_info hello-web-default)
+read -r lb_key lb_eph lb_tags < <(server_node_info hello-lb)
+read -r eg_key eg_eph eg_tags < <(server_node_info private-db-default)
+[ "$web_key" != "$lb_key" ] && [ "$web_key" != "$eg_key" ] && [ "$lb_key" != "$eg_key" ]
+[ "$web_eph" = "true" ] && [ "$lb_eph" = "true" ] && [ "$eg_eph" = "true" ]
+[ "$web_tags" = "k8s-svc" ] && [ "$lb_tags" = "k8s-svc" ] && [ "$eg_tags" = "k8s-svc" ]
+
+# Verify foreign LoadBalancer Service was completely ignored.
+kc -n default get svc foreign-lb -o json | python3 -c '
+import json, sys
+svc = json.load(sys.stdin)
+assert not svc["metadata"].get("finalizers"), svc["metadata"].get("finalizers")
+assert not svc.get("status", {}).get("loadBalancer", {}).get("ingress"), svc.get("status")
+'
+
+# Verify every proxy pod is hardened and uses an isolated per-service Deployment + Role.
+step='proxy-hardening'
+kc -n latchet-system get pods -l app.kubernetes.io/name=latchet-proxy -o json | python3 -c '
+import json, sys
+pods = json.load(sys.stdin)["items"]
+assert len(pods) == 3, len(pods)
+sas = set()
+for pod in pods:
+    spec = pod["spec"]
+    sas.add(spec["serviceAccountName"])
+    psc = spec["securityContext"]
+    assert psc["runAsNonRoot"] is True
+    assert psc["runAsUser"] == 10001
+    assert psc["seccompProfile"]["type"] == "RuntimeDefault"
+    c = spec["containers"][0]
+    assert "--ephemeral" in c["args"]
+    csc = c["securityContext"]
+    assert csc["allowPrivilegeEscalation"] is False
+    assert csc["readOnlyRootFilesystem"] is True
+    assert csc["capabilities"]["drop"] == ["ALL"]
+assert len(sas) == 3, sas
+'
+
+# Verify LoadBalancer status writeback carries exact FQDN + Latchet IP.
+step='loadbalancer-status-writeback'
+wait_for 120 'hello-lb status.loadBalancer writeback' lb_status_present "hello-lb.latchet.internal"
+lb_status_ip=$(lb_status_present "hello-lb.latchet.internal")
+[ -n "$lb_status_ip" ]
+wait_for 120 'private-db Endpoints ready' egress_ep_ready
+
+# Under default-deny policy, node_a sees zero peers and egress pod cannot reach k8s-a.
+step='default-deny-enforced'
+lab_compose exec -T node_a "$binary" peers --json --state-dir /tmp/k8s-op-a | python3 -c '
+import json, sys
+assert len(json.load(sys.stdin).get("peers", [])) == 0
+'
+if run_cluster_http_probe probe-deny-policy backend http://private-db.default.svc.cluster.local:80/ >/dev/null; then
+    echo 'egress succeeded before policy allowed it' >&2
+    exit 1
+fi
+
+# Now administrator applies explicit allow rules on the control server.
+step='apply-explicit-policy'
+apply_policy_file '{
+  "rules": [
+    {"src": ["node:k8s-a"], "dst": ["node:hello-web-default"], "ports": ["tcp:80"]},
+    {"src": ["node:k8s-a"], "dst": ["node:hello-lb"], "ports": ["tcp:80"]},
+    {"src": ["node:private-db-default"], "dst": ["node:k8s-a"], "ports": ["tcp:15432"]}
+  ],
+  "tests": [],
+  "endpoints": []
+}'
+
+step='annotation-expose-traffic'
+wait_for 60 'node_a sees hello-web-default tcp:80' peer_has_port hello-web-default tcp:80
+lab_compose exec -T node_a "$binary" forward add 18080 hello-web-default:80 --state-dir /tmp/k8s-op-a >/dev/null
+body=
+for _ in $(seq 1 25); do
+    if body=$(lab_compose exec -T node_a curl -fsS --max-time 5 http://127.0.0.1:18080/ 2>/dev/null) && grep -q 'Welcome to nginx' <<<"$body"; then
+        break
+    fi
+    body=
+    sleep 2
+done
+[ -n "$body" ]
+
+step='loadbalancer-traffic'
+wait_for 60 'node_a sees hello-lb tcp:80' peer_has_port hello-lb tcp:80
+# Confirm status.loadBalancer.ingress[0].ip matches the real Latchet IP seen by peer node_a.
+lb_peer_ip=$(peer_ip6 hello-lb)
+[ "$lb_status_ip" = "$lb_peer_ip" ]
+lab_compose exec -T node_a "$binary" forward add 18081 hello-lb:80 --state-dir /tmp/k8s-op-a >/dev/null
+body_lb=
+for _ in $(seq 1 25); do
+    if body_lb=$(lab_compose exec -T node_a curl -fsS --max-time 5 http://127.0.0.1:18081/ 2>/dev/null) && grep -q 'Welcome to nginx' <<<"$body_lb"; then
+        break
+    fi
+    body_lb=
+    sleep 2
+done
+[ -n "$body_lb" ]
+
+step='egress-allowed-and-network-policy'
+# Allowed pod (label app=backend in default namespace) reaches private node_a backend via Service DNS.
+egress_body=
+for _ in $(seq 1 15); do
+    if egress_body=$(run_cluster_http_probe probe-allow backend http://private-db.default.svc.cluster.local:80/) && grep -q 'private-peer-ok' <<<"$egress_body"; then
+        break
+    fi
+    egress_body=
+    sleep 2
+done
+[ -n "$egress_body" ]
+
+# Non-matching pod (label app=intruder in default namespace) MUST be blocked by NetworkPolicy.
+if run_cluster_http_probe probe-intruder intruder http://private-db.default.svc.cluster.local:80/ >/dev/null; then
+    echo 'NetworkPolicy failed to block unauthorized pod from reaching egress proxy' >&2
+    exit 1
+fi
+
+# Clean deletion: remove annotation from hello-web and delete hello-lb & private-db.
+step='clean-deletion'
+kc -n default annotate svc hello-web latchet.dev/expose- >/dev/null
+kc -n default delete svc hello-lb private-db --wait=true --timeout=120s >/dev/null
+
+wait_for 90 'hello-web-default removed from server' server_lacks_node hello-web-default
+wait_for 90 'hello-lb removed from server' server_lacks_node hello-lb
+wait_for 90 'private-db-default removed from server' server_lacks_node private-db-default
+
+# Verify zero residual proxy resources in latchet-system and zero managed Endpoints in default.
+step='zero-residual-check'
+kc -n latchet-system get deployments,configmaps,serviceaccounts,roles,rolebindings,networkpolicies \
+    -l app.kubernetes.io/managed-by=latchet-operator -o json | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items", [])
+assert len(items) == 0, [i["metadata"]["name"] for i in items]
+'
+! kc -n default get endpoints private-db >/dev/null 2>&1
+# Only external peer k8s-a remains on the control server.
+server_nodes_json | python3 -c '
+import json, sys
+names = [n["name"] for n in json.load(sys.stdin).get("nodes", [])]
+assert names == ["k8s-a"], names
+'

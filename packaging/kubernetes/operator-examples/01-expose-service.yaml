@@ -1,0 +1,46 @@
+# Example 1: Publish a cluster Service into your Latchet network with an annotation.
+# Apply with:
+#   kubectl apply -f packaging/kubernetes/operator-examples/01-expose-service.yaml
+#
+# The operator starts an isolated proxy node named `hello-web-default` (or the
+# value of `latchet.dev/node-name`) publishing TCP port 80. Other nodes reach it
+# once your network policy allows access to `node:hello-web-default`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello-web
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hello-web
+  template:
+    metadata:
+      labels:
+        app: hello-web
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.30.7-alpine
+          ports:
+            - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-web
+  namespace: default
+  annotations:
+    latchet.dev/expose: "true"
+    # Optional: override the default <service>-<namespace> node name.
+    # latchet.dev/node-name: "hello-web"
+spec:
+  type: ClusterIP
+  selector:
+    app: hello-web
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP

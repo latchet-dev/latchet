@@ -1,0 +1,118 @@
+{{- $fullname := include "latchet-operator.fullname" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "latchet-operator.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "latchet-operator.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "latchet-operator.selectorLabels" . | nindent 8 }}
+        {{- include "latchet-operator.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $fullname }}
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: operator
+          image: {{ include "latchet-operator.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --cluster-name
+            - {{ .Values.clusterName | quote }}
+            - --proxy-namespace
+            - {{ .Release.Namespace | quote }}
+            {{- if .Values.watchNamespace }}
+            - --watch-namespace
+            - {{ .Values.watchNamespace | quote }}
+            {{- end }}
+            - --proxy-image
+            - {{ include "latchet-operator.proxyImage" . | quote }}
+            - --proxy-image-pull-policy
+            - {{ .Values.proxyImage.pullPolicy | quote }}
+            - --proxy-cpu-request
+            - {{ .Values.proxyResources.requests.cpu | quote }}
+            - --proxy-memory-request
+            - {{ .Values.proxyResources.requests.memory | quote }}
+            - --proxy-memory-limit
+            - {{ .Values.proxyResources.limits.memory | quote }}
+            - --resync-seconds
+            - {{ .Values.resyncSeconds | quote }}
+            - --ready-file
+            - /var/run/latchet-operator/ready
+            {{- if not .Values.manageNetworkPolicies }}
+            - --disable-network-policies
+            {{- end }}
+            {{- if .Values.cloud.enabled }}
+            - --cloud-api-url
+            - {{ .Values.cloud.apiUrl | quote }}
+            - --cloud-token-file
+            - /etc/latchet-cloud/{{ .Values.cloud.tokenSecretKey }}
+            {{- else }}
+            - --join-secret
+            - {{ .Values.joinSecret.name | quote }}
+            - --join-secret-key
+            - {{ .Values.joinSecret.key | quote }}
+            {{- end }}
+          {{- if .Values.probes.enabled }}
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/latchet-k8s-operator
+                - probe
+                - --ready-file
+                - /var/run/latchet-operator/ready
+                - --max-age-secs
+                - "120"
+            initialDelaySeconds: {{ .Values.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/latchet-k8s-operator
+                - probe
+                - --ready-file
+                - /var/run/latchet-operator/ready
+                - --max-age-secs
+                - "60"
+            initialDelaySeconds: {{ .Values.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: runtime
+              mountPath: /var/run/latchet-operator
+            {{- if .Values.cloud.enabled }}
+            - name: cloud-token
+              mountPath: /etc/latchet-cloud
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: runtime
+          emptyDir:
+            medium: Memory
+        {{- if .Values.cloud.enabled }}
+        - name: cloud-token
+          secret:
+            secretName: {{ .Values.cloud.tokenSecretName }}
+        {{- end }}

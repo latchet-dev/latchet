@@ -56,6 +56,7 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 7
 
 - [Install a Latchet node](operator/install.md): Join a Linux, macOS or Windows host to a network with the installer: sign in from the browser, or use a join key for unattended installs.
 - [Run a Latchet node in Kubernetes](operator/kubernetes.md): One manifest runs one node in a cluster.
+- [Kubernetes operator](operator/kubernetes-operator.md): Publish Kubernetes Services, handle loadBalancerClass latchet.dev/lb, and reach private nodes from cluster pods.
 - [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
 - [Operate a Latchet relay](operator/relay.md): Deploying relays, rotating relay keys, Docker host networking, limits and statistics.
 - [Open private DNS names from a browser, curl and git](operator/local-proxy.md): Reach private services by their own names from a browser, curl, git, Clash, Mihomo, sing-box or Surge, without TUN and without changing the system DNS.

@@ -23,9 +23,11 @@ PyPI and npm ship alongside `v0.2.0`.
 | `REPO_DOCS` | https://github.com/latchet-dev/latchet-docs | Documentation, a mirror generated from `REPO_LATCHET` |
 | `REPO_SKILLS` | https://github.com/latchet-dev/latchet-skills | Agent kit, a mirror generated from `REPO_LATCHET` |
 | `CONTAINER_IMAGE` | ghcr.io/latchet-dev/latchet | Official container image |
+| `OPERATOR_IMAGE` | ghcr.io/latchet-dev/latchet-operator | Kubernetes operator container image |
 | `SERVER_IMAGE` | ghcr.io/latchet-dev/latchet-server | Control server container image |
 | `RELAY_IMAGE` | ghcr.io/latchet-dev/latchet-relay | Standalone relay container image |
 | `HELM_CHART_OCI` | oci://ghcr.io/latchet-dev/charts/latchet | Official Helm chart OCI reference |
+| `OPERATOR_HELM_CHART_OCI` | oci://ghcr.io/latchet-dev/charts/latchet-operator | Official Kubernetes operator Helm chart OCI reference |
 | `DOMAIN_SUFFIX` | latchet.internal | Suffix of node names inside a network |
 | `DOWNLOAD_URL` | https://get.latchet.dev | Release download and installer site base URL |
 | `LOGIN_URL` | https://app.latchet.dev | Sign-in site of the hosted service; `latchet login` uses it unless `--server` or `LOGIN_SERVER_ENV` says otherwise |

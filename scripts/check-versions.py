@@ -98,22 +98,37 @@ def main():
             f"Cargo.toml workspace version {expected!r} must match X.Y.Z or X.Y.Z-rc.N"
         )
     container_image = naming_constant("CONTAINER_IMAGE")
+    operator_image = naming_constant("OPERATOR_IMAGE")
     server_image = naming_constant("SERVER_IMAGE")
     relay_image = naming_constant("RELAY_IMAGE")
     helm_chart_oci = naming_constant("HELM_CHART_OCI")
+    operator_helm_chart_oci = naming_constant("OPERATOR_HELM_CHART_OCI")
     if not container_image:
         problems.append("NAMING.md is missing CONTAINER_IMAGE")
+    if not operator_image:
+        problems.append("NAMING.md is missing OPERATOR_IMAGE")
     if not server_image:
         problems.append("NAMING.md is missing SERVER_IMAGE")
     if not relay_image:
         problems.append("NAMING.md is missing RELAY_IMAGE")
     if not helm_chart_oci or not helm_chart_oci.startswith("oci://"):
         problems.append("NAMING.md is missing valid HELM_CHART_OCI")
+    if not operator_helm_chart_oci or not operator_helm_chart_oci.startswith("oci://"):
+        problems.append("NAMING.md is missing valid OPERATOR_HELM_CHART_OCI")
     chart_ver, chart_app_ver = helm_chart_versions("packaging/helm/latchet/Chart.yaml")
+    op_chart_ver, op_chart_app_ver = helm_chart_versions(
+        "packaging/helm/latchet-operator/Chart.yaml"
+    )
     if container_image:
         repo_status = helm_values_repo("packaging/helm/latchet/values.yaml", container_image)
         if repo_status != "ok":
             problems.append(f"packaging/helm/latchet/values.yaml: {repo_status}")
+    if operator_image:
+        op_repo_status = helm_values_repo(
+            "packaging/helm/latchet-operator/values.yaml", operator_image
+        )
+        if op_repo_status != "ok":
+            problems.append(f"packaging/helm/latchet-operator/values.yaml: {op_repo_status}")
     found = {
         "bindings/python/Cargo.toml": cargo_version("bindings/python/Cargo.toml"),
         "bindings/python/pyproject.toml": python_version("bindings/python/pyproject.toml"),
@@ -134,6 +149,8 @@ def main():
         ),
         "packaging/helm/latchet/Chart.yaml (version)": chart_ver,
         "packaging/helm/latchet/Chart.yaml (appVersion)": chart_app_ver,
+        "packaging/helm/latchet-operator/Chart.yaml (version)": op_chart_ver,
+        "packaging/helm/latchet-operator/Chart.yaml (appVersion)": op_chart_app_ver,
         "packaging/docker/compose-node.yml": (
             kubernetes_image_version("packaging/docker/compose-node.yml", container_image)
             if container_image

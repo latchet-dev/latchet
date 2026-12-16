@@ -1,7 +1,9 @@
-<!-- source-sha256: b9d081cc2749b3d249103f8eda74c0ac00e4bcdcce58cfedabd61ab5db448de4 -->
+<!-- source-sha256: f53fe99a26d799e33381ad277bc2766c0972baea916478d44905e1638a178fa5 -->
 # 在 Kubernetes 里运行 Latchet 节点
 
 在集群里以非 root 身份运行 Latchet 节点，不需要虚拟网卡或 `NET_ADMIN` 权限。通过 Helm values 或 `ConfigMap` 声明配置。
+
+如果需要按注解或 `LoadBalancer`（`loadBalancerClass: latchet.dev/lb`）自动发布多个 Kubernetes `Service`，或者让集群里的 Pod 访问私网节点，看 [Kubernetes operator](kubernetes-operator.md)。
 
 开始前先在 <https://app.latchet.dev> 对应网络的 **Join keys** 页创建加入密钥，并导出为 `LATCHET_JOIN`。自建服务端改用 `latchet-server` 创建加入密钥。
 
@@ -13,7 +15,6 @@
 - **让集群里的 Pod 访问其他私网节点**：在同一个 Pod 里以 sidecar 容器运行 Latchet，通过 `forward <port> <node>:<port>`（或 `LATCHET_FORWARD`）转发到 `127.0.0.1`，或直接在应用镜像里集成 SDK。
 - **转发集群或 VPC 子网路由**：在 `values.yaml` 里设 `config.router: true`（或在 `latchet-config` 里写 `router on`），让节点按策略放行的路由转发流量。
 - **两者都要**：在同一份配置里同时声明 `expose` 和 `forward`（sidecar 模式）或 `router`。
-
 ## 用 Helm 安装（推荐）
 
 ```sh

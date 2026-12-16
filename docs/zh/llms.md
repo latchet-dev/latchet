@@ -1,4 +1,4 @@
-<!-- source-sha256: b50716a827139819ad434d23b9838250532ac576b54babfae0f699ec868fc937 -->
+<!-- source-sha256: a9fa9144c9b159558ad1720efad4b9c046f2b079d7f90cc43ba9e8fec7684e4b -->
 # Latchet
 
 > Latchet 给应用和 AI agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
@@ -15,6 +15,7 @@
 
 - [安装 Latchet 节点](operator/install.md)：用安装脚本，在浏览器里确认后把 Linux、macOS 或 Windows 主机接入网络；无人值守时用加入密钥。
 - [在 Kubernetes 里运行节点](operator/kubernetes.md)：用 Helm 或一份清单在集群里跑一个节点。
+- [Kubernetes operator](operator/kubernetes-operator.md)：按注解或 LoadBalancer（`loadBalancerClass: latchet.dev/lb`）发布集群 Service，并让集群里的 Pod 访问私网节点。
 - [运维 Latchet 控制服务器](operator/server.md)：运行服务端，数据目录、备份、文件描述符上限和事件导出。
 - [运维 Latchet 中继](operator/relay.md)：部署中继、轮换中继密钥、Docker 的 host 网络模式、限流和统计。
 - [在浏览器、curl 和 git 里使用私有域名](operator/local-proxy.md)：浏览器和命令行程序经本机 HTTP 代理用私有域名访问私网服务，不开 TUN，不改系统 DNS。

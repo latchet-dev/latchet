@@ -3,6 +3,11 @@
 Run a Latchet node in your cluster without root privileges, a virtual network
 device, or `NET_ADMIN`. Configure it through Helm values or a `ConfigMap`.
 
+To publish multiple Kubernetes `Service` resources automatically (annotation
+expose, `LoadBalancer` with `loadBalancerClass: latchet.dev/lb`, or cluster
+egress to private Latchet nodes), see the
+[Kubernetes operator](kubernetes-operator.md).
+
 Create a join key on the **Join keys** tab of your network at
 <https://app.latchet.dev> and export it as `LATCHET_JOIN` before running the
 commands below. On a self-hosted server, create it with `latchet-server`

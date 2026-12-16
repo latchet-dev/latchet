@@ -1,0 +1,85 @@
+# Default values for the Latchet Kubernetes operator chart.
+
+image:
+  repository: ghcr.io/latchet-dev/latchet-operator
+  # Defaults to Chart.appVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+proxyImage:
+  repository: ghcr.io/latchet-dev/latchet
+  # Defaults to Chart.appVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Logical cluster name reported in proxy registration hostnames (k8s-svc:<cluster>/<ns>/<svc>).
+clusterName: default
+
+# Leave empty to watch Services in all namespaces, or set one namespace name to limit scope.
+watchNamespace: ""
+
+# Self-hosted control server mode: pre-created Secret in the operator namespace
+# holding a reusable ephemeral join key:
+#   printf '%s' "$LATCHET_JOIN" | kubectl -n latchet-system create secret generic latchet-operator-join \
+#     --from-file=LATCHET_JOIN=/dev/stdin
+joinSecret:
+  name: latchet-operator-join
+  key: LATCHET_JOIN
+
+# Optional hosted-cloud scoped operator token mode (cloud endpoint shipped separately).
+# When enabled, the operator mounts a scoped token restricted to one network and
+# an allowed tag subset, and mints one ephemeral join key per managed Service.
+cloud:
+  enabled: false
+  apiUrl: ""
+  tokenSecretName: latchet-operator-cloud-token
+  tokenSecretKey: LATCHET_OPERATOR_TOKEN
+
+# Full reconciliation interval in seconds.
+resyncSeconds: 30
+
+# Manage a NetworkPolicy per proxy pod (deny-all ingress for expose/LB, source-restricted for egress).
+manageNetworkPolicies: true
+
+proxyResources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    memory: 256Mi
+
+resources:
+  requests:
+    cpu: 20m
+    memory: 24Mi
+  limits:
+    memory: 128Mi
+
+probes:
+  enabled: true
+  liveness:
+    initialDelaySeconds: 5
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
