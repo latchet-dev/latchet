@@ -388,12 +388,12 @@ async fn run_session(
     let socket_address = listener.address();
     let started_unix = unix_now();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let waiting = WaitingStatus {
-        state_dir: state_dir.clone(),
-        socket_address: socket_address.clone(),
+    let waiting = WaitingStatus::new(
+        state_dir.clone(),
+        socket_address.clone(),
         started_unix,
-        shutdown: shutdown_tx.clone(),
-    };
+        shutdown_tx.clone(),
+    );
     let immediate_token = read_immediate_join_token(
         options.join.as_deref(),
         options.join_file.as_deref(),
@@ -465,6 +465,10 @@ async fn run_session(
             }
         };
         if let JoinCredential::Token(full) = &credential {
+            waiting.set_control_target(
+                full.endpoints().first().map(ToString::to_string),
+                Some(full.server_key().to_hex()),
+            );
             // Only a first join is probed; see `probe_first_join`. `Node::start`
             // gives up after its own start-up timeout, so while the control
             // plane is not reachable the daemon keeps probing here instead:
@@ -472,8 +476,13 @@ async fn run_session(
             // exit before it answers, and a failed start would report a
             // timeout where the real cause is the unreachable control plane.
             if matches!(latchet_core::state::load(&config.location), Ok(None))
-                && !wait_for_control_plane(&full.endpoints(), options.json, shutdown_rx.clone())
-                    .await
+                && !wait_for_control_plane(
+                    &full.endpoints(),
+                    options.json,
+                    &waiting,
+                    shutdown_rx.clone(),
+                )
+                .await
             {
                 stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
                 return Ok(SessionEnd::Stopped);
@@ -865,6 +874,7 @@ fn control_wait_delay(attempt: u32) -> Duration {
 async fn wait_for_control_plane(
     endpoints: &[latchet_proto::identity::ControlEndpoint],
     json: bool,
+    waiting: &WaitingStatus,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> bool {
     let mut last_notice: Option<Instant> = None;
@@ -881,10 +891,14 @@ async fn wait_for_control_plane(
                 continue;
             }
             probed = crate::cli::probe_first_join(endpoints) => match probed {
-                Ok(()) => return true,
+                Ok(()) => {
+                    waiting.set_last_error(None);
+                    return true;
+                }
                 Err(error) => error,
             },
         };
+        waiting.set_last_error(Some(error.clone()));
         if last_notice.is_none_or(|when| when.elapsed() >= CONTROL_WAIT_NOTICE_INTERVAL) {
             print_waiting(&error, json);
             last_notice = Some(Instant::now());
@@ -1152,11 +1166,48 @@ struct WaitingStatus {
     socket_address: String,
     started_unix: u64,
     shutdown: watch::Sender<bool>,
+    last_error: Arc<Mutex<Option<ErrorObject>>>,
+    control_endpoint: Arc<Mutex<Option<String>>>,
+    server_key: Arc<Mutex<Option<String>>>,
 }
 
 impl WaitingStatus {
-    fn status_view(&self, control_state: &str) -> Result<Value, ErrorObject> {
-        value(StatusView {
+    fn new(
+        state_dir: PathBuf,
+        socket_address: String,
+        started_unix: u64,
+        shutdown: watch::Sender<bool>,
+    ) -> Self {
+        Self {
+            state_dir,
+            socket_address,
+            started_unix,
+            shutdown,
+            last_error: Arc::new(Mutex::new(None)),
+            control_endpoint: Arc::new(Mutex::new(None)),
+            server_key: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn set_last_error(&self, error: Option<ErrorObject>) {
+        if let Ok(mut guard) = self.last_error.lock() {
+            *guard = error;
+        }
+    }
+
+    fn set_control_target(&self, endpoint: Option<String>, server_key: Option<String>) {
+        if let Ok(mut guard) = self.control_endpoint.lock() {
+            *guard = endpoint;
+        }
+        if let Ok(mut guard) = self.server_key.lock() {
+            *guard = server_key;
+        }
+    }
+
+    fn status(&self, control_state: &str) -> StatusView {
+        let last_error = self.last_error.lock().ok().and_then(|guard| guard.clone());
+        let code = last_error.as_ref().map(|e| e.code.as_str().to_owned());
+        StatusView {
             version: naming::PRODUCT_VERSION.to_owned(),
             commit: (!naming::BUILD_COMMIT.is_empty()).then(|| naming::BUILD_COMMIT.to_owned()),
             node: String::new(),
@@ -1167,8 +1218,8 @@ impl WaitingStatus {
                 state: control_state.to_owned(),
                 attempt: None,
                 delay_ms: None,
-                code: None,
-                error: None,
+                code,
+                error: last_error,
             },
             control_kx: None,
             notice: None,
@@ -1185,6 +1236,41 @@ impl WaitingStatus {
             access: Default::default(),
             saved: Default::default(),
             settings: None,
+        }
+    }
+
+    fn status_view(&self, control_state: &str) -> Result<Value, ErrorObject> {
+        value(self.status(control_state))
+    }
+
+    fn doctor_snapshot(&self, control_state: &str) -> Result<Value, ErrorObject> {
+        let (outbound_proxy, outbound_proxy_has_auth, outbound_no_proxy) =
+            view::daemon_outbound_proxy();
+        let control_endpoint = self
+            .control_endpoint
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let server_key = self.server_key.lock().ok().and_then(|guard| guard.clone());
+        value(crate::daemon::view::DoctorSnapshot {
+            status: self.status(control_state),
+            self_node: None,
+            relays: Vec::new(),
+            peers: Vec::new(),
+            expose: Vec::new(),
+            forward: Vec::new(),
+            proxy: None,
+            routes: Vec::new(),
+            router: false,
+            routes_in: Vec::new(),
+            icmp_support: None,
+            tun_check: None,
+            names: Vec::new(),
+            outbound_proxy,
+            outbound_proxy_has_auth,
+            outbound_no_proxy,
+            control_endpoint,
+            server_key,
         })
     }
 
@@ -1220,6 +1306,14 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                     HandlerPhase::Waiting(waiting) => {
                         match method {
                             Method::Status => return waiting.status_view("waiting"),
+                            Method::Doctor => return waiting.doctor_snapshot("waiting"),
+                            Method::Events => {
+                                return value(EventsView {
+                                    events: Vec::new(),
+                                    last_seq: 0,
+                                })
+                            }
+                            Method::LocalProxy => return value(LocalProxyView::default()),
                             Method::Down => return waiting.stop(),
                             _ => return Err(ErrorObject::new(
                                 ErrorCode::ControlUnavailable,
@@ -1232,6 +1326,14 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                     }
                     HandlerPhase::Starting(waiting) => match method {
                         Method::Status => return waiting.status_view("connecting"),
+                        Method::Doctor => return waiting.doctor_snapshot("connecting"),
+                        Method::Events => {
+                            return value(EventsView {
+                                events: Vec::new(),
+                                last_seq: 0,
+                            })
+                        }
+                        Method::LocalProxy => return value(LocalProxyView::default()),
                         Method::Down => return waiting.stop(),
                         _ => {
                             // Keep operational calls waiting while Node::start initializes
@@ -2153,6 +2255,86 @@ impl DaemonState {
         }
     }
 
+    fn check_expose_not_duplicate(
+        &self,
+        proto: Proto,
+        overlay_port: u16,
+    ) -> Result<(), ErrorObject> {
+        let existing = {
+            let publications = self.inner.publications.lock().expect("publications");
+            publications.existing_expose(proto, overlay_port)
+        };
+        if let Some((current_local, is_declarative)) = existing {
+            let udp_flag = if proto == Proto::Udp { " --udp" } else { "" };
+            if is_declarative {
+                return Err(ErrorObject::new(
+                    ErrorCode::ServiceInvalid,
+                    format!(
+                        "Port {overlay_port}/{} is already published by this node (forwarding to {current_local}, declared with --expose or a config file).",
+                        proto.as_str()
+                    ),
+                )
+                .with_hint("Change its target in --expose, LATCHET_EXPOSE, or the config file."));
+            }
+            return Err(ErrorObject::new(
+                ErrorCode::ServiceInvalid,
+                format!(
+                    "Port {overlay_port}/{} is already published by this node (forwarding to {current_local}).",
+                    proto.as_str()
+                ),
+            )
+            .with_hint(format!(
+                "To change its target, stop it first and add the new one: latchet expose del {overlay_port}{udp_flag} && latchet expose add {overlay_port}{udp_flag} --target HOST:PORT"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_forward_not_duplicate(
+        &self,
+        local: &str,
+        udp: bool,
+        unix: bool,
+    ) -> Result<(), ErrorObject> {
+        let existing = {
+            let publications = self.inner.publications.lock().expect("publications");
+            publications.existing_forward(local, udp, unix)
+        };
+        if let Some((existing_target, is_declarative)) = existing {
+            if is_declarative {
+                return Err(ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "Local endpoint {local} is already forwarded by this node (to {existing_target}, declared with --forward or a config file)."
+                    ),
+                )
+                .with_hint(
+                    "Change its target in --forward, LATCHET_FORWARD, or the config file, or pick another local port.",
+                ));
+            }
+            let del_arg = if unix {
+                format!("--unix {local}")
+            } else {
+                let port = local.rsplit_once(':').map_or(local, |(_, p)| p);
+                if udp {
+                    format!("{port} --udp")
+                } else {
+                    port.to_owned()
+                }
+            };
+            return Err(ErrorObject::new(
+                ErrorCode::IoError,
+                format!(
+                    "Local endpoint {local} is already forwarded by this node (to {existing_target})."
+                ),
+            )
+            .with_hint(format!(
+                "To change its target, remove the existing forward first with `latchet forward del {del_arg}`, then run `latchet forward add` again."
+            )));
+        }
+        Ok(())
+    }
+
     async fn expose(&self, params: ExposeParams) -> Result<ExposeView, ErrorObject> {
         let overlay_port = params.as_port.unwrap_or(params.port);
         let target = params
@@ -2169,6 +2351,7 @@ impl DaemonState {
         }
         let view = match proto {
             "udp" => {
+                self.check_expose_not_duplicate(Proto::Udp, overlay_port)?;
                 let local = udp_target(local)?;
                 let listener = self.inner.node.bind_udp(overlay_port).await?;
                 let task = crate::daemon::publications::spawn_udp_forwarder(listener, local);
@@ -2184,6 +2367,7 @@ impl DaemonState {
                 }
             }
             "tcp" => {
+                self.check_expose_not_duplicate(Proto::Tcp, overlay_port)?;
                 let handle = self
                     .inner
                     .node
@@ -2265,6 +2449,7 @@ impl DaemonState {
         udp: bool,
         proxy_protocol: bool,
     ) -> Result<StagedExpose, ErrorObject> {
+        self.check_expose_not_duplicate(if udp { Proto::Udp } else { Proto::Tcp }, port)?;
         let target = format!("{host}:{port}");
         let local = latchet_core::services::parse_target(&target, "local service")?;
         if udp {
@@ -2323,6 +2508,7 @@ impl DaemonState {
         peer: latchet_proto::identity::NodeId,
         udp: bool,
     ) -> Result<Forwarded, ErrorObject> {
+        self.check_forward_not_duplicate(&format!("127.0.0.1:{local_port}"), udp, false)?;
         if udp {
             let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
             let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
@@ -2367,6 +2553,7 @@ impl DaemonState {
         match endpoint {
             ForwardEndpoint::Tcp(local_port) => {
                 let listen = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
+                self.check_forward_not_duplicate(&listen.to_string(), false, false)?;
                 let handle = self
                     .inner
                     .node
@@ -2394,6 +2581,7 @@ impl DaemonState {
             }
             ForwardEndpoint::Udp(local_port) => {
                 let local = std::net::SocketAddr::new(self.inner.forward_bind, local_port);
+                self.check_forward_not_duplicate(&local.to_string(), true, false)?;
                 let socket = tokio::net::UdpSocket::bind(local).await.map_err(|error| {
                     ErrorObject::new(
                         ErrorCode::IoError,
@@ -2415,12 +2603,13 @@ impl DaemonState {
                 Ok(view)
             }
             ForwardEndpoint::Unix(path) => {
+                let local = path.display().to_string();
+                self.check_forward_not_duplicate(&local, false, true)?;
                 let handle = self
                     .inner
                     .node
                     .forward_unix(path.clone(), Target::from(params.node.clone()), params.port)
                     .await?;
-                let local = path.display().to_string();
                 let view = ForwardView {
                     local: local.clone(),
                     node: params.node.clone(),
@@ -2441,6 +2630,7 @@ impl DaemonState {
 
     async fn forward_via(&self, params: ForwardViaParams) -> Result<ForwardView, ErrorObject> {
         let listen = std::net::SocketAddr::new(self.inner.forward_bind, params.local_port);
+        self.check_forward_not_duplicate(&listen.to_string(), false, false)?;
         let handle = self
             .inner
             .node
@@ -2617,6 +2807,7 @@ impl DaemonState {
         }
         if let settings::Change::Router(on) = change {
             self.inner.node.set_router(on)?;
+            *self.inner.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));
         }
         if !self.inner.persist {
@@ -2629,6 +2820,7 @@ impl DaemonState {
         let before = self.saved_preferences()?;
         let after = change.applied_to(before);
         if after == before {
+            *self.inner.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));
         }
         let location = StateLocation::directory(self.inner.state_dir.clone());
@@ -3322,12 +3514,12 @@ mod tests {
     #[tokio::test]
     async fn switchable_handler_waits_across_starting_and_rejects_when_waiting_or_stopped() {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let waiting = WaitingStatus {
-            state_dir: PathBuf::from("/tmp/latchet-test"),
-            socket_address: String::from("/tmp/latchet-test/daemon.sock"),
-            started_unix: 1,
-            shutdown: shutdown_tx,
-        };
+        let waiting = WaitingStatus::new(
+            PathBuf::from("/tmp/latchet-test"),
+            String::from("/tmp/latchet-test/daemon.sock"),
+            1,
+            shutdown_tx,
+        );
         let (phase_tx, phase_rx) = watch::channel(HandlerPhase::Waiting(waiting.clone()));
         let handler = SwitchableHandler { phase: phase_rx };
 
@@ -3378,6 +3570,47 @@ mod tests {
             .await
             .expect_err("stopped down reports not_running");
         assert_eq!(down.code, ErrorCode::NotRunning);
+        drop(shutdown_rx);
+    }
+
+    #[tokio::test]
+    async fn switchable_handler_answers_doctor_immediately_while_starting() {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let waiting = WaitingStatus::new(
+            PathBuf::from("/tmp/latchet-test"),
+            String::from("/tmp/latchet-test/daemon.sock"),
+            1,
+            shutdown_tx,
+        );
+        let (_phase_tx, phase_rx) = watch::channel(HandlerPhase::<ReadyStub>::Starting(waiting));
+        let handler = SwitchableHandler { phase: phase_rx };
+
+        let doctor = tokio::time::timeout(
+            Duration::from_millis(500),
+            handler.handle(Method::Doctor, json!({})),
+        )
+        .await
+        .expect("doctor must not block while daemon is starting")
+        .expect("doctor snapshot");
+        assert_eq!(doctor["status"]["control"]["state"], "connecting");
+
+        let events = tokio::time::timeout(
+            Duration::from_millis(500),
+            handler.handle(Method::Events, json!({})),
+        )
+        .await
+        .expect("events must not block while daemon is starting")
+        .expect("events view");
+        assert_eq!(events["last_seq"], 0);
+
+        let local_proxy = tokio::time::timeout(
+            Duration::from_millis(500),
+            handler.handle(Method::LocalProxy, json!({})),
+        )
+        .await
+        .expect("local_proxy must not block while daemon is starting")
+        .expect("local_proxy view");
+        assert_eq!(local_proxy["enabled"], false);
         drop(shutdown_rx);
     }
 }

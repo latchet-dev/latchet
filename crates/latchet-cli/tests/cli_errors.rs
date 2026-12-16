@@ -423,3 +423,68 @@ fn up_with_explicit_state_dir_and_no_key_exits_78_with_login_and_join_file_hint(
     assert!(hint.contains("latchet login"), "{hint}");
     assert!(hint.contains("latchet up --join-file"), "{hint}");
 }
+
+#[test]
+fn json_parse_errors_output_stable_json_and_exit_one() {
+    for args in [
+        vec!["--json", "bogus-x"],
+        vec!["--json", "status", "--bogus-flag"],
+        vec!["--json", "expose", "add"],
+        vec!["--json", "set", "foo", "on"],
+        vec!["--json", "events", "--count", "abc"],
+    ] {
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(code, 1, "{args:?}: stdout={stdout:?} stderr={stderr:?}");
+        assert!(
+            stderr.trim().is_empty(),
+            "{args:?}: expected empty stderr in --json mode, got: {stderr:?}"
+        );
+        let error: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("{args:?}: expected JSON on stdout ({e}), got: {stdout:?}"));
+        assert_eq!(error["code"], "invalid_argument", "{args:?}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "{args:?}: empty message in {error}"
+        );
+        assert!(
+            error["hint"].as_str().is_some_and(|text| !text.is_empty()),
+            "{args:?}: empty hint in {error}"
+        );
+        assert!(
+            error["docs_url"]
+                .as_str()
+                .is_some_and(|text| text.ends_with("#invalid_argument")),
+            "{args:?}: bad docs_url in {error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_report_file_is_owner_only_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = support::TempDir::new("doctor-report-mode");
+    let dir = directory.path().to_str().expect("path");
+    let report_file = directory.path().join("diag-mode.json");
+    let (_code, _stdout, _stderr) = run(&[
+        "doctor",
+        "--json",
+        "--state-dir",
+        dir,
+        "--report",
+        report_file.to_str().expect("report path"),
+    ]);
+    let mode = std::fs::metadata(&report_file)
+        .expect("report metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "diagnostic report must be mode 0600, got {:o}",
+        mode
+    );
+}

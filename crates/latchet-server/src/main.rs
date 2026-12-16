@@ -630,7 +630,20 @@ async fn main() -> ExitCode {
             let _ = error.print();
             return ExitCode::SUCCESS;
         }
-        Err(error) => error.exit(),
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
+            let _ = error.print();
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            if wants_json_before_separator(&args) {
+                let message = clap_error_message(&error);
+                let err = ErrorObject::new(ErrorCode::InvalidArgument, message)
+                    .with_hint("Run `latchet-server --help` to see valid commands and options.");
+                print_error(true, &err);
+                return ExitCode::FAILURE;
+            }
+            error.exit();
+        }
     };
     init_logging();
     let result = match cli.command {
@@ -741,11 +754,41 @@ fn print_value(json_output: bool, value: &Value, human: impl FnOnce()) {
     }
 }
 
+fn clap_error_message(error: &clap::Error) -> String {
+    let rendered = error.render().to_string();
+    let first = rendered
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("The command line arguments are not valid.");
+    let stripped = first.strip_prefix("error:").map(str::trim).unwrap_or(first);
+    if stripped.ends_with('.') {
+        stripped.to_owned()
+    } else {
+        format!("{stripped}.")
+    }
+}
+
 fn io_error(error: std::io::Error) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::IoError,
         format!("A local file or socket operation failed: {error}."),
     )
+}
+
+fn file_read_error(path: &Path, error: std::io::Error) -> ErrorObject {
+    let hint = match error.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            "Make the file readable by the user running latchet-server (in the official container, uid 10001 / user latchet: use chmod or chown, or place the file under --data), then retry."
+        }
+        std::io::ErrorKind::NotFound => "Check that the file path exists and retry.",
+        _ => "Check that the file exists and is readable by this user, then retry.",
+    };
+    ErrorObject::new(
+        ErrorCode::IoError,
+        format!("Could not read {}: {error}.", path.display()),
+    )
+    .with_hint(hint)
 }
 
 /// Warns when this data directory last served on a different address.
@@ -2592,9 +2635,10 @@ async fn name_command(
 }
 
 fn read_policy_file(path: &Path) -> Result<String, ErrorObject> {
-    let mut file = std::fs::File::open(path).map_err(io_error)?;
+    let mut file = std::fs::File::open(path).map_err(|error| file_read_error(path, error))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(io_error)?;
+    file.read_to_end(&mut bytes)
+        .map_err(|error| file_read_error(path, error))?;
     if bytes.len() > latchet_proto::limits::MAX_POLICY_FILE_BYTES {
         return Err(ErrorObject::new(
             ErrorCode::InvalidPolicy,
@@ -3037,6 +3081,27 @@ mod tests {
         drop(first);
         acquire_data_dir_lock(&directory).expect("the lock is free again after the first server");
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn read_policy_file_error_names_path_and_permission_hint() {
+        let missing = std::env::temp_dir().join(format!(
+            "latchet-missing-policy-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let err = read_policy_file(&missing).expect_err("missing policy must fail");
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert!(
+            err.message.contains(&missing.display().to_string()),
+            "error message should include path: {}",
+            err.message
+        );
+        assert!(
+            !err.hint.contains("writable"),
+            "read error hint should not ask for writable: {}",
+            err.hint
+        );
     }
 
     #[test]

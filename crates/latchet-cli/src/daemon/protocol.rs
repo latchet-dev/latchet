@@ -351,16 +351,18 @@ impl Client {
             write_frame(&mut self.stream, &payload).await?;
             read_frame(&mut self.stream).await
         };
-        let response = match tokio::time::timeout(CALL_TIMEOUT, call).await {
-            Ok(Ok(body)) => decode_response(&body)?,
-            Ok(Err(error)) => return Err(io_error(error)),
-            Err(_) => {
-                return Err(ErrorObject::new(
+        let response =
+            match tokio::time::timeout(CALL_TIMEOUT, call).await {
+                Ok(Ok(body)) => decode_response(&body)?,
+                Ok(Err(error)) => return Err(io_error(error)),
+                Err(_) => return Err(ErrorObject::new(
                     ErrorCode::Timeout,
                     "The daemon did not answer in time.",
-                ))
-            }
-        };
+                )
+                .with_hint(
+                    "Run latchet status to check the daemon, inspect the daemon log, and retry.",
+                )),
+            };
         if response.id != id {
             return Err(ErrorObject::new(
                 ErrorCode::IoError,

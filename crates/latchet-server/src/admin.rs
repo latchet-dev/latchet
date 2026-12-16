@@ -1065,10 +1065,21 @@ fn cross_org_record(
         .with_hint("The role is the side this control plane belongs to.")
     })?;
     let bytes = std::fs::read(&path).map_err(|error| {
+        let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+            ErrorCode::IoError
+        } else {
+            ErrorCode::NotFound
+        };
+        let hint = if error.kind() == std::io::ErrorKind::PermissionDenied {
+            "Make the file readable by the user running latchet-server (in the official container, uid 10001 / user latchet: use chmod or chown, or place the file under --data), then retry."
+        } else {
+            "Check that the object file path exists and is readable, then retry."
+        };
         ErrorObject::new(
-            ErrorCode::NotFound,
-            format!("The object file could not be read: {error}."),
+            code,
+            format!("The object file {} could not be read: {error}.", path.display()),
         )
+        .with_hint(hint)
     })?;
     let starts_authorization =
         bytes.starts_with(latchet_proto::naming::CROSS_ORG_AUTHORIZATION_TYPE_PREFIX);

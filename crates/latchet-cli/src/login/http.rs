@@ -163,6 +163,50 @@ impl Server {
         }
     }
 
+    /// Probes whether this host:port speaks the Latchet control plane protocol
+    /// (TLS 1.3 with ALPN `CONTROL_ALPN` and a pinned Ed25519 peer certificate),
+    /// indicating a self-hosted `latchet-server` rather than a web sign-in API.
+    pub async fn looks_like_control_plane(&self) -> bool {
+        let probe = async {
+            let stream = latchet_core::egress::connect_tcp((self.host.as_str(), self.port))
+                .await
+                .ok()?;
+            let provider = latchet_core::tls::crypto_provider();
+            let seen_cert = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
+            let verifier = Arc::new(ProbeControlCert {
+                seen: seen_cert.clone(),
+                provider: provider.clone(),
+            });
+            let mut config = ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .ok()?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            config.alpn_protocols = vec![latchet_proto::naming::CONTROL_ALPN.to_vec()];
+            config.enable_early_data = false;
+            let connector = TlsConnector::from(Arc::new(config));
+            let server_name = ServerName::try_from(String::from("node")).ok()?;
+            let alpn_matched = match connector.connect(server_name, stream).await {
+                Ok(tls) => {
+                    tls.get_ref().1.alpn_protocol() == Some(latchet_proto::naming::CONTROL_ALPN)
+                }
+                Err(_) => false,
+            };
+            let cert_is_latchet = seen_cert
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .is_some_and(|cert| latchet_core::tls::peer_key_from_certificate(&cert).is_ok());
+            Some(alpn_matched || cert_is_latchet)
+        };
+        tokio::time::timeout(Duration::from_secs(3), probe)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+    }
+
     async fn exchange(&self, path: &str, body: &str) -> Result<Response, HttpError> {
         let stream = latchet_core::egress::connect_tcp((self.host.as_str(), self.port))
             .await
@@ -203,6 +247,61 @@ fn tls_connector() -> Result<TlsConnector, HttpError> {
             .with_root_certificates(roots)
             .with_no_client_auth();
     Ok(TlsConnector::from(Arc::new(config)))
+}
+
+#[derive(Debug)]
+struct ProbeControlCert {
+    seen: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for ProbeControlCert {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if intermediates.is_empty() {
+            if let Ok(mut seen) = self.seen.lock() {
+                *seen = Some(end_entity.as_ref().to_vec());
+            }
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOffered,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 async fn send_and_read<S>(stream: &mut S, request: &[u8]) -> Result<Vec<u8>, HttpError>

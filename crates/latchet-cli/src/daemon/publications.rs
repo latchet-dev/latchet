@@ -288,6 +288,38 @@ impl Publications {
         &mut self.saved
     }
 
+    /// Returns the existing local target and whether it is declarative when
+    /// this node already publishes `(proto, overlay_port)`.
+    pub fn existing_expose(&self, proto: Proto, overlay_port: u16) -> Option<(String, bool)> {
+        match proto {
+            Proto::Tcp => self
+                .exposed
+                .iter()
+                .find(|entry| entry.overlay_port == overlay_port)
+                .map(|entry| (entry.local.to_string(), entry.declarative.is_some())),
+            Proto::Udp => self
+                .udp
+                .iter()
+                .find(|entry| entry.overlay_port == overlay_port)
+                .map(|entry| (entry.local.to_string(), entry.declarative.is_some())),
+        }
+    }
+
+    /// Returns a human description of the existing target and whether it is
+    /// declarative when this node already forwards `local`.
+    pub fn existing_forward(&self, local: &str, udp: bool, unix: bool) -> Option<(String, bool)> {
+        self.forwarded
+            .iter()
+            .find(|entry| entry.local == local && entry.udp.is_some() == udp && entry.unix == unix)
+            .map(|entry| {
+                let target = match (&entry.via, &entry.target) {
+                    (Some(via), Some(host)) => format!("{via} -> {host}:{}", entry.port),
+                    _ => format!("{}:{}", entry.node, entry.port),
+                };
+                (target, entry.declarative.is_some())
+            })
+    }
+
     /// Checks that a command can stop publishing this port: it exists and is
     /// not declared with a flag or a config file, which bring it back at every
     /// start and so have to be edited instead.

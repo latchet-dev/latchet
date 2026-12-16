@@ -447,10 +447,19 @@ async fn authorize(
     kind: Option<&str>,
     network: Option<&str>,
 ) -> Result<Authorization, ErrorObject> {
-    let response = server
+    let response = match server
         .post_json(AUTHORIZE_PATH, &authorize_body(kind, network))
         .await
-        .map_err(|error| connect_error(server, &error))?;
+    {
+        Ok(response) => response,
+        Err(error @ (HttpError::Malformed | HttpError::Tls(_) | HttpError::Connect(_))) => {
+            if server.looks_like_control_plane().await {
+                return Err(no_device_login());
+            }
+            return Err(connect_error(server, &error));
+        }
+        Err(error) => return Err(connect_error(server, &error)),
+    };
     match response.status {
         200 => parse_authorization(&response.body),
         404 => Err(no_device_login()),
@@ -1298,6 +1307,57 @@ mod tests {
         assert!(parse_network_hint("-abc").is_err());
         assert!(parse_network_hint("--env-file").is_err());
         assert!(parse_network_hint(&"a".repeat(65)).is_err());
+    }
+
+    #[tokio::test]
+    async fn authorize_against_selfhosted_control_tls_returns_unsupported() {
+        let identity = latchet_core::tls::Identity::generate().expect("identity");
+        let allowed: std::sync::Arc<dyn latchet_core::tls::PeerFilter> =
+            std::sync::Arc::new(latchet_core::tls::OnlyKey::new([4u8; 32]));
+        let server_cfg = latchet_core::tls::server_config_control(&identity, allowed)
+            .expect("control tls config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(stream).await;
+                });
+            }
+        });
+
+        let server = Server::parse(&format!("http://127.0.0.1:{}", addr.port())).expect("server");
+        let err = authorize(&server, Some("server"), None)
+            .await
+            .expect_err("self-hosted server must fail login");
+        assert_eq!(
+            err.code,
+            ErrorCode::Unsupported,
+            "expected unsupported for self-hosted server, got: {err:?}"
+        );
+        assert!(
+            err.hint.contains("LATCHET_JOIN"),
+            "expected join key hint, got: {err:?}"
+        );
+
+        let https_server =
+            Server::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("https server");
+        let https_err = authorize(&https_server, Some("server"), None)
+            .await
+            .expect_err("self-hosted https server must fail login");
+        assert_eq!(
+            https_err.code,
+            ErrorCode::Unsupported,
+            "expected unsupported for https self-hosted server, got: {https_err:?}"
+        );
+        task.abort();
     }
 
     #[test]

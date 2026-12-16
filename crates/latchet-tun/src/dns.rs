@@ -401,7 +401,11 @@ impl Records {
         }
         let own = std::iter::once(map.self_node.name.as_str());
         for name in own.chain(map.peers.iter().map(|peer| peer.name.as_str())) {
-            let fqdn = format!("{}.{}", name.to_ascii_lowercase(), records.suffix);
+            let short = name.to_ascii_lowercase();
+            if mapping::normalize(&short).is_some() {
+                records.names.insert(short.clone(), None);
+            }
+            let fqdn = format!("{short}.{}", records.suffix);
             if mapping::normalize(&fqdn).is_some() {
                 records.names.insert(fqdn, None);
             }
@@ -2037,6 +2041,28 @@ mod tests {
             ptr(latchet_proto::naming::DNS_OVERLAY_ADDR),
             (RCODE_REFUSED, None)
         );
+    }
+
+    #[test]
+    fn placeholder_responder_answers_short_node_names_and_refuses_unknown() {
+        let (_block, _pinned, map) = block_fixture();
+        let placeholder = Ipv4Addr::new(100, 127, 255, 254);
+        let mut responder = Responder::placeholder(placeholder);
+        responder.set_records(Records::from_netmap_names(&map));
+
+        // Both FQDN and short node name answer with the placeholder address.
+        for name in ["db.latchet.internal", "db", "me.latchet.internal", "me"] {
+            let reply = responder
+                .answer(&query(1, name, TYPE_A), 0)
+                .expect("an answer");
+            assert_eq!(rcode(&reply), RCODE_NOERROR, "{name}");
+            assert_eq!(answer_address(&reply), Some(placeholder), "{name}");
+        }
+        // Unknown single-label names outside the network stay REFUSED.
+        let unknown = responder
+            .answer(&query(2, "notanode", TYPE_A), 0)
+            .expect("an answer");
+        assert_eq!(rcode(&unknown), RCODE_REFUSED);
     }
 
     #[test]

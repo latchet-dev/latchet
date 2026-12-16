@@ -32,7 +32,7 @@ pub async fn start(node: Node, listen: SocketAddrV4) -> Result<Option<LocalDns>,
             format!("The local proxy's DNS cannot listen on UDP {listen}: {error}."),
         )
         .with_hint(
-            "Pick another port with --local-proxy=ADDRESS:PORT, or stop the program that uses it.",
+            "Pick another loopback port with `latchet set local-proxy 127.0.0.1:PORT` (or `latchet up --local-proxy=127.0.0.1:PORT`), or stop the program that uses it.",
         )
     })?;
     let responder = Responder::placeholder(latchet_proto::naming::LOCAL_PROXY_PLACEHOLDER_ADDR);

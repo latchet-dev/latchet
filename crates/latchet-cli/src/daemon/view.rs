@@ -648,6 +648,21 @@ pub struct DoctorSnapshot {
     /// The custom names this node sees.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// Outbound proxy URL configured on the daemon (credentials stripped), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_proxy: Option<String>,
+    /// True when the daemon's outbound proxy URL carries credentials.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outbound_proxy_has_auth: bool,
+    /// Raw NO_PROXY setting configured on the daemon, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_no_proxy: Option<String>,
+    /// Control plane endpoint known to the daemon (`host:port`), even before state is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_endpoint: Option<String>,
+    /// Control plane server public key hex known to the daemon, even before state is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_key: Option<String>,
 }
 
 /// Builds the status view of a running node.
@@ -853,7 +868,29 @@ pub fn doctor_snapshot(
         router,
         routes_in,
         icmp_support,
+        outbound_proxy: daemon_outbound_proxy().0,
+        outbound_proxy_has_auth: daemon_outbound_proxy().1,
+        outbound_no_proxy: daemon_outbound_proxy().2,
+        control_endpoint: None,
+        server_key: None,
     }
+}
+
+/// Reads the daemon process's outbound proxy setting (without credentials) for doctor snapshots.
+pub fn daemon_outbound_proxy() -> (Option<String>, bool, Option<String>) {
+    let Ok(Some(settings)) = latchet_core::proxy::ProxySettings::from_environment(None, None)
+    else {
+        return (None, false, None);
+    };
+    let no_proxy = std::env::var(latchet_core::proxy::NO_PROXY_ENV)
+        .ok()
+        .or_else(|| std::env::var(latchet_core::proxy::NO_PROXY_ENV.to_ascii_lowercase()).ok())
+        .filter(|value| !value.trim().is_empty());
+    (
+        Some(settings.proxy().to_string()),
+        settings.proxy().has_auth(),
+        no_proxy,
+    )
 }
 
 /// What TUN mode would find on this host; a host that cannot be inspected

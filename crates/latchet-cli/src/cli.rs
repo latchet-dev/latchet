@@ -424,7 +424,7 @@ pub enum Command {
     },
     /// Check this node and the network it joins.
     Doctor {
-        /// Also try this access, as NODE:PORT; repeat for several targets.
+        /// Also try this access, as NODE:PORT (or udp:NODE:PORT / tcp:NODE:PORT); repeat for several targets.
         #[arg(long = "connect", value_name = "NODE:PORT")]
         connect: Vec<String>,
         /// Print and save a redacted diagnostic report (default: latchet-doctor-report.json).
@@ -654,6 +654,10 @@ pub fn main() -> ExitCode {
         .collect();
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
+            let _ = error.print();
+            return ExitCode::SUCCESS;
+        }
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
             if wants_json_before_separator(&args) {
                 print_json(&version_json());
@@ -662,7 +666,17 @@ pub fn main() -> ExitCode {
             let _ = error.print();
             return ExitCode::SUCCESS;
         }
-        Err(error) => error.exit(),
+        Err(error) => {
+            if wants_json_before_separator(&args) {
+                let message = clap_error_message(&error);
+                let err = ErrorObject::new(ErrorCode::InvalidArgument, message).with_hint(
+                    "Run `latchet --help` (or `latchet <command> --help`) to see valid commands and options.",
+                );
+                print_error(true, &err);
+                return ExitCode::FAILURE;
+            }
+            error.exit();
+        }
     };
     init_logging();
     if matches!(cli.command, Command::Up { .. } | Command::Login { .. }) {
@@ -758,6 +772,21 @@ fn init_logging() {
         )
         .with(targets)
         .try_init();
+}
+
+fn clap_error_message(error: &clap::Error) -> String {
+    let rendered = error.render().to_string();
+    let first = rendered
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("The command line arguments are not valid.");
+    let stripped = first.strip_prefix("error:").map(str::trim).unwrap_or(first);
+    if stripped.ends_with('.') {
+        stripped.to_owned()
+    } else {
+        format!("{stripped}.")
+    }
 }
 
 fn print_error(json: bool, error: &ErrorObject) {
@@ -920,10 +949,67 @@ const FIRST_JOIN_PROBE: Duration = Duration::from_secs(3);
 pub(crate) async fn probe_first_join(
     endpoints: &[latchet_proto::identity::ControlEndpoint],
 ) -> Result<(), ErrorObject> {
+    let proxy = match latchet_core::proxy::ProxySettings::from_environment(None, None) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("The outbound proxy setting is not usable: {error}."),
+            )
+            .with_hint(
+                "Write the proxy as http://host:port or socks5://host:port, or unset LATCHET_PROXY, HTTPS_PROXY and ALL_PROXY.",
+            ));
+        }
+    };
+    let mut proxy_failure: Option<(String, String)> = None;
     for endpoint in endpoints {
-        if control_reachable_within(&endpoint.to_string(), FIRST_JOIN_PROBE).await {
+        let address = endpoint.to_string();
+        if let Some(proxy) = proxy.as_ref() {
+            if let Ok(target) =
+                latchet_core::proxy::TargetAddr::new(endpoint.host().to_owned(), endpoint.port())
+            {
+                if proxy.uses_proxy_for(&target) {
+                    match tokio::time::timeout(
+                        FIRST_JOIN_PROBE,
+                        proxy.connect(&target, FIRST_JOIN_PROBE),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => return Ok(()),
+                        Ok(Err(error)) => {
+                            proxy_failure = Some((proxy.proxy().to_string(), error.to_string()));
+                            continue;
+                        }
+                        Err(_) => {
+                            proxy_failure = Some((
+                                proxy.proxy().to_string(),
+                                String::from("the proxy did not answer within the time limit"),
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(
+            tokio::time::timeout(
+                FIRST_JOIN_PROBE,
+                latchet_core::egress::connect_tcp(address.as_str()),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
             return Ok(());
         }
+    }
+    if let Some((proxy_url, reason)) = proxy_failure {
+        return Err(ErrorObject::new(
+            ErrorCode::ControlUnavailable,
+            format!("Could not reach the control plane through outbound proxy {proxy_url}: {reason}."),
+        )
+        .with_hint(format!(
+            "Check that outbound proxy {proxy_url} is reachable and tunnels TLS without decrypting it (check LATCHET_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY), or unset the proxy variable if this host connects directly."
+        )));
     }
     Err(unreachable_control_error(endpoints))
 }
@@ -1903,7 +1989,7 @@ async fn events(
     if !follow {
         let view: EventsView =
             protocol::call_typed_once(state_dir, Method::Events, json!({ "limit": count })).await?;
-        print_events(json, &view.events);
+        print_events(json, &view);
         return Ok(());
     }
     let mut last = 0u64;
@@ -1923,7 +2009,7 @@ async fn events(
         // A follow that finds nothing new must not repeat an empty notice; in
         // JSON mode it prints nothing at all until an event arrives.
         if !view.events.is_empty() || (first && !json) {
-            print_events(json, &view.events);
+            print_events(json, &view);
         }
         first = false;
         tokio::select! {
@@ -1945,7 +2031,7 @@ async fn doctor(
     state_dir: &Path,
     join: Option<&str>,
     json: bool,
-    targets: Vec<(String, u16)>,
+    targets: Vec<doctor::ConnectTarget>,
     report_path: Option<&Path>,
 ) -> Result<bool, ErrorObject> {
     let mut outcome = collect_doctor(state_dir, join, targets).await?;
@@ -1998,7 +2084,7 @@ async fn append_proxy_checks(state_dir: &Path, outcome: &mut DoctorOutcome) {
 async fn collect_doctor(
     state_dir: &Path,
     join: Option<&str>,
-    targets: Vec<(String, u16)>,
+    targets: Vec<doctor::ConnectTarget>,
 ) -> Result<DoctorOutcome, ErrorObject> {
     match protocol::Client::connect(state_dir).await {
         Ok(_) => {
@@ -2007,15 +2093,24 @@ async fn collect_doctor(
             let events = protocol::call_typed_once::<EventsView>(
                 state_dir,
                 Method::Events,
-                json!({"count": doctor::MAX_DIAGNOSTIC_EVENTS}),
+                json!({"limit": doctor::MAX_DIAGNOSTIC_EVENTS}),
             )
             .await
             .map(|view| view.events)
             .unwrap_or_default();
             let token = if snapshot.status.control.is_registered() {
                 TokenState::NotNeeded
-            } else if join.is_some() {
-                TokenState::Unverified
+            } else if join.is_some()
+                || matches!(
+                    snapshot.status.control.state.as_str(),
+                    "connecting" | "reconnecting"
+                )
+            {
+                if state_dir.join("state.json").exists() {
+                    TokenState::NotNeeded
+                } else {
+                    TokenState::Unverified
+                }
             } else {
                 TokenState::Missing
             };
@@ -2077,7 +2172,7 @@ async fn collect_doctor(
 async fn standalone_doctor(
     state_dir: &Path,
     join: Option<&str>,
-    targets: Vec<(String, u16)>,
+    targets: Vec<doctor::ConnectTarget>,
 ) -> Result<DoctorOutcome, ErrorObject> {
     let directory = StateLocation::directory(state_dir.to_path_buf());
     let saved = match state::load(&directory) {
@@ -2370,7 +2465,7 @@ fn emit_doctor_output(
             })?;
         }
     }
-    std::fs::write(path, rendered.as_bytes()).map_err(|error| {
+    sys::private_file::write_private(path, rendered.as_bytes()).map_err(|error| {
         ErrorObject::new(
             ErrorCode::IoError,
             format!(
@@ -2505,6 +2600,11 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
         icmp_support: None,
         tun_check: None,
         names: Vec::new(),
+        outbound_proxy: None,
+        outbound_proxy_has_auth: false,
+        outbound_no_proxy: None,
+        control_endpoint: None,
+        server_key: None,
     }
 }
 
@@ -2517,10 +2617,29 @@ impl doctor::Prober for NoProber {
     }
 }
 
-fn parse_connects(values: &[String]) -> Result<Vec<(String, u16)>, ErrorObject> {
+fn parse_connect_target(value: &str) -> Result<doctor::ConnectTarget, ErrorObject> {
+    let (explicit_proto, rest) = if let Some(tail) = value.strip_prefix("tcp:") {
+        (Some("tcp"), tail)
+    } else if let Some(tail) = value.strip_prefix("udp:") {
+        (Some("udp"), tail)
+    } else if let Some(head) = value.strip_suffix("/tcp") {
+        (Some("tcp"), head)
+    } else if let Some(head) = value.strip_suffix("/udp") {
+        (Some("udp"), head)
+    } else {
+        (None, value)
+    };
+    let (node, port) = parse_target(rest)?;
+    Ok(match explicit_proto {
+        Some(proto) => doctor::ConnectTarget::with_proto(node, port, proto),
+        None => doctor::ConnectTarget::auto(node, port),
+    })
+}
+
+fn parse_connects(values: &[String]) -> Result<Vec<doctor::ConnectTarget>, ErrorObject> {
     values
         .iter()
-        .map(|value| parse_target(value))
+        .map(|value| parse_connect_target(value))
         .collect::<Result<Vec<_>, _>>()
 }
 
@@ -3424,11 +3543,12 @@ fn print_ping(json: bool, view: &PingView) {
     );
 }
 
-fn print_events(json: bool, events: &[crate::daemon::view::EventView]) {
+fn print_events(json: bool, view: &EventsView) {
     if json {
-        print_json(&json!({ "events": events }));
+        print_json(view);
         return;
     }
+    let events = &view.events;
     if events.is_empty() {
         println!("no events yet");
         return;

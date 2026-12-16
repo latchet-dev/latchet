@@ -287,17 +287,31 @@ pub fn checks(view: &LocalProxyView, detected: &Detected, listening: Option<bool
             String::from(rule),
         ));
     } else if detected.system_proxy.set && !detected.system_proxy_is_latchet {
-        checks.push(Check::warn(
-            "proxy-app",
-            format!(
-                "The system proxy is set ({}: {}). Browsers use it for private DNS names too, so those names fail unless the proxy application sends them to Latchet.",
-                detected.system_proxy.source,
-                detected.system_proxy.settings.join(", ")
-            ),
-            String::from(
-                "Add the Latchet name list and local proxy to your proxy application (see the local proxy page), or point the system proxy at the Latchet script. If its tunnel mode is on, also send the latchet process directly.",
-            ),
-        ));
+        if detected.system_proxy.source == "environment" {
+            checks.push(Check::warn(
+                "proxy-app",
+                format!(
+                    "Proxy environment variables are set ({}: {}). Command-line programs use them for private DNS names too, so those names fail unless they go through Latchet or are listed in NO_PROXY.",
+                    detected.system_proxy.source,
+                    detected.system_proxy.settings.join(", ")
+                ),
+                String::from(
+                    "Run `eval \"$(latchet local-proxy --env)\"` to point this shell at Latchet, add the network suffix to NO_PROXY, or unset the proxy environment variables.",
+                ),
+            ));
+        } else {
+            checks.push(Check::warn(
+                "proxy-app",
+                format!(
+                    "The system proxy is set ({}: {}). Browsers use it for private DNS names too, so those names fail unless the proxy application sends them to Latchet.",
+                    detected.system_proxy.source,
+                    detected.system_proxy.settings.join(", ")
+                ),
+                String::from(
+                    "Add the Latchet name list and local proxy to your proxy application (see the local proxy page), or point the system proxy at the Latchet script. If its tunnel mode is on, also send the latchet process directly.",
+                ),
+            ));
+        }
     } else {
         checks.push(Check::ok(
             "proxy-app",
