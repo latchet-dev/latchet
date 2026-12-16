@@ -22,6 +22,7 @@ to be interpreted as described in RFC 2119.
 | [Network lock (experimental)](lock.md) | Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations |
 | [Approval log](approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
 | [Cross-organization authorization](cross-org.md) | Cross-organization authorization: doubly signed grants, revocations, connector validation |
+| [Multi-replica services (draft)](multi-replica-services.md) | Draft specification: one service name backed by multiple independent nodes, health-aware selection and failover |
 | [Error codes](errors.md) | Complete wire error code table and numeric code mappings |
 
 When two documents disagree, the interpretation that is more restrictive for an
