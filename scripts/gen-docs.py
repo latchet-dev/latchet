@@ -1241,6 +1241,15 @@ def resource_page(data):
         how_much_section(data),
     ]
     parts.append(node_section(data["node"]))
+    parts.append(
+        "\n## Size budgets in CI\n\n"
+        "SDK builds omit daemon-only functionality (local proxy, PROXY protocol v2, Unix socket forwarding, "
+        "routed ICMP, firewall bypass marks, TUN state, and TLS 1.2 / non-Ed25519 signing code) through Cargo "
+        "features and LTO dead-stripping. On every push and pull request, CI measures Linux x86_64 SDK size "
+        "increments with `scripts/measure-sdk-impact.sh`, compares them against `main` with per-crate Rust "
+        "symbol attribution, and fails the job if any measured target exceeds its ceiling in "
+        "`scripts/size-budgets.json`.\n"
+    )
     return "".join(parts)
 
 

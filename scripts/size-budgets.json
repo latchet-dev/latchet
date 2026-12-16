@@ -1,22 +1,22 @@
 {
-  "notes": "Measured SDK size increment, release artifact, and idle memory ceilings (v0.1.0). Increase only with justification in the commit message.",
+  "notes": "Measured SDK size increment, release artifact, and idle memory ceilings (~1.5% headroom on CI-measured SDK targets). Increase only with justification in the commit message.",
   "sdk_size_increments": {
     "rust": {
       "x86_64-unknown-linux-gnu": {
-        "max_increment_bytes": 4300000,
-        "max_default_increment_bytes": 7580000
+        "max_increment_bytes": 3938000,
+        "max_default_increment_bytes": 7109000
       },
       "aarch64-unknown-linux-gnu": {
-        "max_increment_bytes": 3600000,
-        "max_default_increment_bytes": 6880000
+        "max_increment_bytes": 3439000,
+        "max_default_increment_bytes": 6360000
       },
       "x86_64-pc-windows-msvc": {
-        "max_increment_bytes": 4830000,
-        "max_default_increment_bytes": 8060000
+        "max_increment_bytes": 4580000,
+        "max_default_increment_bytes": 7614000
       },
       "aarch64-pc-windows-msvc": {
-        "max_increment_bytes": 4200000,
-        "max_default_increment_bytes": 6680000
+        "max_increment_bytes": 3972000,
+        "max_default_increment_bytes": 6322000
       },
       "aarch64-apple-darwin": {
         "max_increment_bytes": 3540000,
@@ -25,14 +25,14 @@
     },
     "python": {
       "linux_x86_64": {
-        "max_native_lib_bytes": 5700000,
-        "max_wheel_bytes": 2700000
+        "max_native_lib_bytes": 5491000,
+        "max_wheel_bytes": 2579000
       }
     },
     "node": {
       "linux-x64-gnu": {
-        "max_native_addon_bytes": 5600000,
-        "max_package_tgz_bytes": 2700000
+        "max_native_addon_bytes": 5424000,
+        "max_package_tgz_bytes": 2570000
       },
       "darwin-arm64": {
         "max_native_addon_bytes": 4800000,
@@ -41,9 +41,9 @@
     },
     "go": {
       "linux-amd64": {
-        "max_increment_bytes": 7400000,
-        "max_stripped_increment_bytes": 6700000,
-        "max_archive_bytes": 11800000
+        "max_increment_bytes": 7251000,
+        "max_stripped_increment_bytes": 6584000,
+        "max_archive_bytes": 11493000
       },
       "darwin-arm64": {
         "max_increment_bytes": 8550000,
@@ -64,8 +64,8 @@
     },
     "swift": {
       "linux-x86_64": {
-        "max_increment_bytes": 5250000,
-        "max_archive_bytes": 13400000
+        "max_increment_bytes": 5161000,
+        "max_archive_bytes": 12989000
       },
       "macos-arm64": {
         "max_increment_bytes": 4460000,

@@ -1,4 +1,4 @@
-<!-- source-sha256: 117407ff851ae3e20189413dcbd57ff961047804e7765b2da3917cb4d4a38d61 -->
+<!-- source-sha256: 3824557777694a8e9617eef8abbe38b91d7b699dcfa66598dcf936f83ca28d53 -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
@@ -36,9 +36,9 @@ cargo add latchet
 
 需要 Rust 1.89 或更新版本。
 
-在 Linux x86_64 上实测（`v0.2.0`）：默认多出 **7.0 MiB** 二进制体积（把下面的设置加进 `Cargo.toml` 后是 **3.9 MiB**），空闲时多占 **6.7 MiB** 内存（[体积与内存表](../resource-usage.md)）。
+在 Linux x86_64 上实测（`v0.2.0`）：默认多出 **6.7 MiB** 二进制体积（把下面的设置加进 `Cargo.toml` 后是 **3.7 MiB**），空闲时多占 **6.7 MiB** 内存（[体积与内存表](../resource-usage.md)）。
 
-Cargo 不会继承依赖库里的 `[profile.release]`。把下面这段加进你应用的 `Cargo.toml`，Linux x86_64 上多出的体积可以降到 **3.9 MiB**：
+Cargo 不会继承依赖库里的 `[profile.release]`。把下面这段加进你应用的 `Cargo.toml`，Linux x86_64 上多出的体积可以降到 **3.7 MiB**：
 
 ```toml
 [profile.release]
