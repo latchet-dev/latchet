@@ -551,6 +551,7 @@ dependencies = [
  "hex",
  "latchet-core",
  "latchet-proto",
+ "latchet-relay-core",
  "latchet-sys",
  "quinn",
  "ring",
@@ -562,6 +563,16 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "latchet-relay-core"
+version = "0.2.0"
+dependencies = [
+ "latchet-proto",
+ "ring",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

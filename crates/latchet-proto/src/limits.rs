@@ -211,6 +211,12 @@ pub const MAX_UDP_DATAGRAM: usize = 2048;
 /// which are QUIC packets or path control messages.
 pub const MAX_RELAY_PAYLOAD: usize = 1350;
 
+/// Largest payload carried inside one peer-relay message (direct or chained), in bytes.
+///
+/// Leaves room for double encapsulation through a platform relay and multihop
+/// transit while staying above QUIC v1's 1200-byte minimum datagram size.
+pub const MAX_PEER_RELAY_PAYLOAD: usize = 1280;
+
 /// Largest relay datagram (payload plus the per-message header), in bytes.
 pub const MAX_RELAY_DATAGRAM: usize = 1400;
 

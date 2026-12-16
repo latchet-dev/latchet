@@ -571,12 +571,101 @@ impl RelayTicketPayload {
         }
     }
 
+    /// Encodes the ticket payload to strict wire JSON.
+    pub fn encode(&self) -> Result<Vec<u8>, NetmapError> {
+        let bytes = serde_json::to_vec(self).map_err(|_| NetmapError::TicketPayload)?;
+        if bytes.len() > MAX_TICKET_PAYLOAD {
+            return Err(NetmapError::TicketPayload);
+        }
+        Ok(bytes)
+    }
+
     /// Parses a bounded ticket using the strict wire JSON profile.
     pub fn decode(bytes: &[u8]) -> Result<Self, NetmapError> {
         if bytes.len() > MAX_TICKET_PAYLOAD {
             return Err(NetmapError::TicketPayload);
         }
         json::from_slice(bytes).map_err(|_| NetmapError::TicketPayload)
+    }
+}
+
+/// The strict JSON object inside a peer-relay ticket payload (`peer-relay-ticket/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeerRelayTicketPayload {
+    /// The client node the ticket was issued to.
+    pub node: NodeId,
+    /// The network id.
+    pub net: NetworkId,
+    /// The specific peer-relay node authorized to accept this ticket.
+    pub relay: NodeId,
+    /// Expiry in UNIX seconds.
+    pub exp: u64,
+}
+
+impl PeerRelayTicketPayload {
+    /// Builds a peer-relay ticket payload scoped to one client, network, and peer-relay host.
+    pub fn new(node: NodeId, net: NetworkId, relay: NodeId, exp: u64) -> Self {
+        Self {
+            node,
+            net,
+            relay,
+            exp,
+        }
+    }
+
+    /// Encodes the peer-relay ticket payload to strict wire JSON.
+    pub fn encode(&self) -> Result<Vec<u8>, NetmapError> {
+        if self.node == self.relay {
+            return Err(NetmapError::TicketPayload);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| NetmapError::TicketPayload)?;
+        if bytes.len() > MAX_TICKET_PAYLOAD {
+            return Err(NetmapError::TicketPayload);
+        }
+        Ok(bytes)
+    }
+
+    /// Parses a bounded peer-relay ticket using the strict wire JSON profile.
+    pub fn decode(bytes: &[u8]) -> Result<Self, NetmapError> {
+        if bytes.len() > MAX_TICKET_PAYLOAD {
+            return Err(NetmapError::TicketPayload);
+        }
+        let payload: Self = json::from_slice(bytes).map_err(|_| NetmapError::TicketPayload)?;
+        if payload.node == payload.relay {
+            return Err(NetmapError::TicketPayload);
+        }
+        Ok(payload)
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerRelayTicketPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            node: NodeId,
+            net: NetworkId,
+            relay: NodeId,
+            exp: u64,
+        }
+
+        let Wire {
+            node,
+            net,
+            relay,
+            exp,
+        } = Wire::deserialize(deserializer)?;
+        if node == relay {
+            return Err(serde::de::Error::custom(
+                "peer-relay ticket node must not equal relay",
+            ));
+        }
+        Ok(Self {
+            node,
+            net,
+            relay,
+            exp,
+        })
     }
 }
 
@@ -669,6 +758,12 @@ impl RelayTicket {
     pub fn decoded_payload(&self) -> Result<RelayTicketPayload, NetmapError> {
         let bytes = self.payload_bytes()?;
         RelayTicketPayload::decode(&bytes)
+    }
+
+    /// Parses the payload bytes as a strict peer-relay ticket JSON object.
+    pub fn decoded_peer_relay_payload(&self) -> Result<PeerRelayTicketPayload, NetmapError> {
+        let bytes = self.payload_bytes()?;
+        PeerRelayTicketPayload::decode(&bytes)
     }
 }
 

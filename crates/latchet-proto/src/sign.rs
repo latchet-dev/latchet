@@ -2,6 +2,8 @@
 
 /// Purpose tag for a relay ticket.
 pub const RELAY_TICKET_TAG: &[u8] = b"relay-ticket/1";
+/// Purpose tag for a peer-relay ticket.
+pub const PEER_RELAY_TICKET_TAG: &[u8] = b"peer-relay-ticket/1";
 /// Purpose tag for a signed routing table.
 pub const ROUTING_TABLE_TAG: &[u8] = b"routing-table/1";
 /// Purpose tag for initiating an authenticated inter-relay neighbor link.
@@ -14,6 +16,11 @@ pub const JOIN_DISCOVERY_TAG: &[u8] = b"join-discovery/1";
 /// The bytes signed for a relay ticket: its tag, one zero byte, and the raw payload.
 pub fn relay_ticket_signing_input(payload: &[u8]) -> Vec<u8> {
     tagged_input(RELAY_TICKET_TAG, payload)
+}
+
+/// The bytes signed for a peer-relay ticket: its tag, one zero byte, and the raw payload.
+pub fn peer_relay_ticket_signing_input(payload: &[u8]) -> Vec<u8> {
+    tagged_input(PEER_RELAY_TICKET_TAG, payload)
 }
 
 /// The bytes signed for a route table: its tag, one zero byte, and the raw payload.
@@ -53,6 +60,7 @@ mod tests {
     // These prefixes and the path type bytes are signed as-is, without a separator.
     const SIGNING_PREFIXES: &[&[u8]] = &[
         RELAY_TICKET_TAG,
+        PEER_RELAY_TICKET_TAG,
         ROUTING_TABLE_TAG,
         RELAY_LINK_AUTH_TAG,
         RELAY_LINK_OK_TAG,

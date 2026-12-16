@@ -15,7 +15,7 @@ use crate::limits::{
     MIN_TICKET_PAYLOAD,
 };
 use crate::naming;
-use crate::netmap::RelayTicketPayload;
+use crate::netmap::{PeerRelayTicketPayload, RelayTicketPayload};
 use crate::sign::{relay_link_auth_signing_input, relay_link_ok_signing_input};
 
 /// Relay message: HELLO, node to relay.
@@ -474,6 +474,12 @@ impl Auth {
     pub fn decode_ticket_payload(&self) -> Result<RelayTicketPayload, CodecError> {
         RelayTicketPayload::decode(&self.ticket_payload)
             .map_err(|_| CodecError::Invalid("ticket payload is not the documented object"))
+    }
+
+    /// Parses the ticket payload as the strict peer-relay ticket object (`peer-relay-ticket/1`).
+    pub fn decode_peer_relay_ticket_payload(&self) -> Result<PeerRelayTicketPayload, CodecError> {
+        PeerRelayTicketPayload::decode(&self.ticket_payload)
+            .map_err(|_| CodecError::Invalid("peer-relay ticket payload is not valid"))
     }
 }
 
@@ -955,6 +961,24 @@ pub fn cookie_input(src: EndpointAddr, node: NodeId, time_slice: u32) -> Vec<u8>
     push_cookie_addr(&mut out, src);
     out.extend_from_slice(node.as_bytes());
     out.extend_from_slice(&time_slice.to_be_bytes());
+    out
+}
+
+/// The bytes a peer relay hashes into a stateless cookie for a client attached
+/// through a platform relay (`0x00 || platform_relay[32] || peer[32] || time_slice u32_be`).
+///
+/// The leading `0x00` domain-separates chained cookies from IPv4 (`0x04`) and
+/// IPv6 (`0x06`) address-bound cookies.
+pub fn chained_cookie_input(
+    platform_relay: NodeId,
+    peer: NodeId,
+    time_slice: u32,
+) -> [u8; 1 + 32 + 32 + 4] {
+    let mut out = [0u8; 1 + 32 + 32 + 4];
+    out[0] = 0x00;
+    out[1..33].copy_from_slice(platform_relay.as_bytes());
+    out[33..65].copy_from_slice(peer.as_bytes());
+    out[65..69].copy_from_slice(&time_slice.to_be_bytes());
     out
 }
 

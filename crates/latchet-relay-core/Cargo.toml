@@ -1,0 +1,13 @@
+[package]
+name = "latchet-relay-core"
+description = "Pure Apache-2.0 forwarding core shared by Latchet platform relays and daemon peer relays"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+latchet-proto = { version = "0.2.0", path = "../latchet-proto" }
+ring = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
