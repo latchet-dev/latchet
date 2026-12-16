@@ -414,9 +414,11 @@ async fn run_session(
             let Some(path) = options.join_file.as_deref() else {
                 unreachable!("missing immediate token implies join_file is configured");
             };
-            match wait_for_join_file(path, options.state_secret.is_some(), shutdown_rx.clone())
-                .await
-            {
+            let in_kubernetes = is_kubernetes_join_wait(
+                options.state_secret.is_some(),
+                std::env::var("KUBERNETES_SERVICE_HOST").ok().as_deref(),
+            );
+            match wait_for_join_file(path, in_kubernetes, shutdown_rx.clone()).await {
                 JoinResolution::Token(token) => {
                     let _ = phase_tx.send(HandlerPhase::Starting(waiting.clone()));
                     token
@@ -789,8 +791,12 @@ fn read_immediate_join_token(
     None
 }
 
-fn waiting_for_join_lines(path: &Path, state_secret: bool) -> Vec<String> {
-    if state_secret {
+fn is_kubernetes_join_wait(state_secret: bool, kubernetes_service_host: Option<&str>) -> bool {
+    state_secret || kubernetes_service_host.is_some_and(|host| !host.trim().is_empty())
+}
+
+fn waiting_for_join_lines(path: &Path, in_kubernetes: bool) -> Vec<String> {
+    if in_kubernetes {
         return vec![
             String::from(
                 "latchet: no join key yet. Create the Secret: printf '%s' \"$LATCHET_JOIN\" | kubectl -n latchet create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin",
@@ -807,7 +813,7 @@ fn waiting_for_join_lines(path: &Path, state_secret: bool) -> Vec<String> {
 
 async fn wait_for_join_file(
     path: &Path,
-    state_secret: bool,
+    in_kubernetes: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinResolution {
     let mut last_logged: Option<Instant> = None;
@@ -822,7 +828,7 @@ async fn wait_for_join_file(
             .map(|when| when.elapsed() >= JOIN_FILE_LOG_INTERVAL)
             .unwrap_or(true);
         if should_log {
-            for line in waiting_for_join_lines(path, state_secret) {
+            for line in waiting_for_join_lines(path, in_kubernetes) {
                 eprintln!("{line}");
             }
             last_logged = Some(Instant::now());
@@ -3243,7 +3249,13 @@ mod tests {
     #[test]
     fn waiting_for_join_lines_guides_both_standalone_and_kubernetes_runs() {
         let path = Path::new("/tmp/join.token");
-        let standalone = waiting_for_join_lines(path, false).join("\n");
+        assert!(!is_kubernetes_join_wait(false, None));
+        assert!(!is_kubernetes_join_wait(false, Some("  ")));
+        assert!(is_kubernetes_join_wait(false, Some("10.43.0.1")));
+        assert!(is_kubernetes_join_wait(true, None));
+
+        let standalone =
+            waiting_for_join_lines(path, is_kubernetes_join_wait(false, None)).join("\n");
         assert!(standalone.contains("no join key yet"), "{standalone}");
         assert!(standalone.contains("latchet login"), "{standalone}");
         assert!(
@@ -3251,9 +3263,22 @@ mod tests {
             "{standalone}"
         );
 
-        let k8s = waiting_for_join_lines(path, true).join("\n");
-        assert!(k8s.contains("no join key yet"), "{k8s}");
-        assert!(k8s.contains("kubectl"), "{k8s}");
+        let k8s_statefulset =
+            waiting_for_join_lines(path, is_kubernetes_join_wait(false, Some("10.43.0.1")))
+                .join("\n");
+        assert!(
+            k8s_statefulset.contains("no join key yet"),
+            "{k8s_statefulset}"
+        );
+        assert!(
+            k8s_statefulset.contains("kubectl -n latchet create secret generic latchet-join"),
+            "{k8s_statefulset}"
+        );
+
+        let k8s_secret =
+            waiting_for_join_lines(path, is_kubernetes_join_wait(true, None)).join("\n");
+        assert!(k8s_secret.contains("no join key yet"), "{k8s_secret}");
+        assert!(k8s_secret.contains("kubectl"), "{k8s_secret}");
     }
 
     #[test]
