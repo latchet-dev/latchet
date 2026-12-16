@@ -376,6 +376,12 @@ fn windows_uninstall_rejects_forbidden_state_dir_bypasses() {
         assert_eq!(code, 1, "expected Windows rejection for {bad}");
         let err: Value = serde_json::from_str(stdout.trim()).expect("json error");
         assert_eq!(err["code"], "invalid_argument");
+        assert!(
+            err["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("system or home root directory")),
+            "expected forbidden state dir error for {bad}, got: {err}"
+        );
     }
 }
 

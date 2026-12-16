@@ -409,17 +409,19 @@ pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
                 .with_hint("Run from a normal Windows shell or pass --state-dir explicitly.")
             })?,
         };
-        let root_path = PathBuf::from(root);
-        if !is_safe_windows_root(&root_path) {
+        let raw_root_path = PathBuf::from(root);
+        let raw_root_str = raw_root_path.to_string_lossy();
+        let Some(clean_root) = sanitize_windows_root_str(&raw_root_str) else {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
                 format!(
                     "The installation root {} is not a valid local directory.",
-                    root_path.display()
+                    raw_root_path.display()
                 ),
             )
             .with_hint("Check ProgramFiles / LOCALAPPDATA and try again."));
-        }
+        };
+        let root_path = PathBuf::from(clean_root);
         let install_dir = root_path.join("Latchet");
         let binary = install_dir.join("latchet.exe");
         let default_state_dir = install_dir.join("state");
@@ -497,17 +499,28 @@ fn validated_unix_home() -> Result<PathBuf, ErrorObject> {
     Ok(path)
 }
 
-#[cfg(windows)]
-fn is_safe_windows_root(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    if text.is_empty() || text.contains('\r') || text.contains('\n') || text.starts_with(r"\\") {
-        return false;
+#[cfg(any(windows, test))]
+fn sanitize_windows_root_str(text: &str) -> Option<&str> {
+    if text.is_empty() || text.contains('\0') || text.contains('\r') || text.contains('\n') {
+        return None;
     }
-    let bytes = text.as_bytes();
-    bytes.len() >= 3
+    // Accept local verbatim drive paths (`\\?\C:\...`) returned by Windows
+    // canonicalize while still rejecting UNC network shares (`\\server\share`
+    // and `\\?\UNC\...`).
+    let candidate = text.strip_prefix(r"\\?\").unwrap_or(text);
+    if candidate.starts_with(r"\\") {
+        return None;
+    }
+    let bytes = candidate.as_bytes();
+    if bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 /// True when `path` exists (including as a dangling symbolic link).
@@ -2673,6 +2686,23 @@ mod tests {
             }
             assert!(!is_forbidden_state_dir(Path::new("/var/lib/latchet")));
         }
+    }
+
+    #[test]
+    fn sanitize_windows_root_accepts_verbatim_local_drives_and_rejects_unc() {
+        assert_eq!(
+            sanitize_windows_root_str(r"C:\Program Files"),
+            Some(r"C:\Program Files")
+        );
+        assert_eq!(
+            sanitize_windows_root_str(r"\\?\C:\Users\Alice\AppData\Local"),
+            Some(r"C:\Users\Alice\AppData\Local")
+        );
+        assert_eq!(sanitize_windows_root_str(r"\\server\share"), None);
+        assert_eq!(sanitize_windows_root_str(r"\\?\UNC\server\share"), None);
+        assert_eq!(sanitize_windows_root_str(r"relative\path"), None);
+        assert_eq!(sanitize_windows_root_str("C:\\Bad\nPath"), None);
+        assert_eq!(sanitize_windows_root_str(""), None);
     }
 
     #[test]
