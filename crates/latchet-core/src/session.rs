@@ -2061,10 +2061,15 @@ impl SessionLayer {
     }
 
     /// Current QUIC RTT, lost packet total, and received ACK count for a peer connection.
-    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<(Duration, u64, u64)> {
+    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<(Duration, u64, u64, u64)> {
         let (conn, _state) = self.inner.live_connection(peer)?;
         let stats = conn.connection().stats();
-        Some((stats.path.rtt, stats.path.lost_packets, stats.frame_rx.acks))
+        Some((
+            stats.path.rtt,
+            stats.path.sent_packets,
+            stats.path.lost_packets,
+            stats.frame_rx.acks,
+        ))
     }
 
     /// Detailed QUIC path statistics for on-demand probe reads.

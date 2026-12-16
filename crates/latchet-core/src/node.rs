@@ -723,6 +723,18 @@ struct Inner {
     /// Hook that installs router-serving handlers on the session layer.
     #[cfg(feature = "router")]
     router_enabler: Option<RouterEnabler>,
+    /// True when this node offers to host peer relays (daemon-only; SDKs default to false).
+    peer_relay_offer_host: AtomicBool,
+    /// False on the current control connection if the server returned `unknown_method` on `set_peer_relay`.
+    peer_relay_server_supported: AtomicBool,
+    /// Signals the peer-relay control loop to send `set_peer_relay`.
+    peer_relay_dirty: mpsc::Sender<()>,
+    /// Outbound channel for `peer_relay_wake` requests from `PathLayer`.
+    peer_relay_wake_tx: mpsc::Sender<latchet_proto::control::PeerRelayWakeParams>,
+    /// Optional daemon peer-relay host hook installed before or after `start_network`.
+    peer_relay_host: RwLock<Option<Arc<dyn path::peer_relay::PeerRelayHost>>>,
+    /// Most recent `peer_relays` event received before `path` was ready.
+    last_peer_relays: Mutex<Option<latchet_proto::control::PeerRelaysEvent>>,
     /// The power mode the host set, applied again when the peer network
     /// starts after it.
     power_mode: Mutex<Option<path::PowerMode>>,
@@ -1311,6 +1323,8 @@ impl Node {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (reports, report_rx) = mpsc::channel(REPORT_QUEUE);
         let (dirty_services, dirty_rx) = mpsc::channel(4);
+        let (peer_relay_dirty, peer_relay_dirty_rx) = mpsc::channel(4);
+        let (peer_relay_wake_tx, peer_relay_wake_rx) = mpsc::channel(16);
         let (connection, _) = watch::channel(ConnectionState::Connecting);
         let (map_version, _) = watch::channel(0u64);
         let (silent, _) = watch::channel(false);
@@ -1332,6 +1346,12 @@ impl Node {
                 router: AtomicBool::new(wants_router),
                 #[cfg(feature = "router")]
                 router_enabler,
+                peer_relay_offer_host: AtomicBool::new(false),
+                peer_relay_server_supported: AtomicBool::new(true),
+                peer_relay_dirty,
+                peer_relay_wake_tx,
+                peer_relay_host: RwLock::new(None),
+                last_peer_relays: Mutex::new(None),
                 power_mode: Mutex::new(None),
                 silent,
                 cross_org_dir: config.cross_org_dir.clone(),
@@ -1375,6 +1395,11 @@ impl Node {
             tokio::spawn(dispatch_loop(node.inner.clone(), control_rx)),
             tokio::spawn(report_loop(node.inner.clone(), report_rx)),
             tokio::spawn(publish_loop(node.inner.clone(), dirty_rx)),
+            tokio::spawn(peer_relay_control_loop(
+                node.inner.clone(),
+                peer_relay_dirty_rx,
+                peer_relay_wake_rx,
+            )),
             tokio::spawn(control_supervisor(node.inner.clone(), control_events)),
         ];
         lock(&node.inner.tasks).extend(tasks);
@@ -1488,8 +1513,10 @@ impl Node {
                 !unpaused,
                 match path.as_ref().map(|info| &info.kind) {
                     Some(PathKind::Direct) => 0u8,
-                    Some(_) => 1,
-                    None => 2,
+                    Some(PathKind::PeerRelay(_)) => 1,
+                    Some(PathKind::PeerRelayChained(_)) => 2,
+                    Some(_) => 3,
+                    None => 4,
                 },
                 path.and_then(|info| info.rtt_ms).unwrap_or(u32::MAX),
             )
@@ -1644,6 +1671,49 @@ impl Node {
             .map(|path| path.multihop_stats())
     }
 
+    /// Installs the daemon-only peer-relay host hook on this node.
+    pub fn install_peer_relay_host(&self, host: Arc<dyn path::peer_relay::PeerRelayHost>) {
+        *write(&self.inner.peer_relay_host) = Some(host.clone());
+        if let Some(path) = read(&self.inner.path).as_ref() {
+            path.install_peer_relay_host(host);
+        }
+    }
+
+    /// Sets whether this node offers to host peer relays for other nodes in the network.
+    ///
+    /// Defaults to `false` (SDK/client-only). The CLI daemon enables it unless opted out locally.
+    /// Turning this off immediately clears all hosted peer-relay sessions (`<= 1 s`).
+    pub fn set_peer_relay_offer_host(&self, offer_host: bool) {
+        self.inner
+            .peer_relay_offer_host
+            .store(offer_host, Ordering::Release);
+        if !offer_host {
+            if let Some(path) = read(&self.inner.path).as_ref() {
+                path.clear_peer_relay_host_sessions();
+            }
+        }
+        let _ = self.inner.peer_relay_dirty.try_send(());
+    }
+
+    /// True when local configuration allows offering to host peer relays.
+    pub fn peer_relay_offer_host(&self) -> bool {
+        self.inner.peer_relay_offer_host.load(Ordering::Acquire)
+    }
+
+    /// Latest `host_allowed` value received from the control plane.
+    pub fn peer_relay_host_allowed(&self) -> bool {
+        read(&self.inner.path)
+            .as_ref()
+            .is_some_and(|path| path.peer_relay_host_allowed())
+    }
+
+    /// Aggregate statistics from the installed daemon peer-relay host, or `None` for client-only nodes.
+    pub fn peer_relay_host_stats(&self) -> Option<path::peer_relay::PeerRelayHostStats> {
+        read(&self.inner.path)
+            .as_ref()
+            .and_then(|path| path.peer_relay_host_stats())
+    }
+
     /// On-demand QUIC path statistics for a peer connection, enabled only in probe builds.
     #[doc(hidden)]
     #[cfg(feature = "transport-probe")]
@@ -1754,10 +1824,17 @@ impl Node {
         *write(&self.inner.path) = Some(path.clone());
         *write(&self.inner.path_shutdown) = Some(shutdown);
         *write(&self.inner.data_plane) = plane.clone();
+        path.set_peer_relay_wake_tx(self.inner.peer_relay_wake_tx.clone());
+        if let Some(host) = read(&self.inner.peer_relay_host).clone() {
+            path.install_peer_relay_host(host);
+        }
         // Applying the map registers every visible peer with the QUIC facing
         // socket and loads the relay ticket, so it happens before the session
         // layer can accept anything.
         self.add_netmap_sink(Arc::new(PathSink { path: path.clone() }));
+        if let Some(ev) = lock(&self.inner.last_peer_relays).clone() {
+            path.on_peer_relays_event(ev);
+        }
         self.attach_socket(path.socket())?;
         // The cross-organization gate of a connector: load the directory once,
         // install it on the session layer, and keep re-reading it so new
@@ -1815,9 +1892,10 @@ impl Node {
             let session_stats = Arc::downgrade(&session);
             path.set_quic_stats_query(Arc::new(move |peer| {
                 let session = session_stats.upgrade()?;
-                let (rtt, lost_packets, acks_rx) = session.peer_quic_stats(peer)?;
+                let (rtt, sent_packets, lost_packets, acks_rx) = session.peer_quic_stats(peer)?;
                 Some(path::multihop::PeerQuicStats {
                     rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
+                    sent_packets,
                     lost_packets,
                     acks_rx,
                 })
@@ -1850,6 +1928,9 @@ impl Node {
             let mut ticker = tokio::time::interval(ENDPOINT_REFRESH);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut published: Option<(Vec<Endpoint>, Option<RelayId>)> = None;
+            let mut reported_paths: Option<(Vec<latchet_proto::control::DirectPeerPath>, bool)> =
+                None;
+            let mut last_paths_report = std::time::Instant::now() - Duration::from_secs(10);
             let mut paths: HashMap<[u8; 32], PathInfo> = HashMap::new();
             loop {
                 if *silent.borrow_and_update() {
@@ -1873,6 +1954,7 @@ impl Node {
                         }
                         if !states.borrow_and_update().is_registered() {
                             published = None;
+                            reported_paths = None;
                             continue;
                         }
                     }
@@ -1917,6 +1999,33 @@ impl Node {
                     }
                 }
                 report_path_changes(&inner, &path, &mut paths);
+                if inner.peer_relay_server_supported.load(Ordering::Acquire)
+                    && last_paths_report.elapsed() >= Duration::from_secs(5)
+                {
+                    let report = path.direct_paths_report();
+                    if reported_paths.as_ref() != Some(&report) {
+                        if let Some(handle) = inner.control_handle() {
+                            match handle.report_paths(report.0.clone(), report.1).await {
+                                Ok(()) => {
+                                    reported_paths = Some(report);
+                                    last_paths_report = std::time::Instant::now();
+                                }
+                                Err(error) if error.code == ErrorCode::UnknownMethod => {
+                                    inner
+                                        .peer_relay_server_supported
+                                        .store(false, Ordering::Release);
+                                    path.on_peer_relay_server_unsupported();
+                                }
+                                Err(error) if error.code == ErrorCode::RateLimited => {
+                                    last_paths_report = std::time::Instant::now();
+                                }
+                                Err(error) => {
+                                    debug!(%error, "reporting direct paths failed");
+                                }
+                            }
+                        }
+                    }
+                }
             }
         });
         lock(&self.inner.tasks).push(task);
@@ -2947,6 +3056,17 @@ async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEven
             }
             ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(&inner, key),
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
+            ControlEvent::PeerRelays(event) => {
+                *lock(&inner.last_peer_relays) = Some(event.clone());
+                if let Some(path) = read(&inner.path).as_ref() {
+                    path.on_peer_relays_event(event);
+                }
+            }
+            ControlEvent::PeerRelayPunch(event) => {
+                if let Some(path) = read(&inner.path).as_ref() {
+                    path.on_peer_relay_punch_event(event);
+                }
+            }
         }
     }
 }
@@ -3042,6 +3162,13 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
     // Republish the ports this node listens on: the list may have changed while
     // the control connection was down.
     inner.mark_services_dirty();
+    inner
+        .peer_relay_server_supported
+        .store(true, Ordering::Release);
+    if let Some(path) = read(&inner.path).as_ref() {
+        path.on_peer_relay_control_reconnected();
+    }
+    let _ = inner.peer_relay_dirty.try_send(());
     Ok(())
 }
 
@@ -3329,6 +3456,112 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
                 Err(error) => {
                     debug!(%error, "publishing the services failed");
                     break;
+                }
+            }
+        }
+    }
+}
+
+/// Drives peer-relay capability declaration (`set_peer_relay`) and on-demand
+/// NAT punch / wake requests (`peer_relay_wake`), downgrading cleanly on 0.2.x servers.
+async fn peer_relay_control_loop(
+    inner: Arc<Inner>,
+    mut dirty: mpsc::Receiver<()>,
+    mut wakes: mpsc::Receiver<latchet_proto::control::PeerRelayWakeParams>,
+) {
+    let mut silent = inner.silent.subscribe();
+    loop {
+        if inner.is_stopped() {
+            return;
+        }
+        if *silent.borrow_and_update() {
+            if silent.changed().await.is_err() || inner.is_stopped() {
+                return;
+            }
+            continue;
+        }
+        tokio::select! {
+            dirty_msg = dirty.recv() => {
+                if dirty_msg.is_none() {
+                    return;
+                }
+                // Coalesce quick bursts (e.g. startup registration + daemon offer_host setup).
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                while dirty.try_recv().is_ok() {}
+                if inner.is_stopped() || *silent.borrow_and_update() {
+                    continue;
+                }
+                if !inner.peer_relay_server_supported.load(Ordering::Acquire) {
+                    continue;
+                }
+                let mut attempts = 0u32;
+                loop {
+                    let Some(handle) = inner.control_handle() else {
+                        break;
+                    };
+                    let offer_host = inner.peer_relay_offer_host.load(Ordering::Acquire);
+                    match handle.set_peer_relay(true, offer_host).await {
+                        Ok(()) => break,
+                        Err(error) if error.code == ErrorCode::UnknownMethod => {
+                            debug!("control server does not support peer relays; disabling for this connection");
+                            inner
+                                .peer_relay_server_supported
+                                .store(false, Ordering::Release);
+                            if let Some(path) = read(&inner.path).as_ref() {
+                                path.on_peer_relay_server_unsupported();
+                            }
+                            break;
+                        }
+                        Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
+                            attempts += 1;
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        Err(error) => {
+                            debug!(%error, "set_peer_relay failed");
+                            break;
+                        }
+                    }
+                }
+            }
+            wake_msg = wakes.recv() => {
+                let Some(params) = wake_msg else {
+                    return;
+                };
+                if inner.is_stopped()
+                    || *silent.borrow_and_update()
+                    || !inner.peer_relay_server_supported.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                let Some(handle) = inner.control_handle() else {
+                    continue;
+                };
+                match handle
+                    .peer_relay_wake(params.relay, params.peer, params.nonce)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(error) if error.code == ErrorCode::UnknownMethod => {
+                        inner
+                            .peer_relay_server_supported
+                            .store(false, Ordering::Release);
+                        if let Some(path) = read(&inner.path).as_ref() {
+                            path.on_peer_relay_server_unsupported();
+                        }
+                    }
+                    Err(error) if error.code == ErrorCode::Unsupported => {
+                        if let Some(path) = read(&inner.path).as_ref() {
+                            path.on_peer_relay_peer_unsupported(params.peer);
+                        }
+                    }
+                    Err(error) => {
+                        debug!(%error, "peer_relay_wake failed");
+                    }
+                }
+            }
+            changed = silent.changed() => {
+                if changed.is_err() {
+                    return;
                 }
             }
         }

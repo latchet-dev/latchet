@@ -251,6 +251,12 @@ struct Credentials {
     ticket: Arc<Mutex<Option<RelayTicket>>>,
 }
 
+/// Callback for non-QUIC payloads (`first_byte < 0x40`) arriving inside a platform relay `RECV`.
+pub type RelayedControlCallback = Arc<dyn Fn(NodeId, Vec<u8>) -> bool + Send + Sync>;
+
+/// Callback notified when a validated `PEER_GONE(dst)` arrives on a platform relay.
+pub type PeerGoneCallback = Arc<dyn Fn(NodeId) + Send + Sync>;
+
 /// Everything one relay client task needs.
 pub struct ClientConfig {
     /// Relay identifier, for logs and status.
@@ -299,6 +305,13 @@ pub struct ClientConfig {
     /// the relay announced. Read before every keepalive, so a change applies
     /// from the next one. Only the UDP session uses it.
     pub keepalive_secs: Arc<std::sync::atomic::AtomicU64>,
+    /// Optional callback for non-QUIC payloads (`first_byte < 0x40`) arriving
+    /// inside an authenticated platform relay `RECV` (e.g. TCP fallback carrying
+    /// path control or chained peer-relay frames). Returns `true` if handled.
+    pub on_relayed_control: Option<RelayedControlCallback>,
+    /// Optional callback notified when an authenticated `PEER_GONE(dst)` matches
+    /// an outstanding `SEND` nonce on this platform relay.
+    pub on_peer_gone: Option<PeerGoneCallback>,
 }
 
 /// An authenticated relay session, ready to carry datagrams.
@@ -1055,7 +1068,13 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
                 Some(action) => {
                     let out = drain_outbound(actions, action);
                     for message in out.inbounds {
-                        if handle_inbound(&socket, &mut session.replies, message) {
+                        if handle_inbound(
+                            &socket,
+                            &mut session.replies,
+                            message,
+                            config.on_relayed_control.as_deref(),
+                            config.on_peer_gone.as_deref(),
+                        ) {
                             missed = 0;
                         }
                     }
@@ -1322,7 +1341,13 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                     },
                     Some(_) => {},
                     None => {
-                        if handle_inbound(&socket, &mut replies, message) {
+                        if handle_inbound(
+                            &socket,
+                            &mut replies,
+                            message,
+                            config.on_relayed_control.as_deref(),
+                            config.on_peer_gone.as_deref(),
+                        ) {
                             missed = 0;
                         }
                     }
@@ -1331,7 +1356,13 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
             message = inbound.recv() => match message {
                 None => break Served::Ended,
                 Some(message) => {
-                    if handle_inbound(&socket, &mut replies, message) {
+                    if handle_inbound(
+                        &socket,
+                        &mut replies,
+                        message,
+                        config.on_relayed_control.as_deref(),
+                        config.on_peer_gone.as_deref(),
+                    ) {
                         missed = 0;
                     }
                 }
@@ -1408,9 +1439,21 @@ fn handle_inbound(
     socket: &Arc<PeerSocket>,
     replies: &mut PendingReplies,
     message: RelayMessage,
+    on_relayed_control: Option<&(dyn Fn(NodeId, Vec<u8>) -> bool + Send + Sync)>,
+    on_peer_gone: Option<&(dyn Fn(NodeId) + Send + Sync)>,
 ) -> bool {
     match message {
         RelayMessage::Recv(recv) => {
+            if let Some(&first) = recv.payload.first() {
+                if first < 0x40 {
+                    if let Some(cb) = on_relayed_control {
+                        if cb(recv.src, recv.payload) {
+                            return true;
+                        }
+                        return true;
+                    }
+                }
+            }
             // The decoded payload is a fresh buffer; handing it over without
             // copying it again is what the relay framing already paid for.
             socket.deliver_owned(*recv.src.as_bytes(), recv.payload);
@@ -1420,7 +1463,15 @@ fn handle_inbound(
             replies.keepalive = None;
             true
         }
-        RelayMessage::PeerGone(gone) => replies.peer_gone(gone.nonce, gone.dst),
+        RelayMessage::PeerGone(gone) => {
+            let matched = replies.peer_gone(gone.nonce, gone.dst);
+            if matched {
+                if let Some(cb) = on_peer_gone {
+                    cb(gone.dst);
+                }
+            }
+            matched
+        }
         _ => false,
     }
 }
@@ -1704,6 +1755,8 @@ mod tests {
             },
             proxy: None,
             keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            on_relayed_control: None,
+            on_peer_gone: None,
         };
         let client = tokio::spawn(run(config));
 
@@ -1867,6 +1920,8 @@ mod tests {
             fallback: FallbackConfig::default(),
             proxy: None,
             keepalive_secs: Arc::new(AtomicU64::new(2)),
+            on_relayed_control: None,
+            on_peer_gone: None,
         }));
 
         tokio::time::timeout(
@@ -1924,20 +1979,68 @@ mod tests {
                 observed_addr: EndpointAddr::parse(endpoint).unwrap(),
             })
         };
-        assert!(!handle_inbound(&socket, &mut replies, ack([2; 16])));
-        assert!(handle_inbound(&socket, &mut replies, ack([1; 16])));
-        assert!(!handle_inbound(&socket, &mut replies, ack([1; 16])));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            ack([2; 16]),
+            None,
+            None
+        ));
+        assert!(handle_inbound(
+            &socket,
+            &mut replies,
+            ack([1; 16]),
+            None,
+            None
+        ));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            ack([1; 16]),
+            None,
+            None
+        ));
 
         let dst = NodeId::from_bytes([3; 32]);
         let other = NodeId::from_bytes([4; 32]);
         let gone = |nonce, dst| RelayMessage::PeerGone(PeerGone { nonce, dst });
         let send = RelaySend::encode_parts([3; 16], &dst, b"data").unwrap();
-        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], dst),
+            None,
+            None
+        ));
         replies.sent(&send);
-        assert!(!handle_inbound(&socket, &mut replies, gone([1; 16], dst)));
-        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], other)));
-        assert!(handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
-        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([1; 16], dst),
+            None,
+            None
+        ));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], other),
+            None,
+            None
+        ));
+        assert!(handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], dst),
+            None,
+            None
+        ));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], dst),
+            None,
+            None
+        ));
     }
 
     fn queued_send(index: u8, len: usize) -> Action {
@@ -2115,6 +2218,8 @@ mod tests {
                 },
                 proxy: None,
                 keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                on_relayed_control: None,
+                on_peer_gone: None,
             },
             ProbeRelayTransport::TcpOnly,
         ));

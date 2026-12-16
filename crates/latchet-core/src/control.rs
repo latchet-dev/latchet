@@ -18,9 +18,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use latchet_proto::control::{
-    encode_request_frame, ConnectionEvent, EmptyParams, FrameDecoder, Method, MintChildKeyParams,
-    MintChildKeyResult, PushEvent, RegisterLock, RegisterParams, RegisterResult,
-    ReportEventsParams, ServerFrame, SetEndpointsParams, SetServicesParams,
+    encode_request_frame, ConnectionEvent, DirectPeerPath, EmptyParams, FrameDecoder, Method,
+    MintChildKeyParams, MintChildKeyResult, PeerRelayPunchEvent, PeerRelayWakeParams,
+    PeerRelaysEvent, PushEvent, RegisterLock, RegisterParams, RegisterResult, ReportEventsParams,
+    ReportPathsParams, ServerFrame, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinSecret, JoinToken, NodeId, NodeName, Tag};
@@ -149,6 +150,10 @@ pub enum ControlEvent {
     ServerKeyPinned(NodeId),
     /// The key exchange group the control connection just negotiated.
     KeyExchange(Option<String>),
+    /// Assigned peer relays and host authorization from the control plane.
+    PeerRelays(PeerRelaysEvent),
+    /// NAT punch or wake coordination event for peer relays.
+    PeerRelayPunch(PeerRelayPunchEvent),
 }
 
 /// Largest number of non-map events held for an application that is not
@@ -590,6 +595,43 @@ impl ControlHandle {
     pub async fn report_events(&self, events: Vec<ConnectionEvent>) -> Result<(), ErrorObject> {
         let params = ReportEventsParams { events };
         self.request(Method::ReportEvents, &params)
+            .await
+            .map(|_| ())
+    }
+
+    /// Declares peer-relay capability and whether this node offers to host peer relays.
+    pub async fn set_peer_relay(&self, capable: bool, offer_host: bool) -> Result<(), ErrorObject> {
+        let params = SetPeerRelayParams {
+            capable,
+            offer_host,
+        };
+        self.request(Method::SetPeerRelay, &params)
+            .await
+            .map(|_| ())
+    }
+
+    /// Reports verified direct peer paths and platform UDP relay reachability.
+    pub async fn report_paths(
+        &self,
+        direct_peers: Vec<DirectPeerPath>,
+        udp_relay_ok: bool,
+    ) -> Result<(), ErrorObject> {
+        let params = ReportPathsParams {
+            direct_peers,
+            udp_relay_ok,
+        };
+        self.request(Method::ReportPaths, &params).await.map(|_| ())
+    }
+
+    /// Requests control-plane NAT punch / wake coordination for peer relay `relay` and `peer`.
+    pub async fn peer_relay_wake(
+        &self,
+        relay: NodeId,
+        peer: NodeId,
+        nonce: String,
+    ) -> Result<(), ErrorObject> {
+        let params = PeerRelayWakeParams { relay, peer, nonce };
+        self.request(Method::PeerRelayWake, &params)
             .await
             .map(|_| ())
     }
@@ -1266,9 +1308,23 @@ impl ControlClient {
                                     outbox.push(ControlEvent::NetmapRejected(error));
                                     None
                                 }
-                                PushEvent::PeerRelays(_)
-                                | PushEvent::PeerRelayPunch(_)
-                                | PushEvent::Unknown { .. } => {
+                                PushEvent::PeerRelays(ev) => {
+                                    let _ = view.on_other_event();
+                                    outbox.push(ControlEvent::PeerRelays(*ev));
+                                    if !outbox.flush(events) {
+                                        return Ok(Attempt::Stopped);
+                                    }
+                                    None
+                                }
+                                PushEvent::PeerRelayPunch(ev) => {
+                                    let _ = view.on_other_event();
+                                    outbox.push(ControlEvent::PeerRelayPunch(*ev));
+                                    if !outbox.flush(events) {
+                                        return Ok(Attempt::Stopped);
+                                    }
+                                    None
+                                }
+                                PushEvent::Unknown { .. } => {
                                     let _ = view.on_other_event();
                                     None
                                 }
@@ -2767,7 +2823,9 @@ mod tests {
                 }
                 ControlEvent::State(_)
                 | ControlEvent::KeyExchange(_)
-                | ControlEvent::Endpoint(_) => {}
+                | ControlEvent::Endpoint(_)
+                | ControlEvent::PeerRelays(_)
+                | ControlEvent::PeerRelayPunch(_) => {}
             }
         }
         assert!(identity, "the register result must be reported");
@@ -2954,7 +3012,9 @@ mod tests {
                 }
                 ControlEvent::State(_)
                 | ControlEvent::KeyExchange(_)
-                | ControlEvent::Endpoint(_) => {}
+                | ControlEvent::Endpoint(_)
+                | ControlEvent::PeerRelays(_)
+                | ControlEvent::PeerRelayPunch(_) => {}
                 other => panic!("unexpected event: {other:?}"),
             }
         }
@@ -3008,7 +3068,9 @@ mod tests {
                 }
                 ControlEvent::State(_)
                 | ControlEvent::KeyExchange(_)
-                | ControlEvent::Endpoint(_) => {}
+                | ControlEvent::Endpoint(_)
+                | ControlEvent::PeerRelays(_)
+                | ControlEvent::PeerRelayPunch(_) => {}
                 other => panic!("unexpected event: {other:?}"),
             }
         }

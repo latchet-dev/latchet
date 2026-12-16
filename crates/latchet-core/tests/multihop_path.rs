@@ -409,9 +409,10 @@ fn spawn_peer(seed_byte: u8, server_key: NodeId, initial_map: Netmap) -> PeerRun
     let session_weak = Arc::downgrade(&session);
     path.set_quic_stats_query(Arc::new(move |peer| {
         let s = session_weak.upgrade()?;
-        let (rtt, lost_packets, acks_rx) = s.peer_quic_stats(peer)?;
+        let (rtt, sent_packets, lost_packets, acks_rx) = s.peer_quic_stats(peer)?;
         Some(PeerQuicStats {
             rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
+            sent_packets,
             lost_packets,
             acks_rx,
         })

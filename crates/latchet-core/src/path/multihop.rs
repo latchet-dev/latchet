@@ -74,6 +74,8 @@ pub struct RelayMeasurement {
 pub struct PeerQuicStats {
     /// Smoothed RTT reported by QUIC, in microseconds.
     pub rtt_us: u64,
+    /// Cumulative QUIC packets sent on this path.
+    pub sent_packets: u64,
     /// Cumulative QUIC packets declared lost.
     pub lost_packets: u64,
     /// Cumulative ACK frames received from the peer.
@@ -912,6 +914,7 @@ mod tests {
         let t_asym = t_tx + STALL_TIMEOUT + SUPPRESS_DURATION;
         let q0 = PeerQuicStats {
             rtt_us: 15_000,
+            sent_packets: 10,
             lost_packets: 0,
             acks_rx: 5,
         };
@@ -934,6 +937,7 @@ mod tests {
         route2.counters.relayed_rx.fetch_add(3, Ordering::Relaxed);
         let q_lost = PeerQuicStats {
             rtt_us: 15_000,
+            sent_packets: 12,
             lost_packets: 2,
             acks_rx: 5,
         };
@@ -964,6 +968,7 @@ mod tests {
                 false,
                 Some(PeerQuicStats {
                     rtt_us: 140_000,
+                    sent_packets: 10,
                     lost_packets: 0,
                     acks_rx: 4,
                 }),
@@ -981,6 +986,7 @@ mod tests {
                 false,
                 Some(PeerQuicStats {
                     rtt_us: 140_000,
+                    sent_packets: 10,
                     lost_packets: 0,
                     acks_rx: 4,
                 }),
@@ -998,6 +1004,7 @@ mod tests {
                 false,
                 Some(PeerQuicStats {
                     rtt_us: 160_000,
+                    sent_packets: 12,
                     lost_packets: 0,
                     acks_rx: 6,
                 }),
@@ -1014,6 +1021,7 @@ mod tests {
                 false,
                 Some(PeerQuicStats {
                     rtt_us: 160_000,
+                    sent_packets: 14,
                     lost_packets: 0,
                     acks_rx: 7,
                 }),
