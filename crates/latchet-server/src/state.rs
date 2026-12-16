@@ -22,7 +22,8 @@ use std::{fs, io};
 use latchet_core::sys::write_atomic_private;
 use latchet_proto::control::{
     ConnectionEvent, EventDirection, EventResult, MintChildKeyParams, MintChildKeyResult,
-    RegisterParams, RegisterResult, ReportEventsParams, SetEndpointsParams, SetServicesParams,
+    PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult, ReportEventsParams,
+    ReportPathsParams, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NetworkId, NodeId, NodeName, Tag};
@@ -42,6 +43,11 @@ use crate::keys::{
 use latchet_control::netmap::{
     self, ChangeLog, MapCredentials, MapInputs, NetmapContext, NodeSource, SharedPeers,
     SnapshotVersion,
+};
+use latchet_control::peer_relay::{
+    assignment_changed, build_peer_relays_event, build_punch_event, build_wake_event,
+    compute_network_assignments, ticket_refresh_interval_secs, NodeSnapshot, RuntimeNodeState,
+    WAKE_RELAY_TTL,
 };
 use latchet_policy as policy;
 use latchet_policy::{
@@ -191,6 +197,13 @@ pub struct ServerConfig {
     pub ingress_port_min: u16,
     /// Largest public ingress port a policy may listen on.
     pub ingress_port_max: u16,
+    /// Network-wide peer-relay kill switch (enabled by default).
+    #[serde(default = "default_true")]
+    pub peer_relay_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ServerConfig {
@@ -207,6 +220,7 @@ impl Default for ServerConfig {
             ingress_port_min: latchet_proto::policy::DEFAULT_INGRESS_PORT_MIN,
             ingress_port_max: latchet_proto::policy::DEFAULT_INGRESS_PORT_MAX,
             ticket_lifetime_secs: crate::keys::TICKET_LIFETIME_SECS,
+            peer_relay_enabled: true,
         }
     }
 }
@@ -264,6 +278,9 @@ pub struct NodeRecord {
     /// Kept across reconnects and restarts of the server: the node announces
     /// it again only when it changes.
     pub offers: Offers,
+    /// True when an administrator explicitly excluded this node from hosting peer relays.
+    #[serde(default)]
+    pub peer_relay_excluded: bool,
 }
 
 impl NodeSource for NodeRecord {
@@ -1217,6 +1234,8 @@ pub struct Server {
     /// The server does not bind the relay and must not depend on its type: main
     /// hands over this handle so statistics can include the relay.
     relay_sessions: Mutex<Option<Arc<dyn RelaySessionCount>>>,
+    /// Ephemeral peer-relay runtime state and per-connection push channels.
+    peer_relay: Mutex<PeerRelayHub>,
     /// The server's own handle, for work that runs on a build thread.
     ///
     /// Taking a snapshot may compile the policy and scan the node table: both
@@ -1225,6 +1244,12 @@ pub struct Server {
     /// handshakes. A push therefore hands the whole snapshot-and-encode job to
     /// the build pool, which needs an owning handle to the server.
     self_ref: Weak<Server>,
+}
+
+#[derive(Default)]
+struct PeerRelayHub {
+    runtimes: HashMap<NodeId, RuntimeNodeState>,
+    subscribers: HashMap<NodeId, Vec<tokio::sync::mpsc::Sender<PushEvent>>>,
 }
 
 impl Server {
@@ -1324,6 +1349,7 @@ impl Server {
             lab_counters: LabCounters::default(),
             build_times: Mutex::new(BuildTimes::new()),
             relay_sessions: Mutex::new(None),
+            peer_relay: Mutex::new(PeerRelayHub::default()),
         });
         {
             // Reap first, then persist once: the bumped counter has to reach the
@@ -1811,6 +1837,7 @@ impl Server {
             ingress_port_min: options.ingress_port_min,
             ingress_port_max: options.ingress_port_max,
             ticket_lifetime_secs: options.ticket_lifetime_secs,
+            peer_relay_enabled: true,
         };
         // The network id comes first because a locked network's key proof binds
         // the key file to it.
@@ -2801,6 +2828,7 @@ impl Server {
             delegation: join_key.delegable.clone(),
             parent: join_key.parent,
             offers: Offers::default(),
+            peer_relay_excluded: false,
         };
         state.join_keys[key_index].consume();
         if let Some(old_id) = replace_target {
@@ -2847,7 +2875,9 @@ impl Server {
             node.home_relay = params.home_relay.clone();
             node.last_seen = now;
             Ok(())
-        })
+        })?;
+        self.reconcile_peer_relays(false);
+        Ok(())
     }
 
     /// Stores the ports this node publishes.
@@ -2962,6 +2992,8 @@ impl Server {
             self.publish_netmap_version(&guard);
             self.mark_changed();
         }
+        drop(guard);
+        self.reconcile_peer_relays(false);
         Ok(())
     }
 
@@ -5192,6 +5224,8 @@ impl Server {
             .fetch_max(guard.netmap_version, Ordering::Relaxed);
         self.persist_now(&guard)?;
         self.publish_netmap_version(&guard);
+        drop(guard);
+        self.reconcile_peer_relays(true);
         Ok(())
     }
 
@@ -5287,6 +5321,436 @@ impl LabCounters {
     }
 }
 
+impl Server {
+    /// Registers a per-connection peer-relay push receiver for `key`.
+    pub fn subscribe_peer_relay(
+        &self,
+        _network: &NetworkId,
+        key: [u8; 32],
+    ) -> Option<tokio::sync::mpsc::Receiver<PushEvent>> {
+        let node_id = NodeId::from_bytes(key);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let mut hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let list = hub.subscribers.entry(node_id).or_default();
+        list.retain(|sender| !sender.is_closed());
+        list.push(tx);
+        Some(rx)
+    }
+
+    /// Advertises peer-relay capability and local hosting consent for `key`.
+    pub fn set_peer_relay(
+        &self,
+        key: [u8; 32],
+        params: SetPeerRelayParams,
+        peer: SocketAddr,
+    ) -> Result<(), ErrorObject> {
+        let node_id = NodeId::from_bytes(key);
+        {
+            let guard = self.lock();
+            if !guard.nodes.iter().any(|node| node.id == node_id) {
+                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            }
+        }
+        let control_ip = match peer.ip() {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        {
+            let mut hub = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let rt = hub.runtimes.entry(node_id).or_default();
+            rt.capable = params.capable;
+            rt.offer_host = params.offer_host;
+            rt.control_ip = Some(control_ip);
+        }
+        self.reconcile_peer_relays(false);
+        Ok(())
+    }
+
+    /// Records verified direct peer paths and platform UDP relay reachability for `key`.
+    pub fn report_paths(
+        &self,
+        key: [u8; 32],
+        params: ReportPathsParams,
+    ) -> Result<(), ErrorObject> {
+        let node_id = NodeId::from_bytes(key);
+        let members: BTreeSet<NodeId> = {
+            let guard = self.lock();
+            if !guard.nodes.iter().any(|node| node.id == node_id) {
+                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            }
+            guard.nodes.iter().map(|node| node.id).collect()
+        };
+        let filtered = params
+            .direct_peers
+            .into_iter()
+            .filter(|entry| entry.peer != node_id && members.contains(&entry.peer))
+            .collect();
+        {
+            let mut hub = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let rt = hub.runtimes.entry(node_id).or_default();
+            rt.direct_peers = filtered;
+            rt.udp_relay_ok = params.udp_relay_ok;
+        }
+        self.reconcile_peer_relays(false);
+        Ok(())
+    }
+
+    /// Coordinates NAT hole punching on a peer relay and/or wakes a visible peer.
+    pub fn peer_relay_wake(
+        &self,
+        key: [u8; 32],
+        params: PeerRelayWakeParams,
+    ) -> Result<(), ErrorObject> {
+        let caller = NodeId::from_bytes(key);
+        let compile = self.compiled()?;
+        if !compile.policy.is_visible(caller, params.peer) {
+            return Err(ErrorObject::from_code(ErrorCode::Forbidden));
+        }
+
+        let (
+            network_id,
+            ticket_ttl,
+            caller_eps,
+            host_eps,
+            peer_online,
+            host_online,
+            network_enabled,
+            nodes,
+        ) = {
+            let guard = self.lock();
+            let Some(caller_node) = guard.nodes.iter().find(|n| n.id == caller) else {
+                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            };
+            let host_node = guard.nodes.iter().find(|n| n.id == params.relay);
+            let peer_node = guard.nodes.iter().find(|n| n.id == params.peer);
+            let snapshots: Vec<NodeSnapshot> = guard
+                .nodes
+                .iter()
+                .map(|n| NodeSnapshot {
+                    id: n.id,
+                    online: n.online,
+                    paused: n.paused,
+                    admin_excluded: n.peer_relay_excluded,
+                    endpoints: n.endpoints.clone(),
+                    home_relay: n.home_relay.clone(),
+                    visible_peers: compile.policy.visible_peers(n.id),
+                })
+                .collect();
+            (
+                guard.network.id,
+                guard.config.ticket_lifetime_secs.clamp(
+                    latchet_proto::limits::MIN_PEER_RELAY_TICKET_TTL_SECS,
+                    latchet_proto::limits::MAX_PEER_RELAY_TICKET_TTL_SECS,
+                ),
+                caller_node.endpoints.clone(),
+                host_node.map(|n| n.endpoints.clone()).unwrap_or_default(),
+                peer_node.is_some_and(|n| n.online && !n.paused),
+                host_node.is_some_and(|n| n.online && !n.paused),
+                guard.config.peer_relay_enabled,
+                snapshots,
+            )
+        };
+
+        let now_inst = Instant::now();
+        let now_unix = unix_now();
+        let mut hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let caller_assigned = hub
+            .runtimes
+            .get(&caller)
+            .is_some_and(|rt| rt.assigned_relays.contains(&params.relay));
+        if !caller_assigned {
+            return Err(ErrorObject::from_code(ErrorCode::Forbidden));
+        }
+        let peer_capable = hub.runtimes.get(&params.peer).is_some_and(|rt| rt.capable);
+        if !peer_capable {
+            return Err(ErrorObject::from_code(ErrorCode::Unsupported));
+        }
+
+        // If target peer doesn't hold `relay` yet, add it as an on-demand wake
+        // entry and push an updated peer_relays event BEFORE sending "wake".
+        if peer_online
+            && !hub
+                .runtimes
+                .get(&params.peer)
+                .is_some_and(|rt| rt.assigned_relays.contains(&params.relay))
+        {
+            if let Some(peer_rt) = hub.runtimes.get_mut(&params.peer) {
+                peer_rt
+                    .wake_relays
+                    .insert(params.relay, now_inst + WAKE_RELAY_TTL);
+            }
+            let assignments = compute_network_assignments(
+                network_id,
+                network_enabled,
+                &nodes,
+                &hub.runtimes,
+                now_inst,
+            );
+            if let Some(assignment) = assignments.get(&params.peer) {
+                let next_ver = hub
+                    .runtimes
+                    .get(&params.peer)
+                    .map(|rt| rt.last_version.saturating_add(1))
+                    .unwrap_or(1);
+                if let Some(event) = build_peer_relays_event(next_ver, assignment, |relay| {
+                    self.keys
+                        .peer_relay_ticket(params.peer, network_id, relay, now_unix, ticket_ttl)
+                        .ok()
+                }) {
+                    if let Some(peer_rt) = hub.runtimes.get_mut(&params.peer) {
+                        peer_rt.last_version = next_ver;
+                        peer_rt.last_host_allowed = Some(assignment.host_allowed);
+                        peer_rt.assigned_relays =
+                            assignment.candidates.iter().map(|c| c.key).collect();
+                        peer_rt.last_candidates = assignment.candidates.clone();
+                        peer_rt.tickets_issued_at = Some(now_inst);
+                    }
+                    send_peer_relay_event(
+                        &mut hub.subscribers,
+                        params.peer,
+                        PushEvent::PeerRelays(Box::new(event)),
+                    );
+                }
+            }
+        }
+
+        // Send "punch" to relay R if R is online and hosting.
+        let host_allowed = hub
+            .runtimes
+            .get(&params.relay)
+            .and_then(|rt| rt.last_host_allowed)
+            .unwrap_or(false);
+        let caller_ip = hub.runtimes.get(&caller).and_then(|rt| rt.control_ip);
+        let host_ip = hub.runtimes.get(&params.relay).and_then(|rt| rt.control_ip);
+        if host_online && host_allowed {
+            if let Some(caller_ip) = caller_ip {
+                if let Some(punch) = build_punch_event(
+                    caller,
+                    params.relay,
+                    params.nonce,
+                    &caller_eps,
+                    caller_ip,
+                    &host_eps,
+                    host_ip,
+                ) {
+                    send_peer_relay_event(
+                        &mut hub.subscribers,
+                        params.relay,
+                        PushEvent::PeerRelayPunch(Box::new(punch)),
+                    );
+                }
+            }
+        }
+
+        // Send "wake" to peer B if online.
+        if peer_online {
+            if let Some(wake) = build_wake_event(caller, params.relay) {
+                send_peer_relay_event(
+                    &mut hub.subscribers,
+                    params.peer,
+                    PushEvent::PeerRelayPunch(Box::new(wake)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Cleans up closed peer-relay subscribers and resets runtime state when a node goes offline.
+    fn cleanup_peer_relay_connection(&self, key: [u8; 32]) {
+        let node_id = NodeId::from_bytes(key);
+        let still_online = self
+            .live_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&node_id);
+        {
+            let mut hub = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(list) = hub.subscribers.get_mut(&node_id) {
+                list.retain(|sender| !sender.is_closed());
+                if list.is_empty() {
+                    hub.subscribers.remove(&node_id);
+                }
+            }
+            if !still_online {
+                hub.runtimes.remove(&node_id);
+            }
+        }
+        if !still_online {
+            self.reconcile_peer_relays(false);
+        }
+    }
+
+    /// Recomputes peer-relay eligibility and assignments and pushes `peer_relays`
+    /// events to any capable online node whose view changed or needs ticket refresh.
+    pub fn reconcile_peer_relays(&self, force_ticket_refresh: bool) {
+        let Ok(compile) = self.compiled() else {
+            return;
+        };
+        let (network_id, network_enabled, ticket_ttl, nodes) = {
+            let guard = self.lock();
+            let snapshots: Vec<NodeSnapshot> = guard
+                .nodes
+                .iter()
+                .map(|n| NodeSnapshot {
+                    id: n.id,
+                    online: n.online,
+                    paused: n.paused,
+                    admin_excluded: n.peer_relay_excluded,
+                    endpoints: n.endpoints.clone(),
+                    home_relay: n.home_relay.clone(),
+                    visible_peers: compile.policy.visible_peers(n.id),
+                })
+                .collect();
+            let ttl = guard.config.ticket_lifetime_secs.clamp(
+                latchet_proto::limits::MIN_PEER_RELAY_TICKET_TTL_SECS,
+                latchet_proto::limits::MAX_PEER_RELAY_TICKET_TTL_SECS,
+            );
+            (
+                guard.network.id,
+                guard.config.peer_relay_enabled,
+                ttl,
+                snapshots,
+            )
+        };
+
+        let now_inst = Instant::now();
+        let now_unix = unix_now();
+        let refresh_after = Duration::from_secs(ticket_refresh_interval_secs(ticket_ttl));
+        let mut hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let assignments = compute_network_assignments(
+            network_id,
+            network_enabled,
+            &nodes,
+            &hub.runtimes,
+            now_inst,
+        );
+        for (node_id, assignment) in assignments {
+            let Some(rt) = hub.runtimes.get(&node_id) else {
+                continue;
+            };
+            let needs_initial = rt.last_version == 0;
+            let changed =
+                assignment_changed(rt.last_host_allowed, &rt.last_candidates, &assignment);
+            let refresh_due = !assignment.candidates.is_empty()
+                && (force_ticket_refresh
+                    || rt
+                        .tickets_issued_at
+                        .is_none_or(|at| now_inst.saturating_duration_since(at) >= refresh_after));
+            if !needs_initial && !changed && !refresh_due {
+                continue;
+            }
+            let next_ver = rt.last_version.saturating_add(1);
+            let Some(event) = build_peer_relays_event(next_ver, &assignment, |relay| {
+                self.keys
+                    .peer_relay_ticket(node_id, network_id, relay, now_unix, ticket_ttl)
+                    .ok()
+            }) else {
+                continue;
+            };
+            if let Some(rt) = hub.runtimes.get_mut(&node_id) {
+                rt.last_version = next_ver;
+                rt.last_host_allowed = Some(assignment.host_allowed);
+                rt.assigned_relays = assignment.candidates.iter().map(|c| c.key).collect();
+                rt.last_candidates = assignment.candidates.clone();
+                rt.tickets_issued_at = Some(now_inst);
+            }
+            send_peer_relay_event(
+                &mut hub.subscribers,
+                node_id,
+                PushEvent::PeerRelays(Box::new(event)),
+            );
+        }
+    }
+
+    /// Sets per-node administrator peer-relay exclusion and reconciles immediately.
+    pub fn set_node_peer_relay(
+        &self,
+        name: &NodeName,
+        allowed: bool,
+    ) -> Result<(NodeId, bool), ErrorObject> {
+        let mut node_id = None;
+        let mut changed = false;
+        self.update(false, true, |state| {
+            let Some(node) = state.nodes.iter_mut().find(|n| &n.name == name) else {
+                return Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    format!("There is no node named {name}."),
+                ));
+            };
+            let excluded = !allowed;
+            if node.peer_relay_excluded != excluded {
+                node.peer_relay_excluded = excluded;
+                changed = true;
+            }
+            node_id = Some(node.id);
+            Ok(())
+        })?;
+        self.reconcile_peer_relays(false);
+        Ok((node_id.expect("found node"), changed))
+    }
+
+    /// Sets the network-wide administrator peer-relay kill switch and reconciles immediately.
+    pub fn set_network_peer_relay(&self, enabled: bool) -> Result<bool, ErrorObject> {
+        let mut changed = false;
+        self.update(false, true, |state| {
+            if state.config.peer_relay_enabled != enabled {
+                state.config.peer_relay_enabled = enabled;
+                changed = true;
+            }
+            Ok(())
+        })?;
+        self.reconcile_peer_relays(false);
+        Ok(changed)
+    }
+
+    /// Returns whether `node_id` is currently online and permitted to host peer relaying.
+    pub fn is_peer_relay_hosting(&self, node_id: NodeId) -> bool {
+        let hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        hub.runtimes
+            .get(&node_id)
+            .is_some_and(|rt| rt.last_host_allowed == Some(true))
+    }
+}
+
+fn send_peer_relay_event(
+    subscribers: &mut HashMap<NodeId, Vec<tokio::sync::mpsc::Sender<PushEvent>>>,
+    target: NodeId,
+    event: PushEvent,
+) {
+    let Some(list) = subscribers.get_mut(&target) else {
+        return;
+    };
+    list.retain(|sender| !sender.is_closed());
+    for sender in list.iter() {
+        let _ = sender.try_send(event.clone());
+    }
+}
+
 impl crate::control::Handler for Server {
     async fn is_current_node(&self, key: [u8; 32]) -> bool {
         let id = NodeId::from_bytes(key);
@@ -5338,6 +5802,39 @@ impl crate::control::Handler for Server {
 
     async fn pause(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
         Server::pause(self, key)
+    }
+
+    async fn set_peer_relay(
+        &self,
+        key: [u8; 32],
+        params: SetPeerRelayParams,
+        peer: SocketAddr,
+    ) -> Result<(), ErrorObject> {
+        Server::set_peer_relay(self, key, params, peer)
+    }
+
+    async fn report_paths(
+        &self,
+        key: [u8; 32],
+        params: ReportPathsParams,
+    ) -> Result<(), ErrorObject> {
+        Server::report_paths(self, key, params)
+    }
+
+    async fn peer_relay_wake(
+        &self,
+        key: [u8; 32],
+        params: PeerRelayWakeParams,
+    ) -> Result<(), ErrorObject> {
+        Server::peer_relay_wake(self, key, params)
+    }
+
+    fn subscribe_peer_relay(
+        &self,
+        network: &NetworkId,
+        key: [u8; 32],
+    ) -> Option<tokio::sync::mpsc::Receiver<PushEvent>> {
+        Server::subscribe_peer_relay(self, network, key)
     }
 
     async fn logout(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
@@ -5403,6 +5900,7 @@ impl crate::control::Handler for Server {
                 .retain(|_, sender| sender.receiver_count() != 0);
         }
         Server::connection_closed(self, key, counted);
+        Server::cleanup_peer_relay_connection(self, key);
     }
 }
 
@@ -6678,6 +7176,7 @@ mod tests {
                     delegation: None,
                     parent: None,
                     offers: Offers::default(),
+                    peer_relay_excluded: false,
                 });
             }
             guard.selector_generation = guard.selector_generation.saturating_add(1);
@@ -6757,6 +7256,7 @@ mod tests {
             delegation: None,
             parent: None,
             offers: Offers::default(),
+            peer_relay_excluded: false,
         };
         {
             let mut guard = server.lock();
@@ -9449,6 +9949,7 @@ mod tests {
             delegation: None,
             parent: None,
             offers: Offers::default(),
+            peer_relay_excluded: false,
         }
     }
 

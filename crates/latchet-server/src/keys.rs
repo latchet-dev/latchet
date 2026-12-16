@@ -27,8 +27,10 @@ use latchet_proto::identity::{
     ControlEndpoint, JoinSecret, JoinToken, NetworkId, NodeId, NodeName, Tag,
 };
 use latchet_proto::limits::{MAX_DELEGATED_CHILDREN, MAX_MINT_TTL_SECS, MAX_TAGS_PER_NODE};
-use latchet_proto::netmap::{RelayTicket, RelayTicketPayload, ServerKeyNext};
-use latchet_proto::sign::relay_ticket_signing_input;
+use latchet_proto::netmap::{
+    PeerRelayTicketPayload, RelayTicket, RelayTicketPayload, ServerKeyNext,
+};
+use latchet_proto::sign::{peer_relay_ticket_signing_input, relay_ticket_signing_input};
 use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -187,6 +189,26 @@ impl ServerKey {
         let signature = self.sign(&relay_ticket_signing_input(&bytes));
         Ok(RelayTicket::from_raw(&bytes, &signature))
     }
+
+    /// Issues a domain-separated `peer-relay-ticket/1` scoped to one client, network, and peer relay.
+    pub fn peer_relay_ticket(
+        &self,
+        node: NodeId,
+        network: NetworkId,
+        relay: NodeId,
+        now: u64,
+        lifetime_secs: u64,
+    ) -> Result<RelayTicket, KeyError> {
+        let payload = PeerRelayTicketPayload::new(
+            node,
+            network,
+            relay,
+            now.saturating_add(lifetime_secs.max(1)),
+        );
+        let bytes = payload.encode().map_err(|_| KeyError::InvalidServerKey)?;
+        let signature = self.sign(&peer_relay_ticket_signing_input(&bytes));
+        Ok(RelayTicket::from_raw(&bytes, &signature))
+    }
 }
 
 impl fmt::Debug for ServerKey {
@@ -309,6 +331,19 @@ impl ServerKeys {
     ) -> Result<RelayTicket, KeyError> {
         self.active(now)
             .relay_ticket(node, network, now, lifetime_secs)
+    }
+
+    /// Signs a `peer-relay-ticket/1` with the active server key.
+    pub fn peer_relay_ticket(
+        &self,
+        node: NodeId,
+        network: NetworkId,
+        relay: NodeId,
+        now: u64,
+        lifetime_secs: u64,
+    ) -> Result<RelayTicket, KeyError> {
+        self.active(now)
+            .peer_relay_ticket(node, network, relay, now, lifetime_secs)
     }
 
     /// The announcement a node that can verify it receives before the switch.

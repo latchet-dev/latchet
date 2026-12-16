@@ -1941,3 +1941,29 @@ async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_conne
         "clean reconnect after previous sessions closed must not carry duplicate notice: {clean_reply}"
     );
 }
+
+#[tokio::test]
+async fn set_peer_relay_returns_unknown_method_on_default_handler_without_closing() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = Client::connect(server.addr, server.server_key).await;
+    client.register().await;
+    client
+        .send(
+            2,
+            Method::SetPeerRelay,
+            serde_json::json!({ "capable": true, "offer_host": true }),
+        )
+        .await;
+    match client.next().await {
+        Message::Response(Response::Err { id: 2, error }) => {
+            assert_eq!(error.code, ErrorCode::UnknownMethod);
+        }
+        other => panic!("expected UnknownMethod, got {}", describe(other)),
+    }
+    // Connection remains open for normal 0.2.x traffic.
+    client.send(3, Method::Ping, ping_params()).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { id: 3, .. })
+    ));
+}

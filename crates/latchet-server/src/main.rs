@@ -451,6 +451,14 @@ enum NodeCommand {
         #[arg(long, value_name = "TAG")]
         remove: Vec<String>,
     },
+    /// Allow or exclude a node from hosting peer relaying (only narrows local consent).
+    PeerRelay {
+        /// Node name.
+        name: String,
+        /// `off` to exclude this node from hosting, or `on` to remove admin exclusion.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -558,6 +566,12 @@ enum RelayCommand {
     },
     /// List relays.
     List,
+    /// Enable or disable peer relays for the whole network.
+    PeerRelay {
+        /// `off` to disable peer relaying network-wide, or `on` to enable it.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2242,6 +2256,28 @@ async fn node_command(
             });
             Ok(())
         }
+        NodeCommand::PeerRelay { name, state } => {
+            let allowed = state == "on";
+            let result = request(
+                data,
+                "node.peer_relay",
+                json!({ "name": name, "allowed": allowed }),
+            )
+            .await?;
+            print_value(json_output, &result, || {
+                println!(
+                    "{} peer-relay: {}{}",
+                    result["name"].as_str().unwrap_or("-"),
+                    if allowed { "allowed" } else { "excluded" },
+                    if result["changed"] == true {
+                        ""
+                    } else {
+                        " (unchanged)"
+                    }
+                );
+            });
+            Ok(())
+        }
     }
 }
 
@@ -2599,6 +2635,22 @@ async fn relay_command(
                         relay["region"].as_str().unwrap_or("default"),
                     );
                 }
+            });
+            Ok(())
+        }
+        RelayCommand::PeerRelay { state } => {
+            let enabled = state == "on";
+            let result = request(data, "relay.peer_relay", json!({ "enabled": enabled })).await?;
+            print_value(json_output, &result, || {
+                println!(
+                    "network peer-relay: {}{}",
+                    if enabled { "on" } else { "off" },
+                    if result["changed"] == true {
+                        ""
+                    } else {
+                        " (unchanged)"
+                    }
+                );
             });
             Ok(())
         }
