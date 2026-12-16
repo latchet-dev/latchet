@@ -170,7 +170,9 @@ async fn writer_task(
             }
         }
     }
-    let _ = finished.send(true);
+    // send_replace updates the stored value even when wait_closed() has not
+    // subscribed yet; watch::Sender::send drops updates with zero receivers.
+    finished.send_replace(true);
 }
 
 /// A connection to a peer: both ends are independent readers and writers.
