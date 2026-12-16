@@ -955,24 +955,36 @@ values with what you passed. The message names the argument.
 ### `not_running`
 
 **When it appears.** No daemon is running in the selected state directory (or in
-the default user and system directories when `--state-dir` is omitted).
+the default user and installed service directories when `--state-dir` is
+omitted), or `latchet up` was run with `--state-dir` omitted on a machine whose
+installed system or per-user service is stopped. When an installed service is
+stopped and has no saved node identity (for example after removing
+`/var/lib/latchet`), `latchet status` reports that the service is stopped and
+not logged in rather than falling back to the user state directory.
 
 **How to confirm.** Run `latchet status --json`; the message names the directory
 checked.
 
-**What to do.** Start a daemon with `latchet up` (or start the installed system
-service), then retry. SDK processes join in-process and do not need the daemon.
+**What to do.** If the machine is not logged in yet, run `latchet login` (when a
+system or per-user service is installed, omitting `--state-dir` writes the node
+identity into that service's state directory and starts the service when
+permitted). Otherwise start the installed service using the command in the hint
+(for example `systemctl start latchet`), or start a separate foreground daemon
+with `latchet up --state-dir <dir>`. SDK processes join in-process and do not
+need the daemon.
 
 ### `already_running`
 
-**When it appears.** A daemon already owns this state directory, so a second one
-is refused.
+**When it appears.** A daemon already owns this state directory, or `latchet up`
+was run with `--state-dir` omitted while an installed system or per-user service
+is already present on the machine, so a second daemon is refused.
 
-**How to confirm.** Run `latchet status --json`; it answers from the running
-daemon.
+**How to confirm.** Run `latchet status --json` (with `sudo` for a system
+service on Linux/macOS); it answers from the running daemon.
 
-**What to do.** Use the running daemon, or stop it with `latchet down` and start
-again.
+**What to do.** Use the running daemon (or run `latchet login` if it has not
+joined a network yet), stop it with `latchet down`, or pass `--state-dir <dir>`
+explicitly if you intentionally want a separate daemon.
 
 ### `io_error`
 

@@ -410,3 +410,16 @@ fn up_names_a_state_directory_path_that_is_too_long_for_a_socket() {
         "a path the user chose is an argument error: {text}"
     );
 }
+
+#[test]
+fn up_with_explicit_state_dir_and_no_key_exits_78_with_login_and_join_file_hint() {
+    let directory = support::TempDir::new("up-no-key");
+    let dir = directory.path().to_str().expect("path");
+    let (code, stdout, _stderr) = run(&["up", "--json", "--state-dir", dir]);
+    assert_eq!(code, 78);
+    let error: Value = serde_json::from_str(stdout.trim()).expect("one JSON error");
+    assert_eq!(error["code"], "join_secret_required");
+    let hint = error["hint"].as_str().expect("hint");
+    assert!(hint.contains("latchet login"), "{hint}");
+    assert!(hint.contains("latchet up --join-file"), "{hint}");
+}

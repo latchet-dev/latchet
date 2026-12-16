@@ -30,6 +30,14 @@ on macOS). Check it with `sudo`:
 sudo latchet status
 ```
 
+Because the installer manages the background service, you do not run
+`latchet up` afterwards. When `--state-dir` is omitted, `latchet up` refuses to
+start a second daemon alongside an existing system or `--user` install, while
+client commands such as `latchet status` and `latchet login` automatically
+target that installed service's state directory (`/var/lib/latchet` or
+`~/.latchet`). Pass `--state-dir <dir>` explicitly if you want a separate
+foreground daemon.
+
 It supports x64 and ARM64. On Linux it also supports RISC-V 64-bit, which needs
 glibc 2.34 or newer (Ubuntu 22.04, Debian 12 or newer). Without systemd, the
 daemon runs in the background.

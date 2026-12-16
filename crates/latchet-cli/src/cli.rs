@@ -233,11 +233,14 @@ pub enum Command {
         #[command(flatten)]
         args: UpArgs,
     },
-    /// Sign in with your account in a browser, then run the daemon in the foreground.
+    /// Sign in with your account in a browser, then run the daemon or start the installed service.
     ///
     /// Prints a link and a short code, waits until you confirm the machine in
-    /// the browser, and joins the network you chose. Takes the same options as
-    /// up. Use --join with up instead when you have a join key.
+    /// the browser, and joins the network you chose. When a system or per-user
+    /// service is installed and `--state-dir` is omitted, saves the node
+    /// identity in that service's state directory and starts the service when
+    /// permitted. Takes the same options as up. Use --join with up instead when
+    /// you have a join key.
     Login {
         /// Sign-in site to use.
         #[arg(long, env = naming::LOGIN_SERVER_ENV, value_name = "URL", default_value = naming::login_base())]
@@ -988,20 +991,31 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         })
         .await;
     }
+    let explicit_state_dir = cli.state_dir.is_some();
+    let join = cli.join.clone();
+    let json = cli.json;
+    if let Command::Up { args } = cli.command {
+        check_up_args(&args)?;
+        if !explicit_state_dir {
+            if let Some(installed) = sys::state_dir::detect_installed_daemon() {
+                return Err(installed_daemon_error(&installed));
+            }
+        }
+        let state_dir = resolve_state_dir(cli.state_dir.as_deref())?;
+        return start_up(args, state_dir, join, json).await;
+    }
     let state_dir = match &cli.command {
-        Command::Up { .. } | Command::Login { .. } => resolve_state_dir(cli.state_dir.as_deref())?,
+        Command::Login { args, .. } if args.ephemeral => {
+            resolve_state_dir(cli.state_dir.as_deref())?
+        }
+        Command::Login { .. } => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
         Command::Doctor { .. } => {
             resolve_client_state_dir(cli.state_dir.as_deref(), cli.join.is_none())?
         }
         _ => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
     };
-    let join = cli.join.clone();
-    let json = cli.json;
     match cli.command {
-        Command::Up { args } => {
-            check_up_args(&args)?;
-            start_up(args, state_dir, join, json).await
-        }
+        Command::Up { .. } => unreachable!("handled above"),
         Command::Login {
             server,
             no_browser,
@@ -1673,6 +1687,79 @@ fn resolve_state_dir(given: Option<&Path>) -> Result<PathBuf, ErrorObject> {
     })
 }
 
+fn installed_daemon_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObject {
+    use sys::state_dir::{InstalledScope, InstalledState};
+
+    let label = match found.scope {
+        InstalledScope::System => "The Latchet system service",
+        InstalledScope::User if found.service_installed => "The Latchet user service",
+        InstalledScope::User => "The Latchet user daemon",
+    };
+    let start_cmd = match found.scope {
+        InstalledScope::System => sys::state_dir::system_start_command().to_owned(),
+        InstalledScope::User => {
+            sys::state_dir::user_start_command(found.service_installed, &found.state_dir)
+        }
+    };
+    match found.state {
+        InstalledState::Running => {
+            let hint = if found.registered == Some(false) {
+                "It has not joined a network yet. Run latchet login to join, or pass --state-dir DIRECTORY to run a separate daemon."
+            } else {
+                "Check it with latchet status, or pass --state-dir DIRECTORY to run a separate daemon."
+            };
+            ErrorObject::new(
+                ErrorCode::AlreadyRunning,
+                format!(
+                    "{label} is already running (state in {}).",
+                    found.state_dir.display()
+                ),
+            )
+            .with_hint(hint)
+        }
+        InstalledState::PermissionDenied => {
+            let hint = match found.scope {
+                InstalledScope::System => format!(
+                    "Check it with {} (or start it with {}), or pass --state-dir DIRECTORY to run a separate daemon.",
+                    sys::state_dir::system_status_command(),
+                    start_cmd,
+                ),
+                InstalledScope::User => format!(
+                    "Check permissions on {}, or pass --state-dir DIRECTORY to run a separate daemon.",
+                    found.state_dir.display(),
+                ),
+            };
+            ErrorObject::new(
+                ErrorCode::AlreadyRunning,
+                format!(
+                    "{label} is already installed at {} (permission denied checking its socket).",
+                    found.state_dir.display()
+                ),
+            )
+            .with_hint(hint)
+        }
+        InstalledState::Stopped => {
+            let hint = if found.registered == Some(false) {
+                format!(
+                    "This machine is not logged in yet. Sign in with latchet login (then start the service with {start_cmd} if it does not start automatically), or pass --state-dir DIRECTORY to run a separate daemon."
+                )
+            } else {
+                format!(
+                    "Start it with {start_cmd}, or pass --state-dir DIRECTORY to run a separate daemon."
+                )
+            };
+            ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "{label} is installed at {}, but it is not running.",
+                    found.state_dir.display()
+                ),
+            )
+            .with_hint(hint)
+        }
+    }
+}
+
 fn resolve_client_state_dir(
     given: Option<&Path>,
     allow_permission_denied_fallback: bool,
@@ -1839,8 +1926,24 @@ async fn collect_doctor(
             // that real state instead of quietly spinning up a throwaway node.
             if join.is_none()
                 && sys::state_dir::system_state_dir().as_deref() == Some(state_dir)
-                && sys::state_dir::has_saved_state(state_dir)
+                && (sys::state_dir::has_saved_state(state_dir)
+                    || sys::state_dir::system_service_installed())
             {
+                if sys::state_dir::system_service_installed()
+                    && !sys::state_dir::has_registration(state_dir)
+                {
+                    return Err(ErrorObject::new(
+                        ErrorCode::NotRunning,
+                        format!(
+                            "The Latchet system service is installed at {}, but it is not running and this machine is not logged in.",
+                            state_dir.display()
+                        ),
+                    )
+                    .with_hint(format!(
+                        "Sign in with latchet login (then start the service with {} if it does not start automatically).",
+                        sys::state_dir::system_start_command()
+                    )));
+                }
                 return Err(ErrorObject::new(
                     ErrorCode::NotRunning,
                     format!(
@@ -4022,5 +4125,116 @@ mod tests {
         }
 
         assert!(Cli::try_parse_from(["latchet", "uninstall", "--user", "--system"]).is_err());
+    }
+
+    #[test]
+    fn installed_daemon_error_covers_running_stopped_unjoined_and_user_installs() {
+        use sys::state_dir::{InstalledDaemon, InstalledScope, InstalledState};
+
+        let running_sys = installed_daemon_error(&InstalledDaemon {
+            scope: InstalledScope::System,
+            state_dir: PathBuf::from("/var/lib/latchet"),
+            state: InstalledState::Running,
+            registered: Some(true),
+            service_installed: true,
+        });
+        assert_eq!(running_sys.code, ErrorCode::AlreadyRunning);
+        assert!(
+            running_sys
+                .message
+                .contains("system service is already running"),
+            "{}",
+            running_sys.message
+        );
+        assert!(
+            running_sys.hint.contains("--state-dir"),
+            "{}",
+            running_sys.hint
+        );
+
+        let running_unjoined = installed_daemon_error(&InstalledDaemon {
+            scope: InstalledScope::System,
+            state_dir: PathBuf::from("/var/lib/latchet"),
+            state: InstalledState::Running,
+            registered: Some(false),
+            service_installed: true,
+        });
+        assert_eq!(running_unjoined.code, ErrorCode::AlreadyRunning);
+        assert!(
+            running_unjoined.hint.contains("latchet login"),
+            "{}",
+            running_unjoined.hint
+        );
+
+        let stopped_unjoined = installed_daemon_error(&InstalledDaemon {
+            scope: InstalledScope::System,
+            state_dir: PathBuf::from("/var/lib/latchet"),
+            state: InstalledState::Stopped,
+            registered: Some(false),
+            service_installed: true,
+        });
+        assert_eq!(stopped_unjoined.code, ErrorCode::NotRunning);
+        assert!(
+            stopped_unjoined
+                .hint
+                .contains(sys::state_dir::system_start_command()),
+            "{}",
+            stopped_unjoined.hint
+        );
+        assert!(
+            stopped_unjoined.hint.contains("latchet login"),
+            "{}",
+            stopped_unjoined.hint
+        );
+        assert!(
+            stopped_unjoined.hint.contains("--state-dir"),
+            "{}",
+            stopped_unjoined.hint
+        );
+
+        let denied_sys = installed_daemon_error(&InstalledDaemon {
+            scope: InstalledScope::System,
+            state_dir: PathBuf::from("/var/lib/latchet"),
+            state: InstalledState::PermissionDenied,
+            registered: None,
+            service_installed: true,
+        });
+        assert_eq!(denied_sys.code, ErrorCode::AlreadyRunning);
+        assert!(
+            denied_sys
+                .hint
+                .contains(sys::state_dir::system_start_command()),
+            "{}",
+            denied_sys.hint
+        );
+        assert!(
+            denied_sys.hint.contains("--state-dir"),
+            "{}",
+            denied_sys.hint
+        );
+
+        let user_stopped = installed_daemon_error(&InstalledDaemon {
+            scope: InstalledScope::User,
+            state_dir: PathBuf::from("/home/u/.latchet"),
+            state: InstalledState::Stopped,
+            registered: Some(false),
+            service_installed: false,
+        });
+        assert_eq!(user_stopped.code, ErrorCode::NotRunning);
+        assert!(
+            user_stopped.message.contains("user daemon"),
+            "{}",
+            user_stopped.message
+        );
+        assert!(
+            user_stopped.hint.contains("latchet login"),
+            "{}",
+            user_stopped.hint
+        );
+        assert!(
+            user_stopped.hint.contains("--state-dir"),
+            "{}",
+            user_stopped.hint
+        );
     }
 }

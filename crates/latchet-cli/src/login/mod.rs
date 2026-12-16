@@ -10,10 +10,13 @@
 
 pub mod http;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use latchet_core::node::{Node, NodeConfig};
+use latchet_core::state::{self, StateLocation};
+use latchet_proto::discovery::JoinCredential;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeName;
 use latchet_proto::naming;
@@ -23,6 +26,7 @@ use crate::cli::UpArgs;
 use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::StatusView;
 use crate::sys;
+use crate::sys::state_dir::InstalledScope;
 use http::{HttpError, Response, Server};
 
 const AUTHORIZE_PATH: &str = "/api/v1/device/authorize";
@@ -563,6 +567,14 @@ pub async fn login_command(
         ))
     })?;
     refuse_if_already_a_node(&state_dir, args.ephemeral).await?;
+    let installed_service = if env_file.is_none() && !args.ephemeral {
+        sys::state_dir::installed_service_for(&state_dir)
+    } else {
+        None
+    };
+    if installed_service.is_some() {
+        ensure_state_dir_writable(&state_dir)?;
+    }
 
     let authorization = authorize(&server, Some(resolved_kind.as_str()), network).await?;
     if json_output {
@@ -622,24 +634,238 @@ pub async fn login_command(
         })?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Some(scope) = installed_service {
+        return register_for_installed_service(scope, args, state_dir, grant, name, json_output)
+            .await;
+    }
     args.name = Some(name);
     crate::cli::start_up(args, state_dir, Some(grant.join_key), json_output).await
 }
 
-/// Stops early when this machine is already a node, so nobody signs in for nothing.
-async fn refuse_if_already_a_node(
-    state_dir: &std::path::Path,
-    ephemeral: bool,
-) -> Result<(), ErrorObject> {
-    let running = protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({}))
-        .await
-        .is_ok();
-    if running || (!ephemeral && sys::state_dir::has_registration(state_dir)) {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            "This machine is already a node.",
+fn login_permission_error(state_dir: &Path) -> ErrorObject {
+    let is_system = sys::state_dir::system_state_dir().as_deref() == Some(state_dir);
+    let hint = if is_system {
+        sys::state_dir::system_login_permission_hint()
+    } else {
+        "Run as the user that owns that state directory, or pass --state-dir DIRECTORY."
+    };
+    ErrorObject::new(
+        ErrorCode::PermissionDenied,
+        format!(
+            "Cannot access or write node identity in {}.",
+            state_dir.display()
+        ),
+    )
+    .with_hint(hint)
+}
+
+fn ensure_state_dir_writable(state_dir: &Path) -> Result<(), ErrorObject> {
+    match sys::state_dir::check_state_dir_writable(state_dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(login_permission_error(state_dir))
+        }
+        Err(error) => Err(ErrorObject::new(
+            ErrorCode::IoError,
+            format!(
+                "The state directory {} is not writable: {error}.",
+                state_dir.display()
+            ),
+        )),
+    }
+}
+
+/// Registers the node in `state_dir` for an installed system or per-user
+/// service, shuts down the temporary registration connection without logging
+/// out, and starts (or prompts to start) the service.
+async fn register_for_installed_service(
+    scope: InstalledScope,
+    args: UpArgs,
+    state_dir: PathBuf,
+    grant: Grant,
+    name: String,
+    json_output: bool,
+) -> Result<ExitCode, ErrorObject> {
+    let parsed_name = NodeName::parse(&name).map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::InvalidName,
+            "The chosen node name is not a valid node name.",
         )
-        .with_hint("To sign in as a new node, run latchet logout first, then latchet login."));
+        .with_hint("Pass --name with lowercase letters, digits and hyphens.")
+    })?;
+    let credential = JoinCredential::parse(&grant.join_key).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidJoinToken,
+            format!("The sign-in server returned an unusable join key: {error}."),
+        )
+        .with_hint("Run latchet login again.")
+    })?;
+    latchet_core::sys::create_private_dir(&state_dir).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            login_permission_error(&state_dir)
+        } else {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!(
+                    "The state directory {} could not be created: {error}.",
+                    state_dir.display()
+                ),
+            )
+        }
+    })?;
+    let location = StateLocation::directory(state_dir.clone());
+    if args.router || args.tun || args.gateway || args.local_proxy.is_some() {
+        let mut preferences = state::load_preferences(&location)?;
+        if args.router {
+            preferences.router = true;
+        }
+        if args.tun {
+            preferences.tun = true;
+        }
+        if args.gateway {
+            preferences.gateway = true;
+        }
+        if let Some(addr) = args.local_proxy {
+            preferences.local_proxy = Some(addr);
+        }
+        state::save_preferences(&location, &preferences)?;
+    }
+
+    let mut config = NodeConfig::new(location)
+        .with_join(credential)
+        .with_name(parsed_name)
+        .with_router(args.router);
+    if let Some(cross_org_dir) = args.cross_org_dir {
+        config = config.with_cross_org_dir(cross_org_dir);
+    }
+
+    let node = Node::start(config).await?;
+    let assigned_name = node
+        .name()
+        .map(|value| value.as_str().to_owned())
+        .unwrap_or(name);
+    let _ = node.shutdown().await;
+
+    if !sys::state_dir::has_registration(&state_dir) {
+        return Err(ErrorObject::new(
+            ErrorCode::IoError,
+            format!(
+                "Node registration succeeded, but state.json was not written to {}.",
+                state_dir.display()
+            ),
+        )
+        .with_hint("Check permissions and free disk space, then run latchet login again."));
+    }
+
+    let service_started = tokio::task::spawn_blocking(move || {
+        sys::state_dir::try_start_installed_service(scope).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+
+    if json_output {
+        println!(
+            "{}",
+            service_saved_json(&grant, &assigned_name, &state_dir, scope, service_started)
+        );
+    } else {
+        for line in service_login_lines(&assigned_name, &state_dir, scope, service_started) {
+            println!("{line}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn service_start_command(scope: InstalledScope, state_dir: &Path) -> String {
+    match scope {
+        InstalledScope::System => sys::state_dir::system_start_command().to_owned(),
+        InstalledScope::User => sys::state_dir::user_start_command(true, state_dir),
+    }
+}
+
+/// Human lines printed after `latchet login` saves identity for an installed
+/// system or per-user service.
+fn service_login_lines(
+    assigned_name: &str,
+    state_dir: &Path,
+    scope: InstalledScope,
+    service_started: bool,
+) -> Vec<String> {
+    let label = match scope {
+        InstalledScope::System => "the Latchet system service",
+        InstalledScope::User => "the Latchet user service",
+    };
+    let mut lines = vec![format!(
+        "Saved node identity for {assigned_name} in {}.",
+        state_dir.display()
+    )];
+    if service_started {
+        lines.push(format!("Started {label}."));
+        lines.push(String::from("Check status with: latchet status"));
+    } else {
+        let start_cmd = service_start_command(scope, state_dir);
+        let title = match scope {
+            InstalledScope::System => "The Latchet system service",
+            InstalledScope::User => "The Latchet user service",
+        };
+        lines.push(format!(
+            "{title} is not running. Start it with: {start_cmd}"
+        ));
+    }
+    lines
+}
+
+/// JSON line printed after `latchet login --json` saves identity for an
+/// installed service. Never carries the join key.
+fn service_saved_json(
+    grant: &Grant,
+    assigned_name: &str,
+    state_dir: &Path,
+    scope: InstalledScope,
+    service_started: bool,
+) -> Value {
+    let mut value = json!({
+        "login": "saved",
+        "network": grant.network,
+        "node": assigned_name,
+        "state_dir": state_dir.display().to_string(),
+        "service_started": service_started,
+    });
+    if !service_started {
+        value["start_command"] = json!(service_start_command(scope, state_dir));
+    }
+    value
+}
+
+/// Stops early when this machine is already a node, so nobody signs in for nothing.
+async fn refuse_if_already_a_node(state_dir: &Path, ephemeral: bool) -> Result<(), ErrorObject> {
+    match protocol::call_typed_once::<StatusView>(state_dir, Method::Status, json!({})).await {
+        Ok(_) => {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "This machine is already a node.",
+            )
+            .with_hint("To sign in as a new node, run latchet logout first, then latchet login."));
+        }
+        Err(error) if error.code == ErrorCode::PermissionDenied => {
+            return Err(login_permission_error(state_dir));
+        }
+        Err(_) => {}
+    }
+    if !ephemeral {
+        match sys::state_dir::registration_state(state_dir) {
+            Some(true) => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "This machine is already a node.",
+                )
+                .with_hint(
+                    "To sign in as a new node, run latchet logout first, then latchet login.",
+                ));
+            }
+            None => return Err(login_permission_error(state_dir)),
+            Some(false) => {}
+        }
     }
     Ok(())
 }
@@ -1046,5 +1272,43 @@ mod tests {
         let error = no_device_login();
         assert_eq!(error.code, ErrorCode::Unsupported);
         assert!(error.hint.contains("join keys"));
+    }
+
+    #[test]
+    fn service_login_output_covers_started_and_stopped_services_without_leaking_key() {
+        let sys_dir = Path::new("/var/lib/latchet");
+        let g = grant();
+
+        let started_lines = service_login_lines("laptop", sys_dir, InstalledScope::System, true);
+        let started_text = started_lines.join("\n");
+        assert!(started_text.contains("/var/lib/latchet"), "{started_text}");
+        assert!(started_text.contains("Started the Latchet system service"));
+        assert!(started_text.contains("latchet status"));
+
+        let stopped_lines = service_login_lines("laptop", sys_dir, InstalledScope::System, false);
+        let stopped_text = stopped_lines.join("\n");
+        assert!(stopped_text.contains("/var/lib/latchet"), "{stopped_text}");
+        assert!(stopped_text.contains(sys::state_dir::system_start_command()));
+
+        let started_json = service_saved_json(&g, "laptop", sys_dir, InstalledScope::System, true);
+        assert_eq!(started_json["login"], "saved");
+        assert_eq!(started_json["state_dir"], "/var/lib/latchet");
+        assert_eq!(started_json["service_started"], true);
+        assert!(started_json.get("start_command").is_none());
+        assert!(!started_json.to_string().contains(&g.join_key));
+
+        let stopped_json = service_saved_json(&g, "laptop", sys_dir, InstalledScope::System, false);
+        assert_eq!(stopped_json["service_started"], false);
+        assert_eq!(
+            stopped_json["start_command"],
+            sys::state_dir::system_start_command()
+        );
+        assert!(!stopped_json.to_string().contains(&g.join_key));
+
+        let user_dir = Path::new("/home/u/.latchet");
+        let user_lines = service_login_lines("laptop", user_dir, InstalledScope::User, false);
+        let user_text = user_lines.join("\n");
+        assert!(user_text.contains("/home/u/.latchet"), "{user_text}");
+        assert!(user_text.contains(&sys::state_dir::user_start_command(true, user_dir)));
     }
 }
