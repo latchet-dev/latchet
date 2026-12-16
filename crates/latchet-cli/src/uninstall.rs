@@ -42,6 +42,7 @@ pub struct UninstallOptions {
 struct UninstallPlan {
     layout: InstallLayout,
     state_dir: PathBuf,
+    state_dir_status: VerifyStatus,
     purge: bool,
     daemon_running: bool,
     registered: bool,
@@ -52,13 +53,15 @@ struct UninstallPlan {
     has_tun_markers: bool,
     state_dir_exists: bool,
     config_dir_exists: bool,
+    log_file_exists: bool,
 }
 
 impl UninstallPlan {
     fn nothing_to_do(&self) -> bool {
         let has_service = self.service_status != VerifyStatus::Absent;
         let has_binary = self.binary_status != VerifyStatus::Absent;
-        let has_purge_target = self.purge && (self.state_dir_exists || self.config_dir_exists);
+        let has_purge_target =
+            self.purge && (self.state_dir_exists || self.config_dir_exists || self.log_file_exists);
         !self.daemon_running
             && !has_binary
             && !has_service
@@ -69,22 +72,32 @@ impl UninstallPlan {
     }
 
     fn preview_skipped(&self) -> Vec<SkippedItem> {
-        let mut items = Vec::new();
-        if let VerifyStatus::Skipped(reason) = &self.service_status {
-            if let Some(path) = &self.layout.service_file {
-                items.push(SkippedItem {
-                    path: path.display().to_string(),
-                    reason: reason.clone(),
-                });
-            }
-        }
+        let mut items = sys_uninstall::service_skipped_items(&self.layout);
         if let VerifyStatus::Skipped(reason) = &self.binary_status {
-            items.push(SkippedItem {
-                path: self.layout.binary.display().to_string(),
-                reason: reason.clone(),
-            });
+            push_skipped_unique(
+                &mut items,
+                SkippedItem {
+                    path: self.layout.binary.display().to_string(),
+                    reason: reason.clone(),
+                },
+            );
+        }
+        if let VerifyStatus::Skipped(reason) = &self.state_dir_status {
+            push_skipped_unique(
+                &mut items,
+                SkippedItem {
+                    path: self.state_dir.display().to_string(),
+                    reason: reason.clone(),
+                },
+            );
         }
         items
+    }
+}
+
+fn push_skipped_unique(items: &mut Vec<SkippedItem>, item: SkippedItem) {
+    if !items.iter().any(|existing| existing.path == item.path) {
+        items.push(item);
     }
 }
 
@@ -136,10 +149,9 @@ pub struct UninstallReport {
 pub async fn run(options: UninstallOptions) -> Result<ExitCode, ErrorObject> {
     let layout = resolve_layout(options.scope, options.state_dir.as_deref(), options.purge)?;
 
-    // Refuse early without escalating privileges when system scope needs root/Admin.
-    if layout.scope == InstallScope::System && !sys_uninstall::is_elevated() {
-        return Err(sys_uninstall::elevation_required_error(options.purge));
-    }
+    // Refuse early without escalating privileges when system scope needs
+    // root/Admin, or when running as root against another user's HOME.
+    sys_uninstall::check_scope_privilege(&layout, options.purge)?;
 
     let raw_state_dir = options
         .state_dir
@@ -252,18 +264,22 @@ fn choose_scope(
     }
 
     // 2. If invoked directly from the installed binary, match that installation.
+    //    Only match verified Latchet binaries (never symlinks or foreign files),
+    //    except when root invokes a non-symlink binary inside another user's HOME
+    //    so `check_scope_privilege` can reject the `sudo` misuse explicitly.
     if let Some(exe) = current_exe {
         if let Some(sys) = system {
-            if sys_uninstall::path_exists_no_follow(&sys.binary)
+            if sys_uninstall::check_binary(sys) == VerifyStatus::Ours
                 && sys_uninstall::same_file(exe, &sys.binary)
             {
                 return InstallScope::System;
             }
         }
         if let Some(usr) = user {
-            if sys_uninstall::path_exists_no_follow(&usr.binary)
-                && sys_uninstall::same_file(exe, &usr.binary)
-            {
+            let usr_matches = sys_uninstall::check_binary(usr) == VerifyStatus::Ours
+                || (sys_uninstall::is_root_with_foreign_home(usr)
+                    && !sys_uninstall::is_symlink_or_reparse(&usr.binary));
+            if usr_matches && sys_uninstall::same_file(exe, &usr.binary) {
                 return InstallScope::User;
             }
         }
@@ -288,43 +304,53 @@ fn choose_scope(
 }
 
 fn scope_has_artifacts(layout: &InstallLayout, purge: bool) -> bool {
-    if sys_uninstall::check_binary(layout) != VerifyStatus::Absent {
+    if sys_uninstall::check_binary(layout) == VerifyStatus::Ours {
         return true;
     }
-    if sys_uninstall::check_service(layout) != VerifyStatus::Absent {
+    if sys_uninstall::check_service(layout) == VerifyStatus::Ours {
         return true;
     }
     if layout
         .companion_files
         .iter()
-        .any(|p| sys_uninstall::path_exists_no_follow(p))
+        .any(|p| sys_uninstall::path_is_owned_non_symlink(p, layout.expected_uid))
     {
         return true;
     }
     if layout
         .service_dropin_dir
         .as_ref()
-        .is_some_and(|d| sys_uninstall::path_exists_no_follow(d))
+        .is_some_and(|d| sys_uninstall::path_is_owned_non_symlink(d, layout.expected_uid))
     {
         return true;
     }
     let state_dir = &layout.default_state_dir;
-    if socket::probe(state_dir) != DaemonProbe::NotRunning {
-        return true;
-    }
-    if sys_state_dir::has_saved_state(state_dir)
-        || sys_uninstall::path_exists_no_follow(&state_dir.join("system-proxy.json"))
-    {
-        return true;
-    }
-    if purge {
-        if sys_uninstall::path_exists_no_follow(state_dir) {
+    if sys_uninstall::verify_state_dir(state_dir, layout.expected_uid) == VerifyStatus::Ours {
+        if socket::probe(state_dir) != DaemonProbe::NotRunning {
             return true;
         }
+        if sys_state_dir::has_saved_state(state_dir)
+            || sys_uninstall::verify_state_file(state_dir, "system-proxy.json", layout.expected_uid)
+                == VerifyStatus::Ours
+        {
+            return true;
+        }
+        if purge {
+            return true;
+        }
+    }
+    if purge {
         if layout
             .config_dir
             .as_ref()
-            .is_some_and(|d| sys_uninstall::path_exists_no_follow(d))
+            .is_some_and(|d| sys_uninstall::path_is_owned_non_symlink(d, layout.expected_uid))
+        {
+            return true;
+        }
+        if layout
+            .log_file
+            .as_ref()
+            .is_some_and(|f| sys_uninstall::path_is_owned_non_symlink(f, layout.expected_uid))
         {
             return true;
         }
@@ -363,7 +389,7 @@ pub fn validate_state_dir(raw: &Path, purge: bool) -> Result<PathBuf, ErrorObjec
     let resolved = if raw.is_absolute() {
         raw.to_path_buf()
     } else {
-        if raw == Path::new(".") {
+        if raw.components().all(|c| matches!(c, Component::CurDir)) {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
                 "Refusing to use '.' as the Latchet state directory.",
@@ -459,8 +485,10 @@ pub fn validate_state_dir(raw: &Path, purge: bool) -> Result<PathBuf, ErrorObjec
 }
 
 fn build_plan(layout: InstallLayout, state_dir: PathBuf, purge: bool) -> UninstallPlan {
-    let daemon_running = socket::probe(&state_dir) == DaemonProbe::Running;
-    let registered = sys_state_dir::has_registration(&state_dir);
+    let state_dir_status = sys_uninstall::verify_state_dir(&state_dir, layout.expected_uid);
+    let state_dir_trusted = state_dir_status == VerifyStatus::Ours;
+    let daemon_running = state_dir_trusted && socket::probe(&state_dir) == DaemonProbe::Running;
+    let registered = state_dir_trusted && sys_state_dir::has_registration(&state_dir);
     let binary_status = sys_uninstall::check_binary(&layout);
     let service_status = sys_uninstall::check_service(&layout);
     let has_companion_files = layout
@@ -472,23 +500,29 @@ fn build_plan(layout: InstallLayout, state_dir: PathBuf, purge: bool) -> Uninsta
             .as_ref()
             .is_some_and(|d| sys_uninstall::path_exists_no_follow(d));
     let has_proxy_backup =
-        sys_uninstall::path_exists_no_follow(&state_dir.join("system-proxy.json"));
-    let has_tun_markers =
-        sys_uninstall::path_exists_no_follow(&state_dir.join(crate::tun::RULE_RECORD_FILE))
-            || sys_uninstall::path_exists_no_follow(&state_dir.join("resolver-settings"));
+        sys_uninstall::verify_state_file(&state_dir, "system-proxy.json", layout.expected_uid)
+            == VerifyStatus::Ours;
+    let has_tun_markers = sys_uninstall::verify_state_file(
+        &state_dir,
+        crate::tun::RULE_RECORD_FILE,
+        layout.expected_uid,
+    ) == VerifyStatus::Ours
+        || sys_uninstall::verify_state_file(&state_dir, "resolver-settings", layout.expected_uid)
+            == VerifyStatus::Ours;
     let state_dir_exists = sys_uninstall::path_exists_no_follow(&state_dir);
     let config_dir_exists = layout
         .config_dir
         .as_ref()
-        .is_some_and(|d| sys_uninstall::path_exists_no_follow(d))
-        || layout
-            .log_file
-            .as_ref()
-            .is_some_and(|f| sys_uninstall::path_exists_no_follow(f));
+        .is_some_and(|d| sys_uninstall::path_exists_no_follow(d));
+    let log_file_exists = layout
+        .log_file
+        .as_ref()
+        .is_some_and(|f| sys_uninstall::path_exists_no_follow(f));
 
     UninstallPlan {
         layout,
         state_dir,
+        state_dir_status,
         purge,
         daemon_running,
         registered,
@@ -499,6 +533,7 @@ fn build_plan(layout: InstallLayout, state_dir: PathBuf, purge: bool) -> Uninsta
         has_tun_markers,
         state_dir_exists,
         config_dir_exists,
+        log_file_exists,
     }
 }
 
@@ -566,11 +601,8 @@ fn render_plan_text(plan: &UninstallPlan) -> String {
     }
     if plan.service_status == VerifyStatus::Ours {
         let kind = plan.layout.service_kind.unwrap_or("background service");
-        if let Some(file) = &plan.layout.service_file {
-            out.push_str(&format!(
-                "  - Stop and remove the {kind} ({})\n",
-                file.display()
-            ));
+        if let Some(target) = sys_uninstall::service_plan_target(&plan.layout) {
+            out.push_str(&format!("  - Stop and remove the {kind} ({target})\n"));
         } else {
             out.push_str(&format!("  - Stop and remove the {kind}\n"));
         }
@@ -586,7 +618,7 @@ fn render_plan_text(plan: &UninstallPlan) -> String {
         ));
     }
     if plan.purge {
-        if plan.state_dir_exists {
+        if plan.state_dir_exists && plan.state_dir_status == VerifyStatus::Ours {
             out.push_str(&format!(
                 "  - Delete the state directory ({})\n",
                 plan.state_dir.display()
@@ -598,6 +630,11 @@ fn render_plan_text(plan: &UninstallPlan) -> String {
                     "  - Delete installer configuration ({})\n",
                     cfg.display()
                 ));
+            }
+        }
+        if plan.log_file_exists {
+            if let Some(log) = &plan.layout.log_file {
+                out.push_str(&format!("  - Delete daemon log file ({})\n", log.display()));
             }
         }
     } else if plan.state_dir_exists {
@@ -623,8 +660,10 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
     let mut logged_out = false;
 
     let state_dir = plan.state_dir.clone();
+    let expected_uid = plan.layout.expected_uid;
     let had_proxy_backup_before =
-        sys_uninstall::path_exists_no_follow(&state_dir.join("system-proxy.json"));
+        sys_uninstall::verify_state_file(&state_dir, "system-proxy.json", expected_uid)
+            == VerifyStatus::Ours;
 
     // 1. Ask a running daemon to shut down cleanly (and log out when --purge).
     if plan.daemon_running {
@@ -687,32 +726,59 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
                 ErrorCode::Internal,
                 format!("Service removal task failed: {err}."),
             )
+            .with_hint(
+                "Run latchet uninstall again, or follow the manual uninstall steps in the documentation.",
+            )
         })?;
     removed.extend(srv_removed);
-    skipped.extend(srv_skipped);
+    for item in srv_skipped {
+        push_skipped_unique(&mut skipped, item);
+    }
     warnings.extend(srv_warnings);
 
     // 3. Stop any residual background daemon process still holding the state directory.
-    let dir_for_stop = state_dir.clone();
-    let (stopped_residual, stop_warnings) = tokio::task::spawn_blocking(move || {
-        let mut w = Vec::new();
-        let stopped = sys_uninstall::stop_residual_daemons(&dir_for_stop, &mut w);
-        (stopped, w)
-    })
-    .await
-    .map_err(|err| {
-        ErrorObject::new(
-            ErrorCode::Internal,
-            format!("Daemon stop task failed: {err}."),
-        )
-    })?;
-    if stopped_residual {
-        daemon_stopped = true;
+    if !matches!(plan.state_dir_status, VerifyStatus::Skipped(_)) {
+        let dir_for_stop = state_dir.clone();
+        let (stopped_residual, stop_warnings) = tokio::task::spawn_blocking(move || {
+            let mut w = Vec::new();
+            let stopped = sys_uninstall::stop_residual_daemons(&dir_for_stop, expected_uid, &mut w);
+            (stopped, w)
+        })
+        .await
+        .map_err(|err| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                format!("Daemon stop task failed: {err}."),
+            )
+            .with_hint(
+                "Run latchet uninstall again, or stop any remaining latchet process manually.",
+            )
+        })?;
+        if stopped_residual {
+            daemon_stopped = true;
+        }
+        warnings.extend(stop_warnings);
     }
-    warnings.extend(stop_warnings);
 
     // 4. On --purge, if the daemon was not running or did not finish logout, try offline logout.
-    if plan.purge && !logged_out && sys_state_dir::has_registration(&state_dir) {
+    if plan.purge
+        && !logged_out
+        && sys_uninstall::verify_state_dir(&state_dir, expected_uid) == VerifyStatus::Ours
+        && sys_uninstall::verify_state_file(
+            &state_dir,
+            latchet_proto::naming::STATE_FILE,
+            expected_uid,
+        ) == VerifyStatus::Ours
+        && !matches!(
+            sys_uninstall::verify_state_file(
+                &state_dir,
+                latchet_proto::naming::NODE_KEY_FILE,
+                expected_uid,
+            ),
+            VerifyStatus::Skipped(_)
+        )
+        && sys_state_dir::has_registration(&state_dir)
+    {
         let location = StateLocation::directory(state_dir.clone());
         match tokio::time::timeout(
             Duration::from_secs(10),
@@ -741,22 +807,54 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
         }
     }
 
-    // 5. Restore modified system proxy settings if a backup remains.
-    let dir_for_proxy = state_dir.clone();
-    let proxy_outcome =
-        tokio::task::spawn_blocking(move || system_proxy::restore_report(Some(&dir_for_proxy)))
-            .await
-            .map_err(|err| {
-                ErrorObject::new(
-                    ErrorCode::Internal,
-                    format!("System proxy restore task failed: {err}."),
-                )
-            })?;
-    let (system_proxy, restore_system_proxy_command) = match proxy_outcome {
-        RestoreOutcome::Restored => (String::from("restored"), None),
-        RestoreOutcome::NothingToRestore | RestoreOutcome::SkippedUserChanged => {
-            // If a backup existed before step 1 and is now gone, the daemon
-            // restored the system proxy cleanly during shutdown.
+    // 5. Restore modified system proxy settings if a verified backup remains.
+    let (system_proxy, restore_system_proxy_command) = match sys_uninstall::verify_state_file(
+        &state_dir,
+        "system-proxy.json",
+        expected_uid,
+    ) {
+        VerifyStatus::Ours => {
+            let dir_for_proxy = state_dir.clone();
+            let proxy_outcome = tokio::task::spawn_blocking(move || {
+                    system_proxy::restore_report(Some(&dir_for_proxy))
+                })
+                .await
+                .map_err(|err| {
+                    ErrorObject::new(
+                        ErrorCode::Internal,
+                        format!("System proxy restore task failed: {err}."),
+                    )
+                    .with_hint(
+                        "Run latchet local-proxy --restore-system-proxy to restore the system proxy manually.",
+                    )
+                })?;
+            match proxy_outcome {
+                RestoreOutcome::Restored => (String::from("restored"), None),
+                RestoreOutcome::NothingToRestore | RestoreOutcome::SkippedUserChanged => {
+                    if had_proxy_backup_before
+                        && !sys_uninstall::path_exists_no_follow(
+                            &state_dir.join("system-proxy.json"),
+                        )
+                    {
+                        (String::from("restored"), None)
+                    } else {
+                        (String::from("not_needed"), None)
+                    }
+                }
+                RestoreOutcome::Failed {
+                    reason,
+                    manual_command,
+                } => {
+                    warnings.push(format!(
+                            "Could not restore the system proxy setting automatically ({reason}); backup preserved. Run: {manual_command}"
+                        ));
+                    (String::from("failed"), Some(manual_command))
+                }
+            }
+        }
+        VerifyStatus::Absent => {
+            // If a verified backup existed before step 1 and is now gone,
+            // the daemon restored the system proxy cleanly during shutdown.
             if had_proxy_backup_before
                 && !sys_uninstall::path_exists_no_follow(&state_dir.join("system-proxy.json"))
             {
@@ -765,23 +863,38 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
                 (String::from("not_needed"), None)
             }
         }
-        RestoreOutcome::Failed {
-            reason,
-            manual_command,
-        } => {
+        VerifyStatus::Skipped(reason) => {
+            let skipped_path = if matches!(
+                sys_uninstall::verify_state_dir(&state_dir, expected_uid),
+                VerifyStatus::Skipped(_)
+            ) {
+                state_dir.clone()
+            } else {
+                state_dir.join("system-proxy.json")
+            };
+            push_skipped_unique(
+                &mut skipped,
+                SkippedItem {
+                    path: skipped_path.display().to_string(),
+                    reason: reason.clone(),
+                },
+            );
             warnings.push(format!(
-                "Could not restore the system proxy setting automatically ({reason}); backup preserved. Run: {manual_command}"
+                "Skipped restoring system proxy from {}: {reason}.",
+                skipped_path.display()
             ));
-            (String::from("failed"), Some(manual_command))
+            (String::from("not_needed"), None)
         }
     };
 
     // 6. Tear down TUN DNS and routing leftovers for this state directory.
     let dir_for_tun = state_dir.clone();
-    let (tun_cleaned, tun_warnings) = tokio::task::spawn_blocking(move || {
+    let (tun_cleaned, tun_skipped, tun_warnings) = tokio::task::spawn_blocking(move || {
+        let mut s = Vec::new();
         let mut w = Vec::new();
-        let cleaned = sys_uninstall::cleanup_tun_leftovers(&dir_for_tun, &mut w);
-        (cleaned, w)
+        let cleaned =
+            sys_uninstall::cleanup_tun_leftovers(&dir_for_tun, expected_uid, &mut s, &mut w);
+        (cleaned, s, w)
     })
     .await
     .map_err(|err| {
@@ -789,17 +902,27 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
             ErrorCode::Internal,
             format!("TUN cleanup task failed: {err}."),
         )
+        .with_hint(
+            "Run latchet uninstall again, or inspect /etc/hosts and system DNS settings manually.",
+        )
     })?;
+    for item in tun_skipped {
+        push_skipped_unique(&mut skipped, item);
+    }
     warnings.extend(tun_warnings);
 
     // 7. Remove the verified Latchet binary.
+    let mut bin_skipped = Vec::new();
     let (binary_removed, binary_deferred) = sys_uninstall::remove_binary(
         &plan.layout,
         plan.purge,
         &mut removed,
-        &mut skipped,
+        &mut bin_skipped,
         &mut warnings,
     );
+    for item in bin_skipped {
+        push_skipped_unique(&mut skipped, item);
+    }
 
     // 8. Keep or purge the state directory and system configuration.
     let mut state_dir_removed = false;
@@ -807,20 +930,24 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
     let mut state_dir_kept = false;
     if plan.purge {
         let preserve_proxy_backup = system_proxy == "failed";
+        let mut purge_skipped = Vec::new();
         state_dir_removed = sys_uninstall::purge_state_dir(
             &state_dir,
             plan.layout.expected_uid,
             preserve_proxy_backup,
             &mut removed,
-            &mut skipped,
+            &mut purge_skipped,
             &mut warnings,
         )?;
         config_dir_removed = sys_uninstall::purge_config_dir(
             &plan.layout,
             &mut removed,
-            &mut skipped,
+            &mut purge_skipped,
             &mut warnings,
         );
+        for item in purge_skipped {
+            push_skipped_unique(&mut skipped, item);
+        }
         if !binary_deferred {
             sys_uninstall::try_remove_empty_install_dir(&plan.layout, &mut removed);
         }
@@ -1094,5 +1221,122 @@ mod tests {
         assert_eq!(encoded["state_dir_kept"], true);
         assert_eq!(encoded["system_proxy"], "restored");
         assert!(encoded.get("restore_system_proxy_command").is_none());
+    }
+
+    #[test]
+    fn scope_auto_detection_ignores_skipped_foreign_binary_and_service() {
+        let root = temp_dir("scope-foreign");
+        let sys_root = root.join("sys");
+        let usr_root = root.join("usr");
+        std::fs::create_dir_all(sys_root.join("bin")).expect("sys bin");
+        std::fs::create_dir_all(sys_root.join("service")).expect("sys service");
+        std::fs::create_dir_all(usr_root.join("state")).expect("usr state");
+        let sys = fake_layout(InstallScope::System, &sys_root);
+        let usr = fake_layout(InstallScope::User, &usr_root);
+
+        // Place non-Latchet files at system binary and service locations.
+        std::fs::write(&sys.binary, "#!/bin/sh\necho foreign\n").expect("foreign bin");
+        std::fs::write(
+            sys.service_file.as_ref().expect("srv"),
+            "[Unit]\nDescription=Foreign\n[Service]\nExecStart=/bin/true\n",
+        )
+        .expect("foreign srv");
+
+        assert!(matches!(
+            sys_uninstall::check_binary(&sys),
+            VerifyStatus::Skipped(_)
+        ));
+        assert!(matches!(
+            sys_uninstall::check_service(&sys),
+            VerifyStatus::Skipped(_)
+        ));
+        assert!(
+            !scope_has_artifacts(&sys, false),
+            "Skipped foreign artifacts must not count as an installed scope"
+        );
+        assert_eq!(
+            choose_scope(None, None, Some(&sys), Some(&usr), false, || false),
+            InstallScope::User
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_preview_lists_log_file_independently_of_config_dir() {
+        let root = temp_dir("plan-log");
+        let mut layout = fake_layout(InstallScope::System, &root);
+        let missing_cfg = root.join("etc-latchet-missing");
+        let log_file = root.join("latchet.log");
+        std::fs::write(&log_file, "log\n").expect("write log");
+        layout.config_dir = Some(missing_cfg.clone());
+        layout.log_file = Some(log_file.clone());
+
+        let plan = build_plan(layout, root.join("state-missing"), true);
+        assert!(!plan.nothing_to_do());
+        let preview = render_plan_text(&plan);
+        assert!(
+            preview.contains(&log_file.display().to_string()),
+            "preview should list existing log file: {preview}"
+        );
+        assert!(
+            !preview.contains(&missing_cfg.display().to_string()),
+            "preview should not list missing config dir: {preview}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn execute_uninstall_skips_foreign_owned_state_dir_and_proxy_backup() {
+        let Some(uid) = sys_uninstall::current_uid() else {
+            // Ownership check is Unix-only; Windows uses ACLs + reparse-point checks.
+            return;
+        };
+        let root = temp_dir("foreign-owner");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let victim = root.join("victim-file");
+        std::fs::write(&victim, "original-secret").expect("write victim");
+        let kde_backup = serde_json::json!({
+            "version": 1,
+            "pac_url": "http://127.0.0.1:41580/latchet/proxy.pac",
+            "saved": {
+                "kind": "kde",
+                "path": victim,
+                "existed": false,
+                "proxy_type": null,
+                "proxy_config_script": null
+            }
+        });
+        std::fs::write(
+            state_dir.join("system-proxy.json"),
+            serde_json::to_string(&kde_backup).expect("json"),
+        )
+        .expect("write proxy backup");
+
+        let mut layout = fake_layout(InstallScope::System, &root);
+        // Simulate a mismatched owner (e.g. root running against a user-owned state dir).
+        layout.expected_uid = Some(uid.wrapping_add(1));
+
+        let plan = build_plan(layout, state_dir.clone(), true);
+        let report = execute_uninstall(plan).await.expect("execute");
+        assert_eq!(report.system_proxy, "not_needed");
+        assert!(!report.state_dir_removed);
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim intact"),
+            "original-secret"
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.path == state_dir.display().to_string()),
+            "foreign-owned state dir must appear in skipped: {:?}",
+            report.skipped
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

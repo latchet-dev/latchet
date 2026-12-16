@@ -250,7 +250,7 @@ fn parse_conflicts(output: &str, domains: &Domains) -> Vec<ResolverConflict> {
 /// `'`, and the script goes in as one line, so control characters (line breaks
 /// included) are dropped: a name that needed them would not match anything
 /// anyway, and the step fails instead of running text from the name.
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('\'');
     for c in text

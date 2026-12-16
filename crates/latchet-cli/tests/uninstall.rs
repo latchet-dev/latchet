@@ -99,6 +99,10 @@ fn uninstall_user_keeps_state_then_purge_removes_state() {
 
     std::fs::create_dir_all(binary.parent().expect("bin parent")).expect("mkdir bin");
     std::fs::copy(env!("CARGO_BIN_EXE_latchet"), &binary).expect("copy latchet binary");
+    #[cfg(windows)]
+    let windows_daemon_log = home.join("Latchet").join("daemon.log");
+    #[cfg(windows)]
+    std::fs::write(&windows_daemon_log, "daemon started\n").expect("write daemon.log");
     if let Some(ref srv) = service {
         write_latchet_user_service(srv, &binary, &state_dir);
     }
@@ -133,6 +137,17 @@ fn uninstall_user_keeps_state_then_purge_removes_state() {
     if let Some(ref srv) = service {
         assert!(!srv.exists(), "service file should be removed");
         assert_eq!(report["service_removed"], true);
+    }
+    #[cfg(windows)]
+    {
+        assert!(
+            !windows_daemon_log.exists(),
+            "Windows --user companion daemon.log should be cleaned up"
+        );
+        assert_eq!(
+            report["service_removed"], false,
+            "Windows --user has no service; deleting daemon.log must not set service_removed=true"
+        );
     }
     assert!(
         state_dir.exists(),
@@ -253,22 +268,115 @@ fn uninstall_refuses_symlinks_and_forbidden_state_dirs() {
     assert_eq!(err["code"], "invalid_argument");
     assert!(real_target.exists());
 
-    // System root /etc as --state-dir must be rejected.
-    let (code, stdout, _stderr) = run_in_home(
+    // System root /etc and dot/duplicate-slash variants must be rejected.
+    for bad in ["/etc", "/var/lib/.", "/var//lib"] {
+        let (code, stdout, _stderr) = run_in_home(
+            &home,
+            &[
+                "uninstall",
+                "--user",
+                "--purge",
+                "--yes",
+                "--json",
+                "--state-dir",
+                bad,
+            ],
+        );
+        assert_eq!(code, 1, "expected rejection for {bad}");
+        let err: Value = serde_json::from_str(stdout.trim()).expect("json error");
+        assert_eq!(err["code"], "invalid_argument");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_skips_symlinked_system_proxy_and_tun_files() {
+    let dir = support::TempDir::new("uninstall-proxy-tun-symlink");
+    let home = canonical_home(&dir);
+    let (_binary, _service, state_dir) = user_install_paths(&home);
+    std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let victim = home.join("victim.conf");
+    std::fs::write(&victim, "untouched").expect("write victim");
+    let crafted = home.join("crafted-proxy.json");
+    let kde_backup = serde_json::json!({
+        "version": 1,
+        "pac_url": "http://127.0.0.1:41580/latchet/proxy.pac",
+        "saved": {
+            "kind": "kde",
+            "path": victim,
+            "existed": false,
+            "proxy_type": null,
+            "proxy_config_script": null
+        }
+    });
+    std::fs::write(&crafted, serde_json::to_string(&kde_backup).expect("json"))
+        .expect("write crafted");
+    let rules_target = home.join("precious-rules");
+    std::fs::write(&rules_target, "10.0.0.1/32\n").expect("write rules target");
+
+    let proxy_link = state_dir.join("system-proxy.json");
+    let rules_link = state_dir.join("bypass-rules");
+    std::os::unix::fs::symlink(&crafted, &proxy_link).expect("symlink proxy");
+    std::os::unix::fs::symlink(&rules_target, &rules_link).expect("symlink rules");
+
+    let (code, stdout, stderr) = run_in_home(
         &home,
-        &[
-            "uninstall",
-            "--user",
-            "--purge",
-            "--yes",
-            "--json",
-            "--state-dir",
-            "/etc",
-        ],
+        &["uninstall", "--user", "--purge", "--yes", "--json"],
     );
-    assert_eq!(code, 1);
-    let err: Value = serde_json::from_str(stdout.trim()).expect("json error");
-    assert_eq!(err["code"], "invalid_argument");
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let report: Value = serde_json::from_str(stdout.trim()).expect("json");
+    assert_eq!(report["system_proxy"], "not_needed");
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("victim intact"),
+        "untouched"
+    );
+    assert!(rules_target.exists(), "rules target must remain untouched");
+    assert!(
+        proxy_link.symlink_metadata().is_ok(),
+        "proxy symlink must stay"
+    );
+    assert!(
+        rules_link.symlink_metadata().is_ok(),
+        "rules symlink must stay"
+    );
+    let skipped = report["skipped"].as_array().expect("skipped array");
+    assert!(
+        skipped.iter().any(|item| item["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("system-proxy.json"))),
+        "system-proxy.json symlink must be reported in skipped: {report}"
+    );
+    assert!(
+        skipped.iter().any(|item| item["path"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("bypass-rules"))),
+        "bypass-rules symlink must be reported in skipped: {report}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_uninstall_rejects_forbidden_state_dir_bypasses() {
+    let dir = support::TempDir::new("uninstall-win-forbidden");
+    let home = canonical_home(&dir);
+    for bad in [r"c:\users", "C:/Users", r"C:\Users\.", r"C:\Windows"] {
+        let (code, stdout, _stderr) = run_in_home(
+            &home,
+            &[
+                "uninstall",
+                "--user",
+                "--purge",
+                "--yes",
+                "--json",
+                "--state-dir",
+                bad,
+            ],
+        );
+        assert_eq!(code, 1, "expected Windows rejection for {bad}");
+        let err: Value = serde_json::from_str(stdout.trim()).expect("json error");
+        assert_eq!(err["code"], "invalid_argument");
+    }
 }
 
 #[cfg(unix)]

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct CommandResult {
     pub success: bool,
+    pub exit_code: Option<i32>,
     pub status_text: String,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -78,6 +79,7 @@ pub fn run_command_timeout(
     let stderr = err_reader.join().unwrap_or_default();
     Ok(CommandResult {
         success: status.success(),
+        exit_code: status.code(),
         status_text: status.to_string(),
         stdout,
         stderr,

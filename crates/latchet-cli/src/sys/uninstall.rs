@@ -212,6 +212,86 @@ pub fn elevation_required_error(purge: bool) -> ErrorObject {
     }
 }
 
+/// True on Unix when running as root against a per-user layout whose `HOME`
+/// belongs to a non-root user (for example, `sudo latchet uninstall --user`
+/// or `sudo` preserving the caller's `HOME`).
+pub fn is_root_with_foreign_home(layout: &InstallLayout) -> bool {
+    #[cfg(unix)]
+    {
+        if layout.scope != InstallScope::User {
+            return false;
+        }
+        let Some(effective_uid) = current_uid() else {
+            return false;
+        };
+        if effective_uid != 0 {
+            return false;
+        }
+        let home_uid = layout.base_root.as_deref().and_then(path_owner_uid);
+        let sudo_uid = std::env::var("SUDO_UID").ok();
+        is_foreign_home_for_uid(home_uid, sudo_uid.as_deref(), effective_uid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = layout;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn path_owner_uid(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    // Follow a symlink on HOME only to inspect the target directory's owner;
+    // symlink_metadata first so we still get an owner on broken links.
+    std::fs::metadata(path)
+        .or_else(|_| std::fs::symlink_metadata(path))
+        .ok()
+        .map(|meta| meta.uid())
+}
+
+#[cfg(any(unix, test))]
+fn is_foreign_home_for_uid(
+    home_uid: Option<u32>,
+    sudo_uid: Option<&str>,
+    effective_uid: u32,
+) -> bool {
+    if effective_uid != 0 {
+        return false;
+    }
+    match home_uid {
+        Some(uid) => uid != 0,
+        None => sudo_uid.is_some_and(|s| !s.is_empty() && s != "0"),
+    }
+}
+
+/// Verifies that the current process privileges match the target scope.
+///
+/// Refuses unprivileged system uninstalls (without escalating) and refuses
+/// running a per-user uninstall as root when `HOME` belongs to another user.
+pub fn check_scope_privilege(layout: &InstallLayout, purge: bool) -> Result<(), ErrorObject> {
+    if layout.scope == InstallScope::System && !is_elevated() {
+        return Err(elevation_required_error(purge));
+    }
+    if is_root_with_foreign_home(layout) {
+        let purge_flag = if purge { " --purge" } else { "" };
+        let home_display = layout
+            .base_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| String::from("HOME"));
+        return Err(ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            format!(
+                "Refusing to uninstall the per-user Latchet installation under {home_display} while running as root because HOME belongs to another user."
+            ),
+        )
+        .with_hint(format!(
+            "Run latchet uninstall --user{purge_flag} without sudo, or pass --system to uninstall the system-wide installation."
+        )));
+    }
+    Ok(())
+}
+
 /// Builds the real installation layout for `scope` on the current platform.
 pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
     #[cfg(unix)]
@@ -474,26 +554,231 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Normalizes a path string for equality checks (case-insensitive on Windows).
+/// Normalizes a path string for equality checks (collapses duplicate
+/// separators and `.` segments; case-insensitive backslashes on Windows).
 pub fn normalize_for_compare(path: &Path) -> String {
     let raw = path.to_string_lossy();
     #[cfg(windows)]
     {
-        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        stripped
-            .trim_end_matches(['\\', '/'])
-            .replace('/', "\\")
-            .to_ascii_lowercase()
+        normalize_windows_path_str(&raw)
     }
     #[cfg(not(windows))]
     {
-        let trimmed = raw.trim_end_matches('/');
-        if trimmed.is_empty() && raw.starts_with('/') {
+        normalize_unix_path_str(&raw)
+    }
+}
+
+/// Normalizes a Unix path string by collapsing repeated `/` and skipping `.`
+/// components.
+#[cfg(any(not(windows), test))]
+pub(crate) fn normalize_unix_path_str(raw: &str) -> String {
+    let absolute = raw.starts_with('/');
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if absolute {
+        if parts.is_empty() {
             String::from("/")
         } else {
-            trimmed.to_owned()
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        String::from(".")
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Normalizes a Windows path string: strips `\\?\`, unifies `/` to `\`,
+/// collapses repeated separators, drops `.` segments, and lowercases ASCII.
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_windows_path_str(raw: &str) -> String {
+    let unified = raw.replace('/', "\\");
+    let stripped = if let Some(rest) = unified
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| unified.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = unified.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        unified
+    };
+    let lower = stripped.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &lower[..2];
+        let rest = &lower[2..];
+        let rooted = rest.starts_with('\\');
+        let parts: Vec<&str> = rest
+            .split('\\')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if rooted {
+            if parts.is_empty() {
+                format!("{drive}\\")
+            } else {
+                format!("{drive}\\{}", parts.join("\\"))
+            }
+        } else if parts.is_empty() {
+            drive.to_owned()
+        } else {
+            format!("{drive}{}", parts.join("\\"))
+        }
+    } else if let Some(unc_rest) = lower.strip_prefix(r"\\") {
+        let parts: Vec<&str> = unc_rest
+            .split('\\')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        format!(r"\\{}", parts.join("\\"))
+    } else if lower.starts_with('\\') {
+        let parts: Vec<&str> = lower
+            .split('\\')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if parts.is_empty() {
+            String::from("\\")
+        } else {
+            format!("\\{}", parts.join("\\"))
+        }
+    } else {
+        let parts: Vec<&str> = lower
+            .split('\\')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if parts.is_empty() {
+            String::from(".")
+        } else {
+            parts.join("\\")
         }
     }
+}
+
+/// True when `ancestor` equals `descendant` or is a parent directory of
+/// `descendant` along component boundaries separated by `sep`.
+pub(crate) fn is_normalized_ancestor(ancestor: &str, descendant: &str, sep: char) -> bool {
+    if ancestor.is_empty() || descendant.is_empty() {
+        return false;
+    }
+    if ancestor == descendant {
+        return true;
+    }
+    if ancestor.ends_with(sep) {
+        descendant.starts_with(ancestor)
+    } else {
+        descendant.starts_with(ancestor)
+            && descendant.as_bytes().get(ancestor.len()) == Some(&(sep as u8))
+    }
+}
+
+/// Counts normal directory components after stripping any root/drive/UNC prefix
+/// from an already-normalized Windows path.
+#[cfg(any(windows, test))]
+fn windows_normal_depth(norm: &str) -> usize {
+    let bytes = norm.as_bytes();
+    let tail = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        norm[2..].trim_start_matches('\\')
+    } else if let Some(unc) = norm.strip_prefix(r"\\") {
+        // UNC \\server\share\sub -> drop server & share
+        let mut iter = unc.split('\\').filter(|s| !s.is_empty());
+        let _server = iter.next();
+        let _share = iter.next();
+        return iter.count();
+    } else {
+        norm.trim_start_matches('\\')
+    };
+    if tail.is_empty() || tail == "." {
+        0
+    } else {
+        tail.split('\\').filter(|s| !s.is_empty()).count()
+    }
+}
+
+/// Pure Windows forbidden `--state-dir` check, usable on all platforms in tests.
+#[cfg(any(windows, test))]
+pub(crate) fn is_forbidden_windows_state_dir(
+    raw: &str,
+    env_dirs: &[&str],
+    install_roots: &[&str],
+    user_profile: Option<&str>,
+) -> bool {
+    if raw.is_empty() {
+        return true;
+    }
+    // Reject any parent traversal segment regardless of separator style.
+    if raw.split(['\\', '/']).any(|seg| seg == "..") {
+        return true;
+    }
+    let norm = normalize_windows_path_str(raw);
+    // Reject drive roots (C:\) and all top-level directories (C:\Users, C:\Windows,
+    // C:\Program Files, C:\Temp, etc.), mirroring the Unix depth <= 1 guard.
+    if windows_normal_depth(&norm) <= 1 {
+        return true;
+    }
+
+    const FORBIDDEN_SUFFIXES: &[&str] = &[
+        r"\windows\system32",
+        r"\windows\syswow64",
+        r"\program files\common files",
+        r"\program files (x86)\common files",
+        r"\users\public",
+        r"\users\default",
+    ];
+    let tail_after_drive = if norm.len() >= 2
+        && norm.as_bytes()[0].is_ascii_alphabetic()
+        && norm.as_bytes()[1] == b':'
+    {
+        &norm[2..]
+    } else {
+        norm.as_str()
+    };
+    if FORBIDDEN_SUFFIXES.contains(&tail_after_drive) {
+        return true;
+    }
+
+    for env_val in env_dirs {
+        let env_norm = normalize_windows_path_str(env_val);
+        if is_normalized_ancestor(&norm, &env_norm, '\\') {
+            return true;
+        }
+    }
+
+    if let Some(profile) = user_profile {
+        let profile_norm = normalize_windows_path_str(profile);
+        if is_normalized_ancestor(&norm, &profile_norm, '\\') {
+            return true;
+        }
+        for sub in [
+            r"appdata",
+            r"appdata\local",
+            r"appdata\roaming",
+            r"desktop",
+            r"documents",
+            r"downloads",
+            r".ssh",
+            r".config",
+        ] {
+            let sub_norm = format!("{profile_norm}\\{sub}");
+            if norm == sub_norm {
+                return true;
+            }
+        }
+    }
+
+    // Reject the top-level Latchet install folders themselves (state lives in ...\Latchet\state).
+    for root in install_roots {
+        let latchet_norm = normalize_windows_path_str(&format!("{root}\\Latchet"));
+        if norm == latchet_norm {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Standard state directories Latchet uses on this platform.
@@ -511,26 +796,22 @@ pub fn standard_state_dirs() -> Vec<PathBuf> {
 /// True when `path` is a known system or user root directory that must never
 /// be accepted as a Latchet `--state-dir` for uninstall/purge.
 pub fn is_forbidden_state_dir(path: &Path) -> bool {
-    // Reject root paths and shallow top-level directories on all platforms.
-    let mut normal_count = 0usize;
-    for comp in path.components() {
-        match comp {
-            Component::Normal(_) => normal_count += 1,
-            Component::ParentDir => return true,
-            _ => {}
-        }
-    }
-    if normal_count == 0 {
-        return true;
-    }
-
     #[cfg(unix)]
     {
-        // Reject every top-level Unix directory (/etc, /var, /home, /Users, /tmp, ...).
+        let raw = path.to_string_lossy();
+        if raw.is_empty() || raw.split('/').any(|seg| seg == "..") {
+            return true;
+        }
+        let norm = normalize_unix_path_str(&raw);
+        let normal_count = norm
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .count();
+        // Reject root and every top-level Unix directory (/etc, /var, /home, /Users, /tmp, ...).
         if normal_count <= 1 {
             return true;
         }
-        let norm = normalize_for_compare(path);
         const FORBIDDEN_EXACT: &[&str] = &[
             "/var/lib",
             "/var/tmp",
@@ -554,13 +835,9 @@ pub fn is_forbidden_state_dir(path: &Path) -> bool {
             return true;
         }
         if let Some(home) = std::env::var_os("HOME") {
-            let home_path = PathBuf::from(home);
-            let home_norm = normalize_for_compare(&home_path);
-            if norm == home_norm {
-                return true;
-            }
-            // Reject any ancestor of HOME as well (e.g. /Users or /home).
-            if home_path.starts_with(path) {
+            let home_norm = normalize_unix_path_str(&home.to_string_lossy());
+            // Reject HOME itself and any ancestor of HOME (e.g. /Users or /home).
+            if is_normalized_ancestor(&norm, &home_norm, '/') {
                 return true;
             }
             for sub in [
@@ -578,7 +855,8 @@ pub fn is_forbidden_state_dir(path: &Path) -> bool {
                 "Library/Application Support",
                 "Library/LaunchAgents",
             ] {
-                if norm == normalize_for_compare(&home_path.join(sub)) {
+                let sub_norm = normalize_unix_path_str(&format!("{home_norm}/{sub}"));
+                if norm == sub_norm {
                     return true;
                 }
             }
@@ -587,8 +865,8 @@ pub fn is_forbidden_state_dir(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let norm = normalize_for_compare(path);
-        for var in [
+        let raw = path.to_string_lossy();
+        let env_vars = [
             "USERPROFILE",
             "LOCALAPPDATA",
             "APPDATA",
@@ -599,24 +877,22 @@ pub fn is_forbidden_state_dir(path: &Path) -> bool {
             "WINDIR",
             "TEMP",
             "TMP",
-        ] {
-            if let Some(val) = std::env::var_os(var) {
-                let p = PathBuf::from(val);
-                if norm == normalize_for_compare(&p) || p.starts_with(path) {
-                    return true;
-                }
-            }
-        }
-        // Reject the top-level Latchet install folders themselves (state lives in ...\Latchet\state).
-        for var in ["ProgramFiles", "LOCALAPPDATA"] {
-            if let Some(val) = std::env::var_os(var) {
-                let latchet_dir = PathBuf::from(val).join("Latchet");
-                if norm == normalize_for_compare(&latchet_dir) {
-                    return true;
-                }
-            }
-        }
-        false
+        ];
+        let env_vals: Vec<String> = env_vars
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect();
+        let env_refs: Vec<&str> = env_vals.iter().map(String::as_str).collect();
+        let install_vals: Vec<String> = ["ProgramFiles", "LOCALAPPDATA"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(|v| v.to_string_lossy().into_owned())
+            .collect();
+        let install_refs: Vec<&str> = install_vals.iter().map(String::as_str).collect();
+        let user_profile =
+            std::env::var_os("USERPROFILE").map(|v| v.to_string_lossy().into_owned());
+        is_forbidden_windows_state_dir(&raw, &env_refs, &install_refs, user_profile.as_deref())
     }
 }
 
@@ -673,6 +949,69 @@ fn owner_matches(meta: &std::fs::Metadata, expected_uid: Option<u32>) -> bool {
         let _ = (meta, expected_uid);
         true
     }
+}
+
+/// True when `path` exists, is not a symlink or reparse point, and matches
+/// `expected_uid` on Unix.
+pub fn path_is_owned_non_symlink(path: &Path, expected_uid: Option<u32>) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    !is_meta_symlink_or_reparse(&meta) && owner_matches(&meta, expected_uid)
+}
+
+/// Verifies that `state_dir` is a real directory (not a symlink/reparse point)
+/// owned by `expected_uid` on Unix before reading or modifying files inside it.
+pub fn verify_state_dir(state_dir: &Path, expected_uid: Option<u32>) -> VerifyStatus {
+    let meta = match std::fs::symlink_metadata(state_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return VerifyStatus::Absent,
+        Err(err) => {
+            return VerifyStatus::Skipped(format!("could not inspect state directory ({err})"));
+        }
+    };
+    if is_meta_symlink_or_reparse(&meta) {
+        return VerifyStatus::Skipped(String::from("symbolic link is not followed"));
+    }
+    if !meta.is_dir() {
+        return VerifyStatus::Skipped(String::from("not a directory"));
+    }
+    if !owner_matches(&meta, expected_uid) {
+        return VerifyStatus::Skipped(String::from("owned by another user"));
+    }
+    VerifyStatus::Ours
+}
+
+/// Verifies that `state_dir` and `state_dir/file_name` are both real (not
+/// symlinks/reparse points) and owned by `expected_uid` on Unix.
+pub fn verify_state_file(
+    state_dir: &Path,
+    file_name: &str,
+    expected_uid: Option<u32>,
+) -> VerifyStatus {
+    match verify_state_dir(state_dir, expected_uid) {
+        VerifyStatus::Absent => return VerifyStatus::Absent,
+        VerifyStatus::Skipped(reason) => return VerifyStatus::Skipped(reason),
+        VerifyStatus::Ours => {}
+    }
+    let path = state_dir.join(file_name);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return VerifyStatus::Absent,
+        Err(err) => {
+            return VerifyStatus::Skipped(format!("could not inspect file ({err})"));
+        }
+    };
+    if is_meta_symlink_or_reparse(&meta) {
+        return VerifyStatus::Skipped(String::from("symbolic link is not followed"));
+    }
+    if !meta.is_file() {
+        return VerifyStatus::Skipped(String::from("not a regular file"));
+    }
+    if !owner_matches(&meta, expected_uid) {
+        return VerifyStatus::Skipped(String::from("owned by another user"));
+    }
+    VerifyStatus::Ours
 }
 
 /// Verifies every directory component from `base` down to `target_dir` is a
@@ -882,11 +1221,72 @@ pub fn check_service(layout: &InstallLayout) -> VerifyStatus {
     };
     #[cfg(windows)]
     {
-        if layout.scheduled_task.is_some() && file_status == VerifyStatus::Absent {
-            return check_windows_scheduled_task(layout);
+        let task_status = if layout.scheduled_task.is_some() {
+            check_windows_scheduled_task(layout)
+        } else {
+            VerifyStatus::Absent
+        };
+        combine_windows_service_status(file_status, task_status)
+    }
+    #[cfg(not(windows))]
+    file_status
+}
+
+/// Combines verification statuses of `daemon.ps1` and the `\Latchet` scheduled
+/// task on Windows so a tampered `daemon.ps1` never hides a legitimate task.
+#[cfg(any(windows, test))]
+pub(crate) fn combine_windows_service_status(
+    file_status: VerifyStatus,
+    task_status: VerifyStatus,
+) -> VerifyStatus {
+    match (file_status, task_status) {
+        (VerifyStatus::Ours, _) | (_, VerifyStatus::Ours) => VerifyStatus::Ours,
+        (VerifyStatus::Skipped(reason), _) | (_, VerifyStatus::Skipped(reason)) => {
+            VerifyStatus::Skipped(reason)
+        }
+        (VerifyStatus::Absent, VerifyStatus::Absent) => VerifyStatus::Absent,
+    }
+}
+
+/// Returns service-level items that will be left untouched in confirmation
+/// previews (distinguishing `daemon.ps1` from `\Latchet` on Windows).
+pub fn service_skipped_items(layout: &InstallLayout) -> Vec<SkippedItem> {
+    let mut items = Vec::new();
+    if let Some(path) = &layout.service_file {
+        if let VerifyStatus::Skipped(reason) = verify_service_file(layout, path) {
+            items.push(SkippedItem {
+                path: path.display().to_string(),
+                reason,
+            });
         }
     }
-    file_status
+    #[cfg(windows)]
+    if let Some(task_name) = &layout.scheduled_task {
+        if let VerifyStatus::Skipped(reason) = check_windows_scheduled_task(layout) {
+            items.push(SkippedItem {
+                path: format!("Scheduled Task \\{task_name}"),
+                reason,
+            });
+        }
+    }
+    items
+}
+
+/// Human-readable target label for the service removal bullet in the
+/// confirmation plan when `check_service(layout) == VerifyStatus::Ours`.
+pub fn service_plan_target(layout: &InstallLayout) -> Option<String> {
+    if let Some(path) = &layout.service_file {
+        if verify_service_file(layout, path) == VerifyStatus::Ours {
+            return Some(path.display().to_string());
+        }
+    }
+    #[cfg(windows)]
+    if let Some(task_name) = &layout.scheduled_task {
+        if check_windows_scheduled_task(layout) == VerifyStatus::Ours {
+            return Some(format!("Scheduled Task \\{task_name}"));
+        }
+    }
+    None
 }
 
 fn verify_service_file(layout: &InstallLayout, path: &Path) -> VerifyStatus {
@@ -965,27 +1365,43 @@ pub fn service_content_matches(scope: InstallScope, content: &str) -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_task_probe_script(task_name: &str) -> String {
+    let task_lit = crate::sys::nrpt::quote(task_name);
+    format!(
+        "$t = Get-ScheduledTask -TaskName {task_lit} -TaskPath '\\' -ErrorAction SilentlyContinue; \
+         if (-not $t) {{ exit 3 }}; \
+         $acts = @($t.Actions | ForEach-Object {{ ($_.Execute + ' ' + $_.Arguments) }}) -join \"`n\"; \
+         if ($acts -match 'Latchet(\\\\|/)(daemon\\.ps1|latchet\\.exe)') {{ exit 0 }} else {{ exit 2 }}"
+    )
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn classify_windows_task_probe(success: bool, exit_code: Option<i32>) -> VerifyStatus {
+    if success {
+        VerifyStatus::Ours
+    } else if exit_code == Some(3) {
+        VerifyStatus::Absent
+    } else if exit_code == Some(2) {
+        VerifyStatus::Skipped(String::from("scheduled task does not point to Latchet"))
+    } else {
+        VerifyStatus::Skipped(String::from("could not verify scheduled task"))
+    }
+}
+
 /// Checks if a Windows scheduled task `\Latchet` exists and points to Latchet.
 #[cfg(windows)]
 fn check_windows_scheduled_task(layout: &InstallLayout) -> VerifyStatus {
     let Some(task_name) = &layout.scheduled_task else {
         return VerifyStatus::Absent;
     };
-    let script = format!(
-        "$t = Get-ScheduledTask -TaskName '{}' -TaskPath '\\' -ErrorAction SilentlyContinue; \
-         if (-not $t) {{ exit 3 }}; \
-         $acts = @($t.Actions | ForEach-Object {{ ($_.Execute + ' ' + $_.Arguments) }}) -join \"`n\"; \
-         if ($acts -match 'Latchet(\\\\|/)(daemon\\.ps1|latchet\\.exe)') {{ exit 0 }} else {{ exit 2 }}",
-        task_name
-    );
+    let script = build_windows_task_probe_script(task_name);
     match crate::sys::tool::run_command_timeout(
         &crate::sys::tun::powershell(),
         &["-NoProfile", "-NonInteractive", "-Command", &script],
         PROBE_TIMEOUT,
     ) {
-        Ok(res) if res.success => VerifyStatus::Ours,
-        Ok(res) if res.status_text.contains("3") => VerifyStatus::Absent,
-        Ok(_) => VerifyStatus::Skipped(String::from("scheduled task does not point to Latchet")),
+        Ok(res) => classify_windows_task_probe(res.success, res.exit_code),
         Err(_) => VerifyStatus::Absent,
     }
 }
@@ -998,41 +1414,50 @@ pub fn remove_service(
     skipped: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
 ) -> bool {
-    let status = check_service(layout);
-    match status {
-        VerifyStatus::Absent => {
-            // Still remove any orphaned drop-ins or companion files owned by Latchet.
-            let extra = remove_extra_service_artifacts(layout, removed, skipped, warnings);
-            return extra;
-        }
-        VerifyStatus::Skipped(reason) => {
-            if let Some(path) = &layout.service_file {
-                skipped.push(SkippedItem {
-                    path: path.display().to_string(),
-                    reason,
-                });
-            }
-            return false;
-        }
-        VerifyStatus::Ours => {}
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        remove_linux_systemd_service(layout, removed, skipped, warnings)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        remove_macos_launchd_service(layout, removed, skipped, warnings)
-    }
     #[cfg(windows)]
     {
         remove_windows_service(layout, removed, skipped, warnings)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(windows))]
     {
-        let _ = (layout, removed, skipped, warnings);
-        false
+        let status = check_service(layout);
+        match status {
+            VerifyStatus::Absent => {
+                #[cfg(target_os = "linux")]
+                {
+                    return remove_systemd_dropins(layout, removed, skipped, warnings);
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (removed, skipped, warnings);
+                    return false;
+                }
+            }
+            VerifyStatus::Skipped(reason) => {
+                if let Some(path) = &layout.service_file {
+                    skipped.push(SkippedItem {
+                        path: path.display().to_string(),
+                        reason,
+                    });
+                }
+                return false;
+            }
+            VerifyStatus::Ours => {}
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            remove_linux_systemd_service(layout, removed, skipped, warnings)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            remove_macos_launchd_service(layout, removed, skipped, warnings)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (layout, removed, skipped, warnings);
+            false
+        }
     }
 }
 
@@ -1079,7 +1504,7 @@ fn remove_linux_systemd_service(
         }
     }
 
-    if remove_extra_service_artifacts(layout, removed, skipped, warnings) {
+    if remove_systemd_dropins(layout, removed, skipped, warnings) {
         changed = true;
     }
 
@@ -1144,10 +1569,11 @@ fn remove_verified_wants_symlink(
         return false;
     };
     let points_to_ours = target == Path::new("../latchet.service")
-        || layout
-            .service_file
-            .as_ref()
-            .is_some_and(|unit| target == *unit || same_file(&target, unit));
+        || (target.is_absolute()
+            && layout
+                .service_file
+                .as_ref()
+                .is_some_and(|unit| target == *unit || same_file(&target, unit)));
     if !points_to_ours {
         skipped.push(SkippedItem {
             path: wants_link.display().to_string(),
@@ -1209,6 +1635,15 @@ fn remove_macos_launchd_service(
     changed
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_task_remove_script(task_name: &str) -> String {
+    let task_lit = crate::sys::nrpt::quote(task_name);
+    format!(
+        "Stop-ScheduledTask -TaskName {task_lit} -TaskPath '\\' -ErrorAction SilentlyContinue; \
+         Unregister-ScheduledTask -TaskName {task_lit} -TaskPath '\\' -Confirm:$false -ErrorAction Stop"
+    )
+}
+
 #[cfg(windows)]
 fn remove_windows_service(
     layout: &InstallLayout,
@@ -1216,36 +1651,41 @@ fn remove_windows_service(
     skipped: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
 ) -> bool {
-    #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_mut))]
-    let mut changed = false;
+    let mut service_removed = false;
+
     if let Some(task_name) = &layout.scheduled_task {
-        if check_windows_scheduled_task(layout) == VerifyStatus::Ours {
-            let script = format!(
-                "Stop-ScheduledTask -TaskName '{}' -TaskPath '\\' -ErrorAction SilentlyContinue; \
-                 Unregister-ScheduledTask -TaskName '{}' -TaskPath '\\' -Confirm:$false -ErrorAction Stop",
-                task_name, task_name
-            );
-            match crate::sys::tool::run_command_timeout(
-                &crate::sys::tun::powershell(),
-                &["-NoProfile", "-NonInteractive", "-Command", &script],
-                CMD_TIMEOUT,
-            ) {
-                Ok(res) if res.success => {
-                    removed.push(format!("Scheduled Task \\{task_name}"));
-                    changed = true;
-                }
-                Ok(res) => {
-                    let stderr = String::from_utf8_lossy(&res.stderr).trim().to_owned();
-                    warnings.push(format!(
-                        "Could not remove scheduled task \\{task_name}: {stderr}."
-                    ));
-                }
-                Err(err) => {
-                    warnings.push(format!(
-                        "Could not remove scheduled task \\{task_name}: {err}."
-                    ));
+        match check_windows_scheduled_task(layout) {
+            VerifyStatus::Ours => {
+                let script = build_windows_task_remove_script(task_name);
+                match crate::sys::tool::run_command_timeout(
+                    &crate::sys::tun::powershell(),
+                    &["-NoProfile", "-NonInteractive", "-Command", &script],
+                    CMD_TIMEOUT,
+                ) {
+                    Ok(res) if res.success => {
+                        removed.push(format!("Scheduled Task \\{task_name}"));
+                        service_removed = true;
+                    }
+                    Ok(res) => {
+                        let stderr = String::from_utf8_lossy(&res.stderr).trim().to_owned();
+                        warnings.push(format!(
+                            "Could not remove scheduled task \\{task_name}: {stderr}."
+                        ));
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "Could not remove scheduled task \\{task_name}: {err}."
+                        ));
+                    }
                 }
             }
+            VerifyStatus::Skipped(reason) => {
+                skipped.push(SkippedItem {
+                    path: format!("Scheduled Task \\{task_name}"),
+                    reason,
+                });
+            }
+            VerifyStatus::Absent => {}
         }
     }
 
@@ -1254,7 +1694,7 @@ fn remove_windows_service(
             VerifyStatus::Ours => match std::fs::remove_file(launcher) {
                 Ok(()) => {
                     removed.push(launcher.display().to_string());
-                    changed = true;
+                    service_removed = true;
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => {
@@ -1269,24 +1709,24 @@ fn remove_windows_service(
         }
     }
 
-    if remove_extra_service_artifacts(layout, removed, skipped, warnings) {
-        changed = true;
-    }
-    changed
+    // Companion files (wintun.dll, join.env, first-start, daemon.log*) are
+    // cleaned independently and never flip `service_removed` on their own
+    // (for example, Windows --user installs have no background service, only
+    // daemon.log files).
+    remove_windows_companion_files(layout, removed, skipped, warnings);
+    service_removed
 }
 
-/// Removes systemd drop-ins (Linux) or Windows companion installer files
-/// (`wintun.dll`, `join.env`, `first-start`, `daemon.log*`).
-fn remove_extra_service_artifacts(
+/// Removes systemd drop-ins written by the Latchet installer on Linux.
+#[cfg(target_os = "linux")]
+fn remove_systemd_dropins(
     layout: &InstallLayout,
     removed: &mut Vec<String>,
     skipped: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
 ) -> bool {
-    #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_mut))]
     let mut changed = false;
 
-    #[cfg(target_os = "linux")]
     if let Some(dropin_dir) = &layout.service_dropin_dir {
         if let Ok(meta) = std::fs::symlink_metadata(dropin_dir) {
             if is_meta_symlink_or_reparse(&meta) || !meta.is_dir() {
@@ -1361,68 +1801,117 @@ fn remove_extra_service_artifacts(
         }
     }
 
-    #[cfg(windows)]
-    if !layout.companion_files.is_empty() {
-        let dir_ok = match (&layout.base_root, &layout.install_dir) {
-            (Some(base), Some(dir)) => verify_dir_chain(base, dir, None, false).is_ok(),
-            _ => false,
+    changed
+}
+
+/// Removes Windows companion installer/log files (`wintun.dll`, `join.env`,
+/// `first-start`, `daemon.log*`).
+#[cfg(windows)]
+fn remove_windows_companion_files(
+    layout: &InstallLayout,
+    removed: &mut Vec<String>,
+    skipped: &mut Vec<SkippedItem>,
+    warnings: &mut Vec<String>,
+) {
+    if layout.companion_files.is_empty() {
+        return;
+    }
+    let dir_ok = match (&layout.base_root, &layout.install_dir) {
+        (Some(base), Some(dir)) => verify_dir_chain(base, dir, None, false).is_ok(),
+        _ => false,
+    };
+    if !dir_ok {
+        return;
+    }
+    for file in &layout.companion_files {
+        let Ok(meta) = std::fs::symlink_metadata(file) else {
+            continue;
         };
-        if dir_ok {
-            for file in &layout.companion_files {
-                let Ok(meta) = std::fs::symlink_metadata(file) else {
-                    continue;
-                };
-                if is_meta_symlink_or_reparse(&meta) || !meta.is_file() {
-                    skipped.push(SkippedItem {
-                        path: file.display().to_string(),
-                        reason: String::from("symbolic link or reparse point is not followed"),
-                    });
-                    continue;
-                }
-                if file.file_name().and_then(|n| n.to_str()) == Some("wintun.dll") {
-                    let is_pe = File::open(file)
-                        .ok()
-                        .and_then(|mut f| {
-                            let mut hdr = [0u8; 64];
-                            let n = f.read(&mut hdr).ok()?;
-                            Some(is_pe_header(&hdr[..n], &mut f))
-                        })
-                        .unwrap_or(false);
-                    if !is_pe {
-                        skipped.push(SkippedItem {
-                            path: file.display().to_string(),
-                            reason: String::from("not a valid Wintun DLL"),
-                        });
-                        continue;
-                    }
-                }
-                match std::fs::remove_file(file) {
-                    Ok(()) => {
-                        removed.push(file.display().to_string());
-                        changed = true;
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        warnings.push(format!("Could not remove {}: {err}.", file.display()));
-                    }
-                }
+        if is_meta_symlink_or_reparse(&meta) || !meta.is_file() {
+            skipped.push(SkippedItem {
+                path: file.display().to_string(),
+                reason: String::from("symbolic link or reparse point is not followed"),
+            });
+            continue;
+        }
+        if file.file_name().and_then(|n| n.to_str()) == Some("wintun.dll") {
+            let is_pe = File::open(file)
+                .ok()
+                .and_then(|mut f| {
+                    let mut hdr = [0u8; 64];
+                    let n = f.read(&mut hdr).ok()?;
+                    Some(is_pe_header(&hdr[..n], &mut f))
+                })
+                .unwrap_or(false);
+            if !is_pe {
+                skipped.push(SkippedItem {
+                    path: file.display().to_string(),
+                    reason: String::from("not a valid Wintun DLL"),
+                });
+                continue;
+            }
+        }
+        match std::fs::remove_file(file) {
+            Ok(()) => {
+                removed.push(file.display().to_string());
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                warnings.push(format!("Could not remove {}: {err}.", file.display()));
             }
         }
     }
+}
 
-    #[cfg(not(any(target_os = "linux", windows)))]
-    let _ = (layout, removed, skipped, warnings);
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsResidualStop {
+    Stopped,
+    NoneRunning,
+    Failed,
+}
 
-    changed
+#[cfg(any(windows, test))]
+pub(crate) fn classify_windows_residual_stop(
+    success: bool,
+    exit_code: Option<i32>,
+) -> WindowsResidualStop {
+    if success {
+        WindowsResidualStop::Stopped
+    } else if exit_code == Some(3) {
+        WindowsResidualStop::NoneRunning
+    } else {
+        WindowsResidualStop::Failed
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_residual_stop_script(state_dir: &Path, my_pid: u32) -> String {
+    let dir_lit =
+        crate::sys::nrpt::quote(state_dir.to_string_lossy().trim_end_matches(['\\', '/']));
+    format!(
+        "$dir = [regex]::Escape({dir_lit}); \
+         $pat = '--state-dir(\\s+|=)\"?' + $dir + '[\\\\/]?\"?(\\s|$)'; \
+         $procs = @(Get-CimInstance -ClassName Win32_Process -Filter \"Name = 'latchet.exe'\" -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.ProcessId -ne {my_pid} -and $_.CommandLine -and $_.CommandLine -match $pat -and $_.CommandLine -match '\\sup(\\s|$)' }}); \
+         if ($procs.Count -eq 0) {{ exit 3 }}; \
+         foreach ($p in $procs) {{ Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }}; \
+         $procs | ForEach-Object {{ Wait-Process -Id $_.ProcessId -Timeout 15 -ErrorAction SilentlyContinue }}; \
+         exit 0"
+    )
 }
 
 /// Stops any residual `latchet up` daemon processes holding `state_dir` that
 /// did not exit through the daemon socket or service manager.
-pub fn stop_residual_daemons(state_dir: &Path, warnings: &mut Vec<String>) -> bool {
+pub fn stop_residual_daemons(
+    state_dir: &Path,
+    expected_uid: Option<u32>,
+    warnings: &mut Vec<String>,
+) -> bool {
     #[cfg(unix)]
     {
         let my_pid = std::process::id();
-        let pids = find_unix_daemon_pids(state_dir, my_pid);
+        let pids = find_unix_daemon_pids(state_dir, expected_uid, my_pid);
         if pids.is_empty() {
             return false;
         }
@@ -1432,7 +1921,7 @@ pub fn stop_residual_daemons(state_dir: &Path, warnings: &mut Vec<String>) -> bo
                 crate::sys::tool::run_command_timeout("kill", &["-TERM", &pid_str], PROBE_TIMEOUT);
         }
         for _ in 0..30 {
-            if find_unix_daemon_pids(state_dir, my_pid).is_empty() {
+            if find_unix_daemon_pids(state_dir, expected_uid, my_pid).is_empty() {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -1445,35 +1934,25 @@ pub fn stop_residual_daemons(state_dir: &Path, warnings: &mut Vec<String>) -> bo
     }
     #[cfg(windows)]
     {
+        let _ = expected_uid;
         let my_pid = std::process::id();
-        let escaped = state_dir
-            .to_string_lossy()
-            .trim_end_matches(['\\', '/'])
-            .replace('\'', "''");
-        let script = format!(
-            "$dir = [regex]::Escape('{escaped}'); \
-             $pat = '--state-dir(\\s+|=)\"?' + $dir + '[\\\\/]?\"?(\\s|$)'; \
-             $procs = @(Get-CimInstance -ClassName Win32_Process -Filter \"Name = 'latchet.exe'\" -ErrorAction SilentlyContinue | \
-                 Where-Object {{ $_.ProcessId -ne {my_pid} -and $_.CommandLine -and $_.CommandLine -match $pat -and $_.CommandLine -match '\\sup(\\s|$)' }}); \
-             if ($procs.Count -eq 0) {{ exit 3 }}; \
-             foreach ($p in $procs) {{ Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }}; \
-             $procs | ForEach-Object {{ Wait-Process -Id $_.ProcessId -Timeout 15 -ErrorAction SilentlyContinue }}; \
-             exit 0"
-        );
+        let script = build_windows_residual_stop_script(state_dir, my_pid);
         match crate::sys::tool::run_command_timeout(
             &crate::sys::tun::powershell(),
             &["-NoProfile", "-NonInteractive", "-Command", &script],
             CMD_TIMEOUT,
         ) {
-            Ok(res) if res.success => true,
-            Ok(res) if res.status_text.contains("3") => false,
-            Ok(_) => {
-                warnings.push(format!(
-                    "Could not verify that background Latchet processes for {} stopped.",
-                    state_dir.display()
-                ));
-                false
-            }
+            Ok(res) => match classify_windows_residual_stop(res.success, res.exit_code) {
+                WindowsResidualStop::Stopped => true,
+                WindowsResidualStop::NoneRunning => false,
+                WindowsResidualStop::Failed => {
+                    warnings.push(format!(
+                        "Could not verify that background Latchet processes for {} stopped.",
+                        state_dir.display()
+                    ));
+                    false
+                }
+            },
             Err(err) => {
                 warnings.push(format!(
                     "Could not check for background Latchet processes: {err}."
@@ -1485,9 +1964,9 @@ pub fn stop_residual_daemons(state_dir: &Path, warnings: &mut Vec<String>) -> bo
 }
 
 #[cfg(unix)]
-fn find_unix_daemon_pids(state_dir: &Path, self_pid: u32) -> Vec<u32> {
+fn find_unix_daemon_pids(state_dir: &Path, expected_uid: Option<u32>, self_pid: u32) -> Vec<u32> {
     let Ok(out) =
-        crate::sys::tool::run_command_timeout("ps", &["-axo", "pid=,args="], PROBE_TIMEOUT)
+        crate::sys::tool::run_command_timeout("ps", &["-axo", "pid=,uid=,args="], PROBE_TIMEOUT)
     else {
         return Vec::new();
     };
@@ -1495,23 +1974,40 @@ fn find_unix_daemon_pids(state_dir: &Path, self_pid: u32) -> Vec<u32> {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    parse_daemon_pids(&text, &state_dir.to_string_lossy(), self_pid)
+    parse_daemon_pids(&text, &state_dir.to_string_lossy(), expected_uid, self_pid)
 }
 
-/// Parses `ps -axo pid=,args=` output for `latchet ... up ... --state-dir <dir>`
-/// matching `scripts/get.sh`'s `daemon_pids`.
+/// Parses `ps -axo pid=,uid=,args=` output for `latchet ... up ... --state-dir <dir>`
+/// matching `scripts/get.sh`'s `daemon_pids`, restricted to `expected_uid` when given.
 #[cfg(any(unix, test))]
-pub(crate) fn parse_daemon_pids(ps_output: &str, state_dir: &str, self_pid: u32) -> Vec<u32> {
+pub(crate) fn parse_daemon_pids(
+    ps_output: &str,
+    state_dir: &str,
+    expected_uid: Option<u32>,
+    self_pid: u32,
+) -> Vec<u32> {
     let target_dir = state_dir.trim_end_matches('/');
     let mut pids = Vec::new();
     for line in ps_output.lines() {
         let trimmed = line.trim_start();
-        let Some((pid_str, args)) = trimmed.split_once(char::is_whitespace) else {
+        let Some((pid_str, rest_after_pid)) = trimmed.split_once(char::is_whitespace) else {
             continue;
         };
         let Ok(pid) = pid_str.parse::<u32>() else {
             continue;
         };
+        let rest_after_pid = rest_after_pid.trim_start();
+        let Some((uid_str, args)) = rest_after_pid.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(uid) = uid_str.parse::<u32>() else {
+            continue;
+        };
+        if let Some(want_uid) = expected_uid {
+            if uid != want_uid {
+                continue;
+            }
+        }
         if pid == self_pid {
             continue;
         }
@@ -1622,17 +2118,16 @@ pub fn remove_binary(
     }
 }
 
-#[cfg(windows)]
-fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
-    let pid = std::process::id();
-    let bin_lit = ps_single_quoted(&binary.to_string_lossy());
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_self_delete_script(
+    binary: &Path,
+    empty_parent: Option<&Path>,
+    pid: u32,
+) -> String {
+    let bin_lit = crate::sys::nrpt::quote(&binary.to_string_lossy());
     let dir_cleanup = match empty_parent {
         Some(dir) => {
-            let dir_lit = ps_single_quoted(&dir.to_string_lossy());
+            let dir_lit = crate::sys::nrpt::quote(&dir.to_string_lossy());
             format!(
                 "$d = Get-Item -LiteralPath {dir_lit} -Force -ErrorAction SilentlyContinue; \
                  if ($d -and -not ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -and \
@@ -1643,7 +2138,7 @@ fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> i
         }
         None => String::new(),
     };
-    let script = format!(
+    format!(
         "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; \
          Start-Sleep -Milliseconds 200; \
          $item = Get-Item -LiteralPath {bin_lit} -Force -ErrorAction SilentlyContinue; \
@@ -1651,7 +2146,17 @@ fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> i
              Remove-Item -LiteralPath {bin_lit} -Force -ErrorAction SilentlyContinue \
          }}; \
          {dir_cleanup}"
-    );
+    )
+}
+
+#[cfg(windows)]
+fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let pid = std::process::id();
+    let script = build_windows_self_delete_script(binary, empty_parent, pid);
     crate::sys::tool::command(&crate::sys::tun::powershell())
         .args([
             "-NoProfile",
@@ -1667,11 +2172,6 @@ fn schedule_windows_self_delete(binary: &Path, empty_parent: Option<&Path>) -> i
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()?;
     Ok(())
-}
-
-#[cfg(windows)]
-fn ps_single_quoted(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 /// Safely purges known Latchet files inside `state_dir` and removes
@@ -1906,7 +2406,27 @@ pub fn try_remove_empty_install_dir(layout: &InstallLayout, removed: &mut Vec<St
 /// Removes TUN leftovers (hosts block, resolv.conf backup, bypass routing
 /// rules, per-domain resolver files / Windows NRPT rules) for `state_dir`.
 /// Returns true if any TUN remnant was removed.
-pub fn cleanup_tun_leftovers(state_dir: &Path, warnings: &mut Vec<String>) -> bool {
+///
+/// Refuses to follow symlinks/reparse points or read state files owned by
+/// another user on Unix.
+pub fn cleanup_tun_leftovers(
+    state_dir: &Path,
+    expected_uid: Option<u32>,
+    skipped: &mut Vec<SkippedItem>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    if let VerifyStatus::Skipped(reason) = verify_state_dir(state_dir, expected_uid) {
+        skipped.push(SkippedItem {
+            path: state_dir.display().to_string(),
+            reason: reason.clone(),
+        });
+        warnings.push(format!(
+            "Skipped TUN cleanup for {}: {reason}.",
+            state_dir.display()
+        ));
+        return false;
+    }
+
     let location = latchet_core::state::StateLocation::directory(state_dir.to_path_buf());
     let tag = crate::tun::instance_tag(&location);
     let mut cleaned = false;
@@ -1955,40 +2475,86 @@ pub fn cleanup_tun_leftovers(state_dir: &Path, warnings: &mut Vec<String>) -> bo
     }
 
     let rules_file = state_dir.join(crate::tun::RULE_RECORD_FILE);
-    let had_rules = rules_file.exists();
-    if had_rules {
-        crate::tun::remove_recorded_rules(state_dir, &crate::tun::SystemRunner);
-        if !rules_file.exists() {
-            cleaned = true;
+    match verify_state_file(state_dir, crate::tun::RULE_RECORD_FILE, expected_uid) {
+        VerifyStatus::Ours => {
+            crate::tun::remove_recorded_rules(state_dir, &crate::tun::SystemRunner);
+            if !path_exists_no_follow(&rules_file) {
+                cleaned = true;
+            }
         }
+        VerifyStatus::Skipped(reason) => {
+            skipped.push(SkippedItem {
+                path: rules_file.display().to_string(),
+                reason: reason.clone(),
+            });
+            warnings.push(format!(
+                "Skipped TUN bypass rules in {}: {reason}.",
+                rules_file.display()
+            ));
+        }
+        VerifyStatus::Absent => {}
     }
 
     // Remove macOS /etc/resolver files or Windows NRPT rules left by this instance.
     let mut removed_resolver = false;
-    match crate::sys::resolver::remove_stale_own_at_start(&tag, state_dir) {
-        Ok(true) => {
-            cleaned = true;
-            removed_resolver = true;
-        }
-        Ok(false) => {
-            // On Windows, also check directly when the node config enabled TUN
-            // in case the resolver-settings marker was already deleted.
-            #[cfg(windows)]
-            if state_dir_had_tun(state_dir) {
-                match crate::sys::resolver::remove_stale_own(&tag) {
-                    Ok(true) => {
-                        cleaned = true;
-                        removed_resolver = true;
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        warnings.push(format!("Could not remove Windows NRPT DNS rules: {err}."))
-                    }
+    let mark_file = state_dir.join("resolver-settings");
+    let mark_status = verify_state_file(state_dir, "resolver-settings", expected_uid);
+    if let VerifyStatus::Skipped(ref reason) = mark_status {
+        skipped.push(SkippedItem {
+            path: mark_file.display().to_string(),
+            reason: reason.clone(),
+        });
+        warnings.push(format!(
+            "Skipped TUN resolver marker {}: {reason}.",
+            mark_file.display()
+        ));
+    }
+
+    #[cfg(not(windows))]
+    {
+        match crate::sys::resolver::remove_stale_own(&tag) {
+            Ok(true) => {
+                cleaned = true;
+                removed_resolver = true;
+                if mark_status == VerifyStatus::Ours {
+                    let _ = std::fs::remove_file(&mark_file);
                 }
             }
+            Ok(false) => {
+                if mark_status == VerifyStatus::Ours {
+                    let _ = std::fs::remove_file(&mark_file);
+                }
+            }
+            Err(err) => {
+                warnings.push(format!("Could not remove TUN resolver settings: {err}."));
+            }
         }
-        Err(err) => {
-            warnings.push(format!("Could not remove TUN resolver settings: {err}."));
+    }
+    #[cfg(windows)]
+    {
+        let should_clean_nrpt = match mark_status {
+            VerifyStatus::Ours => true,
+            VerifyStatus::Absent => state_dir_had_tun(state_dir, expected_uid, skipped, warnings),
+            VerifyStatus::Skipped(_) => false,
+        };
+        if should_clean_nrpt {
+            match crate::sys::resolver::remove_stale_own(&tag) {
+                Ok(true) => {
+                    cleaned = true;
+                    removed_resolver = true;
+                    if mark_status == VerifyStatus::Ours {
+                        let _ = std::fs::remove_file(&mark_file);
+                    }
+                }
+                Ok(false) => {
+                    if mark_status == VerifyStatus::Ours {
+                        let _ = std::fs::remove_file(&mark_file);
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!("Could not remove Windows NRPT DNS rules: {err}."));
+                }
+            }
         }
     }
 
@@ -1998,9 +2564,30 @@ pub fn cleanup_tun_leftovers(state_dir: &Path, warnings: &mut Vec<String>) -> bo
     cleaned
 }
 
-#[cfg(windows)]
-fn state_dir_had_tun(state_dir: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(state_dir.join(naming::NODE_CONFIG_FILE)) else {
+#[cfg(any(windows, test))]
+pub(crate) fn state_dir_had_tun(
+    state_dir: &Path,
+    expected_uid: Option<u32>,
+    skipped: &mut Vec<SkippedItem>,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let config_path = state_dir.join(naming::NODE_CONFIG_FILE);
+    match verify_state_file(state_dir, naming::NODE_CONFIG_FILE, expected_uid) {
+        VerifyStatus::Ours => {}
+        VerifyStatus::Absent => return false,
+        VerifyStatus::Skipped(reason) => {
+            skipped.push(SkippedItem {
+                path: config_path.display().to_string(),
+                reason: reason.clone(),
+            });
+            warnings.push(format!(
+                "Skipped inspecting {}: {reason}.",
+                config_path.display()
+            ));
+            return false;
+        }
+    }
+    let Ok(text) = std::fs::read_to_string(&config_path) else {
         return false;
     };
     serde_json::from_str::<serde_json::Value>(&text)
@@ -2028,16 +2615,21 @@ mod tests {
     #[test]
     fn daemon_pid_parser_matches_exact_state_dir_and_skips_self() {
         let ps = "\
-  100 /usr/local/bin/latchet up --state-dir /var/lib/latchet --json
-  101 /usr/local/bin/latchet up --state-dir=/var/lib/latchet --json
-  102 /usr/local/bin/latchet up --state-dir /var/lib/latchet2 --json
-  103 /usr/local/bin/latchet status --state-dir /var/lib/latchet
-  104 latchet --state-dir /var/lib/latchet up
-  105 /usr/local/bin/other up --state-dir /var/lib/latchet
+  100     0 /usr/local/bin/latchet up --state-dir /var/lib/latchet --json
+  101     0 /usr/local/bin/latchet up --state-dir=/var/lib/latchet --json
+  102     0 /usr/local/bin/latchet up --state-dir /var/lib/latchet2 --json
+  103     0 /usr/local/bin/latchet status --state-dir /var/lib/latchet
+  104     0 latchet --state-dir /var/lib/latchet up
+  105     0 /usr/local/bin/other up --state-dir /var/lib/latchet
+  106  1000 /usr/local/bin/latchet up --state-dir /var/lib/latchet --json
 ";
         assert_eq!(
-            parse_daemon_pids(ps, "/var/lib/latchet", 101),
+            parse_daemon_pids(ps, "/var/lib/latchet", Some(0), 101),
             vec![100, 104]
+        );
+        assert_eq!(
+            parse_daemon_pids(ps, "/var/lib/latchet", Some(1000), 101),
+            vec![106]
         );
     }
 
@@ -2061,20 +2653,314 @@ mod tests {
         #[cfg(unix)]
         {
             assert!(is_forbidden_state_dir(Path::new("/")));
+            assert!(is_forbidden_state_dir(Path::new("/.")));
             assert!(is_forbidden_state_dir(Path::new("/etc")));
+            assert!(is_forbidden_state_dir(Path::new("/etc/.")));
             assert!(is_forbidden_state_dir(Path::new("/var")));
             assert!(is_forbidden_state_dir(Path::new("/var/lib")));
+            assert!(is_forbidden_state_dir(Path::new("/var/lib/.")));
+            assert!(is_forbidden_state_dir(Path::new("/var//lib")));
+            assert!(is_forbidden_state_dir(Path::new("/var/./lib//.")));
             assert!(is_forbidden_state_dir(Path::new("/tmp")));
             assert!(is_forbidden_state_dir(Path::new("/var/lib/latchet/..")));
             if let Some(home) = std::env::var_os("HOME") {
                 let home = PathBuf::from(home);
                 assert!(is_forbidden_state_dir(&home));
+                assert!(is_forbidden_state_dir(&home.join(".")));
                 assert!(is_forbidden_state_dir(&home.join(".config")));
                 assert!(is_forbidden_state_dir(&home.join(".local/bin")));
                 assert!(!is_forbidden_state_dir(&home.join(".latchet")));
             }
             assert!(!is_forbidden_state_dir(Path::new("/var/lib/latchet")));
         }
+    }
+
+    #[test]
+    fn path_normalization_collapses_dots_and_separators_on_unix_and_windows() {
+        assert_eq!(normalize_unix_path_str("/var/lib/."), "/var/lib");
+        assert_eq!(normalize_unix_path_str("/var//lib/"), "/var/lib");
+        assert_eq!(normalize_unix_path_str("/."), "/");
+        assert_eq!(normalize_unix_path_str("/var/./lib//."), "/var/lib");
+
+        assert_eq!(normalize_windows_path_str(r"C:\Users\."), r"c:\users");
+        assert_eq!(
+            normalize_windows_path_str(&r"c:\users\\".replace('\\', "/")),
+            r"c:\users"
+        );
+        assert_eq!(
+            normalize_windows_path_str(r"\\?\C:\Users\Alice\."),
+            r"c:\users\alice"
+        );
+        assert_eq!(normalize_windows_path_str(r"C:\"), r"c:\");
+        assert_eq!(
+            normalize_windows_path_str(r"C:\Users\Alice\AppData\Local\Latchet\state\."),
+            r"c:\users\alice\appdata\local\latchet\state"
+        );
+    }
+
+    #[test]
+    fn forbidden_windows_state_dirs_block_case_separator_and_top_level_bypasses() {
+        let env_dirs = [
+            r"C:\Users\Alice",
+            r"C:\Users\Alice\AppData\Local",
+            r"C:\Users\Alice\AppData\Roaming",
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+            r"C:\Windows",
+            r"C:\Users\Alice\AppData\Local\Temp",
+        ];
+        let install_roots = [r"C:\Program Files", r"C:\Users\Alice\AppData\Local"];
+        let profile = Some(r"C:\Users\Alice");
+
+        let bad_slashes_users = r"c:\users\\.".replace('\\', "/");
+        let bad_slashes_alice = r"c:\users\alice\.".replace('\\', "/");
+        for bad in [
+            r"C:\",
+            r"c:\users",
+            "C:/Users",
+            r"C:\Users\.",
+            bad_slashes_users.as_str(),
+            r"C:\Windows",
+            r"c:/windows/system32",
+            r"C:\Program Files",
+            r"C:\Program Files\Latchet",
+            r"c:/program files/latchet/.",
+            r"C:\Users\Alice",
+            bad_slashes_alice.as_str(),
+            r"C:\Users\Alice\AppData",
+            r"C:\Users\Alice\AppData\Local",
+            r"C:\Users\Alice\AppData\Local\Latchet",
+            r"C:\Users\Alice\AppData\Local\Temp",
+            r"C:\Temp",
+            r"C:\Users\Alice\Desktop",
+            r"C:\Users\Alice\..\Bob\.latchet",
+        ] {
+            assert!(
+                is_forbidden_windows_state_dir(bad, &env_dirs, &install_roots, profile),
+                "expected Windows state dir to be forbidden: {bad}"
+            );
+        }
+
+        for good in [
+            r"C:\Users\Alice\AppData\Local\Latchet\state",
+            r"C:\Program Files\Latchet\state",
+            r"C:\Users\Alice\.latchet",
+            r"C:\Users\Alice\AppData\Local\Temp\latchet-test\state",
+        ] {
+            assert!(
+                !is_forbidden_windows_state_dir(good, &env_dirs, &install_roots, profile),
+                "expected Windows state dir to be allowed: {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_powershell_scripts_escape_curly_quotes_and_control_chars() {
+        let malicious_dir = PathBuf::from(
+            "C:\\Users\\x\u{2019}); Write-Host pwned; #\n\r'a\u{2018}b\u{201A}c\u{201B}",
+        );
+        let stop_script = build_windows_residual_stop_script(&malicious_dir, 42);
+        // Every single quote and curly quote must be doubled inside the literal.
+        assert!(stop_script.contains("''"));
+        assert!(stop_script.contains("\u{2018}\u{2018}"));
+        assert!(stop_script.contains("\u{2019}\u{2019}"));
+        assert!(stop_script.contains("\u{201A}\u{201A}"));
+        assert!(stop_script.contains("\u{201B}\u{201B}"));
+        assert!(!stop_script.contains('\n'));
+        assert!(!stop_script.contains('\r'));
+        assert!(stop_script.starts_with("$dir = [regex]::Escape('C:\\Users\\x\u{2019}\u{2019}); Write-Host pwned; #''a\u{2018}\u{2018}b\u{201A}\u{201A}c\u{201B}\u{201B}'); "));
+
+        let bin = PathBuf::from("C:\\Users\\Alice\u{2019}\\Latchet\\latchet.exe");
+        let dir = PathBuf::from("C:\\Users\\Alice\u{2019}\\Latchet");
+        let self_del = build_windows_self_delete_script(&bin, Some(&dir), 99);
+        assert!(self_del.contains("'C:\\Users\\Alice\u{2019}\u{2019}\\Latchet\\latchet.exe'"));
+        assert!(self_del.contains("'C:\\Users\\Alice\u{2019}\u{2019}\\Latchet'"));
+
+        let task_probe = build_windows_task_probe_script("Latchet\u{2019}Evil");
+        assert!(task_probe.contains("'Latchet\u{2019}\u{2019}Evil'"));
+        let task_remove = build_windows_task_remove_script("Latchet\u{2019}Evil");
+        assert!(task_remove.contains("'Latchet\u{2019}\u{2019}Evil'"));
+    }
+
+    #[test]
+    fn windows_service_status_combines_file_and_task_independently() {
+        assert_eq!(
+            combine_windows_service_status(
+                VerifyStatus::Skipped(String::from("tampered")),
+                VerifyStatus::Ours,
+            ),
+            VerifyStatus::Ours
+        );
+        assert_eq!(
+            combine_windows_service_status(
+                VerifyStatus::Ours,
+                VerifyStatus::Skipped(String::from("foreign task")),
+            ),
+            VerifyStatus::Ours
+        );
+        assert_eq!(
+            combine_windows_service_status(VerifyStatus::Absent, VerifyStatus::Ours),
+            VerifyStatus::Ours
+        );
+        assert_eq!(
+            combine_windows_service_status(
+                VerifyStatus::Skipped(String::from("tampered")),
+                VerifyStatus::Absent,
+            ),
+            VerifyStatus::Skipped(String::from("tampered"))
+        );
+        assert_eq!(
+            combine_windows_service_status(
+                VerifyStatus::Absent,
+                VerifyStatus::Skipped(String::from("foreign task")),
+            ),
+            VerifyStatus::Skipped(String::from("foreign task"))
+        );
+        assert_eq!(
+            combine_windows_service_status(VerifyStatus::Absent, VerifyStatus::Absent),
+            VerifyStatus::Absent
+        );
+    }
+
+    #[test]
+    fn windows_exit_code_classification_requires_exact_code_3() {
+        assert_eq!(
+            classify_windows_task_probe(true, Some(0)),
+            VerifyStatus::Ours
+        );
+        assert_eq!(
+            classify_windows_task_probe(false, Some(3)),
+            VerifyStatus::Absent
+        );
+        assert!(matches!(
+            classify_windows_task_probe(false, Some(2)),
+            VerifyStatus::Skipped(_)
+        ));
+        // Exit codes containing digit '3' (13, 30, 0xc000013a) must NOT be treated as Absent (3).
+        for code in [Some(1), Some(13), Some(30), Some(-1073741510), None] {
+            assert!(
+                matches!(
+                    classify_windows_task_probe(false, code),
+                    VerifyStatus::Skipped(_)
+                ),
+                "task probe exit code {code:?} must not be classified as Absent"
+            );
+        }
+
+        assert_eq!(
+            classify_windows_residual_stop(true, Some(0)),
+            WindowsResidualStop::Stopped
+        );
+        assert_eq!(
+            classify_windows_residual_stop(false, Some(3)),
+            WindowsResidualStop::NoneRunning
+        );
+        for code in [Some(1), Some(13), Some(30), Some(-1073741510), None] {
+            assert_eq!(
+                classify_windows_residual_stop(false, code),
+                WindowsResidualStop::Failed,
+                "residual stop exit code {code:?} must not be classified as NoneRunning"
+            );
+        }
+    }
+
+    #[test]
+    fn foreign_home_detection_rejects_root_with_non_root_home() {
+        assert!(is_foreign_home_for_uid(Some(1000), None, 0));
+        assert!(is_foreign_home_for_uid(Some(1000), Some("1000"), 0));
+        assert!(is_foreign_home_for_uid(None, Some("1000"), 0));
+        assert!(!is_foreign_home_for_uid(Some(0), Some("1000"), 0));
+        assert!(!is_foreign_home_for_uid(Some(0), None, 0));
+        assert!(!is_foreign_home_for_uid(Some(1000), Some("1000"), 1000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_state_file_and_tun_cleanup_skip_symlinks_and_foreign_owners() {
+        let root = temp_dir("tun-safety");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let uid = current_uid();
+        let other_uid = uid.map(|u| u.wrapping_add(1));
+
+        // Symlinked bypass-rules, resolver-settings, and node-config.json must be skipped.
+        let target_rules = root.join("precious-rules");
+        let target_mark = root.join("precious-mark");
+        let target_cfg = root.join("precious-cfg");
+        std::fs::write(&target_rules, "10.0.0.1/32\n").expect("write rules");
+        std::fs::write(&target_mark, "mark\n").expect("write mark");
+        std::fs::write(&target_cfg, r#"{"tun":true}"#).expect("write cfg");
+
+        let rules_link = state_dir.join(crate::tun::RULE_RECORD_FILE);
+        let mark_link = state_dir.join("resolver-settings");
+        let cfg_link = state_dir.join(naming::NODE_CONFIG_FILE);
+        std::os::unix::fs::symlink(&target_rules, &rules_link).expect("symlink rules");
+        std::os::unix::fs::symlink(&target_mark, &mark_link).expect("symlink mark");
+        std::os::unix::fs::symlink(&target_cfg, &cfg_link).expect("symlink cfg");
+
+        assert!(matches!(
+            verify_state_file(&state_dir, crate::tun::RULE_RECORD_FILE, uid),
+            VerifyStatus::Skipped(_)
+        ));
+        assert!(matches!(
+            verify_state_file(&state_dir, "resolver-settings", uid),
+            VerifyStatus::Skipped(_)
+        ));
+
+        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+        assert!(!state_dir_had_tun(
+            &state_dir,
+            uid,
+            &mut skipped,
+            &mut warnings
+        ));
+        assert!(skipped
+            .iter()
+            .any(|s| s.path.ends_with(naming::NODE_CONFIG_FILE)));
+
+        let mut tun_skipped = Vec::new();
+        let mut tun_warnings = Vec::new();
+        let _ = cleanup_tun_leftovers(&state_dir, uid, &mut tun_skipped, &mut tun_warnings);
+        assert!(target_rules.exists(), "rules symlink target must stay");
+        assert!(
+            target_mark.exists(),
+            "resolver-settings symlink target must stay"
+        );
+        assert!(
+            rules_link.symlink_metadata().is_ok(),
+            "rules symlink must stay"
+        );
+        assert!(
+            mark_link.symlink_metadata().is_ok(),
+            "mark symlink must stay"
+        );
+        assert!(tun_skipped
+            .iter()
+            .any(|s| s.path.ends_with(crate::tun::RULE_RECORD_FILE)));
+        assert!(tun_skipped
+            .iter()
+            .any(|s| s.path.ends_with("resolver-settings")));
+
+        // Foreign-owned state directory must be refused completely before reading any files.
+        assert!(matches!(
+            verify_state_dir(&state_dir, other_uid),
+            VerifyStatus::Skipped(_)
+        ));
+        let mut foreign_skipped = Vec::new();
+        let mut foreign_warnings = Vec::new();
+        assert!(!cleanup_tun_leftovers(
+            &state_dir,
+            other_uid,
+            &mut foreign_skipped,
+            &mut foreign_warnings
+        ));
+        assert!(foreign_skipped
+            .iter()
+            .any(|s| s.path == state_dir.display().to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

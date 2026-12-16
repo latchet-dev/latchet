@@ -46,7 +46,7 @@ cleanup() {
         elif [ -e /usr/bin/gsettings ] && grep -q 'uninstall-standin' /usr/bin/gsettings 2>/dev/null; then
             rm -f /usr/bin/gsettings
         fi
-        rm -rf '$GSETTINGS_DIR' '$PRECIOUS_FILE' /tmp/uninstall-join.token \
+        rm -rf '$GSETTINGS_DIR' '$PRECIOUS_FILE' /tmp/uninstall-root-victim /tmp/uninstall-join.token \
             '$USER_HOME/.local' '$USER_HOME/.config' '$USER_HOME/.latchet' '$USER_HOME/uninstall.log' '$USER_HOME/symlink-state' '$USER_HOME/real-dir'
     " >/dev/null 2>&1 || true
     for service in systemd node_a node_wan; do
@@ -276,6 +276,21 @@ else
     fail_step "user.proxy-applied" "expected auto PAC, got mode=$proxy_mode_before pac=$proxy_pac_before"
 fi
 
+# Root running against another user's preserved HOME (sudo misuse) must refuse
+# without touching the user's running daemon or files.
+sudo_auto_err="$(a env HOME="$USER_HOME" "$USER_HOME/.local/bin/latchet" uninstall --yes --json 2>/dev/null || true)"
+sudo_user_err="$(a env HOME="$USER_HOME" "$LATCHET" uninstall --user --yes --json 2>/dev/null || true)"
+user_still_up="$(a_user env HOME="$USER_HOME" "$USER_HOME/.local/bin/latchet" --json --state-dir "$USER_HOME/.latchet" status 2>/dev/null || true)"
+if [ "$(printf '%s' "$sudo_auto_err" | json_field code)" = "permission_denied" ] &&
+    printf '%s' "$sudo_auto_err" | grep -qi "sudo" &&
+    [ "$(printf '%s' "$sudo_user_err" | json_field code)" = "permission_denied" ] &&
+    printf '%s' "$user_still_up" | grep -q '"state": *"registered"' &&
+    a_user test -f "$USER_HOME/.local/bin/latchet"; then
+    pass_step "safety.root-refuses-user-home"
+else
+    fail_step "safety.root-refuses-user-home" "auto=$sudo_auto_err user=$sudo_user_err status=$user_still_up"
+fi
+
 # Run user uninstall without --purge (auto-detects user scope from binary path).
 user_uninst="$(a_user env HOME="$USER_HOME" UNINSTALL_GSETTINGS_STORE="$GSETTINGS_STORE" \
     "$USER_HOME/.local/bin/latchet" uninstall --yes --json 2>/dev/null || true)"
@@ -364,14 +379,36 @@ else
     fail_step "safety.foreign-binary-preserved" "foreign binary was touched: $foreign_bin_out"
 fi
 
-# Dangerous --state-dir values (/etc and symlink) must fail with invalid_argument.
+# Dangerous --state-dir values (/etc, /var/lib/., and symlink) must fail with invalid_argument.
 etc_err="$(a_user env HOME="$USER_HOME" "$LATCHET" uninstall --user --purge --yes --json --state-dir /etc 2>/dev/null || true)"
+dot_err="$(a_user env HOME="$USER_HOME" "$LATCHET" uninstall --user --purge --yes --json --state-dir /var/lib/. 2>/dev/null || true)"
 link_err="$(a_user env HOME="$USER_HOME" "$LATCHET" uninstall --user --purge --yes --json --state-dir "$USER_HOME/symlink-state" 2>/dev/null || true)"
 if [ "$(printf '%s' "$etc_err" | json_field code)" = "invalid_argument" ] &&
+    [ "$(printf '%s' "$dot_err" | json_field code)" = "invalid_argument" ] &&
     [ "$(printf '%s' "$link_err" | json_field code)" = "invalid_argument" ]; then
     pass_step "safety.bad-state-dir-rejected"
 else
-    fail_step "safety.bad-state-dir-rejected" "etc=$etc_err link=$link_err"
+    fail_step "safety.bad-state-dir-rejected" "etc=$etc_err dot=$dot_err link=$link_err"
+fi
+
+# Root running --system with a user-owned --state-dir containing a crafted KDE
+# system-proxy.json must skip it without touching any target file.
+a sh -c "
+printf 'root-secret\n' > /tmp/uninstall-root-victim
+chmod 0600 /tmp/uninstall-root-victim
+cat > '$USER_HOME/.latchet/system-proxy.json' <<'EOF'
+{\"version\":1,\"pac_url\":\"http://127.0.0.1:41580/latchet/proxy.pac\",\"saved\":{\"kind\":\"kde\",\"path\":\"/tmp/uninstall-root-victim\",\"existed\":false,\"proxy_type\":null,\"proxy_config_script\":null}}
+EOF
+chown '$USER_NAME:$USER_NAME' '$USER_HOME/.latchet/system-proxy.json'
+"
+root_foreign_out="$(a env HOME=/root "$LATCHET" uninstall --system --state-dir "$USER_HOME/.latchet" --purge --yes --json 2>/dev/null || true)"
+if [ "$(printf '%s' "$root_foreign_out" | json_field system_proxy)" = "not_needed" ] &&
+    [ "$(printf '%s' "$root_foreign_out" | json_field state_dir_removed)" = "false" ] &&
+    [ "$(a cat /tmp/uninstall-root-victim 2>/dev/null || true)" = "root-secret" ] &&
+    a test -d "$USER_HOME/.latchet"; then
+    pass_step "safety.root-skips-foreign-state-dir"
+else
+    fail_step "safety.root-skips-foreign-state-dir" "out=$root_foreign_out"
 fi
 
 lab_result "$SCENARIO" "$ok" "$detail"
