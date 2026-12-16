@@ -1146,3 +1146,92 @@ async fn duplicate_key_two_active_clients_surface_notice_without_revoking() {
     node1.shutdown().await;
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_key_ephemeral_replacement_reclaims_name_and_evicts_old_session() {
+    let harness = Harness::start("ephemeral-replace").await;
+
+    let k_op_a = harness.admin(
+        "key.create",
+        json!({ "reusable": true, "ephemeral": true, "tags": ["k8s-svc"] }),
+    );
+    let t_op_a = JoinToken::parse(k_op_a["token"].as_str().expect("token")).expect("join token");
+    let k_op_b = harness.admin(
+        "key.create",
+        json!({ "reusable": true, "ephemeral": true, "tags": ["k8s-svc"] }),
+    );
+    let t_op_b = JoinToken::parse(k_op_b["token"].as_str().expect("token")).expect("join token");
+
+    let old_id = node_identity();
+    let old_key_hex = latchet_proto::identity::NodeId::from_slice(&old_id.node_key())
+        .expect("old key")
+        .to_string();
+    let mut c_old = ControlConfig::from_token(&t_op_a, old_id);
+    c_old.requested_name = Some(NodeName::parse("hello-web-default").expect("name"));
+    c_old.hostname = "k8s-svc:lab/default/hello-web".to_owned();
+    let (mut old_node, old_joined) = Node::start(c_old).await;
+    assert_eq!(old_joined.name.as_str(), "hello-web-default");
+    let _ = old_node.netmap().await;
+
+    // A different operator key MUST NOT replace hello-web-default.
+    let mut c_other_key = ControlConfig::from_token(&t_op_b, node_identity());
+    c_other_key.requested_name = Some(NodeName::parse("hello-web-default").expect("name"));
+    c_other_key.hostname = "k8s-svc:lab/default/hello-web".to_owned();
+    let (other_key_node, other_key_joined) = Node::start(c_other_key).await;
+    assert_eq!(other_key_joined.name.as_str(), "hello-web-default-2");
+    other_key_node.shutdown().await;
+
+    // Same operator key with a different Service hostname MUST NOT replace hello-web-default.
+    let mut c_other_svc = ControlConfig::from_token(&t_op_a, node_identity());
+    c_other_svc.requested_name = Some(NodeName::parse("hello-web-default").expect("name"));
+    c_other_svc.hostname = "k8s-svc:lab/staging/hello-web".to_owned();
+    let (other_svc_node, other_svc_joined) = Node::start(c_other_svc).await;
+    assert_eq!(other_svc_joined.name.as_str(), "hello-web-default-3");
+    other_svc_node.shutdown().await;
+
+    // Same operator key + same Service hostname replaces old_node cleanly,
+    // keeps hello-web-default, and evicts the old session with Replaced.
+    let new_id = node_identity();
+    let new_key_hex = latchet_proto::identity::NodeId::from_slice(&new_id.node_key())
+        .expect("new key")
+        .to_string();
+    let mut c_new = ControlConfig::from_token(&t_op_a, new_id);
+    c_new.requested_name = Some(NodeName::parse("hello-web-default").expect("name"));
+    c_new.hostname = "k8s-svc:lab/default/hello-web".to_owned();
+    let (new_node, new_joined) = Node::start(c_new).await;
+    assert_eq!(new_joined.name.as_str(), "hello-web-default");
+
+    let end = tokio::time::timeout(Duration::from_secs(5), old_node.task)
+        .await
+        .expect("old ephemeral node ends promptly")
+        .expect("task join");
+    match end {
+        ControlEnd::MembershipEnded(err) => {
+            assert_eq!(err.code, latchet_proto::errors::ErrorCode::NodeRemoved);
+            assert!(
+                err.message.to_ascii_lowercase().contains("replaced"),
+                "expected replacement message, got: {err:?}"
+            );
+        }
+        other => panic!("expected MembershipEnded(NodeRemoved), got {other:?}"),
+    }
+
+    let listed = harness.admin("node.list", json!({}));
+    let nodes = listed["nodes"].as_array().expect("nodes array");
+    assert!(
+        !nodes
+            .iter()
+            .any(|node| node["key"].as_str() == Some(old_key_hex.as_str())),
+        "old replaced ephemeral node must not remain in node.list"
+    );
+    let web_nodes: Vec<_> = nodes
+        .iter()
+        .filter(|node| node["name"].as_str() == Some("hello-web-default"))
+        .collect();
+    assert_eq!(web_nodes.len(), 1);
+    assert_eq!(web_nodes[0]["key"].as_str(), Some(new_key_hex.as_str()));
+    assert_eq!(web_nodes[0]["online"].as_bool(), Some(true));
+
+    new_node.shutdown().await;
+    harness.stop().await;
+}

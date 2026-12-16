@@ -19,6 +19,10 @@
 #                             pod (app=backend) reach private node_a backend via Service
 #                             DNS while non-matching pod (app=intruder) is blocked by
 #                             NetworkPolicy
+#   force-kill-recovery       force-killing a proxy pod (--grace-period=0 --force,
+#                             skipping logout) recreates it with the exact same node
+#                             name (no -2), leaves zero offline ephemeral ghost, and
+#                             keeps node:<name> policy rules working
 #   clean-deletion            removing annotation and deleting LoadBalancer + egress
 #                             Services removes all proxy resources, Endpoints, and
 #                             NetworkPolicies and leaves zero operator nodes on the server
@@ -86,7 +90,7 @@ cleanup() {
     lab_compose exec -T node_a sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1; pkill -9 -f 'k8s_op_backend.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     if [ -n "$work" ]; then rm -r -- "$work"; fi
     if [ "$result" -eq 0 ]; then
-        lab_result "$scenario" true 'Helm operator install, default-deny, annotation expose, LoadBalancer status writeback, egress + NetworkPolicy enforcement, and zero-residual deletion all passed'
+        lab_result "$scenario" true 'Helm operator install, default-deny, annotation expose, LoadBalancer status writeback, egress + NetworkPolicy enforcement, force-kill proxy recovery, and zero-residual deletion all passed'
     else
         lab_result "$scenario" false "failed at $step"
     fi
@@ -528,6 +532,114 @@ if run_cluster_http_probe probe-intruder intruder http://private-db.default.svc.
     echo 'NetworkPolicy failed to block unauthorized pod from reaching egress proxy' >&2
     exit 1
 fi
+
+# 1) True SIGKILL (zero logout) on the hello-web proxy container via containerd,
+#    verifying in-place replacement of the still-registered ephemeral node.
+# 2) Force-delete the pod (--grace-period=0 --force) so Deployment recreates a
+#    brand-new Pod, verifying name preservation (no -2), zero offline ghost, and
+#    continued node:hello-web-default policy enforcement across both paths.
+step='force-kill-proxy-recovery'
+web_proxy_selector='app.kubernetes.io/name=latchet-proxy,latchet.dev/service-namespace=default,latchet.dev/service-name=hello-web'
+old_web_pod=$(kc -n latchet-system get pod -l "$web_proxy_selector" -o jsonpath='{.items[0].metadata.name}')
+old_web_uid=$(kc -n latchet-system get pod "$old_web_pod" -o jsonpath='{.metadata.uid}')
+old_web_cid=$(kc -n latchet-system get pod "$old_web_pod" -o jsonpath='{.status.containerStatuses[0].containerID}')
+old_web_cid=${old_web_cid#containerd://}
+[ -n "$old_web_pod" ] && [ -n "$old_web_uid" ] && [ -n "$old_web_cid" ]
+
+# Step A: Literal SIGKILL (cannot be caught, guarantees no graceful logout).
+docker exec "$k3s" ctr -n k8s.io tasks kill --signal 9 "$old_web_cid" >/dev/null
+
+server_has_replaced_web() {
+    local prev_key="$1"
+    server_nodes_json | python3 -c '
+import json, sys
+prev_key = sys.argv[1]
+nodes = json.load(sys.stdin).get("nodes", [])
+for n in nodes:
+    if n.get("name") == "hello-web-default" and n.get("online") and n.get("key") != prev_key:
+        sys.exit(0)
+sys.exit(1)
+' "$prev_key"
+}
+wait_for 120 'hello-web-default replaced after SIGKILL' server_has_replaced_web "$web_key"
+read -r sigkill_web_key sigkill_web_eph sigkill_web_tags < <(server_node_info hello-web-default)
+[ -n "$sigkill_web_key" ] && [ "$sigkill_web_key" != "$web_key" ]
+[ "$sigkill_web_eph" = "true" ]
+[ "$sigkill_web_tags" = "k8s-svc" ]
+
+assert_web_nodes_clean() {
+    local gone_key="$1" live_key="$2"
+    server_nodes_json | python3 -c '
+import json, sys
+gone_key, live_key = sys.argv[1], sys.argv[2]
+nodes = json.load(sys.stdin).get("nodes", [])
+names = sorted(n["name"] for n in nodes)
+assert names == ["hello-lb", "hello-web-default", "k8s-a", "private-db-default"], names
+assert all(n["key"] != gone_key for n in nodes), "old ephemeral node still present"
+web = [n for n in nodes if n["name"] == "hello-web-default"]
+assert len(web) == 1 and web[0]["key"] == live_key and web[0]["online"] is True, web
+' "$gone_key" "$live_key"
+}
+
+peer_has_replaced_web() {
+    local want_key="$1"
+    lab_compose exec -T node_a "$binary" peers --json --state-dir /tmp/k8s-op-a | python3 -c '
+import json, sys
+want_key = sys.argv[1]
+for p in json.load(sys.stdin).get("peers", []):
+    if p.get("name") == "hello-web-default" and p.get("online") and p.get("key") == want_key:
+        ports = {s["proto"] + ":" + str(s["port"]) for s in p.get("services", [])}
+        if "tcp:80" in ports:
+            sys.exit(0)
+sys.exit(1)
+' "$want_key"
+}
+
+assert_web_nodes_clean "$web_key" "$sigkill_web_key"
+wait_for 60 'node_a sees SIGKILL-replaced hello-web-default' peer_has_replaced_web "$sigkill_web_key"
+lab_compose exec -T node_a "$binary" forward add 18082 hello-web-default:80 --state-dir /tmp/k8s-op-a >/dev/null
+body_after_sigkill=
+for _ in $(seq 1 25); do
+    if body_after_sigkill=$(lab_compose exec -T node_a curl -fsS --max-time 5 http://127.0.0.1:18082/ 2>/dev/null) && grep -q 'Welcome to nginx' <<<"$body_after_sigkill"; then
+        break
+    fi
+    body_after_sigkill=
+    sleep 2
+done
+[ -n "$body_after_sigkill" ]
+
+# Step B: Force-delete the Pod (--grace-period=0 --force) and verify Deployment
+# recreation preserves hello-web-default, leaves zero ghost, and keeps traffic flowing.
+kc -n latchet-system delete pod "$old_web_pod" --grace-period=0 --force >/dev/null
+
+replacement_web_pod_ready() {
+    local pod uid ready
+    pod=$(kc -n latchet-system get pod -l "$web_proxy_selector" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) || return 1
+    [ -n "$pod" ] && [ "$pod" != "$old_web_pod" ] || return 1
+    uid=$(kc -n latchet-system get pod "$pod" -o jsonpath='{.metadata.uid}' 2>/dev/null) || return 1
+    [ -n "$uid" ] && [ "$uid" != "$old_web_uid" ] || return 1
+    ready=$(kc -n latchet-system get pod "$pod" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null) || return 1
+    [ "$ready" = True ]
+}
+wait_for 180 'recreated hello-web proxy pod to become Ready' replacement_web_pod_ready
+wait_for 60 'hello-web-default re-registered with fresh key after force-delete' server_has_replaced_web "$sigkill_web_key"
+read -r new_web_key new_web_eph new_web_tags < <(server_node_info hello-web-default)
+[ -n "$new_web_key" ] && [ "$new_web_key" != "$sigkill_web_key" ]
+[ "$new_web_eph" = "true" ]
+[ "$new_web_tags" = "k8s-svc" ]
+
+assert_web_nodes_clean "$sigkill_web_key" "$new_web_key"
+wait_for 60 'node_a sees force-deleted replacement hello-web-default via node: policy' peer_has_replaced_web "$new_web_key"
+lab_compose exec -T node_a "$binary" forward add 18083 hello-web-default:80 --state-dir /tmp/k8s-op-a >/dev/null
+body_after_kill=
+for _ in $(seq 1 25); do
+    if body_after_kill=$(lab_compose exec -T node_a curl -fsS --max-time 5 http://127.0.0.1:18083/ 2>/dev/null) && grep -q 'Welcome to nginx' <<<"$body_after_kill"; then
+        break
+    fi
+    body_after_kill=
+    sleep 2
+done
+[ -n "$body_after_kill" ]
 
 # Clean deletion: remove annotation from hello-web and delete hello-lb & private-db.
 step='clean-deletion'

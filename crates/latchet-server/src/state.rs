@@ -311,6 +311,22 @@ pub enum TombstoneReason {
     Expired,
 }
 
+/// Ownership metadata for a recently expired or logged-out ephemeral node.
+///
+/// Allows the same non-delegating ephemeral workload (same join key, explicit
+/// node name, and reported hostname) to reclaim its policy-referenced name
+/// after a graceful logout or offline reap without letting any other key,
+/// service, or admin-removed node claim a reserved policy name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralOwner {
+    /// Node name previously held by the ephemeral node.
+    pub name: NodeName,
+    /// Join key that admitted the ephemeral node.
+    pub join_key_id: u64,
+    /// Reported hostname (for example `k8s-svc:<cluster>/<ns>/<svc>`).
+    pub hostname: String,
+}
+
 /// A node identity the server still remembers after removing it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombstone {
@@ -320,6 +336,10 @@ pub struct Tombstone {
     pub reason: TombstoneReason,
     /// UNIX seconds of the removal.
     pub at: u64,
+    /// Present only for ephemeral non-delegating nodes that logged out or
+    /// expired, never for permanent or admin-removed nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_owner: Option<EphemeralOwner>,
 }
 
 impl Tombstone {
@@ -2469,46 +2489,112 @@ impl Server {
             .ok_or_else(|| ErrorObject::from_code(ErrorCode::JoinSecretInvalid))?;
         state.join_keys[key_index].check(now)?;
         let join_key = state.join_keys[key_index].clone();
-        // Optional single-use same-name replacement (unlocked networks only):
+        // Optional same-name replacement (unlocked networks only):
         // validate before the MAX_NODES check so replacing an existing node at
         // capacity succeeds without requiring an extra slot.
-        let replace_target = if state.lock.is_none() {
-            join_key.replace_name.as_ref().and_then(|target| {
+        //
+        // Two bounded cases:
+        // 1. Single-use `replace_name` key (reinstall / re-login of an untagged
+        //    non-policy-referenced node).
+        // 2. Same-key, same-service-identity ephemeral replacement: when an
+        //    ephemeral workload (such as a Kubernetes operator proxy pod) is
+        //    force-killed without graceful logout and restarted with a fresh
+        //    in-memory keypair, it replaces its own prior ephemeral record in
+        //    place so it keeps its exact name and `node:<name>` policy rules
+        //    without leaving an offline ghost. Security boundary: unlocked
+        //    networks only, both key and target node are non-delegating and
+        //    ephemeral, target was admitted by the exact same join key, and
+        //    both explicit `name` and non-empty `hostname` match.
+        let (replace_target, replace_policy_name) = if state.lock.is_none() {
+            if let Some(target) = join_key.replace_name.as_ref() {
                 let matches_request = match params.name.as_ref() {
                     Some(requested) => requested == target,
                     None => truncate_label(&sanitize_name(&params.hostname)) == target.as_str(),
                 };
-                if !matches_request {
-                    return None;
-                }
-                if policy_node_names(&state.policy_document).contains(target.as_str())
+                let found = if !matches_request
+                    || policy_node_names(&state.policy_document).contains(target.as_str())
                     || service_labels(&state.names, &state.network.suffix)
                         .iter()
                         .any(|label| label == target.as_str())
                 {
-                    return None;
-                }
-                state
-                    .nodes
-                    .iter()
-                    .find(|node| {
-                        if node.id == node_id || node.name != *target {
-                            return false;
+                    None
+                } else {
+                    state
+                        .nodes
+                        .iter()
+                        .find(|node| {
+                            if node.id == node_id || node.name != *target {
+                                return false;
+                            }
+                            let active = node.expires_at.is_none_or(|expires| now < expires);
+                            if !active {
+                                return true;
+                            }
+                            let has_live_children = state.nodes.iter().any(|child| {
+                                child.parent == Some(node.id)
+                                    && child.expires_at.is_none_or(|expires| now < expires)
+                            });
+                            node.tags.is_empty() && node.delegation.is_none() && !has_live_children
+                        })
+                        .map(|node| node.id)
+                };
+                (found, false)
+            } else if join_key.ephemeral
+                && join_key.parent.is_none()
+                && join_key.delegable.is_none()
+                && !params.hostname.is_empty()
+            {
+                let (found, reclaim_policy) = match params.name.as_ref() {
+                    Some(requested)
+                        if !service_labels(&state.names, &state.network.suffix)
+                            .iter()
+                            .any(|label| label == requested.as_str()) =>
+                    {
+                        let existing_same_name = state
+                            .nodes
+                            .iter()
+                            .find(|node| node.id != node_id && node.name == *requested);
+                        if let Some(node) = existing_same_name {
+                            let has_live_children = state.nodes.iter().any(|child| {
+                                child.parent == Some(node.id)
+                                    && child.expires_at.is_none_or(|expires| now < expires)
+                            });
+                            let can_replace = node.ephemeral
+                                && node.join_key_id == Some(join_key.id)
+                                && node.hostname == params.hostname
+                                && node.delegation.is_none()
+                                && !has_live_children;
+                            if can_replace {
+                                (Some(node.id), true)
+                            } else {
+                                (None, false)
+                            }
+                        } else {
+                            // No live/offline node currently holds `requested`.
+                            // If this exact ephemeral workload (same join key,
+                            // name, and hostname) just logged out or expired
+                            // (not admin-removed), allow it to reclaim its own
+                            // policy-referenced name.
+                            let recently_owned = state.tombstones.iter().any(|t| {
+                                t.reason == TombstoneReason::Expired
+                                    && now.saturating_sub(t.at) < TOMBSTONE_RETENTION_SECS
+                                    && t.ephemeral_owner.as_ref().is_some_and(|owner| {
+                                        owner.name == *requested
+                                            && owner.join_key_id == join_key.id
+                                            && owner.hostname == params.hostname
+                                    })
+                            });
+                            (None, recently_owned)
                         }
-                        let active = node.expires_at.is_none_or(|expires| now < expires);
-                        if !active {
-                            return true;
-                        }
-                        let has_live_children = state.nodes.iter().any(|child| {
-                            child.parent == Some(node.id)
-                                && child.expires_at.is_none_or(|expires| now < expires)
-                        });
-                        node.tags.is_empty() && node.delegation.is_none() && !has_live_children
-                    })
-                    .map(|node| node.id)
-            })
+                    }
+                    _ => (None, false),
+                };
+                (found, reclaim_policy)
+            } else {
+                (None, false)
+            }
         } else {
-            None
+            (None, false)
         };
         let effective_count = state
             .nodes
@@ -2625,8 +2711,16 @@ impl Server {
                 // A name the effective policy still references belonged to a node
                 // that was removed or expired. Handing it to a newcomer would give
                 // the newcomer that node's access, so it stays reserved until a new
-                // policy stops naming it.
-                used_names.extend(policy_node_names(&state.policy_document));
+                // policy stops naming it — except when an ephemeral workload
+                // replaces its own currently-present record under the same join key
+                // and service hostname.
+                let mut policy_names = policy_node_names(&state.policy_document);
+                if replace_policy_name {
+                    if let Some(requested) = params.name.as_ref() {
+                        policy_names.remove(requested.as_str());
+                    }
+                }
+                used_names.extend(policy_names);
                 // A service name under the network suffix owns its first label,
                 // so a node asking for the same name is numbered instead.
                 used_names.extend(service_labels(&state.names, &state.network.suffix));
@@ -2696,6 +2790,10 @@ impl Server {
         if let Some(old_id) = replace_target {
             remove_node_and_children(state, old_id, TombstoneReason::Replaced, now);
         }
+        // Consume or invalidate any prior ephemeral reclaim claim for this
+        // name so a previous ephemeral owner cannot later hijack a name taken
+        // over by another node.
+        clear_ephemeral_owner_for_name(&mut state.tombstones, &node.name);
         state.nodes.push(node);
         state.tombstones.retain(|entry| entry.id != node_id);
         if let (Some(lock), Some((_, proof))) = (state.lock.as_mut(), lock_data) {
@@ -5489,6 +5587,18 @@ fn node_delegation(state: &ServerState, index: usize) -> Option<DelegableScope> 
         .and_then(|record| record.delegable.clone())
 }
 
+fn clear_ephemeral_owner_for_name(tombstones: &mut [Tombstone], name: &NodeName) {
+    for tombstone in tombstones {
+        if tombstone
+            .ephemeral_owner
+            .as_ref()
+            .is_some_and(|owner| owner.name == *name)
+        {
+            tombstone.ephemeral_owner = None;
+        }
+    }
+}
+
 /// Removes a node and every node it minted a key for.
 ///
 /// Delegation is one level deep, so this is normally the node plus its direct
@@ -5512,10 +5622,30 @@ fn remove_node_and_children(
             continue;
         };
         let node = state.nodes.remove(index);
+        // Clear any prior ephemeral reclaim claim for this name regardless of
+        // removal reason so at most the most recently removed node's own state
+        // governs future reclaims (admin removal, replacement, or permanent
+        // node expiry always leaves zero reclaim claim).
+        clear_ephemeral_owner_for_name(&mut state.tombstones, &node.name);
+        let ephemeral_owner = if reason == TombstoneReason::Expired
+            && node.ephemeral
+            && node.parent.is_none()
+            && node.delegation.is_none()
+            && !node.hostname.is_empty()
+        {
+            node.join_key_id.map(|join_key_id| EphemeralOwner {
+                name: node.name.clone(),
+                join_key_id,
+                hostname: node.hostname.clone(),
+            })
+        } else {
+            None
+        };
         state.tombstones.push(Tombstone {
             id: node.id,
             reason,
             at: now,
+            ephemeral_owner,
         });
         for child in &state.nodes {
             if child.parent == Some(parent) {
@@ -10309,5 +10439,316 @@ mod tests {
             "offline unpaused ephemeral node must be reaped"
         );
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn same_key_ephemeral_replacement_preserves_name_and_policy_within_security_bounds() {
+        let (directory, report) = initialized("ephemeral-replace");
+        let permanent_secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let addr: SocketAddr = "127.0.0.1:1000".parse().expect("address");
+
+        // Operator A reusable ephemeral key.
+        let (_, op_a_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("k8s-svc")],
+                ephemeral: true,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("op A key");
+        // Operator B reusable ephemeral key (different key, same tags).
+        let (_, op_b_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("k8s-svc")],
+                ephemeral: true,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("op B key");
+
+        // External caller peer + permanent node.
+        let caller = server
+            .register(
+                key(1),
+                registration(
+                    Some("caller"),
+                    Some(permanent_secret.as_str()),
+                    "caller-host",
+                ),
+                addr,
+            )
+            .expect("caller");
+        assert_eq!(caller.name.as_str(), "caller");
+        let perm = server
+            .register(
+                key(2),
+                registration(
+                    Some("perm-db"),
+                    Some(permanent_secret.as_str()),
+                    "k8s-svc:c/default/perm-db",
+                ),
+                addr,
+            )
+            .expect("perm");
+        assert_eq!(perm.name.as_str(), "perm-db");
+
+        // Operator A creates ephemeral proxy for Service default/web.
+        let svc_host = "k8s-svc:lab/default/web";
+        let first = server
+            .register(
+                key(10),
+                registration(Some("web-default"), Some(op_a_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("first proxy");
+        assert_eq!(first.name.as_str(), "web-default");
+
+        // Apply policy explicitly targeting `node:web-default`.
+        apply_test_policy(
+            &server,
+            r#"{"rules":[{"src":["node:caller"],"dst":["node:web-default"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}"#,
+        );
+
+        // Simulate abrupt pod death (offline without logout).
+        server.offline(key(10));
+
+        // Security boundary 1: a different ephemeral key (Operator B) MUST NOT
+        // replace Operator A's node even with identical name and hostname.
+        let hijacker = server
+            .register(
+                key(11),
+                registration(Some("web-default"), Some(op_b_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("different key falls back");
+        assert_eq!(hijacker.name.as_str(), "web-default-2");
+
+        // Security boundary 2: same Operator A key with a DIFFERENT Service
+        // hostname MUST NOT replace default/web.
+        let other_svc = server
+            .register(
+                key(12),
+                registration(
+                    Some("web-default"),
+                    Some(op_a_secret.as_str()),
+                    "k8s-svc:lab/other/web",
+                ),
+                addr,
+            )
+            .expect("different service falls back");
+        assert_eq!(other_svc.name.as_str(), "web-default-3");
+
+        // Security boundary 3: ephemeral key MUST NOT replace a permanent node.
+        let perm_try = server
+            .register(
+                key(13),
+                registration(
+                    Some("perm-db"),
+                    Some(op_a_secret.as_str()),
+                    "k8s-svc:c/default/perm-db",
+                ),
+                addr,
+            )
+            .expect("permanent node protected");
+        assert_eq!(perm_try.name.as_str(), "perm-db-2");
+
+        // Happy path: recreated proxy pod for default/web uses Operator A key +
+        // same explicit name + same Service hostname -> replaces key(10) in place,
+        // keeps `web-default`, leaves zero offline ghost, and keeps policy rule live.
+        let replacement = server
+            .register(
+                key(14),
+                registration(Some("web-default"), Some(op_a_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("replacement");
+        assert_eq!(replacement.name.as_str(), "web-default");
+
+        let snap = server.snapshot();
+        assert!(
+            !snap
+                .nodes
+                .iter()
+                .any(|n| n.id == NodeId::from_bytes(key(10))),
+            "old force-killed ephemeral node must be removed"
+        );
+        let new_node = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == NodeId::from_bytes(key(14)))
+            .expect("new node present");
+        assert_eq!(new_node.name.as_str(), "web-default");
+        assert!(new_node.online);
+        assert!(new_node.ephemeral);
+
+        // Policy `node:caller -> node:web-default tcp:80` must immediately apply to key(14).
+        let map = server.netmap_for(key(1)).expect("caller netmap");
+        let peer = map
+            .peers
+            .iter()
+            .find(|p| p.key == NodeId::from_bytes(key(14)))
+            .expect("caller sees replacement web-default via node: policy");
+        assert_eq!(peer.name.as_str(), "web-default");
+        assert!(!map
+            .peers
+            .iter()
+            .any(|p| p.key == NodeId::from_bytes(key(10))));
+
+        // Security boundary 4: after graceful logout removes `web-default`,
+        // another key or another Service hostname MUST NOT reclaim the
+        // policy-referenced name, whereas the exact same workload (same join
+        // key + same hostname) MAY reclaim it cleanly.
+        server.logout(key(14)).expect("logout");
+        let hijacker_after_logout = server
+            .register(
+                key(15),
+                registration(Some("web-default"), Some(op_b_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("other key after logout");
+        assert_eq!(
+            hijacker_after_logout.name.as_str(),
+            "web-default-4",
+            "different key must not reclaim policy-referenced name after logout"
+        );
+        let other_svc_after_logout = server
+            .register(
+                key(16),
+                registration(
+                    Some("web-default"),
+                    Some(op_a_secret.as_str()),
+                    "k8s-svc:lab/other/web",
+                ),
+                addr,
+            )
+            .expect("other service after logout");
+        assert_eq!(
+            other_svc_after_logout.name.as_str(),
+            "web-default-5",
+            "different service hostname must not reclaim policy-referenced name after logout"
+        );
+        let same_svc_after_logout = server
+            .register(
+                key(17),
+                registration(Some("web-default"), Some(op_a_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("same workload reclaims after logout");
+        assert_eq!(same_svc_after_logout.name.as_str(), "web-default");
+
+        // Security boundary 5: after an explicit admin removal, even the same
+        // workload MUST NOT reclaim the policy-referenced name.
+        server
+            .remove_node(&same_svc_after_logout.name)
+            .expect("admin remove");
+        let after_admin_remove = server
+            .register(
+                key(18),
+                registration(Some("web-default"), Some(op_a_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("register after admin remove");
+        assert_eq!(
+            after_admin_remove.name.as_str(),
+            "web-default-6",
+            "admin-removed policy-referenced name must stay reserved"
+        );
+
+        // Security boundary 6 (takeover invalidation): if `op_a` logs out of
+        // `handoff-app`, then a permanent node legitimately takes `handoff-app`,
+        // policy binds `node:handoff-app`, and the permanent node later expires,
+        // `op_a` MUST NOT use its stale logout tombstone to reclaim `handoff-app`.
+        let handoff_host = "k8s-svc:lab/default/handoff-app";
+        let e1 = server
+            .register(
+                key(19),
+                registration(
+                    Some("handoff-app"),
+                    Some(op_a_secret.as_str()),
+                    handoff_host,
+                ),
+                addr,
+            )
+            .expect("e1");
+        assert_eq!(e1.name.as_str(), "handoff-app");
+        server.logout(key(19)).expect("e1 logout");
+
+        let (_, expiring_perm_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: Some(60),
+                max_uses: Some(1),
+                delegable: None,
+            })
+            .expect("expiring perm key");
+        let perm_takeover = server
+            .register(
+                key(20),
+                registration(
+                    Some("handoff-app"),
+                    Some(expiring_perm_secret.as_str()),
+                    "perm-host",
+                ),
+                addr,
+            )
+            .expect("permanent node takes over handoff-app");
+        assert_eq!(perm_takeover.name.as_str(), "handoff-app");
+
+        apply_test_policy(
+            &server,
+            r#"{"rules":[{"src":["node:caller"],"dst":["node:handoff-app"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}"#,
+        );
+        let future = unix_now() + 3600;
+        let reaped = server
+            .reap_locked(&mut server.lock(), future)
+            .expect("reap expired permanent node");
+        assert!(reaped >= 1, "expired permanent node must be reaped");
+
+        let stale_attempt = server
+            .register(
+                key(21),
+                registration(
+                    Some("handoff-app"),
+                    Some(op_a_secret.as_str()),
+                    handoff_host,
+                ),
+                addr,
+            )
+            .expect("stale ephemeral owner falls back");
+        assert_eq!(
+            stale_attempt.name.as_str(),
+            "handoff-app-2",
+            "stale logout tombstone must not hijack a name taken over by another node"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn tombstone_json_without_ephemeral_owner_remains_backward_compatible() {
+        let id = NodeId::from_bytes(key(99));
+        let legacy_json = serde_json::json!({
+            "id": id,
+            "reason": "expired",
+            "at": 1_760_000_000u64,
+        });
+        let decoded: Tombstone =
+            serde_json::from_value(legacy_json).expect("decode legacy tombstone");
+        assert_eq!(decoded.id, id);
+        assert_eq!(decoded.reason, TombstoneReason::Expired);
+        assert_eq!(decoded.at, 1_760_000_000);
+        assert!(decoded.ephemeral_owner.is_none());
+        let encoded = serde_json::to_value(&decoded).expect("encode tombstone");
+        assert!(
+            encoded.get("ephemeral_owner").is_none(),
+            "ephemeral_owner: None must be omitted on serialization"
+        );
     }
 }
