@@ -17,6 +17,9 @@ publish. It joins with the join key in `LATCHET_JOIN`.
 - Never approve or apply a live policy. Write drafts (and, on the hosted
   service, submit them as proposals with a `propose`-scoped API token) and hand
   them to the human; only a person approves and applies policy.
+- When access is denied (`policy_denied`), submit a node-side request with
+  `latchet request <target>:<port> --reason "<why>" --json` and attach the
+  reason; check status with `latchet request --list --json`.
 
 ## Commands
 
@@ -27,6 +30,7 @@ latchet status --json                          # is this node online, who are it
 latchet expose add 8000 --target 127.0.0.1:8000 --json   # publish a local service
 latchet forward add 15432 db:5432 --json           # reach a peer port on 127.0.0.1:15432
 latchet forward add 47984,47998-48000 gamepc       # several ports at once; see cli.md
+latchet request db:5432 --reason "Read metrics" --json   # ask an admin for access
 ```
 
 Write the policy draft to `latchet-policy.json` (rules, tests with at least one

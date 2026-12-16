@@ -1141,7 +1141,7 @@ or client, **R** relay error mapping, **A** administration service.
 
 | Code | What happened | Hint | Surface |
 |---|---|---|---|
-| `policy_denied` | The policy does not allow this access. | Ask an administrator to permit this source, destination, and port in policy. | C R |
+| `policy_denied` | The policy does not allow this access. | Run `latchet request <node>:<port> --reason "..."` to ask an administrator for access, or allow this access in policy. | C R |
 | `ambiguous_route` | More than one route reaches this destination. | Select a specific router explicitly or narrow overlapping route targets. | C |
 | `port_not_published` | The destination does not publish that port. | Publish that port on the destination node and retry. | C |
 | `service_unavailable` | The destination publishes that port, but its local service is unreachable. | Start the local service behind the published port and retry. | C |

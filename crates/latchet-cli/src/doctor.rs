@@ -1325,10 +1325,13 @@ async fn connect_check(node: &str, port: u16, prober: &dyn Prober) -> Check {
                 probe.elapsed_ms
             ),
         ),
-        "policy_denied" => Check::fail(
+        "policy_denied" => Check::fail_with(
             &name,
             ErrorCode::PolicyDenied,
             format!("The policy does not allow this node to reach {node}:{port}."),
+            format!(
+                "Run `latchet request {node}:{port} --reason \"...\"` to ask an administrator for access."
+            ),
         ),
         "port_not_published" => Check::fail(
             &name,

@@ -58,7 +58,7 @@ for wire encoding and numeric mappings, see [Error codes](../spec/errors.md).
 
 | Code | Meaning | Action |
 |---|---|---|
-| `policy_denied` | The policy does not allow this access. | Ask an administrator to permit this source, destination, and port in policy. |
+| `policy_denied` | The policy does not allow this access. | Run `latchet request <node>:<port> --reason "..."` to ask an administrator for access, or allow this access in policy. |
 | `ambiguous_route` | More than one route reaches this destination. | Select a specific router explicitly or narrow overlapping route targets. |
 | `port_not_published` | The destination does not publish that port. | Publish that port on the destination node and retry. |
 | `service_unavailable` | The destination publishes that port, but its local service is unreachable. | Start the local service behind the published port and retry. |

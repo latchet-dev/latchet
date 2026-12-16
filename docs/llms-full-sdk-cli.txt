@@ -1505,6 +1505,46 @@ settings for Clash, sing-box and Surge. `enabled` is `false` (with a `hint`) whe
 only reads the machine. To connect a browser or a proxy app, see
 [Use private DNS in the user's browser or proxy app](reference/browser-access.md).
 
+## Request access
+
+Submit a node-side access request for an administrator to review, or check the
+status of requests this node already sent:
+
+```sh
+latchet request db:5432 --reason "Read-only migration check" --json
+latchet request api.internal:443 --reason "Call billing API" --json
+latchet request syslog:514 --udp --reason "Ship audit logs" --json
+latchet request --list --json
+latchet request --id <request-id> --json
+```
+
+A request never changes the active policy on its own. When an administrator
+approves a request, the server creates a policy proposal that still goes through
+human review and approval. When an administrator denies a request, the node
+receives an `access_request` event and `latchet request --list --json` reports
+`status: "denied"` along with any administrator `note`.
+
+`latchet request db:5432 --reason "Read-only migration check" --json`:
+
+```json
+{
+  "id": "ar_01j9x7k2m4p8q3r6s5t1v0w2yz",
+  "target": "db",
+  "proto": "tcp",
+  "port": 5432,
+  "reason": "Read-only migration check",
+  "status": "pending",
+  "deduplicated": false,
+  "created_at": 1760000000,
+  "expires_at": 1760604800
+}
+```
+
+`latchet request --list --json` returns `{"requests": [...]}` with each entry's
+`id`, `target`, `proto`, `port`, `reason`, `status` (`pending`, `approved`,
+`denied`, or `expired`), optional `note`, `created_at`, `expires_at`, and
+optional `decided_at`.
+
 ## Observe
 
 ```sh
@@ -1691,7 +1731,7 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 
 | Code | Meaning | Action |
 |---|---|---|
-| `policy_denied` | The policy does not allow this access. | Ask an administrator to permit this source, destination, and port in policy. |
+| `policy_denied` | The policy does not allow this access. | Run `latchet request <node>:<port> --reason "..."` to ask an administrator for access, or allow this access in policy. |
 | `ambiguous_route` | More than one route reaches this destination. | Select a specific router explicitly or narrow overlapping route targets. |
 | `port_not_published` | The destination does not publish that port. | Publish that port on the destination node and retry. |
 | `service_unavailable` | The destination publishes that port, but its local service is unreachable. | Start the local service behind the published port and retry. |

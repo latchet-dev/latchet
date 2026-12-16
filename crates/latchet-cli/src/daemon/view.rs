@@ -569,6 +569,63 @@ pub struct PingView {
     pub elapsed_ms: u64,
 }
 
+/// The answer of `latchet request <target>:<port> --reason ...`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccessRequestSubmitView {
+    /// Server-assigned request identifier.
+    pub id: String,
+    /// Normalized target as sent to the server.
+    pub target: String,
+    /// Transport protocol (`tcp` or `udp`).
+    pub proto: String,
+    /// Destination port.
+    pub port: u16,
+    /// Submitted reason.
+    pub reason: String,
+    /// Current status (`pending`).
+    pub status: String,
+    /// True when an identical pending request already existed.
+    pub deduplicated: bool,
+    /// UNIX seconds when first created.
+    pub created_at: u64,
+    /// UNIX seconds when an undecided request expires.
+    pub expires_at: u64,
+}
+
+/// One access request entry returned by `latchet request --list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccessRequestItemView {
+    /// Request identifier.
+    pub id: String,
+    /// Requested destination.
+    pub target: String,
+    /// Transport protocol (`tcp` or `udp`).
+    pub proto: String,
+    /// Destination port.
+    pub port: u16,
+    /// Submitted reason.
+    pub reason: String,
+    /// Current status (`pending`, `approved`, `denied`, or `expired`).
+    pub status: String,
+    /// Optional administrator note (for example a denial reason).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// UNIX seconds when submitted.
+    pub created_at: u64,
+    /// UNIX seconds when the request expires.
+    pub expires_at: u64,
+    /// UNIX seconds when approved or denied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<u64>,
+}
+
+/// The answer of `latchet request --list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccessRequestsView {
+    /// This node's access requests, newest first.
+    pub requests: Vec<AccessRequestItemView>,
+}
+
 /// One relay of the network.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RelayView {

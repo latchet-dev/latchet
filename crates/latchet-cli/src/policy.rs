@@ -192,9 +192,10 @@ pub fn explain(
                         peer.name
                     )
                 } else {
+                    let udp_flag = if proto == Proto::Udp { " --udp" } else { "" };
                     format!(
-                        "The network policy does not allow this node to reach {} on {port}; the default is to deny.",
-                        peer.name
+                        "The network policy does not allow this node to reach {} on {port}; the default is to deny. Run `latchet request {}:{number}{udp_flag} --reason \"...\"` to ask an administrator for access.",
+                        peer.name, peer.name
                     )
                 };
                 if allows && !published {

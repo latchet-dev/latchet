@@ -424,7 +424,7 @@ impl ErrorCode {
             ErrorCode::FrameTooLarge => "Reduce the size of the request; the limit is documented in the protocol reference.",
             ErrorCode::RateLimited => "Wait a moment and retry; the client backs off automatically.",
             ErrorCode::Internal => "Retry once; if it keeps failing, check the server log for the same code.",
-            ErrorCode::PolicyDenied => "Ask an administrator to allow this source, destination and port in the policy.",
+            ErrorCode::PolicyDenied => "Run `latchet request <node>:<port> --reason \"...\"` to ask an administrator for access, or allow this access in policy.",
             ErrorCode::PortNotPublished => "Ask the destination node to publish that port, then retry.",
             ErrorCode::ServiceUnavailable => "Ask the operator of the destination node to start the local service behind that port, then retry.",
             ErrorCode::PeerPaused => "Wait for the peer to resume, or wake it before dialling again.",

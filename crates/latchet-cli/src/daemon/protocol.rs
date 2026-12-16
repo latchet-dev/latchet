@@ -142,6 +142,10 @@ pub enum Method {
     PolicyExplain,
     /// Validate a policy draft and diff it against this node's view.
     PolicyDraftCheck,
+    /// Submit an access request to the control plane for administrator review.
+    RequestAccess,
+    /// List this node's submitted access requests and their current status.
+    ListAccessRequests,
 }
 
 impl Method {
@@ -171,6 +175,8 @@ impl Method {
             Method::DialCheck => "dial_check",
             Method::PolicyExplain => "policy_explain",
             Method::PolicyDraftCheck => "policy_draft_check",
+            Method::RequestAccess => "request_access",
+            Method::ListAccessRequests => "list_access_requests",
         }
     }
 
@@ -200,6 +206,8 @@ impl Method {
             "dial_check" => Method::DialCheck,
             "policy_explain" => Method::PolicyExplain,
             "policy_draft_check" => Method::PolicyDraftCheck,
+            "request_access" => Method::RequestAccess,
+            "list_access_requests" => Method::ListAccessRequests,
             _ => return None,
         })
     }
