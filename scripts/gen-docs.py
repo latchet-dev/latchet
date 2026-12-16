@@ -738,6 +738,9 @@ def build_llms_txt(full_files, data, ref_texts=None):
     node_mem = mebibytes(rows["node"]["idle"] - rows["node"].get("control_idle", 0))
     go_mem = mebibytes(rows["go"]["idle"] - rows["go"].get("control_idle", 0))
     swift_mem = mebibytes(rows["swift"]["idle"] - rows["swift"].get("control_idle", 0))
+    mobile_versions = mobile.get("mobile_versions") or {}
+    and_arm_ver = mobile_versions.get("android-arm64-v8a")
+    and_arm_note = f" (v{and_arm_ver})" if and_arm_ver and and_arm_ver != memory_version else ""
     and_arm_mem = mebibytes(mobile["android-arm64-v8a"]["idle"]["pss"] - mobile["android-arm64-v8a"]["harness"]["pss"])
     ios_mem = mebibytes(mobile["ios-simulator"]["idle"]["footprint"] - mobile["ios-simulator"]["harness"]["footprint"])
     footprint_line = (
@@ -748,7 +751,7 @@ def build_llms_txt(full_files, data, ref_texts=None):
         "Go adds " + mib_size(si["go"]["linux-amd64"]["increment_bytes"]) + " MiB by default (" + mib_size(si["go"]["linux-amd64"]["stripped_increment_bytes"]) + " MiB with `-ldflags=\"-s -w\"`) / " + go_mem + " MiB idle on Linux; "
         "Python ships a " + mib_size(si["python"]["manylinux_2_34_x86_64"]["native_lib_bytes"]) + " MiB native extension (" + mib_size(si["python"]["manylinux_2_34_x86_64"]["wheel_bytes"]) + " MiB wheel) / " + py_mem + " MiB idle; "
         "Node.js ships a " + mib_size(si["node"]["linux-x64-gnu"]["native_addon_bytes"]) + " MiB addon (" + mib_size(si["node"]["linux-x64-gnu"]["package_tgz_bytes"]) + " MiB tarball) / " + node_mem + " MiB idle; "
-        "Android arm64-v8a adds " + mib_size(si["android"]["arm64-v8a"]["increment_bytes"]) + " MiB APK / " + and_arm_mem + " MiB idle PSS; "
+        "Android arm64-v8a adds " + mib_size(si["android"]["arm64-v8a"]["increment_bytes"]) + " MiB APK / " + and_arm_mem + " MiB idle PSS" + and_arm_note + "; "
         "Swift adds " + mib_size(si["swift"]["ios-arm64"]["increment_bytes"]) + " MiB on `ios-arm64` (" + ios_mem + " MiB iOS simulator `phys_footprint`, " + swift_mem + " MiB Linux `VmRSS`) — "
         "see [SDK size and memory](resource-usage.md).\n"
     )
@@ -1083,11 +1086,19 @@ def sdk_footprint_line(lang, data):
         arm = si["android"]["arm64-v8a"]
         arm_pss = mebibytes(mobile["android-arm64-v8a"]["idle"]["pss"] - mobile["android-arm64-v8a"]["harness"]["pss"])
         jvm_mem = mebibytes(rows["kotlin"]["idle"] - rows["kotlin"].get("control_idle", 0))
+        sizes_ver, mem_ver = measured_versions(data)
+        arm_ver = (mobile.get("mobile_versions") or {}).get("android-arm64-v8a")
+        arm_prefix = f"`v{arm_ver}`; " if arm_ver and arm_ver != mem_ver else ""
+        kotlin_tag = (
+            f"`v{sizes_ver}` sizes & Linux JVM memory, `v{arm_ver}` Android arm64-v8a memory"
+            if arm_ver and arm_ver != mem_ver and sizes_ver == mem_ver
+            else tag
+        )
         return (
-            f"Measured footprint on Android arm64-v8a ({tag}): "
+            f"Measured footprint on Android arm64-v8a ({kotlin_tag}): "
             f"**{mib_size(arm['increment_bytes'])} MiB** APK increment "
             f"(code and resource shrinking enabled; **{mib_size(arm['aar_bytes'])} MiB** multi-ABI AAR) "
-            f"and **{arm_pss} MiB** idle PSS increment ({jvm_mem} MiB `VmRSS` on Linux JVM; {link})."
+            f"and **{arm_pss} MiB** idle PSS increment ({arm_prefix}{jvm_mem} MiB `VmRSS` on Linux JVM; {link})."
         )
     if lang == "swift":
         sw_ios = si["swift"]["ios-arm64"]
@@ -1140,7 +1151,10 @@ def how_much_section(data):
     def and_mem(abi, moment):
         if abi == "arm64-v8a":
             m = mobile["android-arm64-v8a"]
-            return mebibytes(m[moment]["pss"] - m["harness"]["pss"]) + " PSS"
+            _, mem_ver = measured_versions(data)
+            arm_ver = (mobile.get("mobile_versions") or {}).get("android-arm64-v8a")
+            ver_note = f" (v{arm_ver})" if arm_ver and arm_ver != mem_ver else ""
+            return mebibytes(m[moment]["pss"] - m["harness"]["pss"]) + " PSS" + ver_note
         a = rows["android"]
         return mebibytes(a["pss_" + moment] - a["pss_harness"]) + " PSS"
 
@@ -1206,10 +1220,16 @@ def how_much_section(data):
 def resource_page(data):
     """The memory page, generated from the measurements."""
     sizes_version, memory_version = measured_versions(data)
-    measured = ("Measured on v" + sizes_version + " by adding each SDK to a minimal app. "
+    arm_ver = ((data.get("mobile") or {}).get("mobile_versions") or {}).get("android-arm64-v8a")
+    carry_note = (
+        f" (Android `arm64-v8a` memory carried over from v{arm_ver})"
+        if arm_ver and arm_ver != memory_version
+        else ""
+    )
+    measured = ("Measured on v" + sizes_version + " by adding each SDK to a minimal app" + carry_note + ". "
                 if sizes_version == memory_version else
                 "Measured by adding each SDK to a minimal app: sizes on v" + sizes_version +
-                ", memory on v" + memory_version + ". ")
+                ", memory on v" + memory_version + carry_note + ". ")
     parts = [
         "<!-- Generated from measurements. Do not edit. -->\n",
         "# SDK size and memory\n\n",

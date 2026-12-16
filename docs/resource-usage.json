@@ -102,33 +102,36 @@
     },
     "ios-simulator": {
       "after": {
-        "footprint": 12242,
-        "rss": 106432
+        "footprint": 10322,
+        "rss": 163280
       },
       "connections": {
-        "footprint": 15394,
-        "rss": 111808
+        "footprint": 11298,
+        "rss": 157472
       },
       "harness": {
-        "footprint": 10034,
-        "rss": 147136
+        "footprint": 9538,
+        "rss": 151968
       },
       "idle": {
-        "footprint": 11314,
-        "rss": 105904
+        "footprint": 9890,
+        "rss": 155136
       },
       "peak": {
-        "footprint": 19442,
-        "rss": 123040
+        "footprint": 12978,
+        "rss": 163264
       },
       "settled": {
-        "footprint": 12178,
-        "rss": 102768
+        "footprint": 11842,
+        "rss": 148656
       }
     },
     "memory_first_bench": {
       "bare_tcp_mbit": 7118.2,
       "direct_mbit": 1102.3
+    },
+    "mobile_versions": {
+      "android-arm64-v8a": "0.1.0"
     }
   },
   "node": {
@@ -325,32 +328,32 @@
   "sizes": {
     "10": {
       "android": {
-        "pss_after": 30054,
-        "pss_connections": 31246,
-        "pss_harness": 20529,
-        "pss_idle": 26977,
-        "pss_peak": 36406,
-        "pss_settled": 29798,
-        "rss_after": 119716,
-        "rss_connections": 120564,
-        "rss_harness": 107896,
-        "rss_idle": 114964,
-        "rss_peak": 126024,
-        "rss_settled": 119460
+        "pss_after": 28072,
+        "pss_connections": 27212,
+        "pss_harness": 20599,
+        "pss_idle": 25493,
+        "pss_peak": 32244,
+        "pss_settled": 26819,
+        "rss_after": 117976,
+        "rss_connections": 116804,
+        "rss_harness": 108120,
+        "rss_idle": 113760,
+        "rss_peak": 122080,
+        "rss_settled": 116716
       },
       "cli": {
-        "connections": 12124,
-        "idle": 9456,
+        "connections": 12632,
+        "idle": 9912,
         "peak": 28268,
-        "threads_connections": 4,
-        "threads_idle": 3,
+        "threads_connections": 5,
+        "threads_idle": 5,
         "threads_transfer": 4,
         "transfer": 11136
       },
       "go": {
-        "connections": 16616,
-        "control_connections": 6260,
-        "control_idle": 6044,
+        "connections": 15104,
+        "control_connections": 6240,
+        "control_idle": 6016,
         "control_peak": 6264,
         "control_threads_connections": 6,
         "control_threads_idle": 6,
@@ -368,7 +371,7 @@
         "heap_transfer6": 2104,
         "heap_transfer7": 2104,
         "heap_transfer8": 2104,
-        "idle": 13904,
+        "idle": 12468,
         "peak": 22480,
         "threads_connections": 9,
         "threads_idle": 9,
@@ -383,9 +386,9 @@
         "transfer8": 21504
       },
       "kotlin": {
-        "connections": 74620,
-        "control_connections": 59324,
-        "control_idle": 55788,
+        "connections": 76720,
+        "control_connections": 59200,
+        "control_idle": 55840,
         "control_peak": 61848,
         "control_threads_connections": 20,
         "control_threads_idle": 20,
@@ -403,9 +406,9 @@
         "heap_transfer6": 2033,
         "heap_transfer7": 2033,
         "heap_transfer8": 2034,
-        "idle": 69728,
+        "idle": 71932,
         "peak": 78964,
-        "threads_connections": 24,
+        "threads_connections": 25,
         "threads_idle": 25,
         "threads_transfer": 23,
         "transfer": 78964,
@@ -418,9 +421,9 @@
         "transfer8": 87292
       },
       "node": {
-        "connections": 76652,
-        "control_connections": 53328,
-        "control_idle": 51324,
+        "connections": 76672,
+        "control_connections": 53472,
+        "control_idle": 51424,
         "control_peak": 113256,
         "control_threads_connections": 7,
         "control_threads_idle": 7,
@@ -438,7 +441,7 @@
         "heap_transfer6": 2109,
         "heap_transfer7": 2111,
         "heap_transfer8": 1442,
-        "idle": 68648,
+        "idle": 68880,
         "peak": 99232,
         "threads_connections": 10,
         "threads_idle": 10,
@@ -453,9 +456,9 @@
         "transfer8": 112068
       },
       "python": {
-        "connections": 32072,
-        "control_connections": 20152,
-        "control_idle": 19484,
+        "connections": 32152,
+        "control_connections": 20356,
+        "control_idle": 19684,
         "control_peak": 20680,
         "control_threads_connections": 1,
         "control_threads_idle": 1,
@@ -473,7 +476,7 @@
         "heap_transfer6": 2044,
         "heap_transfer7": 1564,
         "heap_transfer8": 1372,
-        "idle": 31324,
+        "idle": 31508,
         "peak": 33896,
         "threads_connections": 5,
         "threads_idle": 5,
@@ -488,9 +491,9 @@
         "transfer8": 35824
       },
       "rust": {
-        "connections": 10736,
-        "control_connections": 3488,
-        "control_idle": 3444,
+        "connections": 10964,
+        "control_connections": 3508,
+        "control_idle": 3464,
         "control_peak": 3860,
         "control_threads_connections": 45,
         "control_threads_idle": 45,
@@ -508,7 +511,7 @@
         "heap_transfer6": 2279,
         "heap_transfer7": 2279,
         "heap_transfer8": 2279,
-        "idle": 10276,
+        "idle": 10316,
         "peak": 21124,
         "threads_connections": 46,
         "threads_idle": 46,
@@ -523,9 +526,9 @@
         "transfer8": 21876
       },
       "swift": {
-        "connections": 27892,
-        "control_connections": 16644,
-        "control_idle": 16268,
+        "connections": 27708,
+        "control_connections": 16712,
+        "control_idle": 16468,
         "control_peak": 17500,
         "control_threads_connections": 1,
         "control_threads_idle": 1,
@@ -543,7 +546,7 @@
         "heap_transfer6": 2167,
         "heap_transfer7": 2167,
         "heap_transfer8": 1495,
-        "idle": 23348,
+        "idle": 23652,
         "peak": 37088,
         "threads_connections": 11,
         "threads_idle": 6,
@@ -752,5 +755,5 @@
       }
     }
   },
-  "version": "latchet 0.1.0 (904ff818)"
+  "version": "latchet 0.2.0 (3f735586)"
 }

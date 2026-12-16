@@ -174,5 +174,5 @@ The failure codes are the same ones the CLI and the Rust SDK use; see
 ## Size and memory
 
 <!-- sdk-footprint:python -->
-Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.1.0` memory): **5.4 MiB** native extension (**2.5 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0`): **5.4 MiB** native extension (**2.5 MiB** `.whl` archive) and **11.5 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:python -->
