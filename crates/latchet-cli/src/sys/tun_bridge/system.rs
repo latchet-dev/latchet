@@ -656,7 +656,9 @@ pub(super) fn peer_route_for(
     let relay = match &path.kind {
         latchet_proto::netmap::PathKind::Direct => None,
         latchet_proto::netmap::PathKind::Relay(id)
-        | latchet_proto::netmap::PathKind::RelayTcp(id) => Some(id.clone()),
+        | latchet_proto::netmap::PathKind::RelayTcp(id)
+        | latchet_proto::netmap::PathKind::PeerRelay(id)
+        | latchet_proto::netmap::PathKind::PeerRelayChained(id) => Some(id.clone()),
     };
     Some(latchet_tun::PeerRoute {
         relay,
@@ -967,7 +969,9 @@ pub(super) fn routed_icmp_path_for(
     let relay = peer.path.as_ref().and_then(|path| match &path.kind {
         latchet_proto::netmap::PathKind::Direct => None,
         latchet_proto::netmap::PathKind::Relay(id)
-        | latchet_proto::netmap::PathKind::RelayTcp(id) => Some(id.clone()),
+        | latchet_proto::netmap::PathKind::RelayTcp(id)
+        | latchet_proto::netmap::PathKind::PeerRelay(id)
+        | latchet_proto::netmap::PathKind::PeerRelayChained(id) => Some(id.clone()),
     });
     // The router answers as its pinned address, the one its name resolves to
     // on this host.

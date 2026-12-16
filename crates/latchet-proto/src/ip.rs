@@ -92,6 +92,69 @@ impl EndpointAddr {
         SocketAddr::new(self.ip, self.port)
     }
 
+    /// True when this endpoint is a valid unicast UDP/TCP address usable for
+    /// peer-relay candidate lists and NAT hole-punching targets.
+    ///
+    /// Rejects port 0, unspecified (`0.0.0.0`, `::`), loopback (`127.0.0.0/8`,
+    /// `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), multicast, broadcast
+    /// (`255.255.255.255`), and IPv4-mapped IPv6 addresses.
+    pub const fn is_valid_unicast_endpoint(&self) -> bool {
+        if self.port == 0 {
+            return false;
+        }
+        match self.ip {
+            IpAddr::V4(ip) => {
+                !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_link_local()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast()
+            }
+            IpAddr::V6(ip) => {
+                if ip.to_ipv4_mapped().is_some() {
+                    return false;
+                }
+                !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_unicast_link_local()
+            }
+        }
+    }
+
+    /// True when this IP is RFC 1918 private, CGNAT (`100.64.0.0/10`), or IPv6 ULA (`fc00::/7`).
+    pub const fn is_private_or_ula_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let [a, b, _, _] = v4.octets();
+                v4.is_private() || (a == 100 && (b & 0b1100_0000) == 64)
+            }
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        }
+    }
+
+    /// True when this IP is a globally routable unicast address (neither private/ULA nor special).
+    pub const fn is_globally_routable_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                !v4.is_unspecified()
+                    && !v4.is_loopback()
+                    && !v4.is_link_local()
+                    && !v4.is_multicast()
+                    && !v4.is_broadcast()
+                    && !Self::is_private_or_ula_ip(IpAddr::V4(v4))
+            }
+            IpAddr::V6(v6) => {
+                v6.to_ipv4_mapped().is_none()
+                    && !v6.is_unspecified()
+                    && !v6.is_loopback()
+                    && !v6.is_multicast()
+                    && !v6.is_unicast_link_local()
+                    && !Self::is_private_or_ula_ip(IpAddr::V6(v6))
+            }
+        }
+    }
+
     /// Parses the canonical text form: a.b.c.d:port or [a::b]:port.
     ///
     /// Exactly one colon is accepted in the IPv4 form and the brackets are

@@ -938,15 +938,29 @@ pub struct Netmap {
     pub multihop_offers: Option<Vec<MultihopOffer>>,
 }
 
+/// Stable peer-relay display identifier: `"pr-"` + first 16 lowercase hex chars of `key`.
+pub fn peer_relay_id(key: NodeId) -> RelayId {
+    let hex = key.to_hex();
+    let id = format!("pr-{}", &hex[..16]);
+    RelayId::parse(&id).expect("pr-<16 lowercase hex> is always a valid RelayId")
+}
+
 /// How the node chooses to reach a peer.
+///
+/// `PeerRelay` and `PeerRelayChained` are local display/status types only and
+/// never appear in control-plane `netmap` wire payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathKind {
     /// A verified direct UDP path.
     Direct,
-    /// Relayed UDP through the named relay.
+    /// Relayed UDP through the named platform relay.
     Relay(RelayId),
-    /// Relayed over TCP/TLS through the named relay.
+    /// Relayed over TCP/TLS through the named platform relay.
     RelayTcp(RelayId),
+    /// Relayed directly over UDP through the named peer relay (`pr-<16 hex>`).
+    PeerRelay(RelayId),
+    /// Relayed through the named peer relay chained over a platform relay.
+    PeerRelayChained(RelayId),
 }
 
 impl fmt::Display for PathKind {
@@ -955,6 +969,8 @@ impl fmt::Display for PathKind {
             PathKind::Direct => f.write_str("direct"),
             PathKind::Relay(id) => write!(f, "relay:{id}"),
             PathKind::RelayTcp(id) => write!(f, "relay-tcp:{id}"),
+            PathKind::PeerRelay(id) => write!(f, "peer-relay:{id}"),
+            PathKind::PeerRelayChained(id) => write!(f, "peer-relay-chained:{id}"),
         }
     }
 }
@@ -971,6 +987,12 @@ impl FromStr for PathKind {
         }
         if let Some(id) = s.strip_prefix("relay:") {
             return RelayId::parse(id).map(PathKind::Relay);
+        }
+        if let Some(id) = s.strip_prefix("peer-relay-chained:") {
+            return RelayId::parse(id).map(PathKind::PeerRelayChained);
+        }
+        if let Some(id) = s.strip_prefix("peer-relay:") {
+            return RelayId::parse(id).map(PathKind::PeerRelay);
         }
         Err(NetmapError::InvalidPathKind)
     }

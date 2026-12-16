@@ -8,8 +8,8 @@
 //! that decodes back to the same value.
 
 use latchet_proto::control::{
-    MintChildKeyParams, RegisterParams, ReportEventsParams, Request, SetEndpointsParams,
-    SetServicesParams,
+    MintChildKeyParams, PeerRelayWakeParams, RegisterParams, ReportEventsParams, ReportPathsParams,
+    Request, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use libfuzzer_sys::fuzz_target;
 use serde::de::DeserializeOwned;
@@ -59,6 +59,15 @@ fuzz_target!(|data: &[u8]| {
         Some(latchet_proto::control::Method::MintChildKey) => {
             check_params!(MintChildKeyParams, data, decoded)
         }
+        Some(latchet_proto::control::Method::SetPeerRelay) => {
+            check_params!(SetPeerRelayParams, data, decoded)
+        }
+        Some(latchet_proto::control::Method::ReportPaths) => {
+            check_params!(ReportPathsParams, data, decoded)
+        }
+        Some(latchet_proto::control::Method::PeerRelayWake) => {
+            check_params!(PeerRelayWakeParams, data, decoded)
+        }
         _ => {}
     }
 
@@ -67,4 +76,7 @@ fuzz_target!(|data: &[u8]| {
     check_params!(SetServicesParams, data, None::<&Request>);
     check_params!(ReportEventsParams, data, None::<&Request>);
     check_params!(MintChildKeyParams, data, None::<&Request>);
+    check_params!(SetPeerRelayParams, data, None::<&Request>);
+    check_params!(ReportPathsParams, data, None::<&Request>);
+    check_params!(PeerRelayWakeParams, data, None::<&Request>);
 });

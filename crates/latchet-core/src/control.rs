@@ -1266,7 +1266,9 @@ impl ControlClient {
                                     outbox.push(ControlEvent::NetmapRejected(error));
                                     None
                                 }
-                                PushEvent::Unknown { .. } => {
+                                PushEvent::PeerRelays(_)
+                                | PushEvent::PeerRelayPunch(_)
+                                | PushEvent::Unknown { .. } => {
                                     let _ = view.on_other_event();
                                     None
                                 }

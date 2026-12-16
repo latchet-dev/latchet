@@ -777,6 +777,12 @@ impl<H: Handler> ControlServer<H> {
                 session.map_requested = true;
                 Ok(())
             }
+            Method::SetPeerRelay | Method::ReportPaths | Method::PeerRelayWake => {
+                session
+                    .respond_error(id, ErrorObject::from_code(ErrorCode::UnknownMethod))
+                    .await?;
+                Ok(())
+            }
             Method::Pause => {
                 if request.decode_params::<EmptyParams>().is_err() {
                     session

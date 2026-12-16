@@ -352,6 +352,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "peer_relay_ticket"
+path = "fuzz_targets/peer_relay_ticket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_relay_events"
+path = "fuzz_targets/peer_relay_events.rs"
+test = false
+doc = false
+bench = false
+
 # The patched quinn-proto of the root workspace (see scripts/vendor-quinn-proto.sh).
 [patch.crates-io]
 quinn-proto = { path = "../third_party/quinn-proto" }

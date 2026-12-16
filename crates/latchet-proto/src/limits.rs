@@ -217,6 +217,31 @@ pub const MAX_RELAY_PAYLOAD: usize = 1350;
 /// transit while staying above QUIC v1's 1200-byte minimum datagram size.
 pub const MAX_PEER_RELAY_PAYLOAD: usize = 1280;
 
+/// Largest number of direct peers reported in one `report_paths` request.
+pub const MAX_DIRECT_PATH_PEERS: usize = 256;
+
+/// Maximum proactive peer-relay candidates selected by the control plane per client.
+pub const MAX_PEER_RELAYS_PROACTIVE: usize = 4;
+
+/// Maximum total peer-relay candidates in one `peer_relays` push event
+/// (up to 4 proactive plus up to 4 on-demand wake entries).
+pub const MAX_PEER_RELAYS_EVENT: usize = 8;
+
+/// Maximum validated unicast UDP endpoints per peer-relay candidate or punch event.
+pub const MAX_PEER_RELAY_UDP_ADDRS: usize = 4;
+
+/// Maximum peer keys listed in one `peer_relays.relays[].peers` hint.
+pub const MAX_PEER_RELAY_SCOPED_PEERS: usize = 256;
+
+/// Default peer-relay ticket lifetime in seconds (30 minutes).
+pub const DEFAULT_PEER_RELAY_TICKET_TTL_SECS: u64 = 1800;
+
+/// Minimum server-configurable peer-relay ticket lifetime in seconds.
+pub const MIN_PEER_RELAY_TICKET_TTL_SECS: u64 = 60;
+
+/// Maximum server-configurable peer-relay ticket lifetime in seconds.
+pub const MAX_PEER_RELAY_TICKET_TTL_SECS: u64 = 3600;
+
 /// Largest relay datagram (payload plus the per-message header), in bytes.
 pub const MAX_RELAY_DATAGRAM: usize = 1400;
 
