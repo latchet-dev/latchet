@@ -93,9 +93,6 @@ opt-level = 3
 [profile.release.package.quinn-udp]
 opt-level = 3
 
-[profile.release.package.latchet-relay-core]
-opt-level = 3
-
 [profile.release.package.latchet-relay]
 opt-level = 3
 

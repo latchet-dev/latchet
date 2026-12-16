@@ -394,13 +394,12 @@ pub struct PathLayer {
     /// Peer-relay client state machine (Apache-2.0, zero relay-host dependency).
     peer_relay: Mutex<peer_relay::PeerRelayManager>,
     /// Optional daemon-only peer-relay forwarding host injected by `latchet-cli`.
+    #[cfg(feature = "daemon")]
     peer_relay_host: RwLock<Option<Arc<dyn peer_relay::PeerRelayHost>>>,
     /// Outbound channel for `peer_relay_wake` control requests.
     peer_relay_wake_tx: RwLock<Option<mpsc::Sender<PeerRelayWakeParams>>>,
-    /// Map from platform `RelayId` to platform relay public key `NodeId`.
-    platform_relay_keys: RwLock<HashMap<RelayId, NodeId>>,
-    /// Reverse map from platform relay public key `NodeId` to `RelayId`.
-    platform_relay_ids: RwLock<HashMap<NodeId, RelayId>>,
+    /// Known platform relays (`RelayId` <-> public key `NodeId`).
+    platform_relays: RwLock<Vec<(RelayId, NodeId)>>,
     /// Fast-path flag: true when any peer uses an active peer relay or failover dual-send.
     peer_relay_active: AtomicBool,
     /// True when peer-relay candidates exist (so dialing/connected peers can activate them).
@@ -410,7 +409,7 @@ pub struct PathLayer {
     peer_relay_fast_tick: AtomicBool,
     /// Peers currently dialing (sent QUIC packets before `connection_opened`), so cold-dial
     /// peer-relay activation works even when direct and platform relays are unreachable.
-    peer_relay_dialing: Mutex<HashMap<PeerKey, std::time::Instant>>,
+    peer_relay_dialing: Mutex<Vec<(PeerKey, std::time::Instant)>>,
     /// The runtime the layer's own tasks run on, recorded by start().
     runtime: OnceLock<tokio::runtime::Handle>,
     /// The layer itself, for tasks that must not keep it alive.
@@ -717,11 +716,15 @@ impl Sender for PathLayer {
             let now = std::time::Instant::now();
             let newly_dialing = {
                 let mut dialing = self.peer_relay_dialing.lock().expect("peer relay dialing");
-                let is_new = !dialing.contains_key(&peer);
-                if dialing.len() < 128 || !is_new {
-                    dialing.insert(peer, now);
+                if let Some((_, ts)) = dialing.iter_mut().find(|(k, _)| *k == peer) {
+                    *ts = now;
+                    false
+                } else {
+                    if dialing.len() < 128 {
+                        dialing.push((peer, now));
+                    }
+                    true
                 }
-                is_new
             };
             if newly_dialing {
                 self.peer_relay_fast_tick.store(true, Ordering::Release);
@@ -782,7 +785,7 @@ impl Sender for PathLayer {
             self.peer_relay_dialing
                 .lock()
                 .expect("peer relay dialing")
-                .remove(&peer);
+                .retain(|(k, _)| *k != peer);
             let mut connected = self.connected.lock().expect("connected peers");
             let count = connected.entry(peer).or_insert(0);
             *count += 1;
@@ -928,14 +931,14 @@ impl PathLayer {
                 &seed,
                 Arc::clone(&server_keys),
             )),
+            #[cfg(feature = "daemon")]
             peer_relay_host: RwLock::new(None),
             peer_relay_wake_tx: RwLock::new(None),
-            platform_relay_keys: RwLock::new(HashMap::new()),
-            platform_relay_ids: RwLock::new(HashMap::new()),
+            platform_relays: RwLock::new(Vec::new()),
             peer_relay_active: AtomicBool::new(false),
             peer_relay_has_candidates: AtomicBool::new(false),
             peer_relay_fast_tick: AtomicBool::new(false),
-            peer_relay_dialing: Mutex::new(HashMap::new()),
+            peer_relay_dialing: Mutex::new(Vec::new()),
             runtime: OnceLock::new(),
             this: OnceLock::new(),
             host_read: tokio::sync::Mutex::new(()),
@@ -1218,8 +1221,8 @@ impl PathLayer {
         {
             let mut pr = self.peer_relay.lock().expect("peer relay");
             pr.on_netmap(&netmap);
-            let allowed = pr.host_allowed();
-            let local_net = pr.local_net();
+            #[cfg(feature = "daemon")]
+            let (allowed, local_net) = (pr.host_allowed(), pr.local_net());
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
             let has_cand = pr.has_candidates();
@@ -1231,6 +1234,7 @@ impl PathLayer {
                 self.peer_relay_fast_tick.store(true, Ordering::Release);
             }
             drop(pr);
+            #[cfg(feature = "daemon")]
             if let Some(host) = self
                 .peer_relay_host
                 .read()
@@ -1249,11 +1253,9 @@ impl PathLayer {
     /// Records the addresses relay messages may arrive from.
     fn index_relay_sources(&self, netmap: &Netmap) {
         let mut sources = Vec::new();
-        let mut keys = HashMap::new();
-        let mut ids = HashMap::new();
+        let mut platform = Vec::with_capacity(netmap.relays.len());
         for relay in &netmap.relays {
-            keys.insert(relay.id.clone(), relay.key);
-            ids.insert(relay.key, relay.id.clone());
+            platform.push((relay.id.clone(), relay.key));
             for addr in &relay.udp {
                 if let Some(addr) = to_socket_addr(*addr) {
                     sources.push((relay.id.clone(), addr));
@@ -1261,11 +1263,7 @@ impl PathLayer {
             }
         }
         *self.relay_sources.write().expect("relay sources") = sources;
-        *self
-            .platform_relay_keys
-            .write()
-            .expect("platform relay keys") = keys;
-        *self.platform_relay_ids.write().expect("platform relay ids") = ids;
+        *self.platform_relays.write().expect("platform relays") = platform;
     }
 
     /// Sends the datagrams held for peers whose home relay the map now names.
@@ -1658,6 +1656,7 @@ impl PathLayer {
                     first,
                     RELAY_HELLO | RELAY_AUTH | RELAY_SEND | RELAY_KEEPALIVE
                 ) {
+                    #[cfg(feature = "daemon")]
                     if let Some(host) = self
                         .peer_relay_host
                         .read()
@@ -1698,11 +1697,12 @@ impl PathLayer {
                                     | RELAY_KEEPALIVE_ACK
                             ) {
                                 if let Some(platform_key) = self
-                                    .platform_relay_keys
+                                    .platform_relays
                                     .read()
-                                    .expect("platform relay keys")
-                                    .get(&id)
-                                    .copied()
+                                    .expect("platform relays")
+                                    .iter()
+                                    .find(|(rid, _)| rid == &id)
+                                    .map(|(_, key)| *key)
                                 {
                                     if self.handle_platform_recv_control(
                                         &id,
@@ -2131,6 +2131,7 @@ impl PathLayer {
                     now = self.announce_network_change().await;
                     last_candidates = now;
                 }
+                #[cfg(feature = "daemon")]
                 if let Some(host) = self
                     .peer_relay_host
                     .read()
@@ -2274,6 +2275,7 @@ impl PathLayer {
     }
 
     /// Installs the daemon-only peer-relay forwarding host hook.
+    #[cfg(feature = "daemon")]
     pub fn install_peer_relay_host(&self, host: Arc<dyn peer_relay::PeerRelayHost>) {
         let (allowed, local_net) = {
             let pr = self.peer_relay.lock().expect("peer relay");
@@ -2291,9 +2293,11 @@ impl PathLayer {
 
     /// Applies an authoritative `peer_relays` push event from the control plane.
     pub fn on_peer_relays_event(&self, event: PeerRelaysEvent) {
-        let (changed, local_net) = {
+        #[cfg(feature = "daemon")]
+        let (changed, local_net);
+        {
             let mut pr = self.peer_relay.lock().expect("peer relay");
-            let changed = pr.apply_peer_relays(event);
+            let c = pr.apply_peer_relays(event);
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
             let has_cand = pr.has_candidates();
@@ -2311,8 +2315,15 @@ impl PathLayer {
             {
                 self.peer_relay_fast_tick.store(true, Ordering::Release);
             }
-            (changed, pr.local_net())
-        };
+            #[cfg(feature = "daemon")]
+            {
+                changed = c;
+                local_net = pr.local_net();
+            }
+            #[cfg(not(feature = "daemon"))]
+            let _ = c;
+        }
+        #[cfg(feature = "daemon")]
         if let Some(allowed) = changed {
             if let Some(host) = self
                 .peer_relay_host
@@ -2334,6 +2345,7 @@ impl PathLayer {
         }
         match event.kind {
             PeerRelayPunchKind::Punch => {
+                #[cfg(feature = "daemon")]
                 if let (Some(host), Some(nonce), Some(addrs)) = (
                     self.peer_relay_host
                         .read()
@@ -2391,6 +2403,7 @@ impl PathLayer {
                 .store(false, Ordering::Release);
             self.peer_relay_fast_tick.store(false, Ordering::Release);
         }
+        #[cfg(feature = "daemon")]
         if let Some(host) = self
             .peer_relay_host
             .read()
@@ -2410,6 +2423,7 @@ impl PathLayer {
     }
 
     /// Immediately clears all hosted peer-relay sessions (e.g. on local `latchet set relay off`).
+    #[cfg(feature = "daemon")]
     pub fn clear_peer_relay_host_sessions(&self) {
         if let Some(host) = self
             .peer_relay_host
@@ -2429,6 +2443,7 @@ impl PathLayer {
     }
 
     /// Snapshot of daemon peer-relay host aggregate counters, or `None` for SDK/client-only nodes.
+    #[cfg(feature = "daemon")]
     pub fn peer_relay_host_stats(&self) -> Option<peer_relay::PeerRelayHostStats> {
         self.peer_relay_host
             .read()
@@ -2469,6 +2484,7 @@ impl PathLayer {
             first,
             RELAY_HELLO | RELAY_AUTH | RELAY_SEND | RELAY_KEEPALIVE
         ) {
+            #[cfg(feature = "daemon")]
             if let Some(host) = self
                 .peer_relay_host
                 .read()
@@ -2490,6 +2506,8 @@ impl PathLayer {
                     &mut emit_platform,
                 );
             }
+            #[cfg(not(feature = "daemon"))]
+            let _ = platform_relay_key;
             return true;
         }
         // 2. Relay-to-node frames (0x21, 0x24, 0x25, 0x27, 0x28, 0x2A) arriving from a chained peer relay.
@@ -2545,6 +2563,7 @@ impl PathLayer {
         platform_relay_key: NodeId,
         dst: NodeId,
     ) {
+        #[cfg(feature = "daemon")]
         if let Some(host) = self
             .peer_relay_host
             .read()
@@ -2553,6 +2572,8 @@ impl PathLayer {
         {
             host.on_platform_peer_gone(platform_relay_key, dst);
         }
+        #[cfg(not(feature = "daemon"))]
+        let _ = platform_relay_key;
         let now = std::time::Instant::now();
         let mut pr = self.peer_relay.lock().expect("peer relay");
         pr.on_platform_peer_gone(platform_relay_id, dst, now);
@@ -2582,13 +2603,15 @@ impl PathLayer {
     }
 
     /// Encapsulates `bytes` in a platform relay `0x26 SEND(dst, bytes)` addressed by platform relay key.
+    #[cfg(feature = "daemon")]
     fn send_via_platform_relay_key(&self, platform_relay_key: NodeId, dst: NodeId, bytes: &[u8]) {
         let relay_id = self
-            .platform_relay_ids
+            .platform_relays
             .read()
-            .expect("platform relay ids")
-            .get(&platform_relay_key)
-            .cloned();
+            .expect("platform relays")
+            .iter()
+            .find(|(_, key)| *key == platform_relay_key)
+            .map(|(rid, _)| rid.clone());
         if let Some(relay_id) = relay_id {
             self.send_via_platform_relay_id(&relay_id, dst, bytes);
         }
@@ -2623,7 +2646,7 @@ impl PathLayer {
                     let _ = tx.try_send(PeerRelayWakeParams {
                         relay,
                         peer,
-                        nonce: hex::encode(nonce),
+                        nonce: hex::encode(&nonce[..]),
                     });
                 }
             }
@@ -2657,39 +2680,39 @@ impl PathLayer {
             .collect();
         {
             let mut dialing = self.peer_relay_dialing.lock().expect("peer relay dialing");
-            dialing.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(15));
-            for &key in dialing.keys() {
+            dialing.retain(|(_, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(15));
+            for &(key, _) in dialing.iter() {
                 if !connected_keys.contains(&key) {
                     connected_keys.push(key);
                 }
             }
         }
-        let peer_homes: HashMap<PeerKey, Option<RelayId>> = {
+        let peer_homes: Vec<Option<RelayId>> = {
             let peers = self.peers.lock().expect("peer table");
             connected_keys
                 .iter()
-                .map(|&k| (k, peers.get(&k).and_then(|p| p.home_relay.clone())))
+                .map(|k| peers.get(k).and_then(|p| p.home_relay.clone()))
                 .collect()
         };
-        let mut ready_platform_relays = HashSet::new();
-        let mut platform_states: HashMap<RelayId, (bool, bool, Option<f64>)> = HashMap::new();
+        let mut ready_platform_relays: Vec<RelayId> = Vec::new();
+        let mut platform_states: Vec<(RelayId, bool, bool, Option<f64>)> = Vec::new();
         {
             let relays = self.relays.lock().expect("relay table");
             for (id, handle) in relays.iter() {
                 match *handle.state.borrow() {
                     relay_client::State::Ready { rtt, transport, .. } => {
-                        ready_platform_relays.insert(id.clone());
+                        ready_platform_relays.push(id.clone());
                         let is_tcp = matches!(transport, relay_client::RelayTransport::Tcp);
                         let rtt_ms = rtt.map(|d| d.as_secs_f64() * 1000.0);
-                        platform_states.insert(id.clone(), (true, is_tcp, rtt_ms));
+                        platform_states.push((id.clone(), true, is_tcp, rtt_ms));
                     }
                     _ => {
-                        platform_states.insert(id.clone(), (false, false, None));
+                        platform_states.push((id.clone(), false, false, None));
                     }
                 }
             }
         }
-        let direct_states: HashMap<PeerKey, (bool, Option<f64>)> = {
+        let direct_states: Vec<(bool, Option<f64>)> = {
             let direct = self.direct.lock().expect("direct path");
             connected_keys
                 .iter()
@@ -2697,22 +2720,24 @@ impl PathLayer {
                     let id = NodeId::from_bytes(k);
                     let is_direct = matches!(direct.path_to(id), Some(PathKind::Direct));
                     let rtt_ms = direct.rtt_ms(id).map(f64::from);
-                    (k, (is_direct, rtt_ms))
+                    (is_direct, rtt_ms)
                 })
                 .collect()
         };
         let quic_query = self.quic_stats.read().expect("quic stats query").clone();
         let inputs: Vec<peer_relay::PeerEvalInput> = connected_keys
             .into_iter()
-            .map(|peer_key| {
-                let (direct_ready, direct_rtt_ms) = direct_states
-                    .get(&peer_key)
-                    .copied()
-                    .unwrap_or((false, None));
-                let (platform_ready, platform_tcp, platform_rtt_ms) = peer_homes
-                    .get(&peer_key)
-                    .and_then(|h| h.as_ref())
-                    .and_then(|id| platform_states.get(id).copied())
+            .zip(peer_homes)
+            .zip(direct_states)
+            .map(|((peer_key, home), (direct_ready, direct_rtt_ms))| {
+                let (platform_ready, platform_tcp, platform_rtt_ms) = home
+                    .as_ref()
+                    .and_then(|id| {
+                        platform_states
+                            .iter()
+                            .find(|(rid, ..)| rid == id)
+                            .map(|(_, ready, tcp, rtt)| (*ready, *tcp, *rtt))
+                    })
                     .unwrap_or((false, false, None));
                 let quic = quic_query.as_ref().and_then(|q| q(&peer_key));
                 peer_relay::PeerEvalInput {
@@ -3016,6 +3041,7 @@ impl PathLayer {
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
         }
+        #[cfg(feature = "daemon")]
         if let Some(host) = self
             .peer_relay_host
             .read()

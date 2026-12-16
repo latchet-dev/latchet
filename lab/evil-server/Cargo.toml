@@ -24,7 +24,7 @@ path = "src/main.rs"
 
 [dependencies]
 latchet-proto = { path = "../../crates/latchet-proto" }
-latchet-core = { path = "../../crates/latchet-core" }
+latchet-core = { path = "../../crates/latchet-core", features = ["daemon"] }
 latchet-relay-core = { path = "../../crates/latchet-relay-core" }
 latchet-server = { path = "../../crates/latchet-server" }
 ring = "0.17"

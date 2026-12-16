@@ -186,7 +186,7 @@ cli node_e "$STATE_B" expose add 9002 --target 127.0.0.1:9002 >/dev/null
 cli node_b "$STATE_A" forward add 19002 app-b:9002 >/dev/null
 
 # 1. Establish active forwarding via peer relay R.
-read -r init_path init_s < <(wait_path_prefix "peer-relay:pr-" 40 || true)
+read -r init_path _ < <(wait_path_prefix "peer-relay:pr-" 40 || true)
 case "$init_path" in
     peer-relay:pr-*) mark initial-peer-relay true "$init_path" ;;
     *) mark initial-peer-relay false "got=$init_path" ;;

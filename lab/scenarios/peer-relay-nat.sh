@@ -294,7 +294,7 @@ else
     mark transfer-sha256 false "$meas"
 fi
 
-# Verify R's status, active_sessions==2, bytes_relayed>0, zero peer NodeId leak, zero extra ports, zero peers.
+# Verify R's status, active_sessions==2, bytes_relayed>0, no peer NodeId leak, no extra UDP ports, and empty peer map.
 r_status="$(cli node_j "$STATE_R" status)"
 r_peers="$(cli node_j "$STATE_R" peers)"
 udp_ports_after="$(lab_compose exec -T node_j sh -c "ss -lunp 2>/dev/null | grep -c 'latchet' || true" | tr -d '\r ')"

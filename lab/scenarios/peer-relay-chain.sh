@@ -17,7 +17,7 @@
 #      A uses `peer-relay:pr-...`, B uses `peer-relay-chained:pr-...`.
 #   2. Full-MTU bulk transfer (4 MiB with 4 KiB chunks -> exercises 1280-byte
 #      peer-relay payload cap without MTU blackhole); measures chained throughput & RTT.
-#   3. Unblocking A <-> B upgrades seamlessly to `direct` without dropping traffic;
+#   3. Unblocking A <-> B upgrades to `direct` without dropping traffic;
 #      measures direct RTT.
 #
 # Usage: lab/scenarios/peer-relay-chain.sh
@@ -263,7 +263,7 @@ else
     mark chained-mtu-transfer false "$meas"
 fi
 
-# Unblock direct UDP between A and B -> must upgrade seamlessly to `direct`.
+# Unblock direct UDP between A and B -> must upgrade to `direct`.
 flush_fw
 direct_ok=false
 deadline=$((SECONDS + 35))

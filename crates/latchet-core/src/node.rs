@@ -724,14 +724,18 @@ struct Inner {
     #[cfg(feature = "router")]
     router_enabler: Option<RouterEnabler>,
     /// True when this node offers to host peer relays (daemon-only; SDKs default to false).
+    #[cfg(feature = "daemon")]
     peer_relay_offer_host: AtomicBool,
     /// False on the current control connection if the server returned `unknown_method` on `set_peer_relay`.
     peer_relay_server_supported: AtomicBool,
-    /// Signals the peer-relay control loop to send `set_peer_relay`.
-    peer_relay_dirty: mpsc::Sender<()>,
+    /// True when `set_services` needs to be sent by `publish_loop`.
+    services_dirty: AtomicBool,
+    /// True when `set_peer_relay` needs to be sent by `publish_loop`.
+    peer_relay_dirty: AtomicBool,
     /// Outbound channel for `peer_relay_wake` requests from `PathLayer`.
     peer_relay_wake_tx: mpsc::Sender<latchet_proto::control::PeerRelayWakeParams>,
     /// Optional daemon peer-relay host hook installed before or after `start_network`.
+    #[cfg(feature = "daemon")]
     peer_relay_host: RwLock<Option<Arc<dyn path::peer_relay::PeerRelayHost>>>,
     /// Most recent `peer_relays` event received before `path` was ready.
     last_peer_relays: Mutex<Option<latchet_proto::control::PeerRelaysEvent>>,
@@ -842,6 +846,12 @@ impl Inner {
     }
 
     fn mark_services_dirty(&self) {
+        self.services_dirty.store(true, Ordering::Release);
+        let _ = self.dirty_services.try_send(());
+    }
+
+    fn mark_peer_relay_dirty(&self) {
+        self.peer_relay_dirty.store(true, Ordering::Release);
         let _ = self.dirty_services.try_send(());
     }
 
@@ -1323,7 +1333,6 @@ impl Node {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (reports, report_rx) = mpsc::channel(REPORT_QUEUE);
         let (dirty_services, dirty_rx) = mpsc::channel(4);
-        let (peer_relay_dirty, peer_relay_dirty_rx) = mpsc::channel(4);
         let (peer_relay_wake_tx, peer_relay_wake_rx) = mpsc::channel(16);
         let (connection, _) = watch::channel(ConnectionState::Connecting);
         let (map_version, _) = watch::channel(0u64);
@@ -1346,10 +1355,13 @@ impl Node {
                 router: AtomicBool::new(wants_router),
                 #[cfg(feature = "router")]
                 router_enabler,
+                #[cfg(feature = "daemon")]
                 peer_relay_offer_host: AtomicBool::new(false),
                 peer_relay_server_supported: AtomicBool::new(true),
-                peer_relay_dirty,
+                services_dirty: AtomicBool::new(false),
+                peer_relay_dirty: AtomicBool::new(false),
                 peer_relay_wake_tx,
+                #[cfg(feature = "daemon")]
                 peer_relay_host: RwLock::new(None),
                 last_peer_relays: Mutex::new(None),
                 power_mode: Mutex::new(None),
@@ -1394,10 +1406,9 @@ impl Node {
         let tasks = vec![
             tokio::spawn(dispatch_loop(node.inner.clone(), control_rx)),
             tokio::spawn(report_loop(node.inner.clone(), report_rx)),
-            tokio::spawn(publish_loop(node.inner.clone(), dirty_rx)),
-            tokio::spawn(peer_relay_control_loop(
+            tokio::spawn(publish_loop(
                 node.inner.clone(),
-                peer_relay_dirty_rx,
+                dirty_rx,
                 peer_relay_wake_rx,
             )),
             tokio::spawn(control_supervisor(node.inner.clone(), control_events)),
@@ -1672,6 +1683,7 @@ impl Node {
     }
 
     /// Installs the daemon-only peer-relay host hook on this node.
+    #[cfg(feature = "daemon")]
     pub fn install_peer_relay_host(&self, host: Arc<dyn path::peer_relay::PeerRelayHost>) {
         *write(&self.inner.peer_relay_host) = Some(host.clone());
         if let Some(path) = read(&self.inner.path).as_ref() {
@@ -1681,6 +1693,7 @@ impl Node {
 
     /// Builds and installs a daemon-only peer-relay host using this node's Ed25519
     /// identity without exposing the raw seed outside the constructor closure.
+    #[cfg(feature = "daemon")]
     pub fn install_peer_relay_host_with<F>(&self, build: F)
     where
         F: FnOnce(NodeId, &[u8; 32]) -> Arc<dyn path::peer_relay::PeerRelayHost>,
@@ -1700,6 +1713,7 @@ impl Node {
     ///
     /// Defaults to `false` (SDK/client-only). The CLI daemon enables it unless opted out locally.
     /// Turning this off immediately clears all hosted peer-relay sessions (`<= 1 s`).
+    #[cfg(feature = "daemon")]
     pub fn set_peer_relay_offer_host(&self, offer_host: bool) {
         self.inner
             .peer_relay_offer_host
@@ -1709,10 +1723,11 @@ impl Node {
                 path.clear_peer_relay_host_sessions();
             }
         }
-        let _ = self.inner.peer_relay_dirty.try_send(());
+        self.inner.mark_peer_relay_dirty();
     }
 
     /// True when local configuration allows offering to host peer relays.
+    #[cfg(feature = "daemon")]
     pub fn peer_relay_offer_host(&self) -> bool {
         self.inner.peer_relay_offer_host.load(Ordering::Acquire)
     }
@@ -1725,6 +1740,7 @@ impl Node {
     }
 
     /// Aggregate statistics from the installed daemon peer-relay host, or `None` for client-only nodes.
+    #[cfg(feature = "daemon")]
     pub fn peer_relay_host_stats(&self) -> Option<path::peer_relay::PeerRelayHostStats> {
         read(&self.inner.path)
             .as_ref()
@@ -1842,6 +1858,7 @@ impl Node {
         *write(&self.inner.path_shutdown) = Some(shutdown);
         *write(&self.inner.data_plane) = plane.clone();
         path.set_peer_relay_wake_tx(self.inner.peer_relay_wake_tx.clone());
+        #[cfg(feature = "daemon")]
         if let Some(host) = read(&self.inner.peer_relay_host).clone() {
             path.install_peer_relay_host(host);
         }
@@ -3185,7 +3202,7 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
     if let Some(path) = read(&inner.path).as_ref() {
         path.on_peer_relay_control_reconnected();
     }
-    let _ = inner.peer_relay_dirty.try_send(());
+    inner.mark_peer_relay_dirty();
     Ok(())
 }
 
@@ -3435,53 +3452,9 @@ async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent
     }
 }
 
-/// Publishes the ports this node listens on, coalescing bursts of changes.
-async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
-    let mut silent = inner.silent.subscribe();
-    while dirty.recv().await.is_some() {
-        if inner.is_stopped() {
-            return;
-        }
-        if *silent.borrow_and_update() {
-            while *silent.borrow_and_update() {
-                if silent.changed().await.is_err() || inner.is_stopped() {
-                    return;
-                }
-            }
-        }
-        // A listener set often changes in bursts; one request per burst is
-        // enough and stays inside the protocol's rate limit.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        while dirty.try_recv().is_ok() {}
-        if *silent.borrow_and_update() {
-            continue;
-        }
-        let mut attempts = 0u32;
-        loop {
-            let Some(handle) = inner.control_handle() else {
-                break;
-            };
-            match handle
-                .set_services(inner.services_snapshot(), inner.offers_snapshot())
-                .await
-            {
-                Ok(()) => break,
-                Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
-                    attempts += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(error) => {
-                    debug!(%error, "publishing the services failed");
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// Drives peer-relay capability declaration (`set_peer_relay`) and on-demand
-/// NAT punch / wake requests (`peer_relay_wake`), downgrading cleanly on 0.2.x servers.
-async fn peer_relay_control_loop(
+/// Publishes the ports this node listens on, peer-relay capability declarations,
+/// and on-demand peer-relay NAT punch / wake requests, coalescing bursts of changes.
+async fn publish_loop(
     inner: Arc<Inner>,
     mut dirty: mpsc::Receiver<()>,
     mut wakes: mpsc::Receiver<latchet_proto::control::PeerRelayWakeParams>,
@@ -3502,40 +3475,67 @@ async fn peer_relay_control_loop(
                 if dirty_msg.is_none() {
                     return;
                 }
-                // Coalesce quick bursts (e.g. startup registration + daemon offer_host setup).
+                // A listener or capability set often changes in bursts; one request per burst
+                // stays inside the protocol's rate limit.
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 while dirty.try_recv().is_ok() {}
                 if inner.is_stopped() || *silent.borrow_and_update() {
                     continue;
                 }
-                if !inner.peer_relay_server_supported.load(Ordering::Acquire) {
-                    continue;
-                }
-                let mut attempts = 0u32;
-                loop {
-                    let Some(handle) = inner.control_handle() else {
-                        break;
-                    };
-                    let offer_host = inner.peer_relay_offer_host.load(Ordering::Acquire);
-                    match handle.set_peer_relay(true, offer_host).await {
-                        Ok(()) => break,
-                        Err(error) if error.code == ErrorCode::UnknownMethod => {
-                            debug!("control server does not support peer relays; disabling for this connection");
-                            inner
-                                .peer_relay_server_supported
-                                .store(false, Ordering::Release);
-                            if let Some(path) = read(&inner.path).as_ref() {
-                                path.on_peer_relay_server_unsupported();
+                if inner.services_dirty.swap(false, Ordering::AcqRel) {
+                    let mut attempts = 0u32;
+                    loop {
+                        let Some(handle) = inner.control_handle() else {
+                            break;
+                        };
+                        match handle
+                            .set_services(inner.services_snapshot(), inner.offers_snapshot())
+                            .await
+                        {
+                            Ok(()) => break,
+                            Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
+                                attempts += 1;
+                                tokio::time::sleep(Duration::from_secs(1)).await;
                             }
-                            break;
+                            Err(error) => {
+                                debug!(%error, "publishing the services failed");
+                                break;
+                            }
                         }
-                        Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
-                            attempts += 1;
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                        Err(error) => {
-                            debug!(%error, "set_peer_relay failed");
+                    }
+                }
+                if inner.peer_relay_dirty.swap(false, Ordering::AcqRel)
+                    && inner.peer_relay_server_supported.load(Ordering::Acquire)
+                {
+                    let mut attempts = 0u32;
+                    loop {
+                        let Some(handle) = inner.control_handle() else {
                             break;
+                        };
+                        #[cfg(feature = "daemon")]
+                        let offer_host = inner.peer_relay_offer_host.load(Ordering::Acquire);
+                        #[cfg(not(feature = "daemon"))]
+                        let offer_host = false;
+                        match handle.set_peer_relay(true, offer_host).await {
+                            Ok(()) => break,
+                            Err(error) if error.code == ErrorCode::UnknownMethod => {
+                                debug!("control server does not support peer relays; disabling for this connection");
+                                inner
+                                    .peer_relay_server_supported
+                                    .store(false, Ordering::Release);
+                                if let Some(path) = read(&inner.path).as_ref() {
+                                    path.on_peer_relay_server_unsupported();
+                                }
+                                break;
+                            }
+                            Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
+                                attempts += 1;
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+                            Err(error) => {
+                                debug!(%error, "set_peer_relay failed");
+                                break;
+                            }
                         }
                     }
                 }

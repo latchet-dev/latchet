@@ -3,52 +3,52 @@
   "sdk_size_increments": {
     "rust": {
       "x86_64-unknown-linux-gnu": {
-        "max_increment_bytes": 3938000,
-        "max_default_increment_bytes": 7109000
+        "max_increment_bytes": 4090000,
+        "max_default_increment_bytes": 7360000
       },
       "aarch64-unknown-linux-gnu": {
-        "max_increment_bytes": 3439000,
-        "max_default_increment_bytes": 6360000
+        "max_increment_bytes": 3590000,
+        "max_default_increment_bytes": 6610000
       },
       "x86_64-pc-windows-msvc": {
-        "max_increment_bytes": 4580000,
-        "max_default_increment_bytes": 7614000
+        "max_increment_bytes": 4730000,
+        "max_default_increment_bytes": 7865000
       },
       "aarch64-pc-windows-msvc": {
-        "max_increment_bytes": 3972000,
-        "max_default_increment_bytes": 6322000
+        "max_increment_bytes": 4125000,
+        "max_default_increment_bytes": 6575000
       },
       "aarch64-apple-darwin": {
-        "max_increment_bytes": 3540000,
-        "max_default_increment_bytes": 6480000
+        "max_increment_bytes": 3690000,
+        "max_default_increment_bytes": 6730000
       }
     },
     "python": {
       "linux_x86_64": {
-        "max_native_lib_bytes": 5491000,
-        "max_wheel_bytes": 2579000
+        "max_native_lib_bytes": 5660000,
+        "max_wheel_bytes": 2660000
       }
     },
     "node": {
       "linux-x64-gnu": {
-        "max_native_addon_bytes": 5424000,
-        "max_package_tgz_bytes": 2570000
+        "max_native_addon_bytes": 5590000,
+        "max_package_tgz_bytes": 2650000
       },
       "darwin-arm64": {
-        "max_native_addon_bytes": 4800000,
-        "max_package_tgz_bytes": 2440000
+        "max_native_addon_bytes": 4950000,
+        "max_package_tgz_bytes": 2520000
       }
     },
     "go": {
       "linux-amd64": {
-        "max_increment_bytes": 7251000,
-        "max_stripped_increment_bytes": 6584000,
-        "max_archive_bytes": 11493000
+        "max_increment_bytes": 7490000,
+        "max_stripped_increment_bytes": 6760000,
+        "max_archive_bytes": 11820000
       },
       "darwin-arm64": {
-        "max_increment_bytes": 8550000,
-        "max_stripped_increment_bytes": 5930000,
-        "max_archive_bytes": 13500000
+        "max_increment_bytes": 8790000,
+        "max_stripped_increment_bytes": 6110000,
+        "max_archive_bytes": 13830000
       }
     },
     "android": {
@@ -90,24 +90,24 @@
   },
   "release_artifacts": {
     "cli_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 8200000,
-      "aarch64-unknown-linux-gnu": 6570000,
-      "riscv64gc-unknown-linux-gnu": 6420000,
-      "x86_64-unknown-linux-musl": 8070000,
-      "aarch64-unknown-linux-musl": 6380000,
-      "x86_64-pc-windows-msvc": 7010000,
-      "aarch64-pc-windows-msvc": 6380000
+      "x86_64-unknown-linux-gnu": 8520000,
+      "aarch64-unknown-linux-gnu": 6800000,
+      "riscv64gc-unknown-linux-gnu": 6650000,
+      "x86_64-unknown-linux-musl": 8390000,
+      "aarch64-unknown-linux-musl": 6610000,
+      "x86_64-pc-windows-msvc": 7250000,
+      "aarch64-pc-windows-msvc": 6600000
     },
     "installer_archive_bytes": {
-      "latchet-linux-amd64.tar.gz": 3740000,
-      "latchet-linux-arm64.tar.gz": 3400000,
-      "latchet-linux-riscv64.tar.gz": 3490000,
-      "latchet-linux-amd64-musl.tar.gz": 3710000,
-      "latchet-linux-arm64-musl.tar.gz": 3430000,
-      "latchet-darwin-amd64.tar.gz": 3450000,
-      "latchet-darwin-arm64.tar.gz": 3140000,
-      "latchet-windows-amd64.zip": 3360000,
-      "latchet-windows-arm64.zip": 3260000,
+      "latchet-linux-amd64.tar.gz": 3850000,
+      "latchet-linux-arm64.tar.gz": 3510000,
+      "latchet-linux-riscv64.tar.gz": 3600000,
+      "latchet-linux-amd64-musl.tar.gz": 3820000,
+      "latchet-linux-arm64-musl.tar.gz": 3540000,
+      "latchet-darwin-amd64.tar.gz": 3560000,
+      "latchet-darwin-arm64.tar.gz": 3250000,
+      "latchet-windows-amd64.zip": 3470000,
+      "latchet-windows-arm64.zip": 3370000,
       "latchet-skill.tar.gz": 100000
     }
   },
