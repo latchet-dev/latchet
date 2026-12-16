@@ -1302,9 +1302,8 @@ impl ControlClient {
                                     None
                                 }
                                 PushEvent::AccessRequestUpdate(update) => {
-                                    let _ = view.on_other_event();
                                     outbox.push(ControlEvent::AccessRequestUpdate(update));
-                                    None
+                                    Some(view.on_other_event())
                                 }
                                 PushEvent::Unknown { .. } => {
                                     let _ = view.on_other_event();
@@ -2459,6 +2458,9 @@ mod tests {
         /// Negotiate no control ALPN, as a server that does not speak this
         /// protocol would.
         no_alpn: bool,
+        /// Send a partial netmap_part followed by an access_request_update
+        /// push to verify the client resyncs and flushes the update immediately.
+        interrupt_netmap_part_with_access_update: bool,
         /// A notice the register result carries.
         register_notice: Option<String>,
         /// A control endpoint list the register result carries.
@@ -2568,7 +2570,35 @@ mod tests {
                 }
                 Method::WatchNetmap => {
                     respond(&mut write_half, Response::ok(request.id)).await?;
-                    if behaviour.push_netmap {
+                    if behaviour.interrupt_netmap_part_with_access_update {
+                        push_event(
+                            &mut write_half,
+                            PushEvent::Part(Box::new(latchet_proto::netmap::NetmapPart::new(
+                                2,
+                                0,
+                                2,
+                                b"{\"partial\":true}",
+                            ))),
+                        )
+                        .await?;
+                        push_event(
+                            &mut write_half,
+                            PushEvent::AccessRequestUpdate(Box::new(
+                                latchet_proto::control::AccessRequestUpdate {
+                                    id: "ar_01j9x7k2m4p8q3r6s5t1v0w2yz".to_owned(),
+                                    target: "db".to_owned(),
+                                    proto: latchet_proto::policy::Proto::Tcp,
+                                    port: 5432,
+                                    status: latchet_proto::control::AccessRequestStatus::Denied,
+                                    note: Some("Use db-ro".to_owned()),
+                                    created_at: 1000,
+                                    expires_at: 2000,
+                                    decided_at: Some(1050),
+                                },
+                            )),
+                        )
+                        .await?;
+                    } else if behaviour.push_netmap {
                         push_event(
                             &mut write_half,
                             PushEvent::Netmap(Box::new(sample_map(peer_key))),
@@ -3421,6 +3451,58 @@ mod tests {
                 break;
             }
         }
+
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn access_request_update_interrupting_netmap_part_triggers_resync_and_flushes() {
+        let behaviour = Arc::new(Behaviour {
+            interrupt_netmap_part_with_access_update: true,
+            ..Behaviour::default()
+        });
+        let address = spawn_server(Arc::clone(&behaviour)).await;
+        let (events, mut received) = mpsc::channel(16);
+        let (handle, task) = ControlClient::new(test_config(address)).start(events);
+        let task = tokio::spawn(task);
+
+        let update = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let ControlEvent::AccessRequestUpdate(update) = next_event(&mut received).await {
+                    return update;
+                }
+            }
+        })
+        .await
+        .expect("access_request_update should flush immediately");
+        assert_eq!(update.id, "ar_01j9x7k2m4p8q3r6s5t1v0w2yz");
+        assert_eq!(
+            update.status,
+            latchet_proto::control::AccessRequestStatus::Denied
+        );
+
+        // Wait briefly for the server task to record the resync request triggered by
+        // the interrupted netmap_part sequence.
+        let saw_resync = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if behaviour
+                    .received
+                    .lock()
+                    .expect("record mutex")
+                    .contains(&Method::NetmapResync)
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            saw_resync,
+            "interrupting a netmap_part sequence with access_request_update must trigger netmap_resync"
+        );
 
         handle.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;

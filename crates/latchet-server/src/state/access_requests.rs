@@ -256,7 +256,7 @@ fn trim_access_requests(state: &mut ServerState) {
     }
 }
 
-fn resolve_target_selector(state: &ServerState, target: &str, now: u64) -> Option<Selector> {
+fn resolve_target_selectors(state: &ServerState, target: &str, now: u64) -> Vec<Selector> {
     let active_node = |pred: &dyn Fn(&super::NodeRecord) -> bool| {
         state
             .nodes
@@ -267,42 +267,64 @@ fn resolve_target_selector(state: &ServerState, target: &str, now: u64) -> Optio
     if target.len() == 64 {
         if let Ok(key) = target.parse::<NodeId>() {
             if let Some(node) = active_node(&|node| node.id == key) {
-                return Some(Selector::Node(node.name.clone()));
+                return vec![Selector::Node(node.name.clone())];
             }
         }
     }
 
     if !target.contains('.') {
         if let Some(node) = active_node(&|node| node.name.as_str() == target) {
-            return Some(Selector::Node(node.name.clone()));
+            return vec![Selector::Node(node.name.clone())];
         }
     } else {
         let dot_suffix = format!(".{}", state.network.suffix.to_ascii_lowercase());
         if let Some(short) = target.strip_suffix(&dot_suffix) {
             if !short.contains('.') && NodeName::parse(short).is_ok() {
                 if let Some(node) = active_node(&|node| node.name.as_str() == short) {
-                    return Some(Selector::Node(node.name.clone()));
+                    return vec![Selector::Node(node.name.clone())];
                 }
             }
         }
     }
 
     if let Some(def) = state.names.iter().find(|def| def.name == target) {
-        if let Some(source) = def.targets.first() {
-            match source {
-                NameSource::Node { key } => {
-                    if let Some(node) = active_node(&|node| node.id == *key) {
-                        return Some(Selector::Node(node.name.clone()));
-                    }
-                }
-                NameSource::Tag { tag } => {
-                    return Some(Selector::Tag(tag.clone()));
+        let mut out = Vec::new();
+        for source in &def.targets {
+            let sel = match source {
+                NameSource::Node { key } => active_node(&|node| node.id == *key)
+                    .map(|node| Selector::Node(node.name.clone())),
+                NameSource::Tag { tag } => Some(Selector::Tag(tag.clone())),
+            };
+            if let Some(sel) = sel {
+                if !out.contains(&sel) {
+                    out.push(sel);
                 }
             }
         }
+        return out;
     }
 
-    None
+    Vec::new()
+}
+
+fn format_resolved_selectors(selectors: &[Selector]) -> Option<String> {
+    if selectors.is_empty() {
+        None
+    } else {
+        Some(
+            selectors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+}
+
+fn request_seq(id: &str) -> u64 {
+    id.strip_prefix("ar_")
+        .and_then(|rest| rest.parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 fn admin_view(state: &ServerState, req: &AccessRequestStored, now: u64) -> AdminAccessRequestView {
@@ -313,7 +335,7 @@ fn admin_view(state: &ServerState, req: &AccessRequestStored, now: u64) -> Admin
         .map(|node| node.name.as_str().to_owned())
         .unwrap_or_else(|| req.requester_name.clone());
     let resolved_target =
-        resolve_target_selector(state, &req.target, now).map(|sel| sel.to_string());
+        format_resolved_selectors(&resolve_target_selectors(state, &req.target, now));
     AdminAccessRequestView {
         id: req.id.clone(),
         requester_id: req.requester_id.to_hex(),
@@ -620,6 +642,7 @@ impl Server {
         requests.sort_by(|a, b| {
             b.created_at
                 .cmp(&a.created_at)
+                .then_with(|| request_seq(&b.id).cmp(&request_seq(&a.id)))
                 .then_with(|| b.id.cmp(&a.id))
         });
         Ok(ListAccessRequestsResult { requests })
@@ -730,17 +753,17 @@ impl Server {
                 })?;
             let src_selector = Selector::Node(requester.name.clone());
 
-            let dst_selector =
-                resolve_target_selector(state, &req.target, now).ok_or_else(|| {
-                    ErrorObject::new(
-                        ErrorCode::NotFound,
-                        format!(
-                            "No active node or custom name matches target {:?} in this network.",
-                            req.target
-                        ),
-                    )
-                    .with_hint("Wait for the target node to join, or deny this request.")
-                })?;
+            let dst_selectors = resolve_target_selectors(state, &req.target, now);
+            if dst_selectors.is_empty() {
+                return Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    format!(
+                        "No active node or custom name matches target {:?} in this network.",
+                        req.target
+                    ),
+                )
+                .with_hint("Wait for the target node to join, or deny this request."));
+            }
 
             let pending_proposals = state
                 .proposals
@@ -757,7 +780,7 @@ impl Server {
             let mut candidate_doc = state.policy_document.clone();
             let new_rule = Rule {
                 src: vec![src_selector],
-                dst: vec![dst_selector],
+                dst: dst_selectors,
                 ports: vec![port_spec_for(req.proto, req.port)],
             };
             if !candidate_doc.rules.contains(&new_rule) {
