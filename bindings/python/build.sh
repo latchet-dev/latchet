@@ -178,7 +178,9 @@ build_for() {
     # Bundle the static C runtime so Windows wheels do not depend on VCRUNTIME140.
     extra_target_flags=" -C target-feature=+crt-static"
   elif [[ "$eff_target" == *-linux-musl ]]; then
-    if ! ldd --version 2>&1 | grep -qi musl; then
+    local host_triple
+    host_triple="$(rustc -vV | sed -n 's/^host: //p')"
+    if [[ "$host_triple" != *-linux-musl ]]; then
       echo "build.sh: $eff_target requires a musl host (for example rust:1.89-alpine) to build a musllinux wheel" >&2
       return 1
     fi
