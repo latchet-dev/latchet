@@ -866,21 +866,12 @@ impl ControlClient {
     }
 
     /// Applies an authoritative endpoint list sent by the server in `register`.
-    fn apply_server_endpoints(&mut self, list: Vec<ControlEndpoint>, active: &ControlEndpoint) {
+    fn apply_server_endpoints(&mut self, list: Vec<ControlEndpoint>) {
         let deduped = dedup_endpoints(list);
         if deduped.is_empty() {
             return;
         }
         self.endpoints = deduped;
-        if self.endpoints[0] == *active {
-            self.sticky = None;
-        } else if self.endpoints.contains(active) {
-            if self.sticky.as_ref().map(|(ep, _)| ep) != Some(active) {
-                self.sticky = Some((active.clone(), Instant::now()));
-            }
-        } else {
-            self.sticky = None;
-        }
     }
 
     fn transport_params(&self) -> TransportParams {
@@ -1253,7 +1244,7 @@ impl ControlClient {
         };
         self.registered_once = true;
         if let Some(list) = result.control_endpoint_list() {
-            self.apply_server_endpoints(list, &active_endpoint);
+            self.apply_server_endpoints(list);
         }
         let primary = self.endpoints[0].clone();
         if active_endpoint == primary {
@@ -1265,13 +1256,36 @@ impl ControlClient {
                     "primary control endpoint recovered; switched back to primary endpoint"
                 );
             }
+        } else if !self.endpoints.contains(&active_endpoint) {
+            // The server removed the endpoint we just registered on; do not
+            // keep it sticky so reconnects and probes return to the new primary.
+            self.sticky = None;
+            if self.last_connected.as_ref() != Some(&active_endpoint) {
+                warn!(
+                    primary = %primary,
+                    backup = %active_endpoint,
+                    "connected through retired control endpoint; primary will be probed periodically"
+                );
+            }
         } else {
-            self.sticky = Some((active_endpoint.clone(), Instant::now()));
-            if primary_failed || self.last_connected.as_ref() != Some(&active_endpoint) {
+            // Preserve the original sticky timestamp across routine reconnects
+            // to the same backup so brief disconnects cannot extend the sticky
+            // window indefinitely; only start/refresh the window when we just
+            // observed the primary fail or moved onto a different backup.
+            if primary_failed || self.sticky.as_ref().map(|(ep, _)| ep) != Some(&active_endpoint) {
+                self.sticky = Some((active_endpoint.clone(), Instant::now()));
+            }
+            if primary_failed {
                 warn!(
                     primary = %primary,
                     backup = %active_endpoint,
                     "primary control endpoint unreachable; connected through backup endpoint"
+                );
+            } else if self.last_connected.as_ref() != Some(&active_endpoint) {
+                warn!(
+                    primary = %primary,
+                    backup = %active_endpoint,
+                    "connected through backup control endpoint; primary will be probed periodically"
                 );
             }
         }
@@ -1340,6 +1354,7 @@ impl ControlClient {
             >,
         >;
         let mut probe_in_flight: Option<ProbeFuture> = None;
+        let mut logging_out = false;
         let mut last_frame = Instant::now();
         let mut stop = false;
         // The view turns whole maps, deltas and parts back into one map. It is
@@ -1464,6 +1479,8 @@ impl ControlClient {
                     match command {
                         None | Some(Command::Shutdown) => return Ok(Attempt::Stopped),
                         Some(Command::Logout { reply }) => {
+                            logging_out = true;
+                            probe_in_flight = None;
                             let id = next_id;
                             next_id += 1;
                             match write_request(&mut write_half, id, Method::Logout, &empty_params()).await {
@@ -1563,7 +1580,7 @@ impl ControlClient {
                         }
                     }
                 }
-                _ = primary_probe.tick(), if need_primary_probe && probe_in_flight.is_none() => {
+                _ = primary_probe.tick(), if need_primary_probe && !logging_out && probe_in_flight.is_none() => {
                     probe_in_flight = Some(Box::pin(connect_transport_with(
                         probe_params.clone(),
                         primary.clone(),
@@ -1576,10 +1593,16 @@ impl ControlClient {
                         .await
                 }, if probe_in_flight.is_some() => {
                     probe_in_flight = None;
+                    if logging_out || pending.values().any(|entry| matches!(entry.reply, Reply::Logout(_))) {
+                        // A logout is in flight on this connection; discard the
+                        // probe stream and let logout finish cleanly.
+                        continue;
+                    }
                     match probed {
                         Ok((tls, matched))
                             if tls.get_ref().1.alpn_protocol() == Some(naming::CONTROL_ALPN) =>
                         {
+                            fail_pending(&mut pending, &ConnectionError::Closed);
                             return Ok(Attempt::SwitchToPrimary(StagedPrimary {
                                 endpoint: primary,
                                 tls: Box::new(tls),
@@ -1592,6 +1615,9 @@ impl ControlClient {
                                 primary = %primary,
                                 "primary control endpoint probe did not negotiate control ALPN; staying on backup"
                             );
+                            if self.endpoints.contains(&active_endpoint) {
+                                self.sticky = Some((active_endpoint.clone(), Instant::now()));
+                            }
                         }
                         Err(error) => {
                             debug!(
@@ -1601,7 +1627,9 @@ impl ControlClient {
                             );
                             // We just proved the primary is still unreachable, so
                             // extend the sticky window on the active backup.
-                            self.sticky = Some((active_endpoint.clone(), Instant::now()));
+                            if self.endpoints.contains(&active_endpoint) {
+                                self.sticky = Some((active_endpoint.clone(), Instant::now()));
+                            }
                         }
                     }
                 }
@@ -3301,6 +3329,101 @@ mod tests {
         assert!(
             saw_backup,
             "running client must learn backup from register control_endpoints and fail over without restart"
+        );
+        handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+
+    #[tokio::test]
+    async fn backup_reconnect_does_not_reset_sticky_ttl_and_returns_to_primary_on_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Backup closes every session right after register so the client
+        // reconnects repeatedly while sticky. Primary stays offline initially,
+        // then comes back online before the sticky TTL expires; if reconnects
+        // reset the sticky timestamp, the client would never retry primary.
+        let backup_behaviour = Arc::new(Behaviour {
+            close_after_register: true,
+            ..Behaviour::default()
+        });
+        let backup = spawn_server(Arc::clone(&backup_behaviour)).await;
+        let backup_ep =
+            ControlEndpoint::parse(&format!("127.0.0.1:{}", backup.port())).expect("backup");
+
+        let primary_up = Arc::new(AtomicBool::new(false));
+        let primary_behaviour = Arc::new(Behaviour::default());
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let primary = primary_listener.local_addr().expect("addr");
+        let primary_ep =
+            ControlEndpoint::parse(&format!("127.0.0.1:{}", primary.port())).expect("primary");
+        {
+            let primary_up = Arc::clone(&primary_up);
+            let primary_behaviour = Arc::clone(&primary_behaviour);
+            tokio::spawn(async move {
+                let server = Identity::from_seed(&SERVER_SEED).expect("server identity");
+                let acceptor = TlsAcceptor::from(Arc::new(
+                    tls::server_config_control(&server, Arc::new(AcceptAny)).expect("server tls"),
+                ));
+                while let Ok((stream, _)) = primary_listener.accept().await {
+                    if !primary_up.load(Ordering::Acquire) {
+                        drop(stream);
+                        continue;
+                    }
+                    let acceptor = acceptor.clone();
+                    let behaviour = Arc::clone(&primary_behaviour);
+                    tokio::spawn(async move {
+                        let _ = serve_test_connection(acceptor, stream, behaviour).await;
+                    });
+                }
+            });
+        }
+
+        let mut config = test_config(primary);
+        config.endpoint = primary_ep.clone();
+        config.additional_endpoints = vec![backup_ep.clone()];
+        // Disable background probing via a long interval so only sticky TTL
+        // expiration can return the client to primary on reconnect.
+        config.primary_probe_interval = Duration::from_secs(3600);
+        config.backup_sticky_duration = Duration::from_millis(600);
+
+        let (events, mut received) = mpsc::channel(32);
+        let (handle, task) = ControlClient::new(config).start(events);
+        let task = tokio::spawn(task);
+
+        // Wait for initial failover to backup.
+        let mut saw_backup = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ControlEvent::Endpoint(ep))) =
+                tokio::time::timeout(Duration::from_millis(500), received.recv()).await
+            {
+                if ep == backup_ep {
+                    saw_backup = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_backup, "initial registration must fail over to backup");
+
+        // Primary recovers; once the 600ms sticky window expires, a reconnect
+        // must try primary first and land on primary even though backup keeps
+        // accepting and dropping connections.
+        primary_up.store(true, Ordering::Release);
+        let mut returned_to_primary = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ControlEvent::Endpoint(ep))) =
+                tokio::time::timeout(Duration::from_millis(500), received.recv()).await
+            {
+                if ep == primary_ep {
+                    returned_to_primary = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            returned_to_primary,
+            "sticky window must expire across backup reconnects and retry primary"
         );
         handle.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;

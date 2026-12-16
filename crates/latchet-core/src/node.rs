@@ -606,27 +606,26 @@ impl fmt::Debug for WeakNode {
 struct Join {
     /// Every control endpoint of the network, the one that answered last first.
     endpoints: Mutex<Vec<ControlEndpoint>>,
-    /// The canonical primary control endpoint (first in the token or the last
-    /// `control_endpoints` list from the server).
-    primary: Mutex<ControlEndpoint>,
+    /// Canonical ordered endpoints (`canonical[0]` is the primary endpoint),
+    /// preserved across `promote()` calls so relative backup order does not
+    /// drift when a third or later backup answers.
+    canonical: Mutex<Vec<ControlEndpoint>>,
     token: Option<JoinToken>,
 }
 
 impl Join {
     /// Replaces the list with the one the control plane sent, in its order.
     ///
-    /// The first entry of the server's list becomes the canonical primary
-    /// endpoint. The endpoint that answered last stays first in `endpoints`
-    /// when the new list still has it, so a reconnect does not immediately
-    /// stall on an address that is not answering.
+    /// The server's list becomes the canonical order (first entry is primary).
+    /// The endpoint that answered last stays first in `endpoints` when the new
+    /// list still has it, so a reconnect does not immediately stall on an
+    /// address that is not answering.
     fn replace(&self, list: Vec<ControlEndpoint>) {
         let mut endpoints = lock(&self.endpoints);
-        let mut primary = lock(&self.primary);
+        let mut canonical = lock(&self.canonical);
         let answered = endpoints.first().cloned();
+        *canonical = list.clone();
         let mut list = list;
-        if let Some(first) = list.first() {
-            *primary = first.clone();
-        }
         if let Some(position) = answered.and_then(|at| list.iter().position(|e| *e == at)) {
             list[..=position].rotate_right(1);
         }
@@ -634,7 +633,7 @@ impl Join {
     }
 
     /// Records the endpoint a registration went through as the first to try
-    /// without changing which endpoint is the canonical primary.
+    /// without changing canonical order.
     fn promote(&self, endpoint: &ControlEndpoint) {
         let mut endpoints = lock(&self.endpoints);
         if let Some(position) = endpoints.iter().position(|known| known == endpoint) {
@@ -642,22 +641,17 @@ impl Join {
         }
     }
 
+    fn primary(&self) -> Option<ControlEndpoint> {
+        lock(&self.canonical).first().cloned()
+    }
+
     /// Returns the canonical endpoint order (`primary` first) alongside the
     /// currently preferred backup endpoint when the node last answered on a
     /// non-primary endpoint.
     fn canonical_and_preferred(&self) -> (Vec<ControlEndpoint>, Option<ControlEndpoint>) {
         let endpoints = lock(&self.endpoints);
-        let primary = lock(&self.primary).clone();
+        let canonical = lock(&self.canonical).clone();
         let active = endpoints.first().cloned();
-        let mut canonical = Vec::with_capacity(endpoints.len());
-        if endpoints.contains(&primary) {
-            canonical.push(primary.clone());
-        }
-        for ep in endpoints.iter() {
-            if !canonical.contains(ep) {
-                canonical.push(ep.clone());
-            }
-        }
         let preferred = active.filter(|ep| Some(ep) != canonical.first());
         (canonical, preferred)
     }
@@ -1180,22 +1174,38 @@ impl Node {
         };
 
         let (join, pinned_server_key) = match (&config.token, &saved) {
-            (Some(token), _) => (
-                Join {
-                    endpoints: Mutex::new(token.endpoints()),
-                    primary: Mutex::new(token.endpoint().clone()),
-                    token: Some(token.without_lock_material()),
-                },
-                token.server_key(),
-            ),
-            (None, Some(saved)) => (
-                Join {
-                    endpoints: Mutex::new(saved.endpoints()?),
-                    primary: Mutex::new(saved.primary_endpoint()?),
-                    token: None,
-                },
-                saved.server_key,
-            ),
+            (Some(token), _) => {
+                let endpoints = token.endpoints();
+                (
+                    Join {
+                        endpoints: Mutex::new(endpoints.clone()),
+                        canonical: Mutex::new(endpoints),
+                        token: Some(token.without_lock_material()),
+                    },
+                    token.server_key(),
+                )
+            }
+            (None, Some(saved)) => {
+                let endpoints = saved.endpoints()?;
+                let primary = saved.primary_endpoint()?;
+                let mut canonical = Vec::with_capacity(endpoints.len());
+                if endpoints.contains(&primary) {
+                    canonical.push(primary);
+                }
+                for ep in &endpoints {
+                    if !canonical.contains(ep) {
+                        canonical.push(ep.clone());
+                    }
+                }
+                (
+                    Join {
+                        endpoints: Mutex::new(endpoints),
+                        canonical: Mutex::new(canonical),
+                        token: None,
+                    },
+                    saved.server_key,
+                )
+            }
             (None, None) => {
                 return Err(ErrorObject::new(
                     ErrorCode::JoinSecretRequired,
@@ -2861,12 +2871,13 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
     if let Some(list) = result.control_endpoint_list() {
         inner.join.replace(list);
     }
+    let primary = inner.join.primary();
     let mut state = NodeState::from_registration_with_primary(
         inner.node_id(),
         inner.server_keys.pinned(),
         result,
         &lock(&inner.join.endpoints),
-        Some(&lock(&inner.join.primary)),
+        primary.as_ref(),
     );
     // Only the first registration of a new identity asks for a name, and a
     // network that is not locked may hand out another one when it is taken.
@@ -3273,7 +3284,11 @@ mod tests {
                 endpoint("b.example:7300"),
                 endpoint("c.example:7300"),
             ]),
-            primary: Mutex::new(endpoint("a.example:7300")),
+            canonical: Mutex::new(vec![
+                endpoint("a.example:7300"),
+                endpoint("b.example:7300"),
+                endpoint("c.example:7300"),
+            ]),
             token: None,
         };
         let order = |join: &Join| {
@@ -3287,14 +3302,17 @@ mod tests {
             order(&join),
             ["c.example:7300", "a.example:7300", "b.example:7300"]
         );
-        assert_eq!(lock(&join.primary).to_string(), "a.example:7300");
+        assert_eq!(
+            join.primary().as_ref().map(ToString::to_string).as_deref(),
+            Some("a.example:7300")
+        );
         let (canonical, preferred) = join.canonical_and_preferred();
         assert_eq!(
             canonical
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            ["a.example:7300", "c.example:7300", "b.example:7300"]
+            ["a.example:7300", "b.example:7300", "c.example:7300"]
         );
         assert_eq!(
             preferred.as_ref().map(ToString::to_string).as_deref(),
@@ -3325,7 +3343,7 @@ mod tests {
     fn a_list_from_the_server_replaces_the_saved_one_and_keeps_the_answering_endpoint_first() {
         let join = Join {
             endpoints: Mutex::new(vec![endpoint("b.example:7300"), endpoint("a.example:7300")]),
-            primary: Mutex::new(endpoint("b.example:7300")),
+            canonical: Mutex::new(vec![endpoint("b.example:7300"), endpoint("a.example:7300")]),
             token: None,
         };
         join.replace(vec![
@@ -3341,7 +3359,10 @@ mod tests {
             order,
             ["b.example:7300", "a.example:7300", "c.example:7300"]
         );
-        assert_eq!(lock(&join.primary).to_string(), "a.example:7300");
+        assert_eq!(
+            join.primary().as_ref().map(ToString::to_string).as_deref(),
+            Some("a.example:7300")
+        );
         // An endpoint the server dropped is not kept.
         join.replace(vec![endpoint("c.example:7300")]);
         let order: Vec<String> = lock(&join.endpoints)
@@ -3349,6 +3370,9 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(order, ["c.example:7300"]);
-        assert_eq!(lock(&join.primary).to_string(), "c.example:7300");
+        assert_eq!(
+            join.primary().as_ref().map(ToString::to_string).as_deref(),
+            Some("c.example:7300")
+        );
     }
 }

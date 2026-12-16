@@ -147,6 +147,7 @@ cleanup() {
     lab_compose exec -T node_a "$LATCHET" --state-dir "$STATE_A" down >/dev/null 2>&1 || true
     lab_compose exec -T node_b "$LATCHET" --state-dir "$STATE_B" down >/dev/null 2>&1 || true
     lab_stop_helpers node_b >/dev/null 2>&1 || true
+    lab_compose exec -T node_b sh -c "pkill -9 -f '[t]cp_echo.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     lab_compose exec -T router_d nft delete table ip latchet_ctl_fwd >/dev/null 2>&1 || true
     lab_compose exec -T node_a sh -c "rm -rf '$STATE_A' '$STATE_A.out' '$STATE_A.log'" >/dev/null 2>&1 || true
     lab_compose exec -T node_b sh -c "rm -rf '$STATE_B' '$STATE_B.out' '$STATE_B.log'" >/dev/null 2>&1 || true
