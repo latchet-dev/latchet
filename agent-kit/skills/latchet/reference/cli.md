@@ -51,8 +51,10 @@ It takes the options of `latchet up`, plus:
 * `--network <network-id>`: the network the person copied the command from. The
   confirmation page selects it and the person still confirms. A network the
   person cannot use is ignored and the page lets them choose.
-* `--kind server`: record this node as a server in the account. Without it the
-  account infers the kind.
+* `--kind <computer|server>`: override the detected node kind. Without it,
+  `latchet login` detects automatically (graphical non-SSH Linux session, local
+  macOS terminal, or Windows desktop as `computer`; headless/SSH Linux, macOS
+  over SSH, or Windows Server as `server`). Unknown values fail with a hint.
 
 Without `--name` the node gets the name chosen in the browser. `latchet login`
 takes no `--join`.

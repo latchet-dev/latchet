@@ -206,10 +206,10 @@ not grep -Fq 'Using the' <<<"$output"
 grep -Eq '^Installed Latchet [0-9][^ ]*\.$' <<<"$output"
 # ssh-keygen is present here, so the signature was checked and no fallback notice appears.
 not grep -Fq 'Verified SHA-256 only' <<<"$output"
-# A system install puts latchet on the PATH and has no TUN: no PATH hint, and
-# the one next step is the forward command.
+# A headless Linux container is auto-detected as a server with basic access (no TUN),
+# so there is no PATH hint and the next step is exposing a port.
 not grep -Fq 'is not on your PATH' <<<"$output"
-check_block "$output" 'Reach a port on another node, then open http://localhost:8080:' 'latchet forward add 8080 NODE:8080'
+check_block "$output" 'Publish a port so others can reach it:' 'latchet expose add PORT'
 check_block "$output" 'The node starts at boot. To stop it:' 'systemctl disable --now latchet.service'
 grep -Eq '^Connected as get-debian\.$' <<<"$output"
 record 'Debian with systemd, system service, join key' "$output"
@@ -370,7 +370,7 @@ sleep 60
 start_login_mock approve
 # The panel's install command carries --network; the sign-in request must carry it too.
 network_id=3f2b8c1e-9d4a-4c6e-8f10-2a7b5d9e0c11
-lab_compose exec -T systemd rm -f /tmp/login-mock.network
+lab_compose exec -T systemd rm -f /tmp/login-mock.network /tmp/login-mock.kind
 result=0
 output=$(lab_compose exec -T systemd sh -c "$login_cmd" sh "$wan_base/real" http://127.0.0.1:7400 --network "$network_id" </dev/null 2>&1) || result=$?
 check_secret "$login_key" "$output"
@@ -378,6 +378,7 @@ if [ "$result" -ne 0 ]; then login_diagnostics "$output"; exit 1; fi
 check_secret "$login_key" "$(lab_compose exec -T systemd ps ax -o args=)"
 check_secret "$login_key" "$(lab_compose exec -T systemd journalctl -u latchet --no-pager)"
 [ "$(lab_compose exec -T systemd cat /tmp/login-mock.network)" = "$network_id" ]
+[ "$(lab_compose exec -T systemd cat /tmp/login-mock.kind)" = server ]
 grep -Fxq 'Your code: BCDF-GHJK' <<<"$output"
 grep -Fxq 'Waiting for you to confirm in the browser...' <<<"$output"
 check_block "$output" 'Open this link to sign in:' 'http://127.0.0.1:7400/device?code=BCDF-GHJK'
@@ -434,7 +435,7 @@ check_secret "$user_key" "$output"
 # login shell and uses the full path in the next step.
 # shellcheck disable=SC2088
 check_block "$output" '~/.local/bin is not on your PATH. To run latchet by name, run this and open a new terminal:' "echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
-check_block "$output" 'Reach a port on another node, then open http://localhost:8080:' '/home/installer/.local/bin/latchet forward add 8080 NODE:8080'
+check_block "$output" 'Publish a port so others can reach it:' '/home/installer/.local/bin/latchet expose add PORT'
 # Alpine has no systemd, so the node runs in the background and the installer
 # says it will not come back after a reboot.
 check_block "$output" 'This node runs in the background and will not start again after a reboot. To stop it:' '/home/installer/.local/bin/latchet --state-dir /home/installer/.latchet down'
@@ -469,7 +470,7 @@ not grep -Fq 'is not on your PATH' <<<"$output"
 runtime=$(sed -n 's/^    .* --state-dir \([^ ]*\) down$/\1/p' <<<"$output")
 [ -n "$runtime" ]
 # An ephemeral node keeps its state in a temporary directory, so the hints name it.
-check_block "$output" 'Reach a port on another node, then open http://localhost:8080:' "latchet forward add 8080 NODE:8080 --state-dir $runtime"
+check_block "$output" 'Publish a port so others can reach it:' "latchet expose add PORT --state-dir $runtime"
 record 'Alpine without systemd, --user --ephemeral, join key' "$output"
 docker exec "$alpine" test ! -e "$runtime/node.key"
 docker exec "$alpine" test ! -e "$runtime/state.json"

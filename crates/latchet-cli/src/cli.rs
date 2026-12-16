@@ -248,8 +248,8 @@ pub enum Command {
         /// Save the join key to FILE as environment lines and exit, for installers.
         #[arg(long, hide = true, value_name = "FILE")]
         env_file: Option<PathBuf>,
-        /// Record this node as a server in the account; without it the account infers the kind.
-        #[arg(long, value_name = "KIND", value_parser = ["server"])]
+        /// Override the detected node kind (computer or server). Without it, Latchet detects this machine automatically.
+        #[arg(long, value_name = "computer|server")]
         kind: Option<String>,
         /// Network the confirmation page should preselect; you still confirm it.
         #[arg(long, value_name = "ID", value_parser = crate::login::parse_network_hint)]

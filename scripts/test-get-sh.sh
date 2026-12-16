@@ -410,4 +410,66 @@ got=$(env PATH="$work/p2:/usr/bin:/bin" work="$work" user_mode=false ephemeral=f
 path_check 'user install with system copy, user first on PATH' "A system-wide Latchet is also installed in $work/sys and was left as it is; typing latchet finds $work/p2/latchet first on PATH." true "$work/p2:$work/sys" "$work/sys/latchet"
 path_check 'user install with identical system copy first on PATH' "A system-wide Latchet is also installed in $work/sys and was left as it is; typing latchet finds $work/sys/latchet first on PATH instead of $work/p2/latchet." true "$work/sys:$work/p2" "$work/sys/latchet"
 path_check 'user install with system copy, neither on PATH' "A system-wide Latchet is also installed in $work/sys and was left as it is; neither copy is on PATH." true "$work/empty" "$work/sys/latchet"
+
+# Auto-detection of node kind (computer vs server), fresh-install default TUN, and --kind validation.
+{
+    sed -n '/^detect_node_kind() {/,/^}/p' "$here/get.sh"
+} > "$work/detect.sh"
+mkdir -p "$work/login-x11" "$work/login-wayland" "$work/login-tty" "$work/login-none"
+printf '#!/bin/sh\necho "Type=x11"\n' > "$work/login-x11/loginctl"
+printf '#!/bin/sh\necho "Type=wayland"\n' > "$work/login-wayland/loginctl"
+printf '#!/bin/sh\necho "Type=tty"\n' > "$work/login-tty/loginctl"
+chmod +x "$work/login-x11/loginctl" "$work/login-wayland/loginctl" "$work/login-tty/loginctl"
+kind_check() { # LABEL WANT [ENV...]
+    label=$1; want=$2; shift 2
+    got=$(env -i PATH="/usr/bin:/bin" "$@" work="$work" sh -c 'set -eu; . "$work/detect.sh"; detect_node_kind' 2>&1) || true
+    if [ "$got" = "$want" ]; then
+        echo "PASS detect_node_kind: $label -> $want"
+    else
+        echo "FAIL detect_node_kind: $label: got '$got', expected '$want'"
+        failures=$((failures + 1))
+    fi
+}
+kind_check 'Linux with DISPLAY' computer platform=linux DISPLAY=:0
+kind_check 'Linux with WAYLAND_DISPLAY' computer platform=linux WAYLAND_DISPLAY=wayland-0
+kind_check 'Linux with loginctl x11' computer platform=linux PATH="$work/login-x11:/usr/bin:/bin" XDG_SESSION_ID=1
+kind_check 'Linux with loginctl wayland' computer platform=linux PATH="$work/login-wayland:/usr/bin:/bin" XDG_SESSION_ID=2
+kind_check 'Linux with loginctl tty' server platform=linux PATH="$work/login-tty:/usr/bin:/bin" XDG_SESSION_ID=3
+kind_check 'Linux headless no loginctl' server platform=linux PATH="$work/login-none:/usr/bin:/bin"
+kind_check 'Linux SSH_CONNECTION overrides DISPLAY' server platform=linux DISPLAY=:10.0 SSH_CONNECTION='1.2.3.4 55 5.6.7.8 22'
+kind_check 'Linux SSH_TTY overrides WAYLAND_DISPLAY' server platform=linux WAYLAND_DISPLAY=wayland-0 SSH_TTY=/dev/pts/0
+kind_check 'macOS local terminal' computer platform=darwin
+kind_check 'macOS over SSH_CONNECTION' server platform=darwin SSH_CONNECTION='1.2.3.4 55 5.6.7.8 22'
+kind_check 'macOS over SSH_TTY' server platform=darwin SSH_TTY=/dev/ttys001
+
+# Fresh install default TUN rule (extracted directly from get.sh).
+ds=$(grep -n '^# On a fresh system install, a computer defaults to TUN' "$here/get.sh" | cut -d: -f1)
+de=$(grep -n '^# The settings in force after this run' "$here/get.sh" | cut -d: -f1)
+[ -n "$ds" ] && [ -n "$de" ]
+sed -n "${ds},$((de - 1))p" "$here/get.sh" > "$work/default_tun.sh"
+tun_default_check() { # LABEL WANT [ENV...]
+    label=$1; want=$2; shift 2
+    got=$(env "$@" work="$work" sh -c 'set -eu; set_tun=$tun; . "$work/default_tun.sh"; printf "%s %s" "$tun" "$set_tun"' 2>&1) || true
+    if [ "$got" = "$want" ]; then
+        echo "PASS default_tun: $label -> $want"
+    else
+        echo "FAIL default_tun: $label: got '$got', expected '$want'"
+        failures=$((failures + 1))
+    fi
+}
+tun_default_check 'fresh computer system install defaults to TUN' 'true true' registered=false ephemeral=false user_mode=false tun=false no_tun=false local_proxy=false effective_kind=computer
+tun_default_check 'fresh computer with --no-tun stays basic' 'false false' registered=false ephemeral=false user_mode=false tun=false no_tun=true local_proxy=false effective_kind=computer
+tun_default_check 'fresh server system install stays basic' 'false false' registered=false ephemeral=false user_mode=false tun=false no_tun=false local_proxy=false effective_kind=server
+tun_default_check 'fresh computer with --local-proxy stays proxy only' 'false false' registered=false ephemeral=false user_mode=false tun=false no_tun=false local_proxy=true effective_kind=computer
+tun_default_check 'fresh computer with --user stays non-TUN' 'false false' registered=false ephemeral=false user_mode=true tun=false no_tun=false local_proxy=false effective_kind=computer
+tun_default_check 'fresh computer with --ephemeral stays non-TUN' 'false false' registered=false ephemeral=true user_mode=false tun=false no_tun=false local_proxy=false effective_kind=computer
+tun_default_check 'upgrade on computer keeps existing non-TUN setting' 'false false' registered=true ephemeral=false user_mode=false tun=false no_tun=false local_proxy=false effective_kind=computer
+
+# Unknown --kind fails early with a hint mentioning computer and server.
+bad_kind_out=$(sh "$here/get.sh" --kind tablet 2>&1) && bad_kind_rc=0 || bad_kind_rc=$?
+if [ "$bad_kind_rc" -ne 0 ] && case $bad_kind_out in *'computer'*'server'*) true ;; *) false ;; esac; then
+    echo 'PASS --kind: unknown value rejected with hint'
+else
+    echo "FAIL --kind unknown: rc=$bad_kind_rc out=$bad_kind_out"; failures=$((failures + 1))
+fi
 [ "$failures" -eq 0 ] && echo 'get.sh signature tests passed'

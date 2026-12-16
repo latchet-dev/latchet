@@ -57,6 +57,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400, error("invalid_request"))
                 with open("/tmp/login-mock.network", "w") as handle:
                     handle.write(network)
+            kind = request.get("kind")
+            if kind is not None:
+                if not isinstance(kind, str) or kind not in ("computer", "server"):
+                    return self.reply(400, error("invalid_request"))
+                with open("/tmp/login-mock.kind", "w") as handle:
+                    handle.write(kind)
             state["device_code"] = secrets.token_urlsafe(32)
             state["polls"] = 0
             base = f"http://{host}:{port}/device"

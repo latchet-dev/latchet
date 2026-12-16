@@ -418,9 +418,9 @@ pub fn parse_network_hint(raw: &str) -> Result<String, String> {
 
 /// The request body of the authorize call.
 ///
-/// `kind` and `network` are sent only when the installer was told them; the
-/// account infers the kind of a node that does not say, and the person picks
-/// the network when none is hinted.
+/// `kind` carries the explicit or auto-detected classification (`computer` or
+/// `server`) so the control plane can pick the node's icon; `network` is sent
+/// only when the installer was given a network hint.
 pub fn authorize_body(kind: Option<&str>, network: Option<&str>) -> String {
     let hostname = clip(&latchet_core::control::hostname(), 100);
     let mut body = json!({
@@ -548,6 +548,10 @@ pub async fn login_command(
         )
         .with_hint(hint));
     }
+    let resolved_kind = match kind {
+        Some(raw) => sys::node_kind::NodeKind::parse(raw)?,
+        None => sys::node_kind::detect(),
+    };
     let server = Server::parse(server).map_err(|reason| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -560,7 +564,7 @@ pub async fn login_command(
     })?;
     refuse_if_already_a_node(&state_dir, args.ephemeral).await?;
 
-    let authorization = authorize(&server, kind, network).await?;
+    let authorization = authorize(&server, Some(resolved_kind.as_str()), network).await?;
     if json_output {
         println!("{}", pending_json(&authorization));
     } else {
@@ -963,9 +967,58 @@ mod tests {
     fn the_authorize_body_carries_a_kind_only_when_given() {
         let plain: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
         assert!(plain.get("kind").is_none());
+        let computer: Value =
+            serde_json::from_str(&authorize_body(Some("computer"), None)).expect("json");
+        assert_eq!(computer["kind"], "computer");
         let server: Value =
             serde_json::from_str(&authorize_body(Some("server"), None)).expect("json");
         assert_eq!(server["kind"], "server");
+    }
+
+    #[tokio::test]
+    async fn login_rejects_unknown_kind_with_hint() {
+        let args = UpArgs {
+            name: None,
+            tun: false,
+            dns: None,
+            dns_listen: None,
+            local_proxy: None,
+            tun_userspace: false,
+            ephemeral: false,
+            gateway: false,
+            router: false,
+            cross_org_dir: None,
+            bypass_mark: None,
+            exit_node: false,
+            join_file: None,
+            config: None,
+            expose: Vec::new(),
+            forward: Vec::new(),
+            state_secret: None,
+            state_secret_namespace: None,
+        };
+        let options = LoginOptions {
+            no_browser: true,
+            env_file: None,
+            kind: Some("tablet"),
+            network: None,
+        };
+        let error = login_command(
+            "https://app.latchet.dev",
+            options,
+            args,
+            PathBuf::from("/tmp/latchet-test-unknown-kind"),
+            None,
+            false,
+        )
+        .await
+        .expect_err("unknown kind must fail");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(error.message.contains("tablet"), "{error:?}");
+        assert!(
+            error.hint.contains("computer") && error.hint.contains("server"),
+            "{error:?}"
+        );
     }
 
     #[test]

@@ -7,7 +7,9 @@
 #        administrator window and Windows asks once.
 #        Use -Version to select a version, -User to install without admin rights, -Ephemeral for a temporary node,
 #        -Tun to reach other nodes by name from every program, -LocalProxy to serve the local HTTP and SOCKS5 proxy,
-#        or -Router to enable routing. -Network ID makes the confirmation page preselect that network.
+#        -Kind computer|server to override automatic detection (desktop Windows defaults to computer with TUN;
+#        Windows Server defaults to server with basic access), or -Router to enable routing.
+#        -Network ID makes the confirmation page preselect that network.
 #        -Tun, -Router and -LocalProxy turn on settings of the node, which stay until "latchet set" turns them off;
 #        running the installer again only upgrades.
 [CmdletBinding()]
@@ -21,7 +23,7 @@ param(
     [switch]$Router,
     [switch]$LocalProxy,
     [switch]$Tun,
-    [ValidateSet('server')]
+    [switch]$NoTun,
     [string]$Kind,
     [ValidateScript({ $_ -cmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z' })]
     [string]$Network
@@ -49,6 +51,36 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
 if ($Version -and ($Version -notmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -or $Version.Contains('..'))) {
     throw 'The version contains invalid characters.'
 }
+if ($Kind) {
+    $Kind = $Kind.ToLowerInvariant()
+    if ($Kind -cnotin @('computer', 'server')) {
+        throw "Unknown -Kind '$Kind'. Use -Kind computer or -Kind server."
+    }
+}
+
+# Win32_OperatingSystem.ProductType: 1 = Workstation, 2 = Domain Controller, 3 = Server.
+function Get-LatchetWindowsProductType {
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop | Select-Object -First 1
+        if ($os -and $null -ne $os.ProductType) { return [int]$os.ProductType }
+    } catch { }
+    try {
+        $reg = Get-ItemPropertyValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\ProductOptions' -Name 'ProductType' -ErrorAction Stop
+        switch ($reg) {
+            'WinNT' { return 1 }
+            'LanmanNT' { return 2 }
+            'ServerNT' { return 3 }
+        }
+    } catch { }
+    return 1
+}
+
+function Resolve-LatchetNodeKind {
+    param([string]$ExplicitKind, [int]$ProductType = 1)
+    if ($ExplicitKind) { return $ExplicitKind.ToLowerInvariant() }
+    if ($ProductType -eq 2 -or $ProductType -eq 3) { return 'server' }
+    return 'computer'
+}
 # Query the host CPU so a shell running under emulation gets the native binary.
 $architecture = Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1 -ExpandProperty Architecture
 $arch = switch ($architecture) {
@@ -56,6 +88,7 @@ $arch = switch ($architecture) {
     12 { 'arm64' }
     default { throw 'Latchet for Windows requires an x64 or ARM64 computer.' }
 }
+if ($Tun -and $NoTun) { throw 'Cannot combine -Tun and -NoTun. Drop one of them.' }
 if ($Tun -and $Ephemeral) { throw 'An ephemeral node does not support -Tun. Drop -Ephemeral or -Tun.' }
 if ($Tun -and $User) { throw 'TUN needs Administrator rights, so -Tun installs for the whole computer. Drop -User.' }
 if ($Ephemeral) {
@@ -239,11 +272,17 @@ if ($registered) {
         throw "This machine is already a node.`n`nTo rejoin with a new key, run this first:`n`n    $logout"
     }
 }
+$effectiveKind = Resolve-LatchetNodeKind -ExplicitKind $Kind -ProductType (Get-LatchetWindowsProductType)
 # Whether the node serves the local proxy and runs TUN after this run, for the
 # hint at the end and for wintun.dll: this run turns it on, or an earlier
-# latchet set did.
+# latchet set did. On a fresh system install, a computer defaults to TUN unless
+# -LocalProxy was chosen explicitly; a server defaults to basic access.
 $proxyHint = [bool]$LocalProxy
-$tunOn = [bool]$Tun
+$setTun = [bool]$Tun
+if (-not $registered -and -not $Ephemeral -and -not $User -and -not $Tun -and -not $NoTun -and -not $LocalProxy -and $effectiveKind -eq 'computer') {
+    $setTun = $true
+}
+$tunOn = $setTun
 if (-not $Ephemeral) {
     try {
         $saved = Get-Content -LiteralPath (Join-Path $state 'node-config.json') -Raw -ErrorAction Stop | ConvertFrom-Json
@@ -252,7 +291,7 @@ if (-not $Ephemeral) {
     } catch { }
 }
 # A node installed with -User cannot run TUN.
-if ($User) { $tunOn = $false }
+if ($User) { $tunOn = $false; $setTun = $false }
 # A registered node keeps its name; assigning to the validated -Name parameter
 # would re-run its validation and reject the empty value.
 $nodeName = if ($registered) { '' } else { $Name }
@@ -264,7 +303,7 @@ function Set-LatchetSettings {
     $settings = @()
     if ($Router) { $settings += 'router' }
     if ($LocalProxy) { $settings += 'local-proxy' }
-    if ($Tun) { $settings += 'tun' }
+    if ($setTun) { $settings += 'tun' }
     foreach ($setting in $settings) {
         $ErrorActionPreference = 'Continue'
         $output = & $exe set $setting on --state-dir $state 2>&1 | Out-String
@@ -405,7 +444,7 @@ function Write-LatchetProxyHint {
         Write-LatchetCommand 'ping NAME'
         Write-LatchetParagraph ($(if ($User) { 'Publish a port so others can reach it:' } else { $as + 'publish a port so others can reach it:' }))
         Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
-    } elseif ($Kind -eq 'server') {
+    } elseif (-not $proxyHint -and ($effectiveKind -eq 'server' -or $Kind -eq 'server')) {
         Write-LatchetParagraph ($(if ($User) { 'Publish a port so others can reach it:' } else { $as + 'publish a port so others can reach it:' }))
         Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
     }
@@ -958,7 +997,7 @@ try {
         $loginFile = Join-Path $download 'login.env'
         $loginArguments = @('login', '--state-dir', $state, '--env-file', $loginFile)
         if ($Name) { $loginArguments += @('--name', $Name) }
-        if ($Kind) { $loginArguments += @('--kind', $Kind) }
+        if ($Kind -or $effectiveKind -ceq 'server') { $loginArguments += @('--kind', $effectiveKind) }
         if ($Network) { $loginArguments += @('--network', $Network) }
         $ErrorActionPreference = 'Continue'
         # The sign-in prints its own paragraph: the link, the code, the wait.

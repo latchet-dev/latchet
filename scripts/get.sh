@@ -1,6 +1,6 @@
 #!/bin/sh
 # Download, verify and install the Latchet node for Linux or macOS.
-# Usage: curl -fsSL @LATCHET_DOWNLOAD_BASE@ | sh -s -- [KEY] [--name NAME] [--version VERSION] [--ephemeral] [--user] [--tun] [--local-proxy] [--router] [--gateway] [--kind server] [--network ID]
+# Usage: curl -fsSL @LATCHET_DOWNLOAD_BASE@ | sh -s -- [KEY] [--name NAME] [--version VERSION] [--ephemeral] [--user] [--tun] [--no-tun] [--local-proxy] [--router] [--gateway] [--kind computer|server] [--network ID]
 # Running it again on a machine that already has Latchet keeps the previous --router and, when
 # none of --tun, --local-proxy and --gateway is given, those three as well.
 # For unattended installs, pass the join key in LATCHET_JOIN instead of KEY.
@@ -59,6 +59,7 @@ main() {
 join_key=
 user_mode=false
 tun=false
+no_tun=false
 local_proxy=false
 ephemeral=false
 router=false
@@ -72,6 +73,7 @@ while [ "$#" -gt 0 ]; do
         --) shift ;;
         --user) user_mode=true; shift ;;
         --tun) tun=true; shift ;;
+        --no-tun) no_tun=true; shift ;;
         --local-proxy) local_proxy=true; shift ;;
         --ephemeral) ephemeral=true; shift ;;
         --router) router=true; shift ;;
@@ -81,9 +83,11 @@ while [ "$#" -gt 0 ]; do
             node_name=$2
             shift 2 ;;
         --kind)
-            [ "$#" -ge 2 ] || fail 'Pass server after --kind.'
-            [ "$2" = server ] || fail 'The only kind is server. Use --kind server.'
-            node_kind=$2
+            [ "$#" -ge 2 ] || fail 'Pass computer or server after --kind. Use --kind computer or --kind server.'
+            case "$2" in
+                computer|server) node_kind=$2 ;;
+                *) fail "Unknown --kind '$2'. Use --kind computer or --kind server." ;;
+            esac
             shift 2 ;;
         --network)
             [ "$#" -ge 2 ] || fail 'Pass a network ID after --network.'
@@ -94,13 +98,16 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -ge 2 ] || fail 'Pass a version after --version.'
             version=$2
             shift 2 ;;
-        -*) fail 'Unknown option. Use --name, --version, --ephemeral, --user, --tun, --local-proxy, --router, --gateway, --kind, or --network.' ;;
+        -*) fail 'Unknown option. Use --name, --version, --ephemeral, --user, --tun, --no-tun, --local-proxy, --router, --gateway, --kind, or --network.' ;;
         *)
             [ -z "$join_key" ] || fail 'Pass only one join key.'
             join_key=$1
             shift ;;
     esac
 done
+if [ "$tun" = true ] && [ "$no_tun" = true ]; then
+    fail 'Cannot combine --tun and --no-tun. Drop one of them.'
+fi
 if [ "$tun" = true ] && [ "$user_mode" = true ]; then
     fail 'TUN needs root. Drop --user to install system-wide.'
 fi
@@ -129,6 +136,50 @@ case "$(uname -s)" in
     Darwin) platform=darwin ;;
     *) fail 'This installer supports Linux and macOS.' ;;
 esac
+
+# Conservative auto-detection when --kind is not passed:
+# - Linux: computer only with a graphical session ($DISPLAY/$WAYLAND_DISPLAY or
+#   loginctl session Type=x11/wayland) and not over SSH ($SSH_CONNECTION/$SSH_TTY).
+# - macOS: computer in a local terminal, server over SSH.
+detect_node_kind() {
+    if [ -n "${SSH_CONNECTION:-}" ] || [ -n "${SSH_TTY:-}" ]; then
+        printf 'server\n'
+        return 0
+    fi
+    if [ "$platform" = darwin ]; then
+        printf 'computer\n'
+        return 0
+    fi
+    if [ "$platform" = linux ]; then
+        if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+            printf 'computer\n'
+            return 0
+        fi
+        if command -v loginctl >/dev/null 2>&1; then
+            sid=${XDG_SESSION_ID:-}
+            if [ -z "$sid" ] && [ -r /proc/self/sessionid ]; then
+                raw_sid=$(cat /proc/self/sessionid 2>/dev/null || true)
+                case "$raw_sid" in
+                    ''|0|4294967295|*[!0-9]*) ;;
+                    *) sid=$raw_sid ;;
+                esac
+            fi
+            if [ -z "$sid" ]; then sid=auto; fi
+            stype=$(loginctl show-session "$sid" -p Type 2>/dev/null | head -n 1 | tr -d '\r' || true)
+            case "$stype" in
+                Type=x11|Type=wayland|x11|wayland)
+                    printf 'computer\n'
+                    return 0 ;;
+            esac
+        fi
+    fi
+    printf 'server\n'
+}
+if [ -n "$node_kind" ]; then
+    effective_kind=$node_kind
+else
+    effective_kind=$(detect_node_kind)
+fi
 case "$(uname -m)" in
     x86_64|amd64) arch=amd64 ;;
     aarch64|arm64) arch=arm64 ;;
@@ -184,6 +235,10 @@ if [ "$user_mode" = false ] && [ "$root" = false ]; then
     if [ "$tun" = true ]; then
         command -v sudo >/dev/null 2>&1 || fail 'TUN needs root. Run the installer as root.'
         note 'Installing to /usr/local/bin and running as a system service with TUN needs root, so sudo may ask for your password.'
+    elif [ "$effective_kind" = computer ] && [ "$ephemeral" = false ] && [ "$local_proxy" = false ] && [ "$no_tun" = false ]; then
+        command -v sudo >/dev/null 2>&1 || fail 'Use --user or run the installer with root privileges.'
+        note 'Installing to /usr/local/bin and running as a system service with TUN needs root, so sudo may ask for your password.' \
+            'To install for this user only, without sudo, run the installer again with --user. It installs to ~/.local/bin, starts when you log in, and has no TUN.'
     else
         command -v sudo >/dev/null 2>&1 || fail 'Use --user or run the installer with root privileges.'
         note 'Installing to /usr/local/bin and running as a system service needs root, so sudo may ask for your password.' \
@@ -250,6 +305,14 @@ if [ "$ephemeral" = false ] && state_run test -f "$state_dir/state.json"; then
         fail "This machine is already $who." '' \
             'To rejoin with a new key, run this first:' '' "    $logout"
     fi
+fi
+# On a fresh system install, a computer defaults to TUN unless --local-proxy
+# was requested explicitly; a server defaults to basic access. Re-runs keep the
+# existing settings.
+if [ "$registered" = false ] && [ "$ephemeral" = false ] && [ "$user_mode" = false ] &&
+    [ "$tun" = false ] && [ "$no_tun" = false ] && [ "$local_proxy" = false ] && [ "$effective_kind" = computer ]; then
+    tun=true
+    set_tun=true
 fi
 # The settings in force after this run decide the permissions of the service
 # and the hints at the end.
@@ -375,7 +438,7 @@ if [ -z "$join_key" ] && [ "$registered" = false ] && [ "$ephemeral" = false ]; 
     # The key goes to a private file in the work directory, never to the output.
     set -- "$work/latchet" login --state-dir "$state_dir" --env-file "$work/login.env"
     if [ -n "$node_name" ]; then set -- "$@" --name "$node_name"; fi
-    if [ -n "$node_kind" ]; then set -- "$@" --kind "$node_kind"; fi
+    if [ -n "$node_kind" ] || [ "$effective_kind" = server ]; then set -- "$@" --kind "$effective_kind"; fi
     if [ -n "$network_id" ]; then set -- "$@" --network "$network_id"; fi
     # The sign-in prints its own paragraph: the link, the code, the wait.
     gap
@@ -1173,12 +1236,12 @@ if [ "$tun" = true ]; then
     indented 'ping NAME'
     para 'Publish a port so others can reach it:'
     indented "$cmd_prefix$latchet_cmd expose add PORT$cmd_state"
-elif [ "$node_kind" = server ]; then
-    para 'Publish a port so others can reach it:'
-    indented "$cmd_prefix$latchet_cmd expose add PORT$cmd_state"
 elif [ "$local_proxy" = true ]; then
     para 'See peers in your network:'
     indented "$cmd_prefix$latchet_cmd peers$cmd_state"
+elif [ "${effective_kind:-$node_kind}" = server ]; then
+    para 'Publish a port so others can reach it:'
+    indented "$cmd_prefix$latchet_cmd expose add PORT$cmd_state"
 else
     para 'Reach a port on another node, then open http://localhost:8080:'
     indented "$cmd_prefix$latchet_cmd forward add 8080 NODE:8080$cmd_state"
