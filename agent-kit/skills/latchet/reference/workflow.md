@@ -245,3 +245,8 @@ machine (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
   that matched no node passed without checking anything.
 - **Explain a denial**: the operator can run
   `latchet-server admin policy explain <src> <dst> tcp:<port>`.
+- **Review node access requests**: after a node runs `latchet request`, the
+  operator runs `latchet-server admin requests list`, then
+  `latchet-server admin requests approve <id>` (which creates a pending policy
+  proposal to review and apply with `admin policy apply`) or
+  `latchet-server admin requests deny <id> --note "..."`.

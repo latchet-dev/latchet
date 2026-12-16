@@ -217,6 +217,11 @@ enum AdminCommand {
         #[command(subcommand)]
         command: PolicyCommand,
     },
+    /// Node-submitted access requests.
+    Requests {
+        #[command(subcommand)]
+        command: RequestsCommand,
+    },
     /// List the routes of the effective policy and whether each router node has
     /// switched the router role on.
     Routes,
@@ -449,6 +454,32 @@ enum NodeCommand {
         /// Tag to remove; repeatable.
         #[arg(long, value_name = "TAG")]
         remove: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RequestsCommand {
+    /// List access requests submitted by nodes.
+    List {
+        /// Filter by status: pending, approved, denied, or expired.
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+    },
+    /// Approve a pending request by generating a policy proposal (does not apply policy).
+    Approve {
+        /// Access request identifier.
+        id: String,
+        /// Optional administrator note.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// Deny a pending request and notify the requesting node.
+    Deny {
+        /// Access request identifier.
+        id: String,
+        /// Optional administrator note returned to the node.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
     },
 }
 
@@ -1430,6 +1461,7 @@ async fn admin_command(
         AdminCommand::Key { command } => key_command(data, json_output, command).await,
         AdminCommand::Node { command } => node_command(data, json_output, command).await,
         AdminCommand::Policy { command } => policy_command(data, json_output, command).await,
+        AdminCommand::Requests { command } => requests_command(data, json_output, command).await,
         AdminCommand::Routes => {
             let result = request(data, "route.list", json!({})).await?;
             print_value(json_output, &result, || {
@@ -2169,6 +2201,81 @@ async fn node_command(
             let result = request(data, "node.expire", json!({ "name": name })).await?;
             print_value(json_output, &result, || {
                 println!("expired {}", result["name"].as_str().unwrap_or("-"));
+            });
+            Ok(())
+        }
+    }
+}
+
+async fn requests_command(
+    data: PathBuf,
+    json_output: bool,
+    command: RequestsCommand,
+) -> Result<(), ErrorObject> {
+    match command {
+        RequestsCommand::List { status } => {
+            let result = request(data, "requests.list", json!({ "status": status })).await?;
+            print_value(json_output, &result, || {
+                let items = result["requests"].as_array().cloned().unwrap_or_default();
+                if items.is_empty() {
+                    println!("no access requests");
+                    return;
+                }
+                for item in items {
+                    let resolved = item["resolved_target"]
+                        .as_str()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_else(|| " (unresolved)".to_owned());
+                    let proposal = item["proposal_id"]
+                        .as_u64()
+                        .map(|id| format!(" proposal=#{id}"))
+                        .unwrap_or_default();
+                    let note = item["note"]
+                        .as_str()
+                        .map(|n| format!(" note={n:?}"))
+                        .unwrap_or_default();
+                    println!(
+                        "{}  {:<8} {} -> {}:{}{}{}  reason={:?}{}",
+                        item["id"].as_str().unwrap_or("-"),
+                        item["status"].as_str().unwrap_or("-"),
+                        item["requester_name"].as_str().unwrap_or("-"),
+                        item["target"].as_str().unwrap_or("-"),
+                        item["port"].as_u64().unwrap_or(0),
+                        resolved,
+                        proposal,
+                        item["reason"].as_str().unwrap_or(""),
+                        note
+                    );
+                }
+            });
+            Ok(())
+        }
+        RequestsCommand::Approve { id, note } => {
+            let result =
+                request(data, "requests.approve", json!({ "id": id, "note": note })).await?;
+            print_value(json_output, &result, || {
+                let proposal_id = result["proposal"]["id"].as_u64().unwrap_or(0);
+                let sha = result["proposal"]["policy_sha256"].as_str().unwrap_or("-");
+                println!(
+                    "Approved request {}. Generated policy proposal #{proposal_id} (sha256 {sha}).",
+                    result["request"]["id"].as_str().unwrap_or("-")
+                );
+                println!(
+                    "Review and apply with: latchet-server admin policy diff {proposal_id} && latchet-server admin policy apply {proposal_id} --yes-i-reviewed {proposal_id}"
+                );
+            });
+            Ok(())
+        }
+        RequestsCommand::Deny { id, note } => {
+            let result = request(data, "requests.deny", json!({ "id": id, "note": note })).await?;
+            print_value(json_output, &result, || {
+                println!(
+                    "Denied request {} ({} -> {}:{}).",
+                    result["id"].as_str().unwrap_or("-"),
+                    result["requester_name"].as_str().unwrap_or("-"),
+                    result["target"].as_str().unwrap_or("-"),
+                    result["port"].as_u64().unwrap_or(0),
+                );
             });
             Ok(())
         }
