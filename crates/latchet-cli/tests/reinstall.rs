@@ -741,3 +741,194 @@ async fn login_recovers_when_running_daemon_reports_node_removed() {
     );
     assert!(env_file.exists(), "login.env should be written");
 }
+
+struct HealthyDaemonHandler {
+    node_hex: String,
+    name: String,
+    state_dir: std::path::PathBuf,
+}
+
+impl LocalHandler for HealthyDaemonHandler {
+    fn handle(&self, method: LocalMethod, _params: Value) -> HandlerFuture {
+        let node_hex = self.node_hex.clone();
+        let name = self.name.clone();
+        let state_dir = self.state_dir.clone();
+        Box::pin(async move {
+            match method {
+                LocalMethod::Status => Ok(json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "node": node_hex,
+                    "name": name,
+                    "network": { "id": NETWORK_ID, "suffix": "latchet.internal" },
+                    "ip6": "fd00::1",
+                    "control": { "state": "registered" },
+                    "ready": true,
+                    "map_version": 5,
+                    "peers": 0,
+                    "published": 0,
+                    "router": false,
+                    "settings": { "router": false, "tun": false, "gateway": false },
+                    "access": { "mode": "none", "wanted": "none" },
+                    "state_dir": state_dir.display().to_string(),
+                    "socket": state_dir.join("daemon.sock").display().to_string(),
+                    "started_unix": 1_790_000_000u64
+                })),
+                _ => Ok(json!({})),
+            }
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bare_up_and_login_refuse_when_another_standard_daemon_is_running_and_status_warns() {
+    let dir = support::TempDir::new("reinstall-dual-daemon");
+    let fake_home = dir.path().join("home");
+    let xdg_state = dir.path().join("xdg");
+    let installer_dir = fake_home.join(".latchet");
+    let default_dir = xdg_state.join("latchet");
+    std::fs::create_dir_all(&installer_dir).expect("installer dir");
+    std::fs::create_dir_all(&default_dir).expect("default dir");
+
+    // Start a live healthy daemon socket in the per-user installer dir (~/.latchet).
+    let listener1 = LocalListener::bind(&installer_dir).expect("bind installer sock");
+    let (_tx1, rx1) = watch::channel(false);
+    let h1: Arc<dyn LocalHandler> = Arc::new(HealthyDaemonHandler {
+        node_hex: "11".repeat(32),
+        name: "box-installer".to_owned(),
+        state_dir: installer_dir.clone(),
+    });
+    let task1 = tokio::spawn(serve(listener1, h1, rx1));
+
+    // Bare `latchet up` (no --state-dir -> would use XDG_STATE_HOME/latchet)
+    // must refuse with AlreadyRunning naming the other running daemon.
+    let home_c = fake_home.clone();
+    let xdg_c = xdg_state.clone();
+    let up_out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_latchet"))
+            .args(["up", "--json"])
+            .env("HOME", &home_c)
+            .env("XDG_STATE_HOME", &xdg_c)
+            .env_remove("LATCHET_STATE_DIR")
+            .env_remove("LATCHET_JOIN")
+            .output()
+            .expect("run bare latchet up")
+    })
+    .await
+    .expect("join");
+    assert!(
+        !up_out.status.success(),
+        "bare latchet up must refuse when another standard daemon is running"
+    );
+    let up_stdout = String::from_utf8_lossy(&up_out.stdout);
+    let up_json: Value = serde_json::from_str(up_stdout.trim()).expect("json error");
+    assert_eq!(up_json["code"].as_str(), Some("already_running"));
+    assert!(
+        up_json["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&installer_dir.display().to_string()),
+        "error message must name the other running daemon dir: {up_json}"
+    );
+
+    // Bare `latchet login` (no --state-dir) must also refuse with AlreadyRunning.
+    let home_c2 = fake_home.clone();
+    let xdg_c2 = xdg_state.clone();
+    let login_out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_latchet"))
+            .args(["login", "--no-browser", "--json"])
+            .env("HOME", &home_c2)
+            .env("XDG_STATE_HOME", &xdg_c2)
+            .env_remove("LATCHET_STATE_DIR")
+            .env_remove("LATCHET_JOIN")
+            .output()
+            .expect("run bare latchet login")
+    })
+    .await
+    .expect("join");
+    assert!(!login_out.status.success());
+    let login_stdout = String::from_utf8_lossy(&login_out.stdout);
+    let login_json: Value = serde_json::from_str(login_stdout.trim()).expect("json error");
+    assert_eq!(login_json["code"].as_str(), Some("already_running"));
+
+    // Now simulate a pre-existing dual-daemon host where BOTH default_dir and
+    // installer_dir are running simultaneously: bare `latchet status` must warn
+    // on stderr that another daemon is also running.
+    let listener2 = LocalListener::bind(&default_dir).expect("bind default sock");
+    let (_tx2, rx2) = watch::channel(false);
+    let h2: Arc<dyn LocalHandler> = Arc::new(HealthyDaemonHandler {
+        node_hex: "11".repeat(32),
+        name: "box-default".to_owned(),
+        state_dir: default_dir.clone(),
+    });
+    let task2 = tokio::spawn(serve(listener2, h2, rx2));
+
+    let home_c3 = fake_home.clone();
+    let xdg_c3 = xdg_state.clone();
+    let status_out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_latchet"))
+            .args(["status"])
+            .env("HOME", &home_c3)
+            .env("XDG_STATE_HOME", &xdg_c3)
+            .env_remove("LATCHET_STATE_DIR")
+            .output()
+            .expect("run bare latchet status")
+    })
+    .await
+    .expect("join");
+    assert!(status_out.status.success());
+    let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+    assert!(
+        status_stderr.contains(&installer_dir.display().to_string())
+            && status_stderr.to_ascii_lowercase().contains("warning"),
+        "bare latchet status must warn when a second daemon is running; stderr: {status_stderr}"
+    );
+    assert!(
+        status_stderr.to_ascii_lowercase().contains("same node key"),
+        "bare latchet status should also note when both daemons share the same node key; stderr: {status_stderr}"
+    );
+
+    task2.abort();
+    task1.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_deleted_hint_reports_deleted_network_instead_of_panel_removal() {
+    let (tx, rx) = oneshot::channel();
+    let addr = spawn_control_mock(Arc::new(ControlMode::PushRemovalOnSignal {
+        name: "box-net-del".to_owned(),
+        removal: ErrorObject::from_code(ErrorCode::NodeRemoved).with_hint(
+            "This network was deleted. Ask an administrator for a join key for an active network.",
+        ),
+        trigger: tokio::sync::Mutex::new(Some(rx)),
+    }))
+    .await;
+
+    let dir = support::TempDir::new("reinstall-net-deleted");
+    let state_dir = dir.path().join("state");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .args(["up", "--state-dir"])
+        .arg(&state_dir)
+        .env("LATCHET_JOIN", join_token_for(addr))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn latchet up");
+
+    wait_for_registered(&state_dir, Duration::from_secs(15));
+    let _ = tx.send(());
+
+    let status = wait_for_exit(&mut child, Duration::from_secs(10));
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("daemon stayed alive after network deletion");
+    }
+    let output = child.wait_with_output().expect("wait_with_output");
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.to_ascii_lowercase().contains("network was deleted"),
+        "expected deleted-network message from hint, got stderr: {stderr}"
+    );
+}

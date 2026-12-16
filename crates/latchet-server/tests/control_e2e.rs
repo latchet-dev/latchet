@@ -1070,3 +1070,70 @@ async fn replace_name_key_replaces_existing_node_and_notifies_old_session() {
     new_node.shutdown().await;
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_key_two_active_clients_surface_notice_without_revoking() {
+    let harness = Harness::start("dup-key").await;
+    let k1 = harness.admin("key.create", json!({ "reusable": false }));
+    let t1 = JoinToken::parse(k1["token"].as_str().expect("token")).expect("join token");
+    let shared_seed = [0x44u8; 32];
+    let id1 = Arc::new(Identity::from_seed(&shared_seed).expect("identity 1"));
+    let mut c1 = ControlConfig::from_token(&t1, id1);
+    c1.requested_name = Some(NodeName::parse("dup-box").expect("name"));
+    let (node1, joined1) = Node::start(c1).await;
+    assert_eq!(joined1.name.as_str(), "dup-box");
+    assert!(
+        joined1.display_notice().is_none(),
+        "first live client should have no duplicate notice"
+    );
+
+    // Second live client starts with the EXACT same node key (copied state dir).
+    let id2 = Arc::new(Identity::from_seed(&shared_seed).expect("identity 2"));
+    let mut c2 = ControlConfig::from_token(&t1, id2);
+    c2.join_secret = None;
+    let (node2, joined2) = Node::start(c2).await;
+    let notice = joined2
+        .display_notice()
+        .expect("second concurrent client with same key must get duplicate-key notice");
+    assert!(
+        notice.to_ascii_lowercase().contains("duplicate node key"),
+        "expected duplicate-key notice, got: {notice}"
+    );
+
+    // Presenting the live key again WITH a fresh join key is refused with
+    // InvalidParams and a duplicate-key hint, without revoking node1.
+    let k2 = harness.admin("key.create", json!({ "reusable": false }));
+    let t2 = JoinToken::parse(k2["token"].as_str().expect("token")).expect("join token");
+    let id3 = Arc::new(Identity::from_seed(&shared_seed).expect("identity 3"));
+    let c3 = ControlConfig::from_token(&t2, id3);
+    let (events_tx, mut events_rx) = mpsc::channel(32);
+    let (_handle3, task3) = ControlClient::new(c3).start(events_tx);
+    let task3 = tokio::spawn(task3);
+    let end3 = tokio::time::timeout(Duration::from_secs(5), task3)
+        .await
+        .expect("refused promptly")
+        .expect("task join");
+    let _ = events_rx.try_recv();
+    match end3 {
+        ControlEnd::Failed(err) => {
+            assert_eq!(err.code, latchet_proto::errors::ErrorCode::InvalidParams);
+            assert!(
+                err.hint.to_ascii_lowercase().contains("node.key")
+                    || err.hint.to_ascii_lowercase().contains("state"),
+                "expected duplicate-key recovery hint, got: {err:?}"
+            );
+        }
+        other => panic!("expected Failed(InvalidParams), got {other:?}"),
+    }
+
+    // Verify node1 was NEVER revoked and is still online.
+    let listed = harness.admin("node.list", json!({}));
+    let nodes = listed["nodes"].as_array().expect("nodes array");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["name"].as_str(), Some("dup-box"));
+    assert_eq!(nodes[0]["online"].as_bool(), Some(true));
+
+    node2.shutdown().await;
+    node1.shutdown().await;
+    harness.stop().await;
+}

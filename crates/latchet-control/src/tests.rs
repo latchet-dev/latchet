@@ -1799,3 +1799,130 @@ fn the_push_window_shares_a_build_round_among_the_build_workers() {
         config.netmap_push_delay
     );
 }
+
+#[tokio::test]
+async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_connection_hints_duplicate(
+) {
+    let server = TestServer::start(Config::default()).await;
+    let seed = [0x6du8; 32];
+
+    // First session registers cleanly with no notice.
+    let mut first =
+        Client::connect_with(server.addr, server.server_key, Identity::from_seed(&seed).unwrap())
+            .await;
+    first
+        .send(
+            1,
+            Method::Register,
+            serde_json::to_value(Client::register_params()).unwrap(),
+        )
+        .await;
+    let first_reply = match first.next().await {
+        Message::Response(Response::Ok { result, .. }) => result,
+        other => panic!("expected first register Ok, got {}", describe(other)),
+    };
+    assert!(
+        first_reply.get("notice").is_none(),
+        "first session must not receive a duplicate-key notice: {first_reply}"
+    );
+
+    // Second concurrent session with the exact same key registers while the first
+    // is still live: it must receive a duplicate-key notice without revoking the
+    // first session.
+    let mut second =
+        Client::connect_with(server.addr, server.server_key, Identity::from_seed(&seed).unwrap())
+            .await;
+    second
+        .send(
+            1,
+            Method::Register,
+            serde_json::to_value(Client::register_params()).unwrap(),
+        )
+        .await;
+    let second_reply = match second.next().await {
+        Message::Response(Response::Ok { result, .. }) => result,
+        other => panic!("expected second register Ok, got {}", describe(other)),
+    };
+    let notice = second_reply
+        .get("notice")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        notice.to_ascii_lowercase().contains("duplicate node key"),
+        "second concurrent session with same key must get duplicate-key notice, got: {second_reply}"
+    );
+
+    // First session must stay alive and working (never auto-revoked).
+    first.send(2, Method::Ping, ping_params()).await;
+    assert!(
+        matches!(first.next().await, Message::Response(Response::Ok { .. })),
+        "first session must remain alive and never be auto-revoked"
+    );
+
+    // Third concurrent connection exceeds max_connections_per_node (=2) and must
+    // return RateLimited with a duplicate-key hint rather than an opaque error.
+    let mut third =
+        Client::connect_with(server.addr, server.server_key, Identity::from_seed(&seed).unwrap())
+            .await;
+    third
+        .send(
+            1,
+            Method::Register,
+            serde_json::to_value(Client::register_params()).unwrap(),
+        )
+        .await;
+    match third.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+            assert!(
+                error.message.to_ascii_lowercase().contains("duplicate")
+                    || error.hint.to_ascii_lowercase().contains("node.key"),
+                "third connection refusal should mention duplicate node key: {error:?}"
+            );
+        }
+        other => panic!("expected RateLimited for 3rd connection, got {}", describe(other)),
+    }
+
+    // After both live sessions close cleanly, a subsequent reconnect gets no notice.
+    drop(first);
+    drop(second);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let disconnects = server
+            .handler
+            .state
+            .lock()
+            .unwrap()
+            .disconnects
+            .iter()
+            .filter(|(_, counted)| *counted)
+            .count();
+        if disconnects >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected disconnects to settle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let mut clean =
+        Client::connect_with(server.addr, server.server_key, Identity::from_seed(&seed).unwrap())
+            .await;
+    clean
+        .send(
+            1,
+            Method::Register,
+            serde_json::to_value(Client::register_params()).unwrap(),
+        )
+        .await;
+    let clean_reply = match clean.next().await {
+        Message::Response(Response::Ok { result, .. }) => result,
+        other => panic!("expected clean reconnect Ok, got {}", describe(other)),
+    };
+    assert!(
+        clean_reply.get("notice").is_none(),
+        "clean reconnect after previous sessions closed must not carry duplicate notice: {clean_reply}"
+    );
+}
