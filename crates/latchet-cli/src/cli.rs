@@ -233,11 +233,14 @@ pub enum Command {
         #[command(flatten)]
         args: UpArgs,
     },
-    /// Sign in with your account in a browser, then run the daemon in the foreground.
+    /// Sign in with your account in a browser, then run the daemon or start the installed service.
     ///
     /// Prints a link and a short code, waits until you confirm the machine in
-    /// the browser, and joins the network you chose. Takes the same options as
-    /// up. Use --join with up instead when you have a join key.
+    /// the browser, and joins the network you chose. When a system or per-user
+    /// service is installed and `--state-dir` is omitted, saves the node
+    /// identity in that service's state directory and starts the service when
+    /// permitted. Takes the same options as up. Use --join with up instead when
+    /// you have a join key.
     Login {
         /// Sign-in site to use.
         #[arg(long, env = naming::LOGIN_SERVER_ENV, value_name = "URL", default_value = naming::login_base())]
@@ -954,7 +957,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         return start_up(args, state_dir, join, json).await;
     }
     let state_dir = match &cli.command {
-        Command::Login { .. } => resolve_state_dir(cli.state_dir.as_deref())?,
+        Command::Login { args, .. } if args.ephemeral => {
+            resolve_state_dir(cli.state_dir.as_deref())?
+        }
+        Command::Login { .. } => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
         Command::Doctor { .. } => {
             resolve_client_state_dir(cli.state_dir.as_deref(), cli.join.is_none())?
         }
@@ -1684,7 +1690,7 @@ fn installed_daemon_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObjec
         InstalledState::Stopped => {
             let hint = if found.registered == Some(false) {
                 format!(
-                    "Start it with {start_cmd}, or run latchet login to join a network. Pass --state-dir DIRECTORY to run a separate daemon."
+                    "This machine is not logged in yet. Sign in with latchet login (then start the service with {start_cmd} if it does not start automatically), or pass --state-dir DIRECTORY to run a separate daemon."
                 )
             } else {
                 format!(
@@ -1869,8 +1875,24 @@ async fn collect_doctor(
             // that real state instead of quietly spinning up a throwaway node.
             if join.is_none()
                 && sys::state_dir::system_state_dir().as_deref() == Some(state_dir)
-                && sys::state_dir::has_saved_state(state_dir)
+                && (sys::state_dir::has_saved_state(state_dir)
+                    || sys::state_dir::system_service_installed())
             {
+                if sys::state_dir::system_service_installed()
+                    && !sys::state_dir::has_registration(state_dir)
+                {
+                    return Err(ErrorObject::new(
+                        ErrorCode::NotRunning,
+                        format!(
+                            "The Latchet system service is installed at {}, but it is not running and this machine is not logged in.",
+                            state_dir.display()
+                        ),
+                    )
+                    .with_hint(format!(
+                        "Sign in with latchet login (then start the service with {} if it does not start automatically).",
+                        sys::state_dir::system_start_command()
+                    )));
+                }
                 return Err(ErrorObject::new(
                     ErrorCode::NotRunning,
                     format!(

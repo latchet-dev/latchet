@@ -1,4 +1,4 @@
-<!-- source-sha256: 73d42752e3f0a101bc6c2658ca7a35f335474dffa20da784b2434ced297f4195 -->
+<!-- source-sha256: a4d416d6473e695618d80a9b762d5da5afe54eb85522ae0a61510e9b305ed188 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -17,7 +17,7 @@ curl -fsSL https://get.latchet.dev | sh
 sudo latchet status
 ```
 
-安装脚本已经托管了后台服务，装完后不需要再运行 `latchet up`。检测到已有系统安装或 `--user` 安装时，不带 `--state-dir` 运行 `latchet up` 会直接拒绝启动第二个守护进程；确实需要额外起一个前台守护进程时，请显式传入 `--state-dir <dir>`。
+安装脚本已经托管了后台服务，装完后不需要再运行 `latchet up`。检测到已有系统安装或 `--user` 安装时，不带 `--state-dir` 运行 `latchet up` 会直接拒绝启动第二个守护进程，而 `latchet status`、`latchet login` 等客户端命令会自动使用对应服务的状态目录（`/var/lib/latchet` 或 `~/.latchet`）；确实需要额外起一个前台守护进程时，请显式传入 `--state-dir <dir>`。
 
 支持 x64 和 ARM64。Linux 还支持 RISC-V 64 位，要求 glibc 2.34 或更新（Ubuntu 22.04、Debian 12 及以后）。没有 systemd 的 Linux 上，守护进程在后台运行。
 

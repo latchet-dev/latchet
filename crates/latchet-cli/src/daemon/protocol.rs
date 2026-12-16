@@ -488,14 +488,88 @@ fn permission_denied_error(state_dir: &Path, system_dir: Option<&Path>) -> Error
 }
 
 fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> ErrorObject {
+    let user_installer_dir = crate::sys::state_dir::user_installer_state_dir();
+    let system_service = crate::sys::state_dir::system_service_installed();
+    let user_service = crate::sys::state_dir::user_service_installed();
+    let has_registration = crate::sys::state_dir::has_registration(state_dir);
+    let has_saved_state = crate::sys::state_dir::has_saved_state(state_dir);
+    let system_has_socket = system_dir.is_some_and(crate::sys::state_dir::has_daemon_socket);
+    not_running_error_with(
+        state_dir,
+        system_dir,
+        system_service,
+        user_installer_dir.as_deref(),
+        user_service,
+        has_registration,
+        has_saved_state,
+        system_has_socket,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn not_running_error_with(
+    state_dir: &Path,
+    system_dir: Option<&Path>,
+    system_service: bool,
+    user_installer_dir: Option<&Path>,
+    user_service: bool,
+    has_registration: bool,
+    has_saved_state: bool,
+    system_has_socket: bool,
+) -> ErrorObject {
+    if system_service && system_dir == Some(state_dir) {
+        let start_cmd = crate::sys::state_dir::system_start_command();
+        if !has_registration {
+            return ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The Latchet system service is installed at {}, but it is not running and this machine is not logged in.",
+                    state_dir.display()
+                ),
+            )
+            .with_hint(format!(
+                "Sign in with latchet login (then start the service with {start_cmd} if it does not start automatically)."
+            ));
+        }
+        return ErrorObject::new(
+            ErrorCode::NotRunning,
+            format!(
+                "The Latchet system service is installed at {}, but it is not running.",
+                state_dir.display()
+            ),
+        )
+        .with_hint(format!("Start it with {start_cmd}."));
+    }
+    if user_service && user_installer_dir == Some(state_dir) {
+        let start_cmd = crate::sys::state_dir::user_start_command(true, state_dir);
+        if !has_registration {
+            return ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The Latchet user service is installed at {}, but it is not running and this machine is not logged in.",
+                    state_dir.display()
+                ),
+            )
+            .with_hint(format!(
+                "Sign in with latchet login (then start the service with {start_cmd} if it does not start automatically)."
+            ));
+        }
+        return ErrorObject::new(
+            ErrorCode::NotRunning,
+            format!(
+                "The Latchet user service is installed at {}, but it is not running.",
+                state_dir.display()
+            ),
+        )
+        .with_hint(format!("Start it with {start_cmd}."));
+    }
     let message = format!("No daemon is running for {}.", state_dir.display());
-    let has_identity = state_dir.join("node.key").exists() || state_dir.join("state.json").exists();
     let hint = match system_dir {
-        Some(sys) if state_dir != sys && crate::sys::state_dir::has_daemon_socket(sys) => format!(
+        Some(sys) if state_dir != sys && system_has_socket => format!(
             "Start one with latchet up, or omit --state-dir to use the system daemon at {}.",
             sys.display()
         ),
-        _ if !has_identity => String::from(
+        _ if !has_saved_state => String::from(
             "Run latchet login to sign in and start the node, or latchet up if you already have a join key.",
         ),
         _ => ErrorCode::NotRunning.hint().to_owned(),
@@ -641,5 +715,66 @@ mod tests {
         assert_eq!(other_error.code, ErrorCode::PermissionDenied);
         assert!(other_error.message.contains("/tmp/other-user-state"));
         assert!(other_error.hint.contains("owns that state directory"));
+    }
+
+    #[test]
+    fn not_running_error_reports_stopped_unjoined_system_and_user_services() {
+        let sys_dir = Path::new("/var/lib/latchet");
+        let user_dir = Path::new("/home/u/.latchet");
+
+        let sys_unjoined = not_running_error_with(
+            sys_dir,
+            Some(sys_dir),
+            true,
+            Some(user_dir),
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(sys_unjoined.code, ErrorCode::NotRunning);
+        assert!(sys_unjoined.message.contains("/var/lib/latchet"));
+        assert!(sys_unjoined.message.contains("not logged in"));
+        assert!(sys_unjoined.hint.contains("latchet login"));
+        assert!(sys_unjoined
+            .hint
+            .contains(crate::sys::state_dir::system_start_command()));
+        assert!(!sys_unjoined.hint.contains("latchet up"));
+
+        let sys_joined = not_running_error_with(
+            sys_dir,
+            Some(sys_dir),
+            true,
+            Some(user_dir),
+            false,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(sys_joined.code, ErrorCode::NotRunning);
+        assert!(sys_joined.message.contains("/var/lib/latchet"));
+        assert!(!sys_joined.message.contains("not logged in"));
+        assert!(sys_joined
+            .hint
+            .contains(crate::sys::state_dir::system_start_command()));
+        assert!(!sys_joined.hint.contains("latchet up"));
+
+        let user_unjoined = not_running_error_with(
+            user_dir,
+            Some(sys_dir),
+            false,
+            Some(user_dir),
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(user_unjoined.code, ErrorCode::NotRunning);
+        assert!(user_unjoined.message.contains("/home/u/.latchet"));
+        assert!(user_unjoined.message.contains("not logged in"));
+        assert!(user_unjoined.hint.contains("latchet login"));
+        assert!(user_unjoined
+            .hint
+            .contains(&crate::sys::state_dir::user_start_command(true, user_dir)));
     }
 }

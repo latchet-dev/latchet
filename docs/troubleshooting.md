@@ -955,18 +955,23 @@ values with what you passed. The message names the argument.
 ### `not_running`
 
 **When it appears.** No daemon is running in the selected state directory (or in
-the default user and system directories when `--state-dir` is omitted), or
-`latchet up` was run with `--state-dir` omitted on a machine whose installed
-system or per-user service is stopped.
+the default user and installed service directories when `--state-dir` is
+omitted), or `latchet up` was run with `--state-dir` omitted on a machine whose
+installed system or per-user service is stopped. When an installed service is
+stopped and has no saved node identity (for example after removing
+`/var/lib/latchet`), `latchet status` reports that the service is stopped and
+not logged in rather than falling back to the user state directory.
 
 **How to confirm.** Run `latchet status --json`; the message names the directory
 checked.
 
-**What to do.** Start the installed service using the command in the hint (for
-example `systemctl start latchet`), run `latchet login` if the node has not
-joined a network yet, or start a separate foreground daemon with
-`latchet up --state-dir <dir>`. SDK processes join in-process and do not need
-the daemon.
+**What to do.** If the machine is not logged in yet, run `latchet login` (when a
+system or per-user service is installed, omitting `--state-dir` writes the node
+identity into that service's state directory and starts the service when
+permitted). Otherwise start the installed service using the command in the hint
+(for example `systemctl start latchet`), or start a separate foreground daemon
+with `latchet up --state-dir <dir>`. SDK processes join in-process and do not
+need the daemon.
 
 ### `already_running`
 

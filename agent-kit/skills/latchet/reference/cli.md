@@ -6,7 +6,7 @@ accepts these global flags:
 | Flag | Meaning |
 |---|---|
 | `--json` | Print one JSON object instead of human text. Every value below is the JSON form. |
-| `--state-dir <dir>` | State directory for the daemon socket and node identity (also read from `LATCHET_STATE_DIR`). `latchet up` defaults to the platform user state directory, and refuses to start a second daemon when a system (`/var/lib/latchet` on Linux/macOS, `%ProgramFiles%\Latchet\state` on Windows) or per-user (`~/.latchet`, `%LOCALAPPDATA%\Latchet\state`) installation is already present unless `--state-dir` is explicit. Client commands check user directories first and fall back to the system service directory when omitted. |
+| `--state-dir <dir>` | State directory for the daemon socket and node identity (also read from `LATCHET_STATE_DIR`). `latchet up` defaults to the platform user state directory, and refuses to start a second daemon when a system (`/var/lib/latchet` on Linux/macOS, `%ProgramFiles%\Latchet\state` on Windows) or per-user (`~/.latchet`, `%LOCALAPPDATA%\Latchet\state`) installation is already present unless `--state-dir` is explicit. Client commands (`status`, `login`, `down`, `logout`, and others) prefer a running daemon and otherwise default to an installed per-user or system service directory (even when empty or deleted) when `--state-dir` is omitted. |
 | `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. |
 
 Errors, also with `--json`, are one object printed on standard output, with
@@ -41,8 +41,11 @@ latchet login --no-browser --json                   # one JSON line with the lin
 `latchet login` asks the hosted service for a link and a code. It opens the
 link in the browser when the session has one (never over SSH) and waits until
 the person signs in, picks the network and confirms. Then it starts the node
-exactly as `latchet up --join` does. The join key it receives is used once and
-is never printed.
+exactly as `latchet up --join` does—or, when a system or per-user service is
+installed and `--state-dir` is omitted, saves the node identity in that
+service's state directory and starts the service if permitted (otherwise
+printing the start command). The join key it receives is used once and is never
+printed.
 
 It takes the options of `latchet up`, plus:
 

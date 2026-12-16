@@ -10,11 +10,22 @@
 #                    non-zero and gives the `systemctl start latchet` command
 #   system-unjoined  when the system service is installed, stopped, and has not
 #                    joined a network yet, `latchet up` prompts `latchet login`
+#   system-deleted   after deleting `/var/lib/latchet` and restarting
+#                    `latchet.service` (exits 78 `join_secret_required`),
+#                    `latchet status` without `--state-dir` identifies the
+#                    stopped unjoined system service (`latchet login`,
+#                    `systemctl start latchet`, never `/root/.local/state/latchet`),
+#                    `latchet login` without `--state-dir` writes identity into
+#                    `/var/lib/latchet` and starts `latchet.service`, and
+#                    `latchet status` then succeeds
 #   explicit-dir     with explicit `--state-dir`, `latchet up` starts normally
 #                    even beside a system install and prints the network it
-#                    connected to
+#                    connected to; explicit `--state-dir` / `LATCHET_STATE_DIR`
+#                    overrides the installed-service default
 #   user-install     with a per-user install in `~/.latchet` (running or
-#                    stopped), `latchet up` without `--state-dir` refuses
+#                    stopped) or a user systemd unit with deleted `~/.latchet`,
+#                    `latchet up` refuses and `latchet status` points to
+#                    `~/.latchet` with `latchet login`
 #   unjoined-fg      a foreground daemon started unjoined with `--join-file`
 #                    prints next-step hints (`latchet login`, `--join-file`)
 #                    instead of hanging silently; without any key it exits 78
@@ -66,15 +77,16 @@ wait_socket() {
 
 cleanup() {
     lab_compose exec -T systemd sh -c "
+        pkill -9 -f '[d]evice_login_mock' >/dev/null 2>&1 || true
         systemctl stop latchet.service >/dev/null 2>&1 || true
         pkill -9 -f '[l]atchet up' >/dev/null 2>&1 || true
-        rm -f $UNIT_DIR/latchet.service /etc/latchet/join.env
-        rm -rf /etc/latchet /var/lib/latchet /root/.local/state/latchet /tmp/upguard-explicit /tmp/upguard-explicit.log
+        rm -f $UNIT_DIR/latchet.service /etc/latchet/join.env /tmp/upguard-login-mock.log
+        rm -rf $UNIT_DIR/latchet.service.d /etc/latchet /var/lib/latchet /root/.local/state/latchet /tmp/upguard-explicit /tmp/upguard-explicit.log /tmp/upguard-explicit-check
         systemctl daemon-reload >/dev/null 2>&1 || true
     " >/dev/null 2>&1 || true
     lab_compose exec -T node_a sh -c "
         pkill -9 -f '[l]atchet up' >/dev/null 2>&1 || true
-        rm -rf /root/.latchet /root/.local/state/latchet /tmp/upguard-unjoined /tmp/upguard-nokey /tmp/upguard-wait.log /tmp/upguard-user.log /tmp/upguard-missing.token
+        rm -rf /root/.latchet /root/.local/state/latchet /root/.config/systemd/user/latchet.service /tmp/upguard-unjoined /tmp/upguard-nokey /tmp/upguard-wait.log /tmp/upguard-user.log /tmp/upguard-missing.token
     " >/dev/null 2>&1 || true
     for service in systemd node_a node_wan; do
         lab_stop_helpers "$service" || true
@@ -207,6 +219,114 @@ else
     fail_step "system-unjoined.login-hint" "rc=$unjoined_sys_rc out=$(printf '%s' "$unjoined_sys_out" | tr '\n' ' ' | head -c 160)"
 fi
 
+# --- 6b. deleted /var/lib/latchet -> service exits 78 -> status & login ------
+# Reproduce the exact production incident: remove join.env and /var/lib/latchet,
+# restart latchet.service (which exits 78 join_secret_required), then run
+# `latchet status` and `latchet login` as root without --state-dir.
+lab_compose exec -T systemd sh -c '
+    systemctl stop latchet.service >/dev/null 2>&1 || true
+    rm -f /etc/latchet/join.env
+    rm -rf /var/lib/latchet /root/.local/state/latchet
+    systemctl reset-failed latchet.service >/dev/null 2>&1 || true
+    systemctl start latchet.service >/dev/null 2>&1 || true
+' >/dev/null 2>&1 || true
+
+exited_78=false
+for _ in $(seq 1 30); do
+    svc_active="$(lab_compose exec -T systemd systemctl show -p ActiveState --value latchet.service 2>/dev/null | tr -d '\r\n')"
+    svc_status="$(lab_compose exec -T systemd systemctl show -p ExecMainStatus --value latchet.service 2>/dev/null | tr -d '\r\n')"
+    if [ "$svc_active" != "active" ] && [ "$svc_active" != "activating" ] && [ "$svc_status" = "78" ]; then
+        exited_78=true
+        break
+    fi
+    sleep 0.2
+done
+
+del_status_rc=0
+del_status_out="$(lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR LATCHET_JOIN && /usr/local/bin/latchet status' 2>&1)" || del_status_rc=$?
+del_status_json_rc=0
+del_status_json="$(lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR LATCHET_JOIN && /usr/local/bin/latchet --json status' 2>&1)" || del_status_json_rc=$?
+
+# Also check when /var/lib/latchet does not exist on disk at all.
+lab_compose exec -T systemd rm -rf /var/lib/latchet >/dev/null 2>&1 || true
+gone_status_rc=0
+gone_status_out="$(lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR LATCHET_JOIN && /usr/local/bin/latchet status' 2>&1)" || gone_status_rc=$?
+
+if [ "$exited_78" = true ] \
+    && [ "$del_status_rc" -ne 0 ] && [ "$del_status_json_rc" -ne 0 ] && [ "$gone_status_rc" -ne 0 ] \
+    && printf '%s' "$del_status_out" | grep -q '/var/lib/latchet' \
+    && ! printf '%s' "$del_status_out" | grep -q '/root/.local/state/latchet' \
+    && ! printf '%s' "$del_status_out" | grep -q 'latchet up' \
+    && printf '%s' "$del_status_out" | grep -q 'latchet login' \
+    && printf '%s' "$del_status_out" | grep -q 'systemctl start latchet' \
+    && printf '%s' "$del_status_json" | grep -q '"code": *"not_running"' \
+    && printf '%s' "$gone_status_out" | grep -q '/var/lib/latchet' \
+    && printf '%s' "$gone_status_out" | grep -q 'latchet login' \
+    && ! printf '%s' "$gone_status_out" | grep -q '/root/.local/state/latchet'; then
+    pass_step "system-deleted.status-hint"
+else
+    fail_step "system-deleted.status-hint" "exited78=$exited_78 rc=$del_status_rc gone_rc=$gone_status_rc out=$(printf '%s' "$del_status_out" | tr '\n' ' ' | head -c 200)"
+fi
+
+# Explicit --state-dir and LATCHET_STATE_DIR still override the system service default.
+exp_flag_out="$(lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR && /usr/local/bin/latchet --json status --state-dir /tmp/upguard-explicit-check' 2>&1)" || true
+exp_env_out="$(lab_compose exec -T systemd sh -c 'LATCHET_STATE_DIR=/tmp/upguard-explicit-check /usr/local/bin/latchet --json status' 2>&1)" || true
+if printf '%s' "$exp_flag_out" | grep -q '/tmp/upguard-explicit-check' \
+    && printf '%s' "$exp_env_out" | grep -q '/tmp/upguard-explicit-check'; then
+    pass_step "system-deleted.explicit-override"
+else
+    fail_step "system-deleted.explicit-override" "flag=$(printf '%s' "$exp_flag_out" | tr '\n' ' ' | head -c 100) env=$(printf '%s' "$exp_env_out" | tr '\n' ' ' | head -c 100)"
+fi
+
+# Run `latchet login` without --state-dir against the local mock sign-in server:
+# it must write identity to /var/lib/latchet (not /root/.local/state/latchet),
+# start latchet.service, exit cleanly, and `latchet status` must then succeed.
+lab_compose exec -T systemd pkill -9 -f '[d]evice_login_mock' >/dev/null 2>&1 || true
+lab_exec_detached systemd sh -c 'exec python3 /lab/device_login_mock.py 127.0.0.1 7400 /lab-secrets/upguard-join.token relogin-node approve >/tmp/upguard-login-mock.log 2>&1'
+mock_up=false
+for _ in $(seq 1 30); do
+    if lab_compose exec -T systemd python3 -c "import socket; s=socket.create_connection(('127.0.0.1',7400),0.2); s.close()" >/dev/null 2>&1; then
+        mock_up=true
+        break
+    fi
+    sleep 0.2
+done
+
+login_rc=0
+login_out=""
+if [ "$mock_up" = true ]; then
+    login_out="$(lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR LATCHET_JOIN && timeout 45 /usr/local/bin/latchet login --no-browser --server http://127.0.0.1:7400' 2>&1)" || login_rc=$?
+else
+    login_rc=99
+    login_out="device_login_mock did not listen on 127.0.0.1:7400"
+fi
+lab_compose exec -T systemd pkill -9 -f '[d]evice_login_mock' >/dev/null 2>&1 || true
+
+relogin_ok=false
+if [ "$login_rc" -eq 0 ] \
+    && lab_check systemd test -f /var/lib/latchet/state.json \
+    && lab_check systemd test -f /var/lib/latchet/node.key \
+    && ! lab_check systemd test -e /root/.local/state/latchet/state.json \
+    && ! lab_check systemd test -e /root/.local/state/latchet/node.key; then
+    for _ in $(seq 1 40); do
+        if lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR && /usr/local/bin/latchet --json status' 2>/dev/null | grep -q '"state": *"registered"'; then
+            if [ "$(lab_compose exec -T systemd systemctl is-active latchet.service 2>/dev/null | tr -d '\r\n')" = "active" ]; then
+                relogin_ok=true
+                break
+            fi
+        fi
+        sleep 0.5
+    done
+fi
+if [ "$relogin_ok" = true ]; then
+    pass_step "system-deleted.login-and-start"
+else
+    svc_now="$(lab_compose exec -T systemd systemctl is-active latchet.service 2>/dev/null | tr -d '\r\n' || true)"
+    has_sys_state="$(lab_check systemd test -f /var/lib/latchet/state.json && echo yes || echo no)"
+    has_root_state="$(lab_check systemd test -e /root/.local/state/latchet/state.json && echo yes || echo no)"
+    fail_step "system-deleted.login-and-start" "rc=$login_rc svc=$svc_now sys_state=$has_sys_state root_state=$has_root_state out=$(printf '%s' "$login_out" | tr '\n' ' ' | head -c 160)"
+fi
+
 # --- 7. per-user installation (~/.latchet) guard on node_a -------------------
 lab_compose exec -T node_a sh -c "
     rm -rf /root/.latchet /root/.local/state/latchet
@@ -244,6 +364,26 @@ if wait_socket node_a /root/.latchet/daemon.sock; then
     fi
 else
     fail_step "user-install.running-refused" "user daemon socket did not appear"
+fi
+
+# User systemd service installed with deleted ~/.latchet: status points to ~/.latchet.
+user_del_rc=0
+user_del_out="$(lab_compose exec -T node_a sh -c "
+    rm -rf /root/.latchet /root/.local/state/latchet
+    mkdir -p /root/.config/systemd/user
+    printf '[Unit]\nDescription=Latchet node\n' > /root/.config/systemd/user/latchet.service
+    unset LATCHET_STATE_DIR LATCHET_JOIN
+    '$LATCHET' status
+" 2>&1)" || user_del_rc=$?
+lab_compose exec -T node_a rm -f /root/.config/systemd/user/latchet.service >/dev/null 2>&1 || true
+if [ "$user_del_rc" -ne 0 ] \
+    && printf '%s' "$user_del_out" | grep -q '/root/.latchet' \
+    && ! printf '%s' "$user_del_out" | grep -q '/root/.local/state/latchet' \
+    && printf '%s' "$user_del_out" | grep -q 'latchet login' \
+    && printf '%s' "$user_del_out" | grep -q 'systemctl --user start latchet'; then
+    pass_step "user-service.deleted-status"
+else
+    fail_step "user-service.deleted-status" "rc=$user_del_rc out=$(printf '%s' "$user_del_out" | tr '\n' ' ' | head -c 160)"
 fi
 
 # --- 8. unjoined foreground daemon prints next-step hints --------------------
