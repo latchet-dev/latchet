@@ -18,6 +18,8 @@ include = ["Cargo.toml", "build.rs", "src/**"]
 default = []
 # Cross-organization connector framing; only CLI, server, fuzzers, and the connector example enable it.
 cross-org = []
+# Daemon/TUN-only wire types (ICMP echo framing); omitted from language SDKs.
+daemon = []
 
 [dependencies]
 serde = { workspace = true }

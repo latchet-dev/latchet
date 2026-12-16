@@ -12,7 +12,7 @@
 //! request, `Connection: close`, no redirects, no chunked encoding, hard caps on
 //! the header block, the body and the total time.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use latchet_proto::discovery::{DiscoveryDocument, ShortJoinKey};
@@ -20,7 +20,7 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::JoinToken;
 use latchet_proto::naming::JOIN_DISCOVERY_PATH;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{ring, verify_tls13_signature, CryptoProvider};
+use rustls::crypto::{ring, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -326,8 +326,58 @@ fn unreachable(domain: &str, what: &str) -> ErrorObject {
     )
 }
 
+/// TLS 1.3 handshake signature verification algorithms for public HTTPS hosts
+/// (RFC 8446 section 4.2.3). Built directly from `webpki::ring` so
+/// `rustls::crypto::ring::default_provider()` is not linked into SDK binaries.
+static TLS13_WEB_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[
+        webpki::ring::ECDSA_P256_SHA256,
+        webpki::ring::ECDSA_P384_SHA384,
+        webpki::ring::ED25519,
+        webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+    ],
+    mapping: &[
+        (
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            &[webpki::ring::ECDSA_P384_SHA384],
+        ),
+        (
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            &[webpki::ring::ECDSA_P256_SHA256],
+        ),
+        (SignatureScheme::ED25519, &[webpki::ring::ED25519]),
+        (
+            SignatureScheme::RSA_PSS_SHA512,
+            &[webpki::ring::RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA384,
+            &[webpki::ring::RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA256,
+            &[webpki::ring::RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
+        ),
+    ],
+};
+
+fn discovery_crypto_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| {
+        Arc::new(CryptoProvider {
+            cipher_suites: crate::tls::TLS13_CIPHER_SUITES.to_vec(),
+            kx_groups: vec![ring::kx_group::X25519, ring::kx_group::SECP256R1],
+            signature_verification_algorithms: TLS13_WEB_SIG_ALGS,
+            secure_random: &crate::tls::RingRandom,
+            key_provider: &crate::tls::Ed25519KeyProvider,
+        })
+    }))
+}
+
 fn client_config() -> Result<rustls::ClientConfig, ErrorObject> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = discovery_crypto_provider();
     let verifier = Arc::new(AnyServerCertificate {
         provider: provider.clone(),
     });

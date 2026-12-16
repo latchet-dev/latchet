@@ -70,6 +70,7 @@ pub fn decide(
 }
 
 /// Decides whether a routed ICMP echo request may be attempted and how.
+#[cfg(feature = "daemon")]
 pub fn decide_icmp(
     routes: &[RouteIn],
     src: NodeId,
@@ -91,6 +92,7 @@ pub fn decide_icmp(
 }
 
 /// Filters resolved IPv4 addresses for a routed ICMP echo request.
+#[cfg(feature = "daemon")]
 pub fn filter_icmp_addresses(
     routes: &[RouteIn],
     src: NodeId,
@@ -528,6 +530,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn decide_icmp_requires_explicit_icmp_and_enforces_exit_boundaries() {
         let source = key(1);

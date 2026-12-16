@@ -9,17 +9,22 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
+#[cfg(feature = "daemon")]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::Notify;
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-    NO_ERROR,
+    ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CancelMibChangeNotify2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2,
-    NotifyIpInterfaceChange, NotifyUnicastIpAddressChange, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION,
-    IP_REQ_TIMED_OUT, IP_SUCCESS, IP_TTL_EXPIRED_TRANSIT, MIB_IPINTERFACE_ROW,
-    MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    CancelMibChangeNotify2, NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
+    MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+};
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2, ICMP_ECHO_REPLY, IP_OPTION_INFORMATION,
+    IP_REQ_TIMED_OUT, IP_SUCCESS, IP_TTL_EXPIRED_TRANSIT,
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
@@ -38,10 +43,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::{
-    temporary_path, validate_icmp_payload, IcmpEchoError, IcmpEchoOutcome, IcmpProbeOutcome,
-    IcmpSupport, Ipv6AddressFlags,
-};
+use super::{temporary_path, Ipv6AddressFlags};
+#[cfg(feature = "daemon")]
+use super::{validate_icmp_payload, IcmpEchoError, IcmpEchoOutcome, IcmpProbeOutcome, IcmpSupport};
 
 const SID_WORDS: usize = SECURITY_MAX_SID_SIZE as usize / size_of::<u32>();
 const ACL_WORDS: usize = (size_of::<ACL>()
@@ -232,6 +236,7 @@ fn set_private_acl(path: &Path, inherit: u32) -> io::Result<()> {
 }
 
 /// Creates a local-only daemon pipe with a protected DACL.
+#[cfg(feature = "daemon")]
 #[doc(hidden)]
 pub fn create_private_pipe(options: &ServerOptions, name: &str) -> io::Result<NamedPipeServer> {
     with_private_attributes(0, |attributes| {
@@ -298,6 +303,7 @@ pub(crate) fn forbid_fragmentation(socket: &socket2::Socket, ipv6: bool) -> io::
 }
 
 /// Socket marks do not exist on this platform.
+#[cfg(feature = "daemon")]
 pub(crate) fn set_socket_mark<S: std::os::windows::io::AsSocket>(
     _socket: &S,
     _mark: u32,
@@ -309,6 +315,7 @@ pub(crate) fn set_socket_mark<S: std::os::windows::io::AsSocket>(
 }
 
 /// Checks whether Windows unprivileged ICMP (`IcmpCreateFile`) is available.
+#[cfg(feature = "daemon")]
 pub fn probe_unprivileged_icmp() -> IcmpSupport {
     // SAFETY: `IcmpCreateFile` takes no pointers and returns either a valid
     // ICMP handle or `INVALID_HANDLE_VALUE`; a valid handle is closed at once.
@@ -335,6 +342,7 @@ pub fn probe_unprivileged_icmp() -> IcmpSupport {
 }
 
 /// Sends one ICMPv4 echo request using Windows' unprivileged `IcmpSendEcho2`.
+#[cfg(feature = "daemon")]
 pub fn send_icmp_echo(
     target: std::net::Ipv4Addr,
     id: u16,
@@ -350,6 +358,7 @@ pub fn send_icmp_echo(
 
 /// Sends one ICMPv4 echo or TTL-limited traceroute probe using Windows' unprivileged
 /// `IcmpSendEcho2` with optional `IP_OPTION_INFORMATION.Ttl`.
+#[cfg(feature = "daemon")]
 pub fn send_icmp_probe(
     target: std::net::Ipv4Addr,
     _id: u16,
@@ -556,6 +565,7 @@ pub fn file_mode(_path: &Path) -> io::Result<Option<u32>> {
 
 /// Windows has no portable way to read the resident set size without a system
 /// dependency, so callers report it as unknown rather than as zero.
+#[cfg(feature = "daemon")]
 pub fn process_rss_bytes() -> Option<u64> {
     None
 }

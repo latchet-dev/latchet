@@ -198,6 +198,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-graviola",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "socket2",

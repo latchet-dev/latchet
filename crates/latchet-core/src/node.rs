@@ -10,7 +10,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "daemon")]
+use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
@@ -40,7 +42,9 @@ pub use crate::path::ProbeTransportMode;
 use crate::path::{self, PathLayer};
 use crate::proxy::ProxySettings;
 use crate::server_key::{NextServerKey, ServerKeyTrust};
-use crate::services::{ExposeOptions, ServiceHost, Services};
+#[cfg(feature = "daemon")]
+use crate::services::ExposeOptions;
+use crate::services::{ServiceHost, Services};
 #[cfg(feature = "transport-probe")]
 pub use crate::session::PeerTransportStats;
 use crate::session::{
@@ -413,8 +417,24 @@ fn invalid_name(text: &str) -> ErrorObject {
     )
 }
 
+/// Hook installed by callers that enable gateway mode, so binaries that never
+/// enable gateway mode dead-strip `crate::gateway` under LTO.
+type GatewayStarter = fn(&Node) -> Result<(), ErrorObject>;
+
+/// Hook installed by callers that enable router mode, so binaries that never
+/// enable router mode dead-strip router-serving code under LTO.
+#[cfg(feature = "router")]
+type RouterEnabler = fn(&SessionLayer);
+
+/// Installs the router-serving handlers on a live session layer.
+#[cfg(feature = "router")]
+#[doc(hidden)]
+pub fn enable_router_on_session(session: &SessionLayer) {
+    session.set_router(true);
+}
+
 /// Everything [Node::start] needs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NodeConfig {
     /// Where the key and the assigned identity live.
     pub location: StateLocation,
@@ -435,6 +455,9 @@ pub struct NodeConfig {
     /// Only a node that joined with the `gateway` tag receives any entry, so a
     /// node without the tag runs exactly as before.
     pub gateway: bool,
+    /// Lazy hook invoked when gateway mode is enabled.
+    #[doc(hidden)]
+    pub gateway_starter: Option<GatewayStarter>,
     /// Serve routed requests to external targets, and remember that choice.
     ///
     /// This is the node's own consent: the policy must also compile a route
@@ -443,6 +466,10 @@ pub struct NodeConfig {
     /// the state directory and stays on at the next start without the flag.
     /// Without consent every routed request is answered with status 2.
     pub router: bool,
+    /// Lazy hook invoked when router mode is active on the session layer.
+    #[cfg(feature = "router")]
+    #[doc(hidden)]
+    pub router_enabler: Option<RouterEnabler>,
     /// Run the cross-organization mode with the objects in this directory.
     ///
     /// Only meaningful together with [NodeConfig::router]: the connector then
@@ -475,6 +502,26 @@ pub struct NodeConfig {
     pub daemon: bool,
 }
 
+impl fmt::Debug for NodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeConfig")
+            .field("location", &self.location)
+            .field("token", &self.token)
+            .field("short_key", &self.short_key)
+            .field("name", &self.name)
+            .field("gateway", &self.gateway)
+            .field("router", &self.router)
+            .field("cross_org_dir", &self.cross_org_dir)
+            .field("outbound_proxy", &self.outbound_proxy)
+            .field("no_proxy", &self.no_proxy)
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .field("data_plane_thread", &self.data_plane_thread)
+            .field("hostname", &self.hostname)
+            .field("daemon", &self.daemon)
+            .finish_non_exhaustive()
+    }
+}
+
 impl NodeConfig {
     /// Builds a configuration for a state location.
     pub fn new(location: StateLocation) -> Self {
@@ -484,7 +531,10 @@ impl NodeConfig {
             short_key: None,
             name: None,
             gateway: false,
+            gateway_starter: None,
             router: false,
+            #[cfg(feature = "router")]
+            router_enabler: Some(enable_router_on_session),
             cross_org_dir: None,
             outbound_proxy: None,
             no_proxy: None,
@@ -566,6 +616,7 @@ impl NodeConfig {
     /// receives an empty list and opens no listener.
     pub fn with_gateway(mut self, gateway: bool) -> Self {
         self.gateway = gateway;
+        self.gateway_starter = gateway.then_some(Node::start_gateway);
         self
     }
 
@@ -576,6 +627,10 @@ impl NodeConfig {
     /// request with status 2. The choice is persisted, see [NodeConfig::router].
     pub fn with_router(mut self, router: bool) -> Self {
         self.router = router;
+        #[cfg(feature = "router")]
+        if router {
+            self.router_enabler = Some(enable_router_on_session);
+        }
         self
     }
 }
@@ -665,6 +720,9 @@ struct Inner {
     hostname: Option<String>,
     /// True when this node serves routed requests.
     router: AtomicBool,
+    /// Hook that installs router-serving handlers on the session layer.
+    #[cfg(feature = "router")]
+    router_enabler: Option<RouterEnabler>,
     /// The power mode the host set, applied again when the peer network
     /// starts after it.
     power_mode: Mutex<Option<path::PowerMode>>,
@@ -701,8 +759,9 @@ struct Inner {
     service_helpers: OnceLock<Arc<Services>>,
     /// Whether the packet path runs on a dedicated thread.
     data_plane_thread: bool,
-    /// The public ingress gateway, when this node was started in gateway mode.
-    gateway: RwLock<Option<Arc<Gateway>>>,
+    /// Shutdown hook for the public ingress gateway, when started in gateway mode.
+    /// Type-erased so binaries that never enable gateway mode dead-strip `Gateway`.
+    gateway_stop: RwLock<Option<Box<dyn FnOnce() + Send + Sync>>>,
     /// Outbound proxy for the control channel and the relay fallback.
     proxy: Option<Arc<ProxySettings>>,
     /// The network lock, present only when the join key pinned a network key.
@@ -834,6 +893,7 @@ impl ServiceHost for ServiceNode {
         }
     }
 
+    #[cfg(feature = "daemon")]
     fn overlay_ip6(&self) -> Option<Ipv6Addr> {
         self.node().ok()?.status().ip6
     }
@@ -1075,7 +1135,9 @@ impl Node {
                 config.token = resolve_short_key(&config, &key).await?;
             }
         }
-        let wants_gateway = config.gateway;
+        let gateway_starter = config.gateway_starter;
+        #[cfg(feature = "router")]
+        let router_enabler = config.router_enabler;
         // Nothing is written to the state directory before the node can join:
         // a start with neither an identity nor a join key would otherwise
         // leave a new key behind every time a service manager retries it, and
@@ -1087,12 +1149,33 @@ impl Node {
                 "This node has no saved identity and no join key.",
             ));
         }
+        #[cfg(not(feature = "router"))]
+        if config.router {
+            return Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                "The router role is not enabled in this build.",
+            ));
+        }
         let mut preferences = state::load_preferences(&config.location)?;
         if config.router && !preferences.router {
             preferences.router = true;
             state::save_preferences(&config.location, &preferences)?;
         }
-        let wants_router = preferences.router;
+        let wants_router = {
+            #[cfg(feature = "router")]
+            {
+                if router_enabler.is_some() {
+                    preferences.router
+                } else {
+                    false
+                }
+            }
+            #[cfg(not(feature = "router"))]
+            {
+                let _ = &preferences;
+                false
+            }
+        };
         let verified_grant = config
             .token
             .as_ref()
@@ -1247,6 +1330,8 @@ impl Node {
                 requested_name: locked_name.or(config.name),
                 hostname: config.hostname,
                 router: AtomicBool::new(wants_router),
+                #[cfg(feature = "router")]
+                router_enabler,
                 power_mode: Mutex::new(None),
                 silent,
                 cross_org_dir: config.cross_org_dir.clone(),
@@ -1270,7 +1355,7 @@ impl Node {
                 data_plane: RwLock::new(None),
                 data_plane_thread: config.data_plane_thread,
                 service_helpers: OnceLock::new(),
-                gateway: RwLock::new(None),
+                gateway_stop: RwLock::new(None),
                 proxy,
                 session_admission: network_lock.as_ref().map(|_| Arc::default()),
                 lock: RwLock::new(network_lock),
@@ -1297,7 +1382,7 @@ impl Node {
         let mut refused = None;
         match tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready(&mut refused)).await {
             Ok(Ok(())) => match node.start_network() {
-                Ok(()) => match node.start_gateway_if(wants_gateway) {
+                Ok(()) => match gateway_starter.map_or(Ok(()), |start| start(&node)) {
                     Ok(()) => Ok(node),
                     Err(error) => {
                         let _ = node.shutdown().await;
@@ -1612,20 +1697,13 @@ impl Node {
     /// no-op, so an embedding application can enable the mode from either the
     /// configuration or an explicit call.
     pub fn start_gateway(&self) -> Result<(), ErrorObject> {
-        let mut slot = write(&self.inner.gateway);
+        let mut slot = write(&self.inner.gateway_stop);
         if slot.is_some() {
             return Ok(());
         }
-        *slot = Some(Gateway::start(self.downgrade())?);
+        let gateway = Gateway::start(self.downgrade())?;
+        *slot = Some(Box::new(move || gateway.shutdown()));
         Ok(())
-    }
-
-    fn start_gateway_if(&self, want: bool) -> Result<(), ErrorObject> {
-        if want {
-            self.start_gateway()
-        } else {
-            Ok(())
-        }
     }
 
     /// Starts the path layer and the session layer on top of it.
@@ -1750,17 +1828,14 @@ impl Node {
             self.apply_power_mode(mode);
         }
         // A connector must start refusing requests before it serves routes.
+        #[cfg(feature = "router")]
         if self.inner.router.load(Ordering::Acquire) {
-            if let Some(session) = read(&self.inner.network).clone() {
-                session.set_router(true);
+            if let Some(enable) = self.inner.router_enabler {
+                if let Some(session) = read(&self.inner.network).clone() {
+                    enable(&session);
+                }
             }
         }
-        // The service helpers need the session layer for forwarding and a weak
-        // view of this node for the published port list and target resolution.
-        let services = Arc::new(Services::new(Arc::new(ServiceNode {
-            inner: Arc::downgrade(&self.inner),
-        })));
-        let _ = self.inner.service_helpers.set(services);
         self.spawn_endpoint_publisher(path);
         Ok(())
     }
@@ -2043,6 +2118,7 @@ impl Node {
     }
 
     /// Sends one unprivileged ICMPv4 echo to an external target through a router node.
+    #[cfg(feature = "daemon")]
     pub async fn icmp_echo_via(
         &self,
         router: impl Into<Target>,
@@ -2055,6 +2131,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn icmp_echo_via_target(
         &self,
@@ -2079,6 +2156,7 @@ impl Node {
     }
 
     /// Sends one routed ICMP echo or TTL-limited traceroute probe through `router`.
+    #[cfg(feature = "daemon")]
     pub async fn icmp_probe_via(
         &self,
         router: impl Into<Target>,
@@ -2092,6 +2170,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn icmp_probe_via_target(
         &self,
@@ -2215,6 +2294,7 @@ impl Node {
     /// The local switch and the saved choice do not depend on the control
     /// plane: when it cannot be reached the call still succeeds, and the node
     /// tells it at its next registration.
+    #[cfg(feature = "router")]
     pub fn set_router(&self, enabled: bool) -> Result<(), ErrorObject> {
         self.inner.router.store(enabled, Ordering::Release);
         if let Some(session) = read(&self.inner.network).clone() {
@@ -2228,14 +2308,22 @@ impl Node {
         Ok(())
     }
 
-    /// The local service helpers of this node, once its peer network is running.
+    /// The local service helpers of this node, created lazily once its peer network is running.
     fn services(&self) -> Result<Arc<Services>, ErrorObject> {
-        self.inner.service_helpers.get().cloned().ok_or_else(|| {
-            ErrorObject::new(
+        if let Some(services) = self.inner.service_helpers.get() {
+            return Ok(Arc::clone(services));
+        }
+        if read(&self.inner.network).is_none() {
+            return Err(ErrorObject::new(
                 ErrorCode::Internal,
                 "The node's peer network is not running.",
-            )
-        })
+            ));
+        }
+        Ok(Arc::clone(self.inner.service_helpers.get_or_init(|| {
+            Arc::new(Services::new(Arc::new(ServiceNode {
+                inner: Arc::downgrade(&self.inner),
+            })))
+        })))
     }
 
     /// Publishes an overlay port and forwards every connection to a local service.
@@ -2248,8 +2336,19 @@ impl Node {
         port: u16,
         local: impl Into<String>,
     ) -> Result<crate::services::ExposeHandle, ErrorObject> {
-        self.expose_tcp_with_options_inner(port, local.into(), ExposeOptions::default())
-            .await
+        self.expose_tcp_inner(port, local.into()).await
+    }
+
+    #[inline(never)]
+    async fn expose_tcp_inner(
+        &self,
+        port: u16,
+        local: String,
+    ) -> Result<crate::services::ExposeHandle, ErrorObject> {
+        let local = crate::services::parse_target(&local, "The local service address")?;
+        let services = self.services()?;
+        let listener = self.listen_tcp(port).await?;
+        Ok(services.expose_tcp(listener, port, local))
     }
 
     /// Same as [Node::expose_tcp], with explicit options.
@@ -2257,6 +2356,7 @@ impl Node {
     /// The options change what the helper writes to the local service before the
     /// forwarded bytes; see [ExposeOptions]. Everything else, including
     /// publication and whois, is identical to [Node::expose_tcp].
+    #[cfg(feature = "daemon")]
     pub async fn expose_tcp_with_options(
         &self,
         port: u16,
@@ -2267,6 +2367,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn expose_tcp_with_options_inner(
         &self,
@@ -2312,6 +2413,7 @@ impl Node {
     ///
     /// The router and the target are resolved once here, so a typo fails at
     /// start-up; the router still runs its own route checks on every connection.
+    #[cfg(feature = "daemon")]
     pub async fn forward_tcp_via(
         &self,
         listen: impl Into<String>,
@@ -2323,6 +2425,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn forward_tcp_via_inner(
         &self,
@@ -2346,6 +2449,7 @@ impl Node {
     /// instead of on the first connection. Dropping the handle stops the
     /// listener and removes the socket file; on a platform without Unix sockets
     /// the call fails with the unsupported error and nothing is created.
+    #[cfg(feature = "daemon")]
     pub async fn forward_unix(
         &self,
         path: impl Into<std::path::PathBuf>,
@@ -2356,6 +2460,7 @@ impl Node {
             .await
     }
 
+    #[cfg(feature = "daemon")]
     #[inline(never)]
     async fn forward_unix_inner(
         &self,
@@ -2378,6 +2483,7 @@ impl Node {
 
     /// Starts the token protected proxy on a chosen port and token; see
     /// [`crate::services::Services::proxy_with`].
+    #[cfg(feature = "daemon")]
     pub async fn proxy_with(
         &self,
         port: u16,
@@ -2392,6 +2498,7 @@ impl Node {
     /// `addr` must be a loopback address. The host decides which destinations
     /// the proxy may reach and which documents its port serves; see
     /// [crate::local_proxy]. Dropping the value stops the proxy.
+    #[cfg(feature = "daemon")]
     pub async fn local_proxy(
         &self,
         addr: SocketAddr,
@@ -2678,8 +2785,9 @@ impl Node {
         *write(&self.inner.data_plane) = None;
         // The public listeners must not outlive the node that owns them: a
         // stopped gateway would keep forwarding into a closed session.
-        if let Some(gateway) = write(&self.inner.gateway).take() {
-            gateway.shutdown();
+        let stop_gateway = write(&self.inner.gateway_stop).take();
+        if let Some(stop_gateway) = stop_gateway {
+            stop_gateway();
         }
         self.inner.connection.send_replace(ConnectionState::Stopped);
         *lock(&self.inner.sdk_lock) = None;

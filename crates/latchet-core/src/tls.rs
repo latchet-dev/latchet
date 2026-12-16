@@ -22,28 +22,86 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
     ring as rustls_ring, verify_tls13_signature, CryptoProvider, SupportedKxGroup,
+    WebPkiSupportedAlgorithms,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, DigitallySignedStruct, OtherError, SignatureScheme};
 use zeroize::Zeroizing;
 
+/// TLS 1.3 cipher suites from `ring`; TLS 1.2 is never offered or accepted.
+pub(crate) const TLS13_CIPHER_SUITES: &[rustls::SupportedCipherSuite] = &[
+    rustls_ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+    rustls_ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    rustls_ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+];
+
+/// Signature verification algorithms for Latchet's node-to-node, control, and
+/// relay TLS handshakes, where every certificate carries an Ed25519 key.
+/// Constructed directly from `webpki::ring` so `rustls::crypto::ring::default_provider()`
+/// is never referenced and LTO can drop TLS 1.2 cipher suites and unused
+/// RSA/ECDSA signing code.
+static ED25519_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[webpki::ring::ED25519],
+    mapping: &[(SignatureScheme::ED25519, &[webpki::ring::ED25519])],
+};
+
+/// OS-backed secure random provider through `ring`.
+#[derive(Debug)]
+pub(crate) struct RingRandom;
+
+impl rustls::crypto::SecureRandom for RingRandom {
+    fn fill(&self, buf: &mut [u8]) -> Result<(), rustls::crypto::GetRandomFailed> {
+        use ring::rand::SecureRandom as _;
+        SystemRandom::new()
+            .fill(buf)
+            .map_err(|_| rustls::crypto::GetRandomFailed)
+    }
+}
+
+/// Key provider restricted to PKCS#8 Ed25519 keys, keeping unused RSA and ECDSA
+/// signing code out of the linked binary.
+#[derive(Debug)]
+pub(crate) struct Ed25519KeyProvider;
+
+impl rustls::crypto::KeyProvider for Ed25519KeyProvider {
+    fn load_private_key(
+        &self,
+        key_der: PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
+        let key_der = Zeroizing::new(key_der);
+        match &*key_der {
+            PrivateKeyDer::Pkcs8(pkcs8) => rustls_ring::sign::any_eddsa_type(pkcs8),
+            _ => Err(rustls::Error::General(
+                "only PKCS#8 Ed25519 private keys are supported".into(),
+            )),
+        }
+    }
+}
+
 /// The rustls crypto provider for every Latchet TLS configuration.
 ///
 /// ring supplies signatures, AEAD, hashing and the classical key exchange. On
 /// 64-bit x86 and arm, when the CPU has the features graviola requires, the
-/// post-quantum hybrid group X25519MLKEM768 is offered ahead of ring's groups;
-/// a peer that does not know it picks X25519 without a retry. graviola asserts
-/// its CPU features on every call, so the gate is checked here once and never
-/// left to the handshake. Other targets are ring-only at compile time.
+/// post-quantum hybrid group X25519MLKEM768 is offered ahead of X25519; a peer
+/// that does not know it picks X25519 without a retry. graviola asserts its CPU
+/// features on every call, so the gate is checked here once and never left to
+/// the handshake. Other targets are ring-only at compile time.
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     Arc::clone(PROVIDER.get_or_init(|| {
-        let mut provider = rustls_ring::default_provider();
+        let mut kx_groups: Vec<&'static dyn SupportedKxGroup> = Vec::with_capacity(2);
         if let Some(hybrid) = hybrid_group() {
-            provider.kx_groups.insert(0, hybrid);
+            kx_groups.push(hybrid);
         }
-        Arc::new(provider)
+        kx_groups.push(rustls_ring::kx_group::X25519);
+        Arc::new(CryptoProvider {
+            cipher_suites: TLS13_CIPHER_SUITES.to_vec(),
+            kx_groups,
+            signature_verification_algorithms: ED25519_SIG_ALGS,
+            secure_random: &RingRandom,
+            key_provider: &Ed25519KeyProvider,
+        })
     }))
 }
 
@@ -1267,7 +1325,7 @@ mod tests {
             .collect();
         assert_eq!(groups[0], expected_group());
         assert!(groups.iter().any(|name| name == "X25519"));
-        assert_eq!(groups.len(), if hybrid_offered() { 4 } else { 3 });
+        assert_eq!(groups.len(), if hybrid_offered() { 2 } else { 1 });
     }
 
     #[tokio::test]
