@@ -472,7 +472,7 @@ pub struct NodeConfig {
     /// Without consent every routed request is answered with status 2.
     pub router: bool,
     /// Optional local ceiling on destinations, independent of admin policy.
-    #[cfg(feature = "router")]
+    #[cfg(feature = "daemon")]
     pub router_ranges: Option<Arc<[latchet_proto::ip::Ipv4Cidr]>>,
     /// Lazy hook invoked when router mode is active on the session layer.
     #[cfg(feature = "router")]
@@ -541,7 +541,7 @@ impl NodeConfig {
             gateway: false,
             gateway_starter: None,
             router: false,
-            #[cfg(feature = "router")]
+            #[cfg(feature = "daemon")]
             router_ranges: None,
             #[cfg(feature = "router")]
             router_enabler: Some(enable_router_on_session),

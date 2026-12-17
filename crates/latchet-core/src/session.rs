@@ -1523,10 +1523,10 @@ struct Inner {
     opened_connections: AtomicU64,
     next_generation: AtomicU64,
     closed: AtomicBool,
-    /// True when this node serves VIA requests as a router; the second gate next
-    /// to the policy that compiles the routes.
     #[cfg(feature = "daemon")]
     router_ranges: OnceLock<Arc<[latchet_proto::ip::Ipv4Cidr]>>,
+    /// True when this node serves VIA requests as a router; the second gate next
+    /// to the policy that compiles the routes.
     router_enabled: AtomicBool,
     /// Installed lazily when `set_router(true)` is called so binaries that never
     /// enable the router role dead-strip the router-serving implementation under LTO.

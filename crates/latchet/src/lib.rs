@@ -961,7 +961,6 @@ impl Builder {
             None => (None, None),
         };
         let config = NodeConfig {
-            location,
             token,
             short_key,
             name,
@@ -970,22 +969,11 @@ impl Builder {
             router: self.router,
             #[cfg(feature = "router")]
             router_enabler: self.router_enabler,
-            #[cfg(feature = "router")]
-            router_ranges: None,
-            // The cross-organization mode is a connector deployment detail;
-            // the SDK builder does not expose it.
-            cross_org_dir: None,
-            // The outbound proxy comes from the environment unless the
-            // application sets it explicitly; the builder has no setter for it
-            // because an application that needs one can set the variables.
-            outbound_proxy: None,
-            no_proxy: None,
             shutdown_timeout: self
                 .shutdown_timeout
                 .unwrap_or(latchet_core::node::DEFAULT_SHUTDOWN_TIMEOUT),
             data_plane_thread: data_plane_thread_from_env(),
-            hostname: None,
-            daemon: false,
+            ..NodeConfig::new(location)
         };
         let inner = latchet_core::node::Node::start(config)
             .await

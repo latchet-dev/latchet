@@ -327,15 +327,16 @@ fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Option<Valu
 
 async fn observe(api: Arc<K8sClient>, ns: String) {
     let base = format!("/api/v1/namespaces/{ns}");
+    // Two 3 MiB Pods plus the list envelope fit the 8 MiB client limit.
     let mut cursor = String::new();
     loop {
         let path = format!(
-            "{base}/pods?limit=20&continue={}",
+            "{base}/pods?limit=2&continue={}",
             encode_query_value(&cursor)
         );
         cursor.clear();
         if let Ok(resp) = api.request("GET", &path, None, None).await {
-            for pod in resp.body["items"].as_array().into_iter().flatten().take(20) {
+            for pod in resp.body["items"].as_array().into_iter().flatten().take(2) {
                 if pod.pointer(INJECT) != Some(&json!("true"))
                     || pod["spec"]["containers"].as_array().is_some_and(|cs| {
                         cs.iter().any(|c| {
