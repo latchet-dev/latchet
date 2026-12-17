@@ -10,7 +10,7 @@ final class Provider: NEPacketTunnelProvider {
                 var published = try Identity.load()
                 let node = try await Latchet.up(stateDirectory: Identity.directory())
                 defer { node.close() }
-                let resolver = Resolver { [flow = packetFlow] data in
+                let resolver = Resolver(node: node) { [flow = packetFlow] data in
                     flow.writePackets([data], withProtocols: [NSNumber(value: AF_INET)])
                 }
                 let packets = try Packets(node, write: resolver.send)

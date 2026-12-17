@@ -139,7 +139,7 @@ struct Probe {
         precondition(answer[9] == 17 && answer[35] == 1)
         let dst = Array(answer.suffix(4))
         print("DNS", dst)
-        let resolver = Resolver { _ in false }
+        let resolver = Resolver(node: node) { _ in false }
         resolver.configure(config)
         precondition(resolver.question(answer) == nil)
         func lookup(_ name: String, _ type: UInt8) async -> Data {
@@ -172,8 +172,15 @@ struct Probe {
         resolver.beginUpdate()
         precondition(!resolver.send(old) && !resolver.send(outside))
         let queued = await lookup("queued.old.example.test", 1)
-        resolver.configure(config)
+        resolver.configure(try packets.plan())
         precondition(!resolver.send(old) && !resolver.send(queued))
+        // A delayed refusal for a newly private name has the same port,
+        // ID and question as a retry in the new generation.
+        var delayed = Data(answer.prefix(28)) + Data(query)
+        delayed[30] = 0x85
+        delayed[31] = 5
+        resolver.observe(ip(src, bytes(config.dns), 17, udp))
+        precondition(!resolver.send(delayed))
         let block = config.dns.hasPrefix("198.19.") ? "100.127" : "198.19"
         let moved = Plan(address: block + ".1.1", dns: block + ".255.53", suffix: config.suffix,
                          mtu: config.mtu, routes: [block + ".0.0/16"], domains: config.domains)

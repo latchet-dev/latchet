@@ -72,6 +72,10 @@ first candidate. It keeps the block for the node in the state directory and
 answers every peer name with an address from that block. A connection to an
 address inside the block that the resolver did not hand out is refused.
 
+Before sending a refused DNS question to the system resolver, pass the DNS
+query to `latchet_packet_can_forward()`. Only 1 permits forwarding. A new
+network map may have claimed the name while the reply was queued.
+
 Call `latchet_packet_wait()` on a worker thread with the last map version.
 When it returns, check status and read the configuration again if the map
 changed. The `packet-extension` build applies DNS updates as the host reads
@@ -131,4 +135,5 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_packet_input`
 - `latchet_packet_detach`
 - `latchet_packet_wait`
+- `latchet_packet_can_forward`
 - `latchet_packet_config_json`

@@ -922,6 +922,44 @@ pub extern "C" fn latchet_packet_wait(node: LatchetNode, version: u64) -> i32 {
     })
 }
 
+/// Returns 1 only if the current attached resolver permits forwarding
+/// this DNS question to the system resolver. Recheck queued refusals just
+/// before forwarding, since the network may now own the name.
+///
+/// # Safety
+///
+/// `bytes` must be readable for `len` bytes for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_can_forward(
+    node: LatchetNode,
+    bytes: *const u8,
+    len: usize,
+) -> i32 {
+    if bytes.is_null() || len == 0 || len > MTU {
+        return 0;
+    }
+    let mut allowed = false;
+    call(std::ptr::null_mut(), || {
+        // SAFETY: the caller supplies a readable buffer for this call.
+        let message = unsafe { std::slice::from_raw_parts(bytes, len) };
+        let Ok(query) = latchet_tun::dns::parse_query(message) else {
+            return Ok(());
+        };
+        let Some(state) = registry().packet_for(node.raw()) else {
+            return Ok(());
+        };
+        if let Some(dns) = state.dns.get() {
+            let live = dns.lock().unwrap_or_else(|e| e.into_inner());
+            let node = node_of(node)?;
+            allowed = node.runtime_unstable().netmap().is_some_and(|map| {
+                map.version == live.version && !lock_responder(&live.responder).owns(&query.name)
+            });
+        }
+        Ok(())
+    });
+    i32::from(allowed)
+}
+
 /// Returns what the host has to configure on its virtual interface as JSON.
 ///
 /// The object carries the interface address with prefix length 32, the MTU,

@@ -1,3 +1,4 @@
+import CLatchet
 import Foundation
 import PhoneResolver
 
@@ -6,11 +7,15 @@ import PhoneResolver
 // Its question was rebuilt by the stack, without caller-supplied extras.
 final class Resolver {
     private let lock = NSLock()
+    private let node: latchet_node
     private let slots = DispatchSemaphore(value: 8)
     private let write: (Data) -> Bool
     private var active: Forwarder?
 
-    init(write: @escaping (Data) -> Bool) { self.write = write }
+    init(node: Node, write: @escaping (Data) -> Bool) {
+        self.node = node.handle
+        self.write = write
+    }
 
     // Reading the map changes the native records before iOS has finished
     // replacing its search suffix. Never forward a refusal in that interval.
@@ -21,7 +26,7 @@ final class Resolver {
     // The SDK selects its block at attach. Use the exact snapshot handed
     // to NetworkExtension, before enabling reads from the packet flow.
     func configure(_ plan: Plan) {
-        let next = Forwarder(plan: plan, slots: slots, write: write)
+        let next = Forwarder(node: node, plan: plan, slots: slots, write: write)
         lock.locked { active = next }
     }
 
@@ -44,6 +49,7 @@ final class Resolver {
 }
 
 private final class Forwarder {
+    private let node: latchet_node
     private let slots: DispatchSemaphore
     private let server: [UInt8]
     private let capacity: Int
@@ -70,7 +76,8 @@ private final class Forwarder {
         }
     }
 
-    init(plan: Plan, slots: DispatchSemaphore, write: @escaping (Data) -> Bool) {
+    init(node: latchet_node, plan: Plan, slots: DispatchSemaphore, write: @escaping (Data) -> Bool) {
+        self.node = node
         self.slots = slots
         server = plan.dns.split(separator: ".").compactMap { UInt8($0) }
         capacity = plan.mtu - 28
@@ -85,6 +92,14 @@ private final class Forwarder {
         query[2] = 1
         query[3] = 0
         return query
+    }
+
+    // A matching retry can reuse every byte of an old question. Check
+    // ownership at admission and again when the worker actually runs.
+    private func canForward(_ query: Data) -> Bool {
+        query.withUnsafeBytes { bytes in
+            latchet_packet_can_forward(node, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count) == 1
+        }
     }
 
     func send(_ reply: Data) -> Bool {
@@ -102,10 +117,10 @@ private final class Forwarder {
             pending.remove(at: index)
             return true
         }
-        guard matched, slots.wait(timeout: .now()) == .success else { return false }
+        guard matched, canForward(query), slots.wait(timeout: .now()) == .success else { return false }
         DispatchQueue.global(qos: .utility).async { [weak self, slots, capacity] in
             defer { slots.signal() }
-            guard self != nil else { return }
+            guard self?.canForward(query) == true else { return }
             var answer = [UInt8](repeating: 0, count: capacity)
             let count = query.withUnsafeBytes { bytes in
                 phone_resolve(bytes.bindMemory(to: UInt8.self).baseAddress, Int32(query.count),
