@@ -27,7 +27,7 @@ struct Home: View {
                 if model.needsRecovery {
                     Label("recovery", systemImage: "exclamationmark.circle")
                     if model.state == .connected || model.state == .connecting {
-                        Button("disconnect") { model.stop() }
+                        Button("stop_action") { model.stop() }
                     } else if model.state == .stopping {
                         Text("stopping")
                     } else {
@@ -36,7 +36,7 @@ struct Home: View {
                 } else if let identity = model.identity { status(identity) }
                 else if model.signingIn { login }
                 else { join }
-                if let error = model.error {
+                if let error = model.error, model.needsRecovery || model.identity != nil || model.signingIn {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
                 }
             }.disabled(model.busy).padding(24).padding(.top, 24)
@@ -83,15 +83,20 @@ struct Home: View {
     @ViewBuilder var join: some View {
         Text("join").font(.largeTitle.bold())
         Text("intro").foregroundStyle(.secondary)
-        SecureField("key", text: $key).textContentType(.oneTimeCode)
-            .autocorrectionDisabled().textInputAutocapitalization(.never)
-            .padding().background(.background, in: RoundedRectangle(cornerRadius: 14))
+        VStack(alignment: .leading, spacing: 8) {
+            SecureField("key", text: $key).textContentType(.oneTimeCode)
+                .autocorrectionDisabled().textInputAutocapitalization(.never)
+                .padding().background(.background, in: RoundedRectangle(cornerRadius: 14))
+            if let error = model.error {
+                Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+            }
+        }
         Button {
             model.join(key)
             key = ""
         } label: {
             if model.busy { ProgressView().frame(maxWidth: .infinity) }
-            else { Text("join").frame(maxWidth: .infinity) }
+            else { Text("join_action").frame(maxWidth: .infinity) }
         }.buttonStyle(.borderedProminent).controlSize(.large)
         Button { scan = true } label: {
             Label("scan", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
@@ -135,9 +140,13 @@ struct Home: View {
             })).disabled(model.state == .stopping)
             Divider()
             LabeledContent("node", value: identity.name)
-            LabeledContent("network", value: identity.network)
+            if let network = identity.displayName {
+                LabeledContent("network", value: network)
+            }
         }.padding(20).background(.background, in: RoundedRectangle(cornerRadius: 20))
-        Text("scope").foregroundStyle(.secondary)
+        let detail: LocalizedStringKey = model.state == .connected ? "scope" :
+            model.state == .connecting ? "establish" : model.state == .stopping ? "disconnect" : "enable"
+        Text(detail).foregroundStyle(.secondary)
         if !on && model.state != .stopping {
             Button("forget", role: .destructive) { confirm = true }
         }

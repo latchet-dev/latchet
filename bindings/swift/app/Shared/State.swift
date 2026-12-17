@@ -21,7 +21,8 @@ struct Grant {
 }
 
 struct Identity: Codable, Equatable {
-    let name, network: String
+    let name: String
+    let displayName: String?
 
     #if os(macOS)
     static let testRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -55,7 +56,7 @@ struct Identity: Codable, Equatable {
         try hasNode() ? load() : nil
     }
 
-    static func enroll(key: String, name: String?, authorize: () async throws -> Void) async throws -> Identity {
+    static func enroll(key: String, name: String?, displayName: String? = nil, authorize: () async throws -> Void) async throws -> Identity {
         guard try !hasNode() else { throw Failure.existingNode }
         try await authorize()
         let folder = try staging()
@@ -63,8 +64,8 @@ struct Identity: Codable, Equatable {
         let node = try await Latchet.up(joinKey: key, stateDirectory: folder, name: name)
         let status = try? await node.status()
         await node.shutdown()
-        guard let status, let network = status.network else { throw Failure.configuration }
-        let profile = Identity(name: status.name, network: network.suffix)
+        guard let status, status.network != nil else { throw Failure.configuration }
+        let profile = Identity(name: status.name, displayName: displayName)
         try profile.save(in: folder)
         return profile
     }

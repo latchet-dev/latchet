@@ -32,16 +32,18 @@ final class Model: ObservableObject {
             restoreIdentity()
             return
         }
-        if scene == "confirm" {
+        if scene == "join-error" {
+            error = "invalid"
+        } else if scene == "confirm" {
             signingIn = true
             network = "Studio"
         } else if scene == "sign" || scene == "approval" {
             signingIn = true
             guard scene == "approval" else { return }
             approval = Approval(code: "BCDF-GHJK", link: URL(string: "https://app.latchet.dev/device")!)
-        } else if ["connected", "offline", "error", "connecting", "forget", "stopping"].contains(scene) {
-            identity = Identity(name: "iphone", network: "studio.latchet.internal")
-            state = scene == "connected" ? .connected : scene == "connecting" ? .connecting : .offline
+        } else if ["connected", "offline", "error", "connecting", "forget", "stopping", "key-connected"].contains(scene) {
+            identity = Identity(name: "iphone", displayName: scene == "key-connected" ? nil : "Studio")
+            state = scene == "connected" || scene == "key-connected" ? .connected : scene == "connecting" ? .connecting : .offline
             if scene == "stopping" { state = .stopping }
             if scene == "error" { error = "failure" }
         }
@@ -91,7 +93,7 @@ final class Model: ObservableObject {
     func confirm() {
         guard let grant = pending else { return }
         cancel()
-        join(grant.key, grant.name)
+        join(grant.key, grant.name, grant.network)
     }
 
     func cancel() {
@@ -103,7 +105,7 @@ final class Model: ObservableObject {
         signingIn = false
     }
 
-    func join(_ text: String, _ name: String? = nil) {
+    func join(_ text: String, _ name: String = "iphone", _ displayName: String? = nil) {
         let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !busy, !needsRecovery, identity == nil else { return }
         guard key.hasPrefix("latchet1.") || key.hasPrefix("latchet1_"),
@@ -113,7 +115,7 @@ final class Model: ObservableObject {
         Task {
             defer { busy = false }
             do {
-                identity = try await Identity.enroll(key: key, name: name, authorize: authorize)
+                identity = try await Identity.enroll(key: key, name: name, displayName: displayName, authorize: authorize)
                 try start()
             } catch Failure.existingNode {
                 restoreIdentity()

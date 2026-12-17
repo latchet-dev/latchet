@@ -110,19 +110,22 @@ struct Probe {
             try Identity.forget()
             let empty = try Identity.restore()
             precondition(empty == nil)
-            let restored = try await Identity.enroll(key: singleUse, name: "iphone") {}
+            let restored = try await Identity.enroll(key: singleUse, name: "iphone", displayName: "Studio") {}
+            let profile = try Identity.load()
+            precondition(profile.displayName == "Studio")
             print("VPN denial and profile recovery preserved the single-use key")
             let reopened = try await Latchet.up(stateDirectory: state)
             let saved = try await reopened.status()
             await reopened.shutdown()
             precondition(saved.name == restored.name)
-            let renamed = Identity(name: saved.name, network: "renamed.example.test")
+            let renamed = Identity(name: "renamed", displayName: profile.displayName)
             try renamed.update(in: state)
             let changed = try Identity.load()
             precondition(changed == renamed)
             try Identity.forget()
             precondition((try? Identity.load()) == nil)
-            _ = try await Identity.enroll(key: key, name: "iphone") {}
+            let byKey = try await Identity.enroll(key: key, name: "iphone") {}
+            precondition(byKey.displayName == nil)
             print("Restore, forget and new enrollment passed")
             node = try await Latchet.up(stateDirectory: state)
             let replacement = try await node.status()

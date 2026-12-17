@@ -31,7 +31,7 @@ final class Provider: NEPacketTunnelProvider {
                             previous = plan
                         }
                         resolver.configure(plan)
-                        let current = Identity(name: status.name, network: plan.suffix)
+                        let current = Identity(name: status.name, displayName: published.displayName)
                         if current != published {
                             try current.update(in: Identity.directory())
                             published = current
