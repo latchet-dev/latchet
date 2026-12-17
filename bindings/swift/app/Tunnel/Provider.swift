@@ -7,6 +7,7 @@ final class Provider: NEPacketTunnelProvider {
         worker = Task {
             var started = false
             do {
+                var published = try Identity.load()
                 let node = try await Latchet.up(stateDirectory: Identity.directory())
                 defer { node.close() }
                 let resolver = Resolver(plan: try Packets.plan(node)) { [flow = packetFlow] data in
@@ -14,7 +15,6 @@ final class Provider: NEPacketTunnelProvider {
                 }
                 let packets = try Packets(node, write: resolver.send)
                 defer { packets.close() }
-                var published = try Identity.load()
                 var previous: Plan?
                 var version: Int?
                 while !Task.isCancelled {

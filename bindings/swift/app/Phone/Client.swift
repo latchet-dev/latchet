@@ -103,16 +103,10 @@ final class Model: ObservableObject {
         Task {
             defer { busy = false }
             do {
-                let folder = try Identity.staging()
-                defer { try? FileManager.default.removeItem(at: folder) }
-                let node = try await Latchet.up(joinKey: key, stateDirectory: folder, name: name)
-                let status = try? await node.status()
-                await node.shutdown()
-                guard let status, let network = status.network else { throw Failure.configuration }
-                let profile = Identity(name: status.name, network: network.suffix)
-                try profile.save(in: folder)
-                identity = profile
-                await connect()
+                identity = try await Identity.enroll(key: key, name: name, authorize: authorize)
+                try start()
+            } catch Failure.permission {
+                self.error = "denied"
             } catch let failure as LatchetError where failure.code == "invalid_join_token" {
                 error = "invalid"
             } catch { self.error = "failure" }
@@ -124,9 +118,17 @@ final class Model: ObservableObject {
         defer { busy = false }
         error = nil
         state = .connecting
-        #if targetEnvironment(simulator)
-        state = .connected
-        #else
+        do {
+            try await authorize()
+            try start()
+        } catch {
+            state = .failed
+            self.error = error as? Failure == .permission ? "denied" : "failure"
+        }
+    }
+
+    private func authorize() async throws {
+        #if !targetEnvironment(simulator)
         do {
             let vpn = try await NETunnelProviderManager.loadAllFromPreferences().first ?? NETunnelProviderManager()
             let config = NETunnelProviderProtocol()
@@ -138,12 +140,24 @@ final class Model: ObservableObject {
             try await vpn.saveToPreferences()
             try await vpn.loadFromPreferences()
             manager = vpn
-            requested = true
-            try vpn.connection.startVPNTunnel()
         } catch {
-            requested = false
+            throw Failure.permission
+        }
+        #endif
+    }
+
+    private func start() throws {
+        state = .connecting
+        #if targetEnvironment(simulator)
+        state = .connected
+        #else
+        guard let manager else { throw Failure.configuration }
+        do {
+            try manager.connection.startVPNTunnel()
+            requested = true
+        } catch {
             state = .failed
-            self.error = "denied"
+            throw error
         }
         #endif
     }

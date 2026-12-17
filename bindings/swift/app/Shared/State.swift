@@ -1,7 +1,7 @@
 import Foundation
 import NetworkExtension
 
-enum Failure: Error { case configuration, login, packet }
+enum Failure: Error { case configuration, login, packet, permission }
 
 enum Connection {
     case offline, connecting, connected, stopping, failed
@@ -40,6 +40,19 @@ struct Identity: Codable, Equatable {
         )?.appendingPathComponent("Node") else { throw Failure.configuration }
         return folder
         #endif
+    }
+
+    static func enroll(key: String, name: String?, authorize: () async throws -> Void) async throws -> Identity {
+        try await authorize()
+        let folder = try staging()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let node = try await Latchet.up(joinKey: key, stateDirectory: folder, name: name)
+        let status = try? await node.status()
+        await node.shutdown()
+        guard let status, let network = status.network else { throw Failure.configuration }
+        let profile = Identity(name: status.name, network: network.suffix)
+        try profile.save(in: folder)
+        return profile
     }
 
     // A failed enrollment must never leave a reusable identity for the next key.

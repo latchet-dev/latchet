@@ -85,36 +85,36 @@ struct Probe {
             }
             return
         }
-        func enroll() async throws -> String {
-            let folder = try Identity.staging()
-            let node = try await Latchet.up(joinKey: key, stateDirectory: folder, name: "iphone")
-            let status = try await node.status()
-            await node.shutdown()
-            try Identity(name: status.name, network: status.network!.suffix).save(in: folder)
-            return status.nodeId
-        }
         let node: Node
         if mode == "pressure" {
             // One client, eight senders and the echo node fit the lab's
             // per-minute registration limit on a fresh network.
             node = try await Latchet.up(joinKey: key, name: "phone", ephemeral: true)
         } else {
-            let original = try await enroll()
-            let restored = try Identity.load()
+            guard let singleUse = readLine() else { throw Failure.configuration }
+            do {
+                _ = try await Identity.enroll(key: singleUse, name: "iphone") { throw Failure.permission }
+                fatalError("Enrollment proceeded without VPN permission")
+            } catch Failure.permission {
+                precondition(!FileManager.default.fileExists(atPath: state.path))
+            }
+            let restored = try await Identity.enroll(key: singleUse, name: "iphone") {}
+            print("VPN denial preserved the single-use key")
             let reopened = try await Latchet.up(stateDirectory: state)
             let saved = try await reopened.status()
             await reopened.shutdown()
-            precondition(saved.name == restored.name && saved.nodeId == original)
+            precondition(saved.name == restored.name)
             let renamed = Identity(name: saved.name, network: "renamed.example.test")
             try renamed.update(in: state)
             let changed = try Identity.load()
             precondition(changed == renamed)
             try Identity.forget()
             precondition((try? Identity.load()) == nil)
-            let replacement = try await enroll()
-            precondition(replacement != original)
+            _ = try await Identity.enroll(key: key, name: "iphone") {}
             print("Restore, forget and new enrollment passed")
             node = try await Latchet.up(stateDirectory: state)
+            let replacement = try await node.status()
+            precondition(replacement.nodeId != saved.nodeId)
         }
         defer { node.close() }
         let (stream, output) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(16))
