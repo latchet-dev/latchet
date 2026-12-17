@@ -532,7 +532,7 @@ fn dns_records(node: &Node, names: &Names) -> Records {
             writer.save(bytes);
         }
     }
-    Records::from_block(&map, names.block, &pinned)
+    Records::from_block(&map, names.block, &pinned).without_v6()
 }
 
 /// Where the interface sends a connection to one destination address.

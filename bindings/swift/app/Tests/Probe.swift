@@ -87,6 +87,25 @@ struct Probe {
         precondition(answer[9] == 17 && answer[35] == 1)
         let dst = Array(answer.suffix(4))
         print("DNS", dst)
+        let resolver = Resolver(plan: config) { _ in false }
+        precondition(resolver.question(answer) == nil)
+        func lookup(_ name: String, _ type: UInt8) async -> Data {
+            var message = Array(query.prefix(12))
+            for part in name.split(separator: ".") {
+                message += [UInt8(part.utf8.count)] + part.utf8
+            }
+            message += [0, 0, type, 0, 1]
+            let datagram = word(42000) + word(53) + word(8 + message.count) + [0, 0] + message
+            precondition(packets.input(ip(src, bytes(config.dns), 17, datagram)))
+            return await replies.next()!
+        }
+        let v6 = await lookup("rustecho." + config.suffix, 28)
+        precondition(v6[31] & 15 == 0 && v6[35] == 0 && resolver.question(v6) == nil)
+        let absent = await lookup("absent." + config.suffix, 1)
+        precondition(absent[31] & 15 == 3 && resolver.question(absent) == nil)
+        let outside = await lookup("other.db.example.org", 1)
+        precondition(resolver.question(outside) != nil)
+        print("Private AAAA, NXDOMAIN and unowned DNS passed")
         func exchange(port: Int) async throws {
             func send(_ flags: UInt8, _ ack: Int, _ data: [UInt8] = [], seq: UInt8 = 2) {
                 var tcp = word(port) + word(9100) + [0, 0, 0, flags == 2 ? 1 : seq]

@@ -9,9 +9,10 @@ final class Provider: NEPacketTunnelProvider {
             do {
                 let node = try await Latchet.up(stateDirectory: Identity.directory())
                 defer { node.close() }
-                let packets = try Packets(node) { [flow = packetFlow] data in
+                let resolver = Resolver(plan: try Packets.plan(node)) { [flow = packetFlow] data in
                     flow.writePackets([data], withProtocols: [NSNumber(value: AF_INET)])
                 }
+                let packets = try Packets(node, write: resolver.send)
                 defer { packets.close() }
                 var previous: Plan?
                 var version: Int?

@@ -3,3 +3,8 @@ module CLatchet {
     link "latchet_ffi"
     export *
 }
+module PhoneResolver {
+    header "Resolver.h"
+    link "resolv"
+    export *
+}

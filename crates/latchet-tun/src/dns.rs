@@ -455,9 +455,9 @@ impl Records {
         records
     }
 
-    /// Split DNS zones without building a second copy of the peer tables.
+    /// IPv4 packet interface zones without building a second copy of the peer tables.
     pub fn block_domains(map: &Netmap, block: LocalBlock) -> Domains {
-        Self::block_zones(map, block).domains()
+        Self::block_zones(map, block).without_v6().domains()
     }
 
     fn block_zones(map: &Netmap, block: LocalBlock) -> Self {
