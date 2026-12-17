@@ -75,6 +75,9 @@ metadata:
   namespace: {{ $ns | quote }}
 rules:
   - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get"]
+  - apiGroups: [""]
     resources: ["secrets"]
     resourceNames: ["latchet-sidecar-join"]
     verbs: ["get"]

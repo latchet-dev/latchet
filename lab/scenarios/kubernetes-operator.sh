@@ -422,6 +422,17 @@ kc -n latchet-system rollout status deployment/latchet-operator --timeout=120s
 wait_for 45 'working Pod admission' injected
 initial=$(bundle)
 [ -n "$initial" ]
+step=restricted-account
+kc create serviceaccount restricted
+kc annotate serviceaccount restricted kubernetes.io/enforce-mountable-secrets=true
+sed 's/name: web$/name: restricted/; /^spec:$/a\
+  serviceAccountName: restricted' "$examples/04-sidecar.yaml" | kc create -f -
+kc wait --for=condition=Ready pod/restricted --timeout=60s
+[ "$(kc get pod restricted -o jsonpath='{.spec.containers[*].name}')" = restricted ]
+restricted_warning() { kc get events --field-selector involvedObject.name=restricted,reason=InjectionSkipped -o name | grep -q injection; }
+wait_for 45 'restricted account warning' restricted_warning
+kc delete pod restricted
+kc delete serviceaccount restricted
 step=cpu-quota
 kc create quota sidecar --hard=limits.cpu=100m
 kc wait --for=jsonpath='{.status.hard.limits\.cpu}'=100m quota/sidecar --timeout=45s

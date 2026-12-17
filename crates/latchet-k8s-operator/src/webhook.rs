@@ -16,12 +16,13 @@ use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::Semaphore,
+    sync::{mpsc, oneshot, Semaphore},
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroizing;
 
+type AdmissionCheck = (String, oneshot::Sender<bool>);
 const LIMIT: usize = 256 * 1024;
 const HEADER: usize = 8192;
 const INJECT: &str = "/metadata/annotations/latchet.dev~1inject";
@@ -46,8 +47,8 @@ pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(),
         };
         let slots = Arc::new(Semaphore::new(4));
         let cfg = Arc::new((cfg, ns));
-        let (checks, _) = tokio::sync::watch::channel((tokio::time::Instant::now(), false));
-        tokio::spawn(check_namespace(api.clone(), cfg.1.clone(), checks.clone()));
+        let (checks, pending) = mpsc::channel(4);
+        tokio::spawn(check_namespace(api.clone(), cfg.1.clone(), pending));
         let (tx, mut rx) = tokio::sync::watch::channel(None::<TlsAcceptor>);
         tokio::spawn(async move {
             let mut previous = String::new();
@@ -100,7 +101,7 @@ async fn serve(
     stream: tokio::net::TcpStream,
     cfg: &OperatorConfig,
     ns: &str,
-    checks: tokio::sync::watch::Sender<(tokio::time::Instant, bool)>,
+    checks: mpsc::Sender<AdmissionCheck>,
 ) -> Option<()> {
     let mut conn = tls.accept(stream).await.ok()?;
     let mut raw = Vec::new();
@@ -124,13 +125,11 @@ async fn serve(
     }
     raw.resize(offset + size, 0);
     conn.read_exact(&mut raw[have..]).await.ok()?;
-    let mut reply = review(&raw[offset..], cfg, ns)?;
+    let (mut reply, account) = review(&raw[offset..], cfg, ns)?;
     if reply["response"]["patch"].is_string() {
-        // Wait for a check started after this request. Never reuse a positive
-        // result from before a Secret deletion or a quota change.
-        let received = tokio::time::Instant::now();
-        let mut rx = checks.subscribe();
-        let ready = rx.wait_for(|(start, _)| *start >= received).await.ok()?.1;
+        let (tx, rx) = oneshot::channel();
+        checks.try_send((account, tx)).ok()?;
+        let ready = rx.await.ok()?;
         if !ready {
             let response = reply["response"].as_object_mut()?;
             response.remove("patch");
@@ -152,14 +151,22 @@ async fn serve(
 async fn check_namespace(
     api: Arc<K8sClient>,
     ns: String,
-    checks: tokio::sync::watch::Sender<(tokio::time::Instant, bool)>,
+    mut pending: mpsc::Receiver<AdmissionCheck>,
 ) {
     loop {
         sleep(Duration::from_millis(500)).await;
-        if checks.receiver_count() == 0 {
+        let mut batch = Vec::new();
+        while batch.len() < 4 {
+            let Ok(check) = pending.try_recv() else {
+                break;
+            };
+            if !check.1.is_closed() {
+                batch.push(check);
+            }
+        }
+        if batch.is_empty() {
             continue;
         }
-        let start = tokio::time::Instant::now();
         // Only the fixed Secret in the configured namespace may be inspected.
         // No request field selects the credential or the API path.
         let path = format!("/api/v1/namespaces/{ns}/secrets/latchet-sidecar-join");
@@ -171,8 +178,31 @@ async fn check_namespace(
                     .is_some_and(valid_join_key)
         });
         let ready = ready && permits_extra_container(&api, &ns).await;
-        checks.send_replace((start, ready));
+        for (account, tx) in batch {
+            let permitted = ready && account_permits_secret(&api, &ns, &account).await;
+            let _ = tx.send(permitted);
+        }
     }
+}
+
+async fn account_permits_secret(api: &K8sClient, ns: &str, account: &str) -> bool {
+    if account.len() > 253 || !account.split('.').all(|s| NodeName::parse(s).is_ok()) {
+        return false;
+    }
+    let path = format!("/api/v1/namespaces/{ns}/serviceaccounts/{account}");
+    let Ok(resp) = api.request("GET", &path, None, None).await else {
+        return false;
+    };
+    if resp.status != 200 {
+        return false;
+    }
+    let sa = &resp.body;
+    let restriction = &sa["metadata"]["annotations"]["kubernetes.io/enforce-mountable-secrets"];
+    restriction.is_null()
+        || restriction == "false"
+        || sa["secrets"]
+            .as_array()
+            .is_some_and(|refs| refs.iter().any(|r| r["name"] == "latchet-sidecar-join"))
 }
 
 fn valid_join_key(encoded: &str) -> bool {
@@ -268,7 +298,7 @@ pub fn framing(raw: &[u8]) -> Option<(usize, usize)> {
     Some((end + 4, size.filter(|n| (1..=LIMIT).contains(n))?))
 }
 
-pub fn review(raw: &[u8], cfg: &OperatorConfig, ns: &str) -> Option<Value> {
+pub fn review(raw: &[u8], cfg: &OperatorConfig, ns: &str) -> Option<(Value, String)> {
     if raw.len() > LIMIT {
         return None;
     }
@@ -291,7 +321,14 @@ pub fn review(raw: &[u8], cfg: &OperatorConfig, ns: &str) -> Option<Value> {
             response["patch"] = json!(STANDARD.encode(serde_json::to_vec(&patch).ok()?));
         }
     }
-    Some(json!({"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","response":response}))
+    let account = request["object"]["spec"]["serviceAccountName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    Some((
+        json!({"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","response":response}),
+        account.to_owned(),
+    ))
 }
 
 fn port(s: &str) -> Option<u16> {
@@ -496,7 +533,7 @@ mod tests {
         let mut pod = json!({"metadata":{"name":"demo","annotations":{"latchet.dev/inject":"true","latchet.dev/publish":"80"}},"spec":{"containers":[{"name":"web"}]}});
         let admit = |pod: &Value| {
             let request = json!({"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"resource":{"resource":"pods","version":"v1"},"uid":"review","operation":"CREATE","namespace":"apps","kind":{"kind":"Pod"},"object":pod}});
-            let reply = review(&serde_json::to_vec(&request).unwrap(), &cfg, "apps").unwrap();
+            let (reply, _) = review(&serde_json::to_vec(&request).unwrap(), &cfg, "apps").unwrap();
             assert_eq!(reply["response"]["allowed"], true);
             reply["response"]["patch"].is_string()
         };
