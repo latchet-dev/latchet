@@ -16,12 +16,15 @@ final class Model: ObservableObject {
 
     func restore() async {
         #if targetEnvironment(simulator)
-        let scene = ProcessInfo.processInfo.environment["SCREEN"]
+        guard let scene = ProcessInfo.processInfo.environment["SCREEN"] else {
+            identity = try? Identity.load()
+            return
+        }
         if scene == "sign" || scene == "approval" {
             signingIn = true
             guard scene == "approval" else { return }
             approval = Approval(code: "BCDF-GHJK", link: URL(string: "https://app.latchet.dev/device")!)
-        } else if ["connected", "offline", "error", "connecting", "forget", "stopping"].contains(scene ?? "") {
+        } else if ["connected", "offline", "error", "connecting", "forget", "stopping"].contains(scene) {
             identity = Identity(name: "iphone", network: "studio.latchet.internal")
             state = scene == "connected" ? .connected : scene == "connecting" ? .connecting : .offline
             if scene == "stopping" { state = .stopping }
@@ -86,20 +89,14 @@ final class Model: ObservableObject {
         Task {
             defer { busy = false }
             do {
-                #if targetEnvironment(simulator)
-                let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Node")
-                #else
                 let folder = try Identity.staging()
                 defer { try? FileManager.default.removeItem(at: folder) }
-                #endif
                 let node = try await Latchet.up(joinKey: key, stateDirectory: folder, name: name)
                 let status = try? await node.status()
                 await node.shutdown()
                 guard let status, let network = status.network else { throw Failure.configuration }
                 let profile = Identity(name: status.name, network: network.suffix)
-                #if !targetEnvironment(simulator)
                 try profile.save(in: folder)
-                #endif
                 identity = profile
                 await connect()
             } catch let failure as LatchetError where failure.code == "invalid_join_token" {
@@ -147,14 +144,9 @@ final class Model: ObservableObject {
         busy = true
         defer { busy = false }
         do {
-            #if !targetEnvironment(simulator)
             try await manager?.removeFromPreferences()
             manager = nil
-            try FileManager.default.removeItem(at: Identity.directory())
-            #else
-            try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("Node"))
-            #endif
-            manager = nil
+            try Identity.forget()
             identity = nil
             state = .offline
             error = nil

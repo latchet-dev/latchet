@@ -19,12 +19,23 @@ enum Connection {
 struct Identity: Codable {
     let name, network: String
 
-    #if os(iOS)
+    #if os(macOS)
+    static let testRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    #endif
+
     static func directory() throws -> URL {
+        #if os(macOS)
+        return testRoot.appendingPathComponent("Node")
+        #elseif targetEnvironment(simulator)
+        let root = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                               appropriateFor: nil, create: true)
+        return root.appendingPathComponent("Node")
+        #else
         guard let folder = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: "group.dev.latchet.phone"
         )?.appendingPathComponent("Node") else { throw Failure.configuration }
         return folder
+        #endif
     }
 
     // A failed enrollment must never leave a reusable identity for the next key.
@@ -33,8 +44,12 @@ struct Identity: Codable {
         if FileManager.default.fileExists(atPath: folder.path) {
             try FileManager.default.removeItem(at: folder)
         }
+        #if os(macOS)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        #else
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
             attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+        #endif
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try folder.setResourceValues(values)
@@ -49,5 +64,8 @@ struct Identity: Codable {
         try JSONEncoder().encode(self).write(to: folder.appendingPathComponent("identity.json"), options: .atomic)
         try FileManager.default.moveItem(at: folder, to: Self.directory())
     }
-    #endif
+
+    static func forget() throws {
+        try FileManager.default.removeItem(at: directory())
+    }
 }

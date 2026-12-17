@@ -58,11 +58,28 @@ struct Probe {
         print("State, routes and split DNS passed")
         guard CommandLine.arguments.count == 2 else { return }
         let dir = URL(fileURLWithPath: CommandLine.arguments[1])
-        let state = dir.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: state) }
+        let state = try Identity.directory()
+        defer { try? FileManager.default.removeItem(at: Identity.testRoot) }
         let key = try String(contentsOf: dir.appendingPathComponent("join.token"), encoding: .utf8)
-        let first = try await Latchet.up(joinKey: key, stateDirectory: state, name: "iphone")
-        await first.shutdown()
+        func enroll() async throws -> String {
+            let folder = try Identity.staging()
+            let node = try await Latchet.up(joinKey: key, stateDirectory: folder, name: "iphone")
+            let status = try await node.status()
+            await node.shutdown()
+            try Identity(name: status.name, network: status.network!.suffix).save(in: folder)
+            return status.nodeId
+        }
+        let original = try await enroll()
+        let restored = try Identity.load()
+        let reopened = try await Latchet.up(stateDirectory: state)
+        let saved = try await reopened.status()
+        await reopened.shutdown()
+        precondition(saved.name == restored.name && saved.nodeId == original)
+        try Identity.forget()
+        precondition((try? Identity.load()) == nil)
+        let replacement = try await enroll()
+        precondition(replacement != original)
+        print("Restore, forget and new enrollment passed")
         let node = try await Latchet.up(stateDirectory: state)
         defer { node.close() }
         let (stream, output) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(16))
