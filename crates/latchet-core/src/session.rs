@@ -1525,6 +1525,8 @@ struct Inner {
     closed: AtomicBool,
     /// True when this node serves VIA requests as a router; the second gate next
     /// to the policy that compiles the routes.
+    #[cfg(feature = "daemon")]
+    router_ranges: OnceLock<Arc<[latchet_proto::ip::Ipv4Cidr]>>,
     router_enabled: AtomicBool,
     /// Installed lazily when `set_router(true)` is called so binaries that never
     /// enable the router role dead-strip the router-serving implementation under LTO.
@@ -1767,6 +1769,8 @@ impl SessionLayer {
                 opened_connections: AtomicU64::new(0),
                 next_generation: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
+                #[cfg(feature = "daemon")]
+                router_ranges: OnceLock::new(),
                 router_enabled: AtomicBool::new(false),
                 #[cfg(feature = "router")]
                 router_handler: RwLock::new(None),
@@ -1852,6 +1856,11 @@ impl SessionLayer {
     /// True when this node serves routed requests.
     pub fn is_router(&self) -> bool {
         self.inner.router_enabled.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "daemon")]
+    pub(crate) fn restrict_router(&self, ranges: Arc<[latchet_proto::ip::Ipv4Cidr]>) {
+        let _ = self.inner.router_ranges.set(ranges);
     }
 
     /// True when the layer's own tasks and the QUIC engine run on a dedicated
@@ -3988,6 +3997,14 @@ impl Inner {
         });
     }
 
+    #[cfg(feature = "daemon")]
+    fn outside_offer(&self, target: &ViaTarget) -> bool {
+        self.router_ranges.get().is_some_and(|ranges| match target {
+            ViaTarget::Ip(ip) => !ranges.iter().any(|range| range.contains(*ip)),
+            ViaTarget::Host(_) => true,
+        })
+    }
+
     /// Authorize a routed request before handing it to either protocol.
     ///
     async fn dispatch_via(
@@ -4038,6 +4055,11 @@ impl Inner {
     ) {
         let peer = conn.peer();
         let peer_id = NodeId::from_bytes(peer);
+        #[cfg(feature = "daemon")]
+        if self.outside_offer(&target) {
+            answer_status(&mut send, StreamStatus::PolicyDenied).await;
+            return;
+        }
         if !self.router_enabled.load(Ordering::Acquire) {
             // A node without the router role answers every VIA request as if the
             // stream were aimed at a port it does not publish.
@@ -4185,6 +4207,11 @@ impl Inner {
 
         let peer = conn.peer();
         let peer_id = NodeId::from_bytes(peer);
+        #[cfg(feature = "daemon")]
+        if self.outside_offer(&target) {
+            answer_status(&mut send, StreamStatus::PolicyDenied).await;
+            return;
+        }
         if !self.router_enabled.load(Ordering::Acquire) {
             answer_status(&mut send, StreamStatus::PortNotPublished).await;
             return;

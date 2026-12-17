@@ -1,0 +1,124 @@
+//! Isolated ephemeral workloads. Credentials are references, never secret data.
+use crate::{
+    config::OperatorConfig,
+    k8s::{K8sApi, K8sClient},
+};
+use latchet_proto::{identity::NodeName, ip::Ipv4Cidr};
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+
+pub fn container(cfg: &OperatorConfig, secret: &str, key: &str, args: Vec<String>) -> Value {
+    json!({"name":"latchet","image":cfg.proxy_image,"imagePullPolicy":cfg.proxy_image_pull_policy,
+        "args":args,
+        "env":[{"name":"LATCHET_STATE_DIR","value":"/var/lib/latchet/node"},{"name":"LATCHET_JOIN","valueFrom":{"secretKeyRef":{"name":secret,"key":key}}}],
+        "volumeMounts":[{"name":"latchet-state","mountPath":"/var/lib/latchet"}],
+        "resources":{"requests":{"cpu":cfg.proxy_cpu_request,"memory":cfg.proxy_memory_request},"limits":{"memory":cfg.proxy_memory_limit}},
+        "securityContext":{"runAsNonRoot":true,"runAsUser":10001,"runAsGroup":10001,
+          "readOnlyRootFilesystem":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}}})
+}
+
+pub fn state() -> Value {
+    json!({"name":"latchet-state","emptyDir":{"medium":"Memory"}})
+}
+
+pub async fn connectors(api: Arc<K8sClient>, cfg: OperatorConfig, secret: String, key: String) {
+    let path = format!(
+        "/apis/latchet.dev/v1alpha1/namespaces/{}/connectors",
+        cfg.proxy_namespace
+    );
+    loop {
+        match api.request("GET", &path, None, None).await {
+            Ok(resp) if resp.status == 200 && resp.body["items"].is_array() => {
+                for item in resp.body["items"].as_array().unwrap() {
+                    if item["metadata"]["deletionTimestamp"].is_null()
+                        && reconcile(&*api, &cfg, &secret, &key, item).await.is_none()
+                    {
+                        tracing::warn!("Could not reconcile a Connector. Check its name, ranges and operator permissions.");
+                    }
+                }
+            }
+            _ => tracing::warn!("Cannot list Connectors. Check the CRD and operator permissions."),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn reconcile(
+    api: &impl K8sApi,
+    cfg: &OperatorConfig,
+    secret: &str,
+    key: &str,
+    item: &Value,
+) -> Option<()> {
+    let ns = &cfg.proxy_namespace;
+    let meta = &item["metadata"];
+    let name = meta["name"].as_str()?;
+    NodeName::parse(name).ok()?;
+    let uid = meta["uid"]
+        .as_str()
+        .filter(|v| v.len() == 36 && v.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))?;
+    let ranges = item["spec"]["cidrs"]
+        .as_array()
+        .filter(|a| (1..=32).contains(&a.len()))?;
+    let mut parsed = Vec::new();
+    let mut replicas = 1;
+    for range in ranges {
+        let text = range.as_str().filter(|s| s.len() <= 18)?;
+        // An invalid edit must withdraw the previous offer.
+        if Ipv4Cidr::parse(text).is_err() {
+            tracing::warn!("Invalid Connector CIDR. Correct spec.cidrs to start the router.");
+            replicas = 0;
+            break;
+        }
+        parsed.push(text);
+    }
+    // UID names keep a replacement separate while the old owner's children exit.
+    let id = format!("router-{uid}");
+    let labels = json!({"latchet.dev/connector":uid});
+    let metadata = json!({"name":id,"namespace":ns,"labels":labels,
+        "ownerReferences":[{"apiVersion":"latchet.dev/v1alpha1","kind":"Connector","name":name,"uid":uid,"controller":true}]});
+    let mut router = container(
+        cfg,
+        secret,
+        key,
+        vec![
+            "up".into(),
+            "--ephemeral".into(),
+            "--router".into(),
+            "--name".into(),
+            name.into(),
+            "--hostname".into(),
+            crate::config::registration_hostname(&cfg.cluster_name, ns, name),
+        ],
+    );
+    router["env"]
+        .as_array_mut()?
+        .push(json!({"name":"LATCHET_ROUTER_CIDRS","value":parsed.join(",")}));
+    let policy = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":metadata,
+        "spec":{"podSelector":{"matchLabels":labels},"policyTypes":["Ingress"],"ingress":[]}});
+    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata,
+        "spec":{"replicas":replicas,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},
+        "template":{"metadata":{"labels":labels},"spec":{"automountServiceAccountToken":false,
+        "containers":[router],"volumes":[state()]}}}});
+    for (group, resource, object) in [
+        ("networking.k8s.io", "networkpolicies", policy),
+        ("apps", "deployments", deployment),
+    ] {
+        let path = format!(
+            "/apis/{group}/v1/namespaces/{ns}/{resource}/{id}?fieldManager=latchet-connector"
+        );
+        let response = api
+            .request(
+                "PATCH",
+                &path,
+                Some("application/apply-patch+yaml"),
+                Some(&object),
+            )
+            .await
+            .ok()?;
+        if !(200..300).contains(&response.status) {
+            return None;
+        }
+    }
+    Some(())
+}

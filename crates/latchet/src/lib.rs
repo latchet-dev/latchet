@@ -970,6 +970,8 @@ impl Builder {
             router: self.router,
             #[cfg(feature = "router")]
             router_enabler: self.router_enabler,
+            #[cfg(feature = "router")]
+            router_ranges: None,
             // The cross-organization mode is a connector deployment detail;
             // the SDK builder does not expose it.
             cross_org_dir: None,

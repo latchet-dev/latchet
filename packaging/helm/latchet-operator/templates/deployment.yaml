@@ -27,6 +27,24 @@ spec:
         - name: operator
           image: {{ include "latchet-operator.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if or .Values.injection.namespace .Values.connectors.enabled }}
+          {{- if .Values.cloud.enabled }}
+          {{- fail "Use a static join Secret for injection and Connectors." }}
+          {{- end }}
+          env:
+            {{- if .Values.connectors.enabled }}
+            - name: LATCHET_CONNECTORS
+              value: "true"
+            {{- end }}
+            {{- if .Values.injection.namespace }}
+            - name: LATCHET_INJECT_NAMESPACE
+              value: {{ .Values.injection.namespace | quote }}
+            - name: LATCHET_WEBHOOK_SERVICE
+              value: {{ $fullname }}
+            - name: LATCHET_ROTATE_SECONDS
+              value: {{ .Values.injection.rotateSeconds | quote }}
+            {{- end }}
+          {{- end }}
           args:
             - --cluster-name
             - {{ .Values.clusterName | quote }}

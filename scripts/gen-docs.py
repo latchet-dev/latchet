@@ -142,7 +142,7 @@ EXTRA_PAGES = [
      "One manifest runs one node in a cluster.",
      "Operate"),
     ("docs/operator/kubernetes-operator.md", "operator/kubernetes-operator.md", "Kubernetes operator",
-     "Publish Kubernetes Services, handle loadBalancerClass latchet.dev/lb, and reach private nodes from cluster pods.",
+     "Publish Kubernetes Services, inject sidecars, reach private nodes and offer routes through Connectors.",
      "Operate"),
     ("docs/operator/server.md", "operator/server.md", "Operate a Latchet server",
      "Run a server; data layout, backups, file descriptor limits and event export.",

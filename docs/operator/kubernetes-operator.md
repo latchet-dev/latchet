@@ -178,3 +178,51 @@ Allowed pods reach the remote private node through ordinary Kubernetes DNS
   `Secret` permissions at all and never holds `pods/exec`.
 * **Default-deny ingress on expose proxies:** expose and LoadBalancer proxies
   receive a deny-all ingress `NetworkPolicy` because they only dial outbound.
+
+## Inject a sidecar
+
+On Kubernetes 1.30 or later, choose one trusted application namespace.
+Anyone who can create Pods there can use its join key. Create a separate
+reusable ephemeral key with minimal tags on the self-hosted server. Put it
+in `LATCHET_SIDECAR_JOIN` and create the Secret before enabling admission.
+
+```sh
+printf '%s' "$LATCHET_SIDECAR_JOIN" | kubectl -n default create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin
+helm upgrade latchet-operator packaging/helm/latchet-operator -n latchet-system --reuse-values --set injection.namespace=default --set connectors.enabled=true
+kubectl apply -f packaging/kubernetes/operator-examples/04-sidecar.yaml
+```
+
+Only new Pods with `latchet.dev/inject: "true"` get a sidecar. Use long-running
+Linux Pods with isolated networking and process namespaces. The example
+publishes TCP port 80 on `pod-web-default` and forwards loopback port 15432 to
+`k8s-a:15432`. Set `latchet.dev/publish` to comma-separated ports and
+`latchet.dev/forward` to comma-separated `local=node:port` entries. Allow
+each connection in admin policy. Reserve the container name `latchet` and
+volume name `latchet-state`. The sidecar references only the local Secret.
+
+The operator generates a fresh TLS key in memory on startup and rotates it
+daily. Admission fails open after at most two seconds of webhook waiting.
+Check Pod events for `InjectionSkipped` after recovery. Fix the annotations
+or webhook and recreate the Pod. A missed Pod already deleted before the
+operator sees it cannot receive an event.
+
+## Offer a network through a Connector
+
+Apply `packaging/kubernetes/operator-examples/05-connector.yaml` in the
+operator namespace. For an existing release, apply the chart's
+`crds/connectors.yaml` before upgrading. Set `spec.cidrs` to your IPv4 Pod,
+Service or reachable external networks. The example offers the k3s Service
+range. The isolated router joins as `cluster-router`. It accepts only IP
+destinations inside its offer, even when policy covers a wider network.
+
+An administrator can add this entry to the server policy's `routes` array
+to let one source reach one Service. Replace the example IP with its ClusterIP.
+
+```json
+{"name":"web","via":"node:cluster-router","targets":["10.43.1.10/32"],"ports":["tcp:80"],"src":["node:k8s-a"]}
+```
+
+Delete the Connector to remove its Deployment and ingress-deny NetworkPolicy.
+Delete the application Pod to stop its sidecar. Both log out on graceful exit.
+Remove unused routes in admin policy. These features use self-hosted keys.
+Hosted operation needs scoped ephemeral key issuance for each router and Pod.

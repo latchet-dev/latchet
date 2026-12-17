@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install and operate Latchet nodes in a real Kubernetes cluster (k3s) with
-# Helm and declarative ConfigMaps — ZERO `kubectl exec` anywhere.
+# Helm and declarative ConfigMaps without Pod shell access.
 #
 # Checks:
 #   helm-install-statefulset  install via packaging/helm/latchet, pod logs missing
@@ -77,7 +77,7 @@ cleanup() {
     lab_compose exec -T node_a sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     if [ -n "$work" ]; then rm -r -- "$work"; fi
     if [ "$result" -eq 0 ]; then
-        lab_result "$scenario" true 'Helm install, live ConfigMap reload (add/remove without restart), StatefulSet + Secret mode restarts all passed with zero kubectl exec'
+        lab_result "$scenario" true 'Helm install, live ConfigMap reload (add/remove without restart), StatefulSet + Secret mode restarts all passed without Pod shell access'
     else
         lab_result "$scenario" false "failed at $step"
     fi
@@ -193,7 +193,7 @@ manifest_image=$(awk '$1 == "image:" {print $2; exit}' "$ROOT_DIR/packaging/kube
 docker exec "$k3s" ctr -n k8s.io images tag "docker.io/library/$cli_image" "$manifest_image" >/dev/null
 
 # Start an external lab peer to verify cluster services and node identities
-# without ever calling `kubectl exec`.
+# without Pod shell access.
 step='external-peer'
 lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) exec $binary up --state-dir /tmp/k8s-a --name k8s-a >/tmp/k8s-a.out 2>/tmp/k8s-a.log"
 wait_for 60 'the node_a daemon' lab_check node_a test -S /tmp/k8s-a/daemon.sock

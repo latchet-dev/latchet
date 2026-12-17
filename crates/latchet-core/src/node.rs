@@ -471,6 +471,9 @@ pub struct NodeConfig {
     /// the state directory and stays on at the next start without the flag.
     /// Without consent every routed request is answered with status 2.
     pub router: bool,
+    /// Optional local ceiling on destinations, independent of admin policy.
+    #[cfg(feature = "router")]
+    pub router_ranges: Option<Arc<[latchet_proto::ip::Ipv4Cidr]>>,
     /// Lazy hook invoked when router mode is active on the session layer.
     #[cfg(feature = "router")]
     #[doc(hidden)]
@@ -538,6 +541,8 @@ impl NodeConfig {
             gateway: false,
             gateway_starter: None,
             router: false,
+            #[cfg(feature = "router")]
+            router_ranges: None,
             #[cfg(feature = "router")]
             router_enabler: Some(enable_router_on_session),
             cross_org_dir: None,
@@ -725,6 +730,8 @@ struct Inner {
     hostname: Option<String>,
     /// True when this node serves routed requests.
     router: AtomicBool,
+    #[cfg(feature = "daemon")]
+    router_ranges: Option<Arc<[latchet_proto::ip::Ipv4Cidr]>>,
     /// Hook that installs router-serving handlers on the session layer.
     #[cfg(feature = "router")]
     router_enabler: Option<RouterEnabler>,
@@ -1363,6 +1370,8 @@ impl Node {
                 requested_name: locked_name.or(config.name),
                 hostname: config.hostname,
                 router: AtomicBool::new(wants_router),
+                #[cfg(feature = "daemon")]
+                router_ranges: config.router_ranges.clone(),
                 #[cfg(feature = "router")]
                 router_enabler,
                 #[cfg(feature = "daemon")]
@@ -1968,6 +1977,10 @@ impl Node {
         if self.inner.router.load(Ordering::Acquire) {
             if let Some(enable) = self.inner.router_enabler {
                 if let Some(session) = read(&self.inner.network).clone() {
+                    #[cfg(feature = "daemon")]
+                    if let Some(ranges) = &self.inner.router_ranges {
+                        session.restrict_router(ranges.clone());
+                    }
                     enable(&session);
                 }
             }

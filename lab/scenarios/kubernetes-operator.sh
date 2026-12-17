@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end Kubernetes operator test in a real k3s cluster with Helm and
-# zero `kubectl exec` on any Latchet or operator pod.
+# Pod admission, certificate rotation and policy-gated Connector routing.
 #
 # Checks:
 #   helm-install-operator     install packaging/helm/latchet-operator with reusable
@@ -39,8 +39,8 @@ k3s_image="${LATCHET_K3S_IMAGE:-rancher/k3s:v1.31.4-k3s1}"
 web_image="${LATCHET_K8S_WEB_IMAGE:-nginx:1.30.7-alpine}"
 helm_image="${LATCHET_HELM_IMAGE:-alpine/helm:3.17.3}"
 sysctl_helper="${LATCHET_K8S_SYSCTL_IMAGE:-alpine:3.22}"
-cli_image=latchet-cli:k8s-op-lab
-op_image=latchet-k8s-operator:k8s-op-lab
+cli_image=latchet-cli:k8s-op-lab-${LAB_SLOT:-0}
+op_image=latchet-k8s-operator:k8s-op-lab-${LAB_SLOT:-0}
 k3s="${LATCHET_LAB_PROJECT}-k3s-op"
 work=
 sysctl_before=
@@ -342,12 +342,13 @@ printf '%s' "$op_join_token" | kc -n latchet-system create secret generic latche
     --from-file=LATCHET_JOIN=/dev/stdin >/dev/null
 helm_k3s install latchet-operator /chart \
     --namespace latchet-system \
+    --set injection.namespace=default --set injection.rotateSeconds=30 --set connectors.enabled=true \
     --set clusterName=lab-k3s \
     --set image.repository=docker.io/library/latchet-k8s-operator \
-    --set image.tag=k8s-op-lab \
+    --set image.tag=k8s-op-lab-${LAB_SLOT:-0} \
     --set image.pullPolicy=Never \
     --set proxyImage.repository=docker.io/library/latchet-cli \
-    --set proxyImage.tag=k8s-op-lab \
+    --set proxyImage.tag=k8s-op-lab-${LAB_SLOT:-0} \
     --set proxyImage.pullPolicy=Never >/dev/null
 kc -n latchet-system rollout status deployment/latchet-operator --timeout=120s >/dev/null
 
@@ -377,6 +378,37 @@ assert c["securityContext"]["allowPrivilegeEscalation"] is False
 assert c["securityContext"]["readOnlyRootFilesystem"] is True
 assert c["securityContext"]["capabilities"]["drop"] == ["ALL"]
 '
+
+step=webhook-outage
+examples="$ROOT_DIR/packaging/kubernetes/operator-examples"
+printf '%s' "$op_join_token" | kc create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin >/dev/null
+kc -n latchet-system scale deployment latchet-operator --replicas=0
+kc -n latchet-system wait --for=delete pod -l app.kubernetes.io/name=latchet-operator --timeout=60s
+sed 's/name: web$/name: missed/' "$examples/04-sidecar.yaml" | kc create -f -
+[ "$(kc get pod missed -o jsonpath='{.spec.containers[*].name}')" = missed ]
+kc -n latchet-system scale deployment latchet-operator --replicas=1
+kc -n latchet-system rollout status deployment/latchet-operator --timeout=120s
+has_warning() { kc get events --field-selector involvedObject.name=missed,reason=InjectionSkipped -o name | grep -q injection; }
+wait_for 60 'missed injection warning' has_warning
+kc delete pod missed --wait=false
+bundle() { kc get mutatingwebhookconfiguration latchet-operator.latchet-system -o jsonpath='{.webhooks[0].clientConfig.caBundle}'; }
+injected() {
+    sed 's/name: web$/name: dryprobe/' "$examples/04-sidecar.yaml" |
+        kc create --dry-run=server -f - -o jsonpath='{.spec.containers[*].name}' | grep -q latchet
+}
+wait_for 45 'working Pod admission' injected
+initial=$(bundle)
+[ -n "$initial" ]
+kc create -f - < "$examples/04-sidecar.yaml"
+kc create -f - < "$examples/05-connector.yaml"
+step=connector-registration
+wait_for 60 'router online' server_has_online_node cluster-router
+wait_for 60 'sidecar online' server_has_online_node pod-web-default
+step=rotation
+rotated() { local current; current=$(bundle) && [ -n "$current" ] && [ "$current" != "$initial" ]; }
+wait_for 60 'new admission certificate' rotated
+sleep 7
+injected
 
 # Apply the three example workflows + one foreign LoadBalancer Service that must be ignored.
 step='apply-services'
@@ -474,17 +506,40 @@ if run_cluster_http_probe probe-deny-policy backend http://private-db.default.sv
     exit 1
 fi
 
+step=connector-denied
+cluster_ip=$(kc get svc hello-web -o jsonpath='{.spec.clusterIP}')
+route_forward() { lab_compose exec -T node_a "$binary" forward add "$1" --via cluster-router "$cluster_ip:80" --state-dir /tmp/k8s-op-a; }
+fetch_web() { lab_compose exec -T node_a curl -fsS --max-time 4 "http://127.0.0.1:$1/" | grep -q 'Welcome to nginx'; }
+if route_forward 18101 && fetch_web 18101; then exit 1; fi
+
 # Now administrator applies explicit allow rules on the control server.
 step='apply-explicit-policy'
 apply_policy_file '{
   "rules": [
+    {"src": ["node:k8s-a"], "dst": ["node:pod-web-default"], "ports": ["tcp:80"]},
     {"src": ["node:k8s-a"], "dst": ["node:hello-web-default"], "ports": ["tcp:80"]},
     {"src": ["node:k8s-a"], "dst": ["node:hello-lb"], "ports": ["tcp:80"]},
     {"src": ["node:private-db-default"], "dst": ["node:k8s-a"], "ports": ["tcp:15432"]}
   ],
+  "routes": [{"name":"web","via":"node:cluster-router","targets":["'"$cluster_ip"'/32"],"ports":["tcp:80"],"src":["node:k8s-a"]}],
   "tests": [],
   "endpoints": []
 }'
+
+step=sidecar-traffic
+wait_for 60 'sidecar publication' peer_has_port pod-web-default tcp:80
+lab_compose exec -T node_a "$binary" forward add 18102 pod-web-default:80 --state-dir /tmp/k8s-op-a
+wait_for 45 'sidecar HTTP' fetch_web 18102
+step=connector-traffic
+wait_for 45 'approved route' route_forward 18103
+wait_for 45 'ClusterIP via router' fetch_web 18103
+kc delete pod web --wait=true
+kc -n latchet-system delete connector cluster-router
+wait_for 60 'sidecar logout' server_lacks_node pod-web-default
+wait_for 60 'router logout' server_lacks_node cluster-router
+no_router() { [ -z "$(kc -n latchet-system get deploy,rs,pod,netpol -l latchet.dev/connector -o name)" ]; }
+wait_for 60 'router cleanup' no_router
+kc delete secret latchet-sidecar-join
 
 step='annotation-expose-traffic'
 wait_for 60 'node_a sees hello-web-default tcp:80' peer_has_port hello-web-default tcp:80

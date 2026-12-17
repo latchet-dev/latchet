@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Entry point for `latchet-k8s-operator`.
 
+use latchet_k8s_operator::{webhook, workloads};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -228,12 +229,25 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
             return Err("--cloud-token-file requires --cloud-api-url".to_owned());
         }
         (None, None) => Arc::new(StaticJoinKeyProvider::new(
-            cli.join_secret,
-            cli.join_secret_key,
+            cli.join_secret.clone(),
+            cli.join_secret_key.clone(),
         )?),
     };
 
     let client = Arc::new(K8sClient::from_env()?);
+    if creds.kind() == "static-join-secret" {
+        if std::env::var_os("LATCHET_CONNECTORS").is_some() {
+            tokio::spawn(workloads::connectors(
+                client.clone(),
+                cfg.clone(),
+                cli.join_secret,
+                cli.join_secret_key,
+            ));
+        }
+        if let Ok(namespace) = std::env::var("LATCHET_INJECT_NAMESPACE") {
+            webhook::start(client.clone(), cfg.clone(), namespace)?;
+        }
+    }
     let reconciler = Arc::new(Reconciler::new(
         Arc::clone(&client),
         Arc::clone(&creds),

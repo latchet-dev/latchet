@@ -7,3 +7,5 @@ pub mod k8s;
 pub mod reconciler;
 pub mod resources;
 pub mod sys;
+pub mod webhook;
+pub mod workloads;

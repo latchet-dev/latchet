@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: default
+  annotations:
+    latchet.dev/inject: "true"
+    latchet.dev/publish: "80"
+    latchet.dev/forward: "15432=k8s-a:15432"
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: web
+      image: nginx:1.30.7-alpine

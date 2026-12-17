@@ -36,3 +36,16 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
 | `joinSecret.key` | `LATCHET_JOIN` | Secret key name holding the join token |
 | `manageNetworkPolicies` | `true` | Create a per-proxy `NetworkPolicy` |
 | `cloud.enabled` | `false` | Use hosted-cloud scoped operator token mode (cloud endpoint implemented separately) |
+| `injection.namespace` | `""` | Enable Pod admission in one trusted application namespace (Kubernetes 1.30+). Pre-create `latchet-sidecar-join` there. |
+| `injection.rotateSeconds` | `86400` | Replace the in-memory serving key and certificate every 30 to 604800 seconds. |
+| `connectors.enabled` | `false` | Reconcile Connectors in the release namespace using the static join Secret. |
+
+Both features require self-hosted credentials. Injection grants Pod list and
+Event create in the application namespace and patch on the release's named
+MutatingWebhookConfiguration. Kubernetes cannot restrict patch to the CA field.
+Connectors add only list on Connectors in the release namespace. Restrict
+Connector writes to network operators. Helm installs the CRD on first install.
+For upgrades apply `crds/connectors.yaml` first. Delete Connectors before
+uninstalling the release. Helm retains the CRD.
+
+See the [operator guide](../../../docs/operator/kubernetes-operator.md).

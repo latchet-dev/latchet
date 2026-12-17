@@ -1,0 +1,7 @@
+apiVersion: latchet.dev/v1alpha1
+kind: Connector
+metadata:
+  name: cluster-router
+  namespace: latchet-system
+spec:
+  cidrs: ["10.43.0.0/16"]

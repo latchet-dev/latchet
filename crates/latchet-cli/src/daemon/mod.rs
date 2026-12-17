@@ -497,6 +497,27 @@ async fn run_session(
     }
     if options.router || initial_desired.router == Some(true) {
         config = config.with_router(true);
+        if let Some(raw) = std::env::var_os("LATCHET_ROUTER_CIDRS") {
+            let invalid = || {
+                ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "Set LATCHET_ROUTER_CIDRS to 1 to 32 comma-separated IPv4 networks.",
+                )
+            };
+            let text = raw
+                .to_str()
+                .filter(|s| s.len() <= 608)
+                .ok_or_else(invalid)?;
+            let ranges = text
+                .split(',')
+                .take(33)
+                .map(|s| latchet_proto::ip::Ipv4Cidr::parse(s).map_err(|_| invalid()))
+                .collect::<Result<Vec<_>, _>>()?;
+            if ranges.len() > 32 {
+                return Err(invalid());
+            }
+            config.router_ranges = Some(ranges.into());
+        }
     }
     if let Some(dir) = &options.cross_org_dir {
         config = config.with_cross_org_dir(dir);

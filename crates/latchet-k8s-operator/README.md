@@ -13,16 +13,24 @@ reconciles isolated, non-root Latchet proxy Deployments for three workflows:
    selector-less `Service`, and creates a `NetworkPolicy` restricting access to
    the allowed source namespace and optional `latchet.dev/allow-from` pod labels.
 
+The self-hosted chart can also inject a sidecar on Pod creation and run
+a router for each Connector. See the [operator guide](../../docs/operator/kubernetes-operator.md).
+
 ## Implementation choice
 
 This operator is an Apache-2.0 Rust crate in the main workspace rather than a
 separate Go module:
 
-* **Zero new third-party dependencies:** it reuses `tokio`, `tokio-rustls`,
+* **Shared dependencies:** it reuses `tokio`, `tokio-rustls`,
   `rustls`, `ring`, `serde_json`, `clap`, `tracing`, and `latchet-proto`
   already present in `Cargo.lock`. A Go module using `k8s.io/client-go` or
   `controller-runtime` adds a second toolchain and over 150 transitive modules;
   `kube-rs` adds `hyper`, `tower`, and `k8s-openapi`.
+* **Certificate issuance:** the operator uses the existing test dependency
+  `rcgen` at runtime with `ring` and its existing dependency `time` for
+  short certificate lifetimes. Both allow MIT or Apache-2.0. Neither Rust's
+  standard library nor rustls issues X.509 certificates. This keeps private
+  keys in memory without an external signer or certificate controller.
 * **Small binary footprint:** the stripped Linux release binary stays a few
   megabytes instead of the 35–55 MiB typical of `client-go` operators.
 * **Shared validation and single check gate:** `NodeName` parsing, `Proto`

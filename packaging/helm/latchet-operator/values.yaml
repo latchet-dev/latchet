@@ -83,3 +83,10 @@ securityContext:
   capabilities:
     drop:
       - ALL
+
+# Self-hosted only. Set one trusted application namespace to enable injection.
+injection:
+  namespace: ""
+  rotateSeconds: 86400
+connectors:
+  enabled: false
