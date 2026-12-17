@@ -64,7 +64,8 @@ use latchet_tun::dns::Records;
 use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
 use latchet_tun::pinned::PinnedNames;
 use latchet_tun::{
-    run_controlled, Config as StackConfig, Event, IpPacketIo, Stack, StackUpdate, TcpFlow, UdpFlow,
+    lock_responder, run, Config as StackConfig, Event, IpPacketIo, Responder, Stack, TcpFlow,
+    UdpFlow,
 };
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -105,9 +106,6 @@ const PACKET_QUEUE: usize = 64;
 
 /// How many new flows wait between the stack and the flow tasks.
 const EVENT_QUEUE: usize = 32;
-
-/// How many network map updates wait between the watcher and the stack.
-const UPDATE_QUEUE: usize = 4;
 
 /// Default time an attach waits for the first network map, in milliseconds.
 const ATTACH_TIMEOUT_MS: u64 = 30_000;
@@ -532,7 +530,7 @@ fn dns_records(node: &Node, names: &Names) -> Records {
             writer.save(bytes);
         }
     }
-    Records::from_block(&map, names.block, &pinned)
+    Records::from_block(&map, names.block, &pinned).without_v6()
 }
 
 /// Where the interface sends a connection to one destination address.
@@ -700,7 +698,7 @@ fn start_interface(
     let LocalAddresses { block, seed } = addresses;
     let mut config = StackConfig::for_block(block);
     config.mtu = MTU;
-    let mut stack = Stack::new(config).map_err(|error| {
+    let stack = Stack::new(config).map_err(|error| {
         FfiError::internal(format!(
             "The packet stack rejected its configuration: {error}."
         ))
@@ -712,20 +710,23 @@ fn start_interface(
         .unwrap_or(StateLocation::Memory);
     let saved = state::load_local_names(&location).map_err(|error| error.message);
     let pinned = Arc::new(Mutex::new(PinnedNames::restore(block, seed, saved)));
-    let mapping = stack.mapping().ok_or_else(|| {
-        FfiError::internal("The packet stack did not create its name mapping table.")
-    })?;
+    let resolver = stack
+        .responder()
+        .ok_or_else(|| FfiError::internal("The packet stack did not create its DNS responder."))?;
+    let mapping = lock_responder(&resolver).mapping().clone();
     let names = Names {
         block,
         mapping,
         pinned,
         writer: LocalNamesWriter::start(&location).map(Arc::new),
     };
-    stack.set_dns_records(dns_records(node, &names));
+    // Subscribe before reading the snapshot so a concurrent map cannot be missed.
+    let changes = node.events();
+    let initial = dns_records(node, &names);
+    lock_responder(&resolver).set_records(initial);
     state.set_addresses(addresses);
 
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
-    let (updates, update_queue) = mpsc::channel(UPDATE_QUEUE);
     let io = PacketIo {
         inbound: inbound_queue,
         write: WriteHandle {
@@ -738,10 +739,15 @@ fn start_interface(
         let packet_task = runtime.spawn(async move {
             // The loop ends when the host detaches: the inbound queue closes and
             // the stack reads end of file, or the stack reports a device error.
-            let _ = run_controlled(stack, io, events, update_queue).await;
+            let _ = run(stack, io, events).await;
         });
-        let pump_task = runtime.spawn(pump_flows(event_queue, node.clone(), names.clone()));
-        let watch_task = runtime.spawn(watch_netmap(node.clone(), updates, names));
+        let pump_task = runtime.spawn(pump_flows(
+            event_queue,
+            node.clone(),
+            names.clone(),
+            resolver.clone(),
+        ));
+        let watch_task = runtime.spawn(watch_netmap(node.clone(), changes, names, resolver));
         vec![packet_task, pump_task, watch_task]
     });
     if started {
@@ -939,13 +945,22 @@ pub unsafe extern "C" fn latchet_packet_config_json(
 }
 
 /// Serves new flows until the event queue closes.
-async fn pump_flows(mut events: mpsc::Receiver<Event>, node: Arc<Node>, names: Names) {
+async fn pump_flows(
+    mut events: mpsc::Receiver<Event>,
+    node: Arc<Node>,
+    names: Names,
+    resolver: Arc<Mutex<Responder>>,
+) {
     let mut flows = JoinSet::new();
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(Event::Tcp(flow)) => {
-                    flows.spawn(serve_tcp(flow, node.clone(), names.clone()));
+                    if flow.remote_addr() == std::net::SocketAddr::from((names.block.dns(), latchet_tun::dns::PORT)) {
+                        flows.spawn(crate::sys::serve_dns(flow, resolver.clone()));
+                    } else {
+                        flows.spawn(serve_tcp(flow, node.clone(), names.clone()));
+                    }
                 }
                 Some(Event::Udp(flow)) => {
                     flows.spawn(serve_udp(flow, node.clone(), names.clone()));
@@ -965,16 +980,21 @@ async fn pump_flows(mut events: mpsc::Receiver<Event>, node: Arc<Node>, names: N
 }
 
 /// Keeps the answerer's names current as network maps arrive.
-async fn watch_netmap(node: Arc<Node>, updates: mpsc::Sender<StackUpdate>, names: Names) {
-    let mut events = node.events();
+async fn watch_netmap(
+    node: Arc<Node>,
+    mut events: latchet::EventStream,
+    names: Names,
+    resolver: Arc<Mutex<Responder>>,
+) {
     while let Some(event) = events.recv().await {
-        if matches!(event, NodeEvent::NetmapApplied { .. }) {
-            // A full channel still has a newer map queued; the stack only needs
-            // the latest names, and dropping this update is safe because the
-            // next one replaces it.
-            let _ = updates.try_send(StackUpdate::DnsRecords(Box::new(dns_records(
-                &node, &names,
-            ))));
+        if matches!(
+            event,
+            NodeEvent::NetmapApplied { .. } | NodeEvent::Lagged { .. }
+        ) {
+            // Build outside the lock. Both transports must see the last map
+            // even when the packet loop is busy or events were coalesced.
+            let records = dns_records(&node, &names);
+            lock_responder(&resolver).set_records(records);
         }
     }
 }
