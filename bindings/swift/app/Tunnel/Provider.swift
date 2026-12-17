@@ -23,13 +23,14 @@ final class Provider: NEPacketTunnelProvider {
                     reasserting = started && status.state != "registered"
                     if status.state == "registered", version != status.mapVersion {
                         version = status.mapVersion
+                        resolver.beginUpdate()
                         let plan = try packets.plan()
                         if plan != previous {
                             let settings = try plan.settings()
-                            resolver.configure(plan)
                             try await setTunnelNetworkSettings(settings)
                             previous = plan
                         }
+                        resolver.configure(plan)
                         let current = Identity(name: status.name, network: plan.suffix)
                         if current != published {
                             try current.update(in: Identity.directory())

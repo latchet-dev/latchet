@@ -163,6 +163,12 @@ struct Probe {
         }
         let outside = await lookup("other.db.example.org", 1)
         precondition(resolver.question(outside) != nil)
+        // The new map no longer recognizes an old search suffix while
+        // the OS still sends queries for it to the tunnel.
+        let old = await lookup("db.old.example.test", 1)
+        precondition(resolver.question(old) != nil)
+        resolver.beginUpdate()
+        precondition(!resolver.send(old) && !resolver.send(outside))
         let block = config.dns.hasPrefix("198.19.") ? "100.127" : "198.19"
         let moved = Plan(address: block + ".1.1", dns: block + ".255.53", suffix: config.suffix,
                          mtu: config.mtu, routes: [block + ".0.0/16"], domains: config.domains)

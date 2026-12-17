@@ -6,15 +6,22 @@ import PhoneResolver
 // Its question was rebuilt by the stack, without caller-supplied extras.
 final class Resolver {
     private let lock = NSLock()
+    private let slots = DispatchSemaphore(value: 8)
     private let write: (Data) -> Bool
     private var active: Forwarder?
 
     init(write: @escaping (Data) -> Bool) { self.write = write }
 
+    // Reading the map changes the native records before iOS has finished
+    // replacing its search suffix. Never forward a refusal in that interval.
+    func beginUpdate() {
+        lock.locked { active = nil }
+    }
+
     // The SDK selects its block at attach. Use the exact snapshot handed
     // to NetworkExtension, before enabling reads from the packet flow.
     func configure(_ plan: Plan) {
-        let next = Forwarder(plan: plan, write: write)
+        let next = Forwarder(plan: plan, slots: slots, write: write)
         lock.locked { active = next }
     }
 
@@ -23,17 +30,21 @@ final class Resolver {
     }
 
     func send(_ reply: Data) -> Bool {
-        lock.locked { active }?.send(reply) ?? false
+        if let current = lock.locked({ active }) { return current.send(reply) }
+        // Drop DNS replies during the switch. Keep existing data flows alive.
+        if reply.count >= 28, reply[9] == 17, reply[20] == 0, reply[21] == 53 { return false }
+        return write(reply)
     }
 }
 
 private final class Forwarder {
-    private let slots = DispatchSemaphore(value: 8)
+    private let slots: DispatchSemaphore
     private let server: [UInt8]
     private let capacity: Int
     private let write: (Data) -> Bool
 
-    init(plan: Plan, write: @escaping (Data) -> Bool) {
+    init(plan: Plan, slots: DispatchSemaphore, write: @escaping (Data) -> Bool) {
+        self.slots = slots
         server = plan.dns.split(separator: ".").compactMap { UInt8($0) }
         capacity = plan.mtu - 28
         self.write = write
@@ -54,6 +65,7 @@ private final class Forwarder {
         guard slots.wait(timeout: .now()) == .success else { return false }
         DispatchQueue.global(qos: .utility).async { [weak self, slots, capacity] in
             defer { slots.signal() }
+            guard self != nil else { return }
             var answer = [UInt8](repeating: 0, count: capacity)
             let count = query.withUnsafeBytes { bytes in
                 phone_resolve(bytes.bindMemory(to: UInt8.self).baseAddress, Int32(query.count),
