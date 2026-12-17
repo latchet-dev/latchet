@@ -79,9 +79,7 @@ final class Packets {
         }
     }
 
-    func plan() throws -> Plan { try Self.plan(node) }
-
-    static func plan(_ node: Node) throws -> Plan {
+    func plan() throws -> Plan {
         var json: UnsafeMutablePointer<CChar>?
         guard latchet_packet_config_json(node.handle, &json, nil) == 0,
             let text = takeString(json) else { throw Failure.configuration }

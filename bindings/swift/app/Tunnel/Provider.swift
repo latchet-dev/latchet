@@ -10,7 +10,7 @@ final class Provider: NEPacketTunnelProvider {
                 var published = try Identity.load()
                 let node = try await Latchet.up(stateDirectory: Identity.directory())
                 defer { node.close() }
-                let resolver = Resolver(plan: try Packets.plan(node)) { [flow = packetFlow] data in
+                let resolver = Resolver { [flow = packetFlow] data in
                     flow.writePackets([data], withProtocols: [NSNumber(value: AF_INET)])
                 }
                 let packets = try Packets(node, write: resolver.send)
@@ -25,7 +25,9 @@ final class Provider: NEPacketTunnelProvider {
                         version = status.mapVersion
                         let plan = try packets.plan()
                         if plan != previous {
-                            try await setTunnelNetworkSettings(plan.settings())
+                            let settings = try plan.settings()
+                            resolver.configure(plan)
+                            try await setTunnelNetworkSettings(settings)
                             previous = plan
                         }
                         let current = Identity(name: status.name, network: plan.suffix)

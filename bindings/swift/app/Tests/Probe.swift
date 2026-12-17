@@ -139,7 +139,8 @@ struct Probe {
         precondition(answer[9] == 17 && answer[35] == 1)
         let dst = Array(answer.suffix(4))
         print("DNS", dst)
-        let resolver = Resolver(plan: config) { _ in false }
+        let resolver = Resolver { _ in false }
+        resolver.configure(config)
         precondition(resolver.question(answer) == nil)
         func lookup(_ name: String, _ type: UInt8) async -> Data {
             var message = Array(query.prefix(12))
@@ -162,6 +163,13 @@ struct Probe {
         }
         let outside = await lookup("other.db.example.org", 1)
         precondition(resolver.question(outside) != nil)
+        let block = config.dns.hasPrefix("198.19.") ? "100.127" : "198.19"
+        let moved = Plan(address: block + ".1.1", dns: block + ".255.53", suffix: config.suffix,
+                         mtu: config.mtu, routes: [block + ".0.0/16"], domains: config.domains)
+        var relocated = outside
+        relocated.replaceSubrange(12..<16, with: bytes(moved.dns))
+        resolver.configure(moved)
+        precondition(resolver.question(outside) == nil && resolver.question(relocated) != nil)
         print("Private AAAA, NXDOMAIN and unowned DNS passed")
         var stalled: [[UInt8]] = []
         let senders = Process()
