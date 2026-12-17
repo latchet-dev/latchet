@@ -104,7 +104,7 @@ struct Probe {
         let absent = await lookup("absent." + config.suffix, 1)
         precondition(absent[31] & 15 == 3 && resolver.question(absent) == nil)
         let zone = "\(src[1]).\(src[0]).in-addr.arpa"
-        for name in [zone, "42." + zone] {
+        for name in [zone, "42." + zone, "wpad." + zone, "isatap." + zone] {
             let ptr = await lookup(name, 12)
             precondition(ptr[31] & 15 == 3 && resolver.question(ptr) == nil)
         }

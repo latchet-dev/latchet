@@ -80,7 +80,7 @@ final class Model: ObservableObject {
         let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !busy, identity == nil else { return }
         guard key.hasPrefix("latchet1.") || key.hasPrefix("latchet1_"),
-              !key.contains("\0"), key.utf8.count <= 16384 else { error = "failure"; return }
+              !key.contains("\0"), key.utf8.count <= 16384 else { error = "invalid"; return }
         busy = true
         error = nil
         Task {
@@ -102,6 +102,8 @@ final class Model: ObservableObject {
                 #endif
                 identity = profile
                 await connect()
+            } catch let failure as LatchetError where failure.code == "invalid_join_token" {
+                error = "invalid"
             } catch { self.error = "failure" }
         }
     }
@@ -147,6 +149,7 @@ final class Model: ObservableObject {
         do {
             #if !targetEnvironment(simulator)
             try await manager?.removeFromPreferences()
+            manager = nil
             try FileManager.default.removeItem(at: Identity.directory())
             #else
             try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("Node"))
@@ -155,6 +158,6 @@ final class Model: ObservableObject {
             identity = nil
             state = .offline
             error = nil
-        } catch { self.error = "failure" }
+        } catch { self.error = "forget_failed" }
     }
 }
