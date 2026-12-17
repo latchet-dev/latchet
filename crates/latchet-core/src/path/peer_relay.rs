@@ -746,12 +746,15 @@ impl PeerRelayManager {
         p.active = None;
     }
 
-    /// Resets all cooldowns on a host network change (§7.4).
+    /// Resets all cooldowns, relay sessions, and active peer-relay routes on a host network change (§7.4).
     pub fn on_network_change(&mut self) {
         self.cooldowns.clear();
         for entry in &mut self.relays {
             entry.ready = None;
             entry.hs = None;
+        }
+        for p in &mut self.peers {
+            p.active = None;
         }
     }
 
@@ -829,7 +832,10 @@ impl PeerRelayManager {
         while i < self.peers.len() {
             if contains_sorted_node(known, self.peers[i].peer) {
                 if let Some(active) = self.peers[i].active {
-                    if !relays.iter().any(|e| e.key() == active.relay_key) {
+                    if !relays
+                        .iter()
+                        .any(|e| e.key() == active.relay_key && e.is_ready())
+                    {
                         self.peers[i].active = None;
                     }
                 }
@@ -2743,5 +2749,127 @@ mod tests {
             mgr.active_path_info(*nid(&peer_b).as_bytes()).is_some(),
             "clean peer relay must take over from >=20% loss direct path"
         );
+    }
+
+    #[test]
+    fn chained_session_clears_active_peer_on_platform_removal_and_network_change() {
+        use latchet_proto::identity::NodeName;
+        use latchet_proto::netmap::{Network, Peer, Relay, SelfNode};
+        use latchet_proto::policy::AllowList;
+        let server = kp(61);
+        let node_a = kp(62);
+        let peer_b = kp(63);
+        let relay = kp(64);
+        let plat_key = kp(65);
+        let net = NetworkId::from_bytes([0xEF; 16]);
+        let trust = ServerKeyTrust::new(nid(&server), None);
+        let mut mgr = PeerRelayManager::new(nid(&node_a), &[62u8; 32], trust);
+
+        let r1 = RelayId::parse("r1").unwrap();
+        let make_netmap = |with_r1: bool| Netmap {
+            version: 1,
+            network: Network {
+                id: net,
+                suffix: "example.internal".to_owned(),
+            },
+            self_node: SelfNode {
+                key: nid(&node_a),
+                name: NodeName::parse("a").unwrap(),
+                tags: vec![],
+                ip6: latchet_proto::names::node_ip6(&net, &nid(&node_a)),
+                expires_at: None,
+                routes_out: None,
+                routes_in: None,
+            },
+            peers: vec![Peer {
+                key: nid(&peer_b),
+                name: NodeName::parse("b").unwrap(),
+                tags: vec![],
+                ip6: latchet_proto::names::node_ip6(&net, &nid(&peer_b)),
+                endpoints: vec![],
+                home_relay: None,
+                services: vec![],
+                offers: Default::default(),
+                online: true,
+                paused: false,
+                allow_in: AllowList::default(),
+                allow_out: AllowList::default(),
+                lock: None,
+            }],
+            relays: if with_r1 {
+                vec![Relay {
+                    id: r1.clone(),
+                    key: nid(&plat_key),
+                    udp: vec![],
+                    tcp: vec![],
+                    region: "default".to_owned(),
+                }]
+            } else {
+                vec![]
+            },
+            relay_ticket: RelayTicket {
+                payload: "e30".to_owned(),
+                sig: "AA".to_owned(),
+            },
+            endpoints: vec![],
+            server_time: 1,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+
+        mgr.on_netmap(&make_netmap(true));
+        let addr: SocketAddr = "203.0.113.61:50000".parse().unwrap();
+        mgr.apply_peer_relays(PeerRelaysEvent {
+            version: 1,
+            host_allowed: false,
+            relays: vec![PeerRelayCandidate {
+                id: peer_relay_id(nid(&relay)),
+                key: nid(&relay),
+                udp: vec![EndpointAddr::from_socket_addr(addr).unwrap()],
+                home_relay: Some(r1.clone()),
+                peers: vec![],
+                ticket: sign_ticket(&server, nid(&node_a), net, nid(&relay), unix_secs() + 1800),
+            }],
+        });
+
+        let t0 = Instant::now();
+        let pidx = mgr.platform_idx(&r1).unwrap();
+        mgr.relay_mut(&nid(&relay)).unwrap().ready = Some(ReadySession {
+            transport: LinkTransport::Chained(pidx),
+            keepalive: Duration::from_secs(10),
+            last_rx: t0,
+            last_keepalive_sent: None,
+            keepalive_nonce: None,
+            missed_keepalives: 0,
+            session_ticket_exp: unix_secs() + 1800,
+            last_used: t0,
+        });
+        mgr.peer_state_mut(nid(&peer_b)).active = Some(ActivePeerRelay::new(nid(&relay), true, t0));
+        assert!(mgr.has_active_peer_relay(*nid(&peer_b).as_bytes()));
+
+        // Removing r1 invalidates the chained session and MUST clear active peer routing.
+        mgr.on_netmap(&make_netmap(false));
+        assert!(!mgr.has_active_peer_relay(*nid(&peer_b).as_bytes()));
+        assert!(!mgr.relay(&nid(&relay)).unwrap().is_ready());
+
+        // Host network change resets ready sessions and MUST also clear active peer routing.
+        mgr.relay_mut(&nid(&relay)).unwrap().ready = Some(ReadySession {
+            transport: LinkTransport::Direct(addr),
+            keepalive: Duration::from_secs(10),
+            last_rx: t0,
+            last_keepalive_sent: None,
+            keepalive_nonce: None,
+            missed_keepalives: 0,
+            session_ticket_exp: unix_secs() + 1800,
+            last_used: t0,
+        });
+        mgr.peer_state_mut(nid(&peer_b)).active =
+            Some(ActivePeerRelay::new(nid(&relay), false, t0));
+        assert!(mgr.has_active_peer_relay(*nid(&peer_b).as_bytes()));
+        mgr.on_network_change();
+        assert!(!mgr.has_active_peer_relay(*nid(&peer_b).as_bytes()));
+        assert!(!mgr.relay(&nid(&relay)).unwrap().is_ready());
     }
 }

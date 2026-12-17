@@ -1504,6 +1504,7 @@ impl PeerRelaysEvent {
         if data.len() > MAX_CONTROL_FRAME {
             return None;
         }
+        json::validate(data.as_bytes()).ok()?;
         let val = json::parse_value_str(data)?;
         let obj = val.as_object()?;
         if obj.len() != 3 {

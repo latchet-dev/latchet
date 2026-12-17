@@ -26,7 +26,7 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_BUDGETS = ROOT / "scripts" / "size-budgets.json"
-SDK_BUDGET_APPROVED_RE = re.compile(r"^SDK-BUDGET-APPROVED:\s*\S+", re.MULTILINE)
+SDK_BUDGET_APPROVED_RE = re.compile(r"^SDK-BUDGET-APPROVED:[ \t]+\S", re.MULTILINE)
 
 REQUIRED_BUDGET_SCHEMA = {
     "sdk_size_increments": {
@@ -993,6 +993,14 @@ def run_self_test() -> int:
     assert probs and "SDK-BUDGET-APPROVED: <reason>" in probs[0], "unapproved SDK budget increase must fail"
     probs = check_sdk_budget_increases(budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:   \n"])
     assert probs, "empty SDK-BUDGET-APPROVED reason must fail"
+    probs = check_sdk_budget_increases(
+        budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:\nSigned-off-by: Test <t@e>\n"]
+    )
+    assert probs, "empty SDK-BUDGET-APPROVED followed by Signed-off-by must fail"
+    probs = check_sdk_budget_increases(
+        budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:   \nSigned-off-by: Test <t@e>\n"]
+    )
+    assert probs, "whitespace-only SDK-BUDGET-APPROVED followed by Signed-off-by must fail"
     assert not check_sdk_budget_increases(
         budgets, raised_sdk, ["feat: new feature\n\nSDK-BUDGET-APPROVED: reviewer approved +1 B"]
     ), "approved SDK budget increase must pass"

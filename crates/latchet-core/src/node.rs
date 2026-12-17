@@ -1613,7 +1613,7 @@ impl Node {
     pub fn set_power_mode(&self, mode: path::PowerMode) {
         let silent = mode == path::PowerMode::Silent;
         *lock(&self.inner.power_mode) = Some(mode);
-        self.inner.silent.send_if_modified(|current| {
+        let changed = self.inner.silent.send_if_modified(|current| {
             if *current == silent {
                 false
             } else {
@@ -1621,6 +1621,9 @@ impl Node {
                 true
             }
         });
+        if changed && !silent {
+            let _ = self.inner.dirty_services.try_send(());
+        }
         self.apply_power_mode(mode);
     }
 

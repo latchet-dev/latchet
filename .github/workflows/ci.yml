@@ -50,6 +50,7 @@ jobs:
       - run: make check
       - name: Guard against unapproved SDK budget increases
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
@@ -73,7 +74,12 @@ jobs:
               BASE_REF="$(git rev-parse HEAD~1)"
             fi
           fi
-          if [ -n "$BASE_REF" ] && [ "$(git rev-parse "$BASE_REF")" != "$HEAD_SHA" ]; then
+          if [ -z "$BASE_REF" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              echo "error: could not resolve BASE_REF for pull_request SDK budget guard" >&2
+              exit 1
+            fi
+          elif [ "$(git rev-parse "$BASE_REF")" != "$HEAD_SHA" ]; then
             python3 scripts/check-size-budgets.py \
               --budgets scripts/size-budgets.json \
               --guard-base-ref "$BASE_REF"

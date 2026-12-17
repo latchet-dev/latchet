@@ -2725,7 +2725,8 @@ impl PathLayer {
             }
         }
         let mut ready_platform_relays: Vec<RelayId> = Vec::new();
-        let mut platform_meta: [(bool, Option<f64>); 32] = [(false, None); 32];
+        let mut platform_meta: [(bool, Option<f64>); latchet_proto::limits::MAX_NETMAP_RELAYS] =
+            [(false, None); latchet_proto::limits::MAX_NETMAP_RELAYS];
         {
             let relays = lock_unpoison(&self.relays);
             for (id, handle) in relays.iter() {
