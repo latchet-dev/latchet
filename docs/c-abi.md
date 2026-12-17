@@ -60,7 +60,7 @@ interface:
 
 - `address`: the interface's own address, with prefix length `prefix_len` 32.
 - `mtu`, `dns` and `dns_port`, and `suffix`.
-- `domains`: the split DNS zones served by the IPv4 packet resolver.
+- `domains` (only with `packet-extension`): the split DNS zones served by the IPv4 packet resolver.
 - `mapping` and `flow_identities`: reserved ranges inside the address block.
 - `routes`: the one local /16 block followed by the network's routed targets.
   A peer adds no route, and a catch-all target is never listed.

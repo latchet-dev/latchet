@@ -961,6 +961,59 @@ pub unsafe extern "C" fn latchet_packet_can_forward(
     i32::from(allowed)
 }
 
+fn packet_config(
+    block: LocalBlock,
+    map: Option<&Netmap>,
+    live: Option<&mut LiveDns>,
+) -> Result<String, FfiError> {
+    let mut domains = None;
+    let mut suffix = String::new();
+    let mut targets = Vec::new();
+    if let Some(map) = map {
+        suffix = map.network.suffix.clone();
+        targets = ipv4_route_targets(map.self_node.routes_out.as_deref().unwrap_or_default());
+        // Hosts that route all DNS compare the entire JSON to decide whether
+        // to rebuild the interface. Only split DNS needs per-zone changes.
+        if let Some(dns) = live {
+            dns.apply(map);
+            if cfg!(feature = "packet-extension") {
+                domains = Some(lock_responder(&dns.responder).records().domains().route);
+            }
+        } else if cfg!(feature = "packet-extension") {
+            domains = Some(Records::block_domains(map, block).route);
+        }
+    }
+    let routes = config_routes(block, &targets);
+    #[derive(Serialize)]
+    struct PacketConfigDocument {
+        address: String,
+        prefix_len: u8,
+        mtu: usize,
+        dns: String,
+        dns_port: u16,
+        suffix: String,
+        mapping: String,
+        flow_identities: String,
+        routes: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        domains: Option<Vec<String>>,
+    }
+    let document = PacketConfigDocument {
+        address: block.self_addr().to_string(),
+        prefix_len: 32,
+        mtu: MTU,
+        dns: block.dns().to_string(),
+        dns_port: latchet_tun::dns::PORT,
+        suffix,
+        mapping: block.dynamic().to_string(),
+        flow_identities: block.flow_identities().to_string(),
+        domains,
+        routes,
+    };
+    serde_json::to_string(&document)
+        .map_err(|error| FfiError::internal(format!("Failed to encode config: {error}")))
+}
+
 /// Returns what the host has to configure on its virtual interface as JSON.
 ///
 /// The object carries the interface address with prefix length 32, the MTU,
@@ -1002,47 +1055,7 @@ pub unsafe extern "C" fn latchet_packet_config_json(
             .and_then(|state| state.dns.get())
             .map(|dns| dns.lock().unwrap_or_else(|e| e.into_inner()));
         let map = node.runtime_unstable().netmap();
-        let mut domains = Vec::new();
-        let mut suffix = String::new();
-        let mut targets = Vec::new();
-        if let Some(map) = map {
-            suffix = map.network.suffix.clone();
-            targets = ipv4_route_targets(map.self_node.routes_out.as_deref().unwrap_or_default());
-            domains = if let Some(dns) = live.as_mut() {
-                dns.apply(&map);
-                lock_responder(&dns.responder).records().domains().route
-            } else {
-                Records::block_domains(&map, block).route
-            };
-        }
-        let routes = config_routes(block, &targets);
-        #[derive(Serialize)]
-        struct PacketConfigDocument {
-            address: String,
-            prefix_len: u8,
-            mtu: usize,
-            dns: String,
-            dns_port: u16,
-            suffix: String,
-            mapping: String,
-            flow_identities: String,
-            routes: Vec<String>,
-            domains: Vec<String>,
-        }
-        let document = PacketConfigDocument {
-            address: block.self_addr().to_string(),
-            prefix_len: 32,
-            mtu: MTU,
-            dns: block.dns().to_string(),
-            dns_port: latchet_tun::dns::PORT,
-            suffix,
-            mapping: block.dynamic().to_string(),
-            flow_identities: block.flow_identities().to_string(),
-            domains,
-            routes,
-        };
-        let encoded = serde_json::to_string(&document)
-            .map_err(|error| FfiError::internal(format!("Failed to encode config: {error}")))?;
+        let encoded = packet_config(block, map.as_deref(), live.as_deref_mut())?;
         // SAFETY: the out parameter is checked against null by the helper.
         unsafe { write_string_out(out_json, &encoded, "out_json")? };
         Ok(())
@@ -1407,11 +1420,16 @@ mod tests {
             names: names_for(block, &[]),
             version: 0,
         };
-        dns.apply(&map);
+        let before = packet_config(block, Some(&map), Some(&mut dns)).unwrap();
         assert!(!lock_responder(&dns.responder).owns("api.example.com"));
         map.version += 1;
         map.names = custom;
-        dns.apply(&map);
+        let after = packet_config(block, Some(&map), Some(&mut dns)).unwrap();
+        if cfg!(feature = "packet-extension") {
+            assert_ne!(before, after);
+        } else {
+            assert_eq!(before, after);
+        }
         let resolver = lock_responder(&dns.responder);
         assert!(resolver.owns("api.example.com"));
         assert!(!resolver.owns("other.api.example.com"));
