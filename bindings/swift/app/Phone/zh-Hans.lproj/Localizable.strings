@@ -31,3 +31,4 @@
 "disconnect" = "正在关闭 VPN 连接。";
 "recovery" = "无法读取已保存的网络。请先忘记网络，再重新加入。";
 "stop_action" = "断开连接";
+"join_denied" = "未获 VPN 权限。请重新加入并允许使用 VPN。";

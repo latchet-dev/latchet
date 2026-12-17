@@ -31,3 +31,4 @@
 "disconnect" = "Closing the VPN connection.";
 "recovery" = "Couldn’t read your saved network. Forget this network, then join again.";
 "stop_action" = "Disconnect";
+"join_denied" = "VPN permission denied. Join again and allow the VPN.";

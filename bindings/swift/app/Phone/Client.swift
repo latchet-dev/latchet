@@ -120,7 +120,7 @@ final class Model: ObservableObject {
             } catch Failure.existingNode {
                 restoreIdentity()
             } catch Failure.permission {
-                self.error = "denied"
+                self.error = "join_denied"
             } catch let failure as LatchetError where failure.code == "invalid_join_token" {
                 error = "invalid"
             } catch { self.error = "failure" }
