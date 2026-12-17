@@ -1295,8 +1295,14 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     // idle connections alive and defeat the idle timeout above. The session
     // layer sends its own keepalive while streams are active.
     config.keep_alive_interval(None);
-    config.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
-    config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    let extension = cfg!(feature = "packet-extension");
+    let (rx, tx) = if extension {
+        (32 * 1024, 32 * 1024)
+    } else {
+        (DATAGRAM_RECV_BUFFER, DATAGRAM_SEND_BUFFER)
+    };
+    config.datagram_receive_buffer_size(Some(rx));
+    config.datagram_send_buffer_size(tx);
     // The session specification requires both endpoints to advertise room for
     // at least 1024 concurrent bidirectional streams; quinn's default of 100
     // would silently cap the peer. Unidirectional streams are never used, so
@@ -1309,7 +1315,11 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     // allocates receive memory as data arrives, not up front, and every peer is
     // a known member of the network, so the larger advertisement is bounded by
     // traffic the peer actually sent.
-    let (stream_window, connection_window) = if crate::sys::MEMORY_FIRST {
+    let (stream_window, connection_window) = if extension {
+        // Many peers can be stalled simultaneously behind the same phone.
+        config.send_window(128 * 1024);
+        (64 * 1024, 128 * 1024)
+    } else if crate::sys::MEMORY_FIRST {
         config.send_window(MEMORY_FIRST_SEND_WINDOW);
         (MEMORY_FIRST_STREAM_WINDOW, MEMORY_FIRST_CONNECTION_WINDOW)
     } else {

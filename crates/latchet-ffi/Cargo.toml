@@ -37,6 +37,8 @@ libc = { workspace = true }
 # this feature; its symbols are declared in include/latchet_packet.h.
 default = []
 packet = ["dep:latchet-tun", "dep:if-addrs", "latchet-core/tun-state"]
+# Smaller flow tables for a memory-constrained packet tunnel provider.
+packet-extension = ["packet", "latchet-core/packet-extension"]
 # Enables the opt-in global allocation counter for memory lab runs; off in shipped builds.
 track-alloc = ["latchet/track-alloc"]
 

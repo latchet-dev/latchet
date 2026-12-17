@@ -91,6 +91,24 @@ int32_t latchet_packet_input(latchet_packet handle, const uint8_t * bytes, size_
 int32_t latchet_packet_detach(latchet_packet handle, char ** out_error);
 
 /*
+ * Waits for a map change or a three-second status heartbeat.
+ * Call on a worker thread with the last map version seen by the host.
+ * On return, read status and apply the packet configuration if it changed.
+ */
+int32_t latchet_packet_wait(latchet_node node, uint64_t version);
+
+/*
+ * Returns 1 only if the current attached resolver permits forwarding
+ * this DNS question to the system resolver. Recheck queued refusals just
+ * before forwarding, since the network may now own the name.
+ *
+ * Safety:
+ *
+ * bytes must be readable for len bytes for the duration of this call.
+ */
+int32_t latchet_packet_can_forward(latchet_node node, const uint8_t * bytes, size_t len);
+
+/*
  * Returns what the host has to configure on its virtual interface as JSON.
  *
  * The object carries the interface address with prefix length 32, the MTU,
