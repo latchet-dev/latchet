@@ -1,7 +1,7 @@
 import Foundation
 import NetworkExtension
 
-enum Failure: Error { case configuration, login, packet, permission }
+enum Failure: Error { case existingNode, configuration, login, packet, permission }
 
 enum Connection {
     case offline, connecting, connected, stopping, failed
@@ -42,7 +42,21 @@ struct Identity: Codable, Equatable {
         #endif
     }
 
+    static func hasNode() throws -> Bool {
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: directory().path)
+            return true
+        } catch CocoaError.fileReadNoSuchFile {
+            return false
+        }
+    }
+
+    static func restore() throws -> Identity? {
+        try hasNode() ? load() : nil
+    }
+
     static func enroll(key: String, name: String?, authorize: () async throws -> Void) async throws -> Identity {
+        guard try !hasNode() else { throw Failure.existingNode }
         try await authorize()
         let folder = try staging()
         defer { try? FileManager.default.removeItem(at: folder) }

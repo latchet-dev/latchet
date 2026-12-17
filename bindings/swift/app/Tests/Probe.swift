@@ -98,8 +98,20 @@ struct Probe {
             } catch Failure.permission {
                 precondition(!FileManager.default.fileExists(atPath: state.path))
             }
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+            do {
+                _ = try Identity.restore()
+                fatalError("A missing identity was treated as a new installation")
+            } catch CocoaError.fileReadNoSuchFile {}
+            do {
+                _ = try await Identity.enroll(key: singleUse, name: "iphone") {}
+                fatalError("Enrolled over an unreadable profile")
+            } catch Failure.existingNode {}
+            try Identity.forget()
+            let empty = try Identity.restore()
+            precondition(empty == nil)
             let restored = try await Identity.enroll(key: singleUse, name: "iphone") {}
-            print("VPN denial preserved the single-use key")
+            print("VPN denial and profile recovery preserved the single-use key")
             let reopened = try await Latchet.up(stateDirectory: state)
             let saved = try await reopened.status()
             await reopened.shutdown()

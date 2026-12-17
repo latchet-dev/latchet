@@ -3,6 +3,7 @@ import SwiftUI
 
 @MainActor
 final class Model: ObservableObject {
+    @Published var needsRecovery = false
     @Published var identity: Identity?
     @Published var state = Connection.offline
     @Published var error: LocalizedStringKey?
@@ -16,10 +17,19 @@ final class Model: ObservableObject {
     private var manager: NETunnelProviderManager?
     private var requested = false
 
+    private func restoreIdentity() {
+        do {
+            identity = try Identity.restore()
+            needsRecovery = false
+        } catch {
+            needsRecovery = true
+        }
+    }
+
     func restore() async {
         #if targetEnvironment(simulator)
         guard let scene = ProcessInfo.processInfo.environment["SCREEN"] else {
-            identity = try? Identity.load()
+            restoreIdentity()
             return
         }
         if scene == "confirm" {
@@ -38,7 +48,7 @@ final class Model: ObservableObject {
         #else
         busy = true
         defer { busy = false }
-        identity = try? Identity.load()
+        restoreIdentity()
         do {
             manager = try await NETunnelProviderManager.loadAllFromPreferences().first
             refresh()
@@ -95,7 +105,7 @@ final class Model: ObservableObject {
 
     func join(_ text: String, _ name: String? = nil) {
         let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !busy, identity == nil else { return }
+        guard !busy, !needsRecovery, identity == nil else { return }
         guard key.hasPrefix("latchet1.") || key.hasPrefix("latchet1_"),
               !key.contains("\0"), key.utf8.count <= 16384 else { error = "invalid"; return }
         busy = true
@@ -105,6 +115,8 @@ final class Model: ObservableObject {
             do {
                 identity = try await Identity.enroll(key: key, name: name, authorize: authorize)
                 try start()
+            } catch Failure.existingNode {
+                restoreIdentity()
             } catch Failure.permission {
                 self.error = "denied"
             } catch let failure as LatchetError where failure.code == "invalid_join_token" {
@@ -176,6 +188,7 @@ final class Model: ObservableObject {
             manager = nil
             try Identity.forget()
             identity = nil
+            needsRecovery = false
             state = .offline
             error = nil
         } catch { self.error = "forget_failed" }

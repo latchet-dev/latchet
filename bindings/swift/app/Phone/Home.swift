@@ -24,7 +24,16 @@ struct Home: View {
                     }
                     Text("Latchet").font(.title.bold())
                 }.padding(.bottom, 22)
-                if let identity = model.identity { status(identity) }
+                if model.needsRecovery {
+                    Label("recovery", systemImage: "exclamationmark.circle")
+                    if model.state == .connected || model.state == .connecting {
+                        Button("disconnect") { model.stop() }
+                    } else if model.state == .stopping {
+                        Text("stopping")
+                    } else {
+                        Button("forget", role: .destructive) { confirm = true }
+                    }
+                } else if let identity = model.identity { status(identity) }
                 else if model.signingIn { login }
                 else { join }
                 if let error = model.error {

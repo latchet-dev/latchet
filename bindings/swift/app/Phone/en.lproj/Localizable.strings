@@ -25,3 +25,5 @@
 "aim" = "Point your camera at the join code.";
 "invalid" = "Invalid join key. Paste a new key or scan a join code.";
 "forget_failed" = "Could not remove the node files. Try forgetting this network again.";
+"recovery" = "Couldn’t read your saved network. Forget this network, then join again.";
+"disconnect" = "Disconnect";
