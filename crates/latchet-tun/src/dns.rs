@@ -674,6 +674,19 @@ impl Responder {
         &self.mapping
     }
 
+    /// A packet host may fall back to the system resolver on REFUSED. Keep
+    /// even incomplete reverse queries for local zones on this side.
+    pub fn packet_answer(&self, message: &[u8], now_ms: u64) -> Option<Vec<u8>> {
+        let reply = self.answer(message, now_ms)?;
+        if reply[3] & 15 == RCODE_REFUSED {
+            let query = parse_query(message).ok()?;
+            if self.owns(&query.name) {
+                return encode(&query, RCODE_NXDOMAIN, Answer::None);
+            }
+        }
+        Some(reply)
+    }
+
     /// Answers one query, or returns `None` when the message is too large to
     /// look at and must be dropped.
     pub fn answer(&self, message: &[u8], now_ms: u64) -> Option<Vec<u8>> {
@@ -1762,6 +1775,10 @@ mod tests {
             .answer(&query(3, "64.100.in-addr.arpa", TYPE_PTR), 0)
             .expect("an answer");
         assert_eq!(rcode(&partial), RCODE_REFUSED);
+        let local = responder
+            .packet_answer(&query(3, "64.100.in-addr.arpa", TYPE_PTR), 0)
+            .expect("an answer");
+        assert_eq!(rcode(&local), RCODE_NXDOMAIN);
         // A mapped address answers with its name.
         let mapped = responder
             .answer(&query(4, "api.example.com", TYPE_A), 0)

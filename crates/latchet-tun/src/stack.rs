@@ -338,7 +338,7 @@ impl Stack {
             if dst == state.address && ip.next_header() == IpProtocol::Udp {
                 if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
                     if udp.dst_port() == dns::PORT {
-                        let reply = state.responder().answer(udp.payload(), now_ms);
+                        let reply = state.responder().packet_answer(udp.payload(), now_ms);
                         if let Some(reply) = reply {
                             if state.out.len() < self.config.max_queued_packets {
                                 if let Some(packet) = udp_reply(dst, src, udp.src_port(), &reply) {
@@ -2061,6 +2061,27 @@ mod tests {
         assert_eq!(udp.dst_port(), 40_000);
         assert!(stack.take_tcp_flow().is_none());
         assert!(stack.take_udp_flow().is_none());
+    }
+
+    #[test]
+    fn the_last_private_zone_is_served_after_a_burst_without_polling() {
+        let mut stack = stack_with_dns();
+        let resolver = stack.responder().expect("resolver");
+        for i in 0..10 {
+            let records = Records::from_parts(&format!("zone{i}.internal"), &[], &[]);
+            lock_responder(&resolver).set_records(records);
+        }
+        let query = dns_query("missing.zone9.internal");
+        stack.ingest(&udp_packet(LOCAL_APP, RESOLVER, 40_000, &query), 0);
+        let mut out = Vec::new();
+        stack.poll(0, &mut |packet| out.push(packet.to_vec()));
+        let reply = Ipv4Packet::new_checked(&out[0]).expect("IP");
+        let udp = UdpPacket::new_checked(reply.payload()).expect("UDP");
+        assert_eq!(
+            udp.payload()[3] & 15,
+            3,
+            "a local name error, never a refusal"
+        );
     }
 
     /// Only the reserved address is answered: a query to a peer address is a

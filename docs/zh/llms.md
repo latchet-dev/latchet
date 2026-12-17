@@ -1,4 +1,4 @@
-<!-- source-sha256: d76113ab07d9776673b801e4cdbafcef5d9a254fa56b7c9b8db42d4cbe514c36 -->
+<!-- source-sha256: effa36fecdaa1f978d631d743c87416e3fe010b89aa7eb4cfe485a7cdafcc564 -->
 # Latchet
 
 > Latchet 给应用和 AI agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
@@ -14,6 +14,7 @@
 ## 运维
 
 - [安装 Latchet 节点](operator/install.md)：用安装脚本，在浏览器里确认后把 Linux、macOS 或 Windows 主机接入网络；无人值守时用加入密钥。
+- [在 Android 上使用 Latchet](operator/android.md)：安装 APK，加入网络，通过手机 VPN 访问私网服务。
 - [在 Kubernetes 里运行节点](operator/kubernetes.md)：用 Helm 或一份清单在集群里跑一个节点。
 - [Kubernetes operator](operator/kubernetes-operator.md)：按注解或 LoadBalancer（`loadBalancerClass: latchet.dev/lb`）发布集群 Service，并让集群里的 Pod 访问私网节点。
 - [运维 Latchet 控制服务器](operator/server.md)：运行服务端，数据目录、备份、文件描述符上限和事件导出。
