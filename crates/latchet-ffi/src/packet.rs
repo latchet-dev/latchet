@@ -700,6 +700,14 @@ fn start_interface(
     let LocalAddresses { block, seed } = addresses;
     let mut config = StackConfig::for_block(block);
     config.mtu = MTU;
+    // Keep room for QUIC, the network map and the system extension itself.
+    #[cfg(feature = "packet-extension")]
+    {
+        config.max_connections = 64;
+        config.max_pending_handshakes = 16;
+        config.max_udp_associations = 32;
+        config.flow_channel_len = 2;
+    }
     let mut stack = Stack::new(config).map_err(|error| {
         FfiError::internal(format!(
             "The packet stack rejected its configuration: {error}."
@@ -918,6 +926,7 @@ pub unsafe extern "C" fn latchet_packet_config_json(
             mapping: String,
             flow_identities: String,
             routes: Vec<String>,
+            domains: Vec<String>,
         }
         let document = PacketConfigDocument {
             address: block.self_addr().to_string(),
@@ -928,6 +937,12 @@ pub unsafe extern "C" fn latchet_packet_config_json(
             suffix,
             mapping: block.dynamic().to_string(),
             flow_identities: block.flow_identities().to_string(),
+            // Split DNS needs the same custom, routed and reverse zones as desktop.
+            domains: node
+                .runtime_unstable()
+                .netmap()
+                .map(|map| Records::block_domains(&map, block).route)
+                .unwrap_or_default(),
             routes,
         };
         let encoded = serde_json::to_string(&document)

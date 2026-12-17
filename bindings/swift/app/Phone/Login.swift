@@ -1,0 +1,68 @@
+import Foundation
+
+private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+struct Approval {
+    let code: String
+    let link: URL
+}
+
+enum Login {
+    private static let origin = "https://app.latchet.dev"
+
+    private static func post(_ path: String, _ body: [String: String]) async throws -> (Int, [String: Any]) {
+        var request = URLRequest(url: URL(string: origin + "/api/v1/device/" + path)!, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else { throw Failure.login }
+        if http.statusCode == 429 || http.statusCode >= 500 { return (http.statusCode, [:]) }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < 65536 else { throw Failure.login }
+            data.append(byte)
+        }
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.login }
+        return (http.statusCode, object)
+    }
+
+    static func signIn(show: @MainActor (Approval) -> Void) async throws -> (String, String) {
+        let (status, auth) = try await post("authorize", [
+            "hostname": "iphone", "os": "ios", "arch": "arm64", "version": Latchet.version
+        ])
+        guard status == 200, let code = auth["user_code"] as? String,
+              let device = auth["device_code"] as? String, !device.isEmpty, !code.isEmpty,
+              let uri = (auth["verification_uri_complete"] as? String) ?? (auth["verification_uri"] as? String),
+              uri.hasPrefix(origin + "/"), let link = URL(string: uri), link.host == "app.latchet.dev"
+        else { throw Failure.login }
+        try Task.checkCancellation()
+        await show(Approval(code: code, link: link))
+        let deadline = Date().addingTimeInterval(min(1800, auth["expires_in"] as? Double ?? 600))
+        var interval = min(60, max(1, auth["interval"] as? Int ?? 5))
+        while Date() < deadline {
+            try await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+            guard Date() < deadline else { break }
+            let (status, reply) = try await post("token", ["device_code": device])
+            if status == 200, let key = reply["join_key"] as? String, let name = reply["node_name"] as? String {
+                return (key, name)
+            }
+            let code = (reply["error"] as? [String: Any])?["code"] as? String
+            if status == 400 && code == "authorization_pending" { continue }
+            if status == 429 || status >= 500 || (status == 400 && code == "slow_down") {
+                interval = min(60, interval + 5)
+                continue
+            }
+            throw Failure.login
+        }
+        throw Failure.login
+    }
+}

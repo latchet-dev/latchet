@@ -1,0 +1,5 @@
+module CLatchet {
+    header "../../../../crates/latchet-ffi/include/latchet_packet.h"
+    link "latchet_ffi"
+    export *
+}

@@ -1,0 +1,46 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ objectVersion = 77;
+ objects = {
+  PROJECT = {isa = PBXProject; buildConfigurationList = CONFIG; mainGroup = ROOT; developmentRegion = en; knownRegions = (en, "zh-Hans", Base); targets = (APP, EXT); preferredProjectObjectVersion = 77; };
+  ROOT = {isa = PBXGroup; children = (PHONE, SHARED, TUNNEL, SDK, APPLICATION, EXTENSION); sourceTree = "<group>"; };
+  PHONE = {isa = PBXFileSystemSynchronizedRootGroup; path = Phone; sourceTree = "<group>"; };
+  TUNNEL = {isa = PBXFileSystemSynchronizedRootGroup; path = Tunnel; sourceTree = "<group>"; };
+  SDK = {isa = PBXFileSystemSynchronizedRootGroup; path = ../Sources/Latchet; sourceTree = "<group>"; };
+  SHARED = {isa = PBXFileSystemSynchronizedRootGroup; path = Shared; sourceTree = "<group>"; };
+  APPLICATION = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Latchet.app; sourceTree = BUILT_PRODUCTS_DIR; };
+  EXTENSION = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; path = Tunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+  APP = {isa = PBXNativeTarget; name = Latchet; productType = "com.apple.product-type.application"; productReference = APPLICATION; buildConfigurationList = AC; dependencies = (DEP); fileSystemSynchronizedGroups = (PHONE, SHARED, SDK); buildPhases = (AS, AR, EMBED); };
+  EXT = {isa = PBXNativeTarget; name = Tunnel; productType = "com.apple.product-type.app-extension"; productReference = EXTENSION; buildConfigurationList = EC; dependencies = (); fileSystemSynchronizedGroups = (TUNNEL, SHARED, SDK); buildPhases = (ES); };
+  DEP = {isa = PBXTargetDependency; target = EXT; };
+  AS = {isa = PBXSourcesBuildPhase; files = (); };
+  AR = {isa = PBXResourcesBuildPhase; files = (); };
+  ES = {isa = PBXSourcesBuildPhase; files = (); };
+  EMBED = {isa = PBXCopyFilesBuildPhase; dstSubfolderSpec = 13; dstPath = ""; files = (COPY); };
+  COPY = {isa = PBXBuildFile; fileRef = EXTENSION; settings = {ATTRIBUTES = (RemoveHeadersOnCopy); }; };
+  CONFIG = {isa = XCConfigurationList; buildConfigurations = (RELEASE); defaultConfigurationName = Release; };
+  RELEASE = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+    SDKROOT = iphoneos;
+    PRODUCT_NAME = "$(TARGET_NAME)";
+    ALWAYS_SEARCH_USER_PATHS = NO;
+    IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+    TARGETED_DEVICE_FAMILY = 1;
+    SWIFT_VERSION = 5.0;
+    SWIFT_COMPILATION_MODE = wholemodule;
+    SWIFT_OPTIMIZATION_LEVEL = "-Osize";
+    SWIFT_INCLUDE_PATHS = "$(SRCROOT)/Native";
+    LIBRARY_SEARCH_PATHS = "$(SRCROOT)/../../../target/$(TRIPLE)/release";
+    TRIPLE = "aarch64-apple-ios";
+    "TRIPLE[sdk=iphonesimulator*]" = "aarch64-apple-ios-sim";
+    ARCHS = arm64;
+    OTHER_LDFLAGS = ("-lc++", "-framework", Security);
+    CODE_SIGN_ENTITLEMENTS = Latchet.entitlements;
+  }; };
+  AC = {isa = XCConfigurationList; buildConfigurations = (AREL); defaultConfigurationName = Release; };
+  EC = {isa = XCConfigurationList; buildConfigurations = (EREL); defaultConfigurationName = Release; };
+  AREL = {isa = XCBuildConfiguration; name = Release; buildSettings = {PRODUCT_BUNDLE_IDENTIFIER = dev.latchet.phone; INFOPLIST_FILE = Phone.plist; }; };
+  EREL = {isa = XCBuildConfiguration; name = Release; buildSettings = {PRODUCT_BUNDLE_IDENTIFIER = dev.latchet.phone.Tunnel; INFOPLIST_FILE = Tunnel.plist; APPLICATION_EXTENSION_API_ONLY = YES; SKIP_INSTALL = YES; }; };
+ };
+ rootObject = PROJECT;
+}

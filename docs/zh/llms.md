@@ -1,4 +1,4 @@
-<!-- source-sha256: d76113ab07d9776673b801e4cdbafcef5d9a254fa56b7c9b8db42d4cbe514c36 -->
+<!-- source-sha256: cedf6640e8fab8453cedf76e8e7d07a01d30a2cefd91ee89c7063db69c0362bf -->
 # Latchet
 
 > Latchet 给应用和 AI agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
@@ -19,6 +19,7 @@
 - [运维 Latchet 控制服务器](operator/server.md)：运行服务端，数据目录、备份、文件描述符上限和事件导出。
 - [运维 Latchet 中继](operator/relay.md)：部署中继、轮换中继密钥、Docker 的 host 网络模式、限流和统计。
 - [在浏览器、curl 和 git 里使用私有域名](operator/local-proxy.md)：浏览器和命令行程序经本机 HTTP 代理用私有域名访问私网服务，不开 TUN，不改系统 DNS。
+- [在 iPhone 上使用 Latchet](operator/iphone.md)
 - [TUN、DNS 与声明式节点配置](operator/node-networking.md)：系统 DNS 集成、TUN 排查、声明式配置和容器健康检查。
 
 ## 参考与背景

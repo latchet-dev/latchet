@@ -1,0 +1,124 @@
+import SwiftUI
+import NetworkExtension
+
+@main
+struct PhoneApp: App {
+    var body: some Scene { WindowGroup { Home() } }
+}
+
+struct Home: View {
+    @StateObject private var model = Model()
+    @State private var key = ""
+    @State private var scan = false
+    @State private var confirm = false
+    @Environment(\.scenePhase) var phase
+    private let accent = Color(red: 0, green: 0.53, blue: 0.45)
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Image(systemName: "hexagon.fill").font(.system(size: 46)).foregroundStyle(accent)
+                        Text("L").font(.system(size: 25, weight: .black)).foregroundStyle(.white)
+                    }
+                    Text("Latchet").font(.title.bold())
+                }.padding(.bottom, 22)
+                if let identity = model.identity { status(identity) }
+                else if model.signingIn { login }
+                else { join }
+                if let error = model.error {
+                    Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
+                }
+            }.disabled(model.busy).padding(24).padding(.top, 24)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .tint(accent)
+        .task {
+            await model.restore()
+            #if targetEnvironment(simulator)
+            let scene = ProcessInfo.processInfo.environment["SCREEN"]
+            scan = scene == "scan"
+            confirm = scene == "forget"
+            #endif
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { _ in model.refresh() }
+        .onChange(of: phase) { if $0 == .active { model.refresh() } }
+        .sheet(isPresented: $scan) {
+            VStack {
+                Text("aim").padding()
+                #if targetEnvironment(simulator)
+                Color.black.overlay(Image(systemName: "viewfinder").font(.largeTitle).foregroundStyle(.white))
+                #else
+                Scanner { code in
+                    scan = false
+                    if let code { model.join(code) } else { model.error = "camera" }
+                }
+                #endif
+                Button("cancel") { scan = false }.padding()
+            }
+        }
+        .alert("forget", isPresented: $confirm) {
+            Button("forget", role: .destructive) { Task { await model.forget() } }
+            Button("cancel", role: .cancel) {}
+        } message: { Text("forget_hint") }
+    }
+
+    @ViewBuilder var join: some View {
+        Text("join").font(.largeTitle.bold())
+        Text("intro").foregroundStyle(.secondary)
+        SecureField("key", text: $key).textContentType(.oneTimeCode)
+            .autocorrectionDisabled().textInputAutocapitalization(.never)
+            .padding().background(.background, in: RoundedRectangle(cornerRadius: 14))
+        Button {
+            model.join(key)
+            key = ""
+        } label: {
+            if model.busy { ProgressView().frame(maxWidth: .infinity) }
+            else { Text("join").frame(maxWidth: .infinity) }
+        }.buttonStyle(.borderedProminent).controlSize(.large)
+        Button { scan = true } label: {
+            Label("scan", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
+        }.buttonStyle(.bordered).controlSize(.large)
+        Button { key = ""; model.error = nil; model.signingIn = true } label: {
+            Label("sign", systemImage: "person.crop.circle").frame(maxWidth: .infinity)
+        }.buttonStyle(.bordered).controlSize(.large)
+    }
+
+    @ViewBuilder var login: some View {
+        Text("sign").font(.title2.bold())
+        Text("approve")
+        if let approval = model.approval {
+            Text(approval.code).font(.largeTitle.monospaced().bold()).frame(maxWidth: .infinity)
+                .padding(.vertical, 26).background(.background, in: RoundedRectangle(cornerRadius: 18))
+            Link(destination: approval.link) { Text("browser").frame(maxWidth: .infinity) }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+        } else if model.waiting {
+            HStack { ProgressView(); Text("wait").foregroundStyle(.secondary) }
+        } else {
+            Button { model.signIn() } label: { Text("browser").frame(maxWidth: .infinity) }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+        }
+        Button("cancel") { model.cancel() }
+    }
+
+    @ViewBuilder func status(_ identity: Identity) -> some View {
+        let on = model.state == .connected || model.state == .connecting
+        let title: LocalizedStringKey = model.state == .connected ? "connected" :
+            model.state == .connecting ? "connecting" : model.state == .stopping ? "stopping" : "offline"
+        Label(title, systemImage: on ? "lock.shield.fill" : "shield")
+            .font(.title.bold()).foregroundStyle(on ? accent : .secondary)
+        VStack(spacing: 18) {
+            Toggle("connect", isOn: Binding(get: { on }, set: { value in
+                if value { Task { await model.connect() } } else { model.stop() }
+            })).disabled(model.state == .stopping)
+            Divider()
+            LabeledContent("node", value: identity.name)
+            LabeledContent("network", value: identity.network)
+        }.padding(20).background(.background, in: RoundedRectangle(cornerRadius: 20))
+        Text("scope").foregroundStyle(.secondary)
+        if !on && model.state != .stopping {
+            Button("forget", role: .destructive) { confirm = true }
+        }
+    }
+}

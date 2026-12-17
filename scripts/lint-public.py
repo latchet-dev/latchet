@@ -117,7 +117,7 @@ POLARITY_EN = re.compile(r"(?i)\b(?:not|never|without|same|different|only|before
 # These are language/format tokens, not milestone or checkpoint names.
 PLAN_LITERAL = {"X25519", "L2", "L3", "L4", "L7", "L8", "Q1", "Q3", "S1", "S2", "S3", "S4", "V4", "V6"}
 CHINESE_DOCS = {"README.zh.md"}
-LOCALE_PREFIXES = ("docs/zh/",)
+LOCALE_PREFIXES = ("docs/zh/", "bindings/swift/app/Phone/zh-Hans.lproj/")
 SITE_LOCALE_PREFIXES = ("zh/",)
 LANG_SWITCHER_RE = re.compile(r'<div class="langs">.*?</div>')
 SOURCE_SHA_RE = re.compile(r"<!--\s*source-sha256:\s*([0-9a-f]{64})\s*-->")

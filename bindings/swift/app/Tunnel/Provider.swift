@@ -1,0 +1,62 @@
+import NetworkExtension
+
+final class Provider: NEPacketTunnelProvider {
+    private var worker: Task<Void, Never>?
+
+    override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        worker = Task {
+            var started = false
+            do {
+                let node = try await Latchet.up(stateDirectory: Identity.directory())
+                defer { node.close() }
+                let packets = try Packets(node) { [flow = packetFlow] data in
+                    flow.writePackets([data], withProtocols: [NSNumber(value: AF_INET)])
+                }
+                defer { packets.close() }
+                var previous: Plan?
+                var version: Int?
+                while !Task.isCancelled {
+                    let status = try await node.status()
+                    if status.state == "failed" || status.state == "stopped" { throw Failure.packet }
+                    reasserting = started && status.state != "registered"
+                    if status.state == "registered", version != status.mapVersion {
+                        version = status.mapVersion
+                        let plan = try packets.plan()
+                        if plan != previous {
+                            try await setTunnelNetworkSettings(plan.settings())
+                            previous = plan
+                        }
+                        try Task.checkCancellation()
+                        if !started {
+                            started = true
+                            read(packets)
+                            completionHandler(nil)
+                        }
+                    }
+                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                }
+                if !started { completionHandler(Failure.packet) }
+            } catch {
+                if !started { completionHandler(Failure.packet) }
+                else if !Task.isCancelled { cancelTunnelWithError(Failure.packet) }
+            }
+        }
+    }
+
+    private func read(_ packets: Packets) {
+        packetFlow.readPackets { [weak self, weak packets] data, _ in
+            guard let self, let packets else { return }
+            for packet in data { packets.input(packet) }
+            self.read(packets)
+        }
+    }
+
+    override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        let running = worker
+        running?.cancel()
+        Task {
+            await running?.value
+            completionHandler()
+        }
+    }
+}

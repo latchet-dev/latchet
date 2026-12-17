@@ -422,14 +422,10 @@ impl Records {
     /// names are answered from the mapping table as before. The reverse zone is
     /// the whole block.
     pub fn from_block(map: &Netmap, block: LocalBlock, pinned: &PinnedNames) -> Self {
-        let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
-        let mut records = Self::from_parts(&map.network.suffix, &[], routes);
+        let mut records = Self::block_zones(map, block);
         if records.suffix.is_empty() {
             return records;
         }
-        records.block = Some(block);
-        records.overlay = Some(block.cidr());
-        records.custom = map.names.clone().unwrap_or_default();
         let own = (map.self_node.name.as_str(), map.self_node.ip6, true);
         let peers = map
             .peers
@@ -456,6 +452,23 @@ impl Records {
             records.reverse_v6.insert(ip6, fqdn.clone());
             records.names.insert(fqdn, address);
         }
+        records
+    }
+
+    /// Split DNS zones without building a second copy of the peer tables.
+    pub fn block_domains(map: &Netmap, block: LocalBlock) -> Domains {
+        Self::block_zones(map, block).domains()
+    }
+
+    fn block_zones(map: &Netmap, block: LocalBlock) -> Self {
+        let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
+        let mut records = Self::from_parts(&map.network.suffix, &[], routes);
+        if records.suffix.is_empty() {
+            return records;
+        }
+        records.block = Some(block);
+        records.overlay = Some(block.cidr());
+        records.custom = map.names.clone().unwrap_or_default();
         records.overlay_v6 = Some(network_prefix(&map.network.id));
         records
     }

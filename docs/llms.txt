@@ -60,6 +60,7 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6
 - [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
 - [Operate a Latchet relay](operator/relay.md): Deploying relays, rotating relay keys, Docker host networking, limits and statistics.
 - [Open private DNS names from a browser, curl and git](operator/local-proxy.md): Reach private services by their own names from a browser, curl, git, Clash, Mihomo, sing-box or Surge, without TUN and without changing the system DNS.
+- [Latchet on iPhone](operator/iphone.md): Join a network and reach private services from iPhone apps.
 - [TUN, DNS and declarative node config](operator/node-networking.md): Host DNS integration, TUN diagnostics, declarative configuration and container health checks.
 
 ## Protocol specification
