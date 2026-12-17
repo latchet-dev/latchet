@@ -22,7 +22,8 @@ async fn system_answer(question: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     // SAFETY: a successful call hands the caller a new owned descriptor.
-    let fd = AsyncFd::new(unsafe { OwnedFd::from_raw_fd(fd) }).ok()?;
+    // OwnedFd keeps it open and stable until into_inner removes registration.
+    let fd = unsafe { AsyncFd::register(OwnedFd::from_raw_fd(fd)) }.ok()?;
     fd.readable().await.ok()?.retain_ready();
     let mut answer = vec![0; u16::MAX as usize];
     let mut code = 0;

@@ -50,26 +50,29 @@ class VpnTest {
                 }
             }
             require(dns.matches(Regex("[0-9.]+")))
-            val query = ByteArrayOutputStream().apply {
-                write(byteArrayOf(1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0))
-                for (label in name.split('.')) {
-                    write(label.length)
-                    write(label.toByteArray())
-                }
-                write(byteArrayOf(0, 0, 1, 0, 1))
-            }.toByteArray()
-            val (reply, request) = shell.executeShellCommandRw("timeout 15 nc -w 10 $dns 53")
-            DataOutputStream(ParcelFileDescriptor.AutoCloseOutputStream(request)).use { stream ->
-                stream.writeShort(query.size)
-                stream.write(query)
-                stream.flush()
-                DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(reply)).use {
-                    val length = it.readUnsignedShort()
-                    assertTrue(length > query.size)
-                    assertEquals(258, it.readUnsignedShort())
-                    assertEquals(0, it.readUnsignedShort() and 15)
-                    assertEquals(1, it.readUnsignedShort())
-                    assertEquals(1, it.readUnsignedShort())
+            // The VPN carries IPv4 only. Private AAAA queries get an empty answer.
+            for ((type, count) in listOf(1 to 1, 28 to 0)) {
+                val query = ByteArrayOutputStream().apply {
+                    write(byteArrayOf(1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                    for (label in name.split('.')) {
+                        write(label.length)
+                        write(label.toByteArray())
+                    }
+                    write(byteArrayOf(0, 0, type.toByte(), 0, 1))
+                }.toByteArray()
+                val (reply, request) = shell.executeShellCommandRw("timeout 15 nc -w 10 $dns 53")
+                DataOutputStream(ParcelFileDescriptor.AutoCloseOutputStream(request)).use { stream ->
+                    stream.writeShort(query.size)
+                    stream.write(query)
+                    stream.flush()
+                    DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(reply)).use {
+                        val length = it.readUnsignedShort()
+                        assertTrue(length >= query.size)
+                        assertEquals(258, it.readUnsignedShort())
+                        assertEquals(0, it.readUnsignedShort() and 15)
+                        assertEquals(1, it.readUnsignedShort())
+                        assertEquals(count, it.readUnsignedShort())
+                    }
                 }
             }
             val (output, input) = shell.executeShellCommandRw("timeout 15 nc -w 10 $name 9100")

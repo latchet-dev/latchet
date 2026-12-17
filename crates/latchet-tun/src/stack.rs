@@ -2063,6 +2063,27 @@ mod tests {
         assert!(stack.take_udp_flow().is_none());
     }
 
+    #[test]
+    fn the_last_private_zone_is_served_after_a_burst_without_polling() {
+        let mut stack = stack_with_dns();
+        let resolver = stack.responder().expect("resolver");
+        for i in 0..10 {
+            let records = Records::from_parts(&format!("zone{i}.internal"), &[], &[]);
+            lock_responder(&resolver).set_records(records);
+        }
+        let query = dns_query("missing.zone9.internal");
+        stack.ingest(&udp_packet(LOCAL_APP, RESOLVER, 40_000, &query), 0);
+        let mut out = Vec::new();
+        stack.poll(0, &mut |packet| out.push(packet.to_vec()));
+        let reply = Ipv4Packet::new_checked(&out[0]).expect("IP");
+        let udp = UdpPacket::new_checked(reply.payload()).expect("UDP");
+        assert_eq!(
+            udp.payload()[3] & 15,
+            3,
+            "a local name error, never a refusal"
+        );
+    }
+
     /// Only the reserved address is answered: a query to a peer address is a
     /// flow like any other and never reaches the answerer.
     #[test]
