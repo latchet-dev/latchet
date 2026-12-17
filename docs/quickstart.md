@@ -6,7 +6,10 @@ to the other. You need Python 3.9 or newer and an email address.
 ## 1. Open your network
 
 1. Open <https://app.latchet.dev> and sign in with your email address.
-2. Open the network the panel created for you.
+2. Open the network the panel created for you. Unpublished ports stay
+   unreachable; the first network starts with one rule that lets nodes reach
+   each other's published ports so this walkthrough works right away (see
+   [Policy guide](reference/policy-guide.md) to tighten access later).
 
 ## 2. Create two join keys
 
@@ -110,9 +113,10 @@ to it, and reaches a service published by one from the other. It uses a join
 key from that server, not from the hosted service.
 
 Run it in one Bash shell. You need the `latchet` CLI (see
-[Install a Latchet node](operator/install.md)), `latchet-server` (see
-[Operating the control server](operator/server.md#run-a-server)), Python 3, and
-`curl`.
+[Install a Latchet node](operator/install.md)), `latchet-server` (from the
+`ghcr.io/latchet-dev/latchet-server` container image or built with Rust; see
+[Operating the control server](operator/server.md#run-a-server) — the one-line
+installer only installs `latchet`), Python 3, and `curl`.
 
 ### 1. Prepare a temporary workspace
 
@@ -133,12 +137,14 @@ trap cleanup EXIT
 ### 2. Create a network
 
 Initialize the network and start the control server. The join key goes in
-`LATCHET_JOIN`, not in a file.
+`LATCHET_JOIN`, not in a file. Like the first hosted network, a newly
+initialized network starts with one allow-all rule for published ports; tighten
+it with `admin policy propose` / `admin policy apply` before production use.
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
     --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["join_token"])')"
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["join_key"])')"
 latchet-server --data "$DEMO/server" run > "$DEMO/server.log" 2>&1 &
 pids+=("$!")
 ```
@@ -187,7 +193,7 @@ mkdir "$DEMO/www"
 printf 'hello from Latchet\n' > "$DEMO/www/index.html"
 python3 -m http.server 18080 --bind 127.0.0.1 --directory "$DEMO/www" > "$DEMO/web.log" 2>&1 &
 pids+=("$!")
-wait_for curl -fsS -o /dev/null http://127.0.0.1:18080/
+wait_for curl -fs -o /dev/null http://127.0.0.1:18080/
 latchet expose add 18080 --target 127.0.0.1:18080 --state-dir "$DEMO/alice"
 latchet forward add 18081 alice:18080 --state-dir "$DEMO/bob"
 curl -fsS http://127.0.0.1:18081/

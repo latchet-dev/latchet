@@ -56,6 +56,7 @@ helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
 | `nodeName` | `""` | Optional requested node name (`LATCHET_NAME`) |
 | `joinSecret.name` | `latchet-join` | Secret holding the initial join key |
 | `state.mode` | `statefulset` | `statefulset` (PVC, zero RBAC) or `secret` (Deployment + single-Secret Role) |
+| `state.secretName` | `""` (`<fullname>-state`) | Secret name (and `Role` `resourceNames` entry) in `secret` mode; the per-release `Role`/`RoleBinding` stay named `<fullname>-state` so separate releases never collide |
 | `state.storageSize` | `100Mi` | PVC size in `statefulset` mode |
 | `config.router` | `null` | Set `true` or `false` to declare router consent |
 | `config.expose` | `[]` | List of exposed services in CLI syntax (`8080 --target svc:80`) |

@@ -220,8 +220,12 @@ Non-canonical lists, uppercase protocols, port 0, or duplicates MUST be rejected
 
 ## 4. Relay inputs and multihop offers
 
-`relays[]` and `relay_ticket` feed relay selection ([Path layer](path.md) and
-[Relay](relay.md)).
+`relays[]` and `relay_ticket` feed platform relay selection
+([Path layer](path.md) and [Relay](relay.md)). Peer relays are NOT placed in
+`relays[]` and do NOT use `relay_ticket`; they are delivered separately via the
+additive `peer_relays` control event with domain-separated `peer-relay-ticket/1`
+tickets so 0.2.x strict netmap parsing stays unchanged
+([Peer relay](peer-relay.md) section 4 and section 5.4).
 
 ### 4.1 Multihop offers
 

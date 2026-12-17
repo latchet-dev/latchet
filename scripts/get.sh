@@ -1309,15 +1309,11 @@ if [ "$user_mode" = true ]; then
                     if [ "$(uname -s)" = Darwin ]; then rc='~/.bash_profile'; else rc='~/.bashrc'; fi
                     path_fix="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> $rc" ;;
                 fish) path_fix='fish_add_path ~/.local/bin' ;;
+                *) path_fix="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.profile" ;;
             esac
-            if [ -n "$path_fix" ]; then
-                # shellcheck disable=SC2088
-                para '~/.local/bin is not on your PATH. To run latchet by name, run this and open a new terminal:'
-                indented "$path_fix"
-            else
-                # shellcheck disable=SC2088
-                para '~/.local/bin is not on your PATH. To run latchet by name, add it to PATH in your shell profile and open a new terminal.'
-            fi ;;
+            # shellcheck disable=SC2088
+            para '~/.local/bin is not on your PATH (the installer does not edit your shell profile). To run latchet by name, run this and open a new terminal:'
+            indented "$path_fix" ;;
     esac
 fi
 if [ "$ephemeral" = false ]; then

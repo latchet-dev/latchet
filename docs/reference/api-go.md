@@ -36,6 +36,14 @@ defer node.Close()
 Set exactly one of `StateDir` or `Ephemeral` (`invalid_argument` otherwise).
 Never commit the state directory.
 
+`Name` is a requested name on the first registration. In an unlocked network, if
+another node already holds that name, the control plane assigns a numbered
+suffix (such as `api-2`) instead of failing; call `node.Name()` to read the
+assigned name. In a locked network, a collision fails with `name_taken`. An SDK
+node runs inside your Go process without a CLI daemon socket, so inspect and
+stop it with `node.Status()`, `node.Peers()`, and `node.Close()` instead of the
+CLI.
+
 ## Publish and serve
 
 ```go
@@ -77,7 +85,9 @@ url, err := node.Proxy()                            // HTTP CONNECT URL only
 ```
 
 Call `conn.WaitClosed()` after `CloseWrite()` to wait until the peer's
-transport acknowledges all written bytes:
+transport acknowledges all bytes you wrote. `WaitClosed()` covers only the write
+direction; read from `conn` until `io.EOF` before closing the connection or
+calling `node.Close()` if you expect a reply:
 
 ```go
 conn, err := node.Dial(ctx, "db", 5432)
@@ -86,6 +96,7 @@ defer conn.Close()
 if _, err := conn.Write(request); err != nil { return err }
 if err := conn.CloseWrite(); err != nil { return err }
 if err := conn.WaitClosed(); err != nil { return err }
+reply, err := io.ReadAll(conn)
 ```
 
 `Node.Close()` stops accepting new streams and waits up to
@@ -171,5 +182,5 @@ the `v0.2.1` module carries the prebuilt library for each. Windows is not suppor
 ## Size and memory
 
 <!-- sdk-footprint:go -->
-Measured footprint on Linux amd64 (`v0.2.0`): **6.9 MiB** binary increment by default (**6.3 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **6.3 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+Measured footprint on Linux amd64 (`v0.2.0`): **6.8 MiB** binary increment by default (**6.2 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **6.3 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
 <!-- /sdk-footprint:go -->

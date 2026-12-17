@@ -9,7 +9,9 @@
 //! the tests can write arbitrary stream headers and read the status byte the
 //! protocol defines.
 
-use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(feature = "router")]
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,10 +24,11 @@ use latchet_proto::errors::ErrorCode;
 use latchet_proto::identity::{NetworkId, NodeId, NodeName};
 use latchet_proto::netmap::{Netmap, Network, Peer, RelayTicket, SelfNode, Service};
 use latchet_proto::policy::{AllowList, PortSpec, Proto};
+#[cfg(feature = "router")]
 use latchet_proto::routes::{RouteIn, RouteTarget, ViaTarget};
-use latchet_proto::session::{
-    StreamHeader, StreamStatus, CLOSE_DUPLICATE_CONNECTION, STREAM_RESERVED_L3, STREAM_TCP_CONNECT,
-};
+#[cfg(feature = "router")]
+use latchet_proto::session::{StreamHeader, StreamStatus};
+use latchet_proto::session::{CLOSE_DUPLICATE_CONNECTION, STREAM_RESERVED_L3, STREAM_TCP_CONNECT};
 use quinn::{RecvStream, SendStream};
 use ring::digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -490,6 +493,7 @@ async fn read_status(recv: &mut RecvStream) -> u8 {
     status[0]
 }
 
+#[cfg(feature = "router")]
 async fn routed_udp_status(cross_org: bool, switched_off: bool) -> (u8, AcceptorAndRaw) {
     let pair = acceptor_and_raw(NodePlan::new("router")).await;
     let source = NodeId::from_bytes(pair.raw.key());
@@ -551,19 +555,21 @@ async fn routed_udp_status(cross_org: bool, switched_off: bool) -> (u8, Acceptor
     (read_status(&mut recv).await, pair)
 }
 
+#[cfg(feature = "router")]
 #[tokio::test]
 async fn routed_udp_passes_on_an_ordinary_router() {
     let (status, _) = routed_udp_status(false, false).await;
     assert_eq!(status, StreamStatus::Success.as_byte());
 }
 
+#[cfg(feature = "router")]
 #[tokio::test]
 async fn a_router_switched_off_refuses_the_next_routed_request() {
     let (status, _) = routed_udp_status(false, true).await;
     assert_eq!(status, StreamStatus::PortNotPublished.as_byte());
 }
 
-#[cfg(feature = "cross-org")]
+#[cfg(all(feature = "router", feature = "cross-org"))]
 #[tokio::test]
 async fn routed_udp_is_denied_and_counted_by_a_cross_org_connector() {
     let (status, pair) = routed_udp_status(true, false).await;
@@ -1759,6 +1765,36 @@ async fn new_inbound_connection_replaces_stale_accepted_connection() {
     assert_eq!(&echoed, b"reconnected");
     assert_eq!(setup.acceptor.layer.stats().connections, 1);
     echo.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_listener_with_queued_stream_outside_tokio_runtime_does_not_panic() {
+    let pair = start_pair(
+        NodePlan::new("server").allow_in(vec![tcp(9011)]),
+        NodePlan::new("client")
+            .allow_out(vec![tcp(9011)])
+            .peer_services(vec![service(Proto::Tcp, 9011)]),
+    )
+    .await;
+
+    let listener = pair.a.layer.listen_tcp(9011).expect("listen");
+    let client = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 9011))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    // Give the server side a moment to enqueue the accepted stream without calling accept().
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Dropping both the listener (holding the queued stream) and the client
+    // stream on a plain OS thread with no Tokio runtime must never panic.
+    let drop_listener = std::thread::spawn(move || drop(listener));
+    drop_listener
+        .join()
+        .expect("dropping TcpListener with queued stream outside Tokio runtime must not panic");
+    let drop_client = std::thread::spawn(move || drop(client));
+    drop_client
+        .join()
+        .expect("dropping TcpStream outside Tokio runtime must not panic");
 }
 
 #[path = "support/udp_small_bench.rs"]

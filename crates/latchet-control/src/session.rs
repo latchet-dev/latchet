@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use latchet_core::tls::NodeKey;
 use latchet_proto::control::{
-    check_register_protocol_with, encode_frame, EmptyParams, FrameDecoder, Method, PushEvent,
-    RegisterParams, Request, RequestError, Response, SetEndpointsParams, SetServicesParams,
+    check_register_protocol_with, encode_frame, EmptyParams, FrameDecoder, Method,
+    PeerRelayWakeParams, PushEvent, RegisterParams, ReportPathsParams, Request, RequestError,
+    Response, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
@@ -55,6 +56,14 @@ pub(super) struct Session {
     pub(super) resync: RateLimiter,
     /// Spaces out `list_access_requests` requests from this connection.
     pub(super) list_access_requests: RateLimiter,
+    /// Spaces out `set_peer_relay` requests from this connection.
+    pub(super) set_peer_relay_limit: RateLimiter,
+    /// Spaces out `report_paths` requests from this connection.
+    pub(super) report_paths_limit: RateLimiter,
+    /// Per-`(relay, peer)` and per-minute limiter for `peer_relay_wake`.
+    pub(super) wake_limit: crate::peer_relay::WakeRateLimiter,
+    /// True once this connection announced `set_peer_relay { capable: true }`.
+    pub(super) peer_relay_capable: bool,
     /// True while the node needs a whole map whatever the versions say.
     ///
     /// Set by `netmap_resync` and cleared once a map has been sent: the resync is
@@ -134,6 +143,10 @@ impl Session {
             pings: RateLimiter::new(super::limits::PING_BURST, super::limits::PING_REFILL),
             resync: RateLimiter::new(1, super::limits::NETMAP_RESYNC_INTERVAL),
             list_access_requests: RateLimiter::new(1, super::limits::LIST_ACCESS_REQUESTS_INTERVAL),
+            set_peer_relay_limit: RateLimiter::new(2, super::limits::SET_PEER_RELAY_INTERVAL),
+            report_paths_limit: RateLimiter::new(1, super::limits::REPORT_PATHS_INTERVAL),
+            wake_limit: crate::peer_relay::WakeRateLimiter::default(),
+            peer_relay_capable: false,
             force_full: false,
             stages: Stages::new(),
         }
@@ -236,6 +249,7 @@ impl<H: Handler> ControlServer<H> {
         let mut access_updates = self
             .handler
             .subscribe_access_requests(&network, session.key);
+        let mut peer_relay_rx = self.handler.subscribe_peer_relay(&network, session.key);
         let mut network_closed = false;
         let mut building = None;
         let mut push_at: Option<Instant> = None;
@@ -398,6 +412,15 @@ impl<H: Handler> ControlServer<H> {
                         None => {
                             access_updates = None;
                         }
+                    }
+                }
+                event = recv_peer_relay(&mut peer_relay_rx),
+                    if session.watching && !session.first_map && session.peer_relay_capable && !network_closed =>
+                {
+                    if let Some(event) = event {
+                        session.push_event(event).await?;
+                    } else {
+                        peer_relay_rx = None;
                     }
                 }
             }
@@ -806,6 +829,90 @@ impl<H: Handler> ControlServer<H> {
                 session.map_requested = true;
                 Ok(())
             }
+            Method::SetPeerRelay => {
+                let params = match request.decode_params::<SetPeerRelayParams>() {
+                    Ok(params) => params,
+                    Err(error) => {
+                        session.respond_error(id, error).await?;
+                        return Ok(());
+                    }
+                };
+                if let Err(error) = params.validate() {
+                    session.respond_error(id, error).await?;
+                    return Ok(());
+                }
+                if !session.set_peer_relay_limit.try_acquire(Instant::now()) {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                match self
+                    .handler
+                    .set_peer_relay(session.key, params, session.peer)
+                    .await
+                {
+                    Ok(()) => {
+                        session.peer_relay_capable = true;
+                        session.respond(Response::ok(id)).await?;
+                    }
+                    Err(error) => {
+                        session.respond_error(id, error).await?;
+                    }
+                }
+                Ok(())
+            }
+            Method::ReportPaths => {
+                let params = match request.decode_params::<ReportPathsParams>() {
+                    Ok(params) => params,
+                    Err(error) => {
+                        session.respond_error(id, error).await?;
+                        return Ok(());
+                    }
+                };
+                if let Err(error) = params.validate() {
+                    session.respond_error(id, error).await?;
+                    return Ok(());
+                }
+                if !session.report_paths_limit.try_acquire(Instant::now()) {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                match self.handler.report_paths(session.key, params).await {
+                    Ok(()) => session.respond(Response::ok(id)).await?,
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
+            Method::PeerRelayWake => {
+                let params = match request.decode_params::<PeerRelayWakeParams>() {
+                    Ok(params) => params,
+                    Err(error) => {
+                        session.respond_error(id, error).await?;
+                        return Ok(());
+                    }
+                };
+                if let Err(error) = params.validate() {
+                    session.respond_error(id, error).await?;
+                    return Ok(());
+                }
+                if !session
+                    .wake_limit
+                    .try_acquire(params.relay, params.peer, Instant::now())
+                {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                        .await?;
+                    return Ok(());
+                }
+                match self.handler.peer_relay_wake(session.key, params).await {
+                    Ok(()) => session.respond(Response::ok(id)).await?,
+                    Err(error) => session.respond_error(id, error).await?,
+                }
+                Ok(())
+            }
             Method::Pause => {
                 if request.decode_params::<EmptyParams>().is_err() {
                     session
@@ -1116,6 +1223,15 @@ fn release_per_minute<K: std::hash::Hash + Eq>(
 ) {
     if let Some(entry) = map.get_mut(key) {
         entry.0 = entry.0.saturating_sub(1);
+    }
+}
+
+async fn recv_peer_relay(
+    rx: &mut Option<tokio::sync::mpsc::Receiver<PushEvent>>,
+) -> Option<PushEvent> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => wait_forever().await,
     }
 }
 

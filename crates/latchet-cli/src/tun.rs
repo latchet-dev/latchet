@@ -2210,6 +2210,17 @@ pub fn block_route_failure(error: io::Error) -> BridgeStartError {
     if error.kind() == io::ErrorKind::AddrInUse {
         return BridgeStartError::BlockTaken(error.to_string());
     }
+    if error.kind() == io::ErrorKind::NotFound && crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
+        return BridgeStartError::Failed(
+            ErrorObject::new(
+                ErrorCode::IoError,
+                "TUN mode needs the ip command, which is not installed on this machine.",
+            )
+            .with_hint(
+                "Install iproute2 (apt install iproute2, or apk add iproute2), then run latchet up --tun again.",
+            ),
+        );
+    }
     BridgeStartError::Failed(io_failure(format!(
         "The local address route could not be added: {error}."
     )))

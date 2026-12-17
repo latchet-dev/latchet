@@ -1,6 +1,797 @@
 # Latchet: Operations, policy and security (part 2 of 3)
 
 
+<!-- source: https://docs.latchet.dev/operator/install.md -->
+
+# Install a Latchet node
+
+Connect a Linux, macOS, or Windows machine to your network. For CI, containers
+and machines nobody sits at, use a
+[join key](operator/install.md#unattended-installs-with-a-join-key) instead of the browser.
+
+## Linux and macOS
+
+```sh
+curl -fsSL https://get.latchet.dev | sh
+```
+
+The installer prints a link and a code, and opens the link if there is a
+browser. Confirm in the browser that this machine may join. The installer then
+finishes by itself. A self-hosted server has no sign-in page; use a join key.
+
+The same command works for both computers and servers. Without `--kind`, the
+installer detects the machine automatically: a Linux desktop session
+(`DISPLAY`, `WAYLAND_DISPLAY`, or a `loginctl` `x11`/`wayland` session) that is
+not over SSH, a local macOS terminal, or desktop Windows is treated as a
+computer and defaults to TUN; headless or SSH Linux, macOS over SSH, and
+Windows Server are treated as a server and default to basic access. Pass
+`--kind computer` or `--kind server` (or `-Kind` on Windows) to override.
+
+The installer puts `latchet` in `/usr/local/bin`, keeps state in
+`/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
+on macOS). Check it with `sudo`:
+
+```sh
+sudo latchet status
+```
+
+Because the installer manages the background service, you do not run
+`latchet up` afterwards. When `--state-dir` is omitted, `latchet up` refuses to
+start a second daemon alongside an existing system or `--user` install, while
+client commands such as `latchet status` and `latchet login` automatically
+target that installed service's state directory (`/var/lib/latchet` or
+`~/.latchet`). Pass `--state-dir <dir>` explicitly if you want a separate
+foreground daemon.
+
+It supports x64 and ARM64. On Linux it also supports RISC-V 64-bit, which needs
+glibc 2.34 or newer (Ubuntu 22.04, Debian 12 or newer). Without systemd, the
+daemon runs in the background.
+
+### Options
+
+| Option | What it does |
+| --- | --- |
+| `--user` | Install without root, in `~/.local/bin`, with state in `~/.latchet`. |
+| `--tun` | Turn on TUN (see [Userspace or TUN](operator/install.md#userspace-or-tun)). Needs root, so it cannot be combined with `--user`. |
+| `--no-tun` | Skip the automatic TUN default on computers and use standard access instead. |
+| `--local-proxy` | Turn on the local HTTP proxy (see [Userspace or TUN](operator/install.md#userspace-or-tun)). Works with every other option. |
+| `--name <node-name>` | Set the node name. |
+| `--router` | Let this node forward traffic for the routes your policy allows. |
+| `--gateway` | Let this node serve public ingress on ports below 1024. |
+| `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
+| `--kind <computer|server>` | Override automatic computer/server detection (`computer` defaults to TUN; `server` defaults to basic access). |
+| `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
+
+With `--user`, the node starts when you log in: a systemd user service on
+Linux, a LaunchAgent on macOS. If Linux has no user systemd, the node runs in
+the background and does not start again after a reboot. A user service stops
+when your last session ends, because the installer does not turn on lingering.
+The installer puts `latchet` in `~/.local/bin` and does not edit your shell
+profile; if `~/.local/bin` is not already on `PATH`, run the command the
+installer prints (for example
+`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`) and open a new
+terminal, or call `~/.local/bin/latchet` directly.
+
+With `--local-proxy`, a node installed with `--user` also points the system's
+automatic proxy setting (PAC) at the proxy, so browsers open private DNS names
+directly. It does this per user on Linux GNOME and KDE, and for the whole
+machine on macOS. An existing proxy is left unchanged. System installs, root
+runs and `--ephemeral` nodes leave system proxy settings alone and print the
+PAC URL instead. For `curl` and `git`, run
+`eval "$(latchet local-proxy --env)"`. On a node installed without the option,
+run `latchet set local-proxy on`.
+
+## Unattended installs with a join key
+
+A join key lets a machine join without anyone at a browser. Pass it as the
+argument:
+
+```sh
+curl -fsSL https://get.latchet.dev | sh -s -- '<join-key>'
+```
+
+To keep the key out of shell arguments and history, set `LATCHET_JOIN` and
+leave out the argument:
+
+```sh
+export LATCHET_JOIN='<join-key>'   # in practice, read from your secret store
+curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
+```
+
+## Running the installer again
+
+Run the same command again to upgrade. The node keeps its identity and its
+settings.
+
+`--tun`, `--local-proxy`, `--gateway` and `--router` turn on a node setting,
+the same as `latchet set tun on` and the others. Passing one to a re-run turns
+that one on and leaves the rest alone. Turn one off with `latchet set`, for
+example `latchet set local-proxy off`; see
+[Settings](reference/cli.md#settings).
+
+TUN and the gateway also need a permission of the service: network
+administration for the device, and the right to listen on ports below 1024.
+The installer grants it while the setting is on, and takes it away on the next
+run after you turn the setting off. If `latchet set tun on` fails because the
+service lacks the permission, the node keeps running as it was. Run the
+installer again with `--tun` instead.
+
+On Windows, `-Tun`, `-Router` and `-LocalProxy` turn on the same settings.
+
+## Ports and forwards after a restart
+
+A port published with `latchet expose add` and a forward started with
+`latchet forward add` are saved in the node's state directory. When the service
+restarts, after a reboot or an upgrade, they come back without running the
+command again. `latchet expose del` and `latchet forward del` stop them and
+delete the saved entry. A node installed with `--ephemeral` saves nothing. Ports
+declared with `LATCHET_EXPOSE`, `LATCHET_FORWARD` or a config file are applied
+from the declaration at every start instead; see
+[Saved ports and forwards](reference/cli.md#saved-ports-and-forwards).
+
+## Userspace or TUN
+
+A node gives the programs on its machine access to the network in one of three ways:
+
+- **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. Browsers open private DNS names directly, and other traffic goes out as before. `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](operator/local-proxy.md).
+- **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
+- **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](operator/node-networking.md#tun-dns-integration).
+
+Programs that use the SDK need none of these.
+
+## Windows
+
+Run this in PowerShell 5.1 or later. Windows shows one administrator prompt;
+choose Yes, and the installer continues in a new window that stays open until
+you press Enter. As on Linux, the installer prints a link and a code and waits
+until you confirm in the browser:
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
+```
+
+For an unattended install, pass a join key. In CI, set `LATCHET_JOIN` and
+leave out `-Key`:
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key '<join-key>'
+```
+
+To hand a join key to the administrator window, the installer writes it to a
+file named `key` in a new folder `%TEMP%\latchet-<random>`. Only you and
+administrators can read it. The window deletes the file as soon as it has read
+it, and the installer removes the folder when it ends. If the installer is
+killed in between, the folder can stay behind with the key in it. Delete it,
+and revoke the key if others share the account.
+
+The installer places files under `%ProgramFiles%\Latchet` and registers a
+`Latchet` scheduled task running as SYSTEM at boot. Run `latchet status`,
+`latchet expose`, `latchet ping`, or `latchet logout` from an elevated
+PowerShell.
+
+### Windows options
+
+| Option | What it does |
+| --- | --- |
+| `-User` | Install under `%LOCALAPPDATA%\Latchet` without Administrator rights. |
+| `-Ephemeral` | Run a temporary node that lives in memory only. |
+| `-Name <node-name>` | Set the node name. |
+| `-Router` | Let this node forward traffic for the routes your policy allows. |
+| `-Kind <computer|server>` | Override automatic computer/server detection (desktop Windows defaults to `computer` with TUN; Windows Server defaults to `server` with basic access). |
+| `-Network <network>` | Preselect the network on the confirmation page. |
+| `-LocalProxy` | Turn on the local HTTP proxy. |
+| `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
+| `-NoTun` | Skip the automatic TUN default on desktop Windows and use standard access instead. |
+
+With `-LocalProxy` and `-User` (without `-Ephemeral`), Latchet sets the current
+user's automatic proxy URL (PAC) when no other system proxy is active. Browsers
+then open private DNS names directly, without Administrator rights. System
+installs (running as SYSTEM) and `-Ephemeral` nodes leave proxy settings alone
+and print the PAC URL instead. To point a PowerShell session at the proxy for
+`curl` or `git`, run `latchet local-proxy --env | Invoke-Expression`.
+
+If you choose No at the administrator prompt, nothing is installed. To use
+Latchet without a network adapter, run the installer with `-User -LocalProxy`.
+
+With `-Tun`, the installer also downloads Wintun, the network adapter driver of
+the WireGuard project, from `www.wintun.net`. It checks the SHA-256 checksum
+and the WireGuard LLC signature, and puts `wintun.dll` next to `latchet.exe`.
+See [Windows](operator/node-networking.md#windows).
+
+## Docker
+
+### Choose a Docker setup
+
+Pick the setup that matches what needs to reach what:
+
+- **Publish a container's service to other nodes:** run Latchet beside the app on the same Docker network (or as a sidecar with `network_mode: service:latchet`) and declare `LATCHET_EXPOSE`. No TUN device or extra capabilities are needed (`cap_drop: [ALL]`).
+- **Let one container reach other nodes:** attach the app to a Latchet sidecar (`network_mode: service:latchet`) and declare `LATCHET_FORWARD` for fixed ports on `127.0.0.1`, or run the sidecar with `--tun` and `--dns=resolv-conf` (`--user 0`, `/dev/net/tun`, `NET_ADMIN`, `LATCHET_STATE_DIR=/var/lib/latchet-tun`; see [Container-only access](operator/install.md#container-only-access-network_mode-servicelatchet)) to reach peers over the shared TUN interface and DNS.
+- **Let the whole host reach the private network from Docker:** run Latchet with `network_mode: host` and `--tun` (`--user 0`, `/dev/net/tun`, `NET_ADMIN`, `LATCHET_STATE_DIR=/var/lib/latchet-tun`, plus `-v /etc/hosts:/etc/hosts` or `-v /etc/resolv.conf:/etc/resolv.conf` with `--dns=resolv-conf`; see [Host-wide access](operator/install.md#host-wide-access-network_mode-host)).
+- **Both:** combine `LATCHET_EXPOSE` with `LATCHET_FORWARD` or `--tun` in the same Latchet container.
+
+Set `LATCHET_JOIN` on first start using the official image
+`ghcr.io/latchet-dev/latchet:latest` (or pin a release tag such as `0.2.0`). The
+image is built for amd64, arm64 and riscv64. It runs as the non-root user
+`latchet` (uid `10001`) with `LATCHET_STATE_DIR=/var/lib/latchet` already set
+and owned by `10001:10001`. Mount a named volume at `/var/lib/latchet` (and
+omit `--state-dir`) to preserve node identity across container replacements; if
+you bind-mount a host directory or pass a custom `--state-dir`, `chown 10001:10001`
+that directory first.
+
+Declare exposed services, local forwards, and router consent through environment
+variables (`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`) or a mounted
+config file (`LATCHET_CONFIG`):
+
+~~~sh
+docker run -d --name latchet --restart unless-stopped \
+    --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    -e LATCHET_JOIN \
+    -e LATCHET_NAME=web \
+    -e LATCHET_EXPOSE='8080 --target app:80' \
+    -v latchet-state:/var/lib/latchet \
+    ghcr.io/latchet-dev/latchet:latest
+~~~
+
+With Docker Compose, run Latchet as a sidecar sharing its network namespace
+(`network_mode: service:latchet`):
+
+~~~yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:latest
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+      LATCHET_NAME: web-sidecar
+      LATCHET_EXPOSE: "8080 --target 127.0.0.1:80"
+    volumes:
+      - latchet-state:/var/lib/latchet
+    restart: unless-stopped
+
+  app:
+    image: nginx:1.30.7-alpine
+    network_mode: service:latchet
+    depends_on:
+      latchet:
+        condition: service_healthy
+    restart: unless-stopped
+~~~
+
+### TUN mode in Docker
+
+TUN mode in Docker requires a Linux host with `/dev/net/tun`. The official image
+defaults to the non-root `latchet` user (uid 10001), where `--cap-add NET_ADMIN`
+does not grant effective capabilities. To run TUN mode with least privilege,
+pass `--user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true`
+and use `LATCHET_STATE_DIR=/var/lib/latchet-tun` (a root-owned directory in the
+image, so uid 0 needs only `CAP_NET_ADMIN` — no `CAP_DAC_OVERRIDE` or `CAP_NET_RAW`).
+Default non-TUN containers (`compose-node.yml`, `compose-sidecar.yml`) stay
+unprivileged with `cap_drop: [ALL]`.
+
+#### Host-wide access (`network_mode: host`)
+
+Runs the TUN device in the Linux host's network namespace so every program on
+the host reaches peers by name, like installing the CLI directly on the host.
+**Warning:** this modifies the host's routing table (adds `latchet0` and routes
+for the local address block and approved route targets) and edits the host's
+`/etc/hosts` (plus `/etc/resolv.conf` if you mount it with `--dns=resolv-conf`).
+
+Mounting `/etc/hosts:/etc/hosts` works on every Linux host (including hosts
+running `systemd-resolved`) for node names and exact custom names. On hosts
+whose `/etc/resolv.conf` is a regular file (not a `systemd-resolved` symlink),
+also mount `/etc/resolv.conf:/etc/resolv.conf` and add `--dns=resolv-conf` for
+full DNS (search domains, wildcards, and routed host names):
+
+~~~sh
+docker run -d --name latchet-tun --restart unless-stopped \
+    --network host \
+    --user 0 --cap-drop ALL --cap-add NET_ADMIN \
+    --security-opt no-new-privileges:true \
+    --device /dev/net/tun \
+    -e LATCHET_JOIN \
+    -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
+    -v latchet-tun-state:/var/lib/latchet-tun \
+    -v /etc/hosts:/etc/hosts \
+    ghcr.io/latchet-dev/latchet:latest \
+    up --tun
+# Add `-v /etc/resolv.conf:/etc/resolv.conf` and `--dns=resolv-conf` on hosts
+# with a plain /etc/resolv.conf (skip when /etc/resolv.conf is a symlink to
+# systemd-resolved).
+~~~
+
+With Docker Compose:
+
+~~~yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:latest
+    network_mode: host
+    user: "0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    devices: ["/dev/net/tun"]
+    command: ["up", "--tun"]
+    environment:
+      LATCHET_STATE_DIR: /var/lib/latchet-tun
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+    volumes:
+      - latchet-tun-state:/var/lib/latchet-tun
+      - /etc/hosts:/etc/hosts
+      # Optional on hosts with a plain /etc/resolv.conf (not systemd-resolved):
+      # - /etc/resolv.conf:/etc/resolv.conf
+      # and change command to: ["up", "--tun", "--dns=resolv-conf"]
+    restart: unless-stopped
+
+volumes:
+  latchet-tun-state:
+~~~
+
+#### Container-only access (`network_mode: service:latchet`)
+
+Keeps the TUN device, routes, and DNS strictly inside the `latchet` container's
+own network namespace without changing the host's routing table or DNS. Other
+containers attach to `latchet`'s network namespace and share `latchet0`,
+`/etc/hosts`, and `/etc/resolv.conf`:
+
+~~~sh
+docker run -d --name latchet-tun --restart unless-stopped \
+    --user 0 --cap-drop ALL --cap-add NET_ADMIN \
+    --security-opt no-new-privileges:true \
+    --device /dev/net/tun \
+    -e LATCHET_JOIN \
+    -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
+    -v latchet-tun-state:/var/lib/latchet-tun \
+    ghcr.io/latchet-dev/latchet:latest \
+    up --tun --dns=resolv-conf
+
+# Any app container sharing latchet-tun's network namespace reaches peers by name:
+docker run --rm --network container:latchet-tun \
+    curlimages/curl:latest http://db.latchet.internal:8080/
+~~~
+
+With Docker Compose:
+
+~~~yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:latest
+    user: "0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    devices: ["/dev/net/tun"]
+    command: ["up", "--tun", "--dns=resolv-conf"]
+    environment:
+      LATCHET_STATE_DIR: /var/lib/latchet-tun
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+    volumes:
+      - latchet-tun-state:/var/lib/latchet-tun
+    restart: unless-stopped
+
+  app:
+    image: your-app:latest
+    network_mode: service:latchet
+    depends_on:
+      latchet:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  latchet-tun-state:
+~~~
+
+Because Docker recreates a container's network namespace when that container
+restarts, restart attached `service:latchet` containers after restarting
+`latchet` (for example `docker compose restart latchet && docker compose restart app`).
+
+## Kubernetes
+
+See [Run a Latchet node in Kubernetes](operator/kubernetes.md).
+
+## Verify the download
+
+The installer checks the SHA-256 checksum before it unpacks anything. It also
+checks the signature in `SHA256SUMS.sig` when `ssh-keygen` (OpenSSH 8.2 or
+newer) is in `System32\OpenSSH` on Windows or on `PATH`. Without it, the
+installer says so and checks the checksum only. The same happens when the
+installed `ssh-keygen` cannot read the embedded release keys, as with the
+OpenSSH 8.1 that Windows 10 ships until a recent update. Which check runs
+depends only on your tools, never on the downloaded signature. If the
+signature is checked and does not verify, the install stops. For manual
+checks, see [Verify a release](verify.md).
+
+## Uninstall
+
+Run `latchet uninstall`:
+
+```sh
+# System install on Linux or macOS (omit sudo if already root)
+sudo latchet uninstall
+
+# Per-user install (--user)
+latchet uninstall
+```
+
+On Windows, run `latchet uninstall` in an elevated PowerShell for a system
+install, or in a normal PowerShell for a `-User` install.
+
+`latchet uninstall` automatically detects whether Latchet was installed
+system-wide or for the current user (pass `--user` or `--system` to choose
+explicitly). It stops and removes the background service (systemd unit,
+launchd daemon or LaunchAgent, or Windows scheduled task), disconnects the node,
+restores any system proxy setting Latchet changed, cleans up TUN DNS and routing
+leftovers, and removes the `latchet` binary. When system uninstall needs root or
+administrator privileges, the command says so instead of escalating privileges
+itself.
+
+Your state directory (node identity and settings) is kept by default, and the
+command prints where it stays. Pass `--purge` to log out of the network and
+delete the state directory and installer configuration (such as `/etc/latchet`)
+as well:
+
+```sh
+sudo latchet uninstall --purge
+```
+
+In scripts or CI, pass `--yes` (and `--json` for structured output) to skip the
+confirmation prompt:
+
+```sh
+latchet uninstall --purge --yes --json
+```
+
+### What is deleted and what is kept
+
+* **Deleted by default:** the `latchet` binary and its background service
+  (systemd unit and drop-ins, launchd plist, or Windows scheduled task and
+  launcher). Modified system proxy settings are restored, and TUN DNS/routing
+  leftovers are cleaned up. Symlinks and files not installed by Latchet are left
+  untouched.
+* **Kept by default (deleted only with `--purge`):** the state directory
+  (`/var/lib/latchet`, `~/.latchet`, `%ProgramFiles%\Latchet\state`, or
+  `%LOCALAPPDATA%\Latchet\state`) and `/etc/latchet`.
+* **Always kept:** application code and data, other services, any non-Latchet
+  files, and the node's entry on the server (remove it on the **Nodes** tab of
+  the panel at <https://app.latchet.dev>, or on a self-hosted server with
+  `latchet-server admin node remove <node-name>`).
+
+### Manual uninstall (fallback)
+
+If the `latchet` binary is missing or damaged and cannot run `latchet uninstall`,
+remove the installed files by hand:
+
+* **Linux (system):** `sudo systemctl disable --now latchet.service 2>/dev/null || true`, then remove `/etc/systemd/system/latchet.service`, `/etc/systemd/system/latchet.service.d`, `/usr/local/bin/latchet`, and (if purging) `/var/lib/latchet` and `/etc/latchet`, followed by `sudo systemctl daemon-reload`.
+* **Linux (`--user`):** `systemctl --user disable --now latchet.service 2>/dev/null || true`, then remove `~/.config/systemd/user/latchet.service`, `~/.local/bin/latchet`, and (if purging) `~/.latchet`.
+* **macOS (system):** `sudo launchctl bootout system/com.latchet.daemon 2>/dev/null || true`, then remove `/Library/LaunchDaemons/com.latchet.daemon.plist`, `/usr/local/bin/latchet`, and (if purging) `/var/lib/latchet`, `/etc/latchet`, and `/var/log/latchet.log`.
+* **macOS (`--user`):** `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`, then remove `~/Library/LaunchAgents/com.latchet.agent.plist`, `~/.local/bin/latchet`, and (if purging) `~/.latchet`.
+* **Windows (system, elevated PowerShell):** `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`, stop any running `latchet` process, remove any NRPT rules matching `latchet*: managed rule*` and the `# latchet*: managed host names` block from `%SystemRoot%\System32\drivers\etc\hosts`, and remove `%ProgramFiles%\Latchet` (keep its `state` subfolder if you want to preserve node identity).
+* **Windows (`-User`):** stop any running `%LOCALAPPDATA%\Latchet\latchet.exe` process, restore your browser proxy settings if they still point to `http://127.0.0.1:7378/latchet/proxy.pac`, and remove `%LOCALAPPDATA%\Latchet` (keep its `state` subfolder if you want to preserve node identity).
+
+
+<!-- source: https://docs.latchet.dev/operator/kubernetes.md -->
+
+# Run a Latchet node in Kubernetes
+
+Run a Latchet node in your cluster without root privileges, a virtual network
+device, or `NET_ADMIN`. Configure it through Helm values or a `ConfigMap`.
+
+To publish multiple Kubernetes `Service` resources automatically (annotation
+expose, `LoadBalancer` with `loadBalancerClass: latchet.dev/lb`, or cluster
+egress to private Latchet nodes), see the
+[Kubernetes operator](operator/kubernetes-operator.md).
+
+Create a join key on the **Join keys** tab of your network at
+<https://app.latchet.dev> and export it as `LATCHET_JOIN` before running the
+commands below. On a self-hosted server, create it with `latchet-server`
+instead.
+
+## Choose a setup
+
+Pick the setup that matches what needs to reach what:
+
+- **Publish a cluster service to other nodes:** deploy the chart or manifest below and list each service under `config.expose` in `values.yaml` (or `expose <port> --target <svc>.<ns>.svc.cluster.local:<port>` in the `latchet-config` `ConfigMap`).
+- **Let pods reach other private nodes:** run Latchet as a sidecar container in the same pod with `forward <port> <node>:<port>` (`LATCHET_FORWARD`) on `127.0.0.1`, or embed the SDK in the application image.
+- **Route a cluster or VPC subnet:** set `config.router: true` in `values.yaml` (or `router on` in `latchet-config`) so the node forwards traffic for policy-allowed routes.
+- **Both:** declare `expose` together with `forward` (in a sidecar) or `router` in the same configuration.
+
+## Install with Helm (recommended)
+
+```sh
+helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace
+printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join \
+  --from-file=LATCHET_JOIN=/dev/stdin
+```
+
+Add `--version <version>` to pin a chart release. Reading `LATCHET_JOIN` from
+standard input keeps the key out of shell history and process arguments.
+
+To declare exposed services or the router role, put them in `values.yaml` and
+apply it with `-f`:
+
+```yaml
+config:
+  router: true
+  expose:
+    - "8080 --target web.shop.svc.cluster.local:80"
+```
+
+```sh
+helm upgrade --install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace -f values.yaml
+```
+
+## Install with the standalone manifest
+
+```sh
+kubectl apply -f https://get.latchet.dev/k8s.yaml
+printf '%s' "$LATCHET_JOIN" | kubectl -n latchet create secret generic latchet-join \
+  --from-file=LATCHET_JOIN=/dev/stdin
+```
+
+The pod starts at once. Until the `latchet-join` Secret exists, it logs what is
+missing (`kubectl -n latchet logs latchet-0`) and waits. A minute or two after
+you create the Secret, the node joins.
+
+The node keeps its identity in the `100 Mi` volume. If the pod is deleted or
+moved, it comes back as the same node, and the `latchet-join` Secret can be
+deleted after first registration.
+
+For an air-gapped cluster or a private registry mirror, override
+`image.repository` / `image.tag` in Helm values (or the `image:` field in
+`k8s.yaml`).
+
+## Expose services and router role
+
+Edit the `latchet-config` `ConfigMap` (or run `helm upgrade`) to declare exposed
+cluster services, local forwards, or router consent:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: latchet-config
+  namespace: latchet
+data:
+  node.conf: |
+    expose 8080 --target web.shop.svc.cluster.local:80
+    expose 5353 --udp --target 10.43.0.10:53
+    router on
+```
+
+`--target` accepts a Kubernetes Service DNS name and port. The node resolves the
+name on every new TCP connection so Service IP changes keep working.
+
+Editing the `ConfigMap` takes effect automatically without restarting the pod;
+syntax errors are logged and ignored while active ports stay up.
+
+Other nodes reach an exposed port at `<node-name>.<suffix>:8080` once the
+network policy allows them.
+
+## Optional: store state in a Kubernetes Secret (Deployment mode)
+
+If your cluster has no `StorageClass` or you prefer a `Deployment` without a
+PVC, set `state.mode=secret`:
+
+```sh
+helm install latchet oci://ghcr.io/latchet-dev/charts/latchet \
+  --namespace latchet --create-namespace \
+  --set state.mode=secret
+```
+
+In Secret mode:
+
+* The workload is a `Deployment` (`strategy: Recreate`) with an in-memory
+  `emptyDir` for `/var/lib/latchet`.
+* The chart creates a `Secret` (`latchet-state`) and a `Role` scoped via
+  `resourceNames: [latchet-state]` with verbs `[get, patch]`.
+* On pod restart or rescheduling, the new pod pulls its identity (`node.key`,
+  `state.json`, `node-config.json`) from that Secret and rejoins as the same
+  node.
+
+## Readiness and liveness
+
+* **Liveness** (`latchet --state-dir /var/lib/latchet/node status --live`):
+  exits `0` while the daemon responds and is not failed or stopped (including
+  while waiting for the initial `latchet-join` Secret).
+* **Readiness** (`latchet --state-dir /var/lib/latchet/node status --ready`):
+  exits `0` only after the node has joined the network and has received its view of it.
+
+Check status with `kubectl`:
+
+```sh
+kubectl -n latchet get pods
+kubectl -n latchet logs -l app.kubernetes.io/name=latchet
+```
+
+
+<!-- source: https://docs.latchet.dev/operator/kubernetes-operator.md -->
+
+# Kubernetes operator
+
+`latchet-k8s-operator` turns standard Kubernetes `Service` objects into
+isolated Latchet proxy nodes. Each managed Service runs its own non-root proxy
+`Deployment` with its own in-memory Ed25519 identity, its own node name, and
+its own Latchet IP.
+
+Access rules still control every connection: the operator cannot edit network
+policy or approve access. On a tightened or empty-policy network, an
+administrator allows traffic to or from each service node with `node:<name>`
+rules on the control plane.
+
+## How credentials work
+
+* **Self-hosted server:** create one reusable ephemeral join key on the control
+  server and store it in a Kubernetes `Secret` inside the operator namespace:
+
+  ```sh
+  latchet-server admin key create --reusable --ephemeral --tags k8s-svc
+  ```
+
+  Every proxy pod mounts that `Secret` read-only and joins with the fixed tags
+  of that key. Distinguish services in policy by `node:<name>`. Join-key
+  creation stays on the server's local admin socket.
+
+* **Hosted cloud (scoped operator token):** the operator defines the
+  `CredentialProvider` HTTP JSON interface (`POST /v1/operator/join-keys` and
+  `DELETE /v1/operator/join-keys/{key_id}`) for a scoped API token restricted
+  to one network and an allowed tag set, with no policy-edit permission.
+  Services can request a subset of those tags with `latchet.dev/tags`. The
+  hosted control-plane endpoint is shipped separately.
+
+## Install with Helm
+
+Create the namespace and join-key `Secret` from standard input, then install
+the chart:
+
+```sh
+kubectl create namespace latchet-system
+printf '%s' "$LATCHET_JOIN" | kubectl -n latchet-system create secret generic latchet-operator-join \
+  --from-file=LATCHET_JOIN=/dev/stdin
+helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
+  --namespace latchet-system \
+  --set clusterName=prod
+```
+
+Pin a release with `--version <version>`. Set `--set watchNamespace=<ns>` to
+limit RBAC to a single namespace instead of a cluster-wide `Service` watch.
+
+## 1. Publish a Service with an annotation
+
+Add `latchet.dev/expose: "true"` to any `ClusterIP` or `NodePort` Service. By
+default the node name is `<service>-<namespace>`; override it with
+`latchet.dev/node-name`.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-web
+  namespace: default
+  annotations:
+    latchet.dev/expose: "true"
+spec:
+  type: ClusterIP
+  selector:
+    app: hello-web
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+```
+
+Ready-to-apply manifest: `packaging/kubernetes/operator-examples/01-expose-service.yaml`.
+
+Deleting the Service or removing the annotation stops the proxy pod. Because
+the proxy runs with `--ephemeral` and a reusable ephemeral join key, it sends
+`logout` on termination and the control plane removes the node immediately. The
+operator keeps `latchet.dev/finalizer` on the Service until the proxy pod exits
+so no stale node remains in the network.
+
+## 2. Publish a Service as a LoadBalancer
+
+Set `type: LoadBalancer` and `loadBalancerClass: latchet.dev/lb`. Services with
+any other `loadBalancerClass` (or none) are ignored.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-lb
+  namespace: default
+  annotations:
+    latchet.dev/node-name: "hello-lb"
+spec:
+  type: LoadBalancer
+  loadBalancerClass: latchet.dev/lb
+  selector:
+    app: hello-lb
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+```
+
+Ready-to-apply manifest: `packaging/kubernetes/operator-examples/02-loadbalancer-service.yaml`.
+
+Once the proxy registers and receives its network map, it mirrors its public
+identity (never its private key) into a per-proxy status `ConfigMap`. The
+operator writes the assigned private DNS name and Latchet IP back to
+`status.loadBalancer.ingress`:
+
+```sh
+kubectl -n default get svc hello-lb -o jsonpath='{.status.loadBalancer.ingress}'
+```
+
+## 3. Reach a private Latchet node from pods in the cluster
+
+Create a selector-less `Service` with `latchet.dev/target` set to
+`<node>:<port>` (or `<node>` for 1:1 multi-port forwarding). Omit
+`spec.selector` so the operator manages the Service's `Endpoints`.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: private-db
+  namespace: default
+  annotations:
+    latchet.dev/target: "db:5432"
+    latchet.dev/allow-from: "app=backend"
+spec:
+  type: ClusterIP
+  ports:
+    - name: postgres
+      port: 5432
+      protocol: TCP
+```
+
+Ready-to-apply manifest: `packaging/kubernetes/operator-examples/03-egress-private-node.yaml`.
+
+For egress Services, the operator:
+
+1. Starts an isolated proxy Deployment that binds its forward listener to its
+   own pod IP (`LATCHET_FORWARD_BIND` from `status.podIP`, never `0.0.0.0`).
+   Low Service ports below `1024` are mapped to unprivileged container ports so
+   the pod stays non-root with all Linux capabilities dropped.
+2. Creates a `NetworkPolicy` allowing ingress to the proxy pod only from pods
+   in the Service's namespace (and matching `latchet.dev/allow-from` labels
+   when set) on the declared proxy ports.
+3. Keeps the Service's `Endpoints` pointed at the ready egress proxy pod IP.
+
+Allowed pods reach the remote private node through ordinary Kubernetes DNS
+(`private-db.default.svc.cluster.local:5432`) once network policy allows
+`node:private-db-default` to reach `db:5432`.
+
+## Annotations reference
+
+| Annotation | Applies to | Meaning |
+|---|---|---|
+| `latchet.dev/expose` | ClusterIP, NodePort | Set `"true"` to publish the Service into the Latchet network |
+| `latchet.dev/target` | Selector-less Service | Forward cluster traffic to `<node>:<port>` (or `<node>`) in the Latchet network |
+| `latchet.dev/node-name` | All modes | Override the default `<service>-<namespace>` Latchet node name |
+| `latchet.dev/proxy-protocol` | Expose, LoadBalancer | Set `"true"` to prepend PROXY protocol v2 headers on TCP targets |
+| `latchet.dev/allow-from` | Egress (`target`) | Comma-separated `key=value` pod labels allowed by the egress `NetworkPolicy` |
+| `latchet.dev/tags` | Hosted cloud mode | Comma-separated tags requested within the operator token's allowed scope (ignored in static join-secret mode) |
+| `latchet.dev/replicas` | All modes | Must be `"1"`; higher values are refused until [Multi-replica services](spec/multi-replica-services.md) is implemented |
+
+## Security model
+
+* **Per-Service isolation:** each Service gets its own proxy Deployment, its
+  own ephemeral in-memory Ed25519 key (never written to disk or Secrets), its
+  own `ServiceAccount`, and a `Role` restricted by `resourceNames` to its own
+  non-secret status `ConfigMap`.
+* **Least-privilege operator RBAC:** in self-hosted mode the operator needs no
+  `Secret` permissions at all and never holds `pods/exec`.
+* **Default-deny ingress on expose proxies:** expose and LoadBalancer proxies
+  receive a deny-all ingress `NetworkPolicy` because they only dial outbound.
+
+
 <!-- source: https://docs.latchet.dev/operator/server.md -->
 
 # Operating the control server
@@ -14,10 +805,14 @@ The control server is `latchet-server`. The relay carries traffic when two nodes
 cannot reach each other directly. It is built into the server, or runs on its
 own as `latchet-relay`.
 
-Use the container images `ghcr.io/latchet-dev/latchet-server` and
-`ghcr.io/latchet-dev/latchet-relay` (tagged with the release). Or build them
-from the [`latchet-dev/latchet`](https://github.com/latchet-dev/latchet)
-repository (`crates/latchet-server` and `crates/latchet-relay`):
+Use the official container images `ghcr.io/latchet-dev/latchet-server` and
+`ghcr.io/latchet-dev/latchet-relay` (tagged with the release; amd64, arm64, and
+riscv64). The one-line installer at `https://get.latchet.dev` installs only the
+`latchet` client, not the server or relay. To run bare binaries on a Linux host
+without building from source, extract `/usr/local/bin/latchet-server` (or
+`latchet-relay`) from the matching container image, or build them from the
+[`latchet-dev/latchet`](https://github.com/latchet-dev/latchet) repository
+(`crates/latchet-server` and `crates/latchet-relay`):
 
 ```sh
 cargo build --release -p latchet-server -p latchet-relay
@@ -30,9 +825,19 @@ latchet-server --data /var/lib/latchet init --advertise net.example.com
 latchet-server --data /var/lib/latchet run
 ```
 
-`init` prints the server key and a first join key (`--json` prints them as
-JSON). `--advertise` is the name or address written into join keys; repeat it
-for a standby (see [Running a standby control plane](reference/cold-standby.md)).
+`init` prints the server key, the first join key ID (`k1`), and the first join
+key (`--json` prints them as `server_key`, `join_key_id`, and `join_key`).
+`--advertise` is the hostname, IP address, or `host:port` written into join
+keys (when the port is omitted, the `--listen` port is used); repeat it for a
+standby (see [Running a standby control plane](reference/cold-standby.md)).
+
+An unpublished port on a node is unreachable, and access rules decide which
+nodes can reach a published port. A network created by `latchet-server init`
+starts with one allow-all rule (`*` to `*` on all ports) so your first nodes
+can reach each other right away. Before putting production services on the
+network, replace that starting rule with least-privilege rules using
+`admin policy propose` and `admin policy apply` (see
+[Policy guide](reference/policy-guide.md#self-hosted)).
 
 Open TCP 7300 for nodes to reach the server, and UDP and TCP 7301 for the
 built-in relay. Run `latchet-server run` under systemd or another supervisor.
@@ -44,20 +849,43 @@ Make a join key for each node or group of nodes and install the nodes with it
 latchet-server --data /var/lib/latchet admin key create --tags web
 ```
 
+To change the domain suffix that node names live under (default
+`latchet.internal`), run `admin suffix set <suffix>` (for example
+`latchet-server --data /var/lib/latchet admin suffix set int.example.com`).
+Online nodes receive the new suffix automatically in their next network map
+update without restarting.
+
 The administration commands use a local socket in the data directory, so they
 run on the server host, as the user that owns the directory.
 
+To exclude an individual daemon from hosting peer relays, or to toggle peer
+relays for the entire network:
+
+```sh
+latchet-server --data /var/lib/latchet admin node peer-relay <node-name-or-id> off
+latchet-server --data /var/lib/latchet admin node peer-relay <node-name-or-id> on
+latchet-server --data /var/lib/latchet admin relay peer-relay off
+latchet-server --data /var/lib/latchet admin relay peer-relay on
+```
+
+Excluding a node or disabling peer relays takes effect on online daemons within
+seconds without restarting them. Administrator `on` never overrides a daemon's
+local `latchet set relay off` opt-out.
+
 With Docker Compose, `packaging/docker/compose.yml` runs the server and a
 standalone relay (on the host network). Create the network without the
-built-in relay, start both, then register the relay with the `relay-key` line it
-prints:
+built-in relay, start the server, start the relay with the server key printed
+by `init` and the reachable relay `HOST:PORT`, then register the relay with the
+`relay-key` line it prints:
 
 ```sh
 docker compose -f packaging/docker/compose.yml run --rm server \
     --data /data init --no-relay --advertise net.example.com
 docker compose -f packaging/docker/compose.yml up -d server
 LATCHET_SERVER_KEY='<server-key>' \
+    LATCHET_RELAY_ADVERTISE='net.example.com:7301' \
     docker compose -f packaging/docker/compose.yml up -d relay
+docker compose -f packaging/docker/compose.yml logs relay
 docker compose -f packaging/docker/compose.yml exec server latchet-server \
     --data /data admin relay add main '<relay-key>' \
     --udp net.example.com:7301 --tcp net.example.com:7301
@@ -200,7 +1028,9 @@ latchet-server --data /var/lib/latchet run
 For an existing embedded relay, set `--relay-advertise` to the public relay
 address in the server's service definition and restart the server.
 
-For a standalone relay, start it with the control server's public key:
+For a standalone relay, start it with the control server's public key (flags
+`--server-key` and `--advertise` can also be set via `LATCHET_SERVER_KEY` and
+`LATCHET_RELAY_ADVERTISE`):
 
 ```sh
 latchet-relay run --server-key '<server-public-key>' \
@@ -208,7 +1038,10 @@ latchet-relay run --server-key '<server-public-key>' \
 ```
 
 In Docker, run `latchet-relay` with `network_mode: host` (not bridge port
-mapping) and mount a persistent volume for `relay.key`.
+mapping) and mount a persistent named volume at `/data` for `relay.key`. The
+official image runs as user `latchet` (uid `10001`) with `/data` pre-owned by
+`10001:10001`; if you bind-mount a host directory instead of a named volume,
+`chown 10001:10001` that directory first.
 
 Register the key and addresses from the `relay-key`, `relay-udp`, and
 `relay-tcp` startup lines on the control server:
@@ -250,6 +1083,34 @@ not change.
 * An embedded relay follows the control server's key rotation automatically.
 * Pass `--pool <pool>` (1 to 32 characters from `a-z`, `0-9`, `-`) to restrict a
   standalone relay to tickets issued for that pool.
+
+## Peer relays (daemon-hosted)
+
+Online `latchet` daemons automatically help relay end-to-end encrypted traffic
+between peers in the same network when direct UDP fails or a peer-relay path
+has lower latency and loss than a platform relay. Peer relays reuse the daemon's
+existing UDP socket (no extra listening port), enforce tight resource caps
+(64 sessions, 10 MiB/s total, 5 MiB/s per session), and grant no application
+policy access. Embedded SDK nodes are client-only and never host peer relays.
+
+Opt out locally on any daemon (takes effect immediately and cannot be overridden
+by the control plane):
+
+```sh
+latchet set relay off
+latchet up --relay=off
+```
+
+Or exclude a node or disable peer relays for the network on a self-hosted
+control server:
+
+```sh
+latchet-server --data /var/lib/latchet admin node peer-relay <node> off
+latchet-server --data /var/lib/latchet admin relay peer-relay off
+```
+
+See [Peer relay specification](spec/peer-relay.md) for the full protocol,
+selection rules, and security model.
 
 ## Local statistics socket
 
@@ -928,6 +1789,11 @@ queries are in flight, each upstream gets 1.5 seconds, and only sources in priva
 address ranges are served. `latchet status --json`
 shows the address in use as `tun.dns_listen`.
 
+To run Latchet TUN itself inside Docker instead of installing the CLI on the
+host, see [TUN mode in Docker](operator/install.md#tun-mode-in-docker) for both host-wide
+access (`network_mode: host`) and container-only access
+(`network_mode: service:latchet`).
+
 ## Declarative node configuration
 
 `latchet up` accepts exposed ports, local forwards, and router consent
@@ -995,15 +1861,15 @@ Measured on v0.2.0 by adding each SDK to a minimal app (Android `arm64-v8a` memo
 
 | SDK / language | Platform / ABI or slice | Size increment (`with - without`) | Build settings | Packaged artifact | Idle memory increment (MiB) | 100-connection memory increment (MiB) |
 | --- | --- | --- | --- | --- | ---: | ---: |
-| Rust | `x86_64-unknown-linux-gnu` | 7.0 MiB (3.9 MiB with `Cargo.toml` settings) | Stripped `cargo build --release`; second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.9 MiB src tarball | 6.7 | 7.3 |
-| Rust | `aarch64-unknown-linux-gnu` | 6.2 MiB (3.4 MiB with `Cargo.toml` settings) | Stripped `cargo build --release`; second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.9 MiB src tarball | — | — |
+| Rust | `x86_64-unknown-linux-gnu` | 6.7 MiB (3.7 MiB with `Cargo.toml` settings) | Stripped `cargo build --release`; second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.9 MiB src tarball | 6.7 | 7.3 |
+| Rust | `aarch64-unknown-linux-gnu` | 6.0 MiB (3.2 MiB with `Cargo.toml` settings) | Stripped `cargo build --release`; second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.9 MiB src tarball | — | — |
 | Rust | `aarch64-apple-darwin` | 6.1 MiB (3.3 MiB with `Cargo.toml` settings) | Stripped `cargo build --release`; second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.9 MiB src tarball | — | — |
-| Rust | `x86_64-pc-windows-msvc` | 7.6 MiB (4.6 MiB with `Cargo.toml` settings) | `cargo build --release` (`+crt-static`); second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.9 MiB src tarball | — | — |
-| Rust | `aarch64-pc-windows-msvc` | 6.3 MiB (3.9 MiB with `Cargo.toml` settings) | `cargo build --release` (`+crt-static`); second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.9 MiB src tarball | — | — |
-| Python | `manylinux_2_34_x86_64` | 5.4 MiB (`_latchet.abi3.so`) | Prebuilt wheel (`opt-level = "s"`, fat LTO, stripped) | 2.5 MiB `.whl` | 11.5 | 11.5 |
-| Node.js | `linux-x64-gnu` | 5.3 MiB (`.node` addon) | Prebuilt tarball (`opt-level = "s"`, fat LTO, stripped) | 2.5 MiB `.tgz` | 17.0 | 22.7 |
+| Rust | `x86_64-pc-windows-msvc` | 7.2 MiB (4.3 MiB with `Cargo.toml` settings) | `cargo build --release` (`+crt-static`); second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.9 MiB src tarball | — | — |
+| Rust | `aarch64-pc-windows-msvc` | 5.9 MiB (3.7 MiB with `Cargo.toml` settings) | `cargo build --release` (`+crt-static`); second figure adds the `[profile.release]` block from [Rust SDK](reference/api-rust.md) | 0.9 MiB src tarball | — | — |
+| Python | `manylinux_2_34_x86_64` | 5.2 MiB (`_latchet.abi3.so`) | Prebuilt wheel (`opt-level = "s"`, fat LTO, stripped) | 2.4 MiB `.whl` | 11.5 | 11.5 |
+| Node.js | `linux-x64-gnu` | 5.1 MiB (`.node` addon) | Prebuilt tarball (`opt-level = "s"`, fat LTO, stripped) | 2.4 MiB `.tgz` | 17.0 | 22.7 |
 | Node.js | `darwin-arm64` | 4.6 MiB (`.node` addon) | Prebuilt tarball (`opt-level = "s"`, fat LTO, stripped) | 2.3 MiB `.tgz` | — | — |
-| Go | `linux-amd64` | 6.9 MiB (6.3 MiB stripped) | `go build` linking `liblatchet_ffi.a`; stripped uses `-ldflags="-s -w"` | 11.0 MiB `liblatchet_ffi.a` (1.0 MiB src tarball) | 6.3 | 8.7 |
+| Go | `linux-amd64` | 6.8 MiB (6.2 MiB stripped) | `go build` linking `liblatchet_ffi.a`; stripped uses `-ldflags="-s -w"` | 10.8 MiB `liblatchet_ffi.a` (1.0 MiB src tarball) | 6.3 | 8.7 |
 | Go | `darwin-arm64` | 8.1 MiB (5.6 MiB stripped) | `go build` linking `liblatchet_ffi.a`; stripped uses `-ldflags="-s -w"` | 11.7 MiB `liblatchet_ffi.a` (1.0 MiB src tarball) | — | — |
 | Kotlin (JVM) | `linux-x86_64` | — (`liblatchet_jni.so` in JAR) | Release JAR (`opt-level = "s"`, fat LTO, stripped `.so`) | — | 15.7 | 17.1 |
 | Kotlin (Android) | `arm64-v8a` ABI | 4.2 MiB APK (4.1 MiB `.so`, 34 KiB DEX) | Release APK (`isMinifyEnabled`, `isShrinkResources`, per-ABI split) | 4.4 MiB multi-ABI `.aar` | 5.3 PSS (v0.1.0) | 9.7 PSS (v0.1.0) |
@@ -1012,7 +1878,7 @@ Measured on v0.2.0 by adding each SDK to a minimal app (Android `arm64-v8a` memo
 | Swift (iOS) | `ios-arm64-simulator` slice | — | Simulator slice in `Latchet.xcframework` | 6.5 MiB `liblatchet_ffi.a` | 0.3 footprint | 1.7 footprint |
 | Swift (iOS) | `x86_64-ios-simulator` slice | — | Simulator slice in `Latchet.xcframework` | 6.8 MiB `liblatchet_ffi.a` | — | — |
 | Swift (macOS) | `macos-arm64` slice | 4.2 MiB stripped binary | `swift build -c release` (`-dead_strip`, stripped) linking `liblatchet_ffi.a` | 6.5 MiB `liblatchet_ffi.a` | — | — |
-| Swift (Linux) | `linux-x86_64` | 5.0 MiB stripped binary | `swift build -c release` (`--gc-sections`, stripped) linking `liblatchet_ffi.a` | 12.4 MiB `liblatchet_ffi.a` (30 KiB src tarball) | 7.0 | 10.7 |
+| Swift (Linux) | `linux-x86_64` | 4.8 MiB stripped binary | `swift build -c release` (`--gc-sections`, stripped) linking `liblatchet_ffi.a` | 12.2 MiB `liblatchet_ffi.a` (30 KiB src tarball) | 7.0 | 10.7 |
 
 ## Per peer and per stream
 
@@ -1030,3 +1896,7 @@ Each peer in the map adds about **6.6 KiB**.
 | After 128 KiB each way, still open | 3 | 8 |
 
 An open stream retains up to 64 KiB of buffer per direction until closed.
+
+## Size budgets in CI
+
+SDK builds omit daemon-only functionality (local proxy, PROXY protocol v2, Unix socket forwarding, routed ICMP, firewall bypass marks, TUN state, and TLS 1.2 / non-Ed25519 signing code) through Cargo features and LTO dead-stripping. On every push and pull request, CI measures Linux x86_64 SDK size increments with `scripts/measure-sdk-impact.sh`, compares them against `main` with per-crate Rust symbol attribution, and fails the job if any measured target exceeds its ceiling in `scripts/size-budgets.json`.

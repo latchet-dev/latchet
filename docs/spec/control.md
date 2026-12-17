@@ -84,14 +84,17 @@ Failure:
 ~~~
 
 * Defined events are `netmap` (section 7), `map_error` (section 7.1),
-  `netmap_delta` (section 7.2), `netmap_part` (section 7.3), and
-  `access_request_update` (section 7.4). Receivers MUST ignore unknown event
-  names and unknown envelope members. The `data` of `netmap`, `netmap_delta`,
-  `netmap_part`, `map_error`, and `access_request_update` is strict: an unknown
-  member at any depth makes the event undecodable, so a receiver cannot apply it
-  (an unknown member in `netmap_delta`, `netmap_part`, or
-  `access_request_update` is a protocol violation that drops the control
-  connection).
+  `netmap_delta` (section 7.2), `netmap_part` (section 7.3),
+  `access_request_update` (section 7.4), `peer_relays`
+  ([Peer relay](peer-relay.md) section 5.4), and `peer_relay_punch`
+  ([Peer relay](peer-relay.md) section 5.5). Receivers MUST
+  ignore unknown event names and unknown envelope members. The `data` of
+  `netmap`, `netmap_delta`, `netmap_part`, `map_error`, `access_request_update`, `peer_relays`, and
+  `peer_relay_punch` is strict: an unknown
+  member at any depth makes the event undecodable, so a receiver cannot
+  apply it (an unknown member in `netmap_delta`, `netmap_part`, or `access_request_update` is a protocol
+  violation that drops the control connection; an invalid `peer_relays` or
+  `peer_relay_punch` event is discarded without dropping the connection).
 
 ## 4. Connection lifecycle
 
@@ -364,7 +367,16 @@ whatever the answer.
 
 Errors: `internal`.
 
-### 6.11 `request_access`
+### 6.11 Peer relay methods
+
+Three additive protocol version 2 methods support daemon-hosted peer relays:
+`set_peer_relay` (called only after `watch_netmap` succeeds), `report_paths`,
+and `peer_relay_wake`. Servers MUST NOT push `peer_relays` or
+`peer_relay_punch` before `watch_netmap` succeeds or between consecutive
+`netmap_part` events. Parameter schemas, rate limits, and 0.2.x fallback
+behavior are specified in [Peer relay](peer-relay.md) section 5 and section 11.
+
+### 6.12 `request_access`
 
 Submits a request from the authenticated node asking an administrator to allow
 outbound access from this node to a destination and port.
@@ -432,7 +444,7 @@ Behaviour:
 Errors: `invalid_params`, `rate_limited`, `resource_limit`, `unsupported`,
 `unknown_method` (from older servers), `internal`.
 
-### 6.12 `list_access_requests`
+### 6.13 `list_access_requests`
 
 Returns the authenticated node's own access requests (active `pending` and
 recent decided or expired requests) so the node can query request status,
@@ -451,10 +463,10 @@ Each entry in `requests` is an object:
 | Member | Type | Presence | Limits and meaning |
 |---|---|---|---|
 | `id` | string | required | Request identifier (`1..64` ASCII chars from `[A-Za-z0-9_-]`) |
-| `target` | string | required | Requested destination as submitted (validated by section 6.11 rules) |
+| `target` | string | required | Requested destination as submitted (validated by section 6.12 rules) |
 | `proto` | string | required | `tcp` or `udp` |
 | `port` | integer | required | `1..65535` |
-| `reason` | string | required | Submitted reason (validated by section 6.11 rules: `1..512` UTF-8 bytes, at least one non-whitespace character, no control, separator, or `Bidi_Control` characters) |
+| `reason` | string | required | Submitted reason (validated by section 6.12 rules: `1..512` UTF-8 bytes, at least one non-whitespace character, no control, separator, or `Bidi_Control` characters) |
 | `status` | string | required | `pending`, `approved`, `denied`, or `expired` |
 | `note` | string | optional | Optional administrator note (for example a denial reason), `1..256` UTF-8 bytes, at least one non-whitespace character, same disallowed character rules as `reason`; omitted when absent |
 | `created_at` | integer | required | Non-negative UNIX seconds (`>= 0`) when submitted |
@@ -547,7 +559,8 @@ ticket refreshes or non-peer fields change.
 | `count` | integer | `1..64` | Total parts in sequence |
 | `data` | string | unpadded base64url, at most 700000 decoded bytes (933334 chars) | Raw event JSON payload slice |
 
-Parts `0..count-1` MUST arrive consecutively with no intervening event.
+Parts `0..count-1` MUST arrive consecutively with no intervening event
+(including `peer_relays` and `peer_relay_punch`).
 Concatenating decoded `data` yields one serialized `netmap` or `netmap_delta`
 event payload (at most 32 MiB). Out-of-order, interrupted, >32 MiB, or timed-out
 (30 s) sequences are discarded and trigger `netmap_resync`.
@@ -576,11 +589,11 @@ between frames of a `netmap_part` sequence (section 7.3).
 | Member | Type | Presence | Limits and meaning |
 |---|---|---|---|
 | `id` | string | required | Request identifier (`1..64` ASCII chars from `[A-Za-z0-9_-]`) |
-| `target` | string | required | Requested destination as submitted (validated as in section 6.11) |
+| `target` | string | required | Requested destination as submitted (validated as in section 6.12) |
 | `proto` | string | required | `tcp` or `udp` |
 | `port` | integer | required | `1..65535` |
 | `status` | string | required | `approved`, `denied`, or `expired` (`pending` is rejected as invalid) |
-| `note` | string | optional | Optional administrator note, `1..256` UTF-8 bytes, at least one non-whitespace character, same disallowed character rules as `reason` (section 6.11); omitted when absent |
+| `note` | string | optional | Optional administrator note, `1..256` UTF-8 bytes, at least one non-whitespace character, same disallowed character rules as `reason` (section 6.12); omitted when absent |
 | `created_at` | integer | required | Non-negative UNIX seconds (`>= 0`) when submitted |
 | `expires_at` | integer | required | Non-negative UNIX seconds (`>= created_at`) when the request expires |
 | `decided_at` | integer | optional | Non-negative UNIX seconds (`>= 0`) when decided; required for `approved` and `denied`, omitted for `expired` |
@@ -596,7 +609,7 @@ Behaviour:
   entries; when full, the oldest entry is evicted first).
 * Push delivery is best-effort while the node is online. A node that was
   disconnected when a decision happened retrieves the authoritative status via
-  `list_access_requests` (section 6.12).
+  `list_access_requests` (section 6.13).
 * The `data` object is strict: unknown members, invalid lengths, control,
   separator, or `Bidi_Control` characters, invalid timestamps, or invalid
   `status`/`decided_at` combinations are protocol violations that close the

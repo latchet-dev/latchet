@@ -163,7 +163,7 @@ jobs:
             $server = "/mnt/" + $env:RUNNER_TEMP.Substring(0, 1).ToLower() + ($env:RUNNER_TEMP.Substring(2) -replace '\\', '/') + "/server/latchet-server"
             wsl.exe -- install -m 0755 $server /usr/local/bin/latchet-server
             $network = wsl.exe -- /usr/local/bin/latchet-server --json --data /root/latchet-server init --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1
-            $env:LATCHET_JOIN = ($network | Out-String | ConvertFrom-Json).join_token
+            $env:LATCHET_JOIN = ($network | Out-String | ConvertFrom-Json).join_key
             Start-Process -FilePath wsl.exe -ArgumentList '--', '/usr/local/bin/latchet-server', '--data', '/root/latchet-server', 'run' `
               -NoNewWindow -RedirectStandardOutput (Join-Path $D 'server.log') -RedirectStandardError (Join-Path $D 'server.err') | Out-Null
 

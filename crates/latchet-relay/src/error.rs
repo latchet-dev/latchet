@@ -58,3 +58,12 @@ pub enum RelayError {
     #[error("a relay task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
 }
+
+impl From<latchet_relay_core::CoreError> for RelayError {
+    fn from(error: latchet_relay_core::CoreError) -> Self {
+        match error {
+            latchet_relay_core::CoreError::Config(msg) => Self::Config(msg),
+            latchet_relay_core::CoreError::Random => Self::Random,
+        }
+    }
+}

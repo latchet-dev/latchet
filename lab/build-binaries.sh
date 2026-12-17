@@ -41,7 +41,7 @@ esac
 for libc in "${libcs[@]}"; do
     triple="x86_64-unknown-linux-$libc"
     release="$ROOT_DIR/scripts/build-release.sh"
-    bash "$release" --build-linux "$triple" -p latchet-cli -p latchet-server -p latchet-relay
+    bash "$release" --build-linux "$triple" -p latchet-cli -p latchet-k8s-operator -p latchet-server -p latchet-relay
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --features track-alloc
     bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml

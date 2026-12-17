@@ -18,9 +18,9 @@ serde = "1"
 serde_json = "1"
 latchet-audit = { path = "../crates/latchet-audit" }
 latchet-cli = { path = "../crates/latchet-cli" }
-latchet-core = { path = "../crates/latchet-core", features = ["cross-org"] }
+latchet-core = { path = "../crates/latchet-core", features = ["cross-org", "daemon"] }
 latchet-ffi = { path = "../crates/latchet-ffi" }
-latchet-proto = { path = "../crates/latchet-proto", features = ["cross-org"] }
+latchet-proto = { path = "../crates/latchet-proto", features = ["cross-org", "daemon"] }
 latchet-tun = { path = "../crates/latchet-tun" }
 quinn-proto = { version = "0.11", default-features = false }
 
@@ -355,6 +355,20 @@ bench = false
 [[bin]]
 name = "access_request"
 path = "fuzz_targets/access_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_relay_ticket"
+path = "fuzz_targets/peer_relay_ticket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_relay_events"
+path = "fuzz_targets/peer_relay_events.rs"
 test = false
 doc = false
 bench = false

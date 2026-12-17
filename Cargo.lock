@@ -400,7 +400,6 @@ version = "0.2.0"
 dependencies = [
  "latchet-core",
  "latchet-proto",
- "serde_json",
  "tokio",
 ]
 
@@ -424,6 +423,7 @@ dependencies = [
  "latchet-audit",
  "latchet-core",
  "latchet-proto",
+ "latchet-relay-core",
  "latchet-tun",
  "rcgen",
  "ring",
@@ -474,6 +474,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-graviola",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "socket2",
@@ -498,6 +499,27 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "latchet-k8s-operator"
+version = "0.2.0"
+dependencies = [
+ "base64",
+ "clap",
+ "hex",
+ "latchet-proto",
+ "rcgen",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
@@ -530,6 +552,7 @@ dependencies = [
  "hex",
  "latchet-core",
  "latchet-proto",
+ "latchet-relay-core",
  "latchet-sys",
  "quinn",
  "ring",
@@ -541,6 +564,16 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "latchet-relay-core"
+version = "0.2.0"
+dependencies = [
+ "latchet-proto",
+ "ring",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

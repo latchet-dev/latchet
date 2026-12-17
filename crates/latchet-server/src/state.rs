@@ -22,8 +22,9 @@ use std::{fs, io};
 use latchet_core::sys::write_atomic_private;
 use latchet_proto::control::{
     AccessRequestUpdate, ConnectionEvent, EventDirection, EventResult, ListAccessRequestsResult,
-    MintChildKeyParams, MintChildKeyResult, RegisterParams, RegisterResult, ReportEventsParams,
-    RequestAccessParams, RequestAccessResult, SetEndpointsParams, SetServicesParams,
+    MintChildKeyParams, MintChildKeyResult, PeerRelayWakeParams, PushEvent, RegisterParams,
+    RegisterResult, ReportEventsParams, ReportPathsParams, RequestAccessParams,
+    RequestAccessResult, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NetworkId, NodeId, NodeName, Tag};
@@ -43,6 +44,11 @@ use crate::keys::{
 use latchet_control::netmap::{
     self, ChangeLog, MapCredentials, MapInputs, NetmapContext, NodeSource, SharedPeers,
     SnapshotVersion,
+};
+use latchet_control::peer_relay::{
+    assignment_changed, build_peer_relays_event, build_punch_event, build_wake_event,
+    compute_network_assignments, ticket_refresh_interval_secs, NodeSnapshot, RuntimeNodeState,
+    WAKE_RELAY_TTL,
 };
 
 mod access_requests;
@@ -199,6 +205,13 @@ pub struct ServerConfig {
     pub ingress_port_min: u16,
     /// Largest public ingress port a policy may listen on.
     pub ingress_port_max: u16,
+    /// Network-wide peer-relay kill switch (enabled by default).
+    #[serde(default = "default_true")]
+    pub peer_relay_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ServerConfig {
@@ -215,6 +228,7 @@ impl Default for ServerConfig {
             ingress_port_min: latchet_proto::policy::DEFAULT_INGRESS_PORT_MIN,
             ingress_port_max: latchet_proto::policy::DEFAULT_INGRESS_PORT_MAX,
             ticket_lifetime_secs: crate::keys::TICKET_LIFETIME_SECS,
+            peer_relay_enabled: true,
         }
     }
 }
@@ -272,6 +286,9 @@ pub struct NodeRecord {
     /// Kept across reconnects and restarts of the server: the node announces
     /// it again only when it changes.
     pub offers: Offers,
+    /// True when an administrator explicitly excluded this node from hosting peer relays.
+    #[serde(default)]
+    pub peer_relay_excluded: bool,
 }
 
 impl NodeSource for NodeRecord {
@@ -319,6 +336,22 @@ pub enum TombstoneReason {
     Expired,
 }
 
+/// Ownership metadata for a recently expired or logged-out ephemeral node.
+///
+/// Allows the same non-delegating ephemeral workload (same join key, explicit
+/// node name, and reported hostname) to reclaim its policy-referenced name
+/// after a graceful logout or offline reap without letting any other key,
+/// service, or admin-removed node claim a reserved policy name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralOwner {
+    /// Node name previously held by the ephemeral node.
+    pub name: NodeName,
+    /// Join key that admitted the ephemeral node.
+    pub join_key_id: u64,
+    /// Reported hostname (for example `k8s-svc:<cluster>/<ns>/<svc>`).
+    pub hostname: String,
+}
+
 /// A node identity the server still remembers after removing it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombstone {
@@ -328,6 +361,10 @@ pub struct Tombstone {
     pub reason: TombstoneReason,
     /// UNIX seconds of the removal.
     pub at: u64,
+    /// Present only for ephemeral non-delegating nodes that logged out or
+    /// expired, never for permanent or admin-removed nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_owner: Option<EphemeralOwner>,
 }
 
 impl Tombstone {
@@ -1216,6 +1253,8 @@ pub struct Server {
     /// The server does not bind the relay and must not depend on its type: main
     /// hands over this handle so statistics can include the relay.
     relay_sessions: Mutex<Option<Arc<dyn RelaySessionCount>>>,
+    /// Ephemeral peer-relay runtime state and per-connection push channels.
+    peer_relay: Mutex<PeerRelayHub>,
     /// The server's own handle, for work that runs on a build thread.
     ///
     /// Taking a snapshot may compile the policy and scan the node table: both
@@ -1224,6 +1263,12 @@ pub struct Server {
     /// handshakes. A push therefore hands the whole snapshot-and-encode job to
     /// the build pool, which needs an owning handle to the server.
     self_ref: Weak<Server>,
+}
+
+#[derive(Default)]
+struct PeerRelayHub {
+    runtimes: HashMap<NodeId, RuntimeNodeState>,
+    subscribers: HashMap<NodeId, Vec<tokio::sync::mpsc::Sender<PushEvent>>>,
 }
 
 impl Server {
@@ -1325,6 +1370,7 @@ impl Server {
             lab_counters: LabCounters::default(),
             build_times: Mutex::new(BuildTimes::new()),
             relay_sessions: Mutex::new(None),
+            peer_relay: Mutex::new(PeerRelayHub::default()),
         });
         {
             // Reap first, then persist once: the bumped counter has to reach the
@@ -1812,6 +1858,7 @@ impl Server {
             ingress_port_min: options.ingress_port_min,
             ingress_port_max: options.ingress_port_max,
             ticket_lifetime_secs: options.ticket_lifetime_secs,
+            peer_relay_enabled: true,
         };
         // The network id comes first because a locked network's key proof binds
         // the key file to it.
@@ -1913,8 +1960,9 @@ impl Server {
         // list is validated here so a bad --advertise fails init instead of
         // failing the node that later reads the token.
         let endpoints = control_endpoints(&config).map_err(|message| {
-            ErrorObject::new(ErrorCode::InvalidArgument, message)
-                .with_hint("Pass a valid --advertise host and --listen address.")
+            ErrorObject::new(ErrorCode::InvalidArgument, message).with_hint(
+                "Pass --advertise as a hostname or IP address, optionally with :port (for example net.example.com or net.example.com:7300).",
+            )
         })?;
         let (endpoint, additional_endpoints) = endpoints
             .split_first()
@@ -2197,9 +2245,10 @@ pub(crate) fn validate_relay_address(text: &str) -> Result<SocketAddr, ErrorObje
 
 /// The control endpoints advertised in join keys: the primary one first.
 ///
-/// The first host becomes the token's `u` member and the rest its `m` member,
-/// each with the control listen port: one network serves all of its addresses
-/// on one port. A token carries at most [MAX_JOIN_TOKEN_ENDPOINTS] additional
+/// Each `--advertise` value may be a bare hostname/IP (which uses the `--listen`
+/// port) or an explicit `host:port` (such as `net.example.com:7300` or
+/// `[2001:db8::1]:7300`). The first becomes the token's `u` member and the rest
+/// its `m` member. A token carries at most [MAX_JOIN_TOKEN_ENDPOINTS] additional
 /// addresses and never the same address twice.
 pub(crate) fn control_endpoints(config: &ServerConfig) -> Result<Vec<ControlEndpoint>, String> {
     let port = config
@@ -2208,21 +2257,35 @@ pub(crate) fn control_endpoints(config: &ServerConfig) -> Result<Vec<ControlEndp
         .map(|(_, port)| port)
         .ok_or_else(|| "The listen address must be written as address:port.".to_owned())?;
     let mut endpoints: Vec<ControlEndpoint> = Vec::new();
-    for host in std::iter::once(&config.advertise).chain(config.advertise_extra.iter()) {
-        let host = if host.is_empty() {
+    for raw in std::iter::once(&config.advertise).chain(config.advertise_extra.iter()) {
+        let host = if raw.is_empty() {
             "localhost"
         } else {
-            host.as_str()
+            raw.as_str()
         };
-        // An IPv6 advertise host goes into the endpoint in brackets, which is the
-        // text form an IPv6 endpoint has everywhere else.
-        let host = if host.parse::<std::net::Ipv6Addr>().is_ok() && !host.starts_with('[') {
-            format!("[{host}]")
+        let endpoint = if let Ok(endpoint) = ControlEndpoint::parse(host) {
+            endpoint
         } else {
-            host.to_owned()
+            let candidate = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host}]:{port}")
+            } else if host.starts_with('[')
+                && host.ends_with(']')
+                && host[1..host.len() - 1]
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok()
+            {
+                format!("{host}:{port}")
+            } else if host.contains(':') {
+                return Err(format!(
+                    "The --advertise value {host:?} is not a valid host or host:port."
+                ));
+            } else {
+                format!("{host}:{port}")
+            };
+            ControlEndpoint::parse(&candidate).map_err(|_| {
+                format!("The --advertise value {host:?} is not a valid host or host:port.")
+            })?
         };
-        let endpoint = ControlEndpoint::parse(&format!("{host}:{port}"))
-            .map_err(|error| format!("The advertised control endpoint is not valid: {error}."))?;
         if endpoints.contains(&endpoint) {
             return Err(format!(
                 "The advertised control endpoint {endpoint} is listed more than once."
@@ -2492,46 +2555,112 @@ impl Server {
             .ok_or_else(|| ErrorObject::from_code(ErrorCode::JoinSecretInvalid))?;
         state.join_keys[key_index].check(now)?;
         let join_key = state.join_keys[key_index].clone();
-        // Optional single-use same-name replacement (unlocked networks only):
+        // Optional same-name replacement (unlocked networks only):
         // validate before the MAX_NODES check so replacing an existing node at
         // capacity succeeds without requiring an extra slot.
-        let replace_target = if state.lock.is_none() {
-            join_key.replace_name.as_ref().and_then(|target| {
+        //
+        // Two bounded cases:
+        // 1. Single-use `replace_name` key (reinstall / re-login of an untagged
+        //    non-policy-referenced node).
+        // 2. Same-key, same-service-identity ephemeral replacement: when an
+        //    ephemeral workload (such as a Kubernetes operator proxy pod) is
+        //    force-killed without graceful logout and restarted with a fresh
+        //    in-memory keypair, it replaces its own prior ephemeral record in
+        //    place so it keeps its exact name and `node:<name>` policy rules
+        //    without leaving an offline ghost. Security boundary: unlocked
+        //    networks only, both key and target node are non-delegating and
+        //    ephemeral, target was admitted by the exact same join key, and
+        //    both explicit `name` and non-empty `hostname` match.
+        let (replace_target, replace_policy_name) = if state.lock.is_none() {
+            if let Some(target) = join_key.replace_name.as_ref() {
                 let matches_request = match params.name.as_ref() {
                     Some(requested) => requested == target,
                     None => truncate_label(&sanitize_name(&params.hostname)) == target.as_str(),
                 };
-                if !matches_request {
-                    return None;
-                }
-                if policy_node_names(&state.policy_document).contains(target.as_str())
+                let found = if !matches_request
+                    || policy_node_names(&state.policy_document).contains(target.as_str())
                     || service_labels(&state.names, &state.network.suffix)
                         .iter()
                         .any(|label| label == target.as_str())
                 {
-                    return None;
-                }
-                state
-                    .nodes
-                    .iter()
-                    .find(|node| {
-                        if node.id == node_id || node.name != *target {
-                            return false;
+                    None
+                } else {
+                    state
+                        .nodes
+                        .iter()
+                        .find(|node| {
+                            if node.id == node_id || node.name != *target {
+                                return false;
+                            }
+                            let active = node.expires_at.is_none_or(|expires| now < expires);
+                            if !active {
+                                return true;
+                            }
+                            let has_live_children = state.nodes.iter().any(|child| {
+                                child.parent == Some(node.id)
+                                    && child.expires_at.is_none_or(|expires| now < expires)
+                            });
+                            node.tags.is_empty() && node.delegation.is_none() && !has_live_children
+                        })
+                        .map(|node| node.id)
+                };
+                (found, false)
+            } else if join_key.ephemeral
+                && join_key.parent.is_none()
+                && join_key.delegable.is_none()
+                && !params.hostname.is_empty()
+            {
+                let (found, reclaim_policy) = match params.name.as_ref() {
+                    Some(requested)
+                        if !service_labels(&state.names, &state.network.suffix)
+                            .iter()
+                            .any(|label| label == requested.as_str()) =>
+                    {
+                        let existing_same_name = state
+                            .nodes
+                            .iter()
+                            .find(|node| node.id != node_id && node.name == *requested);
+                        if let Some(node) = existing_same_name {
+                            let has_live_children = state.nodes.iter().any(|child| {
+                                child.parent == Some(node.id)
+                                    && child.expires_at.is_none_or(|expires| now < expires)
+                            });
+                            let can_replace = node.ephemeral
+                                && node.join_key_id == Some(join_key.id)
+                                && node.hostname == params.hostname
+                                && node.delegation.is_none()
+                                && !has_live_children;
+                            if can_replace {
+                                (Some(node.id), true)
+                            } else {
+                                (None, false)
+                            }
+                        } else {
+                            // No live/offline node currently holds `requested`.
+                            // If this exact ephemeral workload (same join key,
+                            // name, and hostname) just logged out or expired
+                            // (not admin-removed), allow it to reclaim its own
+                            // policy-referenced name.
+                            let recently_owned = state.tombstones.iter().any(|t| {
+                                t.reason == TombstoneReason::Expired
+                                    && now.saturating_sub(t.at) < TOMBSTONE_RETENTION_SECS
+                                    && t.ephemeral_owner.as_ref().is_some_and(|owner| {
+                                        owner.name == *requested
+                                            && owner.join_key_id == join_key.id
+                                            && owner.hostname == params.hostname
+                                    })
+                            });
+                            (None, recently_owned)
                         }
-                        let active = node.expires_at.is_none_or(|expires| now < expires);
-                        if !active {
-                            return true;
-                        }
-                        let has_live_children = state.nodes.iter().any(|child| {
-                            child.parent == Some(node.id)
-                                && child.expires_at.is_none_or(|expires| now < expires)
-                        });
-                        node.tags.is_empty() && node.delegation.is_none() && !has_live_children
-                    })
-                    .map(|node| node.id)
-            })
+                    }
+                    _ => (None, false),
+                };
+                (found, reclaim_policy)
+            } else {
+                (None, false)
+            }
         } else {
-            None
+            (None, false)
         };
         let effective_count = state
             .nodes
@@ -2648,8 +2777,16 @@ impl Server {
                 // A name the effective policy still references belonged to a node
                 // that was removed or expired. Handing it to a newcomer would give
                 // the newcomer that node's access, so it stays reserved until a new
-                // policy stops naming it.
-                used_names.extend(policy_node_names(&state.policy_document));
+                // policy stops naming it — except when an ephemeral workload
+                // replaces its own currently-present record under the same join key
+                // and service hostname.
+                let mut policy_names = policy_node_names(&state.policy_document);
+                if replace_policy_name {
+                    if let Some(requested) = params.name.as_ref() {
+                        policy_names.remove(requested.as_str());
+                    }
+                }
+                used_names.extend(policy_names);
                 // A service name under the network suffix owns its first label,
                 // so a node asking for the same name is numbered instead.
                 used_names.extend(service_labels(&state.names, &state.network.suffix));
@@ -2714,11 +2851,16 @@ impl Server {
             delegation: join_key.delegable.clone(),
             parent: join_key.parent,
             offers: Offers::default(),
+            peer_relay_excluded: false,
         };
         state.join_keys[key_index].consume();
         if let Some(old_id) = replace_target {
             remove_node_and_children(state, old_id, TombstoneReason::Replaced, now);
         }
+        // Consume or invalidate any prior ephemeral reclaim claim for this
+        // name so a previous ephemeral owner cannot later hijack a name taken
+        // over by another node.
+        clear_ephemeral_owner_for_name(&mut state.tombstones, &node.name);
         state.nodes.push(node);
         state.tombstones.retain(|entry| entry.id != node_id);
         if let (Some(lock), Some((_, proof))) = (state.lock.as_mut(), lock_data) {
@@ -2756,7 +2898,9 @@ impl Server {
             node.home_relay = params.home_relay.clone();
             node.last_seen = now;
             Ok(())
-        })
+        })?;
+        self.reconcile_peer_relays(false);
+        Ok(())
     }
 
     /// Stores the ports this node publishes.
@@ -2871,6 +3015,8 @@ impl Server {
             self.publish_netmap_version(&guard);
             self.mark_changed();
         }
+        drop(guard);
+        self.reconcile_peer_relays(false);
         Ok(())
     }
 
@@ -5101,6 +5247,8 @@ impl Server {
             .fetch_max(guard.netmap_version, Ordering::Relaxed);
         self.persist_now(&guard)?;
         self.publish_netmap_version(&guard);
+        drop(guard);
+        self.reconcile_peer_relays(true);
         Ok(())
     }
 
@@ -5196,6 +5344,440 @@ impl LabCounters {
     }
 }
 
+impl Server {
+    /// Registers a per-connection peer-relay push receiver for `key`.
+    pub fn subscribe_peer_relay(
+        &self,
+        _network: &NetworkId,
+        key: [u8; 32],
+    ) -> Option<tokio::sync::mpsc::Receiver<PushEvent>> {
+        let node_id = NodeId::from_bytes(key);
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let mut hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let list = hub.subscribers.entry(node_id).or_default();
+        list.retain(|sender| !sender.is_closed());
+        list.push(tx);
+        Some(rx)
+    }
+
+    /// Advertises peer-relay capability and local hosting consent for `key`.
+    pub fn set_peer_relay(
+        &self,
+        key: [u8; 32],
+        params: SetPeerRelayParams,
+        peer: SocketAddr,
+    ) -> Result<(), ErrorObject> {
+        let node_id = NodeId::from_bytes(key);
+        {
+            let guard = self.lock();
+            if !guard.nodes.iter().any(|node| node.id == node_id) {
+                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            }
+        }
+        let control_ip = match peer.ip() {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        {
+            let mut hub = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let rt = hub.runtimes.entry(node_id).or_default();
+            rt.capable = params.capable;
+            rt.offer_host = params.offer_host;
+            rt.control_ip = Some(control_ip);
+            // Force an initial peer_relays snapshot on every set_peer_relay (including
+            // concurrent reconnects before the prior connection closes), keeping
+            // last_version monotonic so events remain strictly ordered.
+            rt.last_host_allowed = None;
+        }
+        self.reconcile_peer_relays(false);
+        Ok(())
+    }
+
+    /// Records verified direct peer paths and platform UDP relay reachability for `key`.
+    pub fn report_paths(
+        &self,
+        key: [u8; 32],
+        params: ReportPathsParams,
+    ) -> Result<(), ErrorObject> {
+        let node_id = NodeId::from_bytes(key);
+        let members: BTreeSet<NodeId> = {
+            let guard = self.lock();
+            if !guard.nodes.iter().any(|node| node.id == node_id) {
+                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            }
+            guard.nodes.iter().map(|node| node.id).collect()
+        };
+        let filtered = params
+            .direct_peers
+            .into_iter()
+            .filter(|entry| entry.peer != node_id && members.contains(&entry.peer))
+            .collect();
+        {
+            let mut hub = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let rt = hub.runtimes.entry(node_id).or_default();
+            rt.direct_peers = filtered;
+            rt.udp_relay_ok = params.udp_relay_ok;
+        }
+        self.reconcile_peer_relays(false);
+        Ok(())
+    }
+
+    /// Coordinates NAT hole punching on a peer relay and/or wakes a visible peer.
+    pub fn peer_relay_wake(
+        &self,
+        key: [u8; 32],
+        params: PeerRelayWakeParams,
+    ) -> Result<(), ErrorObject> {
+        let caller = NodeId::from_bytes(key);
+        let compile = self.compiled()?;
+        if !compile.policy.is_visible(caller, params.peer) {
+            return Err(ErrorObject::from_code(ErrorCode::Forbidden));
+        }
+
+        let (
+            network_id,
+            ticket_ttl,
+            caller_eps,
+            host_eps,
+            peer_online,
+            host_online,
+            network_enabled,
+            nodes,
+        ) = {
+            let guard = self.lock();
+            let Some(caller_node) = guard.nodes.iter().find(|n| n.id == caller) else {
+                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+            };
+            let host_node = guard.nodes.iter().find(|n| n.id == params.relay);
+            let peer_node = guard.nodes.iter().find(|n| n.id == params.peer);
+            let snapshots: Vec<NodeSnapshot> = guard
+                .nodes
+                .iter()
+                .map(|n| NodeSnapshot {
+                    id: n.id,
+                    online: n.online,
+                    paused: n.paused,
+                    admin_excluded: n.peer_relay_excluded,
+                    endpoints: n.endpoints.clone(),
+                    home_relay: n.home_relay.clone(),
+                    visible_peers: compile.policy.visible_peers(n.id),
+                })
+                .collect();
+            (
+                guard.network.id,
+                guard.config.ticket_lifetime_secs.clamp(
+                    latchet_proto::limits::MIN_PEER_RELAY_TICKET_TTL_SECS,
+                    latchet_proto::limits::MAX_PEER_RELAY_TICKET_TTL_SECS,
+                ),
+                caller_node.endpoints.clone(),
+                host_node.map(|n| n.endpoints.clone()).unwrap_or_default(),
+                peer_node.is_some_and(|n| n.online && !n.paused),
+                host_node.is_some_and(|n| n.online && !n.paused),
+                guard.config.peer_relay_enabled,
+                snapshots,
+            )
+        };
+
+        let now_inst = Instant::now();
+        let now_unix = unix_now();
+        let mut hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let caller_assigned = hub
+            .runtimes
+            .get(&caller)
+            .is_some_and(|rt| rt.assigned_relays.contains(&params.relay));
+        if !caller_assigned {
+            return Err(ErrorObject::from_code(ErrorCode::Forbidden));
+        }
+        let peer_capable = hub.runtimes.get(&params.peer).is_some_and(|rt| rt.capable);
+        if !peer_capable {
+            return Err(ErrorObject::from_code(ErrorCode::Unsupported));
+        }
+
+        // If target peer doesn't hold `relay` yet, add it as an on-demand wake
+        // entry and push an updated peer_relays event BEFORE sending "wake".
+        if peer_online
+            && !hub
+                .runtimes
+                .get(&params.peer)
+                .is_some_and(|rt| rt.assigned_relays.contains(&params.relay))
+        {
+            if let Some(peer_rt) = hub.runtimes.get_mut(&params.peer) {
+                peer_rt
+                    .wake_relays
+                    .insert(params.relay, now_inst + WAKE_RELAY_TTL);
+            }
+            let assignments = compute_network_assignments(
+                network_id,
+                network_enabled,
+                &nodes,
+                &hub.runtimes,
+                now_inst,
+            );
+            if let Some(assignment) = assignments.get(&params.peer) {
+                let next_ver = hub
+                    .runtimes
+                    .get(&params.peer)
+                    .map(|rt| rt.last_version.saturating_add(1))
+                    .unwrap_or(1);
+                if let Some(event) = build_peer_relays_event(next_ver, assignment, |relay| {
+                    self.keys
+                        .peer_relay_ticket(params.peer, network_id, relay, now_unix, ticket_ttl)
+                        .ok()
+                }) {
+                    if let Some(peer_rt) = hub.runtimes.get_mut(&params.peer) {
+                        peer_rt.last_version = next_ver;
+                        peer_rt.last_host_allowed = Some(assignment.host_allowed);
+                        peer_rt.assigned_relays =
+                            assignment.candidates.iter().map(|c| c.key).collect();
+                        peer_rt.last_candidates = assignment.candidates.clone();
+                        peer_rt.tickets_issued_at = Some(now_inst);
+                    }
+                    send_peer_relay_event(
+                        &mut hub.subscribers,
+                        params.peer,
+                        PushEvent::PeerRelays(Box::new(event)),
+                    );
+                }
+            }
+        }
+
+        // Send "punch" to relay R if R is online and hosting.
+        let host_allowed = hub
+            .runtimes
+            .get(&params.relay)
+            .and_then(|rt| rt.last_host_allowed)
+            .unwrap_or(false);
+        let caller_ip = hub.runtimes.get(&caller).and_then(|rt| rt.control_ip);
+        let host_ip = hub.runtimes.get(&params.relay).and_then(|rt| rt.control_ip);
+        if host_online && host_allowed {
+            if let Some(caller_ip) = caller_ip {
+                if let Some(punch) = build_punch_event(
+                    caller,
+                    params.relay,
+                    params.nonce,
+                    &caller_eps,
+                    caller_ip,
+                    &host_eps,
+                    host_ip,
+                ) {
+                    send_peer_relay_event(
+                        &mut hub.subscribers,
+                        params.relay,
+                        PushEvent::PeerRelayPunch(Box::new(punch)),
+                    );
+                }
+            }
+        }
+
+        // Send "wake" to peer B if online.
+        if peer_online {
+            if let Some(wake) = build_wake_event(caller, params.relay) {
+                send_peer_relay_event(
+                    &mut hub.subscribers,
+                    params.peer,
+                    PushEvent::PeerRelayPunch(Box::new(wake)),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Cleans up closed peer-relay subscribers and resets runtime state when a node goes offline.
+    fn cleanup_peer_relay_connection(&self, key: [u8; 32]) {
+        let node_id = NodeId::from_bytes(key);
+        let still_online = self
+            .live_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&node_id);
+        {
+            let mut hub = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(list) = hub.subscribers.get_mut(&node_id) {
+                list.retain(|sender| !sender.is_closed());
+                if list.is_empty() {
+                    hub.subscribers.remove(&node_id);
+                }
+            }
+            if !still_online {
+                hub.runtimes.remove(&node_id);
+            }
+        }
+        if !still_online {
+            self.reconcile_peer_relays(false);
+        }
+    }
+
+    /// Recomputes peer-relay eligibility and assignments and pushes `peer_relays`
+    /// events to any capable online node whose view changed or needs ticket refresh.
+    pub fn reconcile_peer_relays(&self, force_ticket_refresh: bool) {
+        let Ok(compile) = self.compiled() else {
+            return;
+        };
+        let (network_id, network_enabled, ticket_ttl, nodes) = {
+            let guard = self.lock();
+            let snapshots: Vec<NodeSnapshot> = guard
+                .nodes
+                .iter()
+                .map(|n| NodeSnapshot {
+                    id: n.id,
+                    online: n.online,
+                    paused: n.paused,
+                    admin_excluded: n.peer_relay_excluded,
+                    endpoints: n.endpoints.clone(),
+                    home_relay: n.home_relay.clone(),
+                    visible_peers: compile.policy.visible_peers(n.id),
+                })
+                .collect();
+            let ttl = guard.config.ticket_lifetime_secs.clamp(
+                latchet_proto::limits::MIN_PEER_RELAY_TICKET_TTL_SECS,
+                latchet_proto::limits::MAX_PEER_RELAY_TICKET_TTL_SECS,
+            );
+            (
+                guard.network.id,
+                guard.config.peer_relay_enabled,
+                ttl,
+                snapshots,
+            )
+        };
+
+        let now_inst = Instant::now();
+        let now_unix = unix_now();
+        let refresh_after = Duration::from_secs(ticket_refresh_interval_secs(ticket_ttl));
+        let mut hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let assignments = compute_network_assignments(
+            network_id,
+            network_enabled,
+            &nodes,
+            &hub.runtimes,
+            now_inst,
+        );
+        for (node_id, assignment) in assignments {
+            let Some(rt) = hub.runtimes.get(&node_id) else {
+                continue;
+            };
+            let needs_initial = rt.last_version == 0;
+            let changed =
+                assignment_changed(rt.last_host_allowed, &rt.last_candidates, &assignment);
+            let refresh_due = !assignment.candidates.is_empty()
+                && (force_ticket_refresh
+                    || rt
+                        .tickets_issued_at
+                        .is_none_or(|at| now_inst.saturating_duration_since(at) >= refresh_after));
+            if !needs_initial && !changed && !refresh_due {
+                continue;
+            }
+            let next_ver = rt.last_version.saturating_add(1);
+            let Some(event) = build_peer_relays_event(next_ver, &assignment, |relay| {
+                self.keys
+                    .peer_relay_ticket(node_id, network_id, relay, now_unix, ticket_ttl)
+                    .ok()
+            }) else {
+                continue;
+            };
+            if let Some(rt) = hub.runtimes.get_mut(&node_id) {
+                rt.last_version = next_ver;
+                rt.last_host_allowed = Some(assignment.host_allowed);
+                rt.assigned_relays = assignment.candidates.iter().map(|c| c.key).collect();
+                rt.last_candidates = assignment.candidates.clone();
+                rt.tickets_issued_at = Some(now_inst);
+            }
+            send_peer_relay_event(
+                &mut hub.subscribers,
+                node_id,
+                PushEvent::PeerRelays(Box::new(event)),
+            );
+        }
+    }
+
+    /// Sets per-node administrator peer-relay exclusion and reconciles immediately.
+    pub fn set_node_peer_relay(
+        &self,
+        name: &NodeName,
+        allowed: bool,
+    ) -> Result<(NodeId, bool), ErrorObject> {
+        let mut node_id = None;
+        let mut changed = false;
+        self.update(false, true, |state| {
+            let Some(node) = state.nodes.iter_mut().find(|n| &n.name == name) else {
+                return Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    format!("There is no node named {name}."),
+                ));
+            };
+            let excluded = !allowed;
+            if node.peer_relay_excluded != excluded {
+                node.peer_relay_excluded = excluded;
+                changed = true;
+            }
+            node_id = Some(node.id);
+            Ok(())
+        })?;
+        self.reconcile_peer_relays(false);
+        Ok((node_id.expect("found node"), changed))
+    }
+
+    /// Sets the network-wide administrator peer-relay kill switch and reconciles immediately.
+    pub fn set_network_peer_relay(&self, enabled: bool) -> Result<bool, ErrorObject> {
+        let mut changed = false;
+        self.update(false, true, |state| {
+            if state.config.peer_relay_enabled != enabled {
+                state.config.peer_relay_enabled = enabled;
+                changed = true;
+            }
+            Ok(())
+        })?;
+        self.reconcile_peer_relays(false);
+        Ok(changed)
+    }
+
+    /// Returns whether `node_id` is currently online and permitted to host peer relaying.
+    pub fn is_peer_relay_hosting(&self, node_id: NodeId) -> bool {
+        let hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        hub.runtimes
+            .get(&node_id)
+            .is_some_and(|rt| rt.last_host_allowed == Some(true))
+    }
+}
+
+fn send_peer_relay_event(
+    subscribers: &mut HashMap<NodeId, Vec<tokio::sync::mpsc::Sender<PushEvent>>>,
+    target: NodeId,
+    event: PushEvent,
+) {
+    let Some(list) = subscribers.get_mut(&target) else {
+        return;
+    };
+    list.retain(|sender| !sender.is_closed());
+    for sender in list.iter() {
+        let _ = sender.try_send(event.clone());
+    }
+}
+
 impl crate::control::Handler for Server {
     async fn is_current_node(&self, key: [u8; 32]) -> bool {
         let id = NodeId::from_bytes(key);
@@ -5247,6 +5829,39 @@ impl crate::control::Handler for Server {
 
     async fn pause(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
         Server::pause(self, key)
+    }
+
+    async fn set_peer_relay(
+        &self,
+        key: [u8; 32],
+        params: SetPeerRelayParams,
+        peer: SocketAddr,
+    ) -> Result<(), ErrorObject> {
+        Server::set_peer_relay(self, key, params, peer)
+    }
+
+    async fn report_paths(
+        &self,
+        key: [u8; 32],
+        params: ReportPathsParams,
+    ) -> Result<(), ErrorObject> {
+        Server::report_paths(self, key, params)
+    }
+
+    async fn peer_relay_wake(
+        &self,
+        key: [u8; 32],
+        params: PeerRelayWakeParams,
+    ) -> Result<(), ErrorObject> {
+        Server::peer_relay_wake(self, key, params)
+    }
+
+    fn subscribe_peer_relay(
+        &self,
+        network: &NetworkId,
+        key: [u8; 32],
+    ) -> Option<tokio::sync::mpsc::Receiver<PushEvent>> {
+        Server::subscribe_peer_relay(self, network, key)
     }
 
     async fn logout(&self, key: [u8; 32]) -> Result<(), ErrorObject> {
@@ -5335,6 +5950,7 @@ impl crate::control::Handler for Server {
                 .retain(|_, sender| sender.receiver_count() != 0);
         }
         Server::connection_closed(self, key, counted);
+        Server::cleanup_peer_relay_connection(self, key);
     }
 }
 
@@ -5535,6 +6151,18 @@ fn node_delegation(state: &ServerState, index: usize) -> Option<DelegableScope> 
         .and_then(|record| record.delegable.clone())
 }
 
+fn clear_ephemeral_owner_for_name(tombstones: &mut [Tombstone], name: &NodeName) {
+    for tombstone in tombstones {
+        if tombstone
+            .ephemeral_owner
+            .as_ref()
+            .is_some_and(|owner| owner.name == *name)
+        {
+            tombstone.ephemeral_owner = None;
+        }
+    }
+}
+
 /// Removes a node and every node it minted a key for.
 ///
 /// Delegation is one level deep, so this is normally the node plus its direct
@@ -5558,10 +6186,30 @@ fn remove_node_and_children(
             continue;
         };
         let node = state.nodes.remove(index);
+        // Clear any prior ephemeral reclaim claim for this name regardless of
+        // removal reason so at most the most recently removed node's own state
+        // governs future reclaims (admin removal, replacement, or permanent
+        // node expiry always leaves zero reclaim claim).
+        clear_ephemeral_owner_for_name(&mut state.tombstones, &node.name);
+        let ephemeral_owner = if reason == TombstoneReason::Expired
+            && node.ephemeral
+            && node.parent.is_none()
+            && node.delegation.is_none()
+            && !node.hostname.is_empty()
+        {
+            node.join_key_id.map(|join_key_id| EphemeralOwner {
+                name: node.name.clone(),
+                join_key_id,
+                hostname: node.hostname.clone(),
+            })
+        } else {
+            None
+        };
         state.tombstones.push(Tombstone {
             id: node.id,
             reason,
             at: now,
+            ephemeral_owner,
         });
         for child in &state.nodes {
             if child.parent == Some(parent) {
@@ -6578,6 +7226,7 @@ mod tests {
                     delegation: None,
                     parent: None,
                     offers: Offers::default(),
+                    peer_relay_excluded: false,
                 });
             }
             guard.selector_generation = guard.selector_generation.saturating_add(1);
@@ -6657,6 +7306,7 @@ mod tests {
             delegation: None,
             parent: None,
             offers: Offers::default(),
+            peer_relay_excluded: false,
         };
         {
             let mut guard = server.lock();
@@ -9349,6 +9999,7 @@ mod tests {
             delegation: None,
             parent: None,
             offers: Offers::default(),
+            peer_relay_excluded: false,
         }
     }
 
@@ -10354,6 +11005,401 @@ mod tests {
             !ids.contains(&NodeId::from_bytes(key(2))),
             "offline unpaused ephemeral node must be reaped"
         );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn same_key_ephemeral_replacement_preserves_name_and_policy_within_security_bounds() {
+        let (directory, report) = initialized("ephemeral-replace");
+        let permanent_secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let addr: SocketAddr = "127.0.0.1:1000".parse().expect("address");
+
+        // Operator A reusable ephemeral key.
+        let (_, op_a_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("k8s-svc")],
+                ephemeral: true,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("op A key");
+        // Operator B reusable ephemeral key (different key, same tags).
+        let (_, op_b_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![tag("k8s-svc")],
+                ephemeral: true,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("op B key");
+
+        // External caller peer + permanent node.
+        let caller = server
+            .register(
+                key(1),
+                registration(
+                    Some("caller"),
+                    Some(permanent_secret.as_str()),
+                    "caller-host",
+                ),
+                addr,
+            )
+            .expect("caller");
+        assert_eq!(caller.name.as_str(), "caller");
+        let perm = server
+            .register(
+                key(2),
+                registration(
+                    Some("perm-db"),
+                    Some(permanent_secret.as_str()),
+                    "k8s-svc:c/default/perm-db",
+                ),
+                addr,
+            )
+            .expect("perm");
+        assert_eq!(perm.name.as_str(), "perm-db");
+
+        // Operator A creates ephemeral proxy for Service default/web.
+        let svc_host = "k8s-svc:lab/default/web";
+        let first = server
+            .register(
+                key(10),
+                registration(Some("web-default"), Some(op_a_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("first proxy");
+        assert_eq!(first.name.as_str(), "web-default");
+
+        // Apply policy explicitly targeting `node:web-default`.
+        apply_test_policy(
+            &server,
+            r#"{"rules":[{"src":["node:caller"],"dst":["node:web-default"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}"#,
+        );
+
+        // Simulate abrupt pod death (offline without logout).
+        server.offline(key(10));
+
+        // Security boundary 1: a different ephemeral key (Operator B) MUST NOT
+        // replace Operator A's node even with identical name and hostname.
+        let hijacker = server
+            .register(
+                key(11),
+                registration(Some("web-default"), Some(op_b_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("different key falls back");
+        assert_eq!(hijacker.name.as_str(), "web-default-2");
+
+        // Security boundary 2: same Operator A key with a DIFFERENT Service
+        // hostname MUST NOT replace default/web.
+        let other_svc = server
+            .register(
+                key(12),
+                registration(
+                    Some("web-default"),
+                    Some(op_a_secret.as_str()),
+                    "k8s-svc:lab/other/web",
+                ),
+                addr,
+            )
+            .expect("different service falls back");
+        assert_eq!(other_svc.name.as_str(), "web-default-3");
+
+        // Security boundary 3: ephemeral key MUST NOT replace a permanent node.
+        let perm_try = server
+            .register(
+                key(13),
+                registration(
+                    Some("perm-db"),
+                    Some(op_a_secret.as_str()),
+                    "k8s-svc:c/default/perm-db",
+                ),
+                addr,
+            )
+            .expect("permanent node protected");
+        assert_eq!(perm_try.name.as_str(), "perm-db-2");
+
+        // Happy path: recreated proxy pod for default/web uses Operator A key +
+        // same explicit name + same Service hostname -> replaces key(10) in place,
+        // keeps `web-default`, leaves zero offline ghost, and keeps policy rule live.
+        let replacement = server
+            .register(
+                key(14),
+                registration(Some("web-default"), Some(op_a_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("replacement");
+        assert_eq!(replacement.name.as_str(), "web-default");
+
+        let snap = server.snapshot();
+        assert!(
+            !snap
+                .nodes
+                .iter()
+                .any(|n| n.id == NodeId::from_bytes(key(10))),
+            "old force-killed ephemeral node must be removed"
+        );
+        let new_node = snap
+            .nodes
+            .iter()
+            .find(|n| n.id == NodeId::from_bytes(key(14)))
+            .expect("new node present");
+        assert_eq!(new_node.name.as_str(), "web-default");
+        assert!(new_node.online);
+        assert!(new_node.ephemeral);
+
+        // Policy `node:caller -> node:web-default tcp:80` must immediately apply to key(14).
+        let map = server.netmap_for(key(1)).expect("caller netmap");
+        let peer = map
+            .peers
+            .iter()
+            .find(|p| p.key == NodeId::from_bytes(key(14)))
+            .expect("caller sees replacement web-default via node: policy");
+        assert_eq!(peer.name.as_str(), "web-default");
+        assert!(!map
+            .peers
+            .iter()
+            .any(|p| p.key == NodeId::from_bytes(key(10))));
+
+        // Security boundary 4: after graceful logout removes `web-default`,
+        // another key or another Service hostname MUST NOT reclaim the
+        // policy-referenced name, whereas the exact same workload (same join
+        // key + same hostname) MAY reclaim it cleanly.
+        server.logout(key(14)).expect("logout");
+        let hijacker_after_logout = server
+            .register(
+                key(15),
+                registration(Some("web-default"), Some(op_b_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("other key after logout");
+        assert_eq!(
+            hijacker_after_logout.name.as_str(),
+            "web-default-4",
+            "different key must not reclaim policy-referenced name after logout"
+        );
+        let other_svc_after_logout = server
+            .register(
+                key(16),
+                registration(
+                    Some("web-default"),
+                    Some(op_a_secret.as_str()),
+                    "k8s-svc:lab/other/web",
+                ),
+                addr,
+            )
+            .expect("other service after logout");
+        assert_eq!(
+            other_svc_after_logout.name.as_str(),
+            "web-default-5",
+            "different service hostname must not reclaim policy-referenced name after logout"
+        );
+        let same_svc_after_logout = server
+            .register(
+                key(17),
+                registration(Some("web-default"), Some(op_a_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("same workload reclaims after logout");
+        assert_eq!(same_svc_after_logout.name.as_str(), "web-default");
+
+        // Security boundary 5: after an explicit admin removal, even the same
+        // workload MUST NOT reclaim the policy-referenced name.
+        server
+            .remove_node(&same_svc_after_logout.name)
+            .expect("admin remove");
+        let after_admin_remove = server
+            .register(
+                key(18),
+                registration(Some("web-default"), Some(op_a_secret.as_str()), svc_host),
+                addr,
+            )
+            .expect("register after admin remove");
+        assert_eq!(
+            after_admin_remove.name.as_str(),
+            "web-default-6",
+            "admin-removed policy-referenced name must stay reserved"
+        );
+
+        // Security boundary 6 (takeover invalidation): if `op_a` logs out of
+        // `handoff-app`, then a permanent node legitimately takes `handoff-app`,
+        // policy binds `node:handoff-app`, and the permanent node later expires,
+        // `op_a` MUST NOT use its stale logout tombstone to reclaim `handoff-app`.
+        let handoff_host = "k8s-svc:lab/default/handoff-app";
+        let e1 = server
+            .register(
+                key(19),
+                registration(
+                    Some("handoff-app"),
+                    Some(op_a_secret.as_str()),
+                    handoff_host,
+                ),
+                addr,
+            )
+            .expect("e1");
+        assert_eq!(e1.name.as_str(), "handoff-app");
+        server.logout(key(19)).expect("e1 logout");
+
+        let (_, expiring_perm_secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: Some(60),
+                max_uses: Some(1),
+                delegable: None,
+            })
+            .expect("expiring perm key");
+        let perm_takeover = server
+            .register(
+                key(20),
+                registration(
+                    Some("handoff-app"),
+                    Some(expiring_perm_secret.as_str()),
+                    "perm-host",
+                ),
+                addr,
+            )
+            .expect("permanent node takes over handoff-app");
+        assert_eq!(perm_takeover.name.as_str(), "handoff-app");
+
+        apply_test_policy(
+            &server,
+            r#"{"rules":[{"src":["node:caller"],"dst":["node:handoff-app"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}"#,
+        );
+        let future = unix_now() + 3600;
+        let reaped = server
+            .reap_locked(&mut server.lock(), future)
+            .expect("reap expired permanent node");
+        assert!(reaped >= 1, "expired permanent node must be reaped");
+
+        let stale_attempt = server
+            .register(
+                key(21),
+                registration(
+                    Some("handoff-app"),
+                    Some(op_a_secret.as_str()),
+                    handoff_host,
+                ),
+                addr,
+            )
+            .expect("stale ephemeral owner falls back");
+        assert_eq!(
+            stale_attempt.name.as_str(),
+            "handoff-app-2",
+            "stale logout tombstone must not hijack a name taken over by another node"
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn tombstone_json_without_ephemeral_owner_remains_backward_compatible() {
+        let id = NodeId::from_bytes(key(99));
+        let legacy_json = serde_json::json!({
+            "id": id,
+            "reason": "expired",
+            "at": 1_760_000_000u64,
+        });
+        let decoded: Tombstone =
+            serde_json::from_value(legacy_json).expect("decode legacy tombstone");
+        assert_eq!(decoded.id, id);
+        assert_eq!(decoded.reason, TombstoneReason::Expired);
+        assert_eq!(decoded.at, 1_760_000_000);
+        assert!(decoded.ephemeral_owner.is_none());
+        let encoded = serde_json::to_value(&decoded).expect("encode tombstone");
+        assert!(
+            encoded.get("ephemeral_owner").is_none(),
+            "ephemeral_owner: None must be omitted on serialization"
+        );
+    }
+
+    #[test]
+    fn concurrent_reconnect_set_peer_relay_receives_initial_snapshot() {
+        let (directory, report) = initialized("peer-relay-reconnect");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open server");
+        let addr: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        let node_key = key(77);
+        server
+            .register(
+                node_key,
+                registration(Some("reconn-host"), Some(secret.as_str()), "host-a"),
+                addr,
+            )
+            .expect("register");
+        server
+            .set_endpoints(
+                node_key,
+                &SetEndpointsParams {
+                    candidates: vec![Endpoint {
+                        kind: latchet_proto::netmap::EndpointKind::Host,
+                        addr: EndpointAddr::parse("198.51.100.10:50000").unwrap(),
+                    }],
+                    home_relay: None,
+                },
+            )
+            .expect("set_endpoints");
+        server
+            .report_paths(
+                node_key,
+                ReportPathsParams {
+                    direct_peers: vec![],
+                    udp_relay_ok: true,
+                },
+            )
+            .expect("report_paths");
+        let net_id = server.snapshot().network.id;
+
+        // First connection subscribes and sends set_peer_relay -> receives v1 snapshot.
+        let mut rx1 = server
+            .subscribe_peer_relay(&net_id, node_key)
+            .expect("subscribe conn 1");
+        server
+            .set_peer_relay(
+                node_key,
+                SetPeerRelayParams {
+                    capable: true,
+                    offer_host: true,
+                },
+                addr,
+            )
+            .expect("set_peer_relay conn 1");
+        let ev1 = rx1.try_recv().expect("conn 1 initial peer_relays");
+        let PushEvent::PeerRelays(pr1) = ev1 else {
+            panic!("expected PeerRelays");
+        };
+        assert!(pr1.host_allowed);
+        assert_eq!(pr1.version, 1);
+
+        // Concurrent second connection arrives BEFORE conn 1 closes and sends set_peer_relay.
+        let mut rx2 = server
+            .subscribe_peer_relay(&net_id, node_key)
+            .expect("subscribe conn 2");
+        server
+            .set_peer_relay(
+                node_key,
+                SetPeerRelayParams {
+                    capable: true,
+                    offer_host: true,
+                },
+                addr,
+            )
+            .expect("set_peer_relay conn 2");
+        let ev2 = rx2
+            .try_recv()
+            .expect("conn 2 must immediately receive initial peer_relays snapshot");
+        let PushEvent::PeerRelays(pr2) = ev2 else {
+            panic!("expected PeerRelays");
+        };
+        assert!(pr2.host_allowed);
+        assert!(pr2.version > pr1.version, "version must stay monotonic");
+
         let _ = fs::remove_dir_all(&directory);
     }
 }

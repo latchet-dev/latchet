@@ -270,6 +270,7 @@ impl Relay {
         let multihop_enabled = config.routing_table.is_some();
         let poll_interval = config.routing_table_poll_interval;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let forward_limits = config.limits.to_forward_limits();
         let inner = Arc::new(RelayInner {
             udp: udp.into_iter().map(Arc::new).collect(),
             auth,
@@ -291,9 +292,9 @@ impl Relay {
             limits: config.limits,
             state: Mutex::new(State {
                 sessions: SessionTable::new(config.limits.max_sessions),
-                preauth: PreAuthLimiter::new(config.limits),
-                networks: NetworkTable::new(config.limits),
-                total: TotalByteLimiter::new(config.limits),
+                preauth: PreAuthLimiter::new(forward_limits),
+                networks: NetworkTable::new(forward_limits),
+                total: TotalByteLimiter::new(forward_limits),
                 probes: NatProbes::default(),
                 pair_limits: RelayPairTable::new(config.limits),
                 demand: DemandTable::default(),
@@ -471,7 +472,10 @@ impl Relay {
     /// dropped after the protocol's grace period. A standalone relay never calls
     /// it, so its configured list stays fixed.
     pub fn set_server_keys(&self, server_keys: Vec<NodeId>) -> Result<(), RelayError> {
-        self.inner.auth.set_server_keys(server_keys)
+        self.inner
+            .auth
+            .set_server_keys(server_keys)
+            .map_err(RelayError::from)
     }
 
     /// A handle that stops the relay from another task.
@@ -1379,7 +1383,7 @@ fn insert_session(
         now_ms,
         grant.exp,
         outbound,
-        &inner.limits,
+        &inner.limits.to_forward_limits(),
     );
     session.set_multihop(grant.mh, grant.cp);
     match sessions.insert(key, session) {

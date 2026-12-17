@@ -61,6 +61,11 @@ With `--user`, the node starts when you log in: a systemd user service on
 Linux, a LaunchAgent on macOS. If Linux has no user systemd, the node runs in
 the background and does not start again after a reboot. A user service stops
 when your last session ends, because the installer does not turn on lingering.
+The installer puts `latchet` in `~/.local/bin` and does not edit your shell
+profile; if `~/.local/bin` is not already on `PATH`, run the command the
+installer prints (for example
+`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`) and open a new
+terminal, or call `~/.local/bin/latchet` directly.
 
 With `--local-proxy`, a node installed with `--user` also points the system's
 automatic proxy setting (PAC) at the proxy, so browsers open private DNS names
@@ -190,11 +195,23 @@ See [Windows](node-networking.md#windows).
 
 ## Docker
 
+### Choose a Docker setup
+
+Pick the setup that matches what needs to reach what:
+
+- **Publish a container's service to other nodes:** run Latchet beside the app on the same Docker network (or as a sidecar with `network_mode: service:latchet`) and declare `LATCHET_EXPOSE`. No TUN device or extra capabilities are needed (`cap_drop: [ALL]`).
+- **Let one container reach other nodes:** attach the app to a Latchet sidecar (`network_mode: service:latchet`) and declare `LATCHET_FORWARD` for fixed ports on `127.0.0.1`, or run the sidecar with `--tun` and `--dns=resolv-conf` (`--user 0`, `/dev/net/tun`, `NET_ADMIN`, `LATCHET_STATE_DIR=/var/lib/latchet-tun`; see [Container-only access](#container-only-access-network_mode-servicelatchet)) to reach peers over the shared TUN interface and DNS.
+- **Let the whole host reach the private network from Docker:** run Latchet with `network_mode: host` and `--tun` (`--user 0`, `/dev/net/tun`, `NET_ADMIN`, `LATCHET_STATE_DIR=/var/lib/latchet-tun`, plus `-v /etc/hosts:/etc/hosts` or `-v /etc/resolv.conf:/etc/resolv.conf` with `--dns=resolv-conf`; see [Host-wide access](#host-wide-access-network_mode-host)).
+- **Both:** combine `LATCHET_EXPOSE` with `LATCHET_FORWARD` or `--tun` in the same Latchet container.
+
 Set `LATCHET_JOIN` on first start using the official image
 `ghcr.io/latchet-dev/latchet:latest` (or pin a release tag such as `0.2.0`). The
-image is built for amd64, arm64 and riscv64. Keep the
-`/var/lib/latchet` volume across container replacements to preserve node
-identity.
+image is built for amd64, arm64 and riscv64. It runs as the non-root user
+`latchet` (uid `10001`) with `LATCHET_STATE_DIR=/var/lib/latchet` already set
+and owned by `10001:10001`. Mount a named volume at `/var/lib/latchet` (and
+omit `--state-dir`) to preserve node identity across container replacements; if
+you bind-mount a host directory or pass a custom `--state-dir`, `chown 10001:10001`
+that directory first.
 
 Declare exposed services, local forwards, and router consent through environment
 variables (`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`) or a mounted
@@ -237,14 +254,133 @@ services:
     restart: unless-stopped
 ~~~
 
-For TUN mode, pass `/dev/net/tun`, `NET_ADMIN`, and `--tun`:
+### TUN mode in Docker
+
+TUN mode in Docker requires a Linux host with `/dev/net/tun`. The official image
+defaults to the non-root `latchet` user (uid 10001), where `--cap-add NET_ADMIN`
+does not grant effective capabilities. To run TUN mode with least privilege,
+pass `--user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true`
+and use `LATCHET_STATE_DIR=/var/lib/latchet-tun` (a root-owned directory in the
+image, so uid 0 needs only `CAP_NET_ADMIN` — no `CAP_DAC_OVERRIDE` or `CAP_NET_RAW`).
+Default non-TUN containers (`compose-node.yml`, `compose-sidecar.yml`) stay
+unprivileged with `cap_drop: [ALL]`.
+
+#### Host-wide access (`network_mode: host`)
+
+Runs the TUN device in the Linux host's network namespace so every program on
+the host reaches peers by name, like installing the CLI directly on the host.
+**Warning:** this modifies the host's routing table (adds `latchet0` and routes
+for the local address block and approved route targets) and edits the host's
+`/etc/hosts` (plus `/etc/resolv.conf` if you mount it with `--dns=resolv-conf`).
+
+Mounting `/etc/hosts:/etc/hosts` works on every Linux host (including hosts
+running `systemd-resolved`) for node names and exact custom names. On hosts
+whose `/etc/resolv.conf` is a regular file (not a `systemd-resolved` symlink),
+also mount `/etc/resolv.conf:/etc/resolv.conf` and add `--dns=resolv-conf` for
+full DNS (search domains, wildcards, and routed host names):
 
 ~~~sh
-docker run -d --name latchet-tun --restart unless-stopped -e LATCHET_JOIN \
-    --user 0 --device /dev/net/tun --cap-add NET_ADMIN \
-    -v latchet-tun-state:/var/lib/latchet ghcr.io/latchet-dev/latchet:latest \
-    up --state-dir /var/lib/latchet --tun
+docker run -d --name latchet-tun --restart unless-stopped \
+    --network host \
+    --user 0 --cap-drop ALL --cap-add NET_ADMIN \
+    --security-opt no-new-privileges:true \
+    --device /dev/net/tun \
+    -e LATCHET_JOIN \
+    -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
+    -v latchet-tun-state:/var/lib/latchet-tun \
+    -v /etc/hosts:/etc/hosts \
+    ghcr.io/latchet-dev/latchet:latest \
+    up --tun
+# Add `-v /etc/resolv.conf:/etc/resolv.conf` and `--dns=resolv-conf` on hosts
+# with a plain /etc/resolv.conf (skip when /etc/resolv.conf is a symlink to
+# systemd-resolved).
 ~~~
+
+With Docker Compose:
+
+~~~yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:latest
+    network_mode: host
+    user: "0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    devices: ["/dev/net/tun"]
+    command: ["up", "--tun"]
+    environment:
+      LATCHET_STATE_DIR: /var/lib/latchet-tun
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+    volumes:
+      - latchet-tun-state:/var/lib/latchet-tun
+      - /etc/hosts:/etc/hosts
+      # Optional on hosts with a plain /etc/resolv.conf (not systemd-resolved):
+      # - /etc/resolv.conf:/etc/resolv.conf
+      # and change command to: ["up", "--tun", "--dns=resolv-conf"]
+    restart: unless-stopped
+
+volumes:
+  latchet-tun-state:
+~~~
+
+#### Container-only access (`network_mode: service:latchet`)
+
+Keeps the TUN device, routes, and DNS strictly inside the `latchet` container's
+own network namespace without changing the host's routing table or DNS. Other
+containers attach to `latchet`'s network namespace and share `latchet0`,
+`/etc/hosts`, and `/etc/resolv.conf`:
+
+~~~sh
+docker run -d --name latchet-tun --restart unless-stopped \
+    --user 0 --cap-drop ALL --cap-add NET_ADMIN \
+    --security-opt no-new-privileges:true \
+    --device /dev/net/tun \
+    -e LATCHET_JOIN \
+    -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
+    -v latchet-tun-state:/var/lib/latchet-tun \
+    ghcr.io/latchet-dev/latchet:latest \
+    up --tun --dns=resolv-conf
+
+# Any app container sharing latchet-tun's network namespace reaches peers by name:
+docker run --rm --network container:latchet-tun \
+    curlimages/curl:latest http://db.latchet.internal:8080/
+~~~
+
+With Docker Compose:
+
+~~~yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:latest
+    user: "0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    devices: ["/dev/net/tun"]
+    command: ["up", "--tun", "--dns=resolv-conf"]
+    environment:
+      LATCHET_STATE_DIR: /var/lib/latchet-tun
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+    volumes:
+      - latchet-tun-state:/var/lib/latchet-tun
+    restart: unless-stopped
+
+  app:
+    image: your-app:latest
+    network_mode: service:latchet
+    depends_on:
+      latchet:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  latchet-tun-state:
+~~~
+
+Because Docker recreates a container's network namespace when that container
+restarts, restart attached `service:latchet` containers after restarting
+`latchet` (for example `docker compose restart latchet && docker compose restart app`).
 
 ## Kubernetes
 

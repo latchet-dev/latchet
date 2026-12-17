@@ -266,6 +266,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-graviola",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "socket2",
@@ -283,6 +284,7 @@ version = "0.1.0"
 dependencies = [
  "latchet-core",
  "latchet-proto",
+ "latchet-relay-core",
  "latchet-server",
  "ring",
  "serde_json",
@@ -318,6 +320,7 @@ dependencies = [
  "hex",
  "latchet-core",
  "latchet-proto",
+ "latchet-relay-core",
  "latchet-sys",
  "ring",
  "rustls",
@@ -328,6 +331,16 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "latchet-relay-core"
+version = "0.2.0"
+dependencies = [
+ "latchet-proto",
+ "ring",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

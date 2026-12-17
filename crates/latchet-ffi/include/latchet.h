@@ -215,13 +215,27 @@ void latchet_string_free(char * text);
 int32_t latchet_up(const latchet_options * options, latchet_node * out_node, char ** out_error);
 
 /*
+ * Stops a node, releases its handle, and reports any internal failure instead
+ * of swallowing it.
+ *
+ * The call waits up to ten seconds for the node's shutdown. Releasing a
+ * handle that is not a live node succeeds and does nothing.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_up or zero. out_error
+ * may be null or point to a writable char *.
+ */
+int32_t latchet_node_close(latchet_node node, char ** out_error);
+
+/*
  * Stops a node and releases its handle.
  *
  * The call waits up to ten seconds for the node's shutdown. The shutdown
  * belongs to the node: if it takes longer, it still runs to its end after
  * this call returned. Releasing a handle that is not a live node does
- * nothing, so the call is safe to repeat. The call has no error channel: use
- * latchet_shutdown first when the outcome matters.
+ * nothing, so the call is safe to repeat. Prefer latchet_node_close when
+ * the caller can handle an error.
  *
  * Safety:
  *
@@ -243,10 +257,25 @@ void latchet_node_free(latchet_node node);
 int32_t latchet_listen(latchet_node node, uint16_t port, int32_t timeout_ms, latchet_listener * out_listener, char ** out_error);
 
 /*
+ * Stops publishing a port and releases the listener handle, reporting any
+ * internal failure through out_error.
+ *
+ * A connection already handed out stays open until its descriptor is closed.
+ * Closing an invalid or already-closed handle succeeds without error.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_listen or zero, and
+ * out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_listener_close(latchet_listener listener, char ** out_error);
+
+/*
  * Stops publishing a port and releases the listener handle.
  *
  * A connection already handed out stays open until its descriptor is closed.
- * Releasing an invalid handle does nothing.
+ * Releasing an invalid handle does nothing. Prefer latchet_listener_close
+ * when the caller can handle an error.
  *
  * Safety:
  *
@@ -354,6 +383,22 @@ int32_t latchet_forward(latchet_node node, uint16_t local_port, const char * tar
 int32_t latchet_proxy(latchet_node node, int32_t timeout_ms, latchet_service * out_service, char ** out_url, char ** out_socks5_url, char ** out_error);
 
 /*
+ * Releases a local service handle, reporting any internal failure through
+ * out_error.
+ *
+ * Exposing and forwarding stop taking new connections; the proxy stops
+ * listening. Closing an invalid or already-closed handle succeeds without
+ * error.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_expose, latchet_forward or
+ * latchet_proxy, or zero, and out_error must be null or writable for one
+ * string pointer.
+ */
+int32_t latchet_service_close(latchet_service service, char ** out_error);
+
+/*
  * Releases a local service handle.
  *
  * Exposing and forwarding stop taking new connections; the proxy stops
@@ -378,6 +423,20 @@ void latchet_service_free(latchet_service service);
  * out_listener must be writable for one handle.
  */
 int32_t latchet_bind_udp(latchet_node node, uint16_t port, int32_t timeout_ms, latchet_udp_listener * out_listener, char ** out_error);
+
+/*
+ * Stops publishing a UDP port and releases its handle, reporting any internal
+ * failure through out_error.
+ *
+ * A receive that is already waiting wakes up and reports the cancelled
+ * error. Closing an invalid or already-closed handle succeeds without error.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_bind_udp or zero, and
+ * out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_udp_listener_close(latchet_udp_listener listener, char ** out_error);
 
 /*
  * Stops publishing a UDP port and releases its handle.
@@ -440,6 +499,21 @@ int32_t latchet_udp_send_to(latchet_udp_listener listener, const char * peer, co
  * handle.
  */
 int32_t latchet_dial_udp(latchet_node node, const char * target, uint16_t port, int32_t timeout_ms, latchet_udp_socket * out_socket, char ** out_error);
+
+/*
+ * Releases a UDP association, reporting any internal failure through
+ * out_error.
+ *
+ * A receive that is already waiting wakes up and reports the end of the
+ * association. Closing an invalid or already-closed handle succeeds without
+ * error.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_dial_udp or zero, and
+ * out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_udp_socket_close(latchet_udp_socket socket, char ** out_error);
 
 /*
  * Releases a UDP association.
@@ -564,6 +638,21 @@ int32_t latchet_mint_join_token(latchet_node node, const char * tags_json, uint3
  * The handle must be a value this library returned or zero.
  */
 int32_t latchet_stream_wait_closed(latchet_stream stream, int32_t timeout_ms, char ** out_error);
+
+/*
+ * Releases a stream handle, reporting any internal failure through
+ * out_error.
+ *
+ * This releases the handle only; the descriptor stays open until the caller
+ * closes it. Closing an invalid or already-closed handle succeeds without
+ * error.
+ *
+ * Safety:
+ *
+ * The handle must be a value this library returned or zero, and out_error
+ * must be null or writable for one string pointer.
+ */
+int32_t latchet_stream_close(latchet_stream stream, char ** out_error);
 
 /*
  * Releases a stream handle.

@@ -32,7 +32,11 @@ for crate in latchet-proto latchet-core latchet; do
 done
 [ "$(json_field https://pypi.org/pypi/latchet/json 'd["info"]["version"]')" = "$VERSION" ] && ok "PyPI latchet is $VERSION" || bad "PyPI latchet is $VERSION"
 wheels="$(json_field "https://pypi.org/pypi/latchet/$VERSION/json" 'len(d["urls"])' 2>/dev/null || echo 0)"
-[ "$wheels" -ge 8 ] && ok "PyPI $VERSION has 7 wheels and the source ($wheels files)" || bad "PyPI $VERSION has 7 wheels and the source ($wheels files)"
+[ "$wheels" -ge 10 ] && ok "PyPI $VERSION has 9 wheels and the source ($wheels files)" || bad "PyPI $VERSION has 9 wheels and the source ($wheels files)"
+for tag in musllinux_1_2_x86_64 musllinux_1_2_aarch64; do
+    has_tag="$(json_field "https://pypi.org/pypi/latchet/$VERSION/json" "any('$tag' in u['filename'] for u in d['urls'])" 2>/dev/null || echo False)"
+    [ "$has_tag" = True ] && ok "PyPI $VERSION has $tag wheel" || bad "PyPI $VERSION has $tag wheel"
+done
 for pkg in latchet latchet-linux-x64-gnu latchet-linux-x64-musl latchet-linux-arm64-gnu latchet-linux-riscv64-gnu \
     latchet-darwin-x64 latchet-darwin-arm64 latchet-win32-arm64-msvc; do
     check "npm $pkg@$VERSION" has "https://registry.npmjs.org/$pkg/$VERSION"

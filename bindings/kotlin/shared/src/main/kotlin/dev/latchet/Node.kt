@@ -108,15 +108,49 @@ class Node internal constructor(
      */
     override fun close() {
         if (closed.getAndSet(true)) return
+        var firstError: Throwable? = null
+        fun record(error: Throwable) {
+            if (firstError == null) {
+                firstError = error
+            } else {
+                firstError!!.addSuppressed(error)
+            }
+        }
         // UDP receives and accepts that are already waiting wake up when their
         // handle is released, so release those before the node.
-        for (item in listeners.toList()) item.close()
+        val owned = listeners.toList()
         listeners.clear()
-        for (service in services.toList()) Native.serviceFree(service)
+        for (item in owned) {
+            try {
+                item.close()
+            } catch (error: Throwable) {
+                record(error)
+            }
+        }
+        val held = services.toList()
         services.clear()
+        for (service in held) {
+            try {
+                Native.serviceFree(service)
+            } catch (error: Throwable) {
+                record(error)
+            }
+        }
         // The node owns its shutdown: a wait that runs out does not stop it.
-        Native.shutdown(handle, 5_000)
-        Native.nodeFree(handle)
+        // Always release the node handle (and any state-dir lock) even if an
+        // earlier handle close failed.
+        try {
+            Native.shutdown(handle, 5_000)
+        } catch (error: Throwable) {
+            record(error)
+        } finally {
+            try {
+                Native.nodeFree(handle)
+            } catch (error: Throwable) {
+                record(error)
+            }
+        }
+        if (firstError != null) throw firstError!!
     }
 
     /** [close] without blocking the caller's thread. */
@@ -279,6 +313,9 @@ class Node internal constructor(
         open()
         return Status.parse(blockingCall { Native.statusJson(handle) })
     }
+
+    /** The name the control plane assigned to this node (may carry a numeric suffix if the requested name was taken). */
+    suspend fun name(): String? = status().name
 
     /** The members this node can see. */
     suspend fun peers(): List<PeerStatus> = status().peers
@@ -464,7 +501,10 @@ class Listener internal constructor(
     /** Stops publishing the port. Connections already accepted stay open until they are closed. */
     override fun close() {
         if (closed.getAndSet(true)) return
-        Native.listenerFree(handle)
-        node.forget(this)
+        try {
+            Native.listenerFree(handle)
+        } finally {
+            node.forget(this)
+        }
     }
 }

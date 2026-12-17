@@ -1,4 +1,4 @@
-<!-- source-sha256: ab29399eba35fe19ad6e578883c26734559deb50e27132615602aa72c8d4581f -->
+<!-- source-sha256: 3824557777694a8e9617eef8abbe38b91d7b699dcfa66598dcf936f83ca28d53 -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
@@ -9,7 +9,16 @@ Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Ko
 pip install latchet
 ```
 
-需要 Python 3.9 或更新版本。预编译的 wheel 覆盖 Linux x86_64、aarch64 和 riscv64（glibc 2.31 或更新）、macOS x86_64 和 arm64、Windows x64 和 arm64。其他平台从源码包编译。
+需要 Python 3.9 或更新版本。预编译的 `cp39-abi3` wheel 覆盖以下平台：
+
+| 操作系统 | 架构 | libc / wheel 标签 |
+|---|---|---|
+| Linux（glibc 2.31+） | `x86_64`、`aarch64`、`riscv64` | `manylinux_2_31` |
+| Linux（musl 1.2+，Alpine） | `x86_64`、`aarch64` | `musllinux_1_2` |
+| macOS | `x86_64`、`arm64` | `macosx` |
+| Windows | `x64`、`arm64` | `win_amd64`、`win_arm64` |
+
+其他平台（例如 `riscv64` 上的 Alpine）会从源码包编译，需要 C 编译器、libc 头文件和 Rust 1.89 或更新版本（Alpine 上执行 `apk add gcc musl-dev libgcc rust cargo`）。
 
 ## Node.js
 
@@ -27,9 +36,9 @@ cargo add latchet
 
 需要 Rust 1.89 或更新版本。
 
-在 Linux x86_64 上实测（`v0.2.0`）：默认多出 **7.0 MiB** 二进制体积（把下面的设置加进 `Cargo.toml` 后是 **3.9 MiB**），空闲时多占 **6.7 MiB** 内存（[体积与内存表](../resource-usage.md)）。
+在 Linux x86_64 上实测（`v0.2.0`）：默认多出 **6.7 MiB** 二进制体积（把下面的设置加进 `Cargo.toml` 后是 **3.7 MiB**），空闲时多占 **6.7 MiB** 内存（[体积与内存表](../resource-usage.md)）。
 
-Cargo 不会继承依赖库里的 `[profile.release]`。把下面这段加进你应用的 `Cargo.toml`，Linux x86_64 上多出的体积可以降到 **3.9 MiB**：
+Cargo 不会继承依赖库里的 `[profile.release]`。把下面这段加进你应用的 `Cargo.toml`，Linux x86_64 上多出的体积可以降到 **3.7 MiB**：
 
 ```toml
 [profile.release]
@@ -107,4 +116,4 @@ pip install "./latchet-${VERSION}-cp39-abi3-manylinux_2_31_x86_64.whl"
 npm install "./latchet-${VERSION}.tgz"
 ```
 
-Rust 源码包（`latchet-rust-${VERSION}.tar.gz`）解压后，在 `Cargo.toml` 里用 `path` 依赖指向里面的 `crates/latchet`；Go 源码包（`latchet-go-${VERSION}.tar.gz`）解压后在里面运行 `make build`，再用 `go.mod` 里的 `replace` 指向它。
+Rust 源码包（`latchet-rust-${VERSION}.tar.gz`）解压后，在 `Cargo.toml` 里用 `path` 依赖指向里面的 `crates/latchet`；Go 源码包（`latchet-go-${VERSION}.tar.gz`）解压后在里面运行 `make build`，再用 `go.mod` 里的 `replace` 指向它。离线的 Alpine Linux（musl）主机可以在联网机器上先从 PyPI 拉取 `musllinux_1_2` wheel（`pip download --only-binary=:all: --platform musllinux_1_2_x86_64 --python-version 39 --implementation cp --abi abi3 latchet`，ARM64 换用 `musllinux_1_2_aarch64`），再把 `.whl` 文件拷过去安装。

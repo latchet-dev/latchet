@@ -21,6 +21,7 @@ type Listener struct {
 
 	closed    atomic.Bool
 	closeOnce sync.Once
+	closeErr  error
 }
 
 // Accept waits for the next connection from the network.
@@ -60,10 +61,12 @@ func (l *Listener) Accept() (net.Conn, error) {
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
 		l.closed.Store(true)
-		ffiListenerFree(l.handle)
+		if failure := ffiListenerClose(l.handle); failure != nil {
+			l.closeErr = failure
+		}
 		l.node.forgetListener(l)
 	})
-	return nil
+	return l.closeErr
 }
 
 // Addr returns the published port.

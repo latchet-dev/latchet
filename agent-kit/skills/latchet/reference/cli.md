@@ -10,7 +10,7 @@ accepts these global flags:
 | `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. |
 
 Errors, also with `--json`, are one object printed on standard output, with
-exit status 1:
+exit status 1 (including command-line argument and subcommand parse errors, which report `invalid_argument`):
 
 ```json
 {
@@ -81,20 +81,29 @@ and run `latchet up`:
 latchet up --name api --state-dir /tmp/state-api
 ```
 
-`latchet up` runs the daemon in the foreground. Once connected, it prints the
-network it joined; if no join key is present yet (such as while waiting on
-`--join-file`), it prints next steps (`latchet login` or `latchet up --join-file`).
+`latchet up` runs the daemon in the foreground. `--name` is a requested name on
+the first registration: in an unlocked network, if another node already holds
+that name, the control plane assigns a numbered suffix (such as `api-2`) and
+logs a warning; in a locked network, a collision fails with `name_taken`. Once
+connected, it prints the network it joined; if no join key is present yet (such
+as while waiting on `--join-file`), it prints next steps (`latchet login` or
+`latchet up --join-file`).
 When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
 installation already exists on the machine, `latchet up` exits non-zero and
 points to that service instead of starting a second daemon; pass `--state-dir`
 explicitly if you want another daemon.
 
-From another terminal, use the same state directory to inspect or stop the node:
+From another terminal, use the same state directory to inspect or stop a CLI
+daemon (embedded SDK nodes run inside their host application without a
+`daemon.sock`, so CLI commands pointed at an SDK state directory report
+`not_running` and name the running SDK process instead of inspecting or stopping
+it):
 
 ```sh
 latchet status --json --state-dir /tmp/state-api
 latchet status --live --state-dir /tmp/state-api    # exit 0 while daemon is healthy
 latchet status --ready --state-dir /tmp/state-api   # exit 0 when the node can reach peers
+latchet version --json                              # print version and commit (same as --version --json)
 latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
@@ -106,13 +115,15 @@ latchet uninstall --purge --yes --json              # also log out and delete st
 In containers and Kubernetes, declare these at startup:
 
 * `--config <file>` (`LATCHET_CONFIG`): line-based config (`expose ...`,
-  `forward ...`, `router on|off`, `local-proxy [<address>:<port>]`) or JSON (`"local_proxy"`),
+  `forward ...`, `router on|off`, `relay on|off`, `local-proxy [<address>:<port>]`) or JSON (`"local_proxy"`, `"relay"`),
   watched for live reloads (including Kubernetes ConfigMap updates) without
   restarting. The `local-proxy` address is read once, at start.
 * `--expose <spec>` (`LATCHET_EXPOSE`) and `--forward <spec>` (`LATCHET_FORWARD`):
   repeatable CLI flags or semicolon/newline-separated environment variables with
   the arguments of `latchet expose add` and `latchet forward add`.
 * `LATCHET_ROUTER`: `on`/`off` (`true`/`false`, `1`/`0`).
+* `--relay <on|off>` (`LATCHET_RELAY`): enable or disable peer-relay hosting at
+  start (default `on` for daemons).
 * `--join-file <file>` (`LATCHET_JOIN_FILE`): on the first start, wait for a
   mounted Secret file to become non-empty.
 * `--state-secret <secret>` (`LATCHET_STATE_SECRET`, optional
@@ -126,30 +137,38 @@ Change a setting of a node with `latchet set <setting> <value>`:
 ```sh
 latchet set router on --state-dir /tmp/connector1     # no restart needed
 latchet set router off --state-dir /tmp/connector1    # refuses from the next request
+latchet set relay off                                 # stop peer-relay hosting immediately
+latchet set relay on                                  # re-enable peer-relay hosting
 latchet set tun on
 latchet set gateway on
 latchet set local-proxy on                            # or off, or 127.0.0.1:<port>
 ```
 
-The four settings are `router`, `tun`, `gateway` and `local-proxy`. Each one is
-saved in the state directory and kept at the next start. `router` switches at once.
+The five settings are `router`, `relay`, `tun`, `gateway` and `local-proxy`. Each one is
+saved in the state directory and kept at the next start. `router` and `relay` switch at once
+without restarting the daemon (`relay` defaults to `on` for eligible daemons; setting `relay off`
+tears down hosted peer-relay sessions immediately and cannot be overridden by an administrator).
 The other three make the daemon start the node again inside its own process, which
 takes a few seconds and keeps the identity of the node. If the new setting cannot
 start, for example because there is no permission for TUN, the node goes back to
 the previous settings and `latchet set` prints why. `tun` and `gateway` need the
 permission the installer grants with `--tun` and `--gateway`. A setting that the
-start command (`latchet up --tun`, `--gateway`, `--router`, `--local-proxy`,
-`LATCHET_ROUTER`, `LATCHET_LOCAL_PROXY`) or the `--config` file declares wins at
+start command (`latchet up --tun`, `--gateway`, `--router`, `--relay`, `--local-proxy`,
+`LATCHET_ROUTER`, `LATCHET_RELAY`, `LATCHET_LOCAL_PROXY`) or the `--config` file declares wins at
 every start, and `latchet set` refuses to change it; change it where the node is
 started. A node started with `--ephemeral` saves no settings, so `latchet set`
 refuses there too. With no daemon running, `latchet set` saves the setting, and
 the node uses it when it starts.
 
 `latchet status` prints one line with the current values, for example
-`settings router off, tun off, gateway off, local-proxy off`. A setting declared at
+`settings router off, tun off, gateway off, local-proxy off, relay on`, plus a
+`Peer relay:` line showing aggregate hosting state (`forwarding`, `standby`,
+`disabled_local`, `excluded_admin`, or `ineligible`) without exposing relayed peer
+identities. A setting declared at
 start shows ` (start option)` after its value. In `status --json` they are under
 `settings`, with `declared` listing the declared ones and `error` saying why the
-last change could not be applied.
+last change could not be applied, and aggregate peer-relay counters are under
+`peer_relay`.
 
 To start with a setting instead, pass the flag:
 
@@ -197,9 +216,23 @@ Output of `latchet status --json`, trimmed to the fields explained below:
   "access": {"mode": "tun", "wanted": "tun"},
   "settings": {
     "router": false,
+    "relay": true,
     "tun": true,
     "gateway": false,
     "local_proxy": "127.0.0.1:7378"
+  },
+  "peer_relay": {
+    "state": "standby",
+    "local_enabled": true,
+    "admin_allowed": true,
+    "active_sessions": 0,
+    "max_sessions": 64,
+    "rate_bps": 0,
+    "cap_bps": 10485760,
+    "forwarded_bytes_in": 0,
+    "forwarded_bytes_out": 0,
+    "forwarded_packets": 0,
+    "dropped_rate_limit": 0
   },
   "saved": {
     "expose": [{"proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8080"}],
@@ -311,7 +344,10 @@ latchet forward                    # list the forwards of this node
 ```
 
 `del` is also `rm` or `remove`, and the lists are also `latchet expose ls` (or
-`list`) and `latchet forward ls`.
+`list`) and `latchet forward ls`. To change the target of an existing published
+port or local forward, delete it first and add the new one (for example
+`latchet expose del 8000 && latchet expose add 8000 --target 127.0.0.1:9000`, or
+`latchet forward del 18000 && latchet forward add 18000 api:8080`).
 
 A node started with `--ephemeral` saves nothing: its ports and forwards last
 until the daemon stops. `latchet logout` deletes them with the rest of
@@ -581,8 +617,10 @@ cross-organization authorization signatures (see
 }
 ```
 
+`--connect <node>:<port>` tests reaching another peer across the network (not this node itself; run `latchet services` to verify a local port). It automatically probes UDP when the peer publishes only UDP on that port; pass `udp:<node>:<port>` or `tcp:<node>:<port>` to force a transport protocol.
+
 Pass `--report [<path>]` to write a redacted diagnostic JSON file (default
-`latchet-doctor-report.json`, capped at 256 KiB; never sent over the network).
+`latchet-doctor-report.json`, mode `0600` owner-only, capped at 256 KiB; never sent over the network).
 
 ## Uninstall
 

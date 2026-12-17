@@ -107,6 +107,8 @@ pub struct DeclarativeConfig {
     pub forwards: Vec<DeclarativeForward>,
     /// Desired router consent, when declared.
     pub router: Option<bool>,
+    /// Desired peer-relay hosting preference, when declared.
+    pub relay: Option<bool>,
     /// Address of the local proxy, when declared.
     ///
     /// Read once at start: the listener is not rebound when the file changes.
@@ -142,7 +144,10 @@ pub fn parse_local_proxy(text: &str) -> Result<std::net::SocketAddr, String> {
 impl DeclarativeConfig {
     /// True when nothing is declared.
     pub fn is_empty(&self) -> bool {
-        self.exposes.is_empty() && self.forwards.is_empty() && self.router.is_none()
+        self.exposes.is_empty()
+            && self.forwards.is_empty()
+            && self.router.is_none()
+            && self.relay.is_none()
     }
 
     /// Merges static (CLI/environment) entries with a file-backed config.
@@ -155,6 +160,7 @@ impl DeclarativeConfig {
             exposes: Vec::with_capacity(static_cfg.exposes.len() + file_cfg.exposes.len()),
             forwards: Vec::with_capacity(static_cfg.forwards.len() + file_cfg.forwards.len()),
             router: file_cfg.router.or(static_cfg.router),
+            relay: file_cfg.relay.or(static_cfg.relay),
             local_proxy: file_cfg.local_proxy.or(static_cfg.local_proxy),
         };
         combined.exposes.extend(static_cfg.exposes.iter().cloned());
@@ -380,6 +386,23 @@ fn parse_line_config(source: &str, text: &str) -> Result<DeclarativeConfig, Erro
                 }
                 config.router = Some(parse_bool_switch(&location, &tokens[1])?);
             }
+            "relay" => {
+                if tokens.len() != 2 {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidArgument,
+                        format!("{location}: `relay` takes exactly one value (on or off)."),
+                    )
+                    .with_hint("Write `relay on` or `relay off`."));
+                }
+                if config.relay.is_some() {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidArgument,
+                        format!("{location}: `relay` is declared more than once."),
+                    )
+                    .with_hint("Keep a single `relay on` or `relay off` line."));
+                }
+                config.relay = Some(parse_bool_switch(&location, &tokens[1])?);
+            }
             "local-proxy" => {
                 if tokens.len() > 2 || config.local_proxy.is_some() {
                     return Err(ErrorObject::new(
@@ -403,7 +426,7 @@ fn parse_line_config(source: &str, text: &str) -> Result<DeclarativeConfig, Erro
                     format!("{location}: unknown directive `{other}`."),
                 )
                 .with_hint(
-                    "Supported directives are `expose`, `forward`, `router`, and `local-proxy`.",
+                    "Supported directives are `expose`, `forward`, `router`, `relay`, and `local-proxy`.",
                 ));
             }
         }
@@ -907,6 +930,8 @@ struct JsonConfig {
     #[serde(default)]
     router: Option<bool>,
     #[serde(default)]
+    relay: Option<bool>,
+    #[serde(default)]
     local_proxy: Option<JsonLocalProxy>,
 }
 
@@ -962,6 +987,7 @@ fn parse_json_config(source: &str, text: &str) -> Result<DeclarativeConfig, Erro
         exposes: Vec::with_capacity(parsed.expose.len()),
         forwards: Vec::with_capacity(parsed.forward.len()),
         router: parsed.router,
+        relay: parsed.relay,
         local_proxy: match parsed.local_proxy {
             None | Some(JsonLocalProxy::Switch(false)) => None,
             Some(JsonLocalProxy::Switch(true)) => {

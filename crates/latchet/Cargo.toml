@@ -17,10 +17,12 @@ include = ["Cargo.toml", "README.md", "src/**"]
 [dependencies]
 latchet-core = { version = "0.2.0", path = "../latchet-core" }
 latchet-proto = { version = "0.2.0", path = "../latchet-proto" }
-serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [features]
-default = []
+default = ["router"]
+# Enables serving routed requests (Builder::router and Node::set_router). On by
+# default in the Rust SDK; disabled by language bindings that do not expose it.
+router = ["latchet-core/router"]
 # Enables lab-only positive leak control hooks for memory gate verification; off in shipped builds.
 track-alloc = []

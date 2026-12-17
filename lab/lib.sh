@@ -703,7 +703,7 @@ lab_network_init_full() {
     lab_compose exec -T node_wan sh -c "rm -rf $LATCHET_LAB_DATA /tmp/server.out /tmp/server.log /tmp/server2.out /tmp/server2.log /tmp/relay1.out /tmp/relay1.log /tmp/relay2.out /tmp/relay2.log /tmp/node-*.log /tmp/node-*.out" >/dev/null 2>&1 || true
     local out
     out="$(lab_control_init "$@")"
-    LATCHET_LAB_TOKEN=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("join_token") or "")')
+    LATCHET_LAB_TOKEN=$(printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("join_key") or d.get("join_token") or "")')
     LATCHET_LAB_SERVER_KEY=$(printf '%s' "$out" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("server_key") or "")')
     if [ -z "$LATCHET_LAB_TOKEN" ] || { ! lab_cloud_mode && [ -z "$LATCHET_LAB_SERVER_KEY" ]; }; then
         echo "server init failed: $out" >&2

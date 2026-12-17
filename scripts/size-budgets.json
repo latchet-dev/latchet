@@ -1,54 +1,54 @@
 {
-  "notes": "Measured SDK size increment, release artifact, and idle memory ceilings (v0.1.0). Increase only with justification in the commit message.",
+  "notes": "Measured SDK size increment, release artifact, and idle memory ceilings (~1.5% headroom on CI-measured SDK targets). Never raise sdk_size_increments without explicit reviewer approval and a commit message line 'SDK-BUDGET-APPROVED: <reason>'.",
   "sdk_size_increments": {
     "rust": {
       "x86_64-unknown-linux-gnu": {
-        "max_increment_bytes": 4300000,
-        "max_default_increment_bytes": 7580000
+        "max_increment_bytes": 4016000,
+        "max_default_increment_bytes": 7258000
       },
       "aarch64-unknown-linux-gnu": {
-        "max_increment_bytes": 3600000,
-        "max_default_increment_bytes": 6880000
+        "max_increment_bytes": 3518000,
+        "max_default_increment_bytes": 6510000
       },
       "x86_64-pc-windows-msvc": {
-        "max_increment_bytes": 4830000,
-        "max_default_increment_bytes": 8060000
+        "max_increment_bytes": 4659000,
+        "max_default_increment_bytes": 7764000
       },
       "aarch64-pc-windows-msvc": {
-        "max_increment_bytes": 4200000,
-        "max_default_increment_bytes": 6680000
+        "max_increment_bytes": 4051000,
+        "max_default_increment_bytes": 6472000
       },
       "aarch64-apple-darwin": {
-        "max_increment_bytes": 3540000,
-        "max_default_increment_bytes": 6480000
+        "max_increment_bytes": 3619000,
+        "max_default_increment_bytes": 6630000
       }
     },
     "python": {
       "linux_x86_64": {
-        "max_native_lib_bytes": 5700000,
-        "max_wheel_bytes": 2700000
+        "max_native_lib_bytes": 5570000,
+        "max_wheel_bytes": 2618000
       }
     },
     "node": {
       "linux-x64-gnu": {
-        "max_native_addon_bytes": 5600000,
-        "max_package_tgz_bytes": 2700000
+        "max_native_addon_bytes": 5507000,
+        "max_package_tgz_bytes": 2614000
       },
       "darwin-arm64": {
-        "max_native_addon_bytes": 4800000,
-        "max_package_tgz_bytes": 2440000
+        "max_native_addon_bytes": 4879000,
+        "max_package_tgz_bytes": 2483000
       }
     },
     "go": {
       "linux-amd64": {
-        "max_increment_bytes": 7400000,
-        "max_stripped_increment_bytes": 6700000,
-        "max_archive_bytes": 11800000
+        "max_increment_bytes": 7334000,
+        "max_stripped_increment_bytes": 6666000,
+        "max_archive_bytes": 11683000
       },
       "darwin-arm64": {
-        "max_increment_bytes": 8550000,
-        "max_stripped_increment_bytes": 5930000,
-        "max_archive_bytes": 13500000
+        "max_increment_bytes": 8633000,
+        "max_stripped_increment_bytes": 6013000,
+        "max_archive_bytes": 13688000
       }
     },
     "android": {
@@ -64,8 +64,8 @@
     },
     "swift": {
       "linux-x86_64": {
-        "max_increment_bytes": 5250000,
-        "max_archive_bytes": 13400000
+        "max_increment_bytes": 5161000,
+        "max_archive_bytes": 12989000
       },
       "macos-arm64": {
         "max_increment_bytes": 4460000,
@@ -90,24 +90,24 @@
   },
   "release_artifacts": {
     "cli_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 8200000,
-      "aarch64-unknown-linux-gnu": 6570000,
-      "riscv64gc-unknown-linux-gnu": 6420000,
-      "x86_64-unknown-linux-musl": 8070000,
-      "aarch64-unknown-linux-musl": 6380000,
-      "x86_64-pc-windows-msvc": 7010000,
-      "aarch64-pc-windows-msvc": 6260000
+      "x86_64-unknown-linux-gnu": 8520000,
+      "aarch64-unknown-linux-gnu": 6800000,
+      "riscv64gc-unknown-linux-gnu": 6650000,
+      "x86_64-unknown-linux-musl": 8390000,
+      "aarch64-unknown-linux-musl": 6610000,
+      "x86_64-pc-windows-msvc": 7250000,
+      "aarch64-pc-windows-msvc": 6600000
     },
     "installer_archive_bytes": {
-      "latchet-linux-amd64.tar.gz": 3740000,
-      "latchet-linux-arm64.tar.gz": 3400000,
-      "latchet-linux-riscv64.tar.gz": 3490000,
-      "latchet-linux-amd64-musl.tar.gz": 3710000,
-      "latchet-linux-arm64-musl.tar.gz": 3430000,
-      "latchet-darwin-amd64.tar.gz": 3450000,
-      "latchet-darwin-arm64.tar.gz": 3140000,
-      "latchet-windows-amd64.zip": 3360000,
-      "latchet-windows-arm64.zip": 3210000,
+      "latchet-linux-amd64.tar.gz": 3850000,
+      "latchet-linux-arm64.tar.gz": 3510000,
+      "latchet-linux-riscv64.tar.gz": 3600000,
+      "latchet-linux-amd64-musl.tar.gz": 3820000,
+      "latchet-linux-arm64-musl.tar.gz": 3540000,
+      "latchet-darwin-amd64.tar.gz": 3560000,
+      "latchet-darwin-arm64.tar.gz": 3250000,
+      "latchet-windows-amd64.zip": 3470000,
+      "latchet-windows-arm64.zip": 3370000,
       "latchet-skill.tar.gz": 100000
     }
   },

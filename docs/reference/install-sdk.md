@@ -14,9 +14,18 @@ For binary size and memory, see [SDK size and memory](../resource-usage.md).
 pip install latchet
 ```
 
-Python 3.9 or newer. The wheels cover Linux x86_64, aarch64 and riscv64 (glibc
-2.31 or newer), macOS x86_64 and arm64, and Windows x64 and arm64. Other platforms
-build from the source package.
+Python 3.9 or newer. Prebuilt `cp39-abi3` wheels cover:
+
+| OS | Architecture | libc / wheel tag |
+|---|---|---|
+| Linux (glibc 2.31+) | `x86_64`, `aarch64`, `riscv64` | `manylinux_2_31` |
+| Linux (musl 1.2+, Alpine) | `x86_64`, `aarch64` | `musllinux_1_2` |
+| macOS | `x86_64`, `arm64` | `macosx` |
+| Windows | `x64`, `arm64` | `win_amd64`, `win_arm64` |
+
+Other platforms (for example Alpine on `riscv64`) build from the source
+distribution and need a C compiler, libc headers and Rust 1.89 or newer (on
+Alpine: `apk add gcc musl-dev libgcc rust cargo`).
 
 ## Node.js
 
@@ -38,9 +47,9 @@ cargo add latchet
 Requires Rust 1.89 or newer.
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
 
-Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.9 MiB**:
+Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.7 MiB**:
 
 ```toml
 [profile.release]
@@ -140,4 +149,7 @@ npm install "./latchet-${VERSION}.tgz"
 The Rust archive (`latchet-rust-${VERSION}.tar.gz`) is used with a `path`
 dependency on `crates/latchet` inside it; the Go archive
 (`latchet-go-${VERSION}.tar.gz`) is built with `make build` inside it and used
-through a `replace` line in `go.mod`.
+through a `replace` line in `go.mod`. For offline Alpine Linux (musl) hosts,
+download the `musllinux_1_2` wheel from PyPI on a connected machine with
+`pip download --only-binary=:all: --platform musllinux_1_2_x86_64 --python-version 39 --implementation cp --abi abi3 latchet`
+(or `musllinux_1_2_aarch64`) and copy the `.whl` file over.

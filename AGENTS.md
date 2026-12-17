@@ -21,6 +21,11 @@ node has published stays unreachable. A change that makes the default behavior
 wider needs a maintainer's decision before any code is written; open an issue
 first.
 
+Never raise any `sdk_size_increments` entry in `scripts/size-budgets.json` on
+your own. Raising an SDK size budget requires explicit reviewer approval and a
+commit message line `SDK-BUDGET-APPROVED: <reason>`; CI enforces this via
+`scripts/check-size-budgets.py --guard-base-ref`.
+
 ## Security rules
 
 - Do not write cryptography. Do not implement or combine ciphers, key

@@ -18,16 +18,23 @@ use serde_json::Value;
 
 use crate::errors::{ErrorCode, ErrorObject};
 use crate::identity::{JoinSecret, NodeId, NodeName, Tag};
+use crate::ip::EndpointAddr;
 use crate::json::{self, JsonError, MAX_JSON_SAFE_INT};
 use crate::limits::{
     MAX_ACCESS_REQUESTS_LIST, MAX_ACCESS_REQUEST_ID_LEN, MAX_ACCESS_REQUEST_NOTE_LEN,
     MAX_ACCESS_REQUEST_REASON_LEN, MAX_ACCESS_REQUEST_TARGET_LEN, MAX_CLIENT_VERSION_LEN,
-    MAX_CONTROL_FRAME, MAX_ENDPOINTS_PER_PEER, MAX_EVENTS_PER_BATCH, MAX_HOSTNAME_LEN,
-    MAX_MINT_TTL_SECS, MAX_MINT_USES, MAX_SERVICES_PER_NODE, MAX_TAGS_PER_NODE,
+    MAX_CONTROL_FRAME, MAX_DIRECT_PATH_PEERS, MAX_ENDPOINTS_PER_PEER, MAX_EVENTS_PER_BATCH,
+    MAX_HOSTNAME_LEN, MAX_MINT_TTL_SECS, MAX_MINT_USES, MAX_PEER_RELAYS_EVENT,
+    MAX_PEER_RELAY_SCOPED_PEERS, MAX_PEER_RELAY_UDP_ADDRS, MAX_SERVICES_PER_NODE,
+    MAX_TAGS_PER_NODE,
 };
 use crate::naming;
-use crate::netmap::{Endpoint, Netmap, NetmapDelta, NetmapPart, Network, Offers, RelayId, Service};
+use crate::netmap::{
+    peer_relay_id, Endpoint, Netmap, NetmapDelta, NetmapPart, Network, Offers, RelayId,
+    RelayTicket, Service,
+};
 use crate::policy::Proto;
+use crate::relay::{Nonce, NONCE_LEN};
 
 /// Size of the length prefix in front of every frame, in bytes.
 pub const LENGTH_PREFIX_LEN: usize = 4;
@@ -170,6 +177,12 @@ pub enum Method {
     RequestAccess,
     /// Query this node's own access requests and their current status.
     ListAccessRequests,
+    /// Advertise peer-relay capability and local hosting consent.
+    SetPeerRelay,
+    /// Report verified direct peer paths and platform UDP relay reachability.
+    ReportPaths,
+    /// Request NAT hole punching on a peer relay and/or wake a peer to authenticate on it.
+    PeerRelayWake,
 }
 
 impl Method {
@@ -187,6 +200,9 @@ impl Method {
         Method::NetmapResync,
         Method::RequestAccess,
         Method::ListAccessRequests,
+        Method::SetPeerRelay,
+        Method::ReportPaths,
+        Method::PeerRelayWake,
     ];
 
     /// The wire name.
@@ -204,6 +220,9 @@ impl Method {
             Method::NetmapResync => "netmap_resync",
             Method::RequestAccess => "request_access",
             Method::ListAccessRequests => "list_access_requests",
+            Method::SetPeerRelay => "set_peer_relay",
+            Method::ReportPaths => "report_paths",
+            Method::PeerRelayWake => "peer_relay_wake",
         }
     }
 
@@ -222,6 +241,9 @@ impl Method {
             "netmap_resync" => Some(Method::NetmapResync),
             "request_access" => Some(Method::RequestAccess),
             "list_access_requests" => Some(Method::ListAccessRequests),
+            "set_peer_relay" => Some(Method::SetPeerRelay),
+            "report_paths" => Some(Method::ReportPaths),
+            "peer_relay_wake" => Some(Method::PeerRelayWake),
             _ => None,
         }
     }
@@ -539,6 +561,10 @@ pub enum PushEvent {
     Part(Box<NetmapPart>),
     /// Decision notification for an access request submitted by this node.
     AccessRequestUpdate(Box<AccessRequestUpdate>),
+    /// Peer-relay hosting permission and assigned peer-relay candidates with tickets.
+    PeerRelays(Box<PeerRelaysEvent>),
+    /// Control-coordinated peer-relay NAT hole punch (`punch`) or client wake (`wake`).
+    PeerRelayPunch(Box<PeerRelayPunchEvent>),
     /// An event type this version does not implement; the receiver ignores it.
     Unknown {
         /// The event name as sent.
@@ -555,6 +581,8 @@ impl PushEvent {
             PushEvent::Delta(_) => "netmap_delta",
             PushEvent::Part(_) => "netmap_part",
             PushEvent::AccessRequestUpdate(_) => "access_request_update",
+            PushEvent::PeerRelays(_) => "peer_relays",
+            PushEvent::PeerRelayPunch(_) => "peer_relay_punch",
             PushEvent::Unknown { event } => event,
         }
     }
@@ -599,6 +627,27 @@ impl PushEvent {
             update.validate().map_err(|_| FrameError::Schema)?;
             return Ok(PushEvent::AccessRequestUpdate(Box::new(update)));
         }
+        if event == "peer_relays" {
+            // Layered decoding: an invalid peer_relays event is discarded without
+            // tearing down the control connection, and an invalid entry in relays[]
+            // never blocks applying host_allowed: false.
+            return Ok(match PeerRelaysEvent::decode_layered(data) {
+                Some(ev) => PushEvent::PeerRelays(Box::new(ev)),
+                None => PushEvent::Unknown {
+                    event: event.to_owned(),
+                },
+            });
+        }
+        if event == "peer_relay_punch" {
+            // Invalid peer_relay_punch events are dropped silently without
+            // tearing down the control connection.
+            return Ok(match PeerRelayPunchEvent::decode_str_strict(data) {
+                Ok(ev) => PushEvent::PeerRelayPunch(Box::new(ev)),
+                Err(_) => PushEvent::Unknown {
+                    event: event.to_owned(),
+                },
+            });
+        }
         if event != "netmap" {
             return Ok(PushEvent::Unknown {
                 event: event.to_owned(),
@@ -625,6 +674,10 @@ impl PushEvent {
             PushEvent::Part(part) => serde_json::to_value(part).map_err(|_| FrameError::Json)?,
             PushEvent::AccessRequestUpdate(update) => {
                 serde_json::to_value(update).map_err(|_| FrameError::Json)?
+            }
+            PushEvent::PeerRelays(ev) => serde_json::to_value(ev).map_err(|_| FrameError::Json)?,
+            PushEvent::PeerRelayPunch(ev) => {
+                serde_json::to_value(ev).map_err(|_| FrameError::Json)?
             }
             PushEvent::Unknown { .. } => Value::Object(Default::default()),
         };
@@ -1551,6 +1604,497 @@ impl AccessRequestUpdate {
             self.decided_at,
         )?;
         Ok(())
+    }
+}
+
+/// Parameters of the `set_peer_relay` method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetPeerRelayParams {
+    /// Must be `true`; indicates the node understands `peer_relays` and `peer_relay_punch`.
+    pub capable: bool,
+    /// `true` only for non-mobile daemon nodes with local relay setting `on`.
+    pub offer_host: bool,
+}
+
+impl SetPeerRelayParams {
+    /// Validates the `set_peer_relay` parameters against the protocol rules.
+    pub fn validate(&self) -> Result<(), ErrorObject> {
+        if !self.capable {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "set_peer_relay requires capable to be true",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One verified direct UDP peer path entry reported by `report_paths`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectPeerPath {
+    /// Peer node identity (64 lowercase hex).
+    pub peer: NodeId,
+    /// Measured direct smoothed RTT in milliseconds (`0..=65535`).
+    pub rtt_ms: u16,
+}
+
+/// Parameters of the `report_paths` method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportPathsParams {
+    /// Verified direct UDP peer paths, sorted strictly ascending by `peer`, unique (`0..=256`).
+    pub direct_peers: Vec<DirectPeerPath>,
+    /// True when the node currently holds at least one authenticated UDP session to a platform relay.
+    pub udp_relay_ok: bool,
+}
+
+impl ReportPathsParams {
+    /// Validates count, ascending sort order, and uniqueness of `direct_peers`.
+    pub fn validate(&self) -> Result<(), ErrorObject> {
+        let invalid = |msg: &str| ErrorObject::new(ErrorCode::InvalidParams, msg);
+        if self.direct_peers.len() > MAX_DIRECT_PATH_PEERS {
+            return Err(invalid("direct_peers exceeds the maximum of 256 entries"));
+        }
+        for pair in self.direct_peers.windows(2) {
+            if pair[0].peer.as_bytes() >= pair[1].peer.as_bytes() {
+                return Err(invalid(
+                    "direct_peers must be sorted strictly ascending by peer without duplicates",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decodes a 32-character lowercase hexadecimal 16-byte nonce.
+pub fn parse_hex_nonce(text: &str) -> Option<Nonce> {
+    let bytes = text.as_bytes();
+    if bytes.len() != NONCE_LEN * 2 {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; NONCE_LEN];
+    for i in 0..NONCE_LEN {
+        let hi = nibble(bytes[i * 2])?;
+        let lo = nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Parameters of the `peer_relay_wake` method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerRelayWakeParams {
+    /// Peer-relay NodeId currently assigned to the caller.
+    pub relay: NodeId,
+    /// Target peer NodeId in the caller's `peers[]`.
+    pub peer: NodeId,
+    /// 32 lowercase hex chars (16-byte `HELLO` nonce for stateless `CHALLENGE`).
+    pub nonce: String,
+}
+
+impl PeerRelayWakeParams {
+    /// Validates `relay != peer` and strict 32-char lowercase hex `nonce`.
+    pub fn validate(&self) -> Result<(), ErrorObject> {
+        let invalid = |msg: &str| ErrorObject::new(ErrorCode::InvalidParams, msg);
+        if self.relay == self.peer {
+            return Err(invalid("relay and peer must be distinct nodes"));
+        }
+        if parse_hex_nonce(&self.nonce).is_none() {
+            return Err(invalid("nonce must be 32 lowercase hexadecimal characters"));
+        }
+        Ok(())
+    }
+
+    /// Decodes the 16-byte nonce after validation.
+    pub fn decode_nonce(&self) -> Option<Nonce> {
+        parse_hex_nonce(&self.nonce)
+    }
+}
+
+/// One peer-relay candidate delivered inside a `peer_relays` push event.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerRelayCandidate {
+    /// Stable display/path identifier: `"pr-"` + first 16 lowercase hex chars of `key`.
+    pub id: RelayId,
+    /// Peer-relay host NodeId.
+    pub key: NodeId,
+    /// Validated unicast UDP candidates (`1..=4`, unique).
+    pub udp: Vec<EndpointAddr>,
+    /// Platform relay ID where the peer relay is reachable for chaining, or `None`.
+    #[serde(default)]
+    pub home_relay: Option<RelayId>,
+    /// Optional scoping hint listing `peer_relay_capable` peer keys (`0..=256`, sorted unique).
+    #[serde(default)]
+    pub peers: Vec<NodeId>,
+    /// Control-plane-signed `peer-relay-ticket/1` ticket.
+    pub ticket: RelayTicket,
+}
+
+impl fmt::Debug for PeerRelayCandidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerRelayCandidate")
+            .field("id", &self.id)
+            .field("key", &self.key.short())
+            .field("udp", &self.udp)
+            .field("home_relay", &self.home_relay)
+            .field("peers_len", &self.peers.len())
+            .field("ticket", &"<redacted>")
+            .finish()
+    }
+}
+
+impl PeerRelayCandidate {
+    /// Validates candidate id, UDP addresses, and peers list order/uniqueness (without decoding ticket).
+    #[inline(never)]
+    pub fn validate_fields(&self) -> Result<(), FrameError> {
+        if self.id != peer_relay_id(self.key) || !validate_udp_addrs(&self.udp) {
+            return Err(FrameError::Schema);
+        }
+        if self.peers.len() > MAX_PEER_RELAY_SCOPED_PEERS {
+            return Err(FrameError::Schema);
+        }
+        for pair in self.peers.windows(2) {
+            if pair[0].as_bytes() >= pair[1].as_bytes() {
+                return Err(FrameError::Schema);
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates candidate id, UDP addresses, peers list order/uniqueness, and ticket shape.
+    pub fn validate(&self) -> Result<(), FrameError> {
+        self.validate_fields()?;
+        if self.ticket.signature().is_err() || self.ticket.decoded_peer_relay_payload().is_err() {
+            return Err(FrameError::Schema);
+        }
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn validate_udp_addrs(addrs: &[EndpointAddr]) -> bool {
+    if addrs.is_empty() || addrs.len() > MAX_PEER_RELAY_UDP_ADDRS {
+        return false;
+    }
+    for (i, addr) in addrs.iter().enumerate() {
+        if !addr.is_valid_unicast_endpoint() || addrs[..i].contains(addr) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(never)]
+fn parse_udp_addrs(arr: &[Value]) -> Option<Vec<EndpointAddr>> {
+    if arr.len() > MAX_PEER_RELAY_UDP_ADDRS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(EndpointAddr::parse(item.as_str()?).ok()?);
+    }
+    Some(out)
+}
+
+/// Data payload of the `peer_relays` server push event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerRelaysEvent {
+    /// Monotonic per-connection revision (`1..=2^53-1`).
+    pub version: u64,
+    /// True iff the control plane permits this node to host peer relaying.
+    pub host_allowed: bool,
+    /// Assigned peer-relay candidates (`0..=8`, sorted strictly ascending by `key`).
+    pub relays: Vec<PeerRelayCandidate>,
+}
+
+impl PeerRelaysEvent {
+    /// Validates strict top-level fields and every candidate entry.
+    pub fn validate(&self) -> Result<(), FrameError> {
+        if self.version == 0 || self.version > MAX_JSON_SAFE_INT as u64 {
+            return Err(FrameError::Schema);
+        }
+        if self.relays.len() > MAX_PEER_RELAYS_EVENT {
+            return Err(FrameError::Schema);
+        }
+        for pair in self.relays.windows(2) {
+            if pair[0].key.as_bytes() >= pair[1].key.as_bytes() {
+                return Err(FrameError::Schema);
+            }
+        }
+        for candidate in &self.relays {
+            candidate.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Strict bounded decode of a standalone `peer_relays` data JSON object.
+    pub fn decode_strict(bytes: &[u8]) -> Result<Self, FrameError> {
+        if bytes.len() > MAX_CONTROL_FRAME {
+            return Err(FrameError::BadLength(bytes.len()));
+        }
+        json::validate(bytes).map_err(FrameError::from)?;
+        let text = std::str::from_utf8(bytes).map_err(|_| FrameError::Schema)?;
+        let val = json::parse_value_str(text).ok_or(FrameError::Schema)?;
+        let obj = val.as_object().ok_or(FrameError::Schema)?;
+        if obj.len() != 3 {
+            return Err(FrameError::Schema);
+        }
+        let version = obj
+            .get("version")
+            .and_then(Value::as_u64)
+            .ok_or(FrameError::Schema)?;
+        let host_allowed = obj
+            .get("host_allowed")
+            .and_then(Value::as_bool)
+            .ok_or(FrameError::Schema)?;
+        let relays_arr = obj
+            .get("relays")
+            .and_then(Value::as_array)
+            .ok_or(FrameError::Schema)?;
+        if relays_arr.len() > MAX_PEER_RELAYS_EVENT {
+            return Err(FrameError::Schema);
+        }
+        let mut relays = Vec::with_capacity(relays_arr.len());
+        for raw in relays_arr {
+            relays.push(parse_peer_relay_candidate(raw).ok_or(FrameError::Schema)?);
+        }
+        let ev = Self {
+            version,
+            host_allowed,
+            relays,
+        };
+        ev.validate()?;
+        Ok(ev)
+    }
+
+    /// Layered decode used by `PushEvent`: validates strict top-level schema and
+    /// key ordering, then decodes and validates each candidate entry independently
+    /// so a malformed entry cannot block `host_allowed: false` revocation.
+    #[inline(never)]
+    pub fn decode_layered(data: &str) -> Option<Self> {
+        if data.len() > MAX_CONTROL_FRAME {
+            return None;
+        }
+        json::validate(data.as_bytes()).ok()?;
+        let val = json::parse_value_str(data)?;
+        let obj = val.as_object()?;
+        if obj.len() != 3 {
+            return None;
+        }
+        let version = obj.get("version")?.as_u64()?;
+        let host_allowed = obj.get("host_allowed")?.as_bool()?;
+        let relays_arr = obj.get("relays")?.as_array()?;
+        if version == 0
+            || version > MAX_JSON_SAFE_INT as u64
+            || relays_arr.len() > MAX_PEER_RELAYS_EVENT
+        {
+            return None;
+        }
+        let mut prev_key: Option<NodeId> = None;
+        let mut valid_relays = Vec::with_capacity(relays_arr.len());
+        for raw in relays_arr {
+            // Check top-level unique ascending key order across entries that carry a key.
+            if let Some(key) = raw.as_object().and_then(|m| json::map_node_id(m, "key")) {
+                if let Some(prev) = prev_key {
+                    if prev.as_bytes() >= key.as_bytes() {
+                        return None;
+                    }
+                }
+                prev_key = Some(key);
+            }
+            if let Some(candidate) = parse_peer_relay_candidate(raw) {
+                if candidate.validate_fields().is_ok()
+                    && candidate.ticket.signature().is_ok()
+                    && candidate.ticket.decoded_peer_relay_payload().is_ok()
+                {
+                    valid_relays.push(candidate);
+                }
+            }
+        }
+        Some(Self {
+            version,
+            host_allowed,
+            relays: valid_relays,
+        })
+    }
+}
+
+fn parse_peer_relay_candidate(val: &Value) -> Option<PeerRelayCandidate> {
+    let m = val.as_object()?;
+    if !json::has_only_keys(m, &["id", "key", "udp", "home_relay", "peers", "ticket"]) {
+        return None;
+    }
+    let id = RelayId::parse(json::map_str(m, "id")?).ok()?;
+    let key = json::map_node_id(m, "key")?;
+    let udp = parse_udp_addrs(m.get("udp")?.as_array()?)?;
+    let home_relay = match m.get("home_relay") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(RelayId::parse(v.as_str()?).ok()?),
+    };
+    let peers = match m.get("peers") {
+        None => Vec::new(),
+        Some(v) => {
+            let arr = v.as_array()?;
+            if arr.len() > MAX_PEER_RELAY_SCOPED_PEERS {
+                return None;
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(NodeId::from_hex(item.as_str()?).ok()?);
+            }
+            out
+        }
+    };
+    let t = m.get("ticket")?.as_object()?;
+    if t.len() != 2 {
+        return None;
+    }
+    let ticket = RelayTicket {
+        payload: json::map_str(t, "payload")?.to_owned(),
+        sig: json::map_str(t, "sig")?.to_owned(),
+    };
+    Some(PeerRelayCandidate {
+        id,
+        key,
+        udp,
+        home_relay,
+        peers,
+        ticket,
+    })
+}
+
+/// Kind of a `peer_relay_punch` server push event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerRelayPunchKind {
+    /// Instructs a peer-relay host `R` to emit stateless `CHALLENGE` pinhole openers.
+    Punch,
+    /// Instructs a peer `B` to authenticate on peer relay `R`.
+    Wake,
+}
+
+/// Data payload of the `peer_relay_punch` server push event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerRelayPunchEvent {
+    /// `"punch"` or `"wake"`.
+    pub kind: PeerRelayPunchKind,
+    /// Requesting client NodeId (`A`).
+    pub node: NodeId,
+    /// Peer-relay NodeId (`R`).
+    pub relay: NodeId,
+    /// Required 32-char lowercase hex nonce for `"punch"`; omitted for `"wake"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+    /// Required `1..=4` validated unicast UDP endpoints for `"punch"`; omitted for `"wake"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addrs: Option<Vec<EndpointAddr>>,
+}
+
+impl PeerRelayPunchEvent {
+    /// Validates kind-specific required/forbidden fields, nonce hex, and unicast addresses.
+    pub fn validate(&self) -> Result<(), FrameError> {
+        if self.node == self.relay {
+            return Err(FrameError::Schema);
+        }
+        match self.kind {
+            PeerRelayPunchKind::Punch => {
+                let nonce = self.nonce.as_deref().ok_or(FrameError::Schema)?;
+                if parse_hex_nonce(nonce).is_none() {
+                    return Err(FrameError::Schema);
+                }
+                let addrs = self.addrs.as_ref().ok_or(FrameError::Schema)?;
+                if !validate_udp_addrs(addrs) {
+                    return Err(FrameError::Schema);
+                }
+            }
+            PeerRelayPunchKind::Wake => {
+                if self.nonce.is_some() || self.addrs.is_some() {
+                    return Err(FrameError::Schema);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes the 16-byte punch nonce when present and valid.
+    pub fn decode_nonce(&self) -> Option<Nonce> {
+        self.nonce.as_deref().and_then(parse_hex_nonce)
+    }
+
+    /// Strict bounded decode of a standalone `peer_relay_punch` data JSON object.
+    pub fn decode_strict(bytes: &[u8]) -> Result<Self, FrameError> {
+        if bytes.len() > MAX_CONTROL_FRAME {
+            return Err(FrameError::BadLength(bytes.len()));
+        }
+        json::validate(bytes).map_err(FrameError::from)?;
+        let text = std::str::from_utf8(bytes).map_err(|_| FrameError::Schema)?;
+        Self::decode_str_strict(text)
+    }
+
+    #[inline(never)]
+    fn decode_str_strict(data: &str) -> Result<Self, FrameError> {
+        if data.len() > MAX_CONTROL_FRAME {
+            return Err(FrameError::BadLength(data.len()));
+        }
+        let val = json::parse_value_str(data).ok_or(FrameError::Schema)?;
+        let obj = val.as_object().ok_or(FrameError::Schema)?;
+        if !json::has_only_keys(obj, &["kind", "node", "relay", "nonce", "addrs"]) {
+            return Err(FrameError::Schema);
+        }
+        let kind = match json::map_str(obj, "kind") {
+            Some("punch") => PeerRelayPunchKind::Punch,
+            Some("wake") => PeerRelayPunchKind::Wake,
+            _ => return Err(FrameError::Schema),
+        };
+        let node = json::map_node_id(obj, "node").ok_or(FrameError::Schema)?;
+        let relay = json::map_node_id(obj, "relay").ok_or(FrameError::Schema)?;
+        if node == relay {
+            return Err(FrameError::Schema);
+        }
+        let (nonce, addrs) = match kind {
+            PeerRelayPunchKind::Punch => {
+                let n = json::map_str(obj, "nonce").ok_or(FrameError::Schema)?;
+                if parse_hex_nonce(n).is_none() {
+                    return Err(FrameError::Schema);
+                }
+                let a = parse_udp_addrs(
+                    obj.get("addrs")
+                        .and_then(Value::as_array)
+                        .ok_or(FrameError::Schema)?,
+                )
+                .ok_or(FrameError::Schema)?;
+                if !validate_udp_addrs(&a) {
+                    return Err(FrameError::Schema);
+                }
+                (Some(n.to_owned()), Some(a))
+            }
+            PeerRelayPunchKind::Wake => {
+                if !matches!(obj.get("nonce"), None | Some(Value::Null))
+                    || !matches!(obj.get("addrs"), None | Some(Value::Null))
+                {
+                    return Err(FrameError::Schema);
+                }
+                (None, None)
+            }
+        };
+        Ok(Self {
+            kind,
+            node,
+            relay,
+            nonce,
+            addrs,
+        })
     }
 }
 
@@ -2838,5 +3382,214 @@ mod tests {
         assert_eq!(list.validate().unwrap_err().code, ErrorCode::Internal);
         list.requests.pop();
         assert!(list.validate().is_ok());
+    }
+
+    #[test]
+    fn peer_relay_methods_and_params_validate_strictly() {
+        for (wire, method) in [
+            ("set_peer_relay", Method::SetPeerRelay),
+            ("report_paths", Method::ReportPaths),
+            ("peer_relay_wake", Method::PeerRelayWake),
+        ] {
+            assert_eq!(Method::parse(wire), Some(method));
+            assert_eq!(method.as_str(), wire);
+            assert!(Method::ALL.contains(&method));
+        }
+
+        assert!(SetPeerRelayParams {
+            capable: true,
+            offer_host: true,
+        }
+        .validate()
+        .is_ok());
+        assert!(SetPeerRelayParams {
+            capable: false,
+            offer_host: false,
+        }
+        .validate()
+        .is_err());
+
+        let k1 = NodeId::from_bytes([0x01; 32]);
+        let k2 = NodeId::from_bytes([0x02; 32]);
+        assert!(ReportPathsParams {
+            direct_peers: vec![
+                DirectPeerPath {
+                    peer: k1,
+                    rtt_ms: 12
+                },
+                DirectPeerPath {
+                    peer: k2,
+                    rtt_ms: 45
+                },
+            ],
+            udp_relay_ok: true,
+        }
+        .validate()
+        .is_ok());
+        // Unsorted or duplicate peers are rejected.
+        assert!(ReportPathsParams {
+            direct_peers: vec![
+                DirectPeerPath {
+                    peer: k2,
+                    rtt_ms: 12
+                },
+                DirectPeerPath {
+                    peer: k1,
+                    rtt_ms: 45
+                },
+            ],
+            udp_relay_ok: true,
+        }
+        .validate()
+        .is_err());
+        assert!(ReportPathsParams {
+            direct_peers: vec![
+                DirectPeerPath {
+                    peer: k1,
+                    rtt_ms: 12
+                },
+                DirectPeerPath {
+                    peer: k1,
+                    rtt_ms: 12
+                },
+            ],
+            udp_relay_ok: true,
+        }
+        .validate()
+        .is_err());
+
+        let valid_nonce = "0123456789abcdef0123456789abcdef".to_owned();
+        assert!(PeerRelayWakeParams {
+            relay: k1,
+            peer: k2,
+            nonce: valid_nonce.clone(),
+        }
+        .validate()
+        .is_ok());
+        assert!(PeerRelayWakeParams {
+            relay: k1,
+            peer: k1,
+            nonce: valid_nonce,
+        }
+        .validate()
+        .is_err());
+        assert!(PeerRelayWakeParams {
+            relay: k1,
+            peer: k2,
+            nonce: "0123456789ABCDEF0123456789abcdef".to_owned(),
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn peer_relays_layered_decode_preserves_host_allowed_false_on_bad_entry() {
+        let relay_key = NodeId::from_bytes([0x11; 32]);
+        let client_key = NodeId::from_bytes([0x22; 32]);
+        let net = crate::identity::NetworkId::from_bytes([0x33; 16]);
+        let ticket_bytes =
+            crate::netmap::PeerRelayTicketPayload::new(client_key, net, relay_key, 1_760_000_000)
+                .encode()
+                .unwrap();
+        let ticket = RelayTicket::from_raw(&ticket_bytes, &[0xaa; 64]);
+        let valid_candidate = PeerRelayCandidate {
+            id: peer_relay_id(relay_key),
+            key: relay_key,
+            udp: vec![EndpointAddr::parse("203.0.113.10:41234").unwrap()],
+            home_relay: Some(RelayId::parse("r1").unwrap()),
+            peers: vec![client_key],
+            ticket,
+        };
+        let ev = PeerRelaysEvent {
+            version: 7,
+            host_allowed: true,
+            relays: vec![valid_candidate.clone()],
+        };
+        ev.validate().unwrap();
+        let encoded = PushEvent::PeerRelays(Box::new(ev.clone()))
+            .encode()
+            .unwrap();
+        assert_eq!(
+            PushEvent::decode(&encoded).unwrap(),
+            PushEvent::PeerRelays(Box::new(ev))
+        );
+
+        // Host revocation with a malformed second entry still applies host_allowed: false
+        // and keeps the valid first entry.
+        let valid_json = serde_json::to_string(&valid_candidate).unwrap();
+        let bad_entry = format!(
+            r#"{{"id":"pr-0000000000000000","key":"{}","udp":["127.0.0.1:4000"],"ticket":{{"payload":"AA","sig":"AA"}}}}"#,
+            NodeId::from_bytes([0x99; 32]).to_hex()
+        );
+        let frame = format!(
+            r#"{{"event":"peer_relays","data":{{"version":8,"host_allowed":false,"relays":[{valid_json},{bad_entry}]}}}}"#
+        );
+        match PushEvent::decode(frame.as_bytes()).unwrap() {
+            PushEvent::PeerRelays(decoded) => {
+                assert_eq!(decoded.version, 8);
+                assert!(!decoded.host_allowed);
+                assert_eq!(decoded.relays.len(), 1);
+                assert_eq!(decoded.relays[0].key, relay_key);
+            }
+            other => panic!("expected PeerRelays, got {other:?}"),
+        }
+
+        // Invalid top-level version=0 is discarded without returning FrameError.
+        let bad_top =
+            br#"{"event":"peer_relays","data":{"version":0,"host_allowed":false,"relays":[]}}"#;
+        assert!(matches!(
+            PushEvent::decode(bad_top).unwrap(),
+            PushEvent::Unknown { ref event } if event == "peer_relays"
+        ));
+    }
+
+    #[test]
+    fn peer_relay_punch_validates_kind_and_filters_unsafe_addrs() {
+        let node = NodeId::from_bytes([0x11; 32]);
+        let relay = NodeId::from_bytes([0x22; 32]);
+        let punch = PeerRelayPunchEvent {
+            kind: PeerRelayPunchKind::Punch,
+            node,
+            relay,
+            nonce: Some("00112233445566778899aabbccddeeff".to_owned()),
+            addrs: Some(vec![EndpointAddr::parse("198.51.100.7:41000").unwrap()]),
+        };
+        punch.validate().unwrap();
+        let encoded = PushEvent::PeerRelayPunch(Box::new(punch.clone()))
+            .encode()
+            .unwrap();
+        assert_eq!(
+            PushEvent::decode(&encoded).unwrap(),
+            PushEvent::PeerRelayPunch(Box::new(punch))
+        );
+
+        let wake = PeerRelayPunchEvent {
+            kind: PeerRelayPunchKind::Wake,
+            node,
+            relay,
+            nonce: None,
+            addrs: None,
+        };
+        wake.validate().unwrap();
+
+        // Loopback, link-local, multicast, broadcast are all rejected.
+        for bad in [
+            "127.0.0.1:41000",
+            "169.254.1.2:41000",
+            "224.0.0.1:41000",
+            "255.255.255.255:41000",
+            "[::1]:41000",
+            "[fe80::1]:41000",
+            "[ff02::1]:41000",
+        ] {
+            let bad_punch = PeerRelayPunchEvent {
+                kind: PeerRelayPunchKind::Punch,
+                node,
+                relay,
+                nonce: Some("00112233445566778899aabbccddeeff".to_owned()),
+                addrs: Some(vec![EndpointAddr::parse(bad).unwrap()]),
+            };
+            assert!(bad_punch.validate().is_err(), "{bad} must be rejected");
+        }
     }
 }

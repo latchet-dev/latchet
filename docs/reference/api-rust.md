@@ -17,6 +17,14 @@ let node = latchet::Node::builder()
 Pass either `.state_dir(...)` or `.ephemeral()` (`invalid_argument` otherwise).
 Never commit a state directory (`node.key`, mode `0600`).
 
+`.name(...)` is a requested name on the first registration. In an unlocked
+network, if another node already holds that name, the control plane assigns a
+numbered suffix (such as `api-2`), logs a `tracing` warning, and returns the
+assigned name from `node.name()`. In a locked network, a collision fails with
+`name_taken`. An SDK node runs in-process without a CLI daemon socket, so
+inspect and stop it through `node.status()`, `node.peers()`, and
+`node.shutdown()` rather than the CLI.
+
 A node that joined a self-hosted network with a join key carrying the `gateway`
 tag can serve public ingress with `.gateway(true)`.
 
@@ -39,7 +47,9 @@ let mut db = node.dial("db", 5432).await?;
 
 Dropping an `ExposeHandle` or `TcpListener` unpublishes the port. Await
 `stream.wait_closed()` after `AsyncWrite::shutdown` to confirm the peer's
-transport acknowledged all written bytes.
+transport acknowledged all bytes you wrote. `wait_closed()` covers only the
+write direction; read the stream to EOF to receive the peer's reply before
+calling `node.shutdown()`.
 
 ## Shut down
 
@@ -145,9 +155,9 @@ and `hint: String`. Match on `code` (`code.as_str()`); see
 ## Size and memory
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
 
-Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.9 MiB**:
+Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.7 MiB**:
 
 ```toml
 [profile.release]

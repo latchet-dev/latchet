@@ -332,6 +332,11 @@ impl ProxyUrl {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// True when the proxy URL carried a user name or password.
+    pub fn has_auth(&self) -> bool {
+        self.auth.is_some()
+    }
 }
 
 impl fmt::Display for ProxyUrl {

@@ -332,9 +332,12 @@ pub async fn advertise_endpoint(
     bound: SocketAddr,
 ) -> Result<EndpointAddr, ErrorObject> {
     if bound.ip().is_unspecified() {
-        let text = match config.advertise.parse::<IpAddr>() {
+        let advertise_host = latchet_proto::identity::ControlEndpoint::parse(&config.advertise)
+            .map(|endpoint| endpoint.host().to_owned())
+            .unwrap_or_else(|_| config.advertise.clone());
+        let text = match advertise_host.parse::<IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, bound.port()).to_string(),
-            Err(_) => format!("{}:{}", config.advertise, bound.port()),
+            Err(_) => format!("{advertise_host}:{}", bound.port()),
         };
         resolve_advertised(&text).await
     } else {
@@ -384,6 +387,13 @@ mod tests {
         let endpoint = advertised_endpoint(&config, SocketAddr::from(([0, 0, 0, 0], 7301)))
             .await
             .expect("address");
+        assert_eq!(endpoint.to_string(), "203.0.113.9:7301");
+
+        let mut config = test_config(Some("0.0.0.0:7301"));
+        config.advertise = "203.0.113.9:17300".to_owned();
+        let endpoint = advertised_endpoint(&config, SocketAddr::from(([0, 0, 0, 0], 7301)))
+            .await
+            .expect("address with port in advertise");
         assert_eq!(endpoint.to_string(), "203.0.113.9:7301");
     }
 

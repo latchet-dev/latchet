@@ -64,7 +64,23 @@ impl K8sSecretStore {
         secret_name: String,
         namespace_override: Option<String>,
     ) -> Result<Self, ErrorObject> {
-        validate_k8s_name(&secret_name, "Secret name", 253, true)?;
+        Self::from_env_for(
+            secret_name,
+            namespace_override,
+            "Secret name",
+            "--state-secret",
+            "--state-secret-namespace",
+        )
+    }
+
+    fn from_env_for(
+        resource_name: String,
+        namespace_override: Option<String>,
+        name_label: &str,
+        flag_name: &str,
+        ns_flag_name: &str,
+    ) -> Result<Self, ErrorObject> {
+        validate_k8s_name(&resource_name, name_label, 253, true)?;
         let namespace = match namespace_override {
             Some(ns) if !ns.trim().is_empty() => ns.trim().to_owned(),
             _ => {
@@ -78,9 +94,9 @@ impl K8sSecretStore {
                                 ns_path.display()
                             ),
                         )
-                        .with_hint(
-                            "Mount the ServiceAccount token (automountServiceAccountToken: true) or set --state-secret-namespace.",
-                        )
+                        .with_hint(format!(
+                            "Mount the ServiceAccount token (automountServiceAccountToken: true) or set {ns_flag_name}."
+                        ))
                     })?
                     .trim()
                     .to_owned()
@@ -88,7 +104,7 @@ impl K8sSecretStore {
         };
         validate_k8s_name(&namespace, "namespace", 63, false)?;
 
-        let (api_addr, host) = resolve_api_endpoint()?;
+        let (api_addr, host) = resolve_api_endpoint(flag_name)?;
         let server_name = server_name_for_host(&host)?;
 
         let ca_path = std::env::var_os("LATCHET_K8S_CA_FILE")
@@ -125,7 +141,7 @@ impl K8sSecretStore {
             api_addr,
             server_name,
             namespace,
-            secret_name,
+            secret_name: resource_name,
             token_path,
             tls: TlsConnector::from(Arc::new(client_config)),
         })
@@ -404,6 +420,119 @@ impl K8sSecretStore {
     }
 }
 
+/// Public node status mirrored to a Kubernetes ConfigMap for operator status
+/// writeback (no secrets or keys are ever included).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeStatusSnapshot {
+    /// Assigned short node name in the network.
+    pub name: String,
+    /// Network DNS suffix.
+    pub suffix: String,
+    /// Full private DNS name (`<name>.<suffix>`).
+    pub fqdn: String,
+    /// Derived IPv6 Latchet IP.
+    pub ip6: String,
+    /// Public 64-hex NodeId.
+    pub node_id: String,
+    /// True when the node has an active control connection and network map.
+    pub online: bool,
+}
+
+/// Kubernetes ConfigMap client scoped to one status ConfigMap in one namespace.
+#[derive(Clone)]
+pub struct K8sStatusPublisher {
+    store: K8sSecretStore,
+}
+
+impl K8sStatusPublisher {
+    /// Builds a status publisher from the in-cluster ServiceAccount environment.
+    pub fn from_env(
+        configmap_name: String,
+        namespace_override: Option<String>,
+    ) -> Result<Self, ErrorObject> {
+        // Reuse the same in-cluster TLS, CA, token, and name-validation setup.
+        let store = K8sSecretStore::from_env_for(
+            configmap_name,
+            namespace_override,
+            "ConfigMap name",
+            "--status-configmap",
+            "--status-configmap-namespace",
+        )?;
+        Ok(Self { store })
+    }
+
+    /// Patches the status ConfigMap when `snapshot` differs from `last`.
+    pub async fn publish_if_changed(
+        &self,
+        snapshot: &NodeStatusSnapshot,
+        last: &mut Option<NodeStatusSnapshot>,
+    ) -> Result<bool, ErrorObject> {
+        if last.as_ref() == Some(snapshot) {
+            return Ok(false);
+        }
+        let payload = serde_json::to_vec(&json!({
+            "data": {
+                "name": snapshot.name,
+                "suffix": snapshot.suffix,
+                "fqdn": snapshot.fqdn,
+                "ip6": snapshot.ip6,
+                "node_id": snapshot.node_id,
+                "online": if snapshot.online { "true" } else { "false" },
+            }
+        }))
+        .map_err(|_| ErrorObject::new(ErrorCode::Internal, "Could not encode ConfigMap patch."))?;
+        let path = format!(
+            "/api/v1/namespaces/{}/configmaps/{}",
+            self.store.namespace, self.store.secret_name
+        );
+        let response = self
+            .store
+            .request(
+                "PATCH",
+                &path,
+                Some("application/merge-patch+json"),
+                Some(&payload),
+            )
+            .await?;
+        match response.status {
+            200 | 201 => {
+                *last = Some(snapshot.clone());
+                Ok(true)
+            }
+            403 => Err(ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "Kubernetes denied updating ConfigMap {}/{}.",
+                    self.store.namespace, self.store.secret_name
+                ),
+            )
+            .with_hint(format!(
+                "Grant a Role with verbs [get, patch] and resourceNames [{}] on configmaps in namespace {}.",
+                self.store.secret_name, self.store.namespace
+            ))),
+            404 => Err(ErrorObject::new(
+                ErrorCode::NotFound,
+                format!(
+                    "Kubernetes ConfigMap {}/{} does not exist.",
+                    self.store.namespace, self.store.secret_name
+                ),
+            )
+            .with_hint(format!(
+                "Pre-create ConfigMap {} in namespace {} before starting the pod.",
+                self.store.secret_name, self.store.namespace
+            ))),
+            other => Err(ErrorObject::new(
+                ErrorCode::IoError,
+                format!(
+                    "Kubernetes API returned HTTP {other} while updating ConfigMap {}/{}.",
+                    self.store.namespace, self.store.secret_name
+                ),
+            )
+            .with_hint("Check Kubernetes API connectivity and ServiceAccount permissions.")),
+        }
+    }
+}
+
 struct HttpResponse {
     status: u16,
     body: Vec<u8>,
@@ -533,7 +662,7 @@ fn validate_k8s_name(
     Ok(())
 }
 
-fn resolve_api_endpoint() -> Result<(String, String), ErrorObject> {
+fn resolve_api_endpoint(flag_name: &str) -> Result<(String, String), ErrorObject> {
     if let Ok(override_addr) = std::env::var("LATCHET_K8S_API_ADDR") {
         let trimmed = override_addr.trim();
         if !trimmed.is_empty() {
@@ -544,16 +673,16 @@ fn resolve_api_endpoint() -> Result<(String, String), ErrorObject> {
     let host = std::env::var("KUBERNETES_SERVICE_HOST").map_err(|_| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,
-            "KUBERNETES_SERVICE_HOST is not set; --state-secret requires a Kubernetes pod environment.",
+            format!("KUBERNETES_SERVICE_HOST is not set; {flag_name} requires a Kubernetes pod environment."),
         )
-        .with_hint("Run inside Kubernetes or omit --state-secret to store state on disk.")
+        .with_hint(format!("Run inside Kubernetes or omit {flag_name}."))
     })?;
     let port = std::env::var("KUBERNETES_SERVICE_PORT").map_err(|_| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,
-            "KUBERNETES_SERVICE_PORT is not set; --state-secret requires a Kubernetes pod environment.",
+            format!("KUBERNETES_SERVICE_PORT is not set; {flag_name} requires a Kubernetes pod environment."),
         )
-        .with_hint("Run inside Kubernetes or omit --state-secret to store state on disk.")
+        .with_hint(format!("Run inside Kubernetes or omit {flag_name}."))
     })?;
     let host = host.trim().to_owned();
     let port = port.trim();
@@ -886,6 +1015,144 @@ mod tests {
         assert!(reqs[0].starts_with("GET /api/v1/namespaces/latchet/secrets/latchet-state"));
         assert!(reqs[1].starts_with("PATCH /api/v1/namespaces/latchet/secrets/latchet-state"));
         assert!(reqs[2].starts_with("GET /api/v1/namespaces/latchet/secrets/latchet-state"));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn status_publisher_patches_configmap_and_deduplicates() {
+        let (ca_pem, acceptor) = test_tls_server();
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let stored: Arc<Mutex<Map<String, Value>>> = Arc::new(Mutex::new(Map::new()));
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stored_srv = Arc::clone(&stored);
+        let requests_srv = Arc::clone(&requests);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let stored = Arc::clone(&stored_srv);
+                let requests = Arc::clone(&requests_srv);
+                tokio::spawn(async move {
+                    let mut tls = acceptor.accept(tcp).await.expect("tls accept");
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = tls.read(&mut chunk).await.expect("read");
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                    };
+                    let head = std::str::from_utf8(&buf[..header_end])
+                        .expect("utf8")
+                        .to_owned();
+                    let mut content_len = 0usize;
+                    for line in head.split("\r\n").skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + 4 + content_len {
+                        let n = tls.read(&mut chunk).await.expect("read body");
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let req_line = head.split("\r\n").next().unwrap_or_default().to_owned();
+                    requests.lock().expect("reqs").push(req_line);
+                    let patch: Value =
+                        serde_json::from_slice(&buf[header_end + 4..header_end + 4 + content_len])
+                            .expect("patch json");
+                    let resp_body = {
+                        let mut guard = stored.lock().expect("stored");
+                        if let Some(obj) = patch.get("data").and_then(Value::as_object) {
+                            for (k, v) in obj {
+                                guard.insert(k.clone(), v.clone());
+                            }
+                        }
+                        serde_json::to_vec(
+                            &json!({ "apiVersion": "v1", "kind": "ConfigMap", "data": *guard }),
+                        )
+                        .unwrap()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    tls.write_all(resp.as_bytes()).await.expect("write head");
+                    tls.write_all(&resp_body).await.expect("write body");
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("latchet-k8s-status-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ca_file = dir.join("ca.crt");
+        let token_file = dir.join("token");
+        std::fs::write(&ca_file, ca_pem).expect("write ca");
+        std::fs::write(&token_file, "test-sa-token\n").expect("write token");
+
+        let roots =
+            parse_pem_roots(&std::fs::read_to_string(&ca_file).unwrap(), &ca_file).expect("roots");
+        let client_cfg =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let publisher = K8sStatusPublisher {
+            store: K8sSecretStore {
+                api_addr: addr.to_string(),
+                server_name: server_name_for_host("127.0.0.1").unwrap(),
+                namespace: "latchet-system".to_owned(),
+                secret_name: "proxy-web-status".to_owned(),
+                token_path: token_file,
+                tls: TlsConnector::from(Arc::new(client_cfg)),
+            },
+        };
+
+        let snap = NodeStatusSnapshot {
+            name: "web-default".to_owned(),
+            suffix: "latchet.internal".to_owned(),
+            fqdn: "web-default.latchet.internal".to_owned(),
+            ip6: "fd00::1".to_owned(),
+            node_id: "aa".repeat(32),
+            online: true,
+        };
+        let mut last = None;
+        assert!(publisher
+            .publish_if_changed(&snap, &mut last)
+            .await
+            .expect("first publish"));
+        assert!(!publisher
+            .publish_if_changed(&snap, &mut last)
+            .await
+            .expect("second publish deduplicated"));
+
+        let reqs = requests.lock().expect("reqs").clone();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0]
+            .starts_with("PATCH /api/v1/namespaces/latchet-system/configmaps/proxy-web-status"));
+        let data = stored.lock().expect("stored").clone();
+        assert_eq!(data["fqdn"], "web-default.latchet.internal");
+        assert_eq!(data["ip6"], "fd00::1");
+        assert_eq!(data["online"], "true");
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

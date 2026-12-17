@@ -175,7 +175,17 @@ func ffiStreamWaitClosed(stream uint64, timeoutMS int32) *Error {
 	return nil
 }
 
-// ffiStreamFree releases a stream handle; the call has no error channel.
+// ffiStreamClose releases a stream handle and reports any internal failure.
+func ffiStreamClose(stream uint64) *Error {
+	var object *C.char
+	status := C.latchet_stream_close(C.latchet_stream(stream), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
+}
+
+// ffiStreamFree releases a stream handle when the caller is already discarding it.
 func ffiStreamFree(stream uint64) {
 	C.latchet_stream_free(C.latchet_stream(stream))
 }
@@ -191,9 +201,14 @@ func ffiShutdown(node uint64, timeoutMS int32) *Error {
 	return nil
 }
 
-// ffiNodeFree releases a node handle; the call has no error channel.
-func ffiNodeFree(node uint64) {
-	C.latchet_node_free(C.latchet_node(node))
+// ffiNodeClose stops a node, releases its handle, and reports any internal failure.
+func ffiNodeClose(node uint64) *Error {
+	var object *C.char
+	status := C.latchet_node_close(C.latchet_node(node), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
 }
 
 // ffiListen publishes a port.
@@ -207,9 +222,14 @@ func ffiListen(node uint64, port uint16, timeoutMS int32) (uint64, *Error) {
 	return uint64(listener), nil
 }
 
-// ffiListenerFree releases a listener handle; the call has no error channel.
-func ffiListenerFree(listener uint64) {
-	C.latchet_listener_free(C.latchet_listener(listener))
+// ffiListenerClose releases a listener handle and reports any internal failure.
+func ffiListenerClose(listener uint64) *Error {
+	var object *C.char
+	status := C.latchet_listener_close(C.latchet_listener(listener), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
 }
 
 // bridged is one stream as the library hands it over: the handle that names
@@ -285,10 +305,15 @@ func ffiBindUDP(node uint64, port uint16, timeoutMS int32) (uint64, *Error) {
 	return uint64(listener), nil
 }
 
-// ffiUDPListenerFree releases a published UDP port; the call has no error
-// channel.
-func ffiUDPListenerFree(listener uint64) {
-	C.latchet_udp_listener_free(C.latchet_udp_listener(listener))
+// ffiUDPListenerClose releases a published UDP port and reports any internal
+// failure.
+func ffiUDPListenerClose(listener uint64) *Error {
+	var object *C.char
+	status := C.latchet_udp_listener_close(C.latchet_udp_listener(listener), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
 }
 
 // ffiUDPRecvFrom waits for one datagram and returns its bytes and the peer JSON.
@@ -346,7 +371,17 @@ func ffiDialUDP(node uint64, target string, port uint16, timeoutMS int32) (uint6
 	return uint64(socket), nil
 }
 
-// ffiUDPSocketFree releases a UDP association; the call has no error channel.
+// ffiUDPSocketClose releases a UDP association and reports any internal failure.
+func ffiUDPSocketClose(socket uint64) *Error {
+	var object *C.char
+	status := C.latchet_udp_socket_close(C.latchet_udp_socket(socket), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
+}
+
+// ffiUDPSocketFree releases a UDP association when no error can be returned.
 func ffiUDPSocketFree(socket uint64) {
 	C.latchet_udp_socket_free(C.latchet_udp_socket(socket))
 }
@@ -437,7 +472,17 @@ func ffiProxy(node uint64, timeoutMS int32) (uint64, string, string, *Error) {
 	return uint64(service), takeText(url), takeText(socks), nil
 }
 
-// ffiServiceFree releases a service handle; the call has no error channel.
+// ffiServiceClose releases a service handle and reports any internal failure.
+func ffiServiceClose(service uint64) *Error {
+	var object *C.char
+	status := C.latchet_service_close(C.latchet_service(service), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
+}
+
+// ffiServiceFree releases a service handle when no error can be returned.
 func ffiServiceFree(service uint64) {
 	C.latchet_service_free(C.latchet_service(service))
 }

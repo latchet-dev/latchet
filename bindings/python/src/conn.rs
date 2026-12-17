@@ -156,6 +156,7 @@ async fn writer_task(
                 let result = writer.write_all(&bytes).await;
                 pending.fetch_sub(len, Ordering::AcqRel);
                 if result.is_err() {
+                    let _ = writer.shutdown().await;
                     break;
                 }
             }
@@ -170,7 +171,9 @@ async fn writer_task(
             }
         }
     }
-    let _ = finished.send(true);
+    // send_replace updates the stored value even when wait_closed() has not
+    // subscribed yet; watch::Sender::send drops updates with zero receivers.
+    finished.send_replace(true);
 }
 
 /// A connection to a peer: both ends are independent readers and writers.
@@ -272,11 +275,12 @@ impl Conn {
         })
     }
 
-    /// Wait until the peer has acknowledged everything written to this stream.
+    /// Wait until the peer has acknowledged everything written on the write side.
     ///
     /// Closing only queues the FIN; this waits for the peer's transport to
-    /// confirm it received the data. Await it after close() to know the peer
-    /// got everything. raises an error when the peer stopped reading first.
+    /// confirm it received your data. It does not wait for the peer's reply —
+    /// keep reading until ``b""`` before shutting down the node. Raises an
+    /// error when the peer stopped reading first.
     pub fn wait_closed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         py_future(py, async move {
@@ -439,11 +443,12 @@ impl ConnWriter {
         })
     }
 
-    /// Wait until the peer has acknowledged everything written to this stream.
+    /// Wait until the peer has acknowledged everything written on the write side.
     ///
     /// Closing only queues the FIN; this waits for the peer's transport to
-    /// confirm it received the data. Await it after close() to know the peer
-    /// got everything. raises an error when the peer stopped reading first.
+    /// confirm it received your data. It does not wait for the peer's reply —
+    /// keep reading until ``b""`` before shutting down the node. Raises an
+    /// error when the peer stopped reading first.
     pub fn wait_closed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
         py_future(py, async move {

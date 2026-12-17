@@ -251,6 +251,10 @@ struct Credentials {
     ticket: Arc<Mutex<Option<RelayTicket>>>,
 }
 
+/// Optional hook back to [`super::PathLayer`] for non-QUIC relayed frames and `PEER_GONE`.
+#[doc(hidden)]
+pub type PathLayerHook = std::sync::Weak<super::PathLayer>;
+
 /// Everything one relay client task needs.
 pub struct ClientConfig {
     /// Relay identifier, for logs and status.
@@ -299,6 +303,10 @@ pub struct ClientConfig {
     /// the relay announced. Read before every keepalive, so a change applies
     /// from the next one. Only the UDP session uses it.
     pub keepalive_secs: Arc<std::sync::atomic::AtomicU64>,
+    /// Optional weak reference to the owning `PathLayer` for non-QUIC relayed
+    /// payloads (`first_byte < 0x40`) and validated `PEER_GONE(dst)` notifications.
+    #[doc(hidden)]
+    pub path_layer: Option<PathLayerHook>,
 }
 
 /// An authenticated relay session, ready to carry datagrams.
@@ -1055,7 +1063,14 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
                 Some(action) => {
                     let out = drain_outbound(actions, action);
                     for message in out.inbounds {
-                        if handle_inbound(&socket, &mut session.replies, message) {
+                        if handle_inbound(
+                            &socket,
+                            &mut session.replies,
+                            message,
+                            &config.id,
+                            config.relay_key,
+                            config.path_layer.as_ref(),
+                        ) {
                             missed = 0;
                         }
                     }
@@ -1322,7 +1337,14 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                     },
                     Some(_) => {},
                     None => {
-                        if handle_inbound(&socket, &mut replies, message) {
+                        if handle_inbound(
+                            &socket,
+                            &mut replies,
+                            message,
+                            &config.id,
+                            config.relay_key,
+                            config.path_layer.as_ref(),
+                        ) {
                             missed = 0;
                         }
                     }
@@ -1331,7 +1353,14 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
             message = inbound.recv() => match message {
                 None => break Served::Ended,
                 Some(message) => {
-                    if handle_inbound(&socket, &mut replies, message) {
+                    if handle_inbound(
+                        &socket,
+                        &mut replies,
+                        message,
+                        &config.id,
+                        config.relay_key,
+                        config.path_layer.as_ref(),
+                    ) {
                         missed = 0;
                     }
                 }
@@ -1408,9 +1437,25 @@ fn handle_inbound(
     socket: &Arc<PeerSocket>,
     replies: &mut PendingReplies,
     message: RelayMessage,
+    relay_id: &RelayId,
+    relay_key: NodeKey,
+    path_layer: Option<&PathLayerHook>,
 ) -> bool {
     match message {
         RelayMessage::Recv(recv) => {
+            if let Some(&first) = recv.payload.first() {
+                if first < 0x40 {
+                    if let Some(layer) = path_layer.and_then(std::sync::Weak::upgrade) {
+                        let _ = layer.handle_platform_recv_control(
+                            relay_id,
+                            NodeId::from_bytes(relay_key),
+                            recv.src,
+                            &recv.payload,
+                        );
+                        return true;
+                    }
+                }
+            }
             // The decoded payload is a fresh buffer; handing it over without
             // copying it again is what the relay framing already paid for.
             socket.deliver_owned(*recv.src.as_bytes(), recv.payload);
@@ -1420,7 +1465,15 @@ fn handle_inbound(
             replies.keepalive = None;
             true
         }
-        RelayMessage::PeerGone(gone) => replies.peer_gone(gone.nonce, gone.dst),
+        RelayMessage::PeerGone(gone) => {
+            let matched = replies.peer_gone(gone.nonce, gone.dst);
+            if matched {
+                if let Some(layer) = path_layer.and_then(std::sync::Weak::upgrade) {
+                    layer.on_platform_peer_gone(relay_id, NodeId::from_bytes(relay_key), gone.dst);
+                }
+            }
+            matched
+        }
         _ => false,
     }
 }
@@ -1704,6 +1757,7 @@ mod tests {
             },
             proxy: None,
             keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            path_layer: None,
         };
         let client = tokio::spawn(run(config));
 
@@ -1867,6 +1921,7 @@ mod tests {
             fallback: FallbackConfig::default(),
             proxy: None,
             keepalive_secs: Arc::new(AtomicU64::new(2)),
+            path_layer: None,
         }));
 
         tokio::time::timeout(
@@ -1924,20 +1979,78 @@ mod tests {
                 observed_addr: EndpointAddr::parse(endpoint).unwrap(),
             })
         };
-        assert!(!handle_inbound(&socket, &mut replies, ack([2; 16])));
-        assert!(handle_inbound(&socket, &mut replies, ack([1; 16])));
-        assert!(!handle_inbound(&socket, &mut replies, ack([1; 16])));
+        let rid = RelayId::parse("r1").unwrap();
+        let rkey = [9u8; 32];
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            ack([2; 16]),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(handle_inbound(
+            &socket,
+            &mut replies,
+            ack([1; 16]),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            ack([1; 16]),
+            &rid,
+            rkey,
+            None
+        ));
 
         let dst = NodeId::from_bytes([3; 32]);
         let other = NodeId::from_bytes([4; 32]);
         let gone = |nonce, dst| RelayMessage::PeerGone(PeerGone { nonce, dst });
         let send = RelaySend::encode_parts([3; 16], &dst, b"data").unwrap();
-        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], dst),
+            &rid,
+            rkey,
+            None
+        ));
         replies.sent(&send);
-        assert!(!handle_inbound(&socket, &mut replies, gone([1; 16], dst)));
-        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], other)));
-        assert!(handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
-        assert!(!handle_inbound(&socket, &mut replies, gone([3; 16], dst)));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([1; 16], dst),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], other),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], dst),
+            &rid,
+            rkey,
+            None
+        ));
+        assert!(!handle_inbound(
+            &socket,
+            &mut replies,
+            gone([3; 16], dst),
+            &rid,
+            rkey,
+            None
+        ));
     }
 
     fn queued_send(index: u8, len: usize) -> Action {
@@ -2115,6 +2228,7 @@ mod tests {
                 },
                 proxy: None,
                 keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                path_layer: None,
             },
             ProbeRelayTransport::TcpOnly,
         ));

@@ -2,17 +2,21 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::Ipv6Addr;
+#[cfg(feature = "daemon")]
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+#[cfg(feature = "daemon")]
 use std::time::{Duration, Instant};
 
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::Socket;
+#[cfg(feature = "daemon")]
+use socket2::{Domain, Protocol, Type};
 
-use super::{
-    icmp_checksum, temporary_path, validate_icmp_payload, IcmpEchoError, IcmpEchoOutcome,
-    IcmpSupport, Ipv6AddressFlags,
-};
+#[cfg(feature = "daemon")]
+use super::{icmp_checksum, validate_icmp_payload, IcmpEchoError, IcmpEchoOutcome, IcmpSupport};
+use super::{temporary_path, Ipv6AddressFlags};
 
 /// Puts a socket into a reuse port group.
 ///
@@ -36,13 +40,13 @@ pub(crate) fn forbid_fragmentation(socket: &Socket, ipv6: bool) -> io::Result<()
 ///
 /// Only Linux has socket marks; elsewhere the request fails and the caller
 /// reports it, rather than running without the isolation the operator asked for.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "daemon"))]
 pub(crate) fn set_socket_mark<S: std::os::fd::AsFd>(socket: &S, mark: u32) -> io::Result<()> {
     socket2::SockRef::from(socket).set_mark(mark)
 }
 
 /// Socket marks do not exist on this platform.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), feature = "daemon"))]
 pub(crate) fn set_socket_mark<S: std::os::fd::AsFd>(_socket: &S, _mark: u32) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -180,6 +184,7 @@ pub(crate) fn ipv6_address_flags() -> Ipv6AddressFlags {
 /// counters: `VmRSS` is already in kilobytes, so the answer does not depend on
 /// the page size of the host. A Unix without `/proc` has no portable way to read
 /// it and reports `None` instead of guessing.
+#[cfg(feature = "daemon")]
 pub fn process_rss_bytes() -> Option<u64> {
     let status = fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
@@ -238,6 +243,7 @@ impl NetworkMonitor {
 }
 
 /// Checks whether this process can open an unprivileged IPv4 ICMP echo socket.
+#[cfg(feature = "daemon")]
 pub fn probe_unprivileged_icmp() -> IcmpSupport {
     match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)) {
         Ok(_socket) => IcmpSupport {
@@ -256,6 +262,7 @@ pub fn probe_unprivileged_icmp() -> IcmpSupport {
     }
 }
 
+#[cfg(feature = "daemon")]
 fn describe_icmp_refusal(error: &io::Error) -> (String, String) {
     if cfg!(target_os = "linux") {
         let range = fs::read_to_string("/proc/sys/net/ipv4/ping_group_range")
@@ -279,6 +286,7 @@ fn describe_icmp_refusal(error: &io::Error) -> (String, String) {
     }
 }
 
+#[cfg(feature = "daemon")]
 fn is_icmp_unsupported(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
@@ -298,6 +306,7 @@ fn is_icmp_unsupported(error: &io::Error) -> bool {
 /// Uses zero raw sockets and zero Linux capabilities. On non-Linux Unix
 /// platforms (including macOS, whose XNU `SOCK_DGRAM` ICMP sockets do not
 /// deliver ICMP Time Exceeded), explicit-TTL probes return `Unsupported`.
+#[cfg(feature = "daemon")]
 pub fn send_icmp_probe(
     target: Ipv4Addr,
     id: u16,
@@ -404,6 +413,7 @@ pub fn send_icmp_probe(
 /// and waits up to `timeout` for the matching echo reply.
 ///
 /// Uses zero raw sockets and zero Linux capabilities.
+#[cfg(feature = "daemon")]
 pub fn send_icmp_echo(
     target: Ipv4Addr,
     id: u16,
@@ -484,6 +494,7 @@ pub fn send_icmp_echo(
 ///
 /// Linux delivers the bare ICMP message (type 0 first byte); macOS prepends the
 /// IPv4 header (version nibble 4).
+#[cfg(feature = "daemon")]
 fn parse_dgram_icmp_reply(packet: &[u8], expected_seq: u16) -> Option<Vec<u8>> {
     let icmp = if packet.first().is_some_and(|first| (first >> 4) == 4) {
         if packet.len() < 20 {
@@ -515,6 +526,7 @@ fn parse_dgram_icmp_reply(packet: &[u8], expected_seq: u16) -> Option<Vec<u8>> {
 mod icmp_tests {
     use super::*;
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn parses_linux_bare_and_macos_ip_prefixed_echo_replies() {
         let bare = [0u8, 0, 0, 0, 0x12, 0x34, 0x00, 0x05, b'o', b'k'];
@@ -530,6 +542,7 @@ mod icmp_tests {
         assert_eq!(parse_dgram_icmp_reply(&with_ip, 5), None);
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn send_icmp_echo_rejects_oversized_payload_before_socket() {
         let oversized = vec![0u8; latchet_proto::limits::MAX_ICMP_ECHO_PAYLOAD + 1];

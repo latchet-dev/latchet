@@ -1,4 +1,4 @@
-<!-- source-sha256: 62c49edfe598338ff9889615021b62d16de9e1c69a5bdd03df11d98967193a31 -->
+<!-- source-sha256: ee8116eac14b2c47a23b5562e840ec46dbd5fd0f687b087c7968db345f0b74bd -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -38,7 +38,7 @@ sudo latchet status
 | `--kind <computer|server>` | 覆盖自动判断的节点类型（`computer` 默认开启 TUN，`server` 默认基础接入）。 |
 | `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
 
-用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。
+用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。安装脚本把 `latchet` 放到 `~/.local/bin`，不会自动改你的 shell 配置文件；如果 `~/.local/bin` 还没在 `PATH` 里，照着安装脚本最后打印的命令执行一次（比如 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`）再重开终端，或者直接用 `~/.local/bin/latchet` 调用。
 
 `--local-proxy` 配合 `--user` 安装时，Latchet 还会把系统的自动代理（PAC）指向这个代理，浏览器就能直接打开私有域名。Linux GNOME 和 KDE 上只对当前用户生效，macOS 上对整台机器生效。已有系统代理时不会覆盖。系统安装、root 运行和 `--ephemeral` 节点不改系统代理，只打印 PAC 地址。`curl` 和 `git` 要用的话，运行 `eval "$(latchet local-proxy --env)"`。已经装好的节点，运行 `latchet set local-proxy on` 打开它。
 
@@ -121,7 +121,16 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 ## Docker
 
-用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.2.0`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构。重建容器时保留 `/var/lib/latchet` 数据卷，节点身份才不会变。
+### 选哪种做法
+
+按谁要访问谁来选对应写法：
+
+- **把容器里的服务提供给其他节点**：在同一个 Docker 网络里旁挂一个 Latchet 容器（或用 `network_mode: service:latchet` 做 sidecar），用 `LATCHET_EXPOSE` 声明要发布的端口；不需要 TUN 或额外权限（保持 `cap_drop: [ALL]`）。
+- **让某个容器访问其他节点**：把应用容器通过 `network_mode: service:latchet` 挂到 Latchet sidecar 上，访问固定端口用 `LATCHET_FORWARD` 转到 `127.0.0.1`，需要通过共享 TUN 网卡与 DNS 访问其他节点就给 sidecar 开 `--tun --dns=resolv-conf`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN`、`LATCHET_STATE_DIR=/var/lib/latchet-tun`，见[只给其他容器使用](#只给其他容器使用network_mode-servicelatchet)）。
+- **用 Docker 让整台宿主机访问私网**：给 Latchet 容器配 `network_mode: host` 并开启 `--tun`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN`、`LATCHET_STATE_DIR=/var/lib/latchet-tun`，并挂载 `/etc/hosts` 或配合 `/etc/resolv.conf` 与 `--dns=resolv-conf`，见[宿主机全局访问私网](#宿主机全局访问私网network_mode-host)）。
+- **两者都要**：在同一个 Latchet 容器里同时配置 `LATCHET_EXPOSE` 和 `LATCHET_FORWARD`（或 `--tun`）。
+
+用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.2.0`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构，默认以非 root 用户 `latchet`（uid `10001`）运行，环境变量 `LATCHET_STATE_DIR` 默认指向 `/var/lib/latchet`（属主 `10001:10001`）。把命名卷挂到 `/var/lib/latchet` 就能在重建容器时保留节点身份；如果改用宿主机目录挂载或自定义 `--state-dir`，请先对该目录执行 `chown 10001:10001`。
 
 发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明：
 
@@ -161,18 +170,116 @@ services:
     restart: unless-stopped
 ~~~
 
-要用 TUN 模式，需要传入 `/dev/net/tun`、`NET_ADMIN` 和 `--tun`：
+### 在 Docker 里开启 TUN 模式
+
+Docker 里的 TUN 模式需要 Linux 宿主机提供 `/dev/net/tun`。官方镜像默认以非 root 用户 `latchet`（uid 10001）运行，此时单独加 `--cap-add NET_ADMIN` 不会拿到有效 capability。为了把权限收窄到最低，需要同时传 `--user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true` 并把状态目录设为 `LATCHET_STATE_DIR=/var/lib/latchet-tun`（镜像里该目录属主为 root，所以 uid 0 仅保留 `CAP_NET_ADMIN` 一项权限，不需要 `CAP_DAC_OVERRIDE` 或 `CAP_NET_RAW`）。不开 TUN 的默认用法（`compose-node.yml`、`compose-sidecar.yml`）仍保持非 root 和 `cap_drop: [ALL]` 不变。
+
+#### 宿主机全局访问私网（`network_mode: host`）
+
+让 TUN 网卡直接建在 Linux 宿主机的网络命名空间里，宿主机上所有程序都能按节点名访问私网，效果等同于直接在宿主机安装 CLI。**注意**：这种模式会修改宿主机路由表（添加 `latchet0` 以及本机地址块和放行路由目标的路由），并编辑宿主机的 `/etc/hosts`（若挂载了 `/etc/resolv.conf` 且传了 `--dns=resolv-conf`，也会改写宿主机 `/etc/resolv.conf`）。
+
+挂载 `/etc/hosts:/etc/hosts` 在所有 Linux 宿主机上都可用（包括使用 `systemd-resolved` 的系统），能解析节点名和精确自定义名。如果宿主机的 `/etc/resolv.conf` 是普通文件（不是 `systemd-resolved` 管理的符号链接），可以再挂载 `/etc/resolv.conf:/etc/resolv.conf` 并加上 `--dns=resolv-conf`，获得完整 DNS 解析（搜索域、通配符和路由域名）：
 
 ~~~sh
-docker run -d --name latchet-tun --restart unless-stopped -e LATCHET_JOIN \
-    --user 0 --device /dev/net/tun --cap-add NET_ADMIN \
-    -v latchet-tun-state:/var/lib/latchet ghcr.io/latchet-dev/latchet:latest \
-    up --state-dir /var/lib/latchet --tun
+docker run -d --name latchet-tun --restart unless-stopped \
+    --network host \
+    --user 0 --cap-drop ALL --cap-add NET_ADMIN \
+    --security-opt no-new-privileges:true \
+    --device /dev/net/tun \
+    -e LATCHET_JOIN \
+    -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
+    -v latchet-tun-state:/var/lib/latchet-tun \
+    -v /etc/hosts:/etc/hosts \
+    ghcr.io/latchet-dev/latchet:latest \
+    up --tun
+# 宿主机 /etc/resolv.conf 为普通文件（非 systemd-resolved 符号链接）时，
+# 可额外加上 `-v /etc/resolv.conf:/etc/resolv.conf` 并把启动参数改为 `up --tun --dns=resolv-conf`。
 ~~~
+
+Docker Compose 写法：
+
+~~~yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:latest
+    network_mode: host
+    user: "0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    devices: ["/dev/net/tun"]
+    command: ["up", "--tun"]
+    environment:
+      LATCHET_STATE_DIR: /var/lib/latchet-tun
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+    volumes:
+      - latchet-tun-state:/var/lib/latchet-tun
+      - /etc/hosts:/etc/hosts
+      # 宿主机 /etc/resolv.conf 为普通文件（非 systemd-resolved）时可取消注释：
+      # - /etc/resolv.conf:/etc/resolv.conf
+      # 并将 command 改为：["up", "--tun", "--dns=resolv-conf"]
+    restart: unless-stopped
+
+volumes:
+  latchet-tun-state:
+~~~
+
+#### 只给其他容器使用（`network_mode: service:latchet`）
+
+TUN 网卡、路由和 DNS 都只留在 `latchet` 容器自己的网络命名空间里，不改动宿主机的路由表和 DNS。应用容器通过 `--network container:latchet-tun` 或 `network_mode: service:latchet` 接入，共用 `latchet0`、`/etc/hosts` 和 `/etc/resolv.conf`：
+
+~~~sh
+docker run -d --name latchet-tun --restart unless-stopped \
+    --user 0 --cap-drop ALL --cap-add NET_ADMIN \
+    --security-opt no-new-privileges:true \
+    --device /dev/net/tun \
+    -e LATCHET_JOIN \
+    -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
+    -v latchet-tun-state:/var/lib/latchet-tun \
+    ghcr.io/latchet-dev/latchet:latest \
+    up --tun --dns=resolv-conf
+
+# 共用 latchet-tun 网络命名空间的容器可以直接用节点名访问私网服务：
+docker run --rm --network container:latchet-tun \
+    curlimages/curl:latest http://db.latchet.internal:8080/
+~~~
+
+Docker Compose 写法：
+
+~~~yaml
+services:
+  latchet:
+    image: ghcr.io/latchet-dev/latchet:latest
+    user: "0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    devices: ["/dev/net/tun"]
+    command: ["up", "--tun", "--dns=resolv-conf"]
+    environment:
+      LATCHET_STATE_DIR: /var/lib/latchet-tun
+      LATCHET_JOIN: "${LATCHET_JOIN:-}"
+    volumes:
+      - latchet-tun-state:/var/lib/latchet-tun
+    restart: unless-stopped
+
+  app:
+    image: your-app:latest
+    network_mode: service:latchet
+    depends_on:
+      latchet:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  latchet-tun-state:
+~~~
+
+Docker 重启容器时会重建它的网络命名空间，所以重启 `latchet` 之后也要把挂在 `service:latchet` 上的应用容器一起重启（例如 `docker compose restart latchet && docker compose restart app`）。
 
 ## Kubernetes
 
-见[在 Kubernetes 里运行节点](kubernetes.md)（英文）。
+见[在 Kubernetes 里运行 Latchet 节点](kubernetes.md)。
 
 ## 校验下载包
 

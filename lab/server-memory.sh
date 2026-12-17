@@ -30,7 +30,7 @@ trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
 in_box() { docker exec "$NAME" sh -c "$1"; }
 
 init_json="$(in_box "$BIN/latchet-server --json --data $DATA init --listen 127.0.0.1:7300 --relay 127.0.0.1:7301 --advertise 127.0.0.1" 2>&1)"
-token="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])' 2>/dev/null)"
+token="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])' 2>/dev/null)"
 [ -n "$token" ] || { echo "server init failed: $init_json" >&2; exit 1; }
 printf '%s' "$token" | docker exec -i "$NAME" sh -c 'umask 077; cat > /tmp/join.token'
 # One source address registers every node, so the per-address limits that

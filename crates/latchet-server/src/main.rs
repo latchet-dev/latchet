@@ -91,12 +91,13 @@ enum Command {
         /// Forwarded bytes per session per second for the embedded relay.
         #[arg(long, default_value_t = DEFAULT_RELAY_BYTES_PER_SECOND)]
         relay_bytes_per_second: u64,
-        /// Host name or address written into join keys.
+        /// Host name, IP address, or host:port written into join keys.
         ///
-        /// Repeatable: the first address becomes the token's primary control
-        /// endpoint and each further address becomes one additional endpoint a
-        /// node tries when the earlier ones do not answer.
-        #[arg(long)]
+        /// Uses the --listen port when the port is omitted. Repeatable: the
+        /// first address becomes the token's primary control endpoint and each
+        /// further address becomes one additional endpoint a node tries when
+        /// the earlier ones do not answer.
+        #[arg(long, value_name = "HOST[:PORT]")]
         advertise: Vec<String>,
         /// Smallest lead time a server key rotation may have, in seconds.
         ///
@@ -455,6 +456,14 @@ enum NodeCommand {
         #[arg(long, value_name = "TAG")]
         remove: Vec<String>,
     },
+    /// Allow or exclude a node from hosting peer relaying (only narrows local consent).
+    PeerRelay {
+        /// Node name.
+        name: String,
+        /// `off` to exclude this node from hosting, or `on` to remove admin exclusion.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -588,6 +597,12 @@ enum RelayCommand {
     },
     /// List relays.
     List,
+    /// Enable or disable peer relays for the whole network.
+    PeerRelay {
+        /// `off` to disable peer relaying network-wide, or `on` to enable it.
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -661,7 +676,20 @@ async fn main() -> ExitCode {
             let _ = error.print();
             return ExitCode::SUCCESS;
         }
-        Err(error) => error.exit(),
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
+            let _ = error.print();
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            if wants_json_before_separator(&args) {
+                let message = clap_error_message(&error);
+                let err = ErrorObject::new(ErrorCode::InvalidArgument, message)
+                    .with_hint("Run `latchet-server --help` to see valid commands and options.");
+                print_error(true, &err);
+                return ExitCode::FAILURE;
+            }
+            error.exit();
+        }
     };
     init_logging();
     let result = match cli.command {
@@ -772,11 +800,66 @@ fn print_value(json_output: bool, value: &Value, human: impl FnOnce()) {
     }
 }
 
+fn clap_error_message(error: &clap::Error) -> String {
+    if error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        return String::from("A subcommand is required.");
+    }
+    let rendered = error.render().to_string();
+    let mut lines = rendered.lines();
+    let first_raw = lines
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("The command line arguments are not valid.");
+    let first = first_raw
+        .trim()
+        .strip_prefix("error:")
+        .map(str::trim)
+        .unwrap_or_else(|| first_raw.trim());
+    let mut message = first.to_owned();
+    if message.ends_with(':') {
+        let mut details = Vec::new();
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("Usage:")
+                || trimmed.starts_with("For more information")
+            {
+                break;
+            }
+            details.push(trimmed);
+        }
+        if details.is_empty() {
+            message = message.trim_end_matches(':').trim().to_owned();
+        } else {
+            message = format!("{message} {}", details.join(", "));
+        }
+    }
+    if message.ends_with('.') {
+        message
+    } else {
+        format!("{message}.")
+    }
+}
+
 fn io_error(error: std::io::Error) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::IoError,
         format!("A local file or socket operation failed: {error}."),
     )
+}
+
+fn file_read_error(path: &Path, error: std::io::Error) -> ErrorObject {
+    let hint = match error.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            "Make the file readable by the user running latchet-server (in the official container, uid 10001 / user latchet: use chmod or chown, or place the file under --data), then retry."
+        }
+        std::io::ErrorKind::NotFound => "Check that the file path exists and retry.",
+        _ => "Check that the file exists and is readable by this user, then retry.",
+    };
+    ErrorObject::new(
+        ErrorCode::IoError,
+        format!("Could not read {}: {error}.", path.display()),
+    )
+    .with_hint(hint)
 }
 
 /// Warns when this data directory last served on a different address.
@@ -887,8 +970,8 @@ fn init(
             "packets_per_second": limits.packets_per_second,
             "bytes_per_second": limits.bytes_per_second,
         },
-        "join_key": report.join_key_id,
-        "join_token": report.token,
+        "join_key_id": report.join_key_id,
+        "join_key": report.token,
         "lock": options.network_key_out.is_some(),
         "network_key_file": options.network_key_out,
     });
@@ -912,7 +995,7 @@ fn init(
                 path.display()
             );
         }
-        println!("join key: {}", report.join_key_id);
+        println!("join key id: {}", report.join_key_id);
         println!(
             "join key (shown once, pass it as {}):",
             naming::JOIN_TOKEN_ENV
@@ -1272,6 +1355,7 @@ async fn start_gateway_node(data: &Path) -> Result<latchet_core::node::Node, Err
     let config = NodeConfig::new(location)
         .with_name(name)
         .with_token(token)
+        .with_daemon(true)
         .with_gateway(true);
     match tokio::time::timeout(
         GATEWAY_STARTUP_TIMEOUT,
@@ -2204,6 +2288,28 @@ async fn node_command(
             });
             Ok(())
         }
+        NodeCommand::PeerRelay { name, state } => {
+            let allowed = state == "on";
+            let result = request(
+                data,
+                "node.peer_relay",
+                json!({ "name": name, "allowed": allowed }),
+            )
+            .await?;
+            print_value(json_output, &result, || {
+                println!(
+                    "{} peer-relay: {}{}",
+                    result["name"].as_str().unwrap_or("-"),
+                    if allowed { "allowed" } else { "excluded" },
+                    if result["changed"] == true {
+                        ""
+                    } else {
+                        " (unchanged)"
+                    }
+                );
+            });
+            Ok(())
+        }
     }
 }
 
@@ -2639,6 +2745,22 @@ async fn relay_command(
             });
             Ok(())
         }
+        RelayCommand::PeerRelay { state } => {
+            let enabled = state == "on";
+            let result = request(data, "relay.peer_relay", json!({ "enabled": enabled })).await?;
+            print_value(json_output, &result, || {
+                println!(
+                    "network peer-relay: {}{}",
+                    if enabled { "on" } else { "off" },
+                    if result["changed"] == true {
+                        ""
+                    } else {
+                        " (unchanged)"
+                    }
+                );
+            });
+            Ok(())
+        }
     }
 }
 
@@ -2699,9 +2821,10 @@ async fn name_command(
 }
 
 fn read_policy_file(path: &Path) -> Result<String, ErrorObject> {
-    let mut file = std::fs::File::open(path).map_err(io_error)?;
+    let mut file = std::fs::File::open(path).map_err(|error| file_read_error(path, error))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(io_error)?;
+    file.read_to_end(&mut bytes)
+        .map_err(|error| file_read_error(path, error))?;
     if bytes.len() > latchet_proto::limits::MAX_POLICY_FILE_BYTES {
         return Err(ErrorObject::new(
             ErrorCode::InvalidPolicy,
@@ -3144,6 +3267,59 @@ mod tests {
         drop(first);
         acquire_data_dir_lock(&directory).expect("the lock is free again after the first server");
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn read_policy_file_error_names_path_and_permission_hint() {
+        let missing = std::env::temp_dir().join(format!(
+            "latchet-missing-policy-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let err = read_policy_file(&missing).expect_err("missing policy must fail");
+        assert_eq!(err.code, ErrorCode::IoError);
+        assert!(
+            err.message.contains(&missing.display().to_string()),
+            "error message should include path: {}",
+            err.message
+        );
+        assert!(
+            !err.hint.contains("writable"),
+            "read error hint should not ask for writable: {}",
+            err.hint
+        );
+    }
+
+    #[test]
+    fn clap_error_message_handles_missing_subcommand_and_required_args() {
+        let missing_sub = Cli::try_parse_from(["latchet-server", "--json"])
+            .err()
+            .expect("missing subcommand");
+        let missing_sub_msg = clap_error_message(&missing_sub);
+        assert!(
+            missing_sub_msg.contains("subcommand"),
+            "expected missing subcommand message: {missing_sub_msg}"
+        );
+        assert!(
+            !missing_sub_msg.contains("Self-hostable"),
+            "unexpected about blurb: {missing_sub_msg}"
+        );
+
+        let missing_admin_sub = Cli::try_parse_from(["latchet-server", "--json", "admin"])
+            .err()
+            .expect("missing admin subcommand");
+        let missing_admin_msg = clap_error_message(&missing_admin_sub);
+        assert!(
+            missing_admin_msg.contains("subcommand"),
+            "expected missing subcommand message: {missing_admin_msg}"
+        );
+
+        let missing_arg = Cli::try_parse_from(["latchet-server", "--json", "restore"])
+            .err()
+            .expect("missing --from");
+        let msg = clap_error_message(&missing_arg);
+        assert!(msg.contains("--from"), "expected missing arg name: {msg}");
+        assert!(!msg.contains(":."), "unexpected punctuation: {msg}");
     }
 
     #[test]

@@ -86,7 +86,7 @@ impl AuditLog {
             checkpoint: Vec::new(),
         };
         let leaves_path = data_dir.join(naming::AUDIT_LEAVES_FILE);
-        fs::write(&leaves_path, LEAVES_FILE_PREFIX).map_err(|error| {
+        write_atomic_private(&leaves_path, LEAVES_FILE_PREFIX).map_err(|error| {
             io_error(format!(
                 "The approval log file could not be created: {error}."
             ))

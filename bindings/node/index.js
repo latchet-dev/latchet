@@ -201,10 +201,11 @@ class PeerStream extends Duplex {
   }
 
   /**
-   * Waits until the peer has acknowledged everything written and ended.
+   * Waits until the peer has acknowledged everything written on the write side.
    *
    * end() only queues the FIN; this waits for the peer's transport to confirm
-   * it received the data. Await it after end() to know the peer got everything.
+   * it received your data. It does not wait for the peer's reply — keep
+   * reading until 'end' before destroying the stream or shutting down the node.
    * It rejects when the peer stopped reading first.
    */
   async waitClosed() {

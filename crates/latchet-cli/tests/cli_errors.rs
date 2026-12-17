@@ -25,14 +25,21 @@ fn run(arguments: &[&str]) -> (i32, String, String) {
 
 #[test]
 fn version_outputs_product_version_and_commit_in_text_and_json() {
-    let (code, stdout, stderr) = run(&["--version"]);
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert_eq!(
-        stdout.trim(),
-        format!("latchet {}", latchet_proto::naming::VERSION_WITH_COMMIT)
-    );
+    for args in [vec!["--version"], vec!["version"]] {
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(code, 0, "{args:?} stderr: {stderr}");
+        assert_eq!(
+            stdout.trim(),
+            format!("latchet {}", latchet_proto::naming::VERSION_WITH_COMMIT)
+        );
+    }
 
-    for args in [["--version", "--json"], ["--json", "--version"]] {
+    for args in [
+        ["--version", "--json"],
+        ["--json", "--version"],
+        ["version", "--json"],
+        ["--json", "version"],
+    ] {
         let (code, stdout, stderr) = run(&args);
         assert_eq!(code, 0, "{args:?} stderr: {stderr}");
         let value: Value = serde_json::from_str(stdout.trim()).expect("version JSON object");
@@ -422,4 +429,174 @@ fn up_with_explicit_state_dir_and_no_key_exits_78_with_login_and_join_file_hint(
     let hint = error["hint"].as_str().expect("hint");
     assert!(hint.contains("latchet login"), "{hint}");
     assert!(hint.contains("latchet up --join-file"), "{hint}");
+}
+
+#[test]
+fn json_parse_errors_output_stable_json_and_exit_one() {
+    for args in [
+        vec!["--json"],
+        vec!["--json", "audit"],
+        vec!["--json", "bogus-x"],
+        vec!["--json", "status", "--bogus-flag"],
+        vec!["--json", "expose", "add"],
+        vec!["--json", "set", "foo", "on"],
+        vec!["--json", "events", "--count", "abc"],
+    ] {
+        let (code, stdout, stderr) = run(&args);
+        assert_eq!(code, 1, "{args:?}: stdout={stdout:?} stderr={stderr:?}");
+        assert!(
+            stderr.trim().is_empty(),
+            "{args:?}: expected empty stderr in --json mode, got: {stderr:?}"
+        );
+        let error: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("{args:?}: expected JSON on stdout ({e}), got: {stdout:?}"));
+        assert_eq!(error["code"], "invalid_argument", "{args:?}: {error}");
+        let message = error["message"].as_str().expect("message");
+        assert!(!message.is_empty(), "{args:?}: empty message in {error}");
+        assert!(
+            !message.contains(":."),
+            "{args:?}: malformed punctuation in {error}"
+        );
+        if args == vec!["--json"] || args == vec!["--json", "audit"] {
+            assert!(
+                message.contains("subcommand"),
+                "{args:?}: expected missing subcommand message in {error}"
+            );
+            assert!(
+                !message.contains("Private network"),
+                "{args:?}: unexpected about blurb in {error}"
+            );
+        }
+        if args == vec!["--json", "expose", "add"] {
+            assert!(
+                message.contains("<PORTS>"),
+                "{args:?}: expected missing arg name in {error}"
+            );
+        }
+        assert!(
+            error["hint"].as_str().is_some_and(|text| !text.is_empty()),
+            "{args:?}: empty hint in {error}"
+        );
+        assert!(
+            error["docs_url"]
+                .as_str()
+                .is_some_and(|text| text.ends_with("#invalid_argument")),
+            "{args:?}: bad docs_url in {error}"
+        );
+    }
+
+    // --json --help still prints help and exits 0.
+    let (help_code, help_out, _help_err) = run(&["--json", "--help"]);
+    assert_eq!(help_code, 0);
+    assert!(help_out.contains("Usage:"), "{help_out}");
+
+    // --json --version prints structured version JSON and exits 0.
+    let (ver_code, ver_out, ver_err) = run(&["--json", "--version"]);
+    assert_eq!(ver_code, 0);
+    assert!(ver_err.trim().is_empty(), "{ver_err}");
+    let ver: Value = serde_json::from_str(ver_out.trim()).expect("version JSON");
+    assert!(ver["version"].is_string(), "{ver}");
+
+    // --json after `--` is not treated as the global --json flag.
+    let (sep_code, sep_out, sep_err) = run(&["status", "--", "--json"]);
+    assert_ne!(sep_code, 0);
+    assert!(sep_out.trim().is_empty(), "{sep_out}");
+    assert!(sep_err.contains("unexpected argument"), "{sep_err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_report_file_is_owner_only_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = support::TempDir::new("doctor-report-mode");
+    let dir = directory.path().to_str().expect("path");
+    let report_file = directory.path().join("diag-mode.json");
+    let (_code, _stdout, _stderr) = run(&[
+        "doctor",
+        "--json",
+        "--state-dir",
+        dir,
+        "--report",
+        report_file.to_str().expect("report path"),
+    ]);
+    let mode = std::fs::metadata(&report_file)
+        .expect("report metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "diagnostic report must be mode 0600, got {:o}",
+        mode
+    );
+}
+
+#[test]
+fn cli_reports_running_sdk_process_for_status_down_doctor_up_logout_and_login() {
+    let directory = support::TempDir::new("sdk-running");
+    let location = latchet_core::state::StateLocation::directory(directory.path());
+    let _sdk_lock =
+        latchet_core::state::acquire_sdk_lock(&location).expect("acquire sdk process lock");
+    // Write a dummy saved key to verify logout does not touch state while an SDK owns it.
+    let key_path = directory.path().join(latchet_core::state::NODE_KEY_FILE);
+    std::fs::write(&key_path, b"dummy-key").expect("write dummy key");
+    let dir = directory.path().to_str().expect("path");
+    let pid = std::process::id().to_string();
+
+    for (args, expected_code, hint_needle) in [
+        (
+            vec!["status", "--json", "--state-dir", dir],
+            "not_running",
+            "node.status()",
+        ),
+        (
+            vec!["down", "--json", "--state-dir", dir],
+            "not_running",
+            "shutdown()",
+        ),
+        (
+            vec!["doctor", "--json", "--state-dir", dir],
+            "not_running",
+            "latchet doctor cannot query the live SDK node",
+        ),
+        (
+            vec!["up", "--json", "--state-dir", dir],
+            "already_running",
+            "Stop the SDK process",
+        ),
+        (
+            vec!["logout", "--json", "--state-dir", dir],
+            "already_running",
+            "before running latchet logout",
+        ),
+        (
+            vec!["login", "--json", "--state-dir", dir],
+            "already_running",
+            "before signing in",
+        ),
+    ] {
+        let (code, stdout, _stderr) = run(&args);
+        assert_ne!(
+            code, 0,
+            "{args:?} must fail when SDK process owns state dir"
+        );
+        let error: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|err| panic!("expected JSON error for {args:?}: {err}\n{stdout}"));
+        assert_eq!(error["code"], expected_code, "{args:?}: {error}");
+        let message = error["message"].as_str().expect("message");
+        assert!(
+            message.contains("SDK process") && message.contains(&pid),
+            "{args:?}: expected SDK process and pid in message, got {message:?}"
+        );
+        let hint = error["hint"].as_str().expect("hint");
+        assert!(
+            hint.contains(hint_needle),
+            "{args:?}: expected {hint_needle:?} in hint, got {hint:?}"
+        );
+    }
+    assert!(
+        key_path.exists(),
+        "latchet logout must not remove saved keys while an SDK process holds the state dir"
+    );
 }

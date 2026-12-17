@@ -145,3 +145,25 @@ fn reading_the_head_does_not_rehash_the_log() {
     assert_head_covers_every_entry(&log, &path);
     let _ = std::fs::remove_dir_all(&path);
 }
+
+#[cfg(unix)]
+#[test]
+fn audit_log_create_writes_private_0600_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = directory("perms");
+    let _log = AuditLog::create(&path, NETWORK).expect("create");
+    for file in [
+        naming::AUDIT_KEY_FILE,
+        naming::AUDIT_LEAVES_FILE,
+        naming::AUDIT_CHECKPOINT_FILE,
+    ] {
+        let mode = std::fs::metadata(path.join(file))
+            .expect(file)
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{file} must have mode 0600, got {mode:04o}");
+    }
+    let _ = std::fs::remove_dir_all(&path);
+}

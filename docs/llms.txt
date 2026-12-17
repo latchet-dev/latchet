@@ -4,7 +4,7 @@
 
 Start with the agent kit when the task is to add Latchet to a project; start with the protocol specification when the task is to implement or review an implementation.
 
-Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 7.0 MiB binary by default (3.9 MiB with the `Cargo.toml` settings in `reference/api-rust.md`) / 6.7 MiB idle `VmRSS` on Linux x86_64; Go adds 6.9 MiB by default (6.3 MiB with `-ldflags="-s -w"`) / 6.3 MiB idle on Linux; Python ships a 5.4 MiB native extension (2.5 MiB wheel) / 11.5 MiB idle; Node.js ships a 5.3 MiB addon (2.5 MiB tarball) / 17.0 MiB idle; Android arm64-v8a adds 4.2 MiB APK / 5.3 MiB idle PSS (v0.1.0); Swift adds 3.7 MiB on `ios-arm64` (0.3 MiB iOS simulator `phys_footprint`, 7.0 MiB Linux `VmRSS`) — see [SDK size and memory](resource-usage.md).
+Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6.7 MiB binary by default (3.7 MiB with the `Cargo.toml` settings in `reference/api-rust.md`) / 6.7 MiB idle `VmRSS` on Linux x86_64; Go adds 6.8 MiB by default (6.2 MiB with `-ldflags="-s -w"`) / 6.3 MiB idle on Linux; Python ships a 5.2 MiB native extension (2.4 MiB wheel) / 11.5 MiB idle; Node.js ships a 5.1 MiB addon (2.4 MiB tarball) / 17.0 MiB idle; Android arm64-v8a adds 4.2 MiB APK / 5.3 MiB idle PSS (v0.1.0); Swift adds 3.7 MiB on `ios-arm64` (0.3 MiB iOS simulator `phys_footprint`, 7.0 MiB Linux `VmRSS`) — see [SDK size and memory](resource-usage.md).
 
 ## Start here
 
@@ -56,6 +56,7 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 7
 
 - [Install a Latchet node](operator/install.md): Join a Linux, macOS or Windows host to a network with the installer: sign in from the browser, or use a join key for unattended installs.
 - [Run a Latchet node in Kubernetes](operator/kubernetes.md): One manifest runs one node in a cluster.
+- [Kubernetes operator](operator/kubernetes-operator.md): Publish Kubernetes Services, handle loadBalancerClass latchet.dev/lb, and reach private nodes from cluster pods.
 - [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
 - [Operate a Latchet relay](operator/relay.md): Deploying relays, rotating relay keys, Docker host networking, limits and statistics.
 - [Open private DNS names from a browser, curl and git](operator/local-proxy.md): Reach private services by their own names from a browser, curl, git, Clash, Mihomo, sing-box or Surge, without TUN and without changing the system DNS.
@@ -72,10 +73,12 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 7
 - [PROXY protocol version 2 header](spec/local-services.md): Forwarded local TCP connections: the PROXY protocol v2 header and TLVs
 - [Path layer](spec/path.md): Path layer: UDP demultiplexing, PING/PONG/CALLME, relay encapsulation
 - [Relay](spec/relay.md): Relay messages, cookie, authentication, forwarding, TCP fallback
+- [Peer relay](spec/peer-relay.md): Daemon-hosted peer relays: eligibility, socket reuse, scoped tickets, chaining, path selection, opt-out, limits, crate boundary
 - [Protocol version](spec/compat.md): The one protocol version, ALPN rules, and how a version mismatch is rejected
 - [Network lock (experimental)](spec/lock.md): Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations
 - [Approval log](spec/approvals.md): Approval log: append-only leaves, checkpoints, Merkle tree and verification
 - [Cross-organization authorization](spec/cross-org.md): Cross-organization authorization: doubly signed grants, revocations, connector validation
+- [Multi-replica services](spec/multi-replica-services.md): One service name backed by up to 8 independent nodes, health-aware selection and failover (not yet implemented)
 - [Error codes](spec/errors.md): Complete wire error code table and numeric code mappings
 
 ## Background
@@ -93,8 +96,9 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-onboarding.txt](llms-full-onboarding.txt): Add Latchet to a project: AGENT.md to quickstart.md
 - [llms-full-sdk-cli.txt](llms-full-sdk-cli.txt): SDK, CLI and C library reference: reference/api-rust.md to c-abi.md
 - [llms-full-recipes.txt](llms-full-recipes.txt): Recipes: reference/recipe-fastapi.md to reference/recipe-sub-agents.md
-- [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to operator/kubernetes.md
-- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/server.md to resource-usage.md
+- [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to threat-model.md
+- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to resource-usage.md
 - [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): troubleshooting.md
 - [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/local-services.md
-- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/path.md to spec/errors.md
+- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/path.md to spec/lock.md
+- [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/approvals.md to spec/errors.md

@@ -17,6 +17,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,8 +34,12 @@ use crate::sys;
 use crate::tls::{Identity, TlsError};
 
 pub use latchet_proto::naming::{
-    LOCAL_NAMES_FILE, NODE_CONFIG_FILE, NODE_KEY_FILE, SERVER_KEY_NEXT_FILE, STATE_FILE,
+    LOCAL_NAMES_FILE, NODE_CONFIG_FILE, NODE_KEY_FILE, SDK_LOCK_FILE, SDK_PID_FILE,
+    SERVER_KEY_NEXT_FILE, STATE_FILE,
 };
+/// Largest `sdk.pid` payload read when inspecting an active SDK process.
+#[cfg(feature = "daemon")]
+const MAX_SDK_PID_BYTES: usize = 256;
 /// Schema version written to [`STATE_FILE`].
 ///
 /// From release 0.2.0 on, `state.json`, `node-config.json` and `published.json`
@@ -54,6 +59,7 @@ const MAX_STATE_BYTES: usize = 64 * 1024;
 /// Largest local names file this node reads. The TUN code writes at most
 /// 12000 names of at most 253 bytes, about 3 MiB; the parser there checks the
 /// exact layout, this only keeps a damaged file from being read without bound.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub const MAX_LOCAL_NAMES_BYTES: usize = 4 * 1024 * 1024;
 /// Largest `server-key-next.json` this node accepts.
 ///
@@ -288,6 +294,17 @@ pub struct NodePreferences {
     /// keeps its address across restarts. Written as 32 hex characters.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "seed_hex")]
     pub local_addr_seed: Option<[u8; 16]>,
+    /// Whether the daemon offers to host peer relays. Absent (`None`) defaults
+    /// to `true` for compatibility with 0.2.x `node-config.json` files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<bool>,
+}
+
+impl NodePreferences {
+    /// Effective local peer-relay host preference (`true` when absent).
+    pub fn relay_enabled(&self) -> bool {
+        self.relay.unwrap_or(true)
+    }
 }
 
 mod seed_hex {
@@ -390,6 +407,7 @@ pub fn save_preferences(
 }
 
 /// The address seed of TUN mode for a chosen local address block.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub struct LocalBlockSeed {
     /// The seed that spreads peer names over the block.
     pub seed: [u8; 16],
@@ -406,6 +424,7 @@ pub struct LocalBlockSeed {
 /// lands on another name's slot. Without a state directory the seed is new on
 /// every call. When the preferences cannot be read the seed is new as well and
 /// nothing is written over the file.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn keep_local_block(
     location: &StateLocation,
     block: Ipv4Addr,
@@ -427,6 +446,7 @@ pub fn keep_local_block(
 /// keeps block and seed with [save_local_block] once the block works, so a
 /// block that never ran is not remembered. When the preferences cannot be read
 /// the seed is new and `not_kept` says why.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn local_addr_seed(location: &StateLocation) -> Result<LocalBlockSeed, ErrorObject> {
     match load_preferences(location) {
         Ok(preferences) => Ok(LocalBlockSeed {
@@ -446,6 +466,7 @@ pub fn local_addr_seed(location: &StateLocation) -> Result<LocalBlockSeed, Error
 /// Keeps `block` and `seed` in the preferences at `location`; returns why
 /// they could not be written, if they could not. Without a state directory
 /// nothing is written.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn save_local_block(
     location: &StateLocation,
     block: Ipv4Addr,
@@ -464,6 +485,7 @@ pub fn save_local_block(
     save_preferences(location, &preferences).err()
 }
 
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 fn random_seed() -> Result<[u8; 16], ErrorObject> {
     use ring::rand::SecureRandom;
     let mut seed = [0u8; 16];
@@ -479,6 +501,7 @@ fn random_seed() -> Result<[u8; 16], ErrorObject> {
 }
 
 /// Reads the saved local names of TUN mode; `None` when there are none.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn load_local_names(location: &StateLocation) -> Result<Option<Vec<u8>>, ErrorObject> {
     use std::io::Read;
     let Some(directory) = location.path() else {
@@ -508,6 +531,7 @@ pub fn load_local_names(location: &StateLocation) -> Result<Option<Vec<u8>>, Err
 
 /// Writes the local names of TUN mode atomically. Does nothing in memory-only
 /// mode.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), ErrorObject> {
     let Some(directory) = location.path() else {
         return Ok(());
@@ -530,11 +554,13 @@ pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), Er
 /// network several can come in quick succession; only the latest one matters,
 /// so a table that is still waiting when a newer one arrives is skipped. The
 /// last table is on disk once the writer is dropped.
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 pub struct LocalNamesWriter {
     sender: Option<std::sync::mpsc::Sender<Vec<u8>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 impl LocalNamesWriter {
     /// A writer for the state directory, or `None` for a node without one.
     pub fn start(location: &StateLocation) -> Option<Self> {
@@ -568,6 +594,7 @@ impl LocalNamesWriter {
     }
 }
 
+#[cfg(any(feature = "daemon", feature = "tun-state"))]
 impl Drop for LocalNamesWriter {
     fn drop(&mut self) {
         self.sender.take();
@@ -667,6 +694,7 @@ pub fn clear_server_key_next(location: &StateLocation) -> Result<(), ErrorObject
 /// deleting a newer identity that a concurrent reinstall already wrote into the
 /// same directory. Saved node preferences (`node-config.json`) and any pinned
 /// network lock (`lock-state.json`) are left untouched.
+#[cfg(feature = "daemon")]
 pub fn clear_identity_if_matches(
     location: &StateLocation,
     expected: NodeId,
@@ -725,11 +753,109 @@ pub(crate) fn clear_registration(location: &StateLocation) -> Result<(), ErrorOb
         // Keep the constant literal here so SDK builds without the `cross-org`
         // feature still clean up stale connector files on logout.
         "cross-org-state.json",
+        SDK_LOCK_FILE,
+        SDK_PID_FILE,
         STATE_FILE,
     ] {
         remove_saved_file(directory, name)?;
     }
     Ok(())
+}
+
+/// An embedded SDK process currently holding a persistent state directory.
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSdkProcess {
+    /// Process identifier recorded in `sdk.pid`, when readable.
+    pub pid: Option<u32>,
+}
+
+/// Held by an embedded SDK node for as long as it uses a state directory.
+///
+/// The operating system releases the underlying file lock when this guard
+/// drops or if the process exits abruptly, so a crashed SDK process never
+/// leaves a false positive behind. The lock file itself is intentionally left
+/// on disk when the guard drops to avoid an unlink race with a newly starting
+/// SDK process on the same directory.
+#[derive(Debug)]
+pub struct SdkProcessLock {
+    _file: fs::File,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SdkLockRecord {
+    pid: u32,
+}
+
+/// Acquires the advisory `sdk.lock` file in `location` for an embedded SDK
+/// node and records the process id in `sdk.pid`. Returns `None` in ephemeral
+/// mode or when the lock cannot be taken.
+pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
+    let directory = location.path()?;
+    let _ = sys::create_private_dir(directory);
+    let lock_path = directory.join(SDK_LOCK_FILE);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            tracing::warn!(
+                path = %directory.display(),
+                "state directory is already locked by another running SDK process"
+            );
+            return None;
+        }
+        Err(fs::TryLockError::Error(_)) => return None,
+    }
+    let record = SdkLockRecord {
+        pid: std::process::id(),
+    };
+    if let Ok(mut line) = serde_json::to_string(&record) {
+        line.push('\n');
+        let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
+    }
+    Some(SdkProcessLock { _file: file })
+}
+
+/// Reports an embedded SDK process currently holding `state_dir`, or `None`
+/// when no live SDK process holds its lock.
+#[cfg(feature = "daemon")]
+pub fn active_sdk_process(state_dir: &Path) -> Option<ActiveSdkProcess> {
+    use std::io::Read;
+
+    let lock_path = state_dir.join(SDK_LOCK_FILE);
+    let file = fs::OpenOptions::new().read(true).open(&lock_path).ok()?;
+    match file.try_lock_shared() {
+        Ok(()) => {
+            // No process holds an exclusive lock; the file is left over from
+            // a stopped or crashed process.
+            let _ = file.unlock();
+            None
+        }
+        Err(fs::TryLockError::WouldBlock) => {
+            let pid = fs::OpenOptions::new()
+                .read(true)
+                .open(state_dir.join(SDK_PID_FILE))
+                .ok()
+                .and_then(|mut pid_file| {
+                    let mut raw = Vec::new();
+                    pid_file
+                        .by_ref()
+                        .take(MAX_SDK_PID_BYTES as u64)
+                        .read_to_end(&mut raw)
+                        .ok()
+                        .and_then(|_| serde_json::from_slice::<SdkLockRecord>(&raw).ok())
+                        .map(|record| record.pid)
+                });
+            Some(ActiveSdkProcess { pid })
+        }
+        Err(fs::TryLockError::Error(_)) => None,
+    }
 }
 
 fn remove_saved_file(directory: &Path, name: &str) -> Result<(), ErrorObject> {
@@ -1074,12 +1200,19 @@ mod tests {
             local_proxy: Some("127.0.0.1:7378".parse().expect("addr")),
             local_block: Some("198.19.0.0".parse().expect("block")),
             local_addr_seed: Some([0xab; 16]),
+            relay: Some(false),
         };
         save_preferences(&location, &every).expect("save every setting");
         assert_eq!(load_preferences(&location).expect("load every"), every);
+        assert!(!load_preferences(&location)
+            .expect("load every")
+            .relay_enabled());
         // A new registration of the same key keeps the choice; logging out forgets it.
         clear_registration(&location).expect("logout");
         assert!(!load_preferences(&location).expect("after logout").router);
+        assert!(load_preferences(&location)
+            .expect("after logout")
+            .relay_enabled());
         // A member this release does not know came from a newer one: a rollback
         // still reads the file and ignores it.
         fs::write(path.join(NODE_CONFIG_FILE), b"{\"router\":true,\"x\":1}").expect("write");
@@ -1221,6 +1354,7 @@ mod tests {
         clear_server_key_next(&location).expect("clear is a no-op");
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn the_local_address_seed_is_random_and_kept() {
         let path = directory("local-seed");
@@ -1250,6 +1384,7 @@ mod tests {
         let _ = fs::remove_dir_all(&elsewhere);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn reading_the_seed_writes_nothing_until_the_block_is_kept() {
         let path = directory("local-seed-read");
@@ -1267,6 +1402,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn a_damaged_preferences_file_is_not_written_over_for_the_seed() {
         let path = directory("local-seed-damaged");
@@ -1285,6 +1421,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn the_local_names_file_is_bounded_and_cleared_on_logout() {
         let path = directory("local-names");
@@ -1315,6 +1452,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(any(feature = "daemon", feature = "tun-state"))]
     #[test]
     fn the_local_names_writer_leaves_the_latest_table_on_disk() {
         let path = directory("local-names-writer");
@@ -1331,6 +1469,7 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn clear_identity_if_matches_only_removes_matching_identity_and_keeps_preferences() {
         let path = directory("clear-identity-match");
@@ -1358,6 +1497,28 @@ mod tests {
         assert!(!path.join(STATE_FILE).exists());
         assert!(!path.join(NODE_KEY_FILE).exists());
         assert!(path.join(NODE_CONFIG_FILE).exists());
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn sdk_process_lock_tracks_live_owner_and_ignores_stale_files() {
+        let path = directory("sdk-lock");
+        let location = StateLocation::directory(&path);
+        assert_eq!(active_sdk_process(&path), None);
+        assert!(acquire_sdk_lock(&StateLocation::Memory).is_none());
+
+        let held = acquire_sdk_lock(&location).expect("acquire sdk.lock");
+        let active = active_sdk_process(&path).expect("active SDK lock detected");
+        assert_eq!(active.pid, Some(std::process::id()));
+
+        drop(held);
+        assert_eq!(active_sdk_process(&path), None);
+
+        // Unlocked lock/pid files left over from a crash must not report an active process.
+        fs::write(path.join(SDK_LOCK_FILE), "").expect("write stale lock");
+        fs::write(path.join(SDK_PID_FILE), "{\"pid\":999999}\n").expect("write stale pid");
+        assert_eq!(active_sdk_process(&path), None);
         let _ = fs::remove_dir_all(&path);
     }
 }

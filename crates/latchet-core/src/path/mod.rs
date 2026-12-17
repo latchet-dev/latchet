@@ -8,6 +8,7 @@
 pub mod direct;
 pub mod multihop;
 pub mod nat_lifetime;
+pub mod peer_relay;
 pub mod relay_client;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -18,11 +19,18 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
+use latchet_proto::control::{
+    DirectPeerPath, PeerRelayPunchEvent, PeerRelayPunchKind, PeerRelaysEvent,
+};
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::EndpointAddr;
+use latchet_proto::limits::MAX_PEER_RELAY_PAYLOAD;
 use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathInfo, PathKind, RelayId};
 use latchet_proto::path::{classify, DatagramClass};
-use latchet_proto::relay::RelayMessage;
+use latchet_proto::relay::{
+    Nonce, RelayMessage, RELAY_AUTH, RELAY_AUTH_ERR, RELAY_AUTH_OK, RELAY_CHALLENGE, RELAY_HELLO,
+    RELAY_KEEPALIVE, RELAY_KEEPALIVE_ACK, RELAY_PEER_GONE, RELAY_RECV, RELAY_SEND,
+};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch, Notify};
@@ -239,7 +247,7 @@ struct RelayHandle {
 }
 
 impl RelayHandle {
-    /// True when the relay session is authenticated and carrying datagrams.
+    /// True when the relay session is authenticated over UDP and carrying datagrams.
     fn is_ready(&self) -> bool {
         matches!(
             *self.state.borrow(),
@@ -300,6 +308,13 @@ impl EarlyDatagrams {
         crate::shrink_map_if_sparse(&mut self.per_peer, 8);
         queue.into_iter().collect()
     }
+}
+
+/// Shared wake queue for `peer_relay_wake` requests.
+pub type PeerRelayWakeQueue = Arc<Mutex<Vec<(NodeId, NodeId, Nonce)>>>;
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The path layer for one node.
@@ -383,6 +398,26 @@ pub struct PathLayer {
     multihop_active_map: AtomicBool,
     /// True when at least one peer currently routes packets via multihop.
     multihop_has_flows: AtomicBool,
+    /// Peer-relay client state machine (Apache-2.0, zero relay-host dependency).
+    peer_relay: Mutex<peer_relay::PeerRelayManager>,
+    /// Optional daemon-only peer-relay forwarding host injected by `latchet-cli`.
+    #[cfg(feature = "daemon")]
+    peer_relay_host: RwLock<Option<Arc<dyn peer_relay::PeerRelayHost>>>,
+    /// Shared queue + wakeup handle for `peer_relay_wake` control requests (reuses `dirty_services` mpsc).
+    peer_relay_wake: RwLock<Option<(PeerRelayWakeQueue, mpsc::Sender<()>)>>,
+    /// Known platform relays (`RelayId` <-> public key `NodeId`), needed only for daemon hosting.
+    #[cfg(feature = "daemon")]
+    platform_relays: RwLock<Vec<(RelayId, NodeId)>>,
+    /// Fast-path flag: true when any peer uses an active peer relay or failover dual-send.
+    peer_relay_active: AtomicBool,
+    /// True when peer-relay candidates exist (so dialing/connected peers can activate them).
+    peer_relay_has_candidates: AtomicBool,
+    /// True when peer-relay client work is active so `home_relay_loop` runs 250ms ticks
+    /// (false at idle so idle nodes sleep at 5s `HOME_RELAY_TICK`).
+    peer_relay_fast_tick: AtomicBool,
+    /// Peers currently dialing (sent QUIC packets before `connection_opened`), so cold-dial
+    /// peer-relay activation works even when direct and platform relays are unreachable.
+    peer_relay_dialing: Mutex<Vec<(PeerKey, std::time::Instant)>>,
     /// The runtime the layer's own tasks run on, recorded by start().
     runtime: OnceLock<tokio::runtime::Handle>,
     /// The layer itself, for tasks that must not keep it alive.
@@ -626,6 +661,15 @@ impl PathLayer {
 
 impl Sender for PathLayer {
     fn udp_payload_ceiling(&self, peer: PeerKey) -> Option<usize> {
+        if self.peer_relay_active.load(Ordering::Relaxed)
+            && self
+                .peer_relay
+                .lock()
+                .expect("peer relay")
+                .has_active_peer_relay(peer)
+        {
+            return Some(MAX_PEER_RELAY_PAYLOAD);
+        }
         self.direct_datagram_addr(peer)
             .is_none()
             .then_some(relay_client::MAX_PAYLOAD)
@@ -635,18 +679,33 @@ impl Sender for PathLayer {
         if self.is_paused() {
             return;
         }
+        if self.peer_relay_active.load(Ordering::Relaxed)
+            && self.try_send_peer_relay(peer, datagram)
+        {
+            return;
+        }
         if let Some((address, dual_until)) = self.direct_send_target(peer) {
             let address = socket_target(self.local_udp, address);
             let sent = self.udp.try_send_to(datagram, address);
             self.sends.direct(&sent, 1);
             // Right after a network change the direct path may be the one
             // that no longer works, so small packets take the relay as well.
+            let failover_dual = self.peer_relay_active.load(Ordering::Relaxed)
+                && self
+                    .peer_relay
+                    .lock()
+                    .expect("peer relay")
+                    .in_failover_dual_send(peer, std::time::Instant::now());
             if datagram.len() <= DUAL_SEND_MAX_LEN
-                && dual_until.is_some_and(|until| std::time::Instant::now() < until)
+                && (failover_dual
+                    || dual_until.is_some_and(|until| std::time::Instant::now() < until))
             {
                 self.send_relayed(peer, datagram);
             }
             return;
+        }
+        if self.peer_relay_has_candidates.load(Ordering::Relaxed) {
+            self.note_peer_relay_dialing(peer);
         }
         self.send_relayed(peer, datagram);
     }
@@ -658,6 +717,19 @@ impl Sender for PathLayer {
     /// path.
     fn send_segmented(&self, peer: PeerKey, datagram: &[u8], segment_size: usize) {
         if self.is_paused() {
+            return;
+        }
+        if self.peer_relay_active.load(Ordering::Relaxed)
+            && self
+                .peer_relay
+                .lock()
+                .expect("peer relay")
+                .active_path_info(peer)
+                .is_some()
+        {
+            for chunk in datagram.chunks(segment_size.max(1)) {
+                Sender::send(self, peer, chunk);
+            }
             return;
         }
         if let Some(address) = self.direct_datagram_addr_for_send(peer) {
@@ -686,6 +758,11 @@ impl Sender for PathLayer {
 
     fn connection_opened(&self, peer: PeerKey) {
         let out = {
+            let mut dialing = self.peer_relay_dialing.lock().expect("peer relay dialing");
+            if let Some(pos) = dialing.iter().position(|(k, _)| *k == peer) {
+                dialing.swap_remove(pos);
+            }
+            drop(dialing);
             let mut connected = self.connected.lock().expect("connected peers");
             let count = connected.entry(peer).or_insert(0);
             *count += 1;
@@ -697,6 +774,10 @@ impl Sender for PathLayer {
             let mut direct = self.direct.lock().expect("direct path");
             direct.on_peer_active(std::time::Instant::now(), NodeId::from_bytes(peer))
         };
+        if self.peer_relay_has_candidates.load(Ordering::Relaxed) {
+            self.peer_relay_fast_tick.store(true, Ordering::Release);
+            self.relay_notify.notify_one();
+        }
         self.dispatch_path_messages(out);
     }
 
@@ -785,7 +866,7 @@ impl PathLayer {
         let layer = Arc::new(Self {
             local,
             seed,
-            server_keys,
+            server_keys: Arc::clone(&server_keys),
             udp,
             local_udp,
             socket: OnceLock::new(),
@@ -822,6 +903,20 @@ impl PathLayer {
             multihop: multihop::MultihopRouter::new(),
             multihop_active_map: AtomicBool::new(false),
             multihop_has_flows: AtomicBool::new(false),
+            peer_relay: Mutex::new(peer_relay::PeerRelayManager::new(
+                local_id,
+                &seed,
+                Arc::clone(&server_keys),
+            )),
+            #[cfg(feature = "daemon")]
+            peer_relay_host: RwLock::new(None),
+            peer_relay_wake: RwLock::new(None),
+            #[cfg(feature = "daemon")]
+            platform_relays: RwLock::new(Vec::new()),
+            peer_relay_active: AtomicBool::new(false),
+            peer_relay_has_candidates: AtomicBool::new(false),
+            peer_relay_fast_tick: AtomicBool::new(false),
+            peer_relay_dialing: Mutex::new(Vec::new()),
             runtime: OnceLock::new(),
             this: OnceLock::new(),
             host_read: tokio::sync::Mutex::new(()),
@@ -963,6 +1058,16 @@ impl PathLayer {
 
     /// What path is in use for one peer.
     pub fn path_info(&self, peer: PeerKey) -> Option<PathInfo> {
+        if self.peer_relay_active.load(Ordering::Relaxed) {
+            if let Some(info) = self
+                .peer_relay
+                .lock()
+                .expect("peer relay")
+                .active_path_info(peer)
+            {
+                return Some(info);
+            }
+        }
         if let Ok(node) = NodeId::from_slice(&peer) {
             let direct = self.direct.lock().expect("direct path");
             if let Some(PathKind::Direct) = direct.path_to(node) {
@@ -1090,7 +1195,34 @@ impl PathLayer {
                 }
             }
         }
-        self.store_netmap(netmap);
+        self.store_netmap(netmap.clone());
+        {
+            let mut pr = self.peer_relay.lock().expect("peer relay");
+            pr.on_netmap(&netmap);
+            #[cfg(feature = "daemon")]
+            let (allowed, local_net) = (pr.host_allowed(), pr.local_net());
+            self.peer_relay_active
+                .store(pr.has_active_or_dual(), Ordering::Release);
+            let has_cand = pr.has_candidates();
+            self.peer_relay_has_candidates
+                .store(has_cand, Ordering::Release);
+            if !has_cand {
+                self.peer_relay_fast_tick.store(false, Ordering::Release);
+            } else if pr.has_live_work() {
+                self.peer_relay_fast_tick.store(true, Ordering::Release);
+            }
+            drop(pr);
+            #[cfg(feature = "daemon")]
+            if let Some(host) = self
+                .peer_relay_host
+                .read()
+                .expect("peer relay host")
+                .clone()
+            {
+                let keys = self.server_keys.ticket_keys(crate::server_key::unix_now());
+                host.set_host_state(allowed, local_net, &keys);
+            }
+        }
         if !paused {
             self.evaluate_multihop(std::time::Instant::now());
         }
@@ -1099,7 +1231,11 @@ impl PathLayer {
     /// Records the addresses relay messages may arrive from.
     fn index_relay_sources(&self, netmap: &Netmap) {
         let mut sources = Vec::new();
+        #[cfg(feature = "daemon")]
+        let mut platform = Vec::with_capacity(netmap.relays.len());
         for relay in &netmap.relays {
+            #[cfg(feature = "daemon")]
+            platform.push((relay.id.clone(), relay.key));
             for addr in &relay.udp {
                 if let Some(addr) = to_socket_addr(*addr) {
                     sources.push((relay.id.clone(), addr));
@@ -1107,6 +1243,10 @@ impl PathLayer {
             }
         }
         *self.relay_sources.write().expect("relay sources") = sources;
+        #[cfg(feature = "daemon")]
+        {
+            *self.platform_relays.write().expect("platform relays") = platform;
+        }
     }
 
     /// Sends the datagrams held for peers whose home relay the map now names.
@@ -1197,6 +1337,7 @@ impl PathLayer {
                 fallback: relay_client::FallbackConfig::default(),
                 proxy: self.proxy.clone(),
                 keepalive_secs: Arc::clone(&self.keepalive_secs),
+                path_layer: self.this.get().cloned(),
             };
             // The handle goes in before the task starts: the relay's CHALLENGE
             // can arrive before the map write at the end of this update, and a
@@ -1464,72 +1605,151 @@ impl PathLayer {
                 self.dispatch_path_messages(out);
             }
             DatagramClass::Relay => {
-                let Some(id) = self.relay_for_source(source) else {
+                let first = datagram.first().copied().unwrap_or(0);
+                // 1. Node-to-relay messages (0x20, 0x23, 0x26, 0x29) are served by
+                //    the optional daemon peer-relay host on the same UDP socket.
+                if matches!(
+                    first,
+                    RELAY_HELLO | RELAY_AUTH | RELAY_SEND | RELAY_KEEPALIVE
+                ) {
+                    #[cfg(feature = "daemon")]
+                    if let Some(host) = self
+                        .peer_relay_host
+                        .read()
+                        .expect("peer relay host")
+                        .clone()
+                    {
+                        let mut emit_udp = |to: SocketAddr, bytes: &[u8]| {
+                            let target = socket_target(self.local_udp, to);
+                            let _ = self.udp.try_send_to(bytes, target);
+                        };
+                        let mut emit_platform =
+                            |platform_key: NodeId, dst: NodeId, bytes: &[u8]| {
+                                self.send_via_platform_relay_key(platform_key, dst, bytes);
+                            };
+                        host.on_udp_datagram(source, datagram, &mut emit_udp, &mut emit_platform);
+                    }
                     return;
-                };
-                // Path control messages reach us inside a relayed RECV and are
-                // answered through the same relay. A QUIC packet goes straight
-                // to the engine when the session is authenticated, which is the
-                // queue hop and task wake the session task used to add; every
-                // other message is the relay client's business.
-                match RelayMessage::decode(datagram) {
-                    Ok(RelayMessage::Recv(recv)) => {
-                        let first = recv.payload.first().copied().unwrap_or(0);
-                        if matches!(
-                            classify(first),
-                            DatagramClass::Ping
-                                | DatagramClass::Pong
-                                | DatagramClass::Callme
-                                | DatagramClass::ReservedPathControl
-                        ) {
-                            let out = {
-                                let mut direct = self.direct.lock().expect("direct path");
-                                direct.on_relay_datagram(
-                                    now,
-                                    source_endpoint,
-                                    recv.src,
-                                    &recv.payload,
-                                )
-                            };
-                            self.dispatch_path_messages(out);
-                            return;
-                        }
-                        if recv.payload.len() > DUAL_SEND_MAX_LEN {
-                            let out = {
-                                let mut direct = self.direct.lock().expect("direct path");
-                                direct.on_relay_quic(now, recv.src)
-                            };
-                            self.dispatch_path_messages(out);
-                        }
-                        let src_key = *recv.src.as_bytes();
-                        match self.relay_handle(&id) {
-                            Some(handle) if handle.is_ready() => {
-                                if self.multihop_has_flows.load(Ordering::Relaxed) {
-                                    self.multihop.note_relayed_rx(&src_key);
-                                }
-                                self.socket().deliver_owned(src_key, recv.payload);
-                                handle.note_inbound();
-                            }
-                            Some(handle) => {
-                                let _ = handle.actions.try_send(relay_client::Action::Inbound(
-                                    RelayMessage::Recv(recv),
-                                ));
-                            }
-                            None => {}
-                        }
-                    }
-                    Ok(message) => {
-                        if let Some(handle) = self.relay_handle(&id) {
-                            if let Err(error) = handle
-                                .actions
-                                .try_send(relay_client::Action::Inbound(message))
-                            {
-                                debug!(%error, "relay inbound queue full");
-                            }
-                        }
-                    }
-                    Err(_) => {}
                 }
+                // 2. Relay-to-node messages from a known platform relay.
+                if let Some(id) = self.relay_for_source(source) {
+                    // Path control and chained peer-relay messages reach us inside a
+                    // relayed RECV. A QUIC packet goes straight to the engine when the
+                    // session is authenticated; every other message goes to the relay client.
+                    match RelayMessage::decode(datagram) {
+                        Ok(RelayMessage::Recv(recv)) => {
+                            let inner_first = recv.payload.first().copied().unwrap_or(0);
+                            if matches!(
+                                inner_first,
+                                RELAY_HELLO
+                                    | RELAY_AUTH
+                                    | RELAY_SEND
+                                    | RELAY_KEEPALIVE
+                                    | RELAY_CHALLENGE
+                                    | RELAY_AUTH_OK
+                                    | RELAY_AUTH_ERR
+                                    | RELAY_RECV
+                                    | RELAY_PEER_GONE
+                                    | RELAY_KEEPALIVE_ACK
+                            ) {
+                                // Only accept chained frames from an authenticated UDP platform relay (§6.1).
+                                let ready_handle =
+                                    self.relay_handle(&id).filter(RelayHandle::is_ready);
+                                #[cfg(feature = "daemon")]
+                                let platform_key = self
+                                    .platform_relays
+                                    .read()
+                                    .expect("platform relays")
+                                    .iter()
+                                    .find(|(rid, _)| rid == &id)
+                                    .map(|(_, key)| *key);
+                                #[cfg(not(feature = "daemon"))]
+                                let platform_key = Some(NodeId::from_bytes([0u8; 32]));
+                                if let (Some(handle), Some(platform_key)) =
+                                    (ready_handle, platform_key)
+                                {
+                                    if self.handle_platform_recv_control(
+                                        &id,
+                                        platform_key,
+                                        recv.src,
+                                        &recv.payload,
+                                    ) {
+                                        handle.note_inbound();
+                                        return;
+                                    }
+                                }
+                                return;
+                            }
+                            if matches!(
+                                classify(inner_first),
+                                DatagramClass::Ping
+                                    | DatagramClass::Pong
+                                    | DatagramClass::Callme
+                                    | DatagramClass::ReservedPathControl
+                            ) {
+                                let out = {
+                                    let mut direct = self.direct.lock().expect("direct path");
+                                    direct.on_relay_datagram(
+                                        now,
+                                        source_endpoint,
+                                        recv.src,
+                                        &recv.payload,
+                                    )
+                                };
+                                self.dispatch_path_messages(out);
+                                return;
+                            }
+                            if recv.payload.len() > DUAL_SEND_MAX_LEN {
+                                let out = {
+                                    let mut direct = self.direct.lock().expect("direct path");
+                                    direct.on_relay_quic(now, recv.src)
+                                };
+                                self.dispatch_path_messages(out);
+                            }
+                            let src_key = *recv.src.as_bytes();
+                            match self.relay_handle(&id) {
+                                Some(handle) if handle.is_ready() => {
+                                    if self.multihop_has_flows.load(Ordering::Relaxed) {
+                                        self.multihop.note_relayed_rx(&src_key);
+                                    }
+                                    self.socket().deliver_owned(src_key, recv.payload);
+                                    handle.note_inbound();
+                                }
+                                Some(handle) => {
+                                    let _ = handle.actions.try_send(relay_client::Action::Inbound(
+                                        RelayMessage::Recv(recv),
+                                    ));
+                                }
+                                None => {}
+                            }
+                        }
+                        Ok(message) => {
+                            if let Some(handle) = self.relay_handle(&id) {
+                                if let Err(error) = handle
+                                    .actions
+                                    .try_send(relay_client::Action::Inbound(message))
+                                {
+                                    debug!(%error, "relay inbound queue full");
+                                }
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                    return;
+                }
+                // 3. Relay-to-node messages from an assigned direct peer relay.
+                let pr_actions = {
+                    let mut pr = self.peer_relay.lock().expect("peer relay");
+                    if let Some(relay_key) = pr.candidate_for_udp_or_challenge(source, datagram) {
+                        let actions = pr.on_udp_message(relay_key, source, datagram, now);
+                        self.peer_relay_active
+                            .store(pr.has_active_or_dual(), Ordering::Release);
+                        actions
+                    } else {
+                        Vec::new()
+                    }
+                };
+                self.execute_peer_relay_actions(pr_actions);
             }
             DatagramClass::ReservedPathControl | DatagramClass::Unknown => {}
         }
@@ -1750,6 +1970,7 @@ impl PathLayer {
             let mut network_check = None;
             let tick_wait = if self.multihop_active_map.load(Ordering::Relaxed)
                 || self.multihop_has_flows.load(Ordering::Relaxed)
+                || self.peer_relay_fast_tick.load(Ordering::Relaxed)
             {
                 multihop::EVAL_INTERVAL
             } else {
@@ -1873,11 +2094,25 @@ impl PathLayer {
                     now = self.announce_network_change().await;
                     last_candidates = now;
                 }
+                #[cfg(feature = "daemon")]
+                if let Some(host) = self
+                    .peer_relay_host
+                    .read()
+                    .expect("peer relay host")
+                    .clone()
+                {
+                    host.tick();
+                }
             }
             if self.multihop_active_map.load(Ordering::Relaxed)
                 || self.multihop_has_flows.load(Ordering::Relaxed)
             {
                 self.evaluate_multihop(now);
+            }
+            if self.peer_relay_fast_tick.load(Ordering::Relaxed)
+                || self.peer_relay_active.load(Ordering::Relaxed)
+            {
+                self.evaluate_peer_relay(now);
             }
             if last_candidates.elapsed() >= CANDIDATE_REFRESH {
                 last_candidates = std::time::Instant::now();
@@ -2002,6 +2237,566 @@ impl PathLayer {
         }
     }
 
+    /// Installs the daemon-only peer-relay forwarding host hook.
+    #[cfg(feature = "daemon")]
+    pub fn install_peer_relay_host(&self, host: Arc<dyn peer_relay::PeerRelayHost>) {
+        let (allowed, local_net) = {
+            let pr = self.peer_relay.lock().expect("peer relay");
+            (pr.host_allowed(), pr.local_net())
+        };
+        let keys = self.server_keys.ticket_keys(crate::server_key::unix_now());
+        host.set_host_state(allowed, local_net, &keys);
+        *self.peer_relay_host.write().expect("peer relay host") = Some(host);
+    }
+
+    /// Installs the shared wake queue + notify channel used to forward `peer_relay_wake` requests.
+    pub fn set_peer_relay_wake_sink(
+        &self,
+        queue: Arc<Mutex<Vec<(NodeId, NodeId, Nonce)>>>,
+        notify: mpsc::Sender<()>,
+    ) {
+        *self.peer_relay_wake.write().expect("peer relay wake") = Some((queue, notify));
+    }
+
+    #[inline(never)]
+    fn try_send_peer_relay(&self, peer: PeerKey, datagram: &[u8]) -> bool {
+        let now = std::time::Instant::now();
+        let pr_send = {
+            let mut pr = self.peer_relay.lock().expect("peer relay");
+            if pr.has_active_peer_relay(peer) {
+                Some(pr.send_quic(peer, datagram, now))
+            } else {
+                None
+            }
+        };
+        let Some(outcome) = pr_send else {
+            return false;
+        };
+        if let Some((action, dual_fallback)) = outcome {
+            self.execute_peer_relay_action(action);
+            if dual_fallback && datagram.len() <= DUAL_SEND_MAX_LEN {
+                self.send_relayed(peer, datagram);
+            }
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn note_peer_relay_dialing(&self, peer: PeerKey) {
+        let now = std::time::Instant::now();
+        let newly_dialing = {
+            let mut dialing = self.peer_relay_dialing.lock().expect("peer relay dialing");
+            if let Some((_, ts)) = dialing.iter_mut().find(|(k, _)| *k == peer) {
+                *ts = now;
+                false
+            } else {
+                if dialing.len() < 128 {
+                    dialing.push((peer, now));
+                }
+                true
+            }
+        };
+        if newly_dialing {
+            self.peer_relay_fast_tick.store(true, Ordering::Release);
+            self.relay_notify.notify_one();
+        }
+    }
+
+    /// Applies an authoritative `peer_relays` push event from the control plane.
+    pub fn on_peer_relays_event(&self, event: PeerRelaysEvent) {
+        #[cfg(feature = "daemon")]
+        let (changed, local_net);
+        {
+            let mut pr = self.peer_relay.lock().expect("peer relay");
+            let c = pr.apply_peer_relays(event);
+            self.peer_relay_active
+                .store(pr.has_active_or_dual(), Ordering::Release);
+            let has_cand = pr.has_candidates();
+            self.peer_relay_has_candidates
+                .store(has_cand, Ordering::Release);
+            if !has_cand {
+                self.peer_relay_fast_tick.store(false, Ordering::Release);
+            } else if pr.has_live_work()
+                || !self.connected.lock().expect("connected peers").is_empty()
+                || !self
+                    .peer_relay_dialing
+                    .lock()
+                    .expect("peer relay dialing")
+                    .is_empty()
+            {
+                self.peer_relay_fast_tick.store(true, Ordering::Release);
+            }
+            #[cfg(feature = "daemon")]
+            {
+                changed = c;
+                local_net = pr.local_net();
+            }
+            #[cfg(not(feature = "daemon"))]
+            let _ = c;
+        }
+        #[cfg(feature = "daemon")]
+        if let Some(allowed) = changed {
+            if let Some(host) = self
+                .peer_relay_host
+                .read()
+                .expect("peer relay host")
+                .clone()
+            {
+                let keys = self.server_keys.ticket_keys(crate::server_key::unix_now());
+                host.set_host_state(allowed, local_net, &keys);
+            }
+        }
+        self.relay_notify.notify_one();
+    }
+
+    /// Applies a `peer_relay_punch` push event (either host NAT punch or client wake).
+    pub fn on_peer_relay_punch_event(&self, event: PeerRelayPunchEvent) {
+        if self.is_paused() {
+            return;
+        }
+        match event.kind {
+            PeerRelayPunchKind::Punch => {
+                // Spec §5.5: for "punch", relay MUST equal self.key.
+                #[cfg(feature = "daemon")]
+                if event.relay == NodeId::from_bytes(self.local) {
+                    if let (Some(host), Some(nonce), Some(addrs)) = (
+                        self.peer_relay_host
+                            .read()
+                            .expect("peer relay host")
+                            .clone(),
+                        event.decode_nonce(),
+                        event.addrs.as_deref(),
+                    ) {
+                        let own_addrs: Vec<EndpointAddr> = self
+                            .candidates
+                            .read()
+                            .expect("candidates")
+                            .iter()
+                            .map(|e| e.addr)
+                            .collect();
+                        let mut emit_udp = |to: SocketAddr, bytes: &[u8]| {
+                            let target = socket_target(self.local_udp, to);
+                            let _ = self.udp.try_send_to(bytes, target);
+                        };
+                        host.on_punch(event.node, nonce, addrs, &own_addrs, &mut emit_udp);
+                    }
+                }
+            }
+            PeerRelayPunchKind::Wake => {
+                let relay_key = event.relay;
+                let now = std::time::Instant::now();
+                let actions = {
+                    let mut pr = self.peer_relay.lock().expect("peer relay");
+                    let actions = pr.on_wake_event(event.node, relay_key, now);
+                    self.peer_relay_active
+                        .store(pr.has_active_or_dual(), Ordering::Release);
+                    if pr.has_live_work() {
+                        self.peer_relay_fast_tick.store(true, Ordering::Release);
+                    }
+                    actions
+                };
+                self.execute_peer_relay_actions(actions);
+                self.relay_notify.notify_one();
+            }
+        }
+    }
+
+    /// Resets per-connection peer-relay state after a control-plane reconnect.
+    pub fn on_peer_relay_control_reconnected(&self) {
+        let mut pr = self.peer_relay.lock().expect("peer relay");
+        pr.on_control_reconnected();
+    }
+
+    /// Disables peer-relay features on the current connection when the server is 0.2.x.
+    pub fn on_peer_relay_server_unsupported(&self) {
+        {
+            let mut pr = self.peer_relay.lock().expect("peer relay");
+            pr.on_server_unsupported();
+            self.peer_relay_active.store(false, Ordering::Release);
+            self.peer_relay_has_candidates
+                .store(false, Ordering::Release);
+            self.peer_relay_fast_tick.store(false, Ordering::Release);
+        }
+        #[cfg(feature = "daemon")]
+        if let Some(host) = self
+            .peer_relay_host
+            .read()
+            .expect("peer relay host")
+            .clone()
+        {
+            host.set_host_state(false, None, &[]);
+        }
+    }
+
+    /// Marks `peer` as non-peer-relay-capable after `peer_relay_wake` returned `unsupported`.
+    pub fn on_peer_relay_peer_unsupported(&self, peer: NodeId) {
+        let mut pr = self.peer_relay.lock().expect("peer relay");
+        pr.mark_peer_unsupported(peer);
+        self.peer_relay_active
+            .store(pr.has_active_or_dual(), Ordering::Release);
+    }
+
+    /// Immediately clears all hosted peer-relay sessions (e.g. on local `latchet set relay off`).
+    #[cfg(feature = "daemon")]
+    pub fn clear_peer_relay_host_sessions(&self) {
+        if let Some(host) = self
+            .peer_relay_host
+            .read()
+            .expect("peer relay host")
+            .clone()
+        {
+            let local_net = self.peer_relay.lock().expect("peer relay").local_net();
+            let keys = self.server_keys.ticket_keys(crate::server_key::unix_now());
+            host.set_host_state(false, local_net, &keys);
+        }
+    }
+
+    /// Latest `host_allowed` boolean from the control plane.
+    #[cfg(feature = "daemon")]
+    pub fn peer_relay_host_allowed(&self) -> bool {
+        self.peer_relay.lock().expect("peer relay").host_allowed()
+    }
+
+    /// True once at least one `peer_relays` event has been received on the current connection.
+    #[cfg(feature = "daemon")]
+    pub fn peer_relay_event_received(&self) -> bool {
+        self.peer_relay.lock().expect("peer relay").event_received()
+    }
+
+    /// Snapshot of daemon peer-relay host aggregate counters, or `None` for SDK/client-only nodes.
+    #[cfg(feature = "daemon")]
+    pub fn peer_relay_host_stats(&self) -> Option<peer_relay::PeerRelayHostStats> {
+        self.peer_relay_host
+            .read()
+            .expect("peer relay host")
+            .as_ref()
+            .map(|h| h.stats())
+    }
+
+    /// Snapshot of verified direct peer paths and whether at least one platform relay uses UDP,
+    /// for control-plane `report_paths`.
+    pub fn direct_paths_report(&self) -> (Vec<DirectPeerPath>, bool) {
+        let direct_peers = self
+            .direct
+            .lock()
+            .expect("direct path")
+            .verified_direct_paths();
+        let udp_relay_ok = self
+            .relays
+            .lock()
+            .expect("relay table")
+            .values()
+            .any(RelayHandle::is_ready);
+        (direct_peers, udp_relay_ok)
+    }
+
+    /// Handles a control/chained payload (`first < 0x40`) arriving inside an authenticated
+    /// platform relay `0x27 RECV(src, payload)`. Returns `true` if consumed (must not reach QUIC).
+    pub(super) fn handle_platform_recv_control(
+        &self,
+        platform_relay_id: &RelayId,
+        platform_relay_key: NodeId,
+        src: NodeId,
+        payload: &[u8],
+    ) -> bool {
+        let first = payload.first().copied().unwrap_or(0);
+        // 1. Node-to-relay frames (0x20, 0x23, 0x26, 0x29) destined for our daemon peer-relay host.
+        if matches!(
+            first,
+            RELAY_HELLO | RELAY_AUTH | RELAY_SEND | RELAY_KEEPALIVE
+        ) {
+            #[cfg(feature = "daemon")]
+            if let Some(host) = self
+                .peer_relay_host
+                .read()
+                .expect("peer relay host")
+                .clone()
+            {
+                let mut emit_udp = |to: SocketAddr, bytes: &[u8]| {
+                    let target = socket_target(self.local_udp, to);
+                    let _ = self.udp.try_send_to(bytes, target);
+                };
+                let mut emit_platform = |plat_key: NodeId, dst: NodeId, bytes: &[u8]| {
+                    self.send_via_platform_relay_key(plat_key, dst, bytes);
+                };
+                host.on_platform_recv(
+                    platform_relay_key,
+                    src,
+                    payload,
+                    &mut emit_udp,
+                    &mut emit_platform,
+                );
+            }
+            #[cfg(not(feature = "daemon"))]
+            let _ = platform_relay_key;
+            return true;
+        }
+        // 2. Relay-to-node frames (0x21, 0x24, 0x25, 0x27, 0x28, 0x2A) arriving from a chained peer relay.
+        if matches!(
+            first,
+            RELAY_CHALLENGE
+                | RELAY_AUTH_OK
+                | RELAY_AUTH_ERR
+                | RELAY_RECV
+                | RELAY_PEER_GONE
+                | RELAY_KEEPALIVE_ACK
+        ) {
+            let now = std::time::Instant::now();
+            let actions = {
+                let mut pr = self.peer_relay.lock().expect("peer relay");
+                if pr.has_candidate(src) {
+                    let actions =
+                        pr.on_chained_message(src, platform_relay_id.clone(), payload, now);
+                    self.peer_relay_active
+                        .store(pr.has_active_or_dual(), Ordering::Release);
+                    actions
+                } else {
+                    Vec::new()
+                }
+            };
+            self.execute_peer_relay_actions(actions);
+            return true;
+        }
+        // 3. Direct path-control frames (PING/PONG/CALLME) arriving over TCP-fallback platform relay.
+        if matches!(
+            classify(first),
+            DatagramClass::Ping
+                | DatagramClass::Pong
+                | DatagramClass::Callme
+                | DatagramClass::ReservedPathControl
+        ) {
+            self.deliver_direct_relay_datagram(EndpointAddr::unspecified(), src, payload);
+            return true;
+        }
+        false
+    }
+
+    /// Handles a validated `PEER_GONE(dst)` from a platform relay, evicting any chained
+    /// peer-relay host session or failing over a chained client session.
+    pub(super) fn on_platform_peer_gone(
+        &self,
+        platform_relay_id: &RelayId,
+        platform_relay_key: NodeId,
+        dst: NodeId,
+    ) {
+        #[cfg(feature = "daemon")]
+        if let Some(host) = self
+            .peer_relay_host
+            .read()
+            .expect("peer relay host")
+            .clone()
+        {
+            host.on_platform_peer_gone(platform_relay_key, dst);
+        }
+        #[cfg(not(feature = "daemon"))]
+        let _ = platform_relay_key;
+        let now = std::time::Instant::now();
+        let mut pr = self.peer_relay.lock().expect("peer relay");
+        pr.on_platform_peer_gone(platform_relay_id, dst, now);
+        self.peer_relay_active
+            .store(pr.has_active_or_dual(), Ordering::Release);
+    }
+
+    /// Encapsulates `bytes` in a platform relay `0x26 SEND(dst, bytes)` on `platform_relay_id`.
+    #[inline(never)]
+    fn send_via_platform_relay_id(&self, platform_relay_id: &RelayId, dst: NodeId, bytes: &[u8]) {
+        let Some(message) = relay_client::encode_send(dst.as_bytes(), bytes) else {
+            return;
+        };
+        let handle = self
+            .relays
+            .lock()
+            .expect("relay table")
+            .get(platform_relay_id)
+            .cloned();
+        if let Some(handle) = handle {
+            if let Err(mpsc::error::TrySendError::Full(_)) = handle
+                .actions
+                .try_send(relay_client::Action::Send { message })
+            {
+                SendCounters::add(&self.sends.relay_queue_full, 1);
+            }
+        }
+    }
+
+    /// Encapsulates `bytes` in a platform relay `0x26 SEND(dst, bytes)` addressed by platform relay key.
+    #[cfg(feature = "daemon")]
+    fn send_via_platform_relay_key(&self, platform_relay_key: NodeId, dst: NodeId, bytes: &[u8]) {
+        let relay_id = self
+            .platform_relays
+            .read()
+            .expect("platform relays")
+            .iter()
+            .find(|(_, key)| *key == platform_relay_key)
+            .map(|(rid, _)| rid.clone());
+        if let Some(relay_id) = relay_id {
+            self.send_via_platform_relay_id(&relay_id, dst, bytes);
+        }
+    }
+
+    #[inline(never)]
+    fn deliver_direct_relay_datagram(
+        &self,
+        source_hint: EndpointAddr,
+        from: NodeId,
+        payload: &[u8],
+    ) {
+        let now = std::time::Instant::now();
+        let out = {
+            let mut direct = self.direct.lock().expect("direct path");
+            direct.on_relay_datagram(now, source_hint, from, payload)
+        };
+        self.dispatch_path_messages(out);
+    }
+
+    fn execute_peer_relay_actions(&self, actions: Vec<peer_relay::ClientAction>) {
+        for action in actions {
+            self.execute_peer_relay_action(action);
+        }
+    }
+
+    #[inline(never)]
+    fn execute_peer_relay_action(&self, action: peer_relay::ClientAction) {
+        match action {
+            peer_relay::ClientAction::SendUdp { to, bytes } => {
+                let target = socket_target(self.local_udp, to);
+                let _ = self.udp.try_send_to(&bytes, target);
+            }
+            peer_relay::ClientAction::SendViaPlatformRelay {
+                platform_relay,
+                peer_relay,
+                bytes,
+            } => {
+                self.send_via_platform_relay_id(&platform_relay, peer_relay, &bytes);
+            }
+            peer_relay::ClientAction::ControlWake { relay, peer, nonce } => {
+                if let Some((queue, notify)) = self
+                    .peer_relay_wake
+                    .read()
+                    .expect("peer relay wake")
+                    .as_ref()
+                {
+                    let mut q = queue.lock().expect("peer relay wake queue");
+                    if q.len() < 16 {
+                        q.push((relay, peer, nonce));
+                    }
+                    drop(q);
+                    let _ = notify.try_send(());
+                }
+            }
+            peer_relay::ClientAction::DeliverQuic { from, payload } => {
+                self.socket().deliver_owned(from, payload);
+            }
+            peer_relay::ClientAction::DeliverCallme {
+                from,
+                source_hint,
+                payload,
+            } => {
+                self.deliver_direct_relay_datagram(source_hint, from, &payload);
+            }
+        }
+    }
+
+    /// Evaluates peer-relay client handshakes, probes, stall detection, and composite-cost
+    /// path selection without nesting locks.
+    #[inline(never)]
+    fn evaluate_peer_relay(&self, now: std::time::Instant) {
+        let mut inputs: Vec<peer_relay::PeerEvalInput> = Vec::new();
+        {
+            let connected = lock_unpoison(&self.connected);
+            for &key in connected.keys() {
+                inputs.push(peer_relay::PeerEvalInput::new(NodeId::from_bytes(key)));
+            }
+        }
+        {
+            let mut dialing = lock_unpoison(&self.peer_relay_dialing);
+            let mut i = 0;
+            while i < dialing.len() {
+                let (key, ts) = dialing[i];
+                if now.saturating_duration_since(ts) < Duration::from_secs(15) {
+                    let id = NodeId::from_bytes(key);
+                    if !inputs.iter().any(|p| p.peer == id) {
+                        inputs.push(peer_relay::PeerEvalInput::new(id));
+                    }
+                    i += 1;
+                } else {
+                    dialing.swap_remove(i);
+                }
+            }
+        }
+        let mut ready_platform_relays: Vec<RelayId> = Vec::new();
+        let mut platform_meta: [(bool, Option<f64>); latchet_proto::limits::MAX_NETMAP_RELAYS] =
+            [(false, None); latchet_proto::limits::MAX_NETMAP_RELAYS];
+        {
+            let relays = lock_unpoison(&self.relays);
+            for (id, handle) in relays.iter() {
+                if let relay_client::State::Ready { rtt, transport, .. } = *handle.state.borrow() {
+                    let idx = ready_platform_relays.len();
+                    ready_platform_relays.push(id.clone());
+                    if idx < platform_meta.len() {
+                        platform_meta[idx] = (
+                            matches!(transport, relay_client::RelayTransport::Tcp),
+                            rtt.map(|d| d.as_secs_f64() * 1000.0),
+                        );
+                    }
+                }
+            }
+        }
+        if !inputs.is_empty() {
+            {
+                let peers = lock_unpoison(&self.peers);
+                for inp in &mut inputs {
+                    if let Some(home) = peers
+                        .get(inp.peer.as_bytes())
+                        .and_then(|p| p.home_relay.as_ref())
+                    {
+                        if let Some(pos) = ready_platform_relays.iter().position(|rid| rid == home)
+                        {
+                            let (tcp, rtt) =
+                                platform_meta.get(pos).copied().unwrap_or((false, None));
+                            inp.platform_ready = true;
+                            inp.platform_tcp = tcp;
+                            inp.platform_rtt_ms = rtt;
+                        }
+                    }
+                }
+            }
+            {
+                let direct = lock_unpoison(&self.direct);
+                for inp in &mut inputs {
+                    inp.direct_ready = matches!(direct.path_to(inp.peer), Some(PathKind::Direct));
+                    inp.direct_rtt_ms = direct.rtt_ms(inp.peer).map(f64::from);
+                }
+            }
+            if let Some(quic_query) = self
+                .quic_stats
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                for inp in &mut inputs {
+                    inp.quic = quic_query(inp.peer.as_bytes());
+                }
+            }
+        }
+        let has_peers = !inputs.is_empty();
+        let actions = {
+            let mut pr = lock_unpoison(&self.peer_relay);
+            let actions = pr.tick(now, &inputs, &ready_platform_relays);
+            self.peer_relay_active
+                .store(pr.has_active_or_dual(), Ordering::Release);
+            let has_cand = pr.has_candidates();
+            self.peer_relay_has_candidates
+                .store(has_cand, Ordering::Release);
+            self.peer_relay_fast_tick.store(
+                has_cand && (has_peers || pr.has_live_work()),
+                Ordering::Release,
+            );
+            actions
+        };
+        self.execute_peer_relay_actions(actions);
+    }
+
     /// Rebuilds the candidate list from interfaces and relay observations,
     /// and handles a network change when there was one.
     async fn refresh_candidates(&self) {
@@ -2121,6 +2916,12 @@ impl PathLayer {
         self.announce_pending.store(true, Ordering::Release);
         self.relay_notify.notify_one();
         self.dispatch_path_messages(out);
+        {
+            let mut pr = self.peer_relay.lock().expect("peer relay");
+            pr.on_network_change();
+            self.peer_relay_active
+                .store(pr.has_active_or_dual(), Ordering::Release);
+        }
         // A new network usually means a new NAT. A change the host reported
         // without new addresses (an application coming back to the
         // foreground) keeps the measurement it has.
@@ -2260,6 +3061,21 @@ impl PathLayer {
         }
         self.relays.lock().expect("relay table").clear();
         self.direct.lock().expect("direct path").pause();
+        {
+            let mut pr = self.peer_relay.lock().expect("peer relay");
+            pr.on_network_change();
+            self.peer_relay_active
+                .store(pr.has_active_or_dual(), Ordering::Release);
+        }
+        #[cfg(feature = "daemon")]
+        if let Some(host) = self
+            .peer_relay_host
+            .read()
+            .expect("peer relay host")
+            .clone()
+        {
+            host.set_host_state(false, None, &[]);
+        }
     }
 
     /// The power mode the host set, if any.

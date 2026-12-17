@@ -12,7 +12,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "daemon")]
+use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(feature = "daemon")]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
@@ -60,21 +63,28 @@ const SOCKS5_USERPASS: u8 = 2;
 ///
 /// The bytes spell a line that version 1 parsers cannot mistake for a header,
 /// which is what lets a local service tell a proxy header from application data.
+#[cfg(feature = "daemon")]
 pub const PROXY_SIGNATURE: [u8; 12] = [
     0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
 ];
 /// Version 2 with the PROXY command: a connection that was forwarded.
+#[cfg(feature = "daemon")]
 pub const PROXY_COMMAND: u8 = 0x21;
 /// Address family TCP over IPv6 with a stream transport.
+#[cfg(feature = "daemon")]
 pub const PROXY_TCP_IPV6: u8 = 0x21;
 /// TLV type that carries the name of the peer node, as UTF-8.
+#[cfg(feature = "daemon")]
 pub const PROXY_TLV_NODE_NAME: u8 = 0xe0;
 /// TLV type that carries one tag of the peer node, as UTF-8.
+#[cfg(feature = "daemon")]
 pub const PROXY_TLV_TAG: u8 = 0xe1;
 /// Fixed part of a PROXY v2 header: signature, version and command, family,
 /// length, and the IPv6 address and port quadruple.
+#[cfg(feature = "daemon")]
 const PROXY_FIXED: usize = 16 + 36;
 /// Longest value one TLV can carry.
+#[cfg(feature = "daemon")]
 const PROXY_TLV_VALUE_MAX: usize = 255;
 
 /// What the local service helpers need from the node they belong to.
@@ -97,6 +107,7 @@ pub trait ServiceHost: fmt::Debug + Send + Sync {
     /// host that has no address yet (not registered, or between registrations)
     /// reports none and the header carries the unspecified address instead, so
     /// the source address the local service needs is still exact.
+    #[cfg(feature = "daemon")]
     fn overlay_ip6(&self) -> Option<Ipv6Addr> {
         None
     }
@@ -290,6 +301,7 @@ impl Services {
     ///
     /// The router applies its own route checks; this side only refuses locally
     /// what it already knows is outside its route list.
+    #[cfg(feature = "daemon")]
     pub async fn forward_tcp_via(
         self: &Arc<Self>,
         listen: SocketAddr,
@@ -327,6 +339,7 @@ impl Services {
     /// The socket is created with mode 0600, so only the user that runs the node
     /// can connect to it. Where the platform has no Unix sockets the call fails
     /// with the unsupported error and nothing is created.
+    #[cfg(feature = "daemon")]
     pub async fn forward_unix(
         &self,
         path: PathBuf,
@@ -656,12 +669,14 @@ impl Drop for ForwardHandle {
 /// file has mode 0600. Dropping the handle stops the listener and removes the
 /// socket file; connections that are already open continue until either side
 /// closes them.
+#[cfg(feature = "daemon")]
 pub struct UnixForwardHandle {
     path: PathBuf,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
+#[cfg(feature = "daemon")]
 impl UnixForwardHandle {
     /// The local socket every connection arrives on.
     pub fn path(&self) -> &Path {
@@ -672,6 +687,7 @@ impl UnixForwardHandle {
     pub fn close(self) {}
 }
 
+#[cfg(feature = "daemon")]
 impl fmt::Debug for UnixForwardHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnixForwardHandle")
@@ -680,6 +696,7 @@ impl fmt::Debug for UnixForwardHandle {
     }
 }
 
+#[cfg(feature = "daemon")]
 impl Drop for UnixForwardHandle {
     fn drop(&mut self) {
         self.shutdown.send_replace(true);
@@ -762,6 +779,7 @@ impl Drop for ProxyUrl {
 /// The source port is zero: a session stream is not a TCP connection, so the
 /// peer has no source port to report. The destination port is the overlay port
 /// the peer dialled. The node name and every tag follow as TLVs.
+#[cfg(feature = "daemon")]
 pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv6Addr, local_port: u16) -> Vec<u8> {
     let mut tlvs = Vec::with_capacity(8 + 2 * peer.name.as_str().len());
     push_tlv(
@@ -794,6 +812,7 @@ pub fn proxy_v2_header(peer: &PeerInfo, local_ip: Ipv6Addr, local_port: u16) -> 
 /// the PROXY protocol does not define, so the builder keeps the first 255 bytes
 /// instead of emitting a record a reader would parse wrongly. The node name and
 /// tag limits of the protocol are far below it.
+#[cfg(feature = "daemon")]
 fn push_tlv(out: &mut Vec<u8>, kind: u8, value: &[u8]) {
     let value = &value[..value.len().min(PROXY_TLV_VALUE_MAX)];
     out.push(kind);
@@ -944,11 +963,15 @@ async fn forward_to_local(
     // connection exists: a service that is not listening never sees one. A
     // service that does not parse the header reads it as application data,
     // which is why the option is off unless the operator asks for it.
+    #[cfg(feature = "daemon")]
     let header = options.proxy_protocol.then(|| {
         let destination = services.host.overlay_ip6().unwrap_or(Ipv6Addr::UNSPECIFIED);
         proxy_v2_header(&peer, destination, port)
     });
+    #[cfg(not(feature = "daemon"))]
+    let _ = (&options, port);
     services.remember(source, peer);
+    #[cfg(feature = "daemon")]
     if let Some(header) = header {
         if let Err(error) = local_stream.write_all(&header).await {
             debug!(%error, %local, "expose: the proxy header could not be delivered");
@@ -1000,6 +1023,7 @@ async fn forward_loop(
 }
 
 /// One local forwarding loop that reaches its target through a router node.
+#[cfg(feature = "daemon")]
 async fn forward_loop_via(
     session: Arc<SessionLayer>,
     listener: tokio::net::TcpListener,
@@ -1068,6 +1092,7 @@ pub(crate) enum ProxyAccess {
     Token(Arc<String>),
     /// The no-credential proxy of the loopback listener: private destinations
     /// only, plus the loopback endpoints.
+    #[cfg(feature = "daemon")]
     Local(crate::local_proxy::LocalAccess),
 }
 
@@ -1100,12 +1125,17 @@ pub(crate) async fn proxy_loop(
 }
 
 /// The far end of a tunnel: a session stream to a peer, or a direct connection.
+#[cfg(feature = "daemon")]
 trait TunnelStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+#[cfg(feature = "daemon")]
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TunnelStream for T {}
 
 /// One tunnelled connection, ready to be spliced.
 struct Tunnel {
+    #[cfg(feature = "daemon")]
     remote: Box<dyn TunnelStream>,
+    #[cfg(not(feature = "daemon"))]
+    remote: session::TcpStream,
     /// Bytes the client sent after its HTTP head; they belong to the tunnel.
     leftover: Vec<u8>,
 }
@@ -1361,6 +1391,7 @@ async fn http_tunnel(
     // is open: a CONNECT is answered, a plain request is forwarded as it is.
     let (target, forwarded, answer) = match access {
         ProxyAccess::Token(token) => (parse_http_connect(&head, token)?, leftover, true),
+        #[cfg(feature = "daemon")]
         ProxyAccess::Local(local) => match local.parse_http(&head)? {
             crate::local_proxy::LocalRequest::Connect(target) => (target, leftover, true),
             crate::local_proxy::LocalRequest::Forward { target, head } => {
@@ -1414,6 +1445,7 @@ async fn socks5_tunnel(
     greeting.extend_from_slice(&methods);
     let greeting_result = match access {
         ProxyAccess::Token(_) => parse_socks5_greeting(&greeting),
+        #[cfg(feature = "daemon")]
         ProxyAccess::Local(_) => crate::local_proxy::parse_socks5_greeting_open(&greeting),
     };
     let method = match greeting_result {
@@ -1427,8 +1459,10 @@ async fn socks5_tunnel(
         .await
         .map_err(|_| None)?;
 
-    if let ProxyAccess::Token(token) = access {
-        socks5_authenticate(client, token).await?;
+    match access {
+        ProxyAccess::Token(token) => socks5_authenticate(client, token).await?,
+        #[cfg(feature = "daemon")]
+        ProxyAccess::Local(_) => {}
     }
 
     let mut prefix = [0u8; 4];
@@ -1509,6 +1543,7 @@ async fn socks5_authenticate(
 /// Opens the far end for a target. The local proxy sends private destinations
 /// through the network and connects every other one directly, the way the client
 /// would have without a proxy.
+#[cfg(feature = "daemon")]
 async fn open_remote(
     services: &Arc<Services>,
     access: &ProxyAccess,
@@ -1527,7 +1562,18 @@ async fn open_remote(
     }
 }
 
+/// Opens the far end for a token-protected proxy target.
+#[cfg(not(feature = "daemon"))]
+async fn open_remote(
+    services: &Arc<Services>,
+    _access: &ProxyAccess,
+    target: &ProxyTarget,
+) -> Result<session::TcpStream, ErrorObject> {
+    connect_target(services, &target.host, target.port).await
+}
+
 /// Connects to a public destination with the system resolver.
+#[cfg(feature = "daemon")]
 async fn connect_direct(
     host: &str,
     port: u16,
@@ -1797,6 +1843,7 @@ fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD as BASE64;
+    #[cfg(feature = "daemon")]
     use latchet_proto::identity::{NodeName, Tag};
     use std::sync::Mutex;
 
@@ -1974,6 +2021,7 @@ mod tests {
         assert!(parse_socks5_request(&bad).is_err());
     }
 
+    #[cfg(feature = "daemon")]
     fn peer(name: &str, tags: &[&str], ip6: Ipv6Addr) -> PeerInfo {
         PeerInfo {
             key: NodeId::from_bytes([7u8; 32]),
@@ -1987,6 +2035,7 @@ mod tests {
     }
 
     /// What a minimal PROXY v2 reader finds in a header.
+    #[cfg(feature = "daemon")]
     struct ParsedProxy {
         family: u8,
         source: Ipv6Addr,
@@ -1999,6 +2048,7 @@ mod tests {
     /// An independent reader written from the PROXY protocol text, not from
     /// the builder: it checks the signature, the version and command, the
     /// length field against the buffer, and walks the TLVs to the end.
+    #[cfg(feature = "daemon")]
     fn parse_proxy_v2(header: &[u8]) -> ParsedProxy {
         assert_eq!(&header[..12], b"\r\n\r\n\x00\r\nQUIT\n");
         assert_eq!(header[12], 0x21, "version 2, PROXY command");
@@ -2030,10 +2080,12 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "daemon")]
     fn v6(last: u16) -> Ipv6Addr {
         Ipv6Addr::new(0xfdaa, 0xb2e9, 0x7684, 0x358e, 0, 0, 0, last)
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn the_proxy_header_carries_both_ip6_addresses() {
         let peer = peer("api", &["db", "prod"], v6(7));
@@ -2054,6 +2106,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn a_peer_without_tags_carries_only_its_name() {
         let peer = peer("edge", &[], v6(9));
@@ -2065,6 +2118,7 @@ mod tests {
         assert_eq!(parse_proxy_v2(&header).tlvs.len(), 1);
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn an_unregistered_node_is_written_as_the_unspecified_destination() {
         let peer = peer("api", &[], v6(7));
@@ -2073,6 +2127,7 @@ mod tests {
         assert_eq!(parsed.source, v6(7));
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn a_tlv_value_never_reports_a_length_it_does_not_have() {
         let mut out = Vec::new();

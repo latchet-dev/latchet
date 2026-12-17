@@ -141,6 +141,9 @@ EXTRA_PAGES = [
     ("docs/operator/kubernetes.md", "operator/kubernetes.md", "Run a Latchet node in Kubernetes",
      "One manifest runs one node in a cluster.",
      "Operate"),
+    ("docs/operator/kubernetes-operator.md", "operator/kubernetes-operator.md", "Kubernetes operator",
+     "Publish Kubernetes Services, handle loadBalancerClass latchet.dev/lb, and reach private nodes from cluster pods.",
+     "Operate"),
     ("docs/operator/server.md", "operator/server.md", "Operate a Latchet server",
      "Run a server; data layout, backups, file descriptor limits and event export.",
      "Operate"),
@@ -1238,6 +1241,15 @@ def resource_page(data):
         how_much_section(data),
     ]
     parts.append(node_section(data["node"]))
+    parts.append(
+        "\n## Size budgets in CI\n\n"
+        "SDK builds omit daemon-only functionality (local proxy, PROXY protocol v2, Unix socket forwarding, "
+        "routed ICMP, firewall bypass marks, TUN state, and TLS 1.2 / non-Ed25519 signing code) through Cargo "
+        "features and LTO dead-stripping. On every push and pull request, CI measures Linux x86_64 SDK size "
+        "increments with `scripts/measure-sdk-impact.sh`, compares them against `main` with per-crate Rust "
+        "symbol attribution, and fails the job if any measured target exceeds its ceiling in "
+        "`scripts/size-budgets.json`.\n"
+    )
     return "".join(parts)
 
 

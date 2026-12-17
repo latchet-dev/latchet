@@ -7,20 +7,26 @@
 //! resolution from the network map in force and records published ports.
 
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(feature = "daemon")]
+use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(feature = "daemon")]
 use std::path::PathBuf;
+#[cfg(feature = "daemon")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+#[cfg(feature = "daemon")]
 use latchet_core::local_proxy::{Endpoint, LocalProxyHost};
 use latchet_core::node::Target;
-use latchet_core::services::{
-    parse_endpoint, parse_target, ExposeOptions, LocalTarget, ServiceHost, Services,
-};
+#[cfg(feature = "daemon")]
+use latchet_core::services::ExposeOptions;
+use latchet_core::services::{parse_endpoint, parse_target, LocalTarget, ServiceHost, Services};
 use latchet_core::session::{PeerInfo, SessionLayer};
+#[cfg(feature = "daemon")]
 use latchet_core::sys::{connect_local_forward, file_mode};
 use latchet_core::tls::Identity;
 use latchet_core::transport::udp::{Config, PeerKey, PeerSocket, Sender};
@@ -73,6 +79,7 @@ impl NodePlan {
         }
     }
 
+    #[cfg(feature = "daemon")]
     fn tags(mut self, tags: Vec<Tag>) -> Self {
         self.tags = tags;
         self
@@ -272,6 +279,7 @@ async fn start_pair(plan_a: NodePlan, plan_b: NodePlan) -> Pair {
 #[derive(Debug)]
 struct FakeHost {
     layer: Arc<SessionLayer>,
+    #[cfg(feature = "daemon")]
     ip6: Ipv6Addr,
     netmap: watch::Sender<Arc<Netmap>>,
     published: Mutex<BTreeSet<(Proto, u16)>>,
@@ -281,6 +289,7 @@ impl FakeHost {
     fn new(node: &TestNode) -> Arc<Self> {
         Arc::new(Self {
             layer: node.layer.clone(),
+            #[cfg(feature = "daemon")]
             ip6: node_ip6(
                 &NetworkId::parse(NETWORK_ID).expect("network id"),
                 &node.id(),
@@ -326,6 +335,7 @@ impl ServiceHost for FakeHost {
             .remove(&(proto, port));
     }
 
+    #[cfg(feature = "daemon")]
     fn overlay_ip6(&self) -> Option<Ipv6Addr> {
         Some(self.ip6)
     }
@@ -572,6 +582,7 @@ async fn dropping_an_expose_handle_unpublishes_the_port() {
 }
 
 /// Reads one PROXY protocol version 2 header from a local connection.
+#[cfg(feature = "daemon")]
 async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
     let mut fixed = [0u8; 16];
     stream
@@ -590,6 +601,7 @@ async fn read_proxy_header(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
 }
 
 /// The TLVs of one header as (type, text) pairs.
+#[cfg(feature = "daemon")]
 fn header_tlvs(header: &[u8]) -> Vec<(u8, String)> {
     let mut tlvs = Vec::new();
     let mut at = 52;
@@ -604,6 +616,7 @@ fn header_tlvs(header: &[u8]) -> Vec<(u8, String)> {
     tlvs
 }
 
+#[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_exposed_service_receives_the_proxy_header_before_the_first_byte() {
     let tags = vec![
@@ -757,12 +770,14 @@ async fn dropping_a_forward_handle_stops_new_connections() {
 }
 
 /// A fresh path for one test's Unix socket.
+#[cfg(feature = "daemon")]
 fn scratch_socket_path() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("latchet-unix-{}-{id}.sock", std::process::id()))
 }
 
+#[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_unix_forward_carries_a_local_connection_into_the_network() {
     let pair = start_pair(
@@ -1423,8 +1438,10 @@ fn endpoints_require_a_literal_address() {
 }
 
 /// Only the node `api` is private; everything else is public.
+#[cfg(feature = "daemon")]
 struct OnlyApi;
 
+#[cfg(feature = "daemon")]
 impl LocalProxyHost for OnlyApi {
     fn is_private(&self, host: &str) -> bool {
         host == "api"
@@ -1435,6 +1452,7 @@ impl LocalProxyHost for OnlyApi {
     }
 }
 
+#[cfg(feature = "daemon")]
 async fn start_local_proxy(
     services: &Arc<Services>,
 ) -> (latchet_core::local_proxy::LocalProxy, u16) {
@@ -1453,6 +1471,7 @@ async fn start_local_proxy(
 
 /// A public destination used to be answered 403 (HTTP) or 0x02 (SOCKS5); now the
 /// proxy connects to it directly, for CONNECT, a plain request and SOCKS5 by name.
+#[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_local_proxy_connects_public_destinations_directly() {
     let (pair, echo) = client_and_server().await;
@@ -1517,6 +1536,7 @@ async fn the_local_proxy_connects_public_destinations_directly() {
     echo.abort();
 }
 
+#[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_local_proxy_still_sends_private_destinations_through_the_network() {
     let (pair, echo) = client_and_server().await;
@@ -1543,6 +1563,7 @@ async fn the_local_proxy_still_sends_private_destinations_through_the_network() 
     echo.abort();
 }
 
+#[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_local_proxy_reports_a_public_destination_that_does_not_answer() {
     let (pair, echo) = client_and_server().await;

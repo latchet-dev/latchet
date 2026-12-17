@@ -38,7 +38,7 @@ done
 # 1. Explicit short ticket lifetime. This is a server configuration value,
 # not a new default: without the flag the lifetime stays one hour.
 init_json="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" init --listen 0.0.0.0:7300 --advertise ${LAB_NET_WAN}.20 --ticket-lifetime-secs "$TICKET_LIFETIME" 2>&1)"
-TOKEN="$(printf "%s" "$init_json" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"join_token\"])" 2>/dev/null)"
+TOKEN="$(printf "%s" "$init_json" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"join_key\"])" 2>/dev/null)"
 if [ -z "$TOKEN" ]; then
     lab_result "relay-session" false "server init with an explicit ticket lifetime failed"
     exit 1

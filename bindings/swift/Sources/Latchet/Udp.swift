@@ -125,7 +125,8 @@ public final class UdpListener: @unchecked Sendable, Releasable {
         closed = true
         lock.unlock()
         guard first else { return }
-        latchet_udp_listener_free(handle)
+        var error: UnsafeMutablePointer<CChar>?
+        checkClose(latchet_udp_listener_close(handle, &error), error, "UDP listener")
         node?.forget(self)
     }
 }
@@ -196,7 +197,8 @@ public final class UdpSocket: @unchecked Sendable, Releasable {
         closed = true
         lock.unlock()
         guard first else { return }
-        latchet_udp_socket_free(handle)
+        var error: UnsafeMutablePointer<CChar>?
+        checkClose(latchet_udp_socket_close(handle, &error), error, "UDP socket")
         node?.forget(self)
     }
 }

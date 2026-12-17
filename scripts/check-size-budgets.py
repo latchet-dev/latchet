@@ -2,10 +2,12 @@
 """Check SDK size increments, release artifacts, and idle memory increments against budgets.
 
 Usage:
-  scripts/check-size-budgets.py [--budgets PATH] [--size-json PATH] [--release-dir PATH]
+  scripts/check-size-budgets.py [--budgets PATH] [--size-json PATH] [--baseline-size-json PATH]
+                                [--crate-attribution PATH] [--baseline-crate-attribution PATH]
+                                [--report-md PATH] [--release-dir PATH]
                                 [--installer-dir PATH] [--sdk-dir PATH] [--memory-json PATH]
                                 [--resource-json PATH] [--validate-budgets]
-                                [--strict] [--self-test]
+                                [--guard-base-ref REF] [--strict] [--self-test]
 """
 
 from __future__ import annotations
@@ -13,8 +15,10 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import pathlib
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -22,6 +26,7 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_BUDGETS = ROOT / "scripts" / "size-budgets.json"
+SDK_BUDGET_APPROVED_RE = re.compile(r"^SDK-BUDGET-APPROVED:[ \t]+\S", re.MULTILINE)
 
 REQUIRED_BUDGET_SCHEMA = {
     "sdk_size_increments": {
@@ -547,6 +552,250 @@ def check_resource_json(res_data: dict, budgets: dict, strict: bool = False) -> 
     return problems
 
 
+def _unwrap_size_json(data: dict) -> dict:
+    if isinstance(data.get("size_impact"), dict):
+        return data["size_impact"]
+    return data
+
+
+def _extract_size_rows(size_data: dict, budgets: dict) -> list[tuple[str, str, int, int | None]]:
+    """Return `(label, field, value_bytes, budget_bytes)` rows for reporting."""
+    rows: list[tuple[str, str, int, int | None]] = []
+    sdk_budgets = budgets.get("sdk_size_increments", {})
+
+    def add(label: str, metrics: dict, field: str, cfg: dict | None, limit_key: str) -> None:
+        if field not in metrics:
+            return
+        limit = cfg.get(limit_key) if isinstance(cfg, dict) else None
+        rows.append((label, field, int(metrics[field]), limit if _positive_int(limit) else None))
+
+    for triple, metrics in sorted(size_data.get("rust", {}).items()):
+        cfg = sdk_budgets.get("rust", {}).get(triple)
+        add(f"rust[{triple}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        add(f"rust[{triple}]", metrics, "default_increment_bytes", cfg, "max_default_increment_bytes")
+
+    for plat, metrics in sorted(size_data.get("python", {}).items()):
+        cfg = _lookup_platform_budget(
+            sdk_budgets.get("python", {}), plat, _normalize_python_platform(plat)
+        )
+        add(f"python[{plat}]", metrics, "native_lib_bytes", cfg, "max_native_lib_bytes")
+        add(f"python[{plat}]", metrics, "wheel_bytes", cfg, "max_wheel_bytes")
+
+    for tag, metrics in sorted(size_data.get("node", {}).items()):
+        cfg = sdk_budgets.get("node", {}).get(tag)
+        add(f"node[{tag}]", metrics, "native_addon_bytes", cfg, "max_native_addon_bytes")
+        add(f"node[{tag}]", metrics, "package_tgz_bytes", cfg, "max_package_tgz_bytes")
+
+    for plat, metrics in sorted(size_data.get("go", {}).items()):
+        cfg = sdk_budgets.get("go", {}).get(plat)
+        add(f"go[{plat}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        add(f"go[{plat}]", metrics, "stripped_increment_bytes", cfg, "max_stripped_increment_bytes")
+        add(f"go[{plat}]", metrics, "archive_bytes", cfg, "max_archive_bytes")
+
+    android_cfg = sdk_budgets.get("android", {})
+    for abi, metrics in sorted(size_data.get("android", {}).items()):
+        cfg = android_cfg.get(abi)
+        add(f"android[{abi}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        add(f"android[{abi}]", metrics, "native_so_uncompressed_bytes", cfg, "max_native_so_bytes")
+        add(f"android[{abi}]", metrics, "aar_bytes", android_cfg, "max_aar_bytes")
+
+    for plat, metrics in sorted(size_data.get("swift", {}).items()):
+        cfg = sdk_budgets.get("swift", {}).get(plat)
+        add(f"swift[{plat}]", metrics, "increment_bytes", cfg, "max_increment_bytes")
+        add(f"swift[{plat}]", metrics, "archive_bytes", cfg, "max_archive_bytes")
+
+    return rows
+
+
+def _lookup_baseline_metric(baseline: dict | None, label: str, field: str) -> int | None:
+    if not isinstance(baseline, dict):
+        return None
+    m = re.fullmatch(r"([a-z]+)\[(.+)\]", label)
+    if not m:
+        return None
+    sdk, key = m.group(1), m.group(2)
+    sec = baseline.get(sdk)
+    if not isinstance(sec, dict):
+        return None
+    entry = sec.get(key)
+    if entry is None and sdk == "python":
+        # Match across manylinux platform tag bumps on the same architecture.
+        want = set(_normalize_python_platform(key))
+        for bkey, bval in sec.items():
+            if want & set(_normalize_python_platform(bkey)):
+                entry = bval
+                break
+    if isinstance(entry, dict) and isinstance(entry.get(field), int):
+        return entry[field]
+    return None
+
+
+def _fmt_bytes(val: int) -> str:
+    return f"{val:,} B ({val / 1048576:.2f} MiB)"
+
+
+def _fmt_delta(delta: int, base: int) -> str:
+    pct = (delta / base * 100.0) if base else 0.0
+    return f"{delta:+,} B ({pct:+.2f}%)"
+
+
+def build_size_report_md(
+    size_data: dict,
+    budgets: dict,
+    baseline_size: dict | None = None,
+    crate_attr: dict | None = None,
+    baseline_crate_attr: dict | None = None,
+) -> str:
+    """Format a Markdown report of SDK size deltas vs baseline and per-crate attribution."""
+    lines = ["## SDK Size Report", ""]
+    rows = _extract_size_rows(size_data, budgets)
+    if rows:
+        lines.append("| SDK / Target | Metric | Baseline | Current | Delta vs Baseline | Budget | Status |")
+        lines.append("|---|---|---:|---:|---:|---:|---|")
+        for label, field, val, limit in rows:
+            base = _lookup_baseline_metric(baseline_size, label, field)
+            base_s = _fmt_bytes(base) if base is not None else "—"
+            delta_s = _fmt_delta(val - base, base) if base is not None else "—"
+            if limit is None:
+                budget_s = "missing"
+                status = "FAIL"
+            else:
+                headroom = (limit - val) / limit * 100.0
+                budget_s = _fmt_bytes(limit)
+                status = f"PASS ({headroom:+.2f}%)" if val <= limit else f"FAIL ({val - limit:+,} B)"
+            lines.append(
+                f"| `{label}` | `{field}` | {base_s} | {_fmt_bytes(val)} | {delta_s} | {budget_s} | {status} |"
+            )
+        lines.append("")
+
+    if isinstance(crate_attr, dict):
+        target = crate_attr.get("target", "unknown")
+        cur_crates = crate_attr.get("crate_delta") or {}
+        base_crates = (baseline_crate_attr or {}).get("crate_delta") if isinstance(baseline_crate_attr, dict) else None
+
+        if isinstance(base_crates, dict):
+            lines.append(f"### Rust SDK Crate Delta vs Baseline (`{target}`)")
+            lines.append("")
+            diffs = []
+            for crate in set(cur_crates) | set(base_crates):
+                c_val = int(cur_crates.get(crate, 0))
+                b_val = int(base_crates.get(crate, 0))
+                d = c_val - b_val
+                if d != 0:
+                    diffs.append((d, crate, b_val, c_val))
+            diffs.sort(key=lambda item: (-abs(item[0]), item[1]))
+            if diffs:
+                lines.append("| Crate | Baseline (B) | Current (B) | Delta (B) |")
+                lines.append("|---|---:|---:|---:|")
+                for d, crate, b_val, c_val in diffs[:20]:
+                    lines.append(f"| `{crate}` | {b_val:,} | {c_val:,} | {d:+,} |")
+            else:
+                lines.append("No per-crate symbol size changes relative to baseline.")
+            lines.append("")
+
+        lines.append(f"### Rust SDK Top Crates by Linked Symbol Size (`{target}`)")
+        lines.append("")
+        lines.append("| Crate | Linked Delta (B) |")
+        lines.append("|---|---:|")
+        for crate, sz in sorted(cur_crates.items(), key=lambda kv: (-kv[1], kv[0]))[:15]:
+            lines.append(f"| `{crate}` | {int(sz):+,} |")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def _iter_sdk_budget_leaves(obj: object, prefix: str = "sdk_size_increments") -> dict[str, int]:
+    leaves: dict[str, int] = {}
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            path = f"{prefix}.{key}"
+            if isinstance(val, int) and not isinstance(val, bool):
+                leaves[path] = val
+            elif isinstance(val, dict):
+                leaves.update(_iter_sdk_budget_leaves(val, path))
+    return leaves
+
+
+def find_sdk_budget_increases(base_budgets: dict, cur_budgets: dict) -> list[tuple[str, int, int]]:
+    base_leaves = _iter_sdk_budget_leaves(base_budgets.get("sdk_size_increments", {}))
+    cur_leaves = _iter_sdk_budget_leaves(cur_budgets.get("sdk_size_increments", {}))
+    increases: list[tuple[str, int, int]] = []
+    for key in sorted(set(base_leaves) & set(cur_leaves)):
+        if cur_leaves[key] > base_leaves[key]:
+            increases.append((key, base_leaves[key], cur_leaves[key]))
+    return increases
+
+
+def has_sdk_budget_approval(commit_messages: list[str]) -> bool:
+    return any(SDK_BUDGET_APPROVED_RE.search(msg) is not None for msg in commit_messages)
+
+
+def check_sdk_budget_increases(
+    base_budgets: dict, cur_budgets: dict, commit_messages: list[str]
+) -> list[str]:
+    increases = find_sdk_budget_increases(base_budgets, cur_budgets)
+    if not increases or has_sdk_budget_approval(commit_messages):
+        return []
+    problems: list[str] = []
+    for key, old_val, new_val in increases:
+        problems.append(
+            f"{key} increased {old_val} -> {new_val} ({new_val - old_val:+} B) without approval; "
+            "add a line 'SDK-BUDGET-APPROVED: <reason>' to the commit message (requires reviewer approval)"
+        )
+    return problems
+
+
+def check_sdk_budget_guard_git(
+    budgets_path: pathlib.Path, cur_budgets: dict, base_ref: str, repo_root: pathlib.Path | None = None
+) -> list[str]:
+    root = (repo_root or ROOT).resolve()
+    resolved_budgets = budgets_path.resolve()
+    try:
+        rel_path = resolved_budgets.relative_to(root).as_posix()
+    except ValueError:
+        return [f"guard-base-ref: budgets path {budgets_path} is outside repository {root}"]
+
+    verify = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0:
+        return [f"guard-base-ref: unknown git commit {base_ref!r}"]
+
+    base_spec = f"{base_ref}:{rel_path}"
+    exists = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "-e", base_spec],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if exists.returncode != 0:
+        return []
+
+    show = subprocess.run(
+        ["git", "-C", str(root), "show", base_spec],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if show.returncode != 0:
+        return [f"guard-base-ref: failed to read {base_spec}: {show.stderr.strip()}"]
+    base_budgets = json.loads(show.stdout)
+
+    log = subprocess.run(
+        ["git", "-C", str(root), "log", "--format=%B%x1e", f"{base_ref}..HEAD", "--", rel_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if log.returncode != 0:
+        return [f"guard-base-ref: failed to read commit log for {base_ref}..HEAD: {log.stderr.strip()}"]
+    messages = [m for m in log.stdout.split("\x1e") if m.strip()]
+    return check_sdk_budget_increases(base_budgets, cur_budgets, messages)
+
+
 def run_self_test() -> int:
     budgets = {
         "sdk_size_increments": {
@@ -726,8 +975,80 @@ def run_self_test() -> int:
         probs = check_installer_dir(inst_dir, budgets)
         assert probs and "size=1501" in probs[0], "over-budget installer archive must fail"
 
+    # Report generation with baseline diff and crate attribution.
+    base_size = {
+        "rust": {"x86_64-unknown-linux-gnu": {"increment_bytes": 1100}},
+        "python": {"manylinux_2_34_x86_64": {"native_lib_bytes": 550, "wheel_bytes": 750}},
+    }
+    base_attr = {"target": "x86_64-unknown-linux-gnu", "crate_delta": {"latchet_core": 900, "rustls": 200}}
+    cur_attr = {"target": "x86_64-unknown-linux-gnu", "crate_delta": {"latchet_core": 800, "rustls": 200}}
+    md = build_size_report_md(ok_size, budgets, base_size, cur_attr, base_attr)
+    assert "rust[x86_64-unknown-linux-gnu]" in md and "-100 B" in md, "report must include baseline delta"
+    assert "Crate Delta vs Baseline" in md and "`latchet_core`" in md, "report must include crate attribution delta"
+
+    # Guard against unapproved increases to sdk_size_increments.
+    raised_sdk = json.loads(json.dumps(budgets))
+    raised_sdk["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]["max_increment_bytes"] = 1001
+    probs = check_sdk_budget_increases(budgets, raised_sdk, ["chore: bump budget"])
+    assert probs and "SDK-BUDGET-APPROVED: <reason>" in probs[0], "unapproved SDK budget increase must fail"
+    probs = check_sdk_budget_increases(budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:   \n"])
+    assert probs, "empty SDK-BUDGET-APPROVED reason must fail"
+    probs = check_sdk_budget_increases(
+        budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:\nSigned-off-by: Test <t@e>\n"]
+    )
+    assert probs, "empty SDK-BUDGET-APPROVED followed by Signed-off-by must fail"
+    probs = check_sdk_budget_increases(
+        budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:   \nSigned-off-by: Test <t@e>\n"]
+    )
+    assert probs, "whitespace-only SDK-BUDGET-APPROVED followed by Signed-off-by must fail"
+    assert not check_sdk_budget_increases(
+        budgets, raised_sdk, ["feat: new feature\n\nSDK-BUDGET-APPROVED: reviewer approved +1 B"]
+    ), "approved SDK budget increase must pass"
+
+    lowered_sdk = json.loads(json.dumps(budgets))
+    lowered_sdk["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]["max_increment_bytes"] = 900
+    assert not check_sdk_budget_increases(budgets, lowered_sdk, []), "SDK budget decrease must pass without approval"
+
+    raised_cli_only = json.loads(json.dumps(budgets))
+    raised_cli_only["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"] = 2500
+    assert not check_sdk_budget_increases(
+        budgets, raised_cli_only, []
+    ), "non-sdk_size_increments increase must not trigger SDK budget guard"
+
+    # End-to-end git guard check in an isolated temporary repository.
+    with tempfile.TemporaryDirectory(prefix="latchet-budget-git-selftest.") as git_s:
+        repo = pathlib.Path(git_s)
+        bfile = repo / "scripts" / "size-budgets.json"
+        bfile.parent.mkdir(parents=True)
+        bfile.write_text(json.dumps(budgets, indent=2) + "\n", encoding="utf-8")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@e",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@e",
+        }
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "scripts/size-budgets.json"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "--no-gpg-sign", "-m", "base"], env=git_env, check=True)
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+        bfile.write_text(json.dumps(raised_sdk, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "commit", "-aq", "--no-gpg-sign", "-m", "raise without approval"], env=git_env, check=True)
+        probs = check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo)
+        assert probs and "max_increment_bytes" in probs[0], "git guard must reject unapproved SDK budget increase"
+
+        subprocess.run(
+            ["git", "-C", str(repo), "commit", "--amend", "-q", "--no-gpg-sign", "-m", "raise\n\nSDK-BUDGET-APPROVED: approved in review"],
+            env=git_env,
+            check=True,
+        )
+        assert not check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo), (
+            "git guard must allow SDK budget increase with SDK-BUDGET-APPROVED trailer"
+        )
+
     print(
-        "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, and missing-entry gates verified)"
+        "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, missing-entry, attribution, and SDK budget increase guard verified)"
     )
     return 0
 
@@ -736,6 +1057,10 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--budgets", type=pathlib.Path, default=DEFAULT_BUDGETS)
     parser.add_argument("--size-json", type=pathlib.Path)
+    parser.add_argument("--baseline-size-json", type=pathlib.Path)
+    parser.add_argument("--crate-attribution", type=pathlib.Path)
+    parser.add_argument("--baseline-crate-attribution", type=pathlib.Path)
+    parser.add_argument("--report-md", type=pathlib.Path)
     parser.add_argument("--release-dir", type=pathlib.Path)
     parser.add_argument("--installer-dir", type=pathlib.Path)
     parser.add_argument("--binary", action="append", default=[], metavar="TRIPLE=PATH",
@@ -744,6 +1069,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--memory-json", type=pathlib.Path)
     parser.add_argument("--resource-json", type=pathlib.Path)
     parser.add_argument("--validate-budgets", action="store_true")
+    parser.add_argument(
+        "--guard-base-ref",
+        metavar="REF",
+        help="fail if any sdk_size_increments budget increased vs REF without 'SDK-BUDGET-APPROVED: <reason>'",
+    )
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -761,21 +1091,45 @@ def main(argv: list[str]) -> int:
             args.memory_json,
             args.resource_json,
             args.validate_budgets,
+            args.guard_base_ref,
         )
     ):
         parser.error(
             "pass at least one target (--size-json, --release-dir, --installer-dir, --sdk-dir, "
-            "--binary, --memory-json, --resource-json, --validate-budgets) or --self-test"
+            "--binary, --memory-json, --resource-json, --validate-budgets, --guard-base-ref) or --self-test"
         )
 
     budgets = json.loads(args.budgets.read_text(encoding="utf-8"))
     problems: list[str] = []
     if args.validate_budgets:
         problems.extend(validate_budgets_config(budgets))
+    if args.guard_base_ref:
+        problems.extend(check_sdk_budget_guard_git(args.budgets, budgets, args.guard_base_ref))
     if args.size_json:
-        problems.extend(
-            check_size_json(json.loads(args.size_json.read_text(encoding="utf-8")), budgets, strict=args.strict)
-        )
+        size_data = _unwrap_size_json(json.loads(args.size_json.read_text(encoding="utf-8")))
+        problems.extend(check_size_json(size_data, budgets, strict=args.strict))
+        if args.baseline_size_json or args.crate_attribution or args.report_md:
+            base_size = (
+                _unwrap_size_json(json.loads(args.baseline_size_json.read_text(encoding="utf-8")))
+                if args.baseline_size_json and args.baseline_size_json.is_file()
+                else None
+            )
+            cur_attr = (
+                json.loads(args.crate_attribution.read_text(encoding="utf-8"))
+                if args.crate_attribution and args.crate_attribution.is_file()
+                else None
+            )
+            base_attr = (
+                json.loads(args.baseline_crate_attribution.read_text(encoding="utf-8"))
+                if args.baseline_crate_attribution and args.baseline_crate_attribution.is_file()
+                else None
+            )
+            report = build_size_report_md(size_data, budgets, base_size, cur_attr, base_attr)
+            print(report)
+            if args.report_md:
+                args.report_md.parent.mkdir(parents=True, exist_ok=True)
+                with args.report_md.open("a", encoding="utf-8") as handle:
+                    handle.write(report + "\n")
     if args.release_dir:
         problems.extend(check_release_dir(args.release_dir, budgets, strict=args.strict))
     if args.installer_dir:

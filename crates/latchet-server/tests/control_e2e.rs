@@ -1146,3 +1146,181 @@ async fn duplicate_key_two_active_clients_surface_notice_without_revoking() {
     node1.shutdown().await;
     harness.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_key_ephemeral_replacement_reclaims_name_and_evicts_old_session() {
+    let harness = Harness::start("ephemeral-replace").await;
+
+    let k_op_a = harness.admin(
+        "key.create",
+        json!({ "reusable": true, "ephemeral": true, "tags": ["k8s-svc"] }),
+    );
+    let t_op_a = JoinToken::parse(k_op_a["token"].as_str().expect("token")).expect("join token");
+    let k_op_b = harness.admin(
+        "key.create",
+        json!({ "reusable": true, "ephemeral": true, "tags": ["k8s-svc"] }),
+    );
+    let t_op_b = JoinToken::parse(k_op_b["token"].as_str().expect("token")).expect("join token");
+
+    let old_id = node_identity();
+    let old_key_hex = latchet_proto::identity::NodeId::from_slice(&old_id.node_key())
+        .expect("old key")
+        .to_string();
+    let mut c_old = ControlConfig::from_token(&t_op_a, old_id);
+    c_old.requested_name = Some(NodeName::parse("hello-web-default").expect("name"));
+    c_old.hostname = "k8s-svc:lab/default/hello-web".to_owned();
+    let (mut old_node, old_joined) = Node::start(c_old).await;
+    assert_eq!(old_joined.name.as_str(), "hello-web-default");
+    let _ = old_node.netmap().await;
+
+    // A different operator key MUST NOT replace hello-web-default.
+    let mut c_other_key = ControlConfig::from_token(&t_op_b, node_identity());
+    c_other_key.requested_name = Some(NodeName::parse("hello-web-default").expect("name"));
+    c_other_key.hostname = "k8s-svc:lab/default/hello-web".to_owned();
+    let (other_key_node, other_key_joined) = Node::start(c_other_key).await;
+    assert_eq!(other_key_joined.name.as_str(), "hello-web-default-2");
+    other_key_node.shutdown().await;
+
+    // Same operator key with a different Service hostname MUST NOT replace hello-web-default.
+    let mut c_other_svc = ControlConfig::from_token(&t_op_a, node_identity());
+    c_other_svc.requested_name = Some(NodeName::parse("hello-web-default").expect("name"));
+    c_other_svc.hostname = "k8s-svc:lab/staging/hello-web".to_owned();
+    let (other_svc_node, other_svc_joined) = Node::start(c_other_svc).await;
+    assert_eq!(other_svc_joined.name.as_str(), "hello-web-default-3");
+    other_svc_node.shutdown().await;
+
+    // Same operator key + same Service hostname replaces old_node cleanly,
+    // keeps hello-web-default, and evicts the old session with Replaced.
+    let new_id = node_identity();
+    let new_key_hex = latchet_proto::identity::NodeId::from_slice(&new_id.node_key())
+        .expect("new key")
+        .to_string();
+    let mut c_new = ControlConfig::from_token(&t_op_a, new_id);
+    c_new.requested_name = Some(NodeName::parse("hello-web-default").expect("name"));
+    c_new.hostname = "k8s-svc:lab/default/hello-web".to_owned();
+    let (new_node, new_joined) = Node::start(c_new).await;
+    assert_eq!(new_joined.name.as_str(), "hello-web-default");
+
+    let end = tokio::time::timeout(Duration::from_secs(5), old_node.task)
+        .await
+        .expect("old ephemeral node ends promptly")
+        .expect("task join");
+    match end {
+        ControlEnd::MembershipEnded(err) => {
+            assert_eq!(err.code, latchet_proto::errors::ErrorCode::NodeRemoved);
+            assert!(
+                err.message.to_ascii_lowercase().contains("replaced"),
+                "expected replacement message, got: {err:?}"
+            );
+        }
+        other => panic!("expected MembershipEnded(NodeRemoved), got {other:?}"),
+    }
+
+    let listed = harness.admin("node.list", json!({}));
+    let nodes = listed["nodes"].as_array().expect("nodes array");
+    assert!(
+        !nodes
+            .iter()
+            .any(|node| node["key"].as_str() == Some(old_key_hex.as_str())),
+        "old replaced ephemeral node must not remain in node.list"
+    );
+    let web_nodes: Vec<_> = nodes
+        .iter()
+        .filter(|node| node["name"].as_str() == Some("hello-web-default"))
+        .collect();
+    assert_eq!(web_nodes.len(), 1);
+    assert_eq!(web_nodes[0]["key"].as_str(), Some(new_key_hex.as_str()));
+    assert_eq!(web_nodes[0]["online"].as_bool(), Some(true));
+
+    new_node.shutdown().await;
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_suffix_set_propagates_to_already_online_node_status_and_state() {
+    use latchet_core::node::{Node as CoreNode, NodeConfig, Target};
+    use latchet_core::state::{self, StateLocation};
+
+    let harness = Harness::start("suffix").await;
+    let state_dir = harness.directory.join("node-state");
+    std::fs::create_dir_all(&state_dir).expect("node state dir");
+
+    let k1 = harness.admin("key.create", json!({ "reusable": false }));
+    let token = JoinToken::parse(k1["token"].as_str().expect("token")).expect("join token");
+
+    let cfg = NodeConfig::new(StateLocation::directory(state_dir.clone()))
+        .with_token(token)
+        .with_name(NodeName::parse("alpha").expect("name"));
+    let node = CoreNode::start(cfg).await.expect("node start");
+
+    assert_eq!(
+        node.status().network.expect("initial network").suffix,
+        latchet_proto::naming::DOMAIN_SUFFIX
+    );
+    assert_eq!(
+        node.network().expect("initial network").suffix,
+        latchet_proto::naming::DOMAIN_SUFFIX
+    );
+    let before_version = node.map_version();
+
+    let updated = harness.admin("suffix.set", json!({ "suffix": "int.example.com" }));
+    assert_eq!(updated["suffix"], "int.example.com");
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if node.map_version() > before_version {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("online node receives updated netmap after suffix.set");
+
+    assert_eq!(
+        node.status()
+            .network
+            .expect("updated status network")
+            .suffix,
+        "int.example.com",
+        "status().network.suffix must update live without restarting the node"
+    );
+    assert_eq!(
+        node.network().expect("updated node network").suffix,
+        "int.example.com",
+        "node.network().suffix must update live without restarting the node"
+    );
+    let saved = state::load(&StateLocation::directory(state_dir))
+        .expect("load saved state")
+        .expect("saved state exists");
+    assert_eq!(saved.network.suffix, "int.example.com");
+
+    // Also join a second node and verify the already-online node resolves peer.<new-suffix>.
+    let k2 = harness.admin("key.create", json!({ "reusable": false }));
+    let t2 = JoinToken::parse(k2["token"].as_str().expect("token2")).expect("join token2");
+    let cfg2 = NodeConfig::new(StateLocation::Memory)
+        .with_token(t2)
+        .with_name(NodeName::parse("beta").expect("name"));
+    let node2 = CoreNode::start(cfg2).await.expect("node2 start");
+    assert_eq!(
+        node2.status().network.expect("node2 network").suffix,
+        "int.example.com"
+    );
+
+    let beta_id = node2.node_id();
+    let resolved = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(id) = node.resolve(&Target::Name("beta.int.example.com".to_owned())) {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("online node resolves peer under new suffix");
+    assert_eq!(resolved, beta_id);
+
+    node2.shutdown().await.expect("node2 shutdown");
+    node.shutdown().await.expect("node shutdown");
+    harness.stop().await;
+}

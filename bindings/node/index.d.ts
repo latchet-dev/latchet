@@ -235,11 +235,12 @@ export declare class PeerStream extends Duplex {
   /** The peer behind an accepted connection, or null for a dialled one. */
   readonly peer: PeerInfo | null
   /**
-   * Waits until the peer has acknowledged everything written and ended.
+   * Waits until the peer has acknowledged everything written on the write side.
    *
    * end() only queues the FIN; this waits for the peer's transport to confirm
-   * it received the data, so awaiting it after end() tells you the peer got
-   * everything. It rejects when the peer stopped reading first.
+   * it received your data. It does not wait for the peer's reply — keep
+   * reading until `'end'` before destroying the stream or shutting down the
+   * node. It rejects when the peer stopped reading first.
    */
   waitClosed(): Promise<void>
 }

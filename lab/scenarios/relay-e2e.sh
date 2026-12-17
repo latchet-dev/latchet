@@ -38,7 +38,7 @@ if [ "$LAB_LOCKED" = "1" ]; then
     init_lock_args="--lock --network-key-out $LAB_NETWORK_KEY"
 fi
 init_json="$(lab_control_init --listen 0.0.0.0:7300 --advertise ${LAB_NET_WAN}.20 $init_lock_args 2>&1)"
-TOKEN="$(printf "%s" "$init_json" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"join_token\"])" 2>/dev/null)"
+TOKEN="$(printf "%s" "$init_json" | python3 -c "import json,sys; print(json.load(sys.stdin)[\"join_key\"])" 2>/dev/null)"
 server_key="$(printf "%s" "$init_json" | python3 -c "import json,sys; print(json.load(sys.stdin).get('server_key') or '')" 2>/dev/null)"
 # A cloud adapter may keep the signing key; only the embedded control plane and
 # a lab relay need it here.

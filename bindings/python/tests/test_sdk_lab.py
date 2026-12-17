@@ -919,3 +919,66 @@ def test_sigint_exits_cleanly():
     stderr = process.stderr.read().decode(errors="replace") if process.stderr else ""
     assert process.returncode not in (-signal.SIGSEGV, -signal.SIGABRT), stderr
     assert "Fatal Python error" not in stderr, stderr
+
+
+@requires_lab
+def test_wait_closed_returns_promptly_after_close():
+    """wait_closed() after close() returns promptly on both sides (async and sync)."""
+
+    async def scenario():
+        async with joined(unique("pywcsrv")) as srv, joined(unique("pywccli")) as cli:
+            listener = await srv.listen(8210)
+            await wait_for_peer(cli, srv.name)
+
+            async def handle():
+                conn, _ = await listener.accept()
+                data = await conn.read(1024)
+                assert data == b"hello"
+                await conn.write(b"world")
+                await conn.close()
+                await asyncio.wait_for(conn.wait_closed(), 5)
+
+            server_task = asyncio.create_task(handle())
+            conn = await cli.dial(srv.name, 8210)
+            await conn.write(b"hello")
+            await conn.close()
+            await asyncio.wait_for(conn.wait_closed(), 5)
+            reply = await asyncio.wait_for(conn.read(-1), 5)
+            assert reply == b"world"
+            await server_task
+            await listener.close()
+
+    asyncio.run(scenario())
+
+
+@requires_lab
+def test_listener_close_and_drop_with_queued_connection():
+    """Closing or dropping a listener with a queued un-accepted stream never panics."""
+
+    async def scenario():
+        async with joined(unique("pyqclsrv")) as srv, joined(unique("pyqclcli")) as cli:
+            listener = await srv.listen(8211)
+            await wait_for_peer(cli, srv.name)
+            conn = await cli.dial(srv.name, 8211)
+            await asyncio.sleep(0.2)
+            # Drop without calling accept() or close() to exercise non-Tokio drop too.
+            del listener
+            import gc
+
+            gc.collect()
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+@requires_lab
+def test_duplicate_name_assigns_numbered_suffix():
+    """In an unlocked network, a duplicate requested name receives a -2 suffix."""
+
+    async def scenario():
+        base = unique("pydup")
+        async with joined(base) as first, joined(base) as second:
+            assert first.name == base
+            assert second.name == f"{base}-2"
+
+    asyncio.run(scenario())

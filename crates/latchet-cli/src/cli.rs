@@ -91,6 +91,15 @@ pub enum Switch {
     Off,
 }
 
+/// Whether the daemon offers to host peer relays (`--relay=on|off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RelayMode {
+    /// Offer to host peer relays for other nodes in the network (default).
+    On,
+    /// Never host peer relays on this node (client-only).
+    Off,
+}
+
 /// What starts a node: shared by `up` and `login`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct UpArgs {
@@ -176,6 +185,12 @@ pub struct UpArgs {
     /// forwarded until an administrator approves a route through this node.
     #[arg(long)]
     pub router: bool,
+    /// Offer or refuse to host peer relays for other nodes in the network (default: on).
+    ///
+    /// Passing `--relay=off` or `--relay=on` declares the setting for this run so
+    /// `latchet set relay` cannot override it.
+    #[arg(long, env = "LATCHET_RELAY", value_enum, value_name = "on|off")]
+    pub relay: Option<RelayMode>,
     /// Run the cross-organization mode with the objects in this directory.
     ///
     /// Needs --router: the connector judges every routed request against
@@ -224,6 +239,26 @@ pub struct UpArgs {
     /// Namespace of the Kubernetes Secret (defaults to the pod's ServiceAccount namespace).
     #[arg(long, env = "LATCHET_STATE_SECRET_NAMESPACE", value_name = "NAMESPACE")]
     pub state_secret_namespace: Option<String>,
+    /// Informational hostname reported during registration instead of the OS hostname.
+    #[arg(long, env = "LATCHET_HOSTNAME", value_name = "HOSTNAME")]
+    pub hostname: Option<String>,
+    /// Bind address for TCP and UDP forwards instead of 127.0.0.1.
+    ///
+    /// Intended for Kubernetes operator egress proxies that listen on their pod IP
+    /// behind a NetworkPolicy. Unspecified (0.0.0.0 / ::), multicast, and broadcast
+    /// addresses are refused.
+    #[arg(long, env = "LATCHET_FORWARD_BIND", value_name = "IP", value_parser = parse_forward_bind)]
+    pub forward_bind: Option<std::net::IpAddr>,
+    /// Mirror public node identity (name, suffix, Latchet IP, online) to a Kubernetes ConfigMap.
+    #[arg(long, env = "LATCHET_STATUS_CONFIGMAP", value_name = "CONFIGMAP")]
+    pub status_configmap: Option<String>,
+    /// Namespace of the status ConfigMap (defaults to the pod's ServiceAccount namespace).
+    #[arg(
+        long,
+        env = "LATCHET_STATUS_CONFIGMAP_NAMESPACE",
+        value_name = "NAMESPACE"
+    )]
+    pub status_configmap_namespace: Option<String>,
 }
 
 /// What the tool can do.
@@ -270,6 +305,8 @@ pub enum Command {
         #[arg(long, conflicts_with = "live")]
         ready: bool,
     },
+    /// Print the Latchet version and build commit.
+    Version,
     /// List the peers this node can see.
     Peers,
     /// Show published ports of this node and of its peers.
@@ -294,16 +331,16 @@ pub enum Command {
     },
     /// Show the routes this node may use, and the router of each.
     Routes,
-    /// Change a setting of this node: router, tun, gateway or local-proxy.
+    /// Change a setting of this node: router, tun, gateway, local-proxy or relay.
     ///
     /// The setting is saved in the state directory and kept at the next start.
-    /// router switches at once; the others start the node again inside the
+    /// router and relay switch at once; the others start the node again inside the
     /// daemon, which takes a few seconds and keeps its identity. tun and
     /// gateway need the permission the installer grants with --tun and
     /// --gateway. A setting that the start command or config file declares is
     /// changed there instead.
     Set {
-        /// router, tun, gateway or local-proxy.
+        /// router, tun, gateway, local-proxy or relay.
         #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
         name: String,
         /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
@@ -426,7 +463,7 @@ pub enum Command {
     },
     /// Check this node and the network it joins.
     Doctor {
-        /// Also try this access, as NODE:PORT; repeat for several targets.
+        /// Also try this access, as NODE:PORT (or udp:NODE:PORT / tcp:NODE:PORT); repeat for several targets.
         #[arg(long = "connect", value_name = "NODE:PORT")]
         connect: Vec<String>,
         /// Print and save a redacted diagnostic report (default: latchet-doctor-report.json).
@@ -656,6 +693,10 @@ pub fn main() -> ExitCode {
         .collect();
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp => {
+            let _ = error.print();
+            return ExitCode::SUCCESS;
+        }
         Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
             if wants_json_before_separator(&args) {
                 print_json(&version_json());
@@ -664,8 +705,26 @@ pub fn main() -> ExitCode {
             let _ = error.print();
             return ExitCode::SUCCESS;
         }
-        Err(error) => error.exit(),
+        Err(error) => {
+            if wants_json_before_separator(&args) {
+                let message = clap_error_message(&error);
+                let err = ErrorObject::new(ErrorCode::InvalidArgument, message).with_hint(
+                    "Run `latchet --help` (or `latchet <command> --help`) to see valid commands and options.",
+                );
+                print_error(true, &err);
+                return ExitCode::FAILURE;
+            }
+            error.exit();
+        }
     };
+    if matches!(cli.command, Command::Version) {
+        if cli.json {
+            print_json(&version_json());
+        } else {
+            println!("latchet {}", naming::VERSION_WITH_COMMIT);
+        }
+        return ExitCode::SUCCESS;
+    }
     init_logging();
     if matches!(cli.command, Command::Up { .. } | Command::Login { .. }) {
         // Keep the daemon in a single glibc arena so `malloc_trim` can return
@@ -762,6 +821,46 @@ fn init_logging() {
         .try_init();
 }
 
+fn clap_error_message(error: &clap::Error) -> String {
+    if error.kind() == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        return String::from("A subcommand is required.");
+    }
+    let rendered = error.render().to_string();
+    let mut lines = rendered.lines();
+    let first_raw = lines
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("The command line arguments are not valid.");
+    let first = first_raw
+        .trim()
+        .strip_prefix("error:")
+        .map(str::trim)
+        .unwrap_or_else(|| first_raw.trim());
+    let mut message = first.to_owned();
+    if message.ends_with(':') {
+        let mut details = Vec::new();
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("Usage:")
+                || trimmed.starts_with("For more information")
+            {
+                break;
+            }
+            details.push(trimmed);
+        }
+        if details.is_empty() {
+            message = message.trim_end_matches(':').trim().to_owned();
+        } else {
+            message = format!("{message} {}", details.join(", "));
+        }
+    }
+    if message.ends_with('.') {
+        message
+    } else {
+        format!("{message}.")
+    }
+}
+
 fn print_error(json: bool, error: &ErrorObject) {
     if json {
         println!("{}", error_json(error));
@@ -800,6 +899,31 @@ fn parse_mark(text: &str) -> Result<u32, String> {
         }
         Ok(mark) => Ok(mark),
     }
+}
+
+/// Validates an explicit forward listener bind address.
+///
+/// Unspecified (`0.0.0.0`, `::`), multicast, and IPv4 broadcast addresses are
+/// refused so operator-managed proxies bind only to a concrete pod or loopback IP.
+fn parse_forward_bind(text: &str) -> Result<std::net::IpAddr, String> {
+    let trimmed = text.trim();
+    let ip: std::net::IpAddr = trimmed.parse().map_err(|_| {
+        "write a literal IPv4 or IPv6 address such as 127.0.0.1 or a pod IP".to_owned()
+    })?;
+    if ip.is_unspecified() {
+        return Err(
+            "unspecified addresses (0.0.0.0, ::) are not allowed; pass a specific IP".to_owned(),
+        );
+    }
+    if ip.is_multicast() {
+        return Err("multicast addresses are not allowed".to_owned());
+    }
+    if let std::net::IpAddr::V4(v4) = ip {
+        if v4.is_broadcast() {
+            return Err("broadcast addresses are not allowed".to_owned());
+        }
+    }
+    Ok(ip)
 }
 
 /// Refuses option combinations that cannot work, before anything starts.
@@ -897,10 +1021,67 @@ const FIRST_JOIN_PROBE: Duration = Duration::from_secs(3);
 pub(crate) async fn probe_first_join(
     endpoints: &[latchet_proto::identity::ControlEndpoint],
 ) -> Result<(), ErrorObject> {
+    let proxy = match latchet_core::proxy::ProxySettings::from_environment(None, None) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("The outbound proxy setting is not usable: {error}."),
+            )
+            .with_hint(
+                "Write the proxy as http://host:port or socks5://host:port, or unset LATCHET_PROXY, HTTPS_PROXY and ALL_PROXY.",
+            ));
+        }
+    };
+    let mut proxy_failure: Option<(String, String)> = None;
     for endpoint in endpoints {
-        if control_reachable_within(&endpoint.to_string(), FIRST_JOIN_PROBE).await {
+        let address = endpoint.to_string();
+        if let Some(proxy) = proxy.as_ref() {
+            if let Ok(target) =
+                latchet_core::proxy::TargetAddr::new(endpoint.host().to_owned(), endpoint.port())
+            {
+                if proxy.uses_proxy_for(&target) {
+                    match tokio::time::timeout(
+                        FIRST_JOIN_PROBE,
+                        proxy.connect(&target, FIRST_JOIN_PROBE),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => return Ok(()),
+                        Ok(Err(error)) => {
+                            proxy_failure = Some((proxy.proxy().to_string(), error.to_string()));
+                            continue;
+                        }
+                        Err(_) => {
+                            proxy_failure = Some((
+                                proxy.proxy().to_string(),
+                                String::from("the proxy did not answer within the time limit"),
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(
+            tokio::time::timeout(
+                FIRST_JOIN_PROBE,
+                latchet_core::egress::connect_tcp(address.as_str()),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
             return Ok(());
         }
+    }
+    if let Some((proxy_url, reason)) = proxy_failure {
+        return Err(ErrorObject::new(
+            ErrorCode::ControlUnavailable,
+            format!("Could not reach the control plane through outbound proxy {proxy_url}: {reason}."),
+        )
+        .with_hint(format!(
+            "Check that outbound proxy {proxy_url} is reachable and tunnels TLS without decrypting it (check LATCHET_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY), or unset the proxy variable if this host connects directly."
+        )));
     }
     Err(unreachable_control_error(endpoints))
 }
@@ -954,6 +1135,7 @@ pub(crate) async fn start_up(
         ephemeral,
         gateway,
         router,
+        relay,
         cross_org_dir,
         bypass_mark,
         exit_node,
@@ -963,6 +1145,10 @@ pub(crate) async fn start_up(
         forward,
         state_secret,
         state_secret_namespace,
+        hostname,
+        forward_bind,
+        status_configmap,
+        status_configmap_namespace,
     } = args;
     let router_env = std::env::var("LATCHET_ROUTER").ok();
     let static_config =
@@ -971,6 +1157,7 @@ pub(crate) async fn start_up(
         join,
         join_file,
         name,
+        hostname,
         tun,
         dns: dns.is_some(),
         dns_resolv_conf: dns == Some(DnsMode::ResolvConf),
@@ -982,6 +1169,7 @@ pub(crate) async fn start_up(
         json,
         gateway,
         router,
+        relay: relay.map(|mode| matches!(mode, RelayMode::On)),
         cross_org_dir,
         bypass_mark,
         exit_node,
@@ -989,6 +1177,9 @@ pub(crate) async fn start_up(
         static_config,
         state_secret,
         state_secret_namespace,
+        forward_bind: forward_bind.unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        status_configmap,
+        status_configmap_namespace,
     })
     .await?;
     Ok(ExitCode::SUCCESS)
@@ -1029,6 +1220,24 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
         }
         let state_dir = resolve_state_dir(cli.state_dir.as_deref())?;
+        if !args.ephemeral {
+            if let Some(sdk) = latchet_core::state::active_sdk_process(&state_dir) {
+                let pid_text = sdk
+                    .pid
+                    .map(|pid| format!(" (pid {pid})"))
+                    .unwrap_or_default();
+                return Err(ErrorObject::new(
+                    ErrorCode::AlreadyRunning,
+                    format!(
+                        "An SDK process{pid_text} is already running with {}.",
+                        state_dir.display()
+                    ),
+                )
+                .with_hint(
+                    "Stop the SDK process before starting a CLI daemon on the same state directory, or pass a different --state-dir.",
+                ));
+            }
+        }
         if !explicit_state_dir && !args.ephemeral {
             refuse_if_other_standard_daemon_running(&state_dir)?;
         }
@@ -1045,7 +1254,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         _ => resolve_client_state_dir(cli.state_dir.as_deref(), true)?,
     };
     match cli.command {
-        Command::Up { .. } => unreachable!("handled above"),
+        Command::Up { .. } | Command::Version => unreachable!("handled above"),
         Command::Login {
             server,
             no_browser,
@@ -1538,6 +1747,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 Ok(_) => (false, true),
                 Err(error) if logout && error.code == ErrorCode::NotFound => (true, true),
                 Err(error) if logout && error.code == ErrorCode::NotRunning => {
+                    if let Some(sdk) = latchet_core::state::active_sdk_process(&state_dir) {
+                        return Err(protocol::sdk_process_running_error(
+                            &state_dir,
+                            &sdk,
+                            protocol::SdkCliAction::Logout,
+                        ));
+                    }
                     // Always restore any saved system proxy even if offline logout fails.
                     let dir = state_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -1563,6 +1779,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     }
                 }
                 Err(error) if !logout && error.code == ErrorCode::NotRunning => {
+                    if let Some(sdk) = latchet_core::state::active_sdk_process(&state_dir) {
+                        return Err(protocol::sdk_process_running_error(
+                            &state_dir,
+                            &sdk,
+                            protocol::SdkCliAction::Stop,
+                        ));
+                    }
                     let dir = state_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = crate::sys::system_proxy::restore(Some(&dir));
@@ -1933,7 +2156,7 @@ async fn events(
     if !follow {
         let view: EventsView =
             protocol::call_typed_once(state_dir, Method::Events, json!({ "limit": count })).await?;
-        print_events(json, &view.events);
+        print_events(json, &view);
         return Ok(());
     }
     let mut last = 0u64;
@@ -1953,7 +2176,7 @@ async fn events(
         // A follow that finds nothing new must not repeat an empty notice; in
         // JSON mode it prints nothing at all until an event arrives.
         if !view.events.is_empty() || (first && !json) {
-            print_events(json, &view.events);
+            print_events(json, &view);
         }
         first = false;
         tokio::select! {
@@ -1975,7 +2198,7 @@ async fn doctor(
     state_dir: &Path,
     join: Option<&str>,
     json: bool,
-    targets: Vec<(String, u16)>,
+    targets: Vec<doctor::ConnectTarget>,
     report_path: Option<&Path>,
 ) -> Result<bool, ErrorObject> {
     let mut outcome = collect_doctor(state_dir, join, targets).await?;
@@ -2028,7 +2251,7 @@ async fn append_proxy_checks(state_dir: &Path, outcome: &mut DoctorOutcome) {
 async fn collect_doctor(
     state_dir: &Path,
     join: Option<&str>,
-    targets: Vec<(String, u16)>,
+    targets: Vec<doctor::ConnectTarget>,
 ) -> Result<DoctorOutcome, ErrorObject> {
     match protocol::Client::connect(state_dir).await {
         Ok(_) => {
@@ -2037,15 +2260,24 @@ async fn collect_doctor(
             let events = protocol::call_typed_once::<EventsView>(
                 state_dir,
                 Method::Events,
-                json!({"count": doctor::MAX_DIAGNOSTIC_EVENTS}),
+                json!({"limit": doctor::MAX_DIAGNOSTIC_EVENTS}),
             )
             .await
             .map(|view| view.events)
             .unwrap_or_default();
             let token = if snapshot.status.control.is_registered() {
                 TokenState::NotNeeded
-            } else if join.is_some() {
-                TokenState::Unverified
+            } else if join.is_some()
+                || matches!(
+                    snapshot.status.control.state.as_str(),
+                    "connecting" | "reconnecting"
+                )
+            {
+                if state_dir.join("state.json").exists() {
+                    TokenState::NotNeeded
+                } else {
+                    TokenState::Unverified
+                }
             } else {
                 TokenState::Missing
             };
@@ -2068,6 +2300,13 @@ async fn collect_doctor(
         }
         Err(error) if error.code == ErrorCode::PermissionDenied => return Err(error),
         Err(_) => {
+            if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+                return Err(protocol::sdk_process_running_error(
+                    state_dir,
+                    &sdk,
+                    protocol::SdkCliAction::Doctor,
+                ));
+            }
             // An installed system service whose daemon is stopped must report
             // that real state instead of quietly spinning up a throwaway node.
             if join.is_none()
@@ -2107,7 +2346,7 @@ async fn collect_doctor(
 async fn standalone_doctor(
     state_dir: &Path,
     join: Option<&str>,
-    targets: Vec<(String, u16)>,
+    targets: Vec<doctor::ConnectTarget>,
 ) -> Result<DoctorOutcome, ErrorObject> {
     let directory = StateLocation::directory(state_dir.to_path_buf());
     let saved = match state::load(&directory) {
@@ -2288,7 +2527,7 @@ async fn standalone_doctor(
         let _ = token;
         StateLocation::memory()
     };
-    let mut config = NodeConfig::new(location);
+    let mut config = NodeConfig::new(location).with_daemon(true);
     if saved.is_none() {
         if let Some(token) = &token {
             config = config.with_token(token.clone());
@@ -2400,7 +2639,7 @@ fn emit_doctor_output(
             })?;
         }
     }
-    std::fs::write(path, rendered.as_bytes()).map_err(|error| {
+    sys::private_file::write_private(path, rendered.as_bytes()).map_err(|error| {
         ErrorObject::new(
             ErrorCode::IoError,
             format!(
@@ -2522,6 +2761,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             access: Default::default(),
             saved: Default::default(),
             settings: None,
+            peer_relay: None,
         },
         self_node: None,
         relays: Vec::new(),
@@ -2535,6 +2775,11 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
         icmp_support: None,
         tun_check: None,
         names: Vec::new(),
+        outbound_proxy: None,
+        outbound_proxy_has_auth: false,
+        outbound_no_proxy: None,
+        control_endpoint: None,
+        server_key: None,
     }
 }
 
@@ -2547,10 +2792,33 @@ impl doctor::Prober for NoProber {
     }
 }
 
-fn parse_connects(values: &[String]) -> Result<Vec<(String, u16)>, ErrorObject> {
+fn parse_connect_target(value: &str) -> Result<doctor::ConnectTarget, ErrorObject> {
+    let (explicit_proto, rest) = match value.strip_prefix("tcp:") {
+        Some(tail) if tail.contains(':') => (Some("tcp"), tail),
+        _ => match value.strip_prefix("udp:") {
+            Some(tail) if tail.contains(':') => (Some("udp"), tail),
+            _ => {
+                if let Some(head) = value.strip_suffix("/tcp") {
+                    (Some("tcp"), head)
+                } else if let Some(head) = value.strip_suffix("/udp") {
+                    (Some("udp"), head)
+                } else {
+                    (None, value)
+                }
+            }
+        },
+    };
+    let (node, port) = parse_target(rest)?;
+    Ok(match explicit_proto {
+        Some(proto) => doctor::ConnectTarget::with_proto(node, port, proto),
+        None => doctor::ConnectTarget::auto(node, port),
+    })
+}
+
+fn parse_connects(values: &[String]) -> Result<Vec<doctor::ConnectTarget>, ErrorObject> {
     values
         .iter()
-        .map(|value| parse_target(value))
+        .map(|value| parse_connect_target(value))
         .collect::<Result<Vec<_>, _>>()
 }
 
@@ -2912,6 +3180,7 @@ fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
         ("tun", on_off(settings.tun)),
         ("gateway", on_off(settings.gateway)),
         ("local-proxy", local_proxy),
+        ("relay", on_off(settings.relay)),
     ]
     .iter()
     .map(|(name, value)| {
@@ -3057,6 +3326,7 @@ fn set_saved(
         tun: saved.tun,
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
+        relay: saved.relay_enabled(),
         ..Default::default()
     };
     if json {
@@ -3147,6 +3417,9 @@ fn print_status(json: bool, status: &StatusView) {
         Some(settings) => println!("settings {}", settings_text(settings)),
         None => println!("router   {}", if status.router { "on" } else { "off" }),
     }
+    if let Some(pr) = &status.peer_relay {
+        println!("{}", peer_relay_status_line(pr));
+    }
     for view in &status.saved.expose {
         println!(
             "saved    publishes {}:{} -> {}",
@@ -3218,6 +3491,64 @@ pub(crate) fn note_text(note: &crate::tun_names::Note) -> String {
         line.push_str(&note.todo);
     }
     line
+}
+
+fn format_human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_human_rate(bps: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bps as f64;
+    if b >= MIB {
+        let mib = b / MIB;
+        if (mib - mib.round()).abs() < 0.05 {
+            format!("{:.0} MiB/s", mib)
+        } else {
+            format!("{mib:.1} MiB/s")
+        }
+    } else if b >= KIB {
+        format!("{:.0} KiB/s", b / KIB)
+    } else {
+        format!("{bps} B/s")
+    }
+}
+
+fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView) -> String {
+    match pr.state.as_str() {
+        "forwarding" => format!(
+            "Peer relay: forwarding ({}/{} sessions, {} of {} cap, {} relayed)",
+            pr.active_sessions,
+            pr.max_sessions,
+            format_human_rate(pr.rate_bps),
+            format_human_rate(pr.cap_bps),
+            format_human_bytes(pr.forwarded_bytes_out),
+        ),
+        "standby" => format!(
+            "Peer relay: standby (on, {}/{} sessions, {} cap)",
+            pr.active_sessions,
+            pr.max_sessions,
+            format_human_rate(pr.cap_bps),
+        ),
+        "disabled_local" => {
+            String::from("Peer relay: off (disabled locally; run latchet set relay on to enable)")
+        }
+        "excluded_admin" => String::from("Peer relay: off (excluded by administrator)"),
+        _ => String::from("Peer relay: ineligible"),
+    }
 }
 
 fn control_text(control: &ControlView) -> String {
@@ -3591,11 +3922,12 @@ fn print_access_requests(json: bool, view: &AccessRequestsView) {
     }
 }
 
-fn print_events(json: bool, events: &[crate::daemon::view::EventView]) {
+fn print_events(json: bool, view: &EventsView) {
     if json {
-        print_json(&json!({ "events": events }));
+        print_json(view);
         return;
     }
+    let events = &view.events;
     if events.is_empty() {
         println!("no events yet");
         return;
@@ -3999,6 +4331,11 @@ mod tests {
         assert!(Cli::try_parse_from(["latchet", "set", "exit-node", "on"]).is_err());
         assert!(Cli::try_parse_from(["latchet", "set", "router"]).is_err());
         assert!(Cli::try_parse_from(["latchet", "set"]).is_err());
+        // Only `latchet set relay off|on` is accepted; `--relay=` on `set` is explicitly refused.
+        assert!(Cli::try_parse_from(["latchet", "set", "--relay=off"]).is_err());
+        assert!(Cli::try_parse_from(["latchet", "set", "--relay", "off"]).is_err());
+        assert!(Cli::try_parse_from(["latchet", "up", "--relay=off"]).is_ok());
+        assert!(Cli::try_parse_from(["latchet", "up", "--relay=on"]).is_ok());
     }
 
     #[test]
@@ -4595,5 +4932,57 @@ mod tests {
             "PolicyDenied hint must recommend latchet request: {}",
             ErrorCode::PolicyDenied.hint()
         );
+    }
+
+    #[test]
+    fn forward_bind_accepts_specific_ips_and_refuses_wildcards() {
+        assert_eq!(
+            parse_forward_bind("127.0.0.1").expect("loopback"),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            parse_forward_bind("10.42.0.15").expect("pod ip"),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 42, 0, 15))
+        );
+        assert!(parse_forward_bind("fd00::5").is_ok());
+        assert!(parse_forward_bind("0.0.0.0").is_err());
+        assert!(parse_forward_bind("::").is_err());
+        assert!(parse_forward_bind("255.255.255.255").is_err());
+        assert!(parse_forward_bind("224.0.0.1").is_err());
+        assert!(parse_forward_bind("ff02::1").is_err());
+        assert!(parse_forward_bind("example.com").is_err());
+    }
+
+    #[test]
+    fn parse_connect_target_supports_explicit_protocols_and_tcp_udp_node_names() {
+        let auto = parse_connect_target("web:8080").expect("plain");
+        assert_eq!(auto.node, "web");
+        assert_eq!(auto.port, 8080);
+        assert_eq!(auto.proto, None);
+
+        let udp_prefix = parse_connect_target("udp:dns:5353").expect("udp prefix");
+        assert_eq!(udp_prefix.node, "dns");
+        assert_eq!(udp_prefix.port, 5353);
+        assert_eq!(udp_prefix.proto.as_deref(), Some("udp"));
+
+        let tcp_suffix = parse_connect_target("api:8443/tcp").expect("tcp suffix");
+        assert_eq!(tcp_suffix.node, "api");
+        assert_eq!(tcp_suffix.port, 8443);
+        assert_eq!(tcp_suffix.proto.as_deref(), Some("tcp"));
+
+        let udp_suffix = parse_connect_target("metrics:9090/udp").expect("udp suffix");
+        assert_eq!(udp_suffix.node, "metrics");
+        assert_eq!(udp_suffix.port, 9090);
+        assert_eq!(udp_suffix.proto.as_deref(), Some("udp"));
+
+        let node_named_tcp = parse_connect_target("tcp:8080").expect("node named tcp");
+        assert_eq!(node_named_tcp.node, "tcp");
+        assert_eq!(node_named_tcp.port, 8080);
+        assert_eq!(node_named_tcp.proto, None);
+
+        let node_named_udp = parse_connect_target("udp:9090").expect("node named udp");
+        assert_eq!(node_named_udp.node, "udp");
+        assert_eq!(node_named_udp.port, 9090);
+        assert_eq!(node_named_udp.proto, None);
     }
 }

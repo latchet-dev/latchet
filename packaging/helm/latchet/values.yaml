@@ -27,7 +27,10 @@ state:
   mode: statefulset
   storageSize: 100Mi
   storageClassName: ""
-  # Defaults to "<release>-state" in secret mode.
+  # Defaults to "<fullname>-state" in secret mode. Overrides the Secret name
+  # and Role resourceNames; the per-release Role and RoleBinding keep the
+  # release-scoped name "<fullname>-state" so multiple releases in the same
+  # namespace never collide.
   secretName: ""
   # Create an empty Secret when mode is "secret" so least-privilege RBAC can
   # restrict verbs to [get, patch] on resourceNames without namespace-wide create.

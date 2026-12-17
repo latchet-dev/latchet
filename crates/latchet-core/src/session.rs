@@ -47,7 +47,9 @@ use latchet_proto::identity::{NodeId, NodeName, Tag};
 use latchet_proto::limits::MAX_UDP_PAYLOAD;
 use latchet_proto::netmap::{Netmap, NetmapError, PathInfo, PathKind, Peer, Service};
 use latchet_proto::policy::Proto;
-use latchet_proto::routes::{RouteIn, RouteOut, ViaTarget};
+#[cfg(feature = "router")]
+use latchet_proto::routes::RouteIn;
+use latchet_proto::routes::{RouteOut, ViaTarget};
 use latchet_proto::session::{
     StreamHeader, StreamStatus, UdpAssocReply, UdpDatagram, UdpFragment,
     CLOSE_DUPLICATE_CONNECTION, CLOSE_NO_ERROR, CLOSE_PEER_UNKNOWN, CLOSE_TOO_MANY_STREAMS,
@@ -65,6 +67,7 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use crate::node::UdpDropReason;
+#[cfg(feature = "router")]
 use crate::routes::{self as router, RoutePlan, SourceLimiter};
 use crate::tls::{Identity, NodeKey, PeerFilter};
 use crate::transport::udp::PeerSocket;
@@ -1477,6 +1480,34 @@ impl PeerFilter for NetmapView {
     }
 }
 
+#[cfg(feature = "router")]
+type AcceptViaHandler = fn(
+    Arc<Inner>,
+    PeerConn,
+    Arc<ConnectionState>,
+    Proto,
+    u16,
+    ViaTarget,
+    (SendStream, RecvStream),
+) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[cfg(feature = "router")]
+fn accept_via_boxed(
+    inner: Arc<Inner>,
+    conn: PeerConn,
+    state: Arc<ConnectionState>,
+    proto: Proto,
+    port: u16,
+    target: ViaTarget,
+    streams: (SendStream, RecvStream),
+) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    Box::pin(async move {
+        inner
+            .accept_via(conn, state, proto, port, target, streams)
+            .await;
+    })
+}
+
 struct Inner {
     self_key: NodeKey,
     transport: Arc<dyn PeerTransport>,
@@ -1495,6 +1526,10 @@ struct Inner {
     /// True when this node serves VIA requests as a router; the second gate next
     /// to the policy that compiles the routes.
     router_enabled: AtomicBool,
+    /// Installed lazily when `set_router(true)` is called so binaries that never
+    /// enable the router role dead-strip the router-serving implementation under LTO.
+    #[cfg(feature = "router")]
+    router_handler: RwLock<Option<AcceptViaHandler>>,
     /// True while connections without a flow are closed instead of left to
     /// the idle timeout, which is how a node in the background stays quiet.
     close_idle: AtomicBool,
@@ -1505,11 +1540,12 @@ struct Inner {
     map_version_at_start: u64,
     /// When this layer started, so only a fresh node waits for a map push.
     started_at: Instant,
-    /// Per-source admission of routed requests, always present so enabling the
-    /// router mode later cannot race a request.
-    router_limiter: Arc<SourceLimiter>,
+    /// Per-source admission of routed requests, initialized lazily on first routed request.
+    #[cfg(feature = "router")]
+    router_limiter: OnceLock<Arc<SourceLimiter>>,
     /// Per-source admission of routed ICMP echo requests (20/s per source).
-    icmp_limiter: Arc<SourceLimiter>,
+    #[cfg(feature = "daemon")]
+    icmp_limiter: OnceLock<Arc<SourceLimiter>>,
     /// The cross-organization gate, present only on a connector running the
     /// cross-organization mode. The policy route stays in force beside it.
     #[cfg(feature = "cross-org")]
@@ -1522,6 +1558,9 @@ struct Inner {
     /// layer's own tasks run on. Keeping it here keeps the thread alive for
     /// the layer's lifetime.
     plane: Option<Arc<crate::dataplane::DataPlane>>,
+    /// The Tokio runtime handle captured when the layer started, so drop paths
+    /// and synchronous callers never depend on an ambient thread-local runtime.
+    runtime: tokio::runtime::Handle,
 }
 
 /// What a graceful shutdown delivered before its deadline.
@@ -1712,6 +1751,7 @@ impl SessionLayer {
         let layer = Arc::new(Self {
             inner: Arc::new(Inner {
                 plane: plane.clone(),
+                runtime: runtime.clone(),
                 self_key,
                 transport: transport.clone(),
                 netmap,
@@ -1728,13 +1768,14 @@ impl SessionLayer {
                 next_generation: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
                 router_enabled: AtomicBool::new(false),
+                #[cfg(feature = "router")]
+                router_handler: RwLock::new(None),
                 close_idle: AtomicBool::new(false),
                 paused: AtomicBool::new(false),
-                router_limiter: Arc::new(SourceLimiter::default()),
-                icmp_limiter: Arc::new(SourceLimiter::new(
-                    latchet_proto::limits::MAX_ICMP_ECHO_CONCURRENT_PER_SOURCE,
-                    latchet_proto::limits::MAX_ICMP_ECHO_PER_SOURCE_PER_SEC,
-                )),
+                #[cfg(feature = "router")]
+                router_limiter: OnceLock::new(),
+                #[cfg(feature = "daemon")]
+                icmp_limiter: OnceLock::new(),
                 #[cfg(feature = "cross-org")]
                 cross_org: RwLock::new(None),
                 stopping: AtomicBool::new(false),
@@ -1800,7 +1841,11 @@ impl SessionLayer {
     /// Without it the node answers every VIA request with "port not published":
     /// serving routes needs the node's own opt-in beside the policy that
     /// compiled the routes. Switching off takes effect for the next request.
+    #[cfg(feature = "router")]
     pub fn set_router(&self, enabled: bool) {
+        if enabled {
+            *write(&self.inner.router_handler) = Some(accept_via_boxed);
+        }
         self.inner.router_enabled.store(enabled, Ordering::Release);
     }
 
@@ -1922,6 +1967,7 @@ impl SessionLayer {
     ///
     /// Fails locally without opening a stream when no route for `router`
     /// permits `icmp` to `target`.
+    #[cfg(feature = "daemon")]
     pub async fn icmp_echo_via(
         &self,
         router: NodeId,
@@ -1943,6 +1989,7 @@ impl SessionLayer {
     }
 
     /// Sends one routed ICMP echo or TTL-limited traceroute probe through `router`.
+    #[cfg(feature = "daemon")]
     pub async fn icmp_probe_via(
         &self,
         router: NodeId,
@@ -2014,10 +2061,15 @@ impl SessionLayer {
     }
 
     /// Current QUIC RTT, lost packet total, and received ACK count for a peer connection.
-    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<(Duration, u64, u64)> {
+    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<(Duration, u64, u64, u64)> {
         let (conn, _state) = self.inner.live_connection(peer)?;
         let stats = conn.connection().stats();
-        Some((stats.path.rtt, stats.path.lost_packets, stats.frame_rx.acks))
+        Some((
+            stats.path.rtt,
+            stats.path.sent_packets,
+            stats.path.lost_packets,
+            stats.frame_rx.acks,
+        ))
     }
 
     /// Detailed QUIC path statistics for on-demand probe reads.
@@ -2269,13 +2321,13 @@ impl Inner {
                 .into_iter()
                 .filter(|stream| Arc::ptr_eq(&stream.connection, &entry.state))
                 .collect();
-            tokio::spawn(async move {
+            drop(self.spawn_on_plane(async move {
                 tokio::time::sleep(DEPARTED_PEER_GRACE).await;
                 for stream in streams {
                     stream.revoke(StreamFailure::Unreachable);
                 }
                 conn.close(CLOSE_PEER_UNKNOWN, b"");
-            });
+            }));
         }
 
         // Drop cached connections to peers that paused so later dials fail
@@ -2578,7 +2630,8 @@ impl Inner {
         self.spawn_on_plane(async move { inner.connection_task(conn, state).await })
     }
 
-    /// Runs a session task on the layer's data plane when there is one.
+    /// Runs a session task on the layer's data plane when there is one,
+    /// falling back to the runtime handle captured at layer start.
     fn spawn_on_plane<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: std::future::Future + Send + 'static,
@@ -2586,7 +2639,7 @@ impl Inner {
     {
         match self.plane.as_ref() {
             Some(plane) => plane.spawn_task(future),
-            None => tokio::spawn(future),
+            None => self.runtime.spawn(future),
         }
     }
 
@@ -2594,9 +2647,10 @@ impl Inner {
     /// that start the stream pumps and the UDP lifetimes.
     fn spawner(self: &Arc<Self>) -> Spawn {
         let plane = self.plane.clone();
+        let runtime = self.runtime.clone();
         Arc::new(move |future: Spawned| match plane.as_ref() {
             Some(plane) => plane.spawn_task(future),
-            None => tokio::spawn(future),
+            None => runtime.spawn(future),
         })
     }
 
@@ -3204,6 +3258,7 @@ impl Inner {
     }
 
     /// The routes this node serves as a router, from the applied network map.
+    #[cfg(feature = "router")]
     fn routes_in(&self) -> Vec<RouteIn> {
         self.netmap
             .current()
@@ -3243,6 +3298,7 @@ impl Inner {
 
     /// The addresses the router may contact for one request, after the route
     /// checks and, for a name, after the one resolution.
+    #[cfg(feature = "router")]
     async fn route_addresses(
         &self,
         plan: &RoutePlan,
@@ -3532,6 +3588,7 @@ impl Inner {
         ping(&conn).await
     }
 
+    #[cfg(feature = "daemon")]
     async fn icmp_probe_via(
         self: &Arc<Self>,
         router_node: NodeId,
@@ -3722,15 +3779,21 @@ impl Inner {
                 self.accept_udp(conn, state, port, send, recv).await;
             }
             StreamHeader::TcpConnectVia { port, target } => {
-                self.accept_via(conn, state, Proto::Tcp, port, target, (send, recv))
+                self.dispatch_via(conn, state, Proto::Tcp, port, target, (send, recv))
                     .await;
             }
             StreamHeader::UdpAssocVia { port, target } => {
-                self.accept_via(conn, state, Proto::Udp, port, target, (send, recv))
+                self.dispatch_via(conn, state, Proto::Udp, port, target, (send, recv))
                     .await;
             }
             StreamHeader::IcmpEchoVia { target } => {
+                #[cfg(feature = "daemon")]
                 self.accept_icmp_via(conn, target, (send, recv)).await;
+                #[cfg(not(feature = "daemon"))]
+                {
+                    let _ = (conn, target, recv);
+                    answer_status(&mut send, StreamStatus::PortNotPublished).await;
+                }
             }
             StreamHeader::Ping { nonce } => {
                 // A PING header is exactly nine bytes. Trailing bytes would be a
@@ -3927,9 +3990,43 @@ impl Inner {
 
     /// Authorize a routed request before handing it to either protocol.
     ///
+    async fn dispatch_via(
+        self: &Arc<Self>,
+        conn: PeerConn,
+        state: Arc<ConnectionState>,
+        proto: Proto,
+        port: u16,
+        target: ViaTarget,
+        (mut send, recv): (SendStream, RecvStream),
+    ) {
+        #[cfg(feature = "router")]
+        {
+            if self.router_enabled.load(Ordering::Acquire) {
+                let handler = *read(&self.router_handler);
+                if let Some(handler) = handler {
+                    handler(
+                        Arc::clone(self),
+                        conn,
+                        state,
+                        proto,
+                        port,
+                        target,
+                        (send, recv),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        #[cfg(not(feature = "router"))]
+        let _ = (conn, state, proto, port, target, recv);
+        answer_status(&mut send, StreamStatus::PortNotPublished).await;
+    }
+
     /// A refusal is answered with a status byte and recorded as a denied
     /// connection event, which is what makes routing visible in the node events
     /// and in the control plane's report.
+    #[cfg(feature = "router")]
     async fn accept_via(
         self: &Arc<Self>,
         conn: PeerConn,
@@ -3960,7 +4057,10 @@ impl Inner {
             answer_status(&mut send, StreamStatus::Unsupported).await;
             return;
         }
-        let Some(permit) = self.router_limiter.try_acquire(peer_id) else {
+        let limiter = self
+            .router_limiter
+            .get_or_init(|| Arc::new(SourceLimiter::default()));
+        let Some(permit) = limiter.try_acquire(peer_id) else {
             self.record_inbound(&peer, proto, port, ConnectionEventKind::Denied);
             debug!(peer = %ShortPeer(&peer), port, "a routed request exceeded the per-source limit");
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
@@ -4051,6 +4151,7 @@ impl Inner {
     }
 
     /// Serves one routed unprivileged ICMP echo request on a router node.
+    #[cfg(feature = "daemon")]
     async fn accept_icmp_via(
         self: &Arc<Self>,
         conn: PeerConn,
@@ -4093,7 +4194,13 @@ impl Inner {
             answer_status(&mut send, StreamStatus::PolicyDenied).await;
             return;
         }
-        let Some(_permit) = self.icmp_limiter.try_acquire(peer_id) else {
+        let limiter = self.icmp_limiter.get_or_init(|| {
+            Arc::new(SourceLimiter::new(
+                latchet_proto::limits::MAX_ICMP_ECHO_CONCURRENT_PER_SOURCE,
+                latchet_proto::limits::MAX_ICMP_ECHO_PER_SOURCE_PER_SEC,
+            ))
+        });
+        let Some(_permit) = limiter.try_acquire(peer_id) else {
             debug!(peer = %ShortPeer(&peer), "routed ICMP echo exceeded per-source rate limit");
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
@@ -4175,6 +4282,7 @@ impl Inner {
 
     /// Serve one routed UDP request: bind a local socket, connect it to the
     /// target and carry datagrams in both directions.
+    #[cfg(feature = "router")]
     async fn accept_udp_via(
         self: &Arc<Self>,
         conn: PeerConn,
@@ -4535,6 +4643,7 @@ impl AsyncWrite for TcpStream {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if let Some(failure) = this.shared.failure() {
+            this.shared.set_send_end(SendEnd::Failed);
             return Poll::Ready(Err(io_error(failure.error())));
         }
         let mut guard = lock(&this.shared.send);
@@ -4769,7 +4878,7 @@ impl fmt::Debug for UdpAssociation {
 // ---------------------------------------------------------------- internals
 
 /// The spawner the layer's tasks use: the data plane when there is one, the
-/// ambient runtime otherwise.
+/// layer's captured Tokio runtime otherwise.
 type Spawn = Arc<dyn Fn(Spawned) -> JoinHandle<()> + Send + Sync>;
 
 /// A session task ready to hand to a spawner.
@@ -4907,6 +5016,7 @@ fn spawn_udp_lifetime(
 /// The task ends when the association is revoked, when the peer closes the
 /// stream, or when the local socket fails; every path removes the flow id.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "router")]
 fn spawn_udp_via(
     shared: Arc<StreamShared>,
     mut send: SendStream,

@@ -210,6 +210,7 @@ async fn dispatch(
         "node.remove" => node_remove(server, params, false),
         "node.expire" => node_remove(server, params, true),
         "node.tags" => node_tags(server, params, operator_uid),
+        "node.peer_relay" => node_peer_relay(server, params),
         "route.list" => route_list(server),
         "policy.show" => policy_show(server, params),
         "policy.check" => policy_check(server, params),
@@ -234,6 +235,7 @@ async fn dispatch(
         "relay.add" => relay_add(server, params).await,
         "relay.remove" => relay_remove(server, params),
         "relay.list" => relay_list(server, params),
+        "relay.peer_relay" => relay_peer_relay(server, params),
         "name.add" => name_add(server, params),
         "name.remove" => name_remove(server, params),
         "name.list" => name_list(server),
@@ -676,6 +678,8 @@ fn node_list(server: &Server, _params: Value) -> Result<Value, ErrorObject> {
                 "parent": node.parent.map(|id| name_of(&id)),
                 "children": children,
                 "delegable": node.delegation,
+                "peer_relay_excluded": node.peer_relay_excluded,
+                "peer_relay_hosting": server.is_peer_relay_hosting(node.id),
             })
         })
         .collect();
@@ -704,6 +708,52 @@ fn node_remove(server: &Server, params: Value, expire: bool) -> Result<Value, Er
         server.remove_node(&name)?;
     }
     Ok(serde_json::json!({ "name": name, "removed": true, "expired": expire }))
+}
+
+/// Parameters of node.peer_relay.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePeerRelayParams {
+    /// Node name.
+    pub name: String,
+    /// True to allow hosting (remove admin exclusion); false to exclude this node.
+    pub allowed: bool,
+}
+
+fn node_peer_relay(server: &Server, params: Value) -> Result<Value, ErrorObject> {
+    let params: NodePeerRelayParams = decode(params)?;
+    let name = NodeName::parse(&params.name).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("The node name is not valid: {error}."),
+        )
+    })?;
+    let (id, changed) = server.set_node_peer_relay(&name, params.allowed)?;
+    Ok(serde_json::json!({
+        "name": name,
+        "key": id,
+        "allowed": params.allowed,
+        "peer_relay_excluded": !params.allowed,
+        "peer_relay_hosting": server.is_peer_relay_hosting(id),
+        "changed": changed,
+    }))
+}
+
+/// Parameters of relay.peer_relay.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayPeerRelayParams {
+    /// True to enable peer relays network-wide; false to disable them.
+    pub enabled: bool,
+}
+
+fn relay_peer_relay(server: &Server, params: Value) -> Result<Value, ErrorObject> {
+    let params: RelayPeerRelayParams = decode(params)?;
+    let changed = server.set_network_peer_relay(params.enabled)?;
+    Ok(serde_json::json!({
+        "enabled": params.enabled,
+        "changed": changed,
+    }))
 }
 
 /// Parameters of node.tags.
@@ -1068,10 +1118,21 @@ fn cross_org_record(
         .with_hint("The role is the side this control plane belongs to.")
     })?;
     let bytes = std::fs::read(&path).map_err(|error| {
+        let code = if error.kind() == std::io::ErrorKind::PermissionDenied {
+            ErrorCode::IoError
+        } else {
+            ErrorCode::NotFound
+        };
+        let hint = if error.kind() == std::io::ErrorKind::PermissionDenied {
+            "Make the file readable by the user running latchet-server (in the official container, uid 10001 / user latchet: use chmod or chown, or place the file under --data), then retry."
+        } else {
+            "Check that the object file path exists and is readable, then retry."
+        };
         ErrorObject::new(
-            ErrorCode::NotFound,
-            format!("The object file could not be read: {error}."),
+            code,
+            format!("The object file {} could not be read: {error}.", path.display()),
         )
+        .with_hint(hint)
     })?;
     let starts_authorization =
         bytes.starts_with(latchet_proto::naming::CROSS_ORG_AUTHORIZATION_TYPE_PREFIX);
@@ -2575,6 +2636,254 @@ mod tests {
         assert!(path.exists(), "the test needs a leftover socket file");
         let _listener = bind_admin_socket(&directory).expect("a stale socket is replaced");
         std::os::unix::net::UnixStream::connect(&path).expect("the new socket accepts");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn peer_relay_selection_mixed_02x_wake_and_admin_exclusion() {
+        use latchet_proto::control::{
+            PeerRelayPunchKind, PeerRelayWakeParams, PushEvent, ReportPathsParams,
+            SetEndpointsParams, SetPeerRelayParams,
+        };
+        use latchet_proto::identity::NodeId;
+        use latchet_proto::ip::EndpointAddr;
+        use latchet_proto::netmap::{Endpoint, EndpointKind};
+
+        let directory = test_directory("peer-relay-admin");
+        let options = InitOptions::new(
+            directory.clone(),
+            "127.0.0.1:7300".to_owned(),
+            "127.0.0.1".to_owned(),
+        );
+        let report = Server::init(&options).expect("init");
+        let (server, shutdown, task) = start(&directory).await;
+        let secret = latchet_proto::identity::JoinToken::parse(&report.token)
+            .expect("token")
+            .secret()
+            .clone();
+
+        let alpha = [1u8; 32];
+        let beta = [2u8; 32];
+        let old_node = [3u8; 32];
+        let host = [4u8; 32];
+        for (key, name) in [
+            (alpha, "alpha"),
+            (beta, "beta"),
+            (old_node, "oldnode"),
+            (host, "relayhost"),
+        ] {
+            let params = latchet_proto::control::RegisterParams {
+                join_secret: Some(secret.clone()),
+                name: Some(NodeName::parse(name).expect("name")),
+                hostname: "host".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                version: "0.2.0".to_owned(),
+                ephemeral: None,
+                protocol: latchet_proto::naming::PROTOCOL_VERSION,
+                lock: None,
+            };
+            server
+                .register(key, params, "198.51.100.1:1000".parse().expect("address"))
+                .expect("register");
+        }
+
+        let net_id = server.snapshot().network.id;
+        let mut rx_alpha = server.subscribe_peer_relay(&net_id, alpha).unwrap();
+        let mut rx_beta = server.subscribe_peer_relay(&net_id, beta).unwrap();
+        let mut rx_old = server.subscribe_peer_relay(&net_id, old_node).unwrap();
+        let mut rx_host = server.subscribe_peer_relay(&net_id, host).unwrap();
+
+        // Publish endpoints for alpha and relayhost.
+        server
+            .set_endpoints(
+                alpha,
+                &SetEndpointsParams {
+                    candidates: vec![Endpoint {
+                        addr: EndpointAddr::parse("198.51.100.10:41000").unwrap(),
+                        kind: EndpointKind::Reflexive,
+                    }],
+                    home_relay: None,
+                },
+            )
+            .unwrap();
+        server
+            .set_endpoints(
+                host,
+                &SetEndpointsParams {
+                    candidates: vec![Endpoint {
+                        addr: EndpointAddr::parse("203.0.113.10:41234").unwrap(),
+                        kind: EndpointKind::Reflexive,
+                    }],
+                    home_relay: None,
+                },
+            )
+            .unwrap();
+
+        // Capable nodes advertise set_peer_relay; old_node never calls it.
+        server
+            .set_peer_relay(
+                alpha,
+                SetPeerRelayParams {
+                    capable: true,
+                    offer_host: false,
+                },
+                "198.51.100.10:50000".parse().unwrap(),
+            )
+            .unwrap();
+        server
+            .set_peer_relay(
+                beta,
+                SetPeerRelayParams {
+                    capable: true,
+                    offer_host: false,
+                },
+                "198.51.100.11:50001".parse().unwrap(),
+            )
+            .unwrap();
+        server
+            .set_peer_relay(
+                host,
+                SetPeerRelayParams {
+                    capable: true,
+                    offer_host: true,
+                },
+                "203.0.113.10:50002".parse().unwrap(),
+            )
+            .unwrap();
+        server
+            .report_paths(
+                host,
+                ReportPathsParams {
+                    direct_peers: Vec::new(),
+                    udp_relay_ok: true,
+                },
+            )
+            .unwrap();
+
+        // 0.2.x node never receives peer_relays.
+        assert!(rx_old.try_recv().is_err());
+
+        // Drain latest peer_relays for alpha and host.
+        let mut last_alpha = None;
+        while let Ok(ev) = rx_alpha.try_recv() {
+            last_alpha = Some(ev);
+        }
+        let Some(PushEvent::PeerRelays(alpha_ev)) = last_alpha else {
+            panic!("alpha should have received peer_relays");
+        };
+        assert!(!alpha_ev.host_allowed);
+        assert_eq!(alpha_ev.relays.len(), 1);
+        assert_eq!(alpha_ev.relays[0].key, NodeId::from_bytes(host));
+        // Mixed 0.2.x network: peers MUST be explicitly populated with capable peers only, omitting old_node.
+        assert_eq!(alpha_ev.relays[0].peers, vec![NodeId::from_bytes(beta)]);
+
+        let mut last_host = None;
+        while let Ok(ev) = rx_host.try_recv() {
+            last_host = Some(ev);
+        }
+        let Some(PushEvent::PeerRelays(host_ev)) = last_host else {
+            panic!("host should have received peer_relays");
+        };
+        assert!(host_ev.host_allowed);
+        assert!(host_ev.relays.is_empty());
+
+        // Drain beta queue before wake test.
+        while rx_beta.try_recv().is_ok() {}
+
+        // Wake naming 0.2.x old_node returns unsupported.
+        let err = server
+            .peer_relay_wake(
+                alpha,
+                PeerRelayWakeParams {
+                    relay: NodeId::from_bytes(host),
+                    peer: NodeId::from_bytes(old_node),
+                    nonce: "00112233445566778899aabbccddeeff".to_owned(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unsupported);
+
+        // Wake naming capable beta delivers punch to host and wake to beta.
+        server
+            .peer_relay_wake(
+                alpha,
+                PeerRelayWakeParams {
+                    relay: NodeId::from_bytes(host),
+                    peer: NodeId::from_bytes(beta),
+                    nonce: "00112233445566778899aabbccddeeff".to_owned(),
+                },
+            )
+            .unwrap();
+        match rx_host.try_recv().unwrap() {
+            PushEvent::PeerRelayPunch(punch) => {
+                assert_eq!(punch.kind, PeerRelayPunchKind::Punch);
+                assert_eq!(punch.node, NodeId::from_bytes(alpha));
+                assert_eq!(punch.relay, NodeId::from_bytes(host));
+                assert_eq!(
+                    punch.addrs,
+                    Some(vec![EndpointAddr::parse("198.51.100.10:41000").unwrap()])
+                );
+            }
+            other => panic!("expected punch, got {other:?}"),
+        }
+        match rx_beta.try_recv().unwrap() {
+            PushEvent::PeerRelayPunch(wake) => {
+                assert_eq!(wake.kind, PeerRelayPunchKind::Wake);
+                assert_eq!(wake.node, NodeId::from_bytes(alpha));
+                assert_eq!(wake.relay, NodeId::from_bytes(host));
+            }
+            other => panic!("expected wake, got {other:?}"),
+        }
+
+        // Admin exclusion immediately pushes host_allowed: false and updates node.list.
+        let res = call(
+            &directory,
+            "node.peer_relay",
+            serde_json::json!({ "name": "relayhost", "allowed": false }),
+        )
+        .await
+        .expect("node.peer_relay off");
+        assert_eq!(res["peer_relay_excluded"], true);
+        assert_eq!(res["peer_relay_hosting"], false);
+
+        match rx_host.try_recv().unwrap() {
+            PushEvent::PeerRelays(ev) => assert!(!ev.host_allowed),
+            other => panic!("expected host_allowed: false push, got {other:?}"),
+        }
+
+        let listed = call(&directory, "node.list", serde_json::json!({}))
+            .await
+            .expect("node.list");
+        let host_row = listed["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "relayhost")
+            .unwrap();
+        assert_eq!(host_row["peer_relay_excluded"], true);
+        assert_eq!(host_row["peer_relay_hosting"], false);
+
+        // Network-wide kill switch persists and disables hosting even after re-allowing node.
+        call(
+            &directory,
+            "node.peer_relay",
+            serde_json::json!({ "name": "relayhost", "allowed": true }),
+        )
+        .await
+        .expect("node.peer_relay on");
+        let net_off = call(
+            &directory,
+            "relay.peer_relay",
+            serde_json::json!({ "enabled": false }),
+        )
+        .await
+        .expect("relay.peer_relay off");
+        assert_eq!(net_off["enabled"], false);
+        assert!(!server.is_peer_relay_hosting(NodeId::from_bytes(host)));
+
+        let _ = shutdown.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

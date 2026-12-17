@@ -571,12 +571,122 @@ impl RelayTicketPayload {
         }
     }
 
+    /// Encodes the ticket payload to strict wire JSON.
+    pub fn encode(&self) -> Result<Vec<u8>, NetmapError> {
+        let bytes = serde_json::to_vec(self).map_err(|_| NetmapError::TicketPayload)?;
+        if bytes.len() > MAX_TICKET_PAYLOAD {
+            return Err(NetmapError::TicketPayload);
+        }
+        Ok(bytes)
+    }
+
     /// Parses a bounded ticket using the strict wire JSON profile.
     pub fn decode(bytes: &[u8]) -> Result<Self, NetmapError> {
         if bytes.len() > MAX_TICKET_PAYLOAD {
             return Err(NetmapError::TicketPayload);
         }
         json::from_slice(bytes).map_err(|_| NetmapError::TicketPayload)
+    }
+}
+
+/// The strict JSON object inside a peer-relay ticket payload (`peer-relay-ticket/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeerRelayTicketPayload {
+    /// The client node the ticket was issued to.
+    pub node: NodeId,
+    /// The network id.
+    pub net: NetworkId,
+    /// The specific peer-relay node authorized to accept this ticket.
+    pub relay: NodeId,
+    /// Expiry in UNIX seconds.
+    pub exp: u64,
+}
+
+impl PeerRelayTicketPayload {
+    /// Builds a peer-relay ticket payload scoped to one client, network, and peer-relay host.
+    pub fn new(node: NodeId, net: NetworkId, relay: NodeId, exp: u64) -> Self {
+        Self {
+            node,
+            net,
+            relay,
+            exp,
+        }
+    }
+
+    /// Encodes the peer-relay ticket payload to strict wire JSON.
+    pub fn encode(&self) -> Result<Vec<u8>, NetmapError> {
+        if self.node == self.relay {
+            return Err(NetmapError::TicketPayload);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| NetmapError::TicketPayload)?;
+        if bytes.len() > MAX_TICKET_PAYLOAD {
+            return Err(NetmapError::TicketPayload);
+        }
+        Ok(bytes)
+    }
+
+    /// Parses a bounded peer-relay ticket using the strict wire JSON profile.
+    #[inline(never)]
+    pub fn decode(bytes: &[u8]) -> Result<Self, NetmapError> {
+        if bytes.len() > MAX_TICKET_PAYLOAD {
+            return Err(NetmapError::TicketPayload);
+        }
+        json::validate(bytes).map_err(|_| NetmapError::TicketPayload)?;
+        let text = std::str::from_utf8(bytes).map_err(|_| NetmapError::TicketPayload)?;
+        let val = json::parse_value_str(text).ok_or(NetmapError::TicketPayload)?;
+        let obj = val.as_object().ok_or(NetmapError::TicketPayload)?;
+        if obj.len() != 4 {
+            return Err(NetmapError::TicketPayload);
+        }
+        let node = json::map_node_id(obj, "node").ok_or(NetmapError::TicketPayload)?;
+        let net = json::map_str(obj, "net")
+            .and_then(|s| NetworkId::parse(s).ok())
+            .ok_or(NetmapError::TicketPayload)?;
+        let relay = json::map_node_id(obj, "relay").ok_or(NetmapError::TicketPayload)?;
+        let exp = obj
+            .get("exp")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(NetmapError::TicketPayload)?;
+        if node == relay {
+            return Err(NetmapError::TicketPayload);
+        }
+        Ok(Self {
+            node,
+            net,
+            relay,
+            exp,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for PeerRelayTicketPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            node: NodeId,
+            net: NetworkId,
+            relay: NodeId,
+            exp: u64,
+        }
+
+        let Wire {
+            node,
+            net,
+            relay,
+            exp,
+        } = Wire::deserialize(deserializer)?;
+        if node == relay {
+            return Err(serde::de::Error::custom(
+                "peer-relay ticket node must not equal relay",
+            ));
+        }
+        Ok(Self {
+            node,
+            net,
+            relay,
+            exp,
+        })
     }
 }
 
@@ -669,6 +779,12 @@ impl RelayTicket {
     pub fn decoded_payload(&self) -> Result<RelayTicketPayload, NetmapError> {
         let bytes = self.payload_bytes()?;
         RelayTicketPayload::decode(&bytes)
+    }
+
+    /// Parses the payload bytes as a strict peer-relay ticket JSON object.
+    pub fn decoded_peer_relay_payload(&self) -> Result<PeerRelayTicketPayload, NetmapError> {
+        let bytes = self.payload_bytes()?;
+        PeerRelayTicketPayload::decode(&bytes)
     }
 }
 
@@ -843,15 +959,34 @@ pub struct Netmap {
     pub multihop_offers: Option<Vec<MultihopOffer>>,
 }
 
+/// Stable peer-relay display identifier: `"pr-"` + first 16 lowercase hex chars of `key`.
+pub fn peer_relay_id(key: NodeId) -> RelayId {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 19];
+    buf[..3].copy_from_slice(b"pr-");
+    for (i, &b) in key.as_bytes()[..8].iter().enumerate() {
+        buf[3 + i * 2] = HEX[(b >> 4) as usize];
+        buf[4 + i * 2] = HEX[(b & 0x0f) as usize];
+    }
+    RelayId(std::str::from_utf8(&buf).unwrap_or_default().to_owned())
+}
+
 /// How the node chooses to reach a peer.
+///
+/// `PeerRelay` and `PeerRelayChained` are local display/status types only and
+/// never appear in control-plane `netmap` wire payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathKind {
     /// A verified direct UDP path.
     Direct,
-    /// Relayed UDP through the named relay.
+    /// Relayed UDP through the named platform relay.
     Relay(RelayId),
-    /// Relayed over TCP/TLS through the named relay.
+    /// Relayed over TCP/TLS through the named platform relay.
     RelayTcp(RelayId),
+    /// Relayed directly over UDP through the named peer relay (`pr-<16 hex>`).
+    PeerRelay(RelayId),
+    /// Relayed through the named peer relay chained over a platform relay.
+    PeerRelayChained(RelayId),
 }
 
 impl fmt::Display for PathKind {
@@ -860,6 +995,8 @@ impl fmt::Display for PathKind {
             PathKind::Direct => f.write_str("direct"),
             PathKind::Relay(id) => write!(f, "relay:{id}"),
             PathKind::RelayTcp(id) => write!(f, "relay-tcp:{id}"),
+            PathKind::PeerRelay(id) => write!(f, "peer-relay:{id}"),
+            PathKind::PeerRelayChained(id) => write!(f, "peer-relay-chained:{id}"),
         }
     }
 }
@@ -876,6 +1013,12 @@ impl FromStr for PathKind {
         }
         if let Some(id) = s.strip_prefix("relay:") {
             return RelayId::parse(id).map(PathKind::Relay);
+        }
+        if let Some(id) = s.strip_prefix("peer-relay-chained:") {
+            return RelayId::parse(id).map(PathKind::PeerRelayChained);
+        }
+        if let Some(id) = s.strip_prefix("peer-relay:") {
+            return RelayId::parse(id).map(PathKind::PeerRelay);
         }
         Err(NetmapError::InvalidPathKind)
     }

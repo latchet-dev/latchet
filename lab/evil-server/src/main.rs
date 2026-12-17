@@ -26,6 +26,8 @@
 //! The seed file is the raw 32 byte ed25519 seed of the control-plane key; the
 //! same file makes the token and the server key agree.
 
+mod evil_peer_relay;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -86,12 +88,21 @@ fn main() -> Result<(), String> {
             let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
             runtime.block_on(register_probe(&options))
         }
+        "evil-peer-relay" => {
+            let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+            runtime.block_on(evil_peer_relay::run(
+                &options.input,
+                options.name.as_deref(),
+                &options.attack,
+                &options.endpoint,
+            ))
+        }
         _ => Err(usage()),
     }
 }
 
 fn usage() -> String {
-    "usage: latchet-evil-server token|serve|public-key|sign-routing-table|register-probe ..."
+    "usage: latchet-evil-server token|serve|public-key|sign-routing-table|register-probe|evil-peer-relay ..."
         .to_owned()
 }
 

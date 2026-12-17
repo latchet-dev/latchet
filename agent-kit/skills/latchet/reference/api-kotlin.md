@@ -22,6 +22,13 @@ Pass either `stateDir` or `ephemeral = true` (`invalid_argument` otherwise).
 Keep the join key out of source control and logs. Call `node.shutdown()` from a
 coroutine; it suspends.
 
+`name` is a requested name on the first registration. In an unlocked network, if
+another node already holds that name, the control plane assigns a numbered
+suffix (such as `phone-app-2`) instead of failing; call `node.name()` (or
+`node.status().name`) to read the assigned name. In a locked network, a
+collision fails with `name_taken`. An SDK node runs inside your app process
+without a CLI daemon socket.
+
 ## Publish and serve
 
 ```kotlin
@@ -53,7 +60,9 @@ val proxy = node.proxy()                       // HTTP CONNECT and SOCKS5 on 127
 ```
 
 Run blocking `LatchetSocket` reads and writes on `Dispatchers.IO`, and close
-every socket when done.
+every socket when done. `waitClosed` confirms only that the peer's transport
+acknowledged every byte you wrote; read `inputStream` to EOF for the peer's
+reply.
 
 ### OkHttp and other HTTP clients
 
@@ -98,6 +107,7 @@ Pass the minted token to the child through its environment; never log or commit 
 ## Observe
 
 ```kotlin
+val name = node.name()              // assigned node name (may carry a -2 suffix on collision)
 val status = node.status()          // state, node id, name, ip6, peers with path and rtt
 node.peers()
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw

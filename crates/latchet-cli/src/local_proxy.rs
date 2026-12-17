@@ -287,17 +287,31 @@ pub fn checks(view: &LocalProxyView, detected: &Detected, listening: Option<bool
             String::from(rule),
         ));
     } else if detected.system_proxy.set && !detected.system_proxy_is_latchet {
-        checks.push(Check::warn(
-            "proxy-app",
-            format!(
-                "The system proxy is set ({}: {}). Browsers use it for private DNS names too, so those names fail unless the proxy application sends them to Latchet.",
-                detected.system_proxy.source,
-                detected.system_proxy.settings.join(", ")
-            ),
-            String::from(
-                "Add the Latchet name list and local proxy to your proxy application (see the local proxy page), or point the system proxy at the Latchet script. If its tunnel mode is on, also send the latchet process directly.",
-            ),
-        ));
+        if detected.system_proxy.source == "environment" {
+            checks.push(Check::warn(
+                "proxy-app",
+                format!(
+                    "Proxy environment variables are set ({}: {}). Command-line programs use them for private DNS names too, so those names fail unless they go through Latchet or are listed in NO_PROXY.",
+                    detected.system_proxy.source,
+                    detected.system_proxy.settings.join(", ")
+                ),
+                String::from(
+                    "Run `eval \"$(latchet local-proxy --env)\"` to point this shell at Latchet, add the network suffix to NO_PROXY, or unset the proxy environment variables.",
+                ),
+            ));
+        } else {
+            checks.push(Check::warn(
+                "proxy-app",
+                format!(
+                    "The system proxy is set ({}: {}). Browsers use it for private DNS names too, so those names fail unless the proxy application sends them to Latchet.",
+                    detected.system_proxy.source,
+                    detected.system_proxy.settings.join(", ")
+                ),
+                String::from(
+                    "Add the Latchet name list and local proxy to your proxy application (see the local proxy page), or point the system proxy at the Latchet script. If its tunnel mode is on, also send the latchet process directly.",
+                ),
+            ));
+        }
     } else {
         checks.push(Check::ok(
             "proxy-app",
@@ -408,6 +422,32 @@ mod tests {
                 None
             )
             .system_proxy_is_latchet
+        );
+    }
+
+    #[test]
+    fn environment_proxy_check_describes_command_line_programs() {
+        let env_proxy = SystemProxy {
+            set: true,
+            source: String::from("environment"),
+            settings: vec![String::from("https_proxy=http://10.0.0.1:3128")],
+        };
+        let found = detected(env_proxy, None);
+        let list = checks(&view(), &found, Some(true));
+        let proxy_app = list
+            .iter()
+            .find(|check| check.name == "proxy-app")
+            .expect("proxy-app check");
+        assert_eq!(proxy_app.verdict, Verdict::Warn);
+        assert!(
+            proxy_app.message.contains("environment"),
+            "expected environment wording: {}",
+            proxy_app.message
+        );
+        assert!(
+            !proxy_app.message.contains("system proxy sends browser"),
+            "unexpected browser-only wording: {}",
+            proxy_app.message
         );
     }
 

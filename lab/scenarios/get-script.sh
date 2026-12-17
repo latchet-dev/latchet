@@ -27,6 +27,7 @@ cleanup() {
         # shellcheck disable=SC2016
         lab_compose exec -T node_wan sh -c '
             if [ -r "$1/http.pid" ]; then kill "$(cat "$1/http.pid")"; fi
+            rm -rf "$1/container-state"
         ' sh "$fixture" >/dev/null 2>&1 || true
     fi
     if [ -n "$work" ]; then rm -r -- "$work"; fi
@@ -515,9 +516,16 @@ key_file="$work/container.join"
 (umask 077; key > "$key_file")
 chmod 0400 "$key_file"
 # Root owns this short-lived mount; hand it to the CLI image's fixed UID.
-lab_compose exec -T node_wan chown 10001:10001 "$fixture/container.join"
+mkdir -p "$work/container-state"
+chmod 0700 "$work/container-state"
+lab_compose exec -T node_wan chown 10001:10001 "$fixture/container.join" "$fixture/container-state"
+# Bind-mount /var/lib/latchet into the throwaway work directory so the image's
+# VOLUME directive never creates an anonymous volume while state still survives
+# docker restart below.
 docker run -d --name "$container" --network "$wan_network" \
-    --mount "type=bind,src=$work,dst=/bootstrap" --entrypoint /bin/sh "$image" -c '
+    --mount "type=bind,src=$work,dst=/bootstrap" \
+    --mount "type=bind,src=$work/container-state,dst=/var/lib/latchet" \
+    --entrypoint /bin/sh "$image" -c '
         if [ ! -f /var/lib/latchet/state.json ]; then
             LATCHET_JOIN=$(cat /bootstrap/container.join)
             export LATCHET_JOIN

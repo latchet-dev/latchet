@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod netmap;
+pub mod peer_relay;
 pub mod session;
 
 #[cfg(test)]
@@ -30,8 +31,9 @@ use latchet_core::tls::{
 };
 use latchet_proto::control::{
     AccessRequestUpdate, ListAccessRequestsResult, MintChildKeyParams, MintChildKeyResult,
-    RegisterParams, RegisterResult, ReportEventsParams, RequestAccessParams, RequestAccessResult,
-    SetEndpointsParams, SetServicesParams,
+    PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult, ReportEventsParams,
+    ReportPathsParams, RequestAccessParams, RequestAccessResult, SetEndpointsParams,
+    SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
@@ -88,6 +90,10 @@ pub mod limits {
     pub const NETMAP_RESYNC_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `list_access_requests` calls on one connection.
     pub const LIST_ACCESS_REQUESTS_INTERVAL: Duration = Duration::from_secs(1);
+    /// Minimum spacing between two `set_peer_relay` requests on one connection.
+    pub const SET_PEER_RELAY_INTERVAL: Duration = Duration::from_secs(1);
+    /// Minimum spacing between two `report_paths` requests on one connection.
+    pub const REPORT_PATHS_INTERVAL: Duration = Duration::from_secs(5);
 }
 
 /// How one pushed map reaches the connection.
@@ -190,6 +196,44 @@ pub trait Handler: Send + Sync + 'static {
     /// Marks the node as paused while keeping registration and membership.
     fn pause(&self, _key: NodeKey) -> impl Future<Output = Result<(), ErrorObject>> + Send {
         async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Advertises peer-relay capability and local hosting consent (`set_peer_relay`).
+    fn set_peer_relay(
+        &self,
+        _key: NodeKey,
+        _params: SetPeerRelayParams,
+        _peer: SocketAddr,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Reports verified direct peer paths and platform UDP relay reachability (`report_paths`).
+    fn report_paths(
+        &self,
+        _key: NodeKey,
+        _params: ReportPathsParams,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Requests NAT hole punching on a peer relay and/or wakes a visible peer (`peer_relay_wake`).
+    fn peer_relay_wake(
+        &self,
+        _key: NodeKey,
+        _params: PeerRelayWakeParams,
+    ) -> impl Future<Output = Result<(), ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Subscribes this registered connection to per-node `peer_relays` and
+    /// `peer_relay_punch` push events.
+    fn subscribe_peer_relay(
+        &self,
+        _network: &NetworkId,
+        _key: NodeKey,
+    ) -> Option<tokio::sync::mpsc::Receiver<PushEvent>> {
+        None
     }
 
     /// Marks the node as logged out. Ephemeral nodes are removed immediately.

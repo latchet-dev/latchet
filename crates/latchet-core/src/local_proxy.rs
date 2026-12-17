@@ -177,7 +177,9 @@ impl Services {
                 ErrorCode::IoError,
                 format!("The local proxy cannot listen on {addr}: {error}."),
             )
-            .with_hint("Pick another port with --local-proxy=ADDRESS:PORT, or stop the program that uses it.")
+            .with_hint(
+                "Pick another loopback port with `latchet set local-proxy 127.0.0.1:PORT` (or `latchet up --local-proxy=127.0.0.1:PORT`), or stop the program that uses it.",
+            )
         })?;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let access = Arc::new(ProxyAccess::Local(LocalAccess { host, bound: addr }));

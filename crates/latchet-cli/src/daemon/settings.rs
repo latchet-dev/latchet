@@ -17,7 +17,7 @@ use crate::config::DeclarativeConfig;
 use crate::daemon::UpOptions;
 
 /// The settings by the name `latchet set` takes.
-pub const NAMES: &[&str] = &["router", "tun", "gateway", "local-proxy"];
+pub const NAMES: &[&str] = &["router", "tun", "gateway", "local-proxy", "relay"];
 
 /// One requested change, as the command line sends it.
 #[derive(Debug, Clone, Deserialize)]
@@ -29,8 +29,12 @@ pub struct SetParams {
     pub value: String,
 }
 
+fn default_relay() -> bool {
+    true
+}
+
 /// The settings as `latchet set` and `latchet status` report them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsView {
     /// The node offers to forward routed requests.
     pub router: bool,
@@ -41,6 +45,9 @@ pub struct SettingsView {
     /// Address of the local proxy, when it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_proxy: Option<String>,
+    /// The daemon offers to host peer relays for other nodes in the network.
+    #[serde(default = "default_relay")]
+    pub relay: bool,
     /// Settings that the start command or the config file declares.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub declared: Vec<String>,
@@ -48,6 +55,20 @@ pub struct SettingsView {
     /// settings it had before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorObject>,
+}
+
+impl Default for SettingsView {
+    fn default() -> Self {
+        Self {
+            router: false,
+            tun: false,
+            gateway: false,
+            local_proxy: None,
+            relay: true,
+            declared: Vec::new(),
+            error: None,
+        }
+    }
 }
 
 /// A parsed change.
@@ -61,6 +82,8 @@ pub enum Change {
     Gateway(bool),
     /// Serve the local proxy on this address, or stop it.
     LocalProxy(Option<SocketAddr>),
+    /// Switch peer-relay hosting on or off.
+    Relay(bool),
 }
 
 impl Change {
@@ -71,6 +94,7 @@ impl Change {
             Change::Tun(_) => "tun",
             Change::Gateway(_) => "gateway",
             Change::LocalProxy(_) => "local-proxy",
+            Change::Relay(_) => "relay",
         }
     }
 
@@ -101,6 +125,7 @@ impl Change {
                         .with_hint("Run latchet set local-proxy on, off, or 127.0.0.1:PORT.")
                     }),
             },
+            "relay" => Ok(Change::Relay(switch()?)),
             other => Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
                 format!("{other} is not a setting."),
@@ -116,6 +141,7 @@ impl Change {
             Change::Tun(on) => preferences.tun = on,
             Change::Gateway(on) => preferences.gateway = on,
             Change::LocalProxy(addr) => preferences.local_proxy = addr,
+            Change::Relay(on) => preferences.relay = Some(on),
         }
         preferences
     }
@@ -135,6 +161,9 @@ pub fn declared(options: &UpOptions, desired: &DeclarativeConfig) -> Vec<String>
     }
     if options.local_proxy.is_some() || desired.local_proxy.is_some() {
         names.push(String::from("local-proxy"));
+    }
+    if options.relay.is_some() || desired.relay.is_some() {
+        names.push(String::from("relay"));
     }
     names
 }
@@ -196,8 +225,11 @@ mod tests {
     #[test]
     fn unknown_names_and_values_are_refused() {
         let error = Change::parse(&params("exit-node", "on")).expect_err("unknown");
-        assert!(error.hint.contains("router, tun, gateway, local-proxy"));
+        assert!(error
+            .hint
+            .contains("router, tun, gateway, local-proxy, relay"));
         assert!(Change::parse(&params("tun", "yes")).is_err());
+        assert!(Change::parse(&params("relay", "maybe")).is_err());
     }
 
     #[test]

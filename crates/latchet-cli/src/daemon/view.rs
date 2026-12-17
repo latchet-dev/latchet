@@ -222,6 +222,73 @@ pub struct StatusView {
     /// The settings `latchet set` changes, once the node runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<crate::daemon::settings::SettingsView>,
+    /// Peer-relay hosting state and aggregate counters (zero client metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_relay: Option<PeerRelayView>,
+}
+
+/// Daemon peer-relay hosting status and aggregate counters (`docs/spec/peer-relay.md` §9.2).
+///
+/// Privacy invariant: reports aggregate counts and rates only; never carries
+/// client `NodeId`s, IP addresses, or tickets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PeerRelayView {
+    /// One of `forwarding`, `standby`, `disabled_local`, `excluded_admin`, `ineligible`.
+    pub state: String,
+    /// True when local daemon configuration allows hosting peer relays.
+    pub local_enabled: bool,
+    /// True when the control plane currently authorizes this node to host (`host_allowed`).
+    pub admin_allowed: bool,
+    /// Active authenticated hosted sessions.
+    pub active_sessions: usize,
+    /// Configured maximum concurrent sessions (`64` by default).
+    pub max_sessions: usize,
+    /// Recent aggregate forwarding rate in bytes per second.
+    pub rate_bps: u64,
+    /// Configured aggregate byte-rate cap in bytes per second (`10 MiB/s` default).
+    pub cap_bps: u64,
+    /// Total inbound forwarded payload bytes received from clients.
+    pub forwarded_bytes_in: u64,
+    /// Total outbound forwarded payload bytes relayed to clients.
+    pub forwarded_bytes_out: u64,
+    /// Total forwarded payload packets relayed.
+    pub forwarded_packets: u64,
+    /// Total packets dropped due to rate limits.
+    pub dropped_rate_limit: u64,
+}
+
+/// Builds the peer-relay status view for a running daemon node.
+pub fn peer_relay_view(node: &Node, local_enabled: bool) -> Option<PeerRelayView> {
+    let stats = node.peer_relay_host_stats()?;
+    let admin_allowed = node.peer_relay_host_allowed();
+    let event_received = node.peer_relay_event_received();
+    let server_supported = node.peer_relay_server_supported();
+    let status = node.status();
+    let paused = matches!(status.state, ConnectionState::Paused);
+    let state = if !local_enabled {
+        "disabled_local"
+    } else if !server_supported || paused || !event_received {
+        "ineligible"
+    } else if !admin_allowed {
+        "excluded_admin"
+    } else if stats.active_sessions > 0 {
+        "forwarding"
+    } else {
+        "standby"
+    };
+    Some(PeerRelayView {
+        state: state.to_owned(),
+        local_enabled,
+        admin_allowed,
+        active_sessions: stats.active_sessions,
+        max_sessions: stats.max_sessions,
+        rate_bps: stats.rate_bps,
+        cap_bps: stats.cap_bps,
+        forwarded_bytes_in: stats.forwarded_bytes_in,
+        forwarded_bytes_out: stats.forwarded_bytes_out,
+        forwarded_packets: stats.forwarded_packets,
+        dropped_rate_limit: stats.dropped_rate_limit,
+    })
 }
 
 /// How applications on this host reach the network.
@@ -705,6 +772,21 @@ pub struct DoctorSnapshot {
     /// The custom names this node sees.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// Outbound proxy URL configured on the daemon (credentials stripped), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_proxy: Option<String>,
+    /// True when the daemon's outbound proxy URL carries credentials.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outbound_proxy_has_auth: bool,
+    /// Raw NO_PROXY setting configured on the daemon, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_no_proxy: Option<String>,
+    /// Control plane endpoint known to the daemon (`host:port`), even before state is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_endpoint: Option<String>,
+    /// Control plane server public key hex known to the daemon, even before state is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_key: Option<String>,
 }
 
 /// Builds the status view of a running node.
@@ -747,6 +829,7 @@ pub fn status_view(
         access: AccessView::default(),
         saved: publications.saved().clone(),
         settings: None,
+        peer_relay: None,
     }
 }
 
@@ -885,6 +968,7 @@ pub fn doctor_snapshot(
             fix_hint: probed.fix_hint,
         }
     });
+    let (outbound_proxy, outbound_proxy_has_auth, outbound_no_proxy) = daemon_outbound_proxy();
     DoctorSnapshot {
         status: status_view(node, state_dir, socket, publications, tun, started_unix),
         self_node,
@@ -910,7 +994,29 @@ pub fn doctor_snapshot(
         router,
         routes_in,
         icmp_support,
+        outbound_proxy,
+        outbound_proxy_has_auth,
+        outbound_no_proxy,
+        control_endpoint: None,
+        server_key: None,
     }
+}
+
+/// Reads the daemon process's outbound proxy setting (without credentials) for doctor snapshots.
+pub fn daemon_outbound_proxy() -> (Option<String>, bool, Option<String>) {
+    let Ok(Some(settings)) = latchet_core::proxy::ProxySettings::from_environment(None, None)
+    else {
+        return (None, false, None);
+    };
+    let no_proxy = std::env::var(latchet_core::proxy::NO_PROXY_ENV)
+        .ok()
+        .or_else(|| std::env::var(latchet_core::proxy::NO_PROXY_ENV.to_ascii_lowercase()).ok())
+        .filter(|value| !value.trim().is_empty());
+    (
+        Some(settings.proxy().to_string()),
+        settings.proxy().has_auth(),
+        no_proxy,
+    )
 }
 
 /// What TUN mode would find on this host; a host that cannot be inspected

@@ -56,20 +56,113 @@ pub fn fallback_permission_hint() -> String {
     String::from("Start the daemon with sudo.")
 }
 
+/// True when running inside a Linux container image (Docker or Podman).
+#[cfg(not(target_os = "macos"))]
+pub fn in_container() -> bool {
+    std::path::Path::new("/.dockerenv").exists()
+        || std::path::Path::new("/run/.containerenv").exists()
+}
+
+/// macOS has no Linux container marker files.
+#[cfg(target_os = "macos")]
+pub fn in_container() -> bool {
+    false
+}
+
+/// Bit 12 (`CAP_NET_ADMIN`) in `/proc/self/status` capability bitmasks.
+#[cfg(not(target_os = "macos"))]
+const CAP_NET_ADMIN_MASK: u64 = 1 << 12;
+
+/// Parses effective root status and whether `CAP_NET_ADMIN` is present in the
+/// bounding set from `/proc/self/status`.
+#[cfg(not(target_os = "macos"))]
+fn proc_cap_info(status: &str) -> (bool, bool) {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::split_whitespace)
+    };
+    let euid_is_root = field("Uid:")
+        .and_then(|mut ids| ids.nth(1))
+        .is_some_and(|id| id == "0");
+    let cap_net_admin_in_bnd = field("CapBnd:")
+        .and_then(|mut caps| caps.next())
+        .and_then(|hex| {
+            // Take the low 64 bits so future kernels with wider capability
+            // masks never fail to parse CAP_NET_ADMIN (bit 12).
+            let low = hex
+                .len()
+                .checked_sub(16)
+                .and_then(|start| hex.get(start..))
+                .unwrap_or(hex);
+            u64::from_str_radix(low, 16).ok()
+        })
+        .is_some_and(|mask| (mask & CAP_NET_ADMIN_MASK) != 0);
+    (euid_is_root, cap_net_admin_in_bnd)
+}
+
+/// Hint when opening the state directory fails with permission denied inside
+/// a container: either uid 0 with dropped capabilities against the non-root
+/// `/var/lib/latchet` directory, or the default non-root `latchet` user
+/// (uid 10001) against an unwritable mount or custom `--state-dir`.
+#[cfg(not(target_os = "macos"))]
+pub fn state_dir_permission_hint(state_dir: &std::path::Path, error: &io::Error) -> Option<String> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    state_dir_permission_hint_for(state_dir, error.kind(), in_container(), &status)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn state_dir_permission_hint_for(
+    state_dir: &std::path::Path,
+    kind: io::ErrorKind,
+    container: bool,
+    proc_status: &str,
+) -> Option<String> {
+    if !container || kind != io::ErrorKind::PermissionDenied {
+        return None;
+    }
+    let (euid_is_root, _) = proc_cap_info(proc_status);
+    if euid_is_root {
+        if state_dir == std::path::Path::new("/var/lib/latchet") {
+            return Some(String::from(
+                "With --user 0 --cap-drop ALL --cap-add NET_ADMIN, /var/lib/latchet is owned by the non-root latchet user. Set -e LATCHET_STATE_DIR=/var/lib/latchet-tun and mount the volume at /var/lib/latchet-tun instead.",
+            ));
+        }
+        return None;
+    }
+    Some(String::from(
+        "This container runs as user latchet (uid 10001). Mount a named volume at /var/lib/latchet (the default LATCHET_STATE_DIR), or chown the state directory to 10001:10001.",
+    ))
+}
+
+/// Hint when opening the state directory failed with permission denied.
+#[cfg(target_os = "macos")]
+pub fn state_dir_permission_hint(
+    _state_dir: &std::path::Path,
+    _error: &io::Error,
+) -> Option<String> {
+    None
+}
+
 /// How to get TUN mode back after the daemon fell back for lack of permission.
 ///
 /// The service the install script sets up has no capabilities until it is
 /// installed with `--tun`, so for that service the way back is to run the
-/// script again; anywhere else the daemon needs the capability itself.
+/// script again; inside a container, TUN needs uid 0 with `CAP_NET_ADMIN` and
+/// `/dev/net/tun`; anywhere else the daemon needs the capability itself.
 #[cfg(not(target_os = "macos"))]
 pub fn fallback_permission_hint() -> String {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     let drop_in = std::fs::read_to_string(INSTALLER_DROP_IN).unwrap_or_default();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     permission_hint_for(
         std::env::var_os("INVOCATION_ID").is_some(),
         &cgroup,
         &drop_in,
         latchet_proto::naming::download_base(),
+        in_container(),
+        &status,
     )
 }
 
@@ -83,18 +176,22 @@ const INSTALLER_DROP_IN: &str = "/etc/systemd/system/latchet.service.d/installer
 const INSTALLER_MARK: &str = "# Written by the Latchet install script";
 
 /// The hint for a daemon that has (`under_systemd`) or lacks an invocation id
-/// from systemd, whose `/proc/self/cgroup` reads `cgroup`, and whose unit has
-/// the drop-in `drop_in`.
+/// from systemd, whose `/proc/self/cgroup` reads `cgroup`, whose unit has
+/// the drop-in `drop_in`, and that may be running inside a container.
 #[cfg(not(target_os = "macos"))]
 fn permission_hint_for(
     under_systemd: bool,
     cgroup: &str,
     drop_in: &str,
     download_base: &str,
+    container: bool,
+    proc_status: &str,
 ) -> String {
     // Running the script again replaces the unit and the binary, so only a
     // unit it wrote is sent there; a hand-written or packaged one is not.
-    // The script cannot give a user unit the capability.
+    // The script cannot give a user unit the capability. This takes precedence
+    // over container detection so systemd-in-container installs keep getting
+    // the installer hint.
     let installed_service = under_systemd
         && drop_in.lines().any(|line| line.starts_with(INSTALLER_MARK))
         && cgroup.lines().any(|line| {
@@ -104,12 +201,22 @@ fn permission_hint_for(
                 && !path.contains("/user@")
         });
     if installed_service {
-        format!(
+        return format!(
             "Run the install script again with --tun: curl -fsSL {download_base} | sh -s -- --tun"
-        )
-    } else {
-        String::from("Start the daemon as root or with the CAP_NET_ADMIN capability.")
+        );
     }
+    if container {
+        let (euid_is_root, has_net_admin_bnd) = proc_cap_info(proc_status);
+        if !euid_is_root && has_net_admin_bnd {
+            return String::from(
+                "This container runs as a non-root user, so CAP_NET_ADMIN (--cap-add NET_ADMIN) does not take effect. Run with --user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun -e LATCHET_STATE_DIR=/var/lib/latchet-tun.",
+            );
+        }
+        return String::from(
+            "Grant CAP_NET_ADMIN and pass /dev/net/tun: run the container with --user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun -e LATCHET_STATE_DIR=/var/lib/latchet-tun.",
+        );
+    }
+    String::from("Start the daemon as root or with the CAP_NET_ADMIN capability.")
 }
 
 /// How to get TUN mode back after the device failed without a hint of its own.
@@ -126,13 +233,20 @@ pub const SYSTEM_STACK: bool = true;
 /// The error for a device that could not be created for another reason than
 /// permission.
 pub fn open_failure(error: &io::Error) -> ErrorObject {
+    open_failure_for(error, in_container())
+}
+
+fn open_failure_for(error: &io::Error, container: bool) -> ErrorObject {
+    let hint = if container {
+        "Pass the host TUN device into the container (--device /dev/net/tun, or devices: [\"/dev/net/tun\"] in Compose), and check that /dev/net/tun exists on the host."
+    } else {
+        "Check that the system provides /dev/net/tun and that TUN support is enabled in the kernel."
+    };
     ErrorObject::new(
         ErrorCode::IoError,
         format!("The TUN device could not be created: {error}."),
     )
-    .with_hint(
-        "Check that the system provides /dev/net/tun and that TUN support is enabled in the kernel.",
-    )
+    .with_hint(hint)
 }
 
 /// Whether the device `name` still exists, when this system can tell.
@@ -271,7 +385,7 @@ mod tests {
             "# Written by the Latchet install script; it replaces this file.\n[Service]\n";
         let script = "Run the install script again with --tun: curl -fsSL https://get.example | sh -s -- --tun";
         assert_eq!(
-            super::permission_hint_for(true, service, installed, "https://get.example"),
+            super::permission_hint_for(true, service, installed, "https://get.example", false, ""),
             script
         );
         // A custom slice whose name merely starts with "user" is still the
@@ -281,7 +395,9 @@ mod tests {
                 true,
                 "0::/users.slice/latchet.service\n",
                 installed,
-                "https://get.example"
+                "https://get.example",
+                false,
+                "",
             ),
             script
         );
@@ -307,10 +423,118 @@ mod tests {
             (true, service, "[Service]\nExecStart=/usr/bin/latchet up\n"),
         ] {
             assert_eq!(
-                super::permission_hint_for(systemd, cgroup, drop_in, "https://get.example"),
+                super::permission_hint_for(
+                    systemd,
+                    cgroup,
+                    drop_in,
+                    "https://get.example",
+                    false,
+                    "",
+                ),
                 "Start the daemon as root or with the CAP_NET_ADMIN capability."
             );
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_container_without_tun_privilege_gets_docker_flags_in_its_hint() {
+        let non_root_with_bnd = "Uid:\t10001\t10001\t10001\t10001\nCapBnd:\t0000000000001000\n";
+        let hint = super::permission_hint_for(
+            false,
+            "",
+            "",
+            "https://get.example",
+            true,
+            non_root_with_bnd,
+        );
+        assert!(hint.contains("non-root"), "{hint}");
+        assert!(hint.contains("CAP_NET_ADMIN"), "{hint}");
+        assert!(hint.contains("--user 0"), "{hint}");
+        assert!(hint.contains("--cap-add NET_ADMIN"), "{hint}");
+        assert!(
+            hint.contains("LATCHET_STATE_DIR=/var/lib/latchet-tun"),
+            "{hint}"
+        );
+        assert!(!hint.contains("without --tun"), "{hint}");
+        for platform in ["Linux", "macOS", "Windows"] {
+            assert!(!hint.contains(platform), "{hint}");
+        }
+
+        // Wider-than-64-bit CapBnd still detects bit 12.
+        let wide_bnd = "Uid:\t10001\t10001\t10001\t10001\nCapBnd:\t000000010000000000001000\n";
+        let hint = super::permission_hint_for(false, "", "", "https://get.example", true, wide_bnd);
+        assert!(hint.contains("non-root"), "{hint}");
+
+        let root_no_cap = "Uid:\t0\t0\t0\t0\nCapBnd:\t0000000000000000\n";
+        let hint =
+            super::permission_hint_for(false, "", "", "https://get.example", true, root_no_cap);
+        assert!(!hint.contains("non-root"), "{hint}");
+        assert!(hint.contains("CAP_NET_ADMIN"), "{hint}");
+        assert!(hint.contains("--cap-add NET_ADMIN"), "{hint}");
+        assert!(hint.contains("--device /dev/net/tun"), "{hint}");
+        assert!(!hint.contains("without --tun"), "{hint}");
+        for platform in ["Linux", "macOS", "Windows"] {
+            assert!(!hint.contains(platform), "{hint}");
+        }
+
+        // An installer-managed systemd unit inside a container keeps the installer hint.
+        let installed =
+            "# Written by the Latchet install script; it replaces this file.\n[Service]\n";
+        let hint = super::permission_hint_for(
+            true,
+            "0::/system.slice/latchet.service\n",
+            installed,
+            "https://get.example",
+            true,
+            root_no_cap,
+        );
+        assert_eq!(
+            hint,
+            "Run the install script again with --tun: curl -fsSL https://get.example | sh -s -- --tun"
+        );
+        assert!(!hint.contains("CAP_NET_ADMIN"), "{hint}");
+
+        let open_err =
+            super::open_failure_for(&std::io::Error::from(std::io::ErrorKind::NotFound), true);
+        assert!(
+            open_err.hint.contains("--device /dev/net/tun"),
+            "{}",
+            open_err.hint
+        );
+
+        let state_hint = super::state_dir_permission_hint_for(
+            std::path::Path::new("/var/lib/latchet"),
+            std::io::ErrorKind::PermissionDenied,
+            true,
+            "Uid:\t0\t0\t0\t0\nCapBnd:\t0000000000001000\n",
+        )
+        .expect("container root on /var/lib/latchet gets a hint");
+        assert!(state_hint.contains("/var/lib/latchet-tun"), "{state_hint}");
+        assert!(super::state_dir_permission_hint_for(
+            std::path::Path::new("/var/lib/latchet"),
+            std::io::ErrorKind::PermissionDenied,
+            false,
+            "Uid:\t0\t0\t0\t0\n",
+        )
+        .is_none());
+        assert!(super::state_dir_permission_hint_for(
+            std::path::Path::new("/var/lib/latchet-tun"),
+            std::io::ErrorKind::PermissionDenied,
+            true,
+            "Uid:\t0\t0\t0\t0\n",
+        )
+        .is_none());
+
+        let nonroot_hint = super::state_dir_permission_hint_for(
+            std::path::Path::new("/state"),
+            std::io::ErrorKind::PermissionDenied,
+            true,
+            "Uid:\t10001\t10001\t10001\t10001\n",
+        )
+        .expect("non-root container on unwritable state dir gets a hint");
+        assert!(nonroot_hint.contains("10001"), "{nonroot_hint}");
+        assert!(nonroot_hint.contains("/var/lib/latchet"), "{nonroot_hint}");
     }
 
     use std::net::Ipv4Addr;

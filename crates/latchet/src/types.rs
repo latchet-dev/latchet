@@ -309,6 +309,10 @@ pub enum PathKind {
     Relay(String),
     /// Through the named relay, over TCP.
     RelayTcp(String),
+    /// Directly through the named peer relay (`pr-<16 hex>`), over UDP.
+    PeerRelay(String),
+    /// Through the named peer relay chained over a platform relay.
+    PeerRelayChained(String),
 }
 
 impl fmt::Display for PathKind {
@@ -317,6 +321,8 @@ impl fmt::Display for PathKind {
             PathKind::Direct => f.write_str("direct"),
             PathKind::Relay(id) => write!(f, "relay:{id}"),
             PathKind::RelayTcp(id) => write!(f, "relay-tcp:{id}"),
+            PathKind::PeerRelay(id) => write!(f, "peer-relay:{id}"),
+            PathKind::PeerRelayChained(id) => write!(f, "peer-relay-chained:{id}"),
         }
     }
 }
@@ -327,6 +333,8 @@ impl PathKind {
             proto_netmap::PathKind::Direct => Self::Direct,
             proto_netmap::PathKind::Relay(id) => Self::Relay(id.to_string()),
             proto_netmap::PathKind::RelayTcp(id) => Self::RelayTcp(id.to_string()),
+            proto_netmap::PathKind::PeerRelay(id) => Self::PeerRelay(id.to_string()),
+            proto_netmap::PathKind::PeerRelayChained(id) => Self::PeerRelayChained(id.to_string()),
         }
     }
 }

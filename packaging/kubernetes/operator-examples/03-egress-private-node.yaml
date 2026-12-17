@@ -1,0 +1,25 @@
+# Example 3: Let selected pods in the cluster reach a private Latchet node via Service DNS.
+# Apply with:
+#   kubectl apply -f packaging/kubernetes/operator-examples/03-egress-private-node.yaml
+#
+# Omit `spec.selector` so the operator manages the Service's Endpoints pointing
+# to its isolated egress proxy pod. The operator creates a NetworkPolicy that
+# allows only pods in namespace `default` matching `app=backend` to connect.
+# Pods matching `app=backend` dial `private-db.default.svc.cluster.local:5432`
+# once your Latchet policy allows `node:private-db-default` to reach `db:5432`.
+apiVersion: v1
+kind: Service
+metadata:
+  name: private-db
+  namespace: default
+  annotations:
+    latchet.dev/target: "db:5432"
+    latchet.dev/allow-from: "app=backend"
+    # Optional: override the default <service>-<namespace> node name.
+    # latchet.dev/node-name: "k8s-db-client"
+spec:
+  type: ClusterIP
+  ports:
+    - name: postgres
+      port: 5432
+      protocol: TCP

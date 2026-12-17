@@ -786,16 +786,7 @@ fn advance_authenticated_endpoint(
     None
 }
 
-/// Normalizes IPv4-mapped IPv6 addresses to IPv4 so link lookups match transport keys.
-pub fn canonical_sockaddr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(ip) => SocketAddr::new(std::net::IpAddr::V4(ip), v6.port()),
-            None => addr,
-        },
-        SocketAddr::V4(_) => addr,
-    }
-}
+pub use latchet_relay_core::canonical_sockaddr;
 
 fn canonical_addr_key(addr: SocketAddr) -> ([u8; 16], u16) {
     match addr.ip() {

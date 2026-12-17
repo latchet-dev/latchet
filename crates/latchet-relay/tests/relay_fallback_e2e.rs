@@ -129,6 +129,7 @@ impl Client {
             fallback,
             proxy: None,
             keepalive_secs: Arc::new(AtomicU64::new(0)),
+            path_layer: None,
         };
 
         let client = tokio::spawn(latchet_core::path::relay_client::run(config));

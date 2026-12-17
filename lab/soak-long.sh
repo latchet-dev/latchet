@@ -194,7 +194,7 @@ done
 
 SERVER=/latchet-target/x86_64-unknown-linux-gnu/release/latchet-server
 init_json="$(docker exec latchet-lab-soak-server "$SERVER" --json --data "$DATA" init --listen 0.0.0.0:7300 --relay 0.0.0.0:7301 --no-relay --advertise latchet-lab-soak-server 2>&1)"
-TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_token"])' 2>/dev/null)"
+TOKEN="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["join_key"])' 2>/dev/null)"
 SERVER_KEY="$(printf '%s' "$init_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["server_key"])' 2>/dev/null)"
 if [ -z "$TOKEN" ] || [ -z "$SERVER_KEY" ]; then
     echo "server init failed" >&2

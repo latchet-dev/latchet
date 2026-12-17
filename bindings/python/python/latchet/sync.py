@@ -232,7 +232,11 @@ class Conn:
         self._loop.call(self._conn.close)
 
     def wait_closed(self) -> None:
-        """Waits until the write side has finished closing."""
+        """Waits until the peer has acknowledged everything written on the write side.
+
+        This does not wait for the peer's reply; keep reading until ``b""``
+        before closing the node.
+        """
         self._loop.call(self._conn.wait_closed)
 
     def __enter__(self) -> "Conn":

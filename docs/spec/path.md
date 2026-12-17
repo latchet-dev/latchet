@@ -13,7 +13,7 @@ relay-encapsulated datagrams ([Relay](relay.md)).
 | `0x02` | path `PONG` | section 3 |
 | `0x03` | path `CALLME` | section 3 |
 | `0x04`..`0x0F` | reserved path control | drop silently |
-| `0x20`..`0x2F` | relay message | section 6; accept only from a relay address in the current netmap, otherwise drop |
+| `0x20`..`0x2F` | relay message | section 6; relay-to-node types (`0x21`, `0x24`, `0x25`, `0x27`, `0x28`, `0x2A`, `0x2E`) are accepted only from a platform or peer relay address known to the node; node-to-relay types (`0x20`, `0x23`, `0x26`, `0x29`) are dispatched to the peer-relay host handler when active on a daemon node ([Peer relay](peer-relay.md) section 3.1), otherwise dropped silently |
 | anything else | unknown | drop silently |
 
 A QUIC packet that arrives directly is handed to the QUIC engine only when its
@@ -110,25 +110,44 @@ failure drops the datagram silently with no response:
    valid candidates).
 2. **Sender identity (`from`):** NodeId present in the applied netmap's `peers[]`
    and not equal to `self.key`.
-3. **Recipient (`to` and `target_addr`):** `to == self.key`. For `PING`,
-   `target_addr` MUST match one of this node's published addresses (`host` or
-   verified `reflexive`) or an `observed_addr` reported by that same peer in a
-   verified direct `PONG`.
+3. **Recipient (`to` and `target_addr`):** `to == self.key`. For a direct
+   `PING`, `target_addr` MUST match one of this node's published addresses
+   (`host` or verified `reflexive`) or an `observed_addr` reported by that same
+   peer in a verified direct `PONG`. For a `PING` arriving inside an
+   authenticated relay `RECV` (platform or peer relay), `from` MUST equal
+   `RECV.src` and the direct-candidate `target_addr` match is skipped (framing
+   and non-unspecified validation still apply; [Peer relay](peer-relay.md)
+   section 7.2).
 4. **Timestamp (`ts`) / transaction (`tx_id`):** for `PING` and `CALLME`,
-   `|ts - now| <= 60` seconds; for `PONG`, `tx_id` MUST match an outstanding
-   unconsumed `PING` sent to `(from, source_addr)` within the last 60 seconds.
+   `|ts - now| <= 60` seconds; for a direct `PONG`, `tx_id` MUST match an
+   outstanding unconsumed direct `PING` sent to `(from, source_addr)` within
+   the last 60 seconds; for a relayed `PONG` inside an authenticated relay
+   `RECV`, `from` MUST equal `RECV.src` and `tx_id` MUST match an outstanding
+   unconsumed relayed `PING` sent to `(relay_id, from)` within the last 60
+   seconds.
 5. **Signature:** Ed25519 signature verifies under `from`.
 
 ## 5. Message handling
 
-* **`PING`:** reply with a `PONG` echoing `tx_id` and setting `observed_addr` to
-  the source address on the same path type (direct UDP for direct `PING`;
-  relayed via the sender's home relay for relayed `PING`).
-* **`PONG`:** consume `tx_id`, verify source address equals the probed candidate,
-  and mark `(peer, candidate)` verified for QUIC delivery.
+* **`PING`:** reply with a `PONG` echoing `tx_id`:
+  * for a direct `PING`, reply directly over UDP with `observed_addr` set to
+    the source address of the `PING`;
+  * for a `PING` arriving inside a platform-relay `RECV`, reply via the
+    sender's home relay (or the same platform relay for path-measurement
+    probes) with `observed_addr` set to `0x04 || 0.0.0.0 || 0`;
+  * for a `PING` arriving inside a peer-relay `RECV` from peer relay `R`, reply
+    through that **same** peer relay `R` with `observed_addr` set to
+    `0x04 || 0.0.0.0 || 0` ([Peer relay](peer-relay.md) section 7.2).
+* **`PONG`:** consume `tx_id`. For a direct `PONG`, verify source address
+  equals the probed candidate and mark `(peer, candidate)` verified for QUIC
+  delivery. For a relayed `PONG` inside an authenticated relay `RECV`, update
+  only that relay path's measured RTT and loss; NEVER bind a direct candidate or
+  feed reflexive address discovery from a relayed `PONG`.
 * **`CALLME`:** MUST ONLY be accepted when delivered inside a verified relay
-  `RECV` message from a relay in the current netmap (direct `CALLME` datagrams
-  MUST be dropped). Upon acceptance, probe the supplied candidates with `PING`.
+  `RECV` message from a platform relay in the current netmap or an
+  authenticated peer relay in the current `peer_relays` list (direct `CALLME`
+  datagrams MUST be dropped). Upon acceptance, probe the supplied candidates
+  with `PING`.
 
 ## 6. Relay encapsulation
 
@@ -139,8 +158,10 @@ failure drops the datagram silently with no response:
   `SEND` messages for 60 seconds and accepts a `PEER_GONE` only if it echoes one
   of them (each entry matches once), so a forged or late `PEER_GONE` is ignored.
 * Relayed packets from a peer arrive in `RECV` (`0x27 || src[32] || payload`).
-* Relayed QUIC payloads are capped at `1350` bytes so the 49-byte `SEND` header
-  (or 41-byte `MULTIHOP_SEND` header) fits within the relay's `1400`-byte
-  datagram ceiling.
+* Relayed QUIC payloads are capped at `1350` bytes on platform relays so the
+  49-byte `SEND` header (or 41-byte `MULTIHOP_SEND` header) fits within the
+  relay's `1400`-byte datagram ceiling. On peer-relay paths (direct or chained
+  with a platform relay), relayed QUIC payloads are capped at `1280` bytes
+  ([Peer relay](peer-relay.md) section 3.2 and section 6).
 * Relay TCP/TLS fallback frames each relay message with a 2-byte big-endian
   length (`1..1400`) inside TLS ([Relay](relay.md)).

@@ -1,0 +1,44 @@
+# Example 2: Publish a cluster Service as a Latchet LoadBalancer with status writeback.
+# Apply with:
+#   kubectl apply -f packaging/kubernetes/operator-examples/02-loadbalancer-service.yaml
+#
+# Once the proxy joins, inspect the assigned private DNS name and Latchet IP:
+#   kubectl -n default get svc hello-lb -o jsonpath='{.status.loadBalancer.ingress}'
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello-lb
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: hello-lb
+  template:
+    metadata:
+      labels:
+        app: hello-lb
+    spec:
+      containers:
+        - name: web
+          image: nginx:1.30.7-alpine
+          ports:
+            - containerPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-lb
+  namespace: default
+  annotations:
+    latchet.dev/node-name: "hello-lb"
+spec:
+  type: LoadBalancer
+  loadBalancerClass: latchet.dev/lb
+  selector:
+    app: hello-lb
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP

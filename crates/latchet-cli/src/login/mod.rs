@@ -447,10 +447,19 @@ async fn authorize(
     kind: Option<&str>,
     network: Option<&str>,
 ) -> Result<Authorization, ErrorObject> {
-    let response = server
+    let response = match server
         .post_json(AUTHORIZE_PATH, &authorize_body(kind, network))
         .await
-        .map_err(|error| connect_error(server, &error))?;
+    {
+        Ok(response) => response,
+        Err(error @ (HttpError::Malformed | HttpError::Tls(_) | HttpError::Connect(_))) => {
+            if server.looks_like_control_plane().await {
+                return Err(no_device_login());
+            }
+            return Err(connect_error(server, &error));
+        }
+        Err(error) => return Err(connect_error(server, &error)),
+    };
     match response.status {
         200 => parse_authorization(&response.body),
         404 => Err(no_device_login()),
@@ -732,6 +741,7 @@ async fn register_for_installed_service(
     }
 
     let mut config = NodeConfig::new(location)
+        .with_daemon(true)
         .with_join(credential)
         .with_name(parsed_name)
         .with_router(args.router);
@@ -882,6 +892,13 @@ async fn refuse_if_already_a_node(state_dir: &Path, ephemeral: bool) -> Result<(
         Err(_) => {}
     }
     if !ephemeral {
+        if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
+            return Err(protocol::sdk_process_running_error(
+                state_dir,
+                &sdk,
+                protocol::SdkCliAction::Login,
+            ));
+        }
         match sys::state_dir::registration_state(state_dir) {
             Some(true) => {
                 return Err(ErrorObject::new(
@@ -1242,6 +1259,7 @@ mod tests {
             ephemeral: false,
             gateway: false,
             router: false,
+            relay: None,
             cross_org_dir: None,
             bypass_mark: None,
             exit_node: false,
@@ -1251,6 +1269,10 @@ mod tests {
             forward: Vec::new(),
             state_secret: None,
             state_secret_namespace: None,
+            hostname: None,
+            forward_bind: None,
+            status_configmap: None,
+            status_configmap_namespace: None,
         };
         let options = LoginOptions {
             no_browser: true,
@@ -1294,6 +1316,101 @@ mod tests {
         assert!(parse_network_hint("-abc").is_err());
         assert!(parse_network_hint("--env-file").is_err());
         assert!(parse_network_hint(&"a".repeat(65)).is_err());
+    }
+
+    #[tokio::test]
+    async fn authorize_against_selfhosted_control_tls_returns_unsupported() {
+        let identity = latchet_core::tls::Identity::generate().expect("identity");
+        let allowed: std::sync::Arc<dyn latchet_core::tls::PeerFilter> =
+            std::sync::Arc::new(latchet_core::tls::OnlyKey::new([4u8; 32]));
+        let server_cfg = latchet_core::tls::server_config_control(&identity, allowed)
+            .expect("control tls config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(stream).await;
+                });
+            }
+        });
+
+        let server = Server::parse(&format!("http://127.0.0.1:{}", addr.port())).expect("server");
+        let err = authorize(&server, Some("server"), None)
+            .await
+            .expect_err("self-hosted server must fail login");
+        assert_eq!(
+            err.code,
+            ErrorCode::Unsupported,
+            "expected unsupported for self-hosted server, got: {err:?}"
+        );
+        assert!(
+            err.hint.contains("LATCHET_JOIN"),
+            "expected join key hint, got: {err:?}"
+        );
+
+        let https_server =
+            Server::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("https server");
+        let https_err = authorize(&https_server, Some("server"), None)
+            .await
+            .expect_err("self-hosted https server must fail login");
+        assert_eq!(
+            https_err.code,
+            ErrorCode::Unsupported,
+            "expected unsupported for https self-hosted server, got: {https_err:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn authorize_against_plain_ed25519_tls_without_control_alpn_keeps_tls_invalid() {
+        let identity = latchet_core::tls::Identity::generate().expect("identity");
+        let mut server_cfg =
+            rustls::ServerConfig::builder_with_provider(latchet_core::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .expect("tls 1.3")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![identity.certificate().clone()],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(identity.to_pkcs8().to_vec().into()),
+                )
+                .expect("plain ed25519 tls config");
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = acceptor.accept(stream).await;
+                });
+            }
+        });
+
+        let https_server =
+            Server::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("https server");
+        let err = authorize(&https_server, Some("server"), None)
+            .await
+            .expect_err("untrusted plain TLS server must fail");
+        assert_eq!(
+            err.code,
+            ErrorCode::TlsInvalid,
+            "plain TLS server without control ALPN must not be misclassified as unsupported: {err:?}"
+        );
+        task.abort();
     }
 
     #[test]

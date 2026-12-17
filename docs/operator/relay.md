@@ -22,7 +22,9 @@ latchet-server --data /var/lib/latchet run
 For an existing embedded relay, set `--relay-advertise` to the public relay
 address in the server's service definition and restart the server.
 
-For a standalone relay, start it with the control server's public key:
+For a standalone relay, start it with the control server's public key (flags
+`--server-key` and `--advertise` can also be set via `LATCHET_SERVER_KEY` and
+`LATCHET_RELAY_ADVERTISE`):
 
 ```sh
 latchet-relay run --server-key '<server-public-key>' \
@@ -30,7 +32,10 @@ latchet-relay run --server-key '<server-public-key>' \
 ```
 
 In Docker, run `latchet-relay` with `network_mode: host` (not bridge port
-mapping) and mount a persistent volume for `relay.key`.
+mapping) and mount a persistent named volume at `/data` for `relay.key`. The
+official image runs as user `latchet` (uid `10001`) with `/data` pre-owned by
+`10001:10001`; if you bind-mount a host directory instead of a named volume,
+`chown 10001:10001` that directory first.
 
 Register the key and addresses from the `relay-key`, `relay-udp`, and
 `relay-tcp` startup lines on the control server:
@@ -72,6 +77,34 @@ not change.
 * An embedded relay follows the control server's key rotation automatically.
 * Pass `--pool <pool>` (1 to 32 characters from `a-z`, `0-9`, `-`) to restrict a
   standalone relay to tickets issued for that pool.
+
+## Peer relays (daemon-hosted)
+
+Online `latchet` daemons automatically help relay end-to-end encrypted traffic
+between peers in the same network when direct UDP fails or a peer-relay path
+has lower latency and loss than a platform relay. Peer relays reuse the daemon's
+existing UDP socket (no extra listening port), enforce tight resource caps
+(64 sessions, 10 MiB/s total, 5 MiB/s per session), and grant no application
+policy access. Embedded SDK nodes are client-only and never host peer relays.
+
+Opt out locally on any daemon (takes effect immediately and cannot be overridden
+by the control plane):
+
+```sh
+latchet set relay off
+latchet up --relay=off
+```
+
+Or exclude a node or disable peer relays for the network on a self-hosted
+control server:
+
+```sh
+latchet-server --data /var/lib/latchet admin node peer-relay <node> off
+latchet-server --data /var/lib/latchet admin relay peer-relay off
+```
+
+See [Peer relay specification](../spec/peer-relay.md) for the full protocol,
+selection rules, and security model.
 
 ## Local statistics socket
 

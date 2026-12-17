@@ -46,11 +46,12 @@ Run `latchet doctor` (with `sudo` for a system install) or
   intercepted.
 * **`relay`**: reached a relay over UDP or TCP/TLS fallback (`relay_unavailable`).
 * **`path`**: direct or relayed peer path.
-* **`connect:<peer>:<port>`**: dials the target service and reports the error code
+* **`connect:<peer>:<port>`**: dials the target service on another peer and reports the error code
   (`peer_unreachable`, `policy_denied`, `port_not_published`, or
   `service_unavailable`). If no policy rule covers both nodes, the peer is absent
   from the list of peers, so `connect:<peer>:<port>` reports `not_found` while **`policy`**
-  reports `policy_denied`.
+  warns that no peers are visible. Passing this node's own name reports `invalid_argument`:
+  run `--connect` from another node instead.
 
 ### Stuck on relay instead of a direct connection
 
@@ -133,11 +134,18 @@ do not reach it. `latchet status --json` has the same in `access`:
   (`sudo latchet up --tun`).
   If the node runs as the service the install script set up on Linux, run the
   script again with `--tun`; the hint in `status` and `doctor` has the command.
+  In Docker, the default image user is non-root (`latchet`, uid 10001), so
+  `--cap-add NET_ADMIN` alone does not take effect; run with
+  `--user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun`
+  and `-e LATCHET_STATE_DIR=/var/lib/latchet-tun` (see
+  [TUN mode in Docker](operator/install.md#tun-mode-in-docker)).
 * `no_free_block`: all four blocks of local addresses are in use by other
   software on this host. `access.blocked` lists each block and what holds it. Stop
   that program, or remove its route or interface.
-* `device_failed`: the TUN device could not be created. On Linux check that
-  `/dev/net/tun` exists; on Windows run the installer with `-Tun` again.
+* `device_failed`: the TUN device could not be created or configured. On Linux
+  check that `/dev/net/tun` exists and `ip` (`iproute2`) is installed; in Docker
+  pass `--device /dev/net/tun` (or `devices: ["/dev/net/tun"]` in Compose); on
+  Windows run the installer with `-Tun` again.
 
 The next start tries TUN mode again; the node does not switch back by itself in
 the same run. When something cannot be changed, use the proxy on purpose: see
@@ -145,14 +153,23 @@ the same run. When something cannot be changed, use the proxy on purpose: see
 
 ### Docker, WSL and Clash
 
-* **Docker.** Containers do not use the host's resolver rules. Start the daemon
-  with `--dns --dns-listen <bridge address>:53` and give the containers that
-  address as their only DNS server (see [tun-dns-containers](troubleshooting.md#tun-dns-containers));
-  public names are passed on to the host's own name servers.
-  The address of the DNS answerer inside the block can change; the
-  `--dns-listen` address does not. A Docker network that covers one of the four
-  blocks makes Latchet take the next block, and your containers keep their
-  routes.
+* **Docker.** When the daemon runs on the host, containers do not use the host's
+  resolver rules. Start the daemon with `--dns --dns-listen <bridge address>:53`
+  and give the containers that address as their only DNS server (see
+  [Containers on the same host](operator/node-networking.md#containers-on-the-same-host));
+  public names are passed on to the host's own name servers. The address of the
+  DNS answerer inside the block can change; the `--dns-listen` address does not.
+  A Docker network that covers one of the four blocks makes Latchet take the
+  next block, and your containers keep their routes.
+  To run TUN mode inside the `latchet` container itself (either for the host via
+  `network_mode: host` or for app containers via `network_mode: service:latchet`),
+  use `--user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true --device /dev/net/tun`
+  with `LATCHET_STATE_DIR=/var/lib/latchet-tun`; see
+  [TUN mode in Docker](operator/install.md#tun-mode-in-docker). In
+  `network_mode: host`, bind-mount `/etc/hosts:/etc/hosts` for node names, and
+  only bind-mount `/etc/resolv.conf:/etc/resolv.conf` with `--dns=resolv-conf`
+  when the host's `/etc/resolv.conf` is a regular file (not a `systemd-resolved`
+  symlink).
 * **WSL.** The daemon runs inside the Linux distribution and changes only that
   distribution. Windows programs do not see the names. To use names from Windows
   programs, run Latchet on Windows.
@@ -212,7 +229,7 @@ Pass a path to override the default `latchet-doctor-report.json` (for example
   recent non-allowed error codes.
 * **Excludes:** private keys, join keys (`latchet1.` / `latchet1_`), API tokens
   (`lct_`), PEM blocks, URL passwords, and home directory usernames.
-* **Local only:** printed to stdout before writing, never sent over the network,
+* **Local only:** printed to stdout before writing, written with mode `0600` (owner-readable only), never sent over the network,
   and capped at 256 KiB.
 
 ## Protocol and request errors
@@ -294,15 +311,24 @@ that names it; never fall back to the host's own network.
 
 ### `name_taken`
 
-**When it appears.** A node joins with a name that another node in the network
-already holds.
+**When it appears.** A node joined a locked network with a name another node
+already holds, or joined an unlocked network where the requested name and every
+numbered suffix (`<name>-2` through `<name>-99`) are already taken. In an
+unlocked network (the default), a name collision does not fail with
+`name_taken`: the control plane assigns the first free numbered suffix (for
+example `web-2`), logs a warning, and returns the assigned name on `node.name`
+(or `latchet status`).
 
 **How to confirm.** Check the **Nodes** tab of the panel (or, on a self-hosted
-server, run `latchet-server --data <dir> admin node list`) and look for the name;
-the join log shows the rejected registration.
+server, run `latchet-server --data <dir> admin node list`) and look for the name
+and its numbered variants. In a locked network, the join log shows the rejected
+registration.
 
-**What to do.** Start the node with another `--name`, or in a locked network ask
-the operator for a join key whose grant carries another name.
+**What to do.** Start the node with another `--name`, or remove old offline
+nodes that still hold the name. In a locked network, ask the operator for a join
+key whose grant carries another name. In an unlocked network, read `node.name`
+(or `latchet status --json`) after startup to see the name the network actually
+assigned.
 
 ### `version_unsupported`
 
@@ -961,24 +987,33 @@ values with what you passed. The message names the argument.
 
 ### `not_running`
 
-**When it appears.** No daemon is running in the selected state directory (or in
-the default user and installed service directories when `--state-dir` is
+**When it appears.** No CLI daemon is running in the selected state directory
+(or in the default user and installed service directories when `--state-dir` is
 omitted), or `latchet up` was run with `--state-dir` omitted on a machine whose
-installed system or per-user service is stopped. When an installed service is
-stopped and has no saved node identity (for example after removing
-`/var/lib/latchet`), `latchet status` reports that the service is stopped and
-not logged in rather than falling back to the user state directory.
+installed system or per-user service is stopped. This also happens when you
+point CLI commands (`status`, `down`, `doctor`) at the state directory of a
+running embedded SDK node: SDK nodes run inside the application process and do
+not open a CLI daemon socket (`daemon.sock`), so the CLI reports `not_running`
+and names the running SDK process (`sdk.lock`) instead of trying to stop or
+displace it. When an installed service is stopped and has no saved node
+identity (for example after removing `/var/lib/latchet`), `latchet status`
+reports that the service is stopped and not logged in rather than falling back
+to the user state directory.
 
 **How to confirm.** Run `latchet status --json`; the message names the directory
-checked.
+checked and says whether an embedded SDK process is holding that state
+directory.
 
-**What to do.** If the machine is not logged in yet, run `latchet login` (when a
-system or per-user service is installed, omitting `--state-dir` writes the node
-identity into that service's state directory and starts the service when
-permitted). Otherwise start the installed service using the command in the hint
-(for example `systemctl start latchet`), or start a separate foreground daemon
-with `latchet up --state-dir <dir>`. SDK processes join in-process and do not
-need the daemon.
+**What to do.** If the message says an SDK process is running with that state
+directory, inspect the node through the SDK (`node.status()`, `node.peers()`)
+and stop it from your application (`node.shutdown()`) or by stopping that
+process; do not run `latchet up` on the same state directory. If the machine is
+not logged in yet, run `latchet login` (when a system or per-user service is
+installed, omitting `--state-dir` writes the node identity into that service's
+state directory and starts the service when permitted). Otherwise start the
+installed service using the command in the hint (for example
+`systemctl start latchet`), or start a separate foreground daemon with
+`latchet up --state-dir <dir>`.
 
 ### `already_running`
 
@@ -1135,11 +1170,14 @@ relay or control check when paths stay missing.
 **When it appears.** Every run. It reports how many peers the policy relates this
 node to.
 
-**How to confirm.** Run `latchet doctor --json`; a `fail` means the policy gives
-this node no peer at all, so it can reach nothing.
+**How to confirm.** Run `latchet doctor --json`; a `warn` means no other nodes
+are visible to this node yet (either this is the first node in a new network, or
+no policy rule allows it to reach any peer). The first node in an empty network
+still reports `ok: true`.
 
-**What to do.** Ask an administrator to add an allow rule for this node. Access
-that no rule allows is denied by default.
+**What to do.** If this is the first node in the network, add a second one.
+Otherwise ask an administrator to add an allow rule for this node; access that
+no rule allows is denied by default.
 
 ### services
 
@@ -1150,18 +1188,26 @@ checks that each peer really publishes the ports it advertises.
 peer and port and carries the code from the dial.
 
 **What to do.** Follow the code: `port_not_published` means the peer stopped
-publishing the port. A port the policy does not allow this node to reach is not an
-error: the message counts it as denied by default, and `latchet doctor --connect
-<node>:<port>` still reports it as `policy_denied` when you ask for it.
+publishing the port, `service_unavailable` means the peer publishes the port but
+its local backend service is not reachable, and `peer_paused` means the peer is
+paused in silent power mode. A port the policy does not allow this node to reach
+is not an error: the message counts it as denied by default, and `latchet doctor
+--connect <node>:<port>` still reports it as `policy_denied` when you ask for it.
 
 ### connect
 
-**When it appears.** Once per `--connect <node>:<port>` you pass. The check name is
-`connect:<node>:<port>`, so a script can tell several probes apart.
+**When it appears.** Once per `--connect <node>:<port>` (or `udp:<node>:<port>` /
+`tcp:<node>:<port>`) you pass. The check name is `connect:<node>:<port>` (or
+`connect:<proto>:<node>:<port>` when a protocol is specified explicitly), so a
+script can tell several probes apart.
 
-**How to confirm.** Run `latchet doctor --json --connect db:5432`; the check
-performs a real dial through the network and reports the outcome and the elapsed
-time.
+**How to confirm.** Run `latchet doctor --json --connect db:5432` from a peer
+node; the check performs a real dial through the network and reports the outcome
+and the elapsed time. When no protocol is written, `doctor` probes UDP
+automatically if the peer publishes only UDP on that port, and TCP otherwise.
+Passing this node's own name fails with `invalid_argument` because `--connect`
+tests reaching another peer across the network (use `latchet services` on the
+local node instead).
 
 **What to do.** Follow the code the check carries. A successful check proves the
 whole path, the policy and the published port.
@@ -1327,12 +1373,24 @@ start it. It reports whether this host has IPv6 enabled.
 
 **How to confirm.** Run `latchet doctor --json`. A `warn` means IPv6 is disabled on
 the host, so other nodes cannot be reached by their IPv6 address through the TUN
-device. Names are not affected. If the daemon turned IPv6 off for a run because a
-route took the network's IPv6 addresses, `latchet status` shows a note for it.
+device; in that case Latchet omits IPv6 (`AAAA` and hosts) entries, so names
+resolve to IPv4 only and are not affected. If the daemon turned IPv6 off for a
+run because a route took the network's IPv6 addresses, `latchet status` shows a
+note for it.
+
+When IPv6 is enabled on the host, Latchet publishes both IPv4 and IPv6 addresses
+for node names. If a local firewall (`ip6tables` or `nftables`) drops outbound
+IPv6 packets on the TUN interface while IPv6 stays enabled, `tun-ipv6` still
+reports `ok` (firewall rules are not inspected); dual-stack clients such as
+`curl` fall back to IPv4 after a short delay, while single-family tools such as
+`ping <name>` prefer IPv6 and time out.
 
 **What to do.** Enable IPv6 (`net.ipv6.conf.all.disable_ipv6=0` and
 `net.ipv6.conf.default.disable_ipv6=0`) if you need to reach nodes by IPv6 address,
-or keep using their names.
+or keep using their names when IPv6 is disabled. If a local firewall blocks IPv6
+on the TUN interface, allow IPv6 on that interface, pass `-4` (for example
+`ping -4 <name>`), or disable IPv6 on the host/interface and restart Latchet so
+names resolve to IPv4 only.
 
 ### local-proxy
 

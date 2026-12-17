@@ -46,6 +46,19 @@ review in the panel's **Access** tab (see [Add Latchet to a project](reference/w
 self-hosted commands are in its [Self-hosted](reference/workflow.md#self-hosted) section).
 Any command accepts `--help`; every command has `--json`.
 
+## Choose the setup
+
+Before editing or running commands, decide from the project files and the user's
+request which applies (ask one concrete question only if it is still unclear):
+
+- **Publish a service:** expose the port on this node (`latchet expose add`,
+  `LATCHET_EXPOSE`, or SDK serve) and keep the app on `127.0.0.1`.
+- **Reach other nodes:** forward a peer port (`latchet forward add`,
+  `LATCHET_FORWARD`) or dial through the SDK.
+- **Whole machine or container access:** use TUN or the local proxy (see the
+  table below).
+- **Both:** combine publishing and reaching on the same node.
+
 ## Where to read next
 
 Read only the file the task needs.
@@ -53,6 +66,7 @@ Read only the file the task needs.
 | Task | Read |
 |---|---|
 | Add Latchet to a project, step by step | [Add Latchet to a project](reference/workflow.md) |
+| Let a whole machine or container reach the private network (TUN, local proxy) | [Userspace or TUN](operator/install.md#userspace-or-tun), [TUN mode in Docker](operator/install.md#tun-mode-in-docker), [Local proxy](operator/local-proxy.md) |
 | Every CLI command and its JSON output | [Command line reference](reference/cli.md) |
 | Write or review a policy, explain a denial | [Policy guide](reference/policy-guide.md) |
 | Policy for a well-known service | [Service profiles](reference/profiles.md) |
@@ -110,11 +124,25 @@ the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md
 self-hosted commands are in its [Self-hosted](reference/workflow.md#self-hosted) section).
 Any command accepts `--help`; every command has `--json`.
 
+## Choose the setup
+
+Before editing or running commands, decide from the project files and the user's
+request which applies (ask one concrete question only if it is still unclear):
+
+- **Publish a service:** expose the port on this node (`latchet expose add`,
+  `LATCHET_EXPOSE`, or SDK serve) and keep the app on `127.0.0.1`.
+- **Reach other nodes:** forward a peer port (`latchet forward add`,
+  `LATCHET_FORWARD`) or dial through the SDK.
+- **Whole machine or container access:** use TUN or the local proxy (see the
+  table below).
+- **Both:** combine publishing and reaching on the same node.
+
 ## Where to read next
 
 | Task | Read |
 |---|---|
 | Add Latchet to a project, step by step | [Add Latchet to a project](reference/workflow.md) |
+| Let a whole machine or container reach the private network (TUN, local proxy) | [Userspace or TUN](operator/install.md#userspace-or-tun), [TUN mode in Docker](operator/install.md#tun-mode-in-docker), [Local proxy](operator/local-proxy.md) |
 | Every CLI command and its JSON output | [Command line reference](reference/cli.md) |
 | Write or review a policy, explain a denial | [Policy guide](reference/policy-guide.md) |
 | Policy for a well-known service (Postgres, Redis, ...) | [Service profiles](reference/profiles.md) |
@@ -163,9 +191,18 @@ For binary size and memory, see [SDK size and memory](resource-usage.md).
 pip install latchet
 ```
 
-Python 3.9 or newer. The wheels cover Linux x86_64, aarch64 and riscv64 (glibc
-2.31 or newer), macOS x86_64 and arm64, and Windows x64 and arm64. Other platforms
-build from the source package.
+Python 3.9 or newer. Prebuilt `cp39-abi3` wheels cover:
+
+| OS | Architecture | libc / wheel tag |
+|---|---|---|
+| Linux (glibc 2.31+) | `x86_64`, `aarch64`, `riscv64` | `manylinux_2_31` |
+| Linux (musl 1.2+, Alpine) | `x86_64`, `aarch64` | `musllinux_1_2` |
+| macOS | `x86_64`, `arm64` | `macosx` |
+| Windows | `x64`, `arm64` | `win_amd64`, `win_arm64` |
+
+Other platforms (for example Alpine on `riscv64`) build from the source
+distribution and need a C compiler, libc headers and Rust 1.89 or newer (on
+Alpine: `apk add gcc musl-dev libgcc rust cargo`).
 
 ## Node.js
 
@@ -187,9 +224,9 @@ cargo add latchet
 Requires Rust 1.89 or newer.
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0`): **7.0 MiB** binary size increment by default (**3.9 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](resource-usage.md)).
 
-Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.9 MiB**:
+Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.7 MiB**:
 
 ```toml
 [profile.release]
@@ -289,7 +326,10 @@ npm install "./latchet-${VERSION}.tgz"
 The Rust archive (`latchet-rust-${VERSION}.tar.gz`) is used with a `path`
 dependency on `crates/latchet` inside it; the Go archive
 (`latchet-go-${VERSION}.tar.gz`) is built with `make build` inside it and used
-through a `replace` line in `go.mod`.
+through a `replace` line in `go.mod`. For offline Alpine Linux (musl) hosts,
+download the `musllinux_1_2` wheel from PyPI on a connected machine with
+`pip download --only-binary=:all: --platform musllinux_1_2_x86_64 --python-version 39 --implementation cp --abi abi3 latchet`
+(or `musllinux_1_2_aarch64`) and copy the `.whl` file over.
 
 
 <!-- source: https://docs.latchet.dev/reference/workflow.md -->
@@ -620,7 +660,10 @@ to the other. You need Python 3.9 or newer and an email address.
 ## 1. Open your network
 
 1. Open <https://app.latchet.dev> and sign in with your email address.
-2. Open the network the panel created for you.
+2. Open the network the panel created for you. Unpublished ports stay
+   unreachable; the first network starts with one rule that lets nodes reach
+   each other's published ports so this walkthrough works right away (see
+   [Policy guide](reference/policy-guide.md) to tighten access later).
 
 ## 2. Create two join keys
 
@@ -724,9 +767,10 @@ to it, and reaches a service published by one from the other. It uses a join
 key from that server, not from the hosted service.
 
 Run it in one Bash shell. You need the `latchet` CLI (see
-[Install a Latchet node](operator/install.md)), `latchet-server` (see
-[Operating the control server](operator/server.md#run-a-server)), Python 3, and
-`curl`.
+[Install a Latchet node](operator/install.md)), `latchet-server` (from the
+`ghcr.io/latchet-dev/latchet-server` container image or built with Rust; see
+[Operating the control server](operator/server.md#run-a-server) — the one-line
+installer only installs `latchet`), Python 3, and `curl`.
 
 ### 1. Prepare a temporary workspace
 
@@ -747,12 +791,14 @@ trap cleanup EXIT
 ### 2. Create a network
 
 Initialize the network and start the control server. The join key goes in
-`LATCHET_JOIN`, not in a file.
+`LATCHET_JOIN`, not in a file. Like the first hosted network, a newly
+initialized network starts with one allow-all rule for published ports; tighten
+it with `admin policy propose` / `admin policy apply` before production use.
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
     --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["join_token"])')"
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["join_key"])')"
 latchet-server --data "$DEMO/server" run > "$DEMO/server.log" 2>&1 &
 pids+=("$!")
 ```
@@ -801,7 +847,7 @@ mkdir "$DEMO/www"
 printf 'hello from Latchet\n' > "$DEMO/www/index.html"
 python3 -m http.server 18080 --bind 127.0.0.1 --directory "$DEMO/www" > "$DEMO/web.log" 2>&1 &
 pids+=("$!")
-wait_for curl -fsS -o /dev/null http://127.0.0.1:18080/
+wait_for curl -fs -o /dev/null http://127.0.0.1:18080/
 latchet expose add 18080 --target 127.0.0.1:18080 --state-dir "$DEMO/alice"
 latchet forward add 18081 alice:18080 --state-dir "$DEMO/bob"
 curl -fsS http://127.0.0.1:18081/

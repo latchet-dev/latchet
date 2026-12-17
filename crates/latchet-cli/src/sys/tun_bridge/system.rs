@@ -191,14 +191,8 @@ pub async fn start_system(
             ErrorCode::PermissionDenied,
             format!("Starting TUN mode needs permission to create the TUN device: {error}."),
         )
-        .with_hint(
-            "Run the command as root, or start the daemon without --tun to use the library API instead.",
-        ),
-        _ => ErrorObject::new(
-            ErrorCode::IoError,
-            format!("The TUN device could not be created: {error}."),
-        )
-        .with_hint("Check that the system provides /dev/net/tun."),
+        .with_hint(crate::sys::tun::fallback_permission_hint()),
+        _ => crate::sys::tun::open_failure(&error),
     })?;
     let device_name = device.name().to_owned();
     guard.set_device(&device_name);
@@ -662,7 +656,9 @@ pub(super) fn peer_route_for(
     let relay = match &path.kind {
         latchet_proto::netmap::PathKind::Direct => None,
         latchet_proto::netmap::PathKind::Relay(id)
-        | latchet_proto::netmap::PathKind::RelayTcp(id) => Some(id.clone()),
+        | latchet_proto::netmap::PathKind::RelayTcp(id)
+        | latchet_proto::netmap::PathKind::PeerRelay(id)
+        | latchet_proto::netmap::PathKind::PeerRelayChained(id) => Some(id.clone()),
     };
     Some(latchet_tun::PeerRoute {
         relay,
@@ -973,7 +969,9 @@ pub(super) fn routed_icmp_path_for(
     let relay = peer.path.as_ref().and_then(|path| match &path.kind {
         latchet_proto::netmap::PathKind::Direct => None,
         latchet_proto::netmap::PathKind::Relay(id)
-        | latchet_proto::netmap::PathKind::RelayTcp(id) => Some(id.clone()),
+        | latchet_proto::netmap::PathKind::RelayTcp(id)
+        | latchet_proto::netmap::PathKind::PeerRelay(id)
+        | latchet_proto::netmap::PathKind::PeerRelayChained(id) => Some(id.clone()),
     });
     // The router answers as its pinned address, the one its name resolves to
     // on this host.

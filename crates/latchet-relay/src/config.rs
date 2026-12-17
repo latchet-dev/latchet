@@ -21,16 +21,14 @@ use std::time::Duration;
 use latchet_core::tls::Identity;
 use latchet_proto::identity::NodeId;
 use latchet_proto::limits::{MAX_RELAY_PAIR_ENTRIES, MAX_RELAY_PAYLOAD};
-use latchet_proto::relay::{DEFAULT_KEEPALIVE_SECS, MAX_KEEPALIVE_SECS, MIN_KEEPALIVE_SECS};
+use latchet_proto::relay::DEFAULT_KEEPALIVE_SECS;
+pub use latchet_relay_core::config::{check_server_keys, ForwardLimits, SESSION_EXPIRY_SECS};
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::RelayError;
 
 /// The default UDP and TCP/TLS listen address.
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:7301";
-
-/// Seconds without a message after which a session is dropped.
-pub const SESSION_EXPIRY_SECS: u64 = 60;
 
 /// Default interval between signed routing table disk polls.
 pub const DEFAULT_ROUTING_TABLE_POLL_SECS: u64 = 10;
@@ -157,84 +155,66 @@ impl Default for RelayLimits {
 }
 
 impl RelayLimits {
+    /// Extracts the core forwarding limits shared with `latchet-relay-core`.
+    pub fn to_forward_limits(&self) -> ForwardLimits {
+        let unproven = ForwardLimits::platform_unproven_rate(
+            self.source_table_capacity,
+            self.preauth_packets_per_sec,
+        );
+        ForwardLimits {
+            preauth_packets_per_sec: self.preauth_packets_per_sec,
+            preauth_packets_burst: self.preauth_packets_burst,
+            hellos_per_sec: self.hellos_per_sec,
+            hellos_burst: self.hellos_burst,
+            auth_failures_per_minute: self.auth_failures_per_minute,
+            unproven_packets_per_sec: unproven,
+            unproven_packets_burst: unproven,
+            session_packets_per_sec: self.session_packets_per_sec,
+            session_packets_burst: self.session_packets_burst,
+            session_bytes_per_sec: self.session_bytes_per_sec,
+            session_bytes_burst: self.session_bytes_burst,
+            peer_gone_per_pair_per_sec: self.peer_gone_per_pair_per_sec,
+            peer_gone_per_source_per_sec: self.peer_gone_per_source_per_sec,
+            peer_gone_pair_capacity: 64,
+            max_sessions: self.max_sessions,
+            source_table_capacity: self.source_table_capacity,
+            total_bytes_per_sec: self.total_bytes_per_sec,
+            total_bytes_burst: self.total_bytes_burst,
+            network_max_sessions: self.network_max_sessions,
+            network_bytes_per_sec: self.network_bytes_per_sec,
+            network_bytes_burst: self.network_bytes_burst,
+            network_table_capacity: self.network_table_capacity,
+            keepalive_secs: self.keepalive_secs,
+            max_payload: MAX_RELAY_PAYLOAD,
+        }
+    }
+
     /// Checks the limits against the ranges the protocol defines.
     pub fn validate(&self) -> Result<(), RelayError> {
-        if !(MIN_KEEPALIVE_SECS..=MAX_KEEPALIVE_SECS).contains(&self.keepalive_secs) {
-            return Err(RelayError::Config(
-                "the keepalive interval must be between 1 and 60 seconds",
-            ));
-        }
-        let rates = [
-            self.preauth_packets_per_sec,
-            self.preauth_packets_burst,
-            self.hellos_per_sec,
-            self.hellos_burst,
-            self.auth_failures_per_minute,
-            self.session_packets_per_sec,
-            self.session_packets_burst,
-            self.peer_gone_per_pair_per_sec,
-            self.peer_gone_per_source_per_sec,
-            self.pair_packets_per_sec,
-            self.pair_packets_burst,
-        ];
-        if rates.contains(&0) {
+        self.to_forward_limits().validate()?;
+        if self.pair_packets_per_sec == 0 || self.pair_packets_burst == 0 {
             return Err(RelayError::Config(
                 "every rate limit and every burst must be at least 1",
             ));
         }
-        if self.session_bytes_per_sec == 0 || self.pair_bytes_per_sec == 0 {
+        if self.pair_bytes_per_sec == 0 {
             return Err(RelayError::Config(
                 "the forwarded byte rate must be at least 1 byte per second",
             ));
         }
-        // A burst below one maximum sized payload would drop every packet, so
-        // the relay would look healthy and forward nothing.
-        if self.session_bytes_burst < MAX_RELAY_PAYLOAD as u64
-            || self.pair_bytes_burst < MAX_RELAY_PAYLOAD as u64
-        {
+        if self.pair_bytes_burst < MAX_RELAY_PAYLOAD as u64 {
             return Err(RelayError::Config(
                 "the forwarded byte burst must hold at least one maximum sized relay payload",
             ));
-        }
-        if self.max_sessions == 0 {
-            return Err(RelayError::Config("at least one session must be allowed"));
         }
         if self.max_tcp_connections == 0 {
             return Err(RelayError::Config(
                 "at least one fallback connection must be allowed",
             ));
         }
-        if self.source_table_capacity == 0 {
-            return Err(RelayError::Config(
-                "the pre-authentication source table must hold at least one address",
-            ));
-        }
-        if self.network_max_sessions == 0 {
-            return Err(RelayError::Config(
-                "at least one session per network must be allowed",
-            ));
-        }
-        if self.network_table_capacity == 0 {
-            return Err(RelayError::Config(
-                "the network table must hold at least one network",
-            ));
-        }
         if !(1..=MAX_RELAY_PAIR_ENTRIES).contains(&self.max_relay_pairs) {
             return Err(RelayError::Config(
                 "the relay pair capacity must be between 1 and 1024",
-            ));
-        }
-        // An optional rate of 0 is unlimited; a rate above zero needs a burst
-        // that can carry at least one maximum sized payload, or the relay
-        // would look healthy and forward nothing.
-        if self.total_bytes_per_sec > 0 && self.total_bytes_burst < MAX_RELAY_PAYLOAD as u64 {
-            return Err(RelayError::Config(
-                "the total forwarded byte burst must hold at least one maximum sized relay payload",
-            ));
-        }
-        if self.network_bytes_per_sec > 0 && self.network_bytes_burst < MAX_RELAY_PAYLOAD as u64 {
-            return Err(RelayError::Config(
-                "the per-network forwarded byte burst must hold at least one maximum sized relay payload",
             ));
         }
         Ok(())
@@ -354,40 +334,6 @@ impl fmt::Debug for RelayConfig {
             .field("limits", &self.limits)
             .finish_non_exhaustive()
     }
-}
-
-/// Checks a trusted server key list: bounded, unique and not the relay's key.
-///
-/// The key that signs tickets must not be the key this relay presents. A relay
-/// knows its own private key, so a shared key would let every relay that saw a
-/// ticket mint tickets for any node in any network.
-pub(crate) fn check_server_keys(
-    server_keys: &[NodeId],
-    relay_key: NodeId,
-) -> Result<(), RelayError> {
-    if server_keys.is_empty() {
-        return Err(RelayError::Config(
-            "at least one server key is needed to verify relay tickets",
-        ));
-    }
-    if server_keys.len() > latchet_proto::limits::MAX_TRUSTED_SERVER_KEYS {
-        return Err(RelayError::Config(
-            "too many server keys: a relay trusts at most four",
-        ));
-    }
-    let mut seen: Vec<NodeId> = Vec::with_capacity(server_keys.len());
-    for key in server_keys {
-        if *key == relay_key {
-            return Err(RelayError::Config(
-                "the relay key must not be the server key: a relay must not be able to issue tickets",
-            ));
-        }
-        if seen.contains(key) {
-            return Err(RelayError::Config("a server key is listed twice"));
-        }
-        seen.push(*key);
-    }
-    Ok(())
 }
 
 fn check_listen(address: SocketAddr) -> Result<(), RelayError> {

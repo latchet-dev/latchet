@@ -1547,6 +1547,32 @@ impl DirectPath {
             .and_then(|candidate| candidate.srtt_ms)
     }
 
+    /// Verified direct peer paths sorted deterministically by peer key,
+    /// capped at `MAX_DIRECT_PATHS_REPORT` for `report_paths`.
+    pub fn verified_direct_paths(&self) -> Vec<latchet_proto::control::DirectPeerPath> {
+        let mut out: Vec<latchet_proto::control::DirectPeerPath> = Vec::new();
+        for state in self.peers.values() {
+            if state.selected.is_none() {
+                continue;
+            }
+            let rtt_ms = self.rtt_ms(state.key).unwrap_or(0);
+            out.push(latchet_proto::control::DirectPeerPath {
+                peer: state.key,
+                rtt_ms: rtt_ms.min(u32::from(u16::MAX)) as u16,
+            });
+        }
+        // Compact insertion sort avoids instantiating std's stable driftsort for DirectPeerPath.
+        for i in 1..out.len() {
+            let mut j = i;
+            while j > 0 && out[j - 1].peer.as_bytes() > out[j].peer.as_bytes() {
+                out.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        out.truncate(latchet_proto::limits::MAX_DIRECT_PATH_PEERS);
+        out
+    }
+
     // ------------------------------------------------------------------
     // Internals
     // ------------------------------------------------------------------
