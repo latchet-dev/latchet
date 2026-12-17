@@ -251,11 +251,9 @@ struct Credentials {
     ticket: Arc<Mutex<Option<RelayTicket>>>,
 }
 
-/// Callback for non-QUIC payloads (`first_byte < 0x40`) arriving inside a platform relay `RECV`.
-pub type RelayedControlCallback = Arc<dyn Fn(NodeId, Vec<u8>) -> bool + Send + Sync>;
-
-/// Callback notified when a validated `PEER_GONE(dst)` arrives on a platform relay.
-pub type PeerGoneCallback = Arc<dyn Fn(NodeId) + Send + Sync>;
+/// Optional hook back to [`super::PathLayer`] for non-QUIC relayed frames and `PEER_GONE`.
+#[doc(hidden)]
+pub type PathLayerHook = std::sync::Weak<super::PathLayer>;
 
 /// Everything one relay client task needs.
 pub struct ClientConfig {
@@ -305,13 +303,10 @@ pub struct ClientConfig {
     /// the relay announced. Read before every keepalive, so a change applies
     /// from the next one. Only the UDP session uses it.
     pub keepalive_secs: Arc<std::sync::atomic::AtomicU64>,
-    /// Optional callback for non-QUIC payloads (`first_byte < 0x40`) arriving
-    /// inside an authenticated platform relay `RECV` (e.g. TCP fallback carrying
-    /// path control or chained peer-relay frames). Returns `true` if handled.
-    pub on_relayed_control: Option<RelayedControlCallback>,
-    /// Optional callback notified when an authenticated `PEER_GONE(dst)` matches
-    /// an outstanding `SEND` nonce on this platform relay.
-    pub on_peer_gone: Option<PeerGoneCallback>,
+    /// Optional weak reference to the owning `PathLayer` for non-QUIC relayed
+    /// payloads (`first_byte < 0x40`) and validated `PEER_GONE(dst)` notifications.
+    #[doc(hidden)]
+    pub path_layer: Option<PathLayerHook>,
 }
 
 /// An authenticated relay session, ready to carry datagrams.
@@ -1072,8 +1067,9 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
                             &socket,
                             &mut session.replies,
                             message,
-                            config.on_relayed_control.as_deref(),
-                            config.on_peer_gone.as_deref(),
+                            &config.id,
+                            config.relay_key,
+                            config.path_layer.as_ref(),
                         ) {
                             missed = 0;
                         }
@@ -1345,8 +1341,9 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                             &socket,
                             &mut replies,
                             message,
-                            config.on_relayed_control.as_deref(),
-                            config.on_peer_gone.as_deref(),
+                            &config.id,
+                            config.relay_key,
+                            config.path_layer.as_ref(),
                         ) {
                             missed = 0;
                         }
@@ -1360,8 +1357,9 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                         &socket,
                         &mut replies,
                         message,
-                        config.on_relayed_control.as_deref(),
-                        config.on_peer_gone.as_deref(),
+                        &config.id,
+                        config.relay_key,
+                        config.path_layer.as_ref(),
                     ) {
                         missed = 0;
                     }
@@ -1439,17 +1437,21 @@ fn handle_inbound(
     socket: &Arc<PeerSocket>,
     replies: &mut PendingReplies,
     message: RelayMessage,
-    on_relayed_control: Option<&(dyn Fn(NodeId, Vec<u8>) -> bool + Send + Sync)>,
-    on_peer_gone: Option<&(dyn Fn(NodeId) + Send + Sync)>,
+    relay_id: &RelayId,
+    relay_key: NodeKey,
+    path_layer: Option<&PathLayerHook>,
 ) -> bool {
     match message {
         RelayMessage::Recv(recv) => {
             if let Some(&first) = recv.payload.first() {
                 if first < 0x40 {
-                    if let Some(cb) = on_relayed_control {
-                        if cb(recv.src, recv.payload) {
-                            return true;
-                        }
+                    if let Some(layer) = path_layer.and_then(std::sync::Weak::upgrade) {
+                        let _ = layer.handle_platform_recv_control(
+                            relay_id,
+                            NodeId::from_bytes(relay_key),
+                            recv.src,
+                            &recv.payload,
+                        );
                         return true;
                     }
                 }
@@ -1466,8 +1468,8 @@ fn handle_inbound(
         RelayMessage::PeerGone(gone) => {
             let matched = replies.peer_gone(gone.nonce, gone.dst);
             if matched {
-                if let Some(cb) = on_peer_gone {
-                    cb(gone.dst);
+                if let Some(layer) = path_layer.and_then(std::sync::Weak::upgrade) {
+                    layer.on_platform_peer_gone(relay_id, NodeId::from_bytes(relay_key), gone.dst);
                 }
             }
             matched
@@ -1755,8 +1757,7 @@ mod tests {
             },
             proxy: None,
             keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            on_relayed_control: None,
-            on_peer_gone: None,
+            path_layer: None,
         };
         let client = tokio::spawn(run(config));
 
@@ -1920,8 +1921,7 @@ mod tests {
             fallback: FallbackConfig::default(),
             proxy: None,
             keepalive_secs: Arc::new(AtomicU64::new(2)),
-            on_relayed_control: None,
-            on_peer_gone: None,
+            path_layer: None,
         }));
 
         tokio::time::timeout(
@@ -1979,25 +1979,30 @@ mod tests {
                 observed_addr: EndpointAddr::parse(endpoint).unwrap(),
             })
         };
+        let rid = RelayId::parse("r1").unwrap();
+        let rkey = [9u8; 32];
         assert!(!handle_inbound(
             &socket,
             &mut replies,
             ack([2; 16]),
-            None,
+            &rid,
+            rkey,
             None
         ));
         assert!(handle_inbound(
             &socket,
             &mut replies,
             ack([1; 16]),
-            None,
+            &rid,
+            rkey,
             None
         ));
         assert!(!handle_inbound(
             &socket,
             &mut replies,
             ack([1; 16]),
-            None,
+            &rid,
+            rkey,
             None
         ));
 
@@ -2009,7 +2014,8 @@ mod tests {
             &socket,
             &mut replies,
             gone([3; 16], dst),
-            None,
+            &rid,
+            rkey,
             None
         ));
         replies.sent(&send);
@@ -2017,28 +2023,32 @@ mod tests {
             &socket,
             &mut replies,
             gone([1; 16], dst),
-            None,
+            &rid,
+            rkey,
             None
         ));
         assert!(!handle_inbound(
             &socket,
             &mut replies,
             gone([3; 16], other),
-            None,
+            &rid,
+            rkey,
             None
         ));
         assert!(handle_inbound(
             &socket,
             &mut replies,
             gone([3; 16], dst),
-            None,
+            &rid,
+            rkey,
             None
         ));
         assert!(!handle_inbound(
             &socket,
             &mut replies,
             gone([3; 16], dst),
-            None,
+            &rid,
+            rkey,
             None
         ));
     }
@@ -2218,8 +2228,7 @@ mod tests {
                 },
                 proxy: None,
                 keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                on_relayed_control: None,
-                on_peer_gone: None,
+                path_layer: None,
             },
             ProbeRelayTransport::TcpOnly,
         ));

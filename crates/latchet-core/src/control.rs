@@ -19,9 +19,9 @@ use std::time::Duration;
 
 use latchet_proto::control::{
     encode_request_frame, ConnectionEvent, DirectPeerPath, EmptyParams, FrameDecoder, Method,
-    MintChildKeyParams, MintChildKeyResult, PeerRelayPunchEvent, PeerRelayWakeParams,
-    PeerRelaysEvent, PushEvent, RegisterLock, RegisterParams, RegisterResult, ReportEventsParams,
-    ReportPathsParams, ServerFrame, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
+    MintChildKeyParams, MintChildKeyResult, PeerRelayPunchEvent, PeerRelaysEvent, PushEvent,
+    RegisterLock, RegisterParams, RegisterResult, ReportEventsParams, ServerFrame,
+    SetEndpointsParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinSecret, JoinToken, NodeId, NodeName, Tag};
@@ -151,9 +151,9 @@ pub enum ControlEvent {
     /// The key exchange group the control connection just negotiated.
     KeyExchange(Option<String>),
     /// Assigned peer relays and host authorization from the control plane.
-    PeerRelays(PeerRelaysEvent),
+    PeerRelays(Box<PeerRelaysEvent>),
     /// NAT punch or wake coordination event for peer relays.
-    PeerRelayPunch(PeerRelayPunchEvent),
+    PeerRelayPunch(Box<PeerRelayPunchEvent>),
 }
 
 /// Largest number of non-map events held for an application that is not
@@ -217,12 +217,13 @@ impl Outbox {
     /// Returns false when the application dropped its receiver, which the
     /// client reports as a stop.
     fn flush(&mut self, events: &mpsc::Sender<ControlEvent>) -> bool {
-        while let Some(event) = self.queue.front() {
-            match events.try_send(event.clone()) {
-                Ok(()) => {
-                    self.queue.pop_front();
+        while let Some(event) = self.queue.pop_front() {
+            match events.try_send(event) {
+                Ok(()) => {}
+                Err(TrySendError::Full(event)) => {
+                    self.queue.push_front(event);
+                    return true;
                 }
-                Err(TrySendError::Full(_)) => return true,
                 Err(TrySendError::Closed(_)) => {
                     self.closed = true;
                     return false;
@@ -230,9 +231,13 @@ impl Outbox {
             }
         }
         crate::shrink_deque_if_empty(&mut self.queue, 16);
-        if let Some(map) = self.map.as_ref() {
-            match events.try_send(ControlEvent::Netmap(map.clone())) {
-                Ok(()) => self.map = None,
+        if let Some(map) = self.map.take() {
+            match events.try_send(ControlEvent::Netmap(map)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(ControlEvent::Netmap(map))) => {
+                    self.map = Some(map);
+                    return true;
+                }
                 Err(TrySendError::Full(_)) => return true,
                 Err(TrySendError::Closed(_)) => {
                     self.closed = true;
@@ -601,11 +606,8 @@ impl ControlHandle {
 
     /// Declares peer-relay capability and whether this node offers to host peer relays.
     pub async fn set_peer_relay(&self, capable: bool, offer_host: bool) -> Result<(), ErrorObject> {
-        let params = SetPeerRelayParams {
-            capable,
-            offer_host,
-        };
-        self.request(Method::SetPeerRelay, &params)
+        let params = encode_set_peer_relay_params(capable, offer_host)?;
+        self.request_raw(Method::SetPeerRelay, params)
             .await
             .map(|_| ())
     }
@@ -616,11 +618,10 @@ impl ControlHandle {
         direct_peers: Vec<DirectPeerPath>,
         udp_relay_ok: bool,
     ) -> Result<(), ErrorObject> {
-        let params = ReportPathsParams {
-            direct_peers,
-            udp_relay_ok,
-        };
-        self.request(Method::ReportPaths, &params).await.map(|_| ())
+        let params = encode_report_paths_params(&direct_peers, udp_relay_ok)?;
+        self.request_raw(Method::ReportPaths, params)
+            .await
+            .map(|_| ())
     }
 
     /// Requests control-plane NAT punch / wake coordination for peer relay `relay` and `peer`.
@@ -630,8 +631,8 @@ impl ControlHandle {
         peer: NodeId,
         nonce: String,
     ) -> Result<(), ErrorObject> {
-        let params = PeerRelayWakeParams { relay, peer, nonce };
-        self.request(Method::PeerRelayWake, &params)
+        let params = encode_peer_relay_wake_params(relay, peer, &nonce)?;
+        self.request_raw(Method::PeerRelayWake, params)
             .await
             .map(|_| ())
     }
@@ -686,6 +687,21 @@ impl ControlHandle {
         });
     }
 
+    pub(crate) async fn request_raw(
+        &self,
+        method: Method,
+        params: Box<RawValue>,
+    ) -> Result<Box<RawValue>, ErrorObject> {
+        let (reply, wait) = oneshot::channel();
+        self.send(Command::Request {
+            method,
+            params,
+            reply,
+        })
+        .await?;
+        wait_for(wait).await
+    }
+
     async fn request<T: Serialize>(
         &self,
         method: Method,
@@ -697,14 +713,7 @@ impl ControlHandle {
                 "The request parameters could not be encoded.",
             )
         })?;
-        let (reply, wait) = oneshot::channel();
-        self.send(Command::Request {
-            method,
-            params,
-            reply,
-        })
-        .await?;
-        wait_for(wait).await
+        self.request_raw(method, params).await
     }
 
     async fn send(&self, command: Command) -> Result<(), ErrorObject> {
@@ -715,6 +724,127 @@ impl ControlHandle {
             )
         })
     }
+}
+
+#[inline(never)]
+fn raw_json_params(json: String) -> Result<Box<RawValue>, ErrorObject> {
+    RawValue::from_string(json).map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::Internal,
+            "The request parameters could not be encoded.",
+        )
+    })
+}
+
+#[inline(never)]
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for chunk in bytes.chunks(32) {
+        for (i, &b) in chunk.iter().enumerate() {
+            buf[i * 2] = HEX[(b >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..chunk.len() * 2]) {
+            out.push_str(s);
+        }
+    }
+}
+
+#[inline(never)]
+fn push_u16(out: &mut String, mut val: u16) {
+    let mut buf = [0u8; 5];
+    let mut i = 5;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn encode_set_peer_relay_params(
+    capable: bool,
+    offer_host: bool,
+) -> Result<Box<RawValue>, ErrorObject> {
+    let s = match (capable, offer_host) {
+        (true, true) => "{\"capable\":true,\"offer_host\":true}",
+        (true, false) => "{\"capable\":true,\"offer_host\":false}",
+        (false, true) => "{\"capable\":false,\"offer_host\":true}",
+        (false, false) => "{\"capable\":false,\"offer_host\":false}",
+    };
+    raw_json_params(s.to_owned())
+}
+
+#[inline(never)]
+pub(crate) fn encode_report_paths_params(
+    direct_peers: &[DirectPeerPath],
+    udp_relay_ok: bool,
+) -> Result<Box<RawValue>, ErrorObject> {
+    let mut json = String::with_capacity(40 + direct_peers.len() * 88);
+    json.push_str("{\"direct_peers\":[");
+    for (i, entry) in direct_peers.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push_str("{\"peer\":\"");
+        push_hex(&mut json, entry.peer.as_bytes());
+        json.push_str("\",\"rtt_ms\":");
+        push_u16(&mut json, entry.rtt_ms);
+        json.push('}');
+    }
+    json.push_str("],\"udp_relay_ok\":");
+    json.push_str(if udp_relay_ok { "true" } else { "false" });
+    json.push('}');
+    raw_json_params(json)
+}
+
+#[inline(never)]
+pub(crate) fn encode_peer_relay_wake_params(
+    relay: NodeId,
+    peer: NodeId,
+    nonce: &str,
+) -> Result<Box<RawValue>, ErrorObject> {
+    let mut json = String::with_capacity(180);
+    json.push_str("{\"relay\":\"");
+    push_hex(&mut json, relay.as_bytes());
+    json.push_str("\",\"peer\":\"");
+    push_hex(&mut json, peer.as_bytes());
+    json.push_str("\",\"nonce\":\"");
+    for b in nonce.bytes() {
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidParams,
+                "invalid wake nonce",
+            ));
+        }
+    }
+    json.push_str(nonce);
+    json.push_str("\"}");
+    raw_json_params(json)
+}
+
+#[inline(never)]
+pub(crate) fn encode_peer_relay_wake_nonce_params(
+    relay: NodeId,
+    peer: NodeId,
+    nonce: latchet_proto::relay::Nonce,
+) -> Result<Box<RawValue>, ErrorObject> {
+    let mut json = String::with_capacity(180);
+    json.push_str("{\"relay\":\"");
+    push_hex(&mut json, relay.as_bytes());
+    json.push_str("\",\"peer\":\"");
+    push_hex(&mut json, peer.as_bytes());
+    json.push_str("\",\"nonce\":\"");
+    push_hex(&mut json, &nonce);
+    json.push_str("\"}");
+    raw_json_params(json)
 }
 
 async fn wait_for(
@@ -1310,7 +1440,7 @@ impl ControlClient {
                                 }
                                 PushEvent::PeerRelays(ev) => {
                                     let _ = view.on_other_event();
-                                    outbox.push(ControlEvent::PeerRelays(*ev));
+                                    outbox.push(ControlEvent::PeerRelays(ev));
                                     if !outbox.flush(events) {
                                         return Ok(Attempt::Stopped);
                                     }
@@ -1318,7 +1448,7 @@ impl ControlClient {
                                 }
                                 PushEvent::PeerRelayPunch(ev) => {
                                     let _ = view.on_other_event();
-                                    outbox.push(ControlEvent::PeerRelayPunch(*ev));
+                                    outbox.push(ControlEvent::PeerRelayPunch(ev));
                                     if !outbox.flush(events) {
                                         return Ok(Attempt::Stopped);
                                     }

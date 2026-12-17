@@ -732,8 +732,12 @@ struct Inner {
     services_dirty: AtomicBool,
     /// True when `set_peer_relay` needs to be sent by `publish_loop`.
     peer_relay_dirty: AtomicBool,
-    /// Outbound channel for `peer_relay_wake` requests from `PathLayer`.
-    peer_relay_wake_tx: mpsc::Sender<latchet_proto::control::PeerRelayWakeParams>,
+    /// True when `report_paths` should be checked and sent by `publish_loop`.
+    paths_report_dirty: AtomicBool,
+    /// True when `publish_loop` should forget its last sent `report_paths` snapshot (reconnect).
+    paths_report_reset: AtomicBool,
+    /// Shared queue of pending `peer_relay_wake` requests from `PathLayer` (wakes `dirty_services`).
+    peer_relay_wakes: Arc<Mutex<Vec<(NodeId, NodeId, latchet_proto::relay::Nonce)>>>,
     /// Optional daemon peer-relay host hook installed before or after `start_network`.
     #[cfg(feature = "daemon")]
     peer_relay_host: RwLock<Option<Arc<dyn path::peer_relay::PeerRelayHost>>>,
@@ -1333,7 +1337,6 @@ impl Node {
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (reports, report_rx) = mpsc::channel(REPORT_QUEUE);
         let (dirty_services, dirty_rx) = mpsc::channel(4);
-        let (peer_relay_wake_tx, peer_relay_wake_rx) = mpsc::channel(16);
         let (connection, _) = watch::channel(ConnectionState::Connecting);
         let (map_version, _) = watch::channel(0u64);
         let (silent, _) = watch::channel(false);
@@ -1360,7 +1363,9 @@ impl Node {
                 peer_relay_server_supported: AtomicBool::new(true),
                 services_dirty: AtomicBool::new(false),
                 peer_relay_dirty: AtomicBool::new(false),
-                peer_relay_wake_tx,
+                paths_report_dirty: AtomicBool::new(false),
+                paths_report_reset: AtomicBool::new(false),
+                peer_relay_wakes: Arc::new(Mutex::new(Vec::new())),
                 #[cfg(feature = "daemon")]
                 peer_relay_host: RwLock::new(None),
                 last_peer_relays: Mutex::new(None),
@@ -1406,11 +1411,7 @@ impl Node {
         let tasks = vec![
             tokio::spawn(dispatch_loop(node.inner.clone(), control_rx)),
             tokio::spawn(report_loop(node.inner.clone(), report_rx)),
-            tokio::spawn(publish_loop(
-                node.inner.clone(),
-                dirty_rx,
-                peer_relay_wake_rx,
-            )),
+            tokio::spawn(publish_loop(node.inner.clone(), dirty_rx)),
             tokio::spawn(control_supervisor(node.inner.clone(), control_events)),
         ];
         lock(&node.inner.tasks).extend(tasks);
@@ -1733,6 +1734,7 @@ impl Node {
     }
 
     /// Latest `host_allowed` value received from the control plane.
+    #[cfg(feature = "daemon")]
     pub fn peer_relay_host_allowed(&self) -> bool {
         read(&self.inner.path)
             .as_ref()
@@ -1865,7 +1867,10 @@ impl Node {
         *write(&self.inner.path) = Some(path.clone());
         *write(&self.inner.path_shutdown) = Some(shutdown);
         *write(&self.inner.data_plane) = plane.clone();
-        path.set_peer_relay_wake_tx(self.inner.peer_relay_wake_tx.clone());
+        path.set_peer_relay_wake_sink(
+            self.inner.peer_relay_wakes.clone(),
+            self.inner.dirty_services.clone(),
+        );
         #[cfg(feature = "daemon")]
         if let Some(host) = read(&self.inner.peer_relay_host).clone() {
             path.install_peer_relay_host(host);
@@ -1874,7 +1879,7 @@ impl Node {
         // socket and loads the relay ticket, so it happens before the session
         // layer can accept anything.
         self.add_netmap_sink(Arc::new(PathSink { path: path.clone() }));
-        if let Some(ev) = lock(&self.inner.last_peer_relays).clone() {
+        if let Some(ev) = lock(&self.inner.last_peer_relays).take() {
             path.on_peer_relays_event(ev);
         }
         self.attach_socket(path.socket())?;
@@ -1970,9 +1975,6 @@ impl Node {
             let mut ticker = tokio::time::interval(ENDPOINT_REFRESH);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut published: Option<(Vec<Endpoint>, Option<RelayId>)> = None;
-            let mut reported_paths: Option<(Vec<latchet_proto::control::DirectPeerPath>, bool)> =
-                None;
-            let mut last_paths_report = std::time::Instant::now() - Duration::from_secs(10);
             let mut paths: HashMap<[u8; 32], PathInfo> = HashMap::new();
             loop {
                 if *silent.borrow_and_update() {
@@ -1996,7 +1998,7 @@ impl Node {
                         }
                         if !states.borrow_and_update().is_registered() {
                             published = None;
-                            reported_paths = None;
+                            inner.paths_report_reset.store(true, Ordering::Release);
                             continue;
                         }
                     }
@@ -2016,56 +2018,27 @@ impl Node {
                 if let Some(lock) = write(&inner.lock).as_mut() {
                     lock.warn_if_policy_expiring(unix_now());
                 }
-                let snapshot = (path.candidates().await, path.home_relay());
-                if published.as_ref() != Some(&snapshot) {
-                    if let Some(handle) = inner.control_handle() {
-                        match handle
-                            .set_endpoints(snapshot.0.clone(), snapshot.1.clone())
-                            .await
-                        {
-                            Ok(()) => {
-                                debug!(
-                                    candidates = snapshot.0.len(),
-                                    home_relay = ?snapshot.1,
-                                    "published the candidates and home relay"
-                                );
-                                published = Some(snapshot);
-                            }
-                            // The next tick retries; the server rate limits this
-                            // method to one call every two seconds.
-                            Err(error) if error.code == ErrorCode::RateLimited => {
-                                debug!("publishing the candidates was rate limited; retrying");
-                            }
-                            Err(error) => debug!(%error, "publishing the candidates failed"),
-                        }
-                    }
-                }
+                let candidates = path.candidates().await;
+                let home = path.home_relay();
+                let snapshot = (candidates.clone(), home.clone());
                 report_path_changes(&inner, &path, &mut paths);
-                if inner.peer_relay_server_supported.load(Ordering::Acquire)
-                    && last_paths_report.elapsed() >= Duration::from_secs(5)
-                {
-                    let report = path.direct_paths_report();
-                    if reported_paths.as_ref() != Some(&report) {
-                        if let Some(handle) = inner.control_handle() {
-                            match handle.report_paths(report.0.clone(), report.1).await {
-                                Ok(()) => {
-                                    reported_paths = Some(report);
-                                    last_paths_report = std::time::Instant::now();
-                                }
-                                Err(error) if error.code == ErrorCode::UnknownMethod => {
-                                    inner
-                                        .peer_relay_server_supported
-                                        .store(false, Ordering::Release);
-                                    path.on_peer_relay_server_unsupported();
-                                }
-                                Err(error) if error.code == ErrorCode::RateLimited => {
-                                    last_paths_report = std::time::Instant::now();
-                                }
-                                Err(error) => {
-                                    debug!(%error, "reporting direct paths failed");
-                                }
-                            }
-                        }
+                if inner.peer_relay_server_supported.load(Ordering::Acquire) {
+                    inner.paths_report_dirty.store(true, Ordering::Release);
+                    let _ = inner.dirty_services.try_send(());
+                }
+                if published.as_ref() == Some(&snapshot) {
+                    continue;
+                }
+                let Some(handle) = inner.control_handle() else {
+                    continue;
+                };
+                match handle.set_endpoints(candidates, home).await {
+                    Ok(()) => published = Some(snapshot),
+                    Err(error) if error.code == ErrorCode::RateLimited => {
+                        debug!("publishing the candidates was rate limited; retrying");
+                    }
+                    Err(error) => {
+                        debug!(%error, "publishing the candidates failed");
                     }
                 }
             }
@@ -3099,14 +3072,15 @@ async fn dispatch_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<ControlEven
             ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(&inner, key),
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
             ControlEvent::PeerRelays(event) => {
-                *lock(&inner.last_peer_relays) = Some(event.clone());
                 if let Some(path) = read(&inner.path).as_ref() {
-                    path.on_peer_relays_event(event);
+                    path.on_peer_relays_event(*event);
+                } else {
+                    *lock(&inner.last_peer_relays) = Some(*event);
                 }
             }
             ControlEvent::PeerRelayPunch(event) => {
                 if let Some(path) = read(&inner.path).as_ref() {
-                    path.on_peer_relay_punch_event(event);
+                    path.on_peer_relay_punch_event(*event);
                 }
             }
         }
@@ -3461,136 +3435,150 @@ async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent
 }
 
 /// Publishes the ports this node listens on, peer-relay capability declarations,
-/// and on-demand peer-relay NAT punch / wake requests, coalescing bursts of changes.
-async fn publish_loop(
-    inner: Arc<Inner>,
-    mut dirty: mpsc::Receiver<()>,
-    mut wakes: mpsc::Receiver<latchet_proto::control::PeerRelayWakeParams>,
-) {
+/// verified direct-path reports, and on-demand peer-relay NAT punch / wake requests,
+/// coalescing bursts of changes.
+async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
+    use latchet_proto::control::Method;
     let mut silent = inner.silent.subscribe();
-    loop {
-        if inner.is_stopped() {
-            return;
+    let mut reported_paths: Option<(Vec<latchet_proto::control::DirectPeerPath>, bool)> = None;
+    let mut last_paths_report = std::time::Instant::now() - Duration::from_secs(10);
+    while dirty.recv().await.is_some() {
+        // A listener or capability set often changes in bursts; one request per burst
+        // stays inside the protocol's rate limit. Skip the delay when a wake is queued.
+        if lock(&inner.peer_relay_wakes).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        if *silent.borrow_and_update() {
-            if silent.changed().await.is_err() || inner.is_stopped() {
-                return;
-            }
+        while dirty.try_recv().is_ok() {}
+        if inner.is_stopped() || *silent.borrow_and_update() {
             continue;
         }
-        tokio::select! {
-            dirty_msg = dirty.recv() => {
-                if dirty_msg.is_none() {
-                    return;
-                }
-                // A listener or capability set often changes in bursts; one request per burst
-                // stays inside the protocol's rate limit.
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                while dirty.try_recv().is_ok() {}
-                if inner.is_stopped() || *silent.borrow_and_update() {
-                    continue;
-                }
-                if inner.services_dirty.swap(false, Ordering::AcqRel) {
-                    let mut attempts = 0u32;
-                    loop {
-                        let Some(handle) = inner.control_handle() else {
-                            break;
-                        };
-                        match handle
-                            .set_services(inner.services_snapshot(), inner.offers_snapshot())
-                            .await
-                        {
-                            Ok(()) => break,
-                            Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
-                                attempts += 1;
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                            }
-                            Err(error) => {
-                                debug!(%error, "publishing the services failed");
-                                break;
-                            }
-                        }
-                    }
-                }
-                if inner.peer_relay_dirty.swap(false, Ordering::AcqRel)
-                    && inner.peer_relay_server_supported.load(Ordering::Acquire)
-                {
-                    let mut attempts = 0u32;
-                    loop {
-                        let Some(handle) = inner.control_handle() else {
-                            break;
-                        };
-                        #[cfg(feature = "daemon")]
-                        let offer_host = inner.peer_relay_offer_host.load(Ordering::Acquire);
-                        #[cfg(not(feature = "daemon"))]
-                        let offer_host = false;
-                        match handle.set_peer_relay(true, offer_host).await {
-                            Ok(()) => break,
-                            Err(error) if error.code == ErrorCode::UnknownMethod => {
-                                debug!("control server does not support peer relays; disabling for this connection");
-                                inner
-                                    .peer_relay_server_supported
-                                    .store(false, Ordering::Release);
-                                if let Some(path) = read(&inner.path).as_ref() {
-                                    path.on_peer_relay_server_unsupported();
-                                }
-                                break;
-                            }
-                            Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
-                                attempts += 1;
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                            }
-                            Err(error) => {
-                                debug!(%error, "set_peer_relay failed");
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            wake_msg = wakes.recv() => {
-                let Some(params) = wake_msg else {
-                    return;
-                };
+        let (batch, mut pending_paths) =
+            collect_publish_batch(&inner, &mut reported_paths, last_paths_report);
+        for (method, raw, wake_peer) in batch {
+            let mut attempts = 0u32;
+            loop {
                 if inner.is_stopped()
-                    || *silent.borrow_and_update()
-                    || !inner.peer_relay_server_supported.load(Ordering::Acquire)
+                    || (method != Method::SetServices
+                        && !inner.peer_relay_server_supported.load(Ordering::Acquire))
                 {
-                    continue;
+                    break;
                 }
                 let Some(handle) = inner.control_handle() else {
-                    continue;
+                    break;
                 };
-                match handle
-                    .peer_relay_wake(params.relay, params.peer, params.nonce)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(error) if error.code == ErrorCode::UnknownMethod => {
+                match handle.request_raw(method, raw.clone()).await {
+                    Ok(_) => {
+                        if method == Method::ReportPaths {
+                            reported_paths = pending_paths.take();
+                            last_paths_report = std::time::Instant::now();
+                        }
+                        break;
+                    }
+                    Err(error)
+                        if method != Method::SetServices
+                            && error.code == ErrorCode::UnknownMethod =>
+                    {
                         inner
                             .peer_relay_server_supported
                             .store(false, Ordering::Release);
                         if let Some(path) = read(&inner.path).as_ref() {
                             path.on_peer_relay_server_unsupported();
                         }
+                        break;
                     }
-                    Err(error) if error.code == ErrorCode::Unsupported => {
-                        if let Some(path) = read(&inner.path).as_ref() {
-                            path.on_peer_relay_peer_unsupported(params.peer);
+                    Err(error) if wake_peer.is_some() && error.code == ErrorCode::Unsupported => {
+                        if let (Some(peer), Some(path)) = (wake_peer, read(&inner.path).as_ref()) {
+                            path.on_peer_relay_peer_unsupported(peer);
                         }
+                        break;
+                    }
+                    Err(error)
+                        if method == Method::ReportPaths
+                            && error.code == ErrorCode::RateLimited =>
+                    {
+                        last_paths_report = std::time::Instant::now();
+                        break;
+                    }
+                    Err(error)
+                        if wake_peer.is_none()
+                            && error.code == ErrorCode::RateLimited
+                            && attempts < 2 =>
+                    {
+                        attempts += 1;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                     Err(error) => {
-                        debug!(%error, "peer_relay_wake failed");
+                        debug!(%error, "publish control request failed");
+                        break;
                     }
-                }
-            }
-            changed = silent.changed() => {
-                if changed.is_err() {
-                    return;
                 }
             }
         }
     }
+}
+
+type PathsReportSnapshot = (Vec<latchet_proto::control::DirectPeerPath>, bool);
+type PublishBatch = Vec<(
+    latchet_proto::control::Method,
+    Box<serde_json::value::RawValue>,
+    Option<NodeId>,
+)>;
+
+#[inline(never)]
+fn collect_publish_batch(
+    inner: &Inner,
+    reported_paths: &mut Option<PathsReportSnapshot>,
+    last_paths_report: std::time::Instant,
+) -> (PublishBatch, Option<PathsReportSnapshot>) {
+    use latchet_proto::control::{Method, SetServicesParams};
+    let mut batch = Vec::new();
+    let mut pending_paths = None;
+    if inner.services_dirty.swap(false, Ordering::AcqRel) {
+        let params = SetServicesParams {
+            services: inner.services_snapshot(),
+            offers: inner.offers_snapshot(),
+        };
+        if let Ok(raw) = serde_json::value::to_raw_value(&params) {
+            batch.push((Method::SetServices, raw, None));
+        }
+    }
+    let pr_supported = inner.peer_relay_server_supported.load(Ordering::Acquire);
+    if inner.peer_relay_dirty.swap(false, Ordering::AcqRel) && pr_supported {
+        #[cfg(feature = "daemon")]
+        let offer_host = inner.peer_relay_offer_host.load(Ordering::Acquire);
+        #[cfg(not(feature = "daemon"))]
+        let offer_host = false;
+        if let Ok(raw) = crate::control::encode_set_peer_relay_params(true, offer_host) {
+            batch.push((Method::SetPeerRelay, raw, None));
+        }
+    }
+    if inner.paths_report_reset.swap(false, Ordering::AcqRel) {
+        *reported_paths = None;
+    }
+    if inner.paths_report_dirty.swap(false, Ordering::AcqRel)
+        && pr_supported
+        && last_paths_report.elapsed() >= Duration::from_secs(5)
+    {
+        if let Some(path) = read(&inner.path).as_ref() {
+            let report = path.direct_paths_report();
+            if reported_paths.as_ref() != Some(&report) {
+                if let Ok(raw) = crate::control::encode_report_paths_params(&report.0, report.1) {
+                    batch.push((Method::ReportPaths, raw, None));
+                    pending_paths = Some(report);
+                }
+            }
+        }
+    }
+    let wakes = std::mem::take(&mut *lock(&inner.peer_relay_wakes));
+    if pr_supported {
+        for (relay, peer, nonce) in wakes {
+            if let Ok(raw) = crate::control::encode_peer_relay_wake_nonce_params(relay, peer, nonce)
+            {
+                batch.push((Method::PeerRelayWake, raw, Some(peer)));
+            }
+        }
+    }
+    (batch, pending_paths)
 }
 
 /// Reports observed connection events to the server in batches.

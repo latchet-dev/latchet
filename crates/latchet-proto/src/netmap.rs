@@ -626,15 +626,36 @@ impl PeerRelayTicketPayload {
     }
 
     /// Parses a bounded peer-relay ticket using the strict wire JSON profile.
+    #[inline(never)]
     pub fn decode(bytes: &[u8]) -> Result<Self, NetmapError> {
         if bytes.len() > MAX_TICKET_PAYLOAD {
             return Err(NetmapError::TicketPayload);
         }
-        let payload: Self = json::from_slice(bytes).map_err(|_| NetmapError::TicketPayload)?;
-        if payload.node == payload.relay {
+        json::validate(bytes).map_err(|_| NetmapError::TicketPayload)?;
+        let text = std::str::from_utf8(bytes).map_err(|_| NetmapError::TicketPayload)?;
+        let val = json::parse_value_str(text).ok_or(NetmapError::TicketPayload)?;
+        let obj = val.as_object().ok_or(NetmapError::TicketPayload)?;
+        if obj.len() != 4 {
             return Err(NetmapError::TicketPayload);
         }
-        Ok(payload)
+        let node = json::map_node_id(obj, "node").ok_or(NetmapError::TicketPayload)?;
+        let net = json::map_str(obj, "net")
+            .and_then(|s| NetworkId::parse(s).ok())
+            .ok_or(NetmapError::TicketPayload)?;
+        let relay = json::map_node_id(obj, "relay").ok_or(NetmapError::TicketPayload)?;
+        let exp = obj
+            .get("exp")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(NetmapError::TicketPayload)?;
+        if node == relay {
+            return Err(NetmapError::TicketPayload);
+        }
+        Ok(Self {
+            node,
+            net,
+            relay,
+            exp,
+        })
     }
 }
 
@@ -940,9 +961,14 @@ pub struct Netmap {
 
 /// Stable peer-relay display identifier: `"pr-"` + first 16 lowercase hex chars of `key`.
 pub fn peer_relay_id(key: NodeId) -> RelayId {
-    let hex = key.to_hex();
-    let id = format!("pr-{}", &hex[..16]);
-    RelayId::parse(&id).expect("pr-<16 lowercase hex> is always a valid RelayId")
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 19];
+    buf[..3].copy_from_slice(b"pr-");
+    for (i, &b) in key.as_bytes()[..8].iter().enumerate() {
+        buf[3 + i * 2] = HEX[(b >> 4) as usize];
+        buf[4 + i * 2] = HEX[(b & 0x0f) as usize];
+    }
+    RelayId(std::str::from_utf8(&buf).unwrap_or_default().to_owned())
 }
 
 /// How the node chooses to reach a peer.

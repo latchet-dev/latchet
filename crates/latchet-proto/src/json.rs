@@ -65,6 +65,38 @@ pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, JsonError> {
     serde_json::from_slice(bytes).map_err(|_| JsonError::Schema)
 }
 
+/// Parses a JSON string as `serde_json::Value` through one non-inlined
+/// `serde_json::from_str::<Value>` instantiation so peer-relay decoders share
+/// a single parser instead of monomorphizing per-struct serde visitors.
+#[inline(never)]
+pub(crate) fn parse_value_str(text: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(text).ok()
+}
+
+#[inline(never)]
+pub(crate) fn map_str<'a>(
+    m: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    m.get(key)?.as_str()
+}
+
+#[inline(never)]
+pub(crate) fn map_node_id(
+    m: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<crate::identity::NodeId> {
+    crate::identity::NodeId::from_hex(map_str(m, key)?).ok()
+}
+
+#[inline(never)]
+pub(crate) fn has_only_keys(
+    m: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+) -> bool {
+    m.keys().all(|k| allowed.contains(&k.as_str()))
+}
+
 /// Enforces the wire JSON profile on an already parsed document.
 ///
 /// Useful when a document is examined generically before being decoded into its
