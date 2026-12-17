@@ -626,7 +626,11 @@ step=delete-online-connector
 kc -n latchet-system delete connector cluster-router aa-1 aa-2 aa-3 aa-4
 wait_for 60 'sidecar logout' server_lacks_node pod-web-default
 wait_for 60 'router logout' server_lacks_node cluster-router
-no_router() { [ -z "$(kc -n latchet-system get deploy,rs,pod,netpol -l latchet.dev/connector -o name)" ]; }
+no_router() {
+    local remaining
+    remaining=$(kc -n latchet-system get deploy,rs,pod,netpol -l latchet.dev/connector -o name) || return 1
+    [ -z "$remaining" ]
+}
 wait_for 60 'router cleanup' no_router
 kc delete secret latchet-sidecar-join
 
