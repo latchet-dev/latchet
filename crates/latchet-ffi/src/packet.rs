@@ -62,11 +62,11 @@ use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
 use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
-use latchet_tun::mapping::{MappingTable, ipv4_route_targets, route_for_hostname};
+use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
 use latchet_tun::pinned::PinnedNames;
 use latchet_tun::{
-    Config as StackConfig, Event, IpPacketIo, Responder, Stack, TcpFlow, UdpFlow, lock_responder,
-    run,
+    lock_responder, run, Config as StackConfig, Event, IpPacketIo, Responder, Stack, TcpFlow,
+    UdpFlow,
 };
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -75,8 +75,8 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::convert::{require_out, write_out, write_string_out};
 use crate::error::FfiError;
-use crate::handle::{Entry, registry};
-use crate::{LatchetNode, call, node_of, runtime};
+use crate::handle::{registry, Entry};
+use crate::{call, node_of, runtime, LatchetNode};
 
 /// An opaque handle to one attached packet interface.
 ///
