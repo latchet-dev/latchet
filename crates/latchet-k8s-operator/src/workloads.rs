@@ -1,7 +1,7 @@
 //! Isolated ephemeral workloads. Credentials are references, never secret data.
 use crate::{
     config::OperatorConfig,
-    k8s::{K8sApi, K8sClient},
+    k8s::{encode_query_value, K8sApi, K8sClient},
 };
 use latchet_proto::{identity::NodeName, ip::Ipv4Cidr};
 use serde_json::{json, Value};
@@ -12,7 +12,7 @@ pub fn container(cfg: &OperatorConfig, secret: &str, key: &str, args: Vec<String
         "args":args,
         "env":[{"name":"LATCHET_STATE_DIR","value":"/var/lib/latchet/node"},{"name":"LATCHET_JOIN","valueFrom":{"secretKeyRef":{"name":secret,"key":key}}}],
         "volumeMounts":[{"name":"latchet-state","mountPath":"/var/lib/latchet"}],
-        "resources":{"requests":{"cpu":cfg.proxy_cpu_request,"memory":cfg.proxy_memory_request},"limits":{"memory":cfg.proxy_memory_limit}},
+        "resources":{"requests":{"cpu":cfg.proxy_cpu_request,"memory":cfg.proxy_memory_request},"limits":{"cpu":cfg.proxy_cpu_request,"memory":cfg.proxy_memory_limit}},
         "securityContext":{"runAsNonRoot":true,"runAsUser":10001,"runAsGroup":10001,
           "readOnlyRootFilesystem":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}}})
 }
@@ -27,17 +27,32 @@ pub async fn connectors(api: Arc<K8sClient>, cfg: OperatorConfig, secret: String
         cfg.proxy_namespace
     );
     loop {
-        match api.request("GET", &path, None, None).await {
-            Ok(resp) if resp.status == 200 && resp.body["items"].is_array() => {
-                for item in resp.body["items"].as_array().unwrap() {
-                    if item["metadata"]["deletionTimestamp"].is_null()
-                        && reconcile(&*api, &cfg, &secret, &key, item).await.is_none()
-                    {
-                        tracing::warn!("Could not reconcile a Connector. Check its name, ranges and operator permissions.");
-                    }
+        // Four maximum-sized Kubernetes objects fit below the client's 8 MiB cap.
+        let mut cursor = String::new();
+        loop {
+            let page = format!("{path}?limit=4&continue={}", encode_query_value(&cursor));
+            let response = api.request("GET", &page, None, None).await;
+            let Some(body) = response.ok().filter(|r| r.status == 200).map(|r| r.body) else {
+                tracing::warn!("Cannot list Connectors. Check the CRD and operator permissions.");
+                break;
+            };
+            let Some(items) = body["items"].as_array() else {
+                break;
+            };
+            for item in items {
+                if item["metadata"]["deletionTimestamp"].is_null()
+                    && reconcile(&*api, &cfg, &secret, &key, item).await.is_none()
+                {
+                    tracing::warn!("Could not reconcile a Connector. Check its name, ranges and operator permissions.");
                 }
             }
-            _ => tracing::warn!("Cannot list Connectors. Check the CRD and operator permissions."),
+            let Some(next) = body["metadata"]["continue"]
+                .as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 4096 && *s != cursor)
+            else {
+                break;
+            };
+            cursor = next.into();
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }

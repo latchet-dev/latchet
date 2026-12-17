@@ -75,7 +75,7 @@ metadata:
   labels:
     {{- include "latchet-operator.labels" . | nindent 4 }}
 rules:
-  {{- if .Values.connectors.enabled }}
+  {{- if (.Values.connectors | default dict).enabled }}
   - apiGroups: ["latchet.dev"]
     resources: ["connectors"]
     verbs: ["list"]

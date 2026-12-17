@@ -40,7 +40,7 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
 | `injection.rotateSeconds` | `86400` | Replace the in-memory serving key and certificate every 30 to 604800 seconds. |
 | `connectors.enabled` | `false` | Reconcile Connectors in the release namespace using the static join Secret. |
 
-Both features require self-hosted credentials. Injection grants Pod list and
+Both features require self-hosted credentials. Injection grants get on the named sidecar Secret, Pod list and
 Event create in the application namespace and patch on the release's named
 MutatingWebhookConfiguration. Kubernetes cannot restrict patch to the CA field.
 Connectors add only list on Connectors in the release namespace. Restrict

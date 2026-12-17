@@ -1,6 +1,6 @@
-{{- if .Values.injection.namespace }}
+{{- if (.Values.injection | default dict).namespace }}
 {{- $name := include "latchet-operator.fullname" . }}
-{{- $ns := .Values.injection.namespace }}
+{{- $ns := (.Values.injection | default dict).namespace }}
 {{- if or (eq $ns .Release.Namespace) (hasPrefix "kube-" $ns) (not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $ns)) }}
 {{- fail "Choose an application namespace separate from the operator and Kubernetes system namespaces." }}
 {{- end }}
@@ -74,6 +74,10 @@ metadata:
   name: {{ $id }}-events
   namespace: {{ $ns | quote }}
 rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["latchet-sidecar-join"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["list"]

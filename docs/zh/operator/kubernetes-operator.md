@@ -1,4 +1,4 @@
-<!-- source-sha256: bb47723466c9a2f2b56ca5ae651f1dee38a625c35b30a6ccfb5f464fc2a1b648 -->
+<!-- source-sha256: ced1ed56f73c18ee4dde98ac2d8e8e2eb112ebb0d8c3fa925e0c09cab2f42dd7 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个受管 `Service` 对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -137,7 +137,7 @@ spec:
 ## 安全边界
 
 * **按 Service 隔离**：每个 `Service` 独占代理 `Deployment`、内存 Ed25519 私钥（不落盘也不写进 `Secret`）、`ServiceAccount`，以及仅通过 `resourceNames` 限定到自身状态 `ConfigMap` 的 `Role`。
-* **最小权限 RBAC**：自建模式下 operator 不需要任何 `Secret` 读写权限，也不持有 `pods/exec`。
+* **最小权限 RBAC**：自托管模式下，管理 Service 和 Connector 无须访问 Secret。开启注入后，算子只能读取应用命名空间的 `latchet-sidecar-join`，没有 `pods/exec` 权限。
 * **发布代理默认拒绝入站**：expose 与 LoadBalancer 代理只主动向外建连，均附带全拒绝入站 `NetworkPolicy`。
 
 ## 自动注入 sidecar
@@ -146,11 +146,11 @@ spec:
 
 ```sh
 printf '%s' "$LATCHET_SIDECAR_JOIN" | kubectl -n default create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin
-helm upgrade latchet-operator packaging/helm/latchet-operator -n latchet-system --reuse-values --set injection.namespace=default --set connectors.enabled=true
+helm upgrade latchet-operator packaging/helm/latchet-operator -n latchet-system --reset-then-reuse-values --set injection.namespace=default --set connectors.enabled=true
 kubectl apply -f packaging/kubernetes/operator-examples/04-sidecar.yaml
 ```
 
-只有新建且带有 `latchet.dev/inject: "true"` 注解的 Pod 才会注入 sidecar。请选择长期运行的 Linux Pod，使用独立的网络和进程命名空间。示例在 `pod-web-default` 上发布 TCP 端口 80，并把回环地址的 15432 端口转发到 `k8s-a:15432`。在 `latchet.dev/publish` 中填写端口，在 `latchet.dev/forward` 中填写 `本机端口=节点名:目标端口`，多项用英文逗号隔开。管理员需要在策略中逐项放行。请预留容器名 `latchet` 和卷名 `latchet-state`。
+只有新建且带有 `latchet.dev/inject: "true"` 注解的 Pod 才会注入 sidecar。请选择长期运行的 Linux Pod，使用独立的网络和进程命名空间。示例在 `pod-web-default` 上发布 TCP 端口 80，并把回环地址的 15432 端口转发到 `k8s-a:15432`。在 `latchet.dev/publish` 中填写端口，在 `latchet.dev/forward` 中填写 `本机端口=节点名:目标端口`，多项用英文逗号隔开。管理员需要在策略中逐项放行。缺少加入密钥时，算子会跳过注入。请为 sidecar 预留资源配额，CPU 上限与代理的 CPU 请求量相同。请预留容器名 `latchet` 和卷名 `latchet-state`。
 
 算子启动时在内存中生成 TLS 私钥和证书，每天轮换。准入请求最多等 2 秒，注入失败时照常创建 Pod。算子恢复后，查看 Pod 有没有 `InjectionSkipped` 事件。修复注解或 webhook 后重新创建 Pod。算子检查前就已删除的 Pod 收不到事件。
 

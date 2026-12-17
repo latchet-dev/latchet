@@ -381,7 +381,6 @@ assert c["securityContext"]["capabilities"]["drop"] == ["ALL"]
 
 step=webhook-outage
 examples="$ROOT_DIR/packaging/kubernetes/operator-examples"
-printf '%s' "$op_join_token" | kc create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin >/dev/null
 kc -n latchet-system scale deployment latchet-operator --replicas=0
 kc -n latchet-system wait --for=delete pod -l app.kubernetes.io/name=latchet-operator --timeout=60s
 sed 's/name: web$/name: missed/' "$examples/04-sidecar.yaml" | kc create -f -
@@ -396,10 +395,28 @@ injected() {
     sed 's/name: web$/name: dryprobe/' "$examples/04-sidecar.yaml" |
         kc create --dry-run=server -f - -o jsonpath='{.spec.containers[*].name}' | grep -q latchet
 }
+step=missing-join-secret
+sed 's/name: web$/name: no-key/' "$examples/04-sidecar.yaml" | kc create -f -
+kc wait --for=condition=Ready pod/no-key --timeout=60s
+[ "$(kc get pod no-key -o jsonpath='{.spec.containers[*].name}')" = no-key ]
+missing_warning() { kc get events --field-selector involvedObject.name=no-key,reason=InjectionSkipped -o name | grep -q injection; }
+wait_for 45 'missing credential warning' missing_warning
+kc delete pod no-key --wait=false
+printf '%s' "$op_join_token" | kc create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin >/dev/null
 wait_for 45 'working Pod admission' injected
 initial=$(bundle)
 [ -n "$initial" ]
-kc create -f - < "$examples/04-sidecar.yaml"
+step=cpu-quota
+kc create quota sidecar --hard=limits.cpu=2
+sed '/image: nginx/a\
+      resources: {limits: {cpu: 100m}}' "$examples/04-sidecar.yaml" | kc create -f -
+kc wait --for=condition=Ready pod/web --timeout=60s
+kc delete quota sidecar
+# Keep the target on the second API page. Empty offers use no router Pods.
+step=connector-pagination
+for n in 1 2 3 4; do
+    sed "s/cluster-router/aa-$n/;s|10.43.0.0/16|10.43.0.1/16|" "$examples/05-connector.yaml" | kc create -f -
+done
 kc create -f - < "$examples/05-connector.yaml"
 step=connector-registration
 wait_for 60 'router online' server_has_online_node cluster-router
@@ -534,7 +551,10 @@ step=connector-traffic
 wait_for 45 'approved route' route_forward 18103
 wait_for 45 'ClusterIP via router' fetch_web 18103
 kc delete pod web --wait=true
-kc -n latchet-system delete connector cluster-router
+step=withdraw-offer
+kc -n latchet-system patch connector cluster-router --type=merge -p '{"spec":{"cidrs":["10.43.0.1/16"]}}'
+wait_for 60 'withdrawn second-page router' server_lacks_node cluster-router
+kc -n latchet-system delete connector cluster-router aa-1 aa-2 aa-3 aa-4
 wait_for 60 'sidecar logout' server_lacks_node pod-web-default
 wait_for 60 'router logout' server_lacks_node cluster-router
 no_router() { [ -z "$(kc -n latchet-system get deploy,rs,pod,netpol -l latchet.dev/connector -o name)" ]; }

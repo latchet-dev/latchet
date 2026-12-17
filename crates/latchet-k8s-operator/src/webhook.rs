@@ -45,6 +45,7 @@ pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(),
         };
         let slots = Arc::new(Semaphore::new(4));
         let cfg = Arc::new((cfg, ns));
+        let admission_api = api.clone();
         let (tx, mut rx) = tokio::sync::watch::channel(None::<TlsAcceptor>);
         tokio::spawn(async move {
             let mut previous = String::new();
@@ -81,9 +82,10 @@ pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(),
                 continue;
             };
             let cfg = cfg.clone();
+            let api = admission_api.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                let request = serve(tls, stream, &cfg.0, &cfg.1);
+                let request = serve(tls, stream, &cfg.0, &cfg.1, &api);
                 let _ = timeout(Duration::from_secs(2), request).await;
             });
         }
@@ -96,6 +98,7 @@ async fn serve(
     stream: tokio::net::TcpStream,
     cfg: &OperatorConfig,
     ns: &str,
+    api: &K8sClient,
 ) -> Option<()> {
     let mut conn = tls.accept(stream).await.ok()?;
     let mut raw = Vec::new();
@@ -119,7 +122,17 @@ async fn serve(
     }
     raw.resize(offset + size, 0);
     conn.read_exact(&mut raw[have..]).await.ok()?;
-    let body = review(&raw[offset..], cfg, ns)?;
+    // Only the fixed Secret in the configured namespace may be inspected.
+    // No request field selects the credential or the API path.
+    let path = format!("/api/v1/namespaces/{ns}/secrets/latchet-sidecar-join");
+    let ready = api.request("GET", &path, None, None).await.is_ok_and(|r| {
+        r.status == 200
+            && r.body["metadata"]["deletionTimestamp"].is_null()
+            && r.body["data"]["LATCHET_JOIN"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+    });
+    let body = review(&raw[offset..], cfg, ns, ready)?;
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -189,7 +202,7 @@ pub fn framing(raw: &[u8]) -> Option<(usize, usize)> {
     Some((end + 4, size.filter(|n| (1..=LIMIT).contains(n))?))
 }
 
-pub fn review(raw: &[u8], cfg: &OperatorConfig, ns: &str) -> Option<Vec<u8>> {
+pub fn review(raw: &[u8], cfg: &OperatorConfig, ns: &str, ready: bool) -> Option<Vec<u8>> {
     if raw.len() > LIMIT {
         return None;
     }
@@ -199,7 +212,8 @@ pub fn review(raw: &[u8], cfg: &OperatorConfig, ns: &str) -> Option<Vec<u8>> {
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128)?;
     let mut response = json!({"uid":uid,"allowed":true});
-    if request["namespace"] == ns
+    if ready
+        && request["namespace"] == ns
         && request["operation"] == "CREATE"
         && request["kind"]["kind"] == "Pod"
     {
@@ -350,7 +364,7 @@ async fn observe(api: Arc<K8sClient>, ns: String) {
                 let event = json!({"apiVersion":"v1","kind":"Event","metadata":{"name":format!("injection-{uid}"),"namespace":ns,"ownerReferences":[owner]},
                     "involvedObject":{"apiVersion":"v1","kind":"Pod","name":name,"uid":uid,"namespace":ns},
                     "reason":"InjectionSkipped","type":"Warning","source":{"component":"latchet-operator"},
-                    "message":"Latchet sidecar missing. Check Pod annotations and webhook availability, then recreate the Pod."});
+                    "message":"Latchet sidecar missing. Check the join Secret, Pod annotations and webhook availability, then recreate the Pod."});
                 let _ = api
                     .request(
                         "POST",
@@ -407,7 +421,7 @@ mod tests {
         let mut pod = json!({"metadata":{"name":"demo","annotations":{"latchet.dev/inject":"true","latchet.dev/publish":"80"}},"spec":{"containers":[{"name":"web"}]}});
         let admit = |pod: &Value| {
             let request = json!({"request":{"uid":"review","operation":"CREATE","namespace":"apps","kind":{"kind":"Pod"},"object":pod}});
-            let bytes = review(&serde_json::to_vec(&request).unwrap(), &cfg, "apps").unwrap();
+            let bytes = review(&serde_json::to_vec(&request).unwrap(), &cfg, "apps", true).unwrap();
             let reply: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(reply["response"]["allowed"], true);
             reply["response"]["patch"].is_string()

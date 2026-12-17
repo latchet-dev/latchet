@@ -174,8 +174,9 @@ Allowed pods reach the remote private node through ordinary Kubernetes DNS
   own ephemeral in-memory Ed25519 key (never written to disk or Secrets), its
   own `ServiceAccount`, and a `Role` restricted by `resourceNames` to its own
   non-secret status `ConfigMap`.
-* **Least-privilege operator RBAC:** in self-hosted mode the operator needs no
-  `Secret` permissions at all and never holds `pods/exec`.
+* **Least-privilege operator RBAC:** self-hosted Service and Connector management
+  needs no Secret access. Admission can get only `latchet-sidecar-join` in
+  the application namespace. The operator never holds `pods/exec`.
 * **Default-deny ingress on expose proxies:** expose and LoadBalancer proxies
   receive a deny-all ingress `NetworkPolicy` because they only dial outbound.
 
@@ -188,7 +189,7 @@ in `LATCHET_SIDECAR_JOIN` and create the Secret before enabling admission.
 
 ```sh
 printf '%s' "$LATCHET_SIDECAR_JOIN" | kubectl -n default create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin
-helm upgrade latchet-operator packaging/helm/latchet-operator -n latchet-system --reuse-values --set injection.namespace=default --set connectors.enabled=true
+helm upgrade latchet-operator packaging/helm/latchet-operator -n latchet-system --reset-then-reuse-values --set injection.namespace=default --set connectors.enabled=true
 kubectl apply -f packaging/kubernetes/operator-examples/04-sidecar.yaml
 ```
 
@@ -199,6 +200,8 @@ publishes TCP port 80 on `pod-web-default` and forwards loopback port 15432 to
 `latchet.dev/forward` to comma-separated `local=node:port` entries. Allow
 each connection in admin policy. Reserve the container name `latchet` and
 volume name `latchet-state`. The sidecar references only the local Secret.
+Admission skips injection if its key is missing. Budget for the additional
+container under namespace quotas. Its CPU limit equals the proxy CPU request.
 
 The operator generates a fresh TLS key in memory on startup and rotates it
 daily. Admission fails open after at most two seconds of webhook waiting.
