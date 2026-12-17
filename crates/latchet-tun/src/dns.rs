@@ -803,6 +803,11 @@ impl Responder {
     /// ranges does not exist. Everything else is refused.
     fn answer_reverse(&self, query: &Query, now_ms: u64) -> Option<Vec<u8>> {
         let Some(address) = parse_reverse(&query.name) else {
+            // A packet host forwards refusals. A partial PTR in its block
+            // must stay private even when it does not identify an address.
+            if self.records.block.is_some() && self.owns(&query.name) {
+                return encode(query, RCODE_NXDOMAIN, Answer::None);
+            }
             return encode(query, RCODE_REFUSED, Answer::None);
         };
         let owned_overlay = self
@@ -2011,6 +2016,10 @@ mod tests {
         let zone = format!("{second}.{first}.in-addr.arpa");
         let domains = records.domains();
         assert!(domains.route.contains(&zone), "{:?}", domains.route);
+        for partial in [zone.clone(), format!("42.{zone}")] {
+            let reply = responder.answer(&query(8, &partial, TYPE_PTR), 0).unwrap();
+            assert_eq!(rcode(&reply), RCODE_NXDOMAIN);
+        }
         let v4_zones: Vec<&String> = domains
             .route
             .iter()

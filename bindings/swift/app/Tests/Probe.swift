@@ -103,6 +103,11 @@ struct Probe {
         precondition(v6[31] & 15 == 0 && v6[35] == 0 && resolver.question(v6) == nil)
         let absent = await lookup("absent." + config.suffix, 1)
         precondition(absent[31] & 15 == 3 && resolver.question(absent) == nil)
+        let zone = "\(src[1]).\(src[0]).in-addr.arpa"
+        for name in [zone, "42." + zone] {
+            let ptr = await lookup(name, 12)
+            precondition(ptr[31] & 15 == 3 && resolver.question(ptr) == nil)
+        }
         let outside = await lookup("other.db.example.org", 1)
         precondition(resolver.question(outside) != nil)
         print("Private AAAA, NXDOMAIN and unowned DNS passed")
