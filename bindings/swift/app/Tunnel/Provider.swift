@@ -39,7 +39,7 @@ final class Provider: NEPacketTunnelProvider {
                         try Task.checkCancellation()
                         if !started {
                             started = true
-                            read(packets)
+                            read(packets, resolver)
                             completionHandler(nil)
                         }
                     }
@@ -53,11 +53,14 @@ final class Provider: NEPacketTunnelProvider {
         }
     }
 
-    private func read(_ packets: Packets) {
-        packetFlow.readPackets { [weak self, weak packets] data, _ in
-            guard let self, let packets else { return }
-            for packet in data { packets.input(packet) }
-            self.read(packets)
+    private func read(_ packets: Packets, _ resolver: Resolver) {
+        packetFlow.readPackets { [weak self, weak packets, weak resolver] data, _ in
+            guard let self, let packets, let resolver else { return }
+            for packet in data {
+                resolver.observe(packet)
+                packets.input(packet)
+            }
+            self.read(packets, resolver)
         }
     }
 

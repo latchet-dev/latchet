@@ -149,7 +149,9 @@ struct Probe {
             }
             message += [0, 0, type, 0, 1]
             let datagram = word(42000) + word(53) + word(8 + message.count) + [0, 0] + message
-            precondition(packets.input(ip(src, bytes(config.dns), 17, datagram)))
+            let request = ip(src, bytes(config.dns), 17, datagram)
+            resolver.observe(request)
+            precondition(packets.input(request))
             return await replies.next()!
         }
         let v6 = await lookup("rustecho." + config.suffix, 28)
@@ -169,6 +171,9 @@ struct Probe {
         precondition(resolver.question(old) != nil)
         resolver.beginUpdate()
         precondition(!resolver.send(old) && !resolver.send(outside))
+        let queued = await lookup("queued.old.example.test", 1)
+        resolver.configure(config)
+        precondition(!resolver.send(old) && !resolver.send(queued))
         let block = config.dns.hasPrefix("198.19.") ? "100.127" : "198.19"
         let moved = Plan(address: block + ".1.1", dns: block + ".255.53", suffix: config.suffix,
                          mtu: config.mtu, routes: [block + ".0.0/16"], domains: config.domains)

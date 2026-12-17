@@ -25,6 +25,12 @@ final class Resolver {
         lock.locked { active = next }
     }
 
+    func observe(_ packet: Data) {
+        guard packet.count >= 40, packet[0] == 0x45, packet[9] == 17,
+              packet[22] == 0, packet[23] == 53 else { return }
+        lock.locked { active }?.observe(packet)
+    }
+
     func question(_ reply: Data) -> Data? {
         lock.locked { active }?.question(reply)
     }
@@ -42,6 +48,27 @@ private final class Forwarder {
     private let server: [UInt8]
     private let capacity: Int
     private let write: (Data) -> Bool
+
+    // A refusal can sit in the native output queue across a settings
+    // change. Match it only to queries observed in this generation.
+    private let lock = NSLock()
+    private var pending: [(id: UInt32, question: Data)] = []
+
+    private func transaction(_ packet: Data, port: Int) -> UInt32 {
+        UInt32(packet[port]) << 24 | UInt32(packet[port + 1]) << 16 |
+            UInt32(packet[28]) << 8 | UInt32(packet[29])
+    }
+
+    func observe(_ packet: Data) {
+        guard packet[16..<20].elementsEqual(server) else { return }
+        let id = transaction(packet, port: 20)
+        // The longest wire name is 255 bytes, followed by type and class.
+        let question = Data(packet.dropFirst(40).prefix(259))
+        lock.locked {
+            if pending.count == 64 { pending.removeFirst() }
+            pending.append((id, question))
+        }
+    }
 
     init(plan: Plan, slots: DispatchSemaphore, write: @escaping (Data) -> Bool) {
         self.slots = slots
@@ -62,7 +89,20 @@ private final class Forwarder {
 
     func send(_ reply: Data) -> Bool {
         guard let query = question(reply) else { return write(reply) }
-        guard slots.wait(timeout: .now()) == .success else { return false }
+        let id = transaction(reply, port: 22)
+        let normalized = reply.dropFirst(40)
+        let matched = lock.locked {
+            guard let index = pending.firstIndex(where: { entry in
+                guard entry.id == id, entry.question.count >= normalized.count else { return false }
+                // The native encoder lowercases ASCII labels and omits EDNS.
+                return zip(entry.question, normalized).allSatisfy { a, b in
+                    a == b || ((65...90).contains(a) && a + 32 == b)
+                }
+            }) else { return false }
+            pending.remove(at: index)
+            return true
+        }
+        guard matched, slots.wait(timeout: .now()) == .success else { return false }
         DispatchQueue.global(qos: .utility).async { [weak self, slots, capacity] in
             defer { slots.signal() }
             guard self != nil else { return }
