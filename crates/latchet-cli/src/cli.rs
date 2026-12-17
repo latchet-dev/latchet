@@ -185,6 +185,9 @@ pub struct UpArgs {
     /// forwarded until an administrator approves a route through this node.
     #[arg(long)]
     pub router: bool,
+    /// Only forward to IPs in these IPv4 networks, even under a broader route.
+    #[arg(long, requires = "router", value_name = "CIDR,...")]
+    pub router_cidrs: Option<String>,
     /// Offer or refuse to host peer relays for other nodes in the network (default: on).
     ///
     /// Passing `--relay=off` or `--relay=on` declares the setting for this run so
@@ -1135,6 +1138,7 @@ pub(crate) async fn start_up(
         ephemeral,
         gateway,
         router,
+        router_cidrs,
         relay,
         cross_org_dir,
         bypass_mark,
@@ -1169,6 +1173,7 @@ pub(crate) async fn start_up(
         json,
         gateway,
         router,
+        router_cidrs,
         relay: relay.map(|mode| matches!(mode, RelayMode::On)),
         cross_org_dir,
         bypass_mark,

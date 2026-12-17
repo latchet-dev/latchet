@@ -17,5 +17,5 @@ fuzz_target!(|data: &[u8]| {
         resync_seconds: 30,
         manage_network_policies: true,
     };
-    let _ = webhook::review(data, &cfg, "default", true);
+    let _ = webhook::review(data, &cfg, "default");
 });

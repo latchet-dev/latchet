@@ -52,4 +52,7 @@ uninstalling the release. Helm retains the CRD.
 Pods with Pod-level resources and uses fixed sidecar requests of 25m CPU
 and 32Mi memory with a 256Mi memory limit.
 
+Use a proxy image from the same release as the operator. A CLI without
+`--router-cidrs` rejects the Connector command at startup.
+
 See the [operator guide](../../../docs/operator/kubernetes-operator.md).

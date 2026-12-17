@@ -99,6 +99,9 @@ async fn reconcile(
             "up".into(),
             "--ephemeral".into(),
             "--router".into(),
+            // Older images must refuse the unknown flag instead of serving
+            // every destination in an administrator's broader policy.
+            format!("--router-cidrs={}", parsed.join(",")),
             "--name".into(),
             name.into(),
             "--hostname".into(),
@@ -109,9 +112,6 @@ async fn reconcile(
         "requests": {"cpu": cfg.proxy_cpu_request, "memory": cfg.proxy_memory_request},
         "limits": {"memory": cfg.proxy_memory_limit}
     });
-    router["env"]
-        .as_array_mut()?
-        .push(json!({"name":"LATCHET_ROUTER_CIDRS","value":parsed.join(",")}));
     let policy = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":metadata,
         "spec":{"podSelector":{"matchLabels":labels},"policyTypes":["Ingress"],"ingress":[]}});
     // Never keep an old offer alive because the ingress policy cannot be

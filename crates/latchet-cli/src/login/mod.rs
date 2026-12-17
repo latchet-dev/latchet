@@ -1260,6 +1260,7 @@ mod tests {
             gateway: false,
             router: false,
             relay: None,
+            router_cidrs: None,
             cross_org_dir: None,
             bypass_mark: None,
             exit_node: false,

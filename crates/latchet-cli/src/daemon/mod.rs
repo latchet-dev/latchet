@@ -112,6 +112,8 @@ pub struct UpOptions {
     pub gateway: bool,
     /// Serve routed requests to external targets.
     pub router: bool,
+    /// Comma-separated IPv4 networks offered by a Connector.
+    pub router_cidrs: Option<String>,
     /// Explicitly allow or disallow peer-relay hosting at start (`--relay=on|off`).
     pub relay: Option<bool>,
     /// Run the cross-organization mode with the objects in this directory.
@@ -497,17 +499,16 @@ async fn run_session(
     }
     if options.router || initial_desired.router == Some(true) {
         config = config.with_router(true);
-        if let Some(raw) = std::env::var_os("LATCHET_ROUTER_CIDRS") {
+        if let Some(text) = options.router_cidrs.as_deref() {
             let invalid = || {
                 ErrorObject::new(
                     ErrorCode::InvalidArgument,
-                    "Set LATCHET_ROUTER_CIDRS to 1 to 32 comma-separated IPv4 networks.",
+                    "Set --router-cidrs to 1 to 32 comma-separated IPv4 networks.",
                 )
             };
-            let text = raw
-                .to_str()
-                .filter(|s| s.len() <= 608)
-                .ok_or_else(invalid)?;
+            if text.len() > 608 {
+                return Err(invalid());
+            }
             let ranges = text
                 .split(',')
                 .take(33)
