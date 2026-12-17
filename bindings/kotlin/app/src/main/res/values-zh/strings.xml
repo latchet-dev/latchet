@@ -25,4 +25,5 @@
     <string name="wait">正在等待确认…</string>
     <string name="aim">请将相机对准加入二维码。</string>
     <string name="invalid">加入密钥无效。请粘贴新的加入密钥或重新扫码。</string>
+    <string name="forget_failed">节点文件未能删除。请再试一次「忘记网络」。</string>
 </resources>

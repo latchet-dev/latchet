@@ -145,10 +145,13 @@ class Main : Activity() {
                     AlertDialog.Builder(this).setMessage(R.string.forget_hint)
                         .setNegativeButton(R.string.cancel, null)
                         .setPositiveButton(R.string.forget) { _, _ ->
-                            File(noBackupFilesDir, "node").deleteRecursively()
-                            prefs.edit().clear().apply()
-                            Connection.screen.value = Screen()
-                            render()
+                            if (File(noBackupFilesDir, "node").deleteRecursively()) {
+                                prefs.edit().clear().apply()
+                                Connection.screen.value = Screen()
+                                render()
+                            } else {
+                                render(error = R.string.forget_failed)
+                            }
                         }.show()
                 }
             }

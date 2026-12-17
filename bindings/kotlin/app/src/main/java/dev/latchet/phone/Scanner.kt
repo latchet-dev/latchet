@@ -8,13 +8,14 @@ import android.view.SurfaceView
 import com.google.zxing.*
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 // A single preview buffer bounds work even on a slow phone.
 internal class Scanner(context: Context, val result: (String?) -> Unit) :
     SurfaceView(context), SurfaceHolder.Callback {
     private var camera: Camera? = null
-    private val worker = Executors.newSingleThreadExecutor()
+    private var worker: ExecutorService? = null
 
     init { holder.addCallback(this) }
 
@@ -31,11 +32,13 @@ internal class Scanner(context: Context, val result: (String?) -> Unit) :
             }
             val size = params.previewSize
             device.startPreview()
+            val executor = Executors.newSingleThreadExecutor()
+            worker = executor
             val reader = QRCodeReader()
             val callback = object : Camera.PreviewCallback {
                 override fun onPreviewFrame(bytes: ByteArray, source: Camera) {
                     if (camera !== source) return
-                    worker.execute {
+                    executor.execute {
                         val image = PlanarYUVLuminanceSource(bytes, size.width, size.height,
                             0, 0, size.width, size.height, false)
                         val text = try {
@@ -57,7 +60,8 @@ internal class Scanner(context: Context, val result: (String?) -> Unit) :
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         camera?.release()
         camera = null
-        worker.shutdown()
+        worker?.shutdown()
+        worker = null
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}

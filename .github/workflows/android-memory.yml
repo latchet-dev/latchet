@@ -115,10 +115,13 @@ jobs:
           apk=bindings/kotlin/app/build/outputs/apk
           adb install -t "$apk/debug/app-x86_64-debug.apk"
           adb install -t "$apk"/androidTest/debug/*.apk
+          adb shell pm grant dev.latchet.phone android.permission.CAMERA
+          adb shell am instrument -w -e class dev.latchet.phone.ScannerTest dev.latchet.phone.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/scan.log"
+          grep -F 'OK (1 test)' "$RUNNER_TEMP/scan.log"
           adb shell appops set dev.latchet.phone ACTIVATE_VPN allow
           adb shell run-as dev.latchet.phone mkdir -p no_backup
           adb shell -T run-as dev.latchet.phone sh -c "'cat > no_backup/lab-key'" < "$RUNNER_TEMP/network/join.token"
-          adb shell am instrument -w dev.latchet.phone.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/vpn.log"
+          adb shell am instrument -w -e class dev.latchet.phone.VpnTest dev.latchet.phone.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/vpn.log"
           grep -F 'OK (1 test)' "$RUNNER_TEMP/vpn.log"
       - name: Measure (memory)
         if: ${{ inputs.suite == 'memory' || inputs.suite == 'all' }}

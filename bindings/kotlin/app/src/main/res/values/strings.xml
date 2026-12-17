@@ -25,4 +25,5 @@
     <string name="wait">Waiting for approval…</string>
     <string name="aim">Point your camera at the join code.</string>
     <string name="invalid">Invalid join key. Paste a new key or scan a join code.</string>
+    <string name="forget_failed">Could not remove the node files. Try forgetting this network again.</string>
 </resources>
