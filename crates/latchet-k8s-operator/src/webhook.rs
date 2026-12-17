@@ -258,6 +258,8 @@ fn port(s: &str) -> Option<u16> {
 fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Option<Value> {
     let spec = &pod["spec"];
     if pod.pointer(INJECT)? != "true"
+        || !spec["resources"].is_null()
+        || cfg.proxy_image.chars().any(char::is_whitespace)
         || spec["hostNetwork"] == true
         || spec["hostPID"] == true
         || spec["shareProcessNamespace"] == true
@@ -344,7 +346,13 @@ fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Option<Valu
             }
         }
     }
-    let sidecar = workloads::container(cfg, "latchet-sidecar-join", "LATCHET_JOIN", args);
+    let mut sidecar = workloads::container(cfg, "latchet-sidecar-join", "LATCHET_JOIN", args);
+    // Proxy Deployment overrides never enter admission patches: an invalid
+    // quantity or request above the limit would reject the application Pod.
+    sidecar["resources"] = json!({
+        "requests": {"cpu": "25m", "memory": "32Mi"},
+        "limits": {"memory": "256Mi"}
+    });
     Some(json!([add,{"op":"add","path":"/spec/containers/-","value":sidecar}]))
 }
 
@@ -451,6 +459,9 @@ mod tests {
             reply["response"]["patch"].is_string()
         };
         assert!(admit(&pod));
+        pod["spec"]["resources"] = json!({"limits":{"memory":"32Mi"}});
+        assert!(!admit(&pod));
+        pod["spec"]["resources"] = Value::Null;
         pod["metadata"]["annotations"]["latchet.dev/forward"] = json!("5432=db:5432 --via other");
         assert!(!admit(&pod));
         pod["metadata"]["annotations"]["latchet.dev/forward"] = json!("5432=db:5432");

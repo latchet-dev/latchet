@@ -343,6 +343,7 @@ printf '%s' "$op_join_token" | kc -n latchet-system create secret generic latche
 helm_k3s install latchet-operator /chart \
     --namespace latchet-system \
     --set injection.namespace=default --set injection.rotateSeconds=30 --set connectors.enabled=true \
+    --set proxyResources.requests.memory=512Mi \
     --set clusterName=lab-k3s \
     --set image.repository=docker.io/library/latchet-k8s-operator \
     --set image.tag=k8s-op-lab-${LAB_SLOT:-0} \
@@ -403,6 +404,12 @@ missing_warning() { kc get events --field-selector involvedObject.name=no-key,re
 wait_for 45 'missing credential warning' missing_warning
 kc delete pod no-key --wait=false
 printf '%s' "$op_join_token" | kc create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin >/dev/null
+# The invalid Deployment request (512Mi > 256Mi) must not enter Pod patches.
+step=independent-sidecar-resources
+wait_for 45 'admission with invalid proxy memory settings' injected
+helm_k3s upgrade latchet-operator /chart --namespace latchet-system --reuse-values \
+    --set proxyResources.requests.memory=32Mi >/dev/null
+kc -n latchet-system rollout status deployment/latchet-operator --timeout=120s
 wait_for 45 'working Pod admission' injected
 initial=$(bundle)
 [ -n "$initial" ]

@@ -48,4 +48,8 @@ Connector writes to network operators. Helm installs the CRD on first install.
 For upgrades apply `crds/connectors.yaml` first. Delete Connectors before
 uninstalling the release. Helm retains the CRD.
 
+`proxyResources` configures standalone proxies and routers. Admission skips
+Pods with Pod-level resources and uses fixed sidecar requests of 25m CPU
+and 32Mi memory with a 256Mi memory limit.
+
 See the [operator guide](../../../docs/operator/kubernetes-operator.md).

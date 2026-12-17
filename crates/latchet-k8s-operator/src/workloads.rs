@@ -12,7 +12,6 @@ pub fn container(cfg: &OperatorConfig, secret: &str, key: &str, args: Vec<String
         "args":args,
         "env":[{"name":"LATCHET_STATE_DIR","value":"/var/lib/latchet/node"},{"name":"LATCHET_JOIN","valueFrom":{"secretKeyRef":{"name":secret,"key":key}}}],
         "volumeMounts":[{"name":"latchet-state","mountPath":"/var/lib/latchet"}],
-        "resources":{"requests":{"cpu":cfg.proxy_cpu_request,"memory":cfg.proxy_memory_request},"limits":{"memory":cfg.proxy_memory_limit}},
         "securityContext":{"runAsNonRoot":true,"runAsUser":10001,"runAsGroup":10001,
           "readOnlyRootFilesystem":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}}})
 }
@@ -106,6 +105,10 @@ async fn reconcile(
             crate::config::registration_hostname(&cfg.cluster_name, ns, name),
         ],
     );
+    router["resources"] = json!({
+        "requests": {"cpu": cfg.proxy_cpu_request, "memory": cfg.proxy_memory_request},
+        "limits": {"memory": cfg.proxy_memory_limit}
+    });
     router["env"]
         .as_array_mut()?
         .push(json!({"name":"LATCHET_ROUTER_CIDRS","value":parsed.join(",")}));
