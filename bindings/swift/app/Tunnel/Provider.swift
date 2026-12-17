@@ -34,7 +34,7 @@ final class Provider: NEPacketTunnelProvider {
                             completionHandler(nil)
                         }
                     }
-                    try await Task.sleep(nanoseconds: 3_000_000_000)
+                    try await packets.waitForChange(after: status.mapVersion)
                 }
                 if !started { completionHandler(Failure.packet) }
             } catch {

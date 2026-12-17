@@ -72,6 +72,13 @@ final class Packets {
         }
     }
 
+    func waitForChange(after version: Int) async throws {
+        let id = node.handle
+        try await blocking {
+            guard latchet_packet_wait(id, UInt64(version)) == 0 else { throw Failure.packet }
+        }
+    }
+
     func plan() throws -> Plan { try Self.plan(node) }
 
     static func plan(_ node: Node) throws -> Plan {

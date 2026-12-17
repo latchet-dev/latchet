@@ -776,8 +776,14 @@ fn start_interface(
             let _ = run(stack, io, events).await;
         });
         let pump_task = runtime.spawn(pump_flows(event_queue, node.clone(), names.clone()));
-        let watch_task = runtime.spawn(watch_netmap(node.clone(), dns));
-        vec![packet_task, pump_task, watch_task]
+        // The extension consumes map notifications itself. Only publish
+        // records when it takes the matching system settings snapshot.
+        if cfg!(feature = "packet-extension") {
+            vec![packet_task, pump_task]
+        } else {
+            let watch_task = runtime.spawn(watch_netmap(node.clone(), dns));
+            vec![packet_task, pump_task, watch_task]
+        }
     });
     if started {
         Ok(())
@@ -895,6 +901,25 @@ fn config_routes(block: LocalBlock, targets: &[(Ipv4Addr, u8)]) -> Vec<String> {
     );
     routes.dedup();
     routes
+}
+
+/// Waits for a map change or a three-second status heartbeat.
+/// Call on a worker thread with the last map version seen by the host.
+/// On return, read status and apply the packet configuration if it changed.
+#[no_mangle]
+pub extern "C" fn latchet_packet_wait(node: LatchetNode, version: u64) -> i32 {
+    call(std::ptr::null_mut(), || {
+        let node = node_of(node)?;
+        let mut events = node.events();
+        // Subscribe before comparing so updates during settings installation
+        // or before this wait cannot slip through.
+        if node.status().map_version == version {
+            runtime()?.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
+            });
+        }
+        Ok(())
+    })
 }
 
 /// Returns what the host has to configure on its virtual interface as JSON.

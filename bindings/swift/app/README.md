@@ -23,6 +23,15 @@ bindings/swift/app/test.sh "$PWD/target/phone-network"
 scripts/apple-network.sh stop "$PWD/target/phone-network"
 ```
 
+Use a fresh lab network for the eight-sender test. Together with the phone
+and echo node it uses the control server's registration allowance for one minute.
+
+```sh
+scripts/apple-network.sh start "$PWD/target/phone-pressure"
+bindings/swift/app/test.sh "$PWD/target/phone-pressure" pressure
+scripts/apple-network.sh stop "$PWD/target/phone-pressure"
+```
+
 Open Latchet.xcodeproj after building the library. For an iPhone, select
 the same signing team for both targets. Register dev.latchet.phone and
 dev.latchet.phone.Tunnel with Packet Tunnel and the shared app group

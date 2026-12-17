@@ -33,7 +33,8 @@ private func footprint(_ stage: String) {
         }
     }
     precondition(result == KERN_SUCCESS)
-    print(stage, "footprint", info.phys_footprint / 1024, "RSS", info.resident_size / 1024, "KiB")
+    print(stage, "footprint", info.phys_footprint / 1024, "RSS", info.resident_size / 1024,
+          "peak footprint", info.ledger_phys_footprint_peak / 1024, "KiB")
 }
 
 @main
@@ -56,11 +57,34 @@ struct Probe {
         precondition((try? plan(zones + [""], routes).settings()) == nil)
         precondition((try? plan(zones, ["0.0.0.0/0"]).settings()) == nil)
         print("State, routes and split DNS passed")
-        guard CommandLine.arguments.count == 2 else { return }
+        guard CommandLine.arguments.count >= 2 else { return }
         let dir = URL(fileURLWithPath: CommandLine.arguments[1])
         let state = try Identity.directory()
         defer { try? FileManager.default.removeItem(at: Identity.testRoot) }
         let key = try String(contentsOf: dir.appendingPathComponent("join.token"), encoding: .utf8)
+        let mode = CommandLine.arguments.last!
+        if mode == "senders" {
+            // Keep the other ends of stalled transfers outside the measured process.
+            alarm(75)
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for index in 1...8 {
+                    // Pace enrollment separately from the concurrent transfers.
+                    let peer = try await Latchet.up(joinKey: key, name: "sender" + String(index), ephemeral: true)
+                    let listener = try await peer.listen(port: 9100)
+                    print("Published sender", index)
+                    group.addTask {
+                        defer { peer.close() }
+                        let socket = try await listener.accept()
+                        _ = try await socket.read(upTo: 5)
+                        let chunk = Data(repeating: 0x51, count: 65536)
+                        for _ in 0..<64 { try await socket.write(chunk) }
+                        try await Task.sleep(nanoseconds: 30_000_000_000)
+                    }
+                }
+                try await group.waitForAll()
+            }
+            return
+        }
         func enroll() async throws -> String {
             let folder = try Identity.staging()
             let node = try await Latchet.up(joinKey: key, stateDirectory: folder, name: "iphone")
@@ -69,18 +93,25 @@ struct Probe {
             try Identity(name: status.name, network: status.network!.suffix).save(in: folder)
             return status.nodeId
         }
-        let original = try await enroll()
-        let restored = try Identity.load()
-        let reopened = try await Latchet.up(stateDirectory: state)
-        let saved = try await reopened.status()
-        await reopened.shutdown()
-        precondition(saved.name == restored.name && saved.nodeId == original)
-        try Identity.forget()
-        precondition((try? Identity.load()) == nil)
-        let replacement = try await enroll()
-        precondition(replacement != original)
-        print("Restore, forget and new enrollment passed")
-        let node = try await Latchet.up(stateDirectory: state)
+        let node: Node
+        if mode == "pressure" {
+            // One client, eight senders and the echo node fit the lab's
+            // per-minute registration limit on a fresh network.
+            node = try await Latchet.up(joinKey: key, name: "phone", ephemeral: true)
+        } else {
+            let original = try await enroll()
+            let restored = try Identity.load()
+            let reopened = try await Latchet.up(stateDirectory: state)
+            let saved = try await reopened.status()
+            await reopened.shutdown()
+            precondition(saved.name == restored.name && saved.nodeId == original)
+            try Identity.forget()
+            precondition((try? Identity.load()) == nil)
+            let replacement = try await enroll()
+            precondition(replacement != original)
+            print("Restore, forget and new enrollment passed")
+            node = try await Latchet.up(stateDirectory: state)
+        }
         defer { node.close() }
         let (stream, output) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(16))
         let packets = try Packets(node) { data in output.yield(data); return true }
@@ -97,7 +128,7 @@ struct Probe {
         }
         query += [0, 0, 1, 0, 1]
         let udp = word(42000) + word(53) + word(8 + query.count) + [0, 0] + query
-        alarm(25)
+        alarm(mode == "pressure" ? 80 : 25)
         var replies = stream.makeAsyncIterator()
         precondition(packets.input(ip(src, bytes(config.dns), 17, udp)))
         let answer = await replies.next()!
@@ -128,7 +159,35 @@ struct Probe {
         let outside = await lookup("other.db.example.org", 1)
         precondition(resolver.question(outside) != nil)
         print("Private AAAA, NXDOMAIN and unowned DNS passed")
-        func exchange(port: Int) async throws {
+        var stalled: [[UInt8]] = []
+        let senders = Process()
+        defer {
+            if senders.isRunning {
+                senders.terminate()
+                senders.waitUntilExit()
+            }
+        }
+        if mode == "pressure" {
+            let before = try await node.status()
+            senders.executableURL = Bundle.main.executableURL
+            senders.arguments = [dir.path, "senders"]
+            try senders.run()
+            var current = before
+            while !Set((1...8).map { "sender" + String($0) }).isSubset(of: current.peers.map { $0.peer.name }) {
+                try await packets.waitForChange(after: current.mapVersion)
+                current = try await node.status()
+                _ = try packets.plan()
+            }
+            precondition(current.mapVersion != before.mapVersion)
+            for index in 1...8 {
+                let reply = await lookup("sender" + String(index) + "." + config.suffix, 1)
+                precondition(reply[35] == 1)
+                stalled.append(Array(reply.suffix(4)))
+            }
+            print("Map change and eight new DNS answers passed")
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        func exchange(port: Int, dst: [UInt8]) async throws {
             func send(_ flags: UInt8, _ ack: Int, _ data: [UInt8] = [], seq: UInt8 = 2) {
                 var tcp = word(port) + word(9100) + [0, 0, 0, flags == 2 ? 1 : seq]
                 tcp += word(ack >> 16) + word(ack)
@@ -155,15 +214,28 @@ struct Probe {
             while true {
                 let packet = try await receive()
                 precondition(packet[33] & 4 == 0)
+                // No ACK after the first payload: the receiving app has stopped reading.
+                if mode == "pressure", packet.count > 20 + Int(packet[32] >> 4) * 4 {
+                    precondition(packet.last == 0x51)
+                    return
+                }
                 if packet.suffix(message.count).elementsEqual(message) {
                     send(16, ack + message.count, seq: UInt8(2 + message.count))
                     return
                 }
             }
         }
-        for index in 1...64 {
-            try await exchange(port: 42000 + index)
-            if [1, 16, 32, 64].contains(index) { footprint("TCP echo x\(index)") }
+        if mode == "pressure" {
+            for (offset, address) in stalled.enumerated() {
+                try await exchange(port: 42001 + offset, dst: address)
+            }
+            try await Task.sleep(nanoseconds: 5_000_000_000)
+            footprint("Eight stalled peers")
+        } else {
+            for index in 1...64 {
+                try await exchange(port: 42000 + index, dst: dst)
+                if [1, 16, 32, 64].contains(index) { footprint("TCP echo x\(index)") }
+            }
         }
         alarm(0)
         packets.close()
