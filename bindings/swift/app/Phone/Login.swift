@@ -35,14 +35,14 @@ enum Login {
         return (http.statusCode, object)
     }
 
-    static func signIn(show: @MainActor (Approval) -> Void) async throws -> (String, String) {
+    static func signIn(show: @MainActor (Approval) -> Void) async throws -> Grant {
         let (status, auth) = try await post("authorize", [
             "hostname": "iphone", "os": "ios", "arch": "arm64", "version": Latchet.version
         ])
         guard status == 200, let code = auth["user_code"] as? String,
               let device = auth["device_code"] as? String, !device.isEmpty, !code.isEmpty,
-              let uri = (auth["verification_uri_complete"] as? String) ?? (auth["verification_uri"] as? String),
-              uri.hasPrefix(origin + "/"), let link = URL(string: uri), link.host == "app.latchet.dev"
+              code.range(of: "^[0-9A-Z]{4}-[0-9A-Z]{4}$", options: .regularExpression) != nil,
+              let link = URL(string: origin + "/device?code=" + code)
         else { throw Failure.login }
         try Task.checkCancellation()
         await show(Approval(code: code, link: link))
@@ -52,8 +52,11 @@ enum Login {
             try await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
             guard Date() < deadline else { break }
             let (status, reply) = try await post("token", ["device_code": device])
-            if status == 200, let key = reply["join_key"] as? String, let name = reply["node_name"] as? String {
-                return (key, name)
+            if status == 200, let key = reply["join_key"] as? String,
+               let name = reply["node_name"] as? String, !name.isEmpty, !name.contains("\0"),
+               let network = reply["network"] as? String, !network.isEmpty,
+               network.count <= 128, network.rangeOfCharacter(from: .controlCharacters) == nil {
+                return Grant(key: key, name: name, network: network)
             }
             let code = (reply["error"] as? [String: Any])?["code"] as? String
             if status == 400 && code == "authorization_pending" { continue }

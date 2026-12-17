@@ -16,7 +16,11 @@ enum Connection {
     }
 }
 
-struct Identity: Codable {
+struct Grant {
+    let key, name, network: String
+}
+
+struct Identity: Codable, Equatable {
     let name, network: String
 
     #if os(macOS)
@@ -60,8 +64,12 @@ struct Identity: Codable {
         try JSONDecoder().decode(Self.self, from: Data(contentsOf: directory().appendingPathComponent("identity.json")))
     }
 
-    func save(in folder: URL) throws {
+    func update(in folder: URL) throws {
         try JSONEncoder().encode(self).write(to: folder.appendingPathComponent("identity.json"), options: .atomic)
+    }
+
+    func save(in folder: URL) throws {
+        try update(in: folder)
         try FileManager.default.moveItem(at: folder, to: Self.directory())
     }
 

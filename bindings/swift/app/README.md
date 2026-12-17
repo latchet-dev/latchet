@@ -37,5 +37,5 @@ the same signing team for both targets. Register dev.latchet.phone and
 dev.latchet.phone.Tunnel with Packet Tunnel and the shared app group
 group.dev.latchet.phone. The simulator substitutes a local switch for the
 VPN. Set the scheme's SCREEN environment variable to join, scan, sign,
-approval, connecting, connected, stopping, offline, error or forget to
+approval, confirm, connecting, connected, stopping, offline, error or forget to
 preview a screen.

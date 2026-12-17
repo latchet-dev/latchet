@@ -43,6 +43,13 @@ struct Home: View {
             #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { _ in model.refresh() }
+        .task(id: phase == .active && model.state == .connected) {
+            guard phase == .active && model.state == .connected else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+                model.refresh()
+            }
+        }
         .onChange(of: phase) { if $0 == .active { model.refresh() } }
         .sheet(isPresented: $scan) {
             VStack {
@@ -87,8 +94,12 @@ struct Home: View {
 
     @ViewBuilder var login: some View {
         Text("sign").font(.title2.bold())
-        Text("approve")
-        if let approval = model.approval {
+        if let network = model.network {
+            Text(verbatim: network).font(.title2)
+            Button { model.confirm() } label: { Text("connect").frame(maxWidth: .infinity) }
+                .buttonStyle(.borderedProminent).controlSize(.large)
+        } else if let approval = model.approval {
+            Text("approve")
             Text(approval.code).font(.largeTitle.monospaced().bold()).frame(maxWidth: .infinity)
                 .padding(.vertical, 26).background(.background, in: RoundedRectangle(cornerRadius: 18))
             Link(destination: approval.link) { Text("browser").frame(maxWidth: .infinity) }
@@ -96,6 +107,7 @@ struct Home: View {
         } else if model.waiting {
             HStack { ProgressView(); Text("wait").foregroundStyle(.secondary) }
         } else {
+            Text("approve")
             Button { model.signIn() } label: { Text("browser").frame(maxWidth: .infinity) }
                 .buttonStyle(.borderedProminent).controlSize(.large)
         }

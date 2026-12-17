@@ -14,6 +14,7 @@ final class Provider: NEPacketTunnelProvider {
                 }
                 let packets = try Packets(node, write: resolver.send)
                 defer { packets.close() }
+                var published = try Identity.load()
                 var previous: Plan?
                 var version: Int?
                 while !Task.isCancelled {
@@ -26,6 +27,11 @@ final class Provider: NEPacketTunnelProvider {
                         if plan != previous {
                             try await setTunnelNetworkSettings(plan.settings())
                             previous = plan
+                        }
+                        let current = Identity(name: status.name, network: plan.suffix)
+                        if current != published {
+                            try current.update(in: Identity.directory())
+                            published = current
                         }
                         try Task.checkCancellation()
                         if !started {

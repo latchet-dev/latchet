@@ -6,6 +6,8 @@ final class Model: ObservableObject {
     @Published var identity: Identity?
     @Published var state = Connection.offline
     @Published var error: LocalizedStringKey?
+    @Published private(set) var network: String?
+    private var pending: Grant?
     @Published var approval: Approval?
     @Published var signingIn = false
     @Published var waiting = false
@@ -20,7 +22,10 @@ final class Model: ObservableObject {
             identity = try? Identity.load()
             return
         }
-        if scene == "sign" || scene == "approval" {
+        if scene == "confirm" {
+            signingIn = true
+            network = "Studio"
+        } else if scene == "sign" || scene == "approval" {
             signingIn = true
             guard scene == "approval" else { return }
             approval = Approval(code: "BCDF-GHJK", link: URL(string: "https://app.latchet.dev/device")!)
@@ -42,6 +47,7 @@ final class Model: ObservableObject {
     }
 
     func refresh() {
+        if identity != nil, let latest = try? Identity.load(), latest != identity { identity = latest }
         guard let manager else { return }
         state = Connection.status(manager.connection.status, requested: requested)
         if state == .failed { error = "failure"; requested = false }
@@ -53,16 +59,16 @@ final class Model: ObservableObject {
         error = nil
         login = Task {
             do {
-                let (key, name) = try await Login.signIn { approval in
+                let grant = try await Login.signIn { approval in
                     guard !Task.isCancelled else { return }
                     self.approval = approval
                     UIApplication.shared.open(approval.link)
                 }
                 try Task.checkCancellation()
                 waiting = false
-                signingIn = false
                 approval = nil
-                join(key, name)
+                pending = grant
+                network = grant.network
             } catch {
                 if !Task.isCancelled {
                     cancel()
@@ -72,7 +78,15 @@ final class Model: ObservableObject {
         }
     }
 
+    func confirm() {
+        guard let grant = pending else { return }
+        cancel()
+        join(grant.key, grant.name)
+    }
+
     func cancel() {
+        pending = nil
+        network = nil
         login?.cancel()
         waiting = false
         approval = nil
