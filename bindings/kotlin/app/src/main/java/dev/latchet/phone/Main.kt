@@ -35,6 +35,8 @@ class Main : Activity() {
         super.onCreate(state)
         window.statusBarColor = base
         window.navigationBarColor = base
+        if (!dark) window.decorView.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(28), dp(42), dp(28), dp(32))
@@ -91,6 +93,7 @@ class Main : Activity() {
     private fun render(screen: Screen = Connection.screen.value, error: Int = 0) {
         secondary = false
         loginJob?.cancel()
+        loginJob = null
         val name = screen.name.ifEmpty { prefs.getString("name", "").orEmpty() }
         val network = screen.network.ifEmpty { prefs.getString("network", "").orEmpty() }
         val problem = if (error != 0) error else if (screen.phase == Phase.ERROR) R.string.failure else 0
@@ -108,7 +111,7 @@ class Main : Activity() {
             button(R.string.join, true) {
                 val value = key.text.toString().trim()
                 key.text.clear()
-                if (value.isEmpty()) key.error = getString(R.string.key) else prepare(value)
+                prepare(value)
             }
             button(R.string.scan) {
                 if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) scan()
@@ -116,9 +119,6 @@ class Main : Activity() {
             }
             button(R.string.sign) { sign() }
         } else {
-            if (screen.phase == Phase.CONNECTED) {
-                prefs.edit().putString("name", name).putString("network", network).apply()
-            }
             page(when (screen.phase) {
                 Phase.CONNECTED -> R.string.connected
                 Phase.CONNECTING -> R.string.connecting
@@ -157,6 +157,10 @@ class Main : Activity() {
     }
 
     private fun prepare(key: String?, name: String? = null) {
+        if (key != null && !(key.startsWith("latchet1.") || key.startsWith("latchet1_"))) {
+            render(error = R.string.invalid)
+            return
+        }
         pending = key
         requested = name
         val prompt = VpnService.prepare(this)
@@ -165,6 +169,7 @@ class Main : Activity() {
 
     private fun connect() {
         secondary = false
+        Connection.screen.value = Connection.screen.value.copy(phase = Phase.CONNECTING)
         Connection.key = pending
         Connection.requestedName = requested
         pending = null
@@ -204,10 +209,11 @@ class Main : Activity() {
             label(getString(R.string.wait))
             button(R.string.cancel) { render() }
             loginJob = scope.launch {
+                val current = coroutineContext.job
                 try {
                     val grant = login { code ->
                         runOnUiThread {
-                            if (loginJob?.isActive == true) {
+                            if (loginJob === current && !isDestroyed) {
                                 page(R.string.sign)
                                 label(code, 30, accent)
                                 label(getString(R.string.approve))
@@ -220,9 +226,18 @@ class Main : Activity() {
                     }
                     val key = grant.getString("join_key")
                     val name = grant.getString("node_name")
-                    runOnUiThread { if (secondary && !isDestroyed) prepare(key, name) }
+                    runOnUiThread {
+                        if (loginJob === current && secondary && !isDestroyed) {
+                            page(R.string.sign)
+                            label(grant.optString("network"), 24, ink)
+                            button(R.string.connect, true) { prepare(key, name) }
+                            button(R.string.cancel) { render() }
+                        }
+                    }
                 } catch (_: Exception) {
-                    if (isActive) runOnUiThread { render(error = R.string.login_error) }
+                    if (isActive) runOnUiThread {
+                        if (loginJob === current && !isDestroyed) render(error = R.string.login_error)
+                    }
                 }
             }
         }

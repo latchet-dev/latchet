@@ -45,11 +45,17 @@ class Tunnel : VpnService() {
         wake = pipe[1]
         val ui = Connection.screen
         ui.value = ui.value.copy(phase = Phase.CONNECTING)
-        job = CoroutineScope(Dispatchers.IO).launch {
+        job = CoroutineScope(Dispatchers.IO).launch(start = CoroutineStart.UNDISPATCHED) {
             var end = Phase.OFFLINE
             try {
-                Latchet.up(key, File(noBackupFilesDir, "node"), name).use { node ->
-                    serve(node, pipe[0])
+                withContext(Dispatchers.IO) {
+                    Latchet.up(key, File(noBackupFilesDir, "node"), name).use { node ->
+                        val status = node.status()
+                        getSharedPreferences("network", MODE_PRIVATE).edit()
+                            .putString("name", status.name)
+                            .putString("network", status.network?.suffix).apply()
+                        serve(node, pipe[0])
+                    }
                 }
             } catch (_: Exception) {
                 if (isActive) end = Phase.ERROR
@@ -110,6 +116,7 @@ class Tunnel : VpnService() {
                                     check(config == Packet.config(node))
                                     version = status.mapVersion
                                 }
+                                ensureActive()
                                 Connection.screen.value = Screen(next, status.name, suffix)
                                 delay(3000)
                             }

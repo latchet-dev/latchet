@@ -28,8 +28,23 @@ class VpnTest {
             val name = "rustecho." + screen.network.trim('.')
             require(name.matches(Regex("[A-Za-z0-9.-]+")))
             // The VPN excludes Latchet's own UID. Shell is an independent client.
-            val fd = instrumentation.uiAutomation.executeShellCommand("sh -c 'echo hello | nc -w 10 $name 9100'")
-            val echo = ParcelFileDescriptor.AutoCloseInputStream(fd).bufferedReader().use { it.readLine() }
+            val shell = instrumentation.uiAutomation
+            // establish() returns before Android publishes the new DNS server.
+            runBlocking {
+                withTimeout(20000) {
+                    while (true) {
+                        val fd = shell.executeShellCommand("dumpsys connectivity")
+                        val ready = ParcelFileDescriptor.AutoCloseInputStream(fd).bufferedReader().useLines { lines ->
+                            lines.any { "VPN CONNECTED" in it && "Domains: ${screen.network}" in it }
+                        }
+                        if (ready) break
+                        delay(250)
+                    }
+                }
+            }
+            val (output, input) = shell.executeShellCommandRw("timeout 15 nc -w 10 $name 9100")
+            ParcelFileDescriptor.AutoCloseOutputStream(input).use { it.write("hello\n".toByteArray()) }
+            val echo = ParcelFileDescriptor.AutoCloseInputStream(output).bufferedReader().use { it.readLine() }
             assertEquals("hello", echo)
         } finally {
             context.startService(service.setAction("stop"))

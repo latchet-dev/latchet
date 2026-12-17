@@ -24,4 +24,5 @@
     <string name="scope">Only private traffic uses the VPN.</string>
     <string name="wait">Waiting for approval…</string>
     <string name="aim">Point your camera at the join code.</string>
+    <string name="invalid">Invalid join key. Paste a new key or scan a join code.</string>
 </resources>

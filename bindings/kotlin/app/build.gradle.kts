@@ -18,6 +18,8 @@ android {
         java.srcDirs("../shared/src/main/kotlin", "../android/src/main/kotlin")
         jniLibs.srcDir("../build/native-app")
     }
+    // GitHub distributes complete APKs, so compress the native library in transit.
+    packaging.jniLibs.useLegacyPackaging = true
     splits.abi {
         isEnable = true
         reset()
