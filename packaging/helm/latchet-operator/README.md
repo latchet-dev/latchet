@@ -43,7 +43,7 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
 Both features require self-hosted credentials. Injection grants get on the named sidecar Secret, list on Pods, ResourceQuotas and LimitRanges, and
 Event create in the application namespace and patch on the release's named
 MutatingWebhookConfiguration. Kubernetes cannot restrict patch to the CA field.
-Admission skips namespaces with compute quotas or Pod or container LimitRanges. Connectors add only list on Connectors in the release namespace. Restrict
+Admission skips namespaces with ResourceQuotas or LimitRanges. Connectors add only list on Connectors in the release namespace. Restrict
 Connector writes to network operators. Helm installs the CRD on first install.
 For upgrades apply `crds/connectors.yaml` first. Delete Connectors before
 uninstalling the release. Helm retains the CRD.

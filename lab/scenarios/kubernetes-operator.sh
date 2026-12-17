@@ -417,6 +417,14 @@ quota_warning() { kc get events --field-selector involvedObject.name=quota-web,r
 wait_for 45 'quota warning' quota_warning
 kc delete pod quota-web
 kc delete quota sidecar
+step=qos-quota
+kc create quota qos --hard=pods=0 --scopes=NotBestEffort
+kc wait --for=jsonpath='{.status.hard.pods}'=0 quota/qos --timeout=45s
+sed 's/name: web$/name: best-effort/' "$examples/04-sidecar.yaml" | kc create -f -
+kc wait --for=condition=Ready pod/best-effort --timeout=60s
+[ "$(kc get pod best-effort -o jsonpath='{.status.qosClass}')" = BestEffort ]
+kc delete pod best-effort
+kc delete quota qos
 wait_for 45 'injection after quota removal' injected
 kc create -f - < "$examples/04-sidecar.yaml"
 # Keep the target on the second API page. Empty offers use no router Pods.
@@ -566,8 +574,25 @@ wait_for 45 'approved route' route_forward 18103
 wait_for 45 'ClusterIP via router' fetch_web 18103
 kc delete pod web --wait=true
 step=withdraw-offer
-kc -n latchet-system patch connector cluster-router --type=merge -p '{"spec":{"cidrs":["10.43.0.1/16"]}}'
+# Deny the operator NetworkPolicy writes while it withdraws a live offer.
+policy_access() {
+    kc -n latchet-system get role latchet-operator-proxies -o json | python3 -c '
+import json, sys
+role = json.load(sys.stdin)
+for rule in role["rules"]:
+    if "networkpolicies" in rule["resources"]:
+        if sys.argv[1] == "deny":
+            rule["verbs"].remove("patch")
+        else:
+            rule["verbs"].append("patch")
+json.dump(role, sys.stdout)
+' "$1" | kc replace -f -
+}
+policy_access deny
+kc -n latchet-system patch connector cluster-router --type=merge -p '{"spec":{"cidrs":["10.42.0.0/16"]}}'
 wait_for 60 'withdrawn second-page router' server_lacks_node cluster-router
+if fetch_web 18103; then exit 1; fi
+policy_access restore
 kc -n latchet-system patch connector cluster-router --type=merge -p '{"spec":{"cidrs":["10.43.0.0/16"]}}'
 wait_for 60 'restored online router' server_has_online_node cluster-router
 step=delete-online-connector

@@ -147,53 +147,19 @@ async fn serve(
 // reserve it against concurrent creates, and Ignore cannot undo a later denial.
 async fn permits_extra_container(api: &K8sClient, ns: &str) -> bool {
     for resource in ["resourcequotas", "limitranges"] {
-        let path = format!("/api/v1/namespaces/{ns}/{resource}?limit=8");
+        // Even a Pod count quota can change applicability when injection
+        // moves the workload out of BestEffort. Only an empty list is safe.
+        let path = format!("/api/v1/namespaces/{ns}/{resource}?limit=1");
         let Ok(resp) = api.request("GET", &path, None, None).await else {
             return false;
         };
         if resp.status != 200
+            || !resp.body["items"].as_array().is_some_and(Vec::is_empty)
             || resp.body["metadata"]["continue"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
         {
             return false;
-        }
-        let Some(items) = resp.body["items"].as_array() else {
-            return false;
-        };
-        for item in items {
-            let spec = &item["spec"];
-            if resource == "resourcequotas" {
-                let Some(hard) = spec["hard"].as_object() else {
-                    return false;
-                };
-                if hard.keys().any(|k| {
-                    matches!(
-                        k.as_str(),
-                        "cpu"
-                            | "memory"
-                            | "requests.cpu"
-                            | "requests.memory"
-                            | "limits.cpu"
-                            | "limits.memory"
-                            | "requests.ephemeral-storage"
-                            | "limits.ephemeral-storage"
-                            | "ephemeral-storage"
-                    )
-                }) {
-                    return false;
-                }
-            } else {
-                let Some(limits) = spec["limits"].as_array() else {
-                    return false;
-                };
-                if limits
-                    .iter()
-                    .any(|v| matches!(v["type"].as_str(), Some("Pod" | "Container")))
-                {
-                    return false;
-                }
-            }
         }
     }
     true

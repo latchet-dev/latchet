@@ -813,7 +813,7 @@ publishes TCP port 80 on `pod-web-default` and forwards loopback port 15432 to
 each connection in admin policy. Reserve the container name `latchet` and
 volume name `latchet-state`. The sidecar references only the local Secret.
 Admission skips injection if its key is missing or the namespace has a
-compute quota or a Pod or container LimitRange. Kubernetes checks quotas
+ResourceQuota or LimitRange. Kubernetes checks quotas
 after mutation, when a sidecar could prevent the application from starting.
 Use a separate Service proxy in those namespaces.
 
@@ -839,6 +839,7 @@ to let one source reach one Service. Replace the example IP with its ClusterIP.
 {"name":"web","via":"node:cluster-router","targets":["10.43.1.10/32"],"ports":["tcp:80"],"src":["node:k8s-a"]}
 ```
 
+If the operator cannot apply its ingress policy, it scales the router to zero.
 Delete the Connector to remove its Deployment and ingress-deny NetworkPolicy.
 Delete the application Pod to stop its sidecar. Both log out on graceful exit.
 Remove unused routes in admin policy. These features use self-hosted keys.

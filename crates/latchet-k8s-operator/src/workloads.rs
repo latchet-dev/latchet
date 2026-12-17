@@ -111,29 +111,38 @@ async fn reconcile(
         .push(json!({"name":"LATCHET_ROUTER_CIDRS","value":parsed.join(",")}));
     let policy = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":metadata,
         "spec":{"podSelector":{"matchLabels":labels},"policyTypes":["Ingress"],"ingress":[]}});
+    // Never keep an old offer alive because the ingress policy cannot be
+    // reconciled. Apply the withdrawal even when the policy API is down.
+    let policy_ready = apply(
+        api,
+        &format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/{id}"),
+        &policy,
+    )
+    .await;
+    if !policy_ready {
+        replicas = 0;
+    }
     let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata,
         "spec":{"replicas":replicas,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},
         "template":{"metadata":{"labels":labels},"spec":{"automountServiceAccountToken":false,
         "containers":[router],"volumes":[state()]}}}});
-    for (group, resource, object) in [
-        ("networking.k8s.io", "networkpolicies", policy),
-        ("apps", "deployments", deployment),
-    ] {
-        let path = format!(
-            "/apis/{group}/v1/namespaces/{ns}/{resource}/{id}?fieldManager=latchet-connector"
-        );
-        let response = api
-            .request(
-                "PATCH",
-                &path,
-                Some("application/apply-patch+yaml"),
-                Some(&object),
-            )
-            .await
-            .ok()?;
-        if !(200..300).contains(&response.status) {
-            return None;
-        }
-    }
-    Some(())
+    let updated = apply(
+        api,
+        &format!("/apis/apps/v1/namespaces/{ns}/deployments/{id}"),
+        &deployment,
+    )
+    .await;
+    (updated && policy_ready).then_some(())
+}
+
+async fn apply(api: &impl K8sApi, path: &str, body: &Value) -> bool {
+    let path = format!("{path}?fieldManager=latchet-connector");
+    api.request(
+        "PATCH",
+        &path,
+        Some("application/apply-patch+yaml"),
+        Some(body),
+    )
+    .await
+    .is_ok_and(|r| (200..300).contains(&r.status))
 }
