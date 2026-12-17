@@ -676,7 +676,7 @@ impl Responder {
 
     /// A packet host may fall back to the system resolver on REFUSED. Keep
     /// even incomplete reverse queries for local zones on this side.
-    pub(crate) fn packet_answer(&self, message: &[u8], now_ms: u64) -> Option<Vec<u8>> {
+    pub fn packet_answer(&self, message: &[u8], now_ms: u64) -> Option<Vec<u8>> {
         let reply = self.answer(message, now_ms)?;
         if reply[3] & 15 == RCODE_REFUSED {
             let query = parse_query(message).ok()?;

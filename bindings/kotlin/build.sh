@@ -29,7 +29,7 @@ API_LEVEL=26
 while [ $# -gt 0 ]; do
     case "$1" in
         --jvm) JVM=true ;;
-        --app) ANDROID=true; APP=true ;;
+        --app) ANDROID=true; APP=true; API_LEVEL=29 ;;
         --android) ANDROID=true ;;
         --track-alloc) TRACK_ALLOC=true ;;
         --debug) PROFILE=debug ;;
@@ -114,7 +114,7 @@ if [ "$ANDROID" = true ]; then
         extra=()
         if [ "$APP" = true ]; then
             out="$KOTLIN_DIR/build/native-app/$abi"
-            extra+=("$KOTLIN_DIR/app/packet.c")
+            extra+=("$KOTLIN_DIR/app/packet.c" -landroid)
         fi
         mkdir -p "$out"
         # shellcheck disable=SC2046

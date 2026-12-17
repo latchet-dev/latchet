@@ -23,7 +23,17 @@ internal fun refused(packet: ByteArray, size: Int, resolver: ByteArray): Boolean
         packet[20].toInt() == 0 && packet[21].toInt() == 53 &&
         packet[30].toInt() and 0x80 != 0 && packet[31].toInt() and 15 == 5
 
-private class Forwarder(private val tun: FileDescriptor, private val mtu: Int) {
+// The stack emits a single question without EDNS. Signal TCP retry instead
+// of emitting a fragmented or overlong UDP answer.
+internal fun udpAnswer(question: ByteArray, answer: ByteArray): ByteArray {
+    if (answer.size <= 512) return answer
+    return question.copyOf().apply {
+        this[2] = 0x83.toByte() // response, truncated, recursion desired
+        this[3] = 0x80.toByte()
+    }
+}
+
+private class Forwarder(private val tun: FileDescriptor) {
     private val slots = Semaphore(32)
     private var closed = false
 
@@ -41,9 +51,10 @@ private class Forwarder(private val tun: FileDescriptor, private val mtu: Int) {
                 override fun onError(error: DnsResolver.DnsException) { slots.release() }
                 override fun onAnswer(answer: ByteArray, rcode: Int) {
                     slots.release()
-                    if (answer.size !in 12..(mtu - 28)) return
-                    val out = reply.copyOf(28 + answer.size)
-                    answer.copyInto(out, 30, 2)
+                    if (answer.size < 12) return
+                    val payload = udpAnswer(query, answer)
+                    val out = reply.copyOf(28 + payload.size)
+                    payload.copyInto(out, 30, 2)
                     val ip = ByteBuffer.wrap(out)
                     ip.putShort(2, out.size.toShort())
                     ip.putShort(24, (out.size - 20).toShort())
@@ -74,7 +85,7 @@ internal fun pump(tun: FileDescriptor, replies: FileDescriptor, stop: FileDescri
         StructPollfd().apply { fd = it; events = OsConstants.POLLIN.toShort() }
     }.toTypedArray()
     val buffer = ByteArray(mtu)
-    val forwarder = Forwarder(tun, mtu)
+    val forwarder = Forwarder(tun)
     try {
         while (true) {
             Os.poll(poll, -1)

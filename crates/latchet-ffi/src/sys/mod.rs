@@ -14,3 +14,17 @@ pub(crate) use unix::{pair, RustEnd};
 mod stub;
 #[cfg(not(unix))]
 pub(crate) use stub::{pair, RustEnd};
+
+#[cfg(all(feature = "packet", target_os = "android"))]
+mod android_dns;
+#[cfg(all(feature = "packet", target_os = "android"))]
+pub(crate) use android_dns::serve_dns;
+
+// Other packet hosts install split DNS and only use the UDP responder.
+#[cfg(all(feature = "packet", not(target_os = "android")))]
+pub(crate) async fn serve_dns(
+    flow: latchet_tun::TcpFlow,
+    _resolver: std::sync::Arc<std::sync::Mutex<latchet_tun::Responder>>,
+) {
+    flow.abort();
+}

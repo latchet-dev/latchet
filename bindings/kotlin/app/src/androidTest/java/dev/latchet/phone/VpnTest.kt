@@ -9,6 +9,9 @@ import kotlinx.coroutines.flow.first
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.ByteArrayOutputStream
 
 class VpnTest {
     @Test fun anotherUidCanResolveAndEchoOnlyWhileConnected() {
@@ -30,16 +33,43 @@ class VpnTest {
             // The VPN excludes Latchet's own UID. Shell is an independent client.
             val shell = instrumentation.uiAutomation
             // establish() returns before Android publishes the new DNS server.
+            var dns = ""
             runBlocking {
                 withTimeout(20000) {
                     while (true) {
                         val fd = shell.executeShellCommand("dumpsys connectivity")
                         val ready = ParcelFileDescriptor.AutoCloseInputStream(fd).bufferedReader().useLines { lines ->
-                            lines.any { "VPN CONNECTED" in it && "Domains: ${screen.network}" in it }
+                            lines.firstOrNull { "VPN CONNECTED" in it && "Domains: ${screen.network}" in it }
                         }
-                        if (ready) break
+                        if (ready != null) {
+                            dns = ready.substringAfter("DnsAddresses: [ /").substringBefore(" ")
+                            break
+                        }
                         delay(250)
                     }
+                }
+            }
+            require(dns.matches(Regex("[0-9.]+")))
+            val query = ByteArrayOutputStream().apply {
+                write(byteArrayOf(1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+                for (label in name.split('.')) {
+                    write(label.length)
+                    write(label.toByteArray())
+                }
+                write(byteArrayOf(0, 0, 1, 0, 1))
+            }.toByteArray()
+            val (reply, request) = shell.executeShellCommandRw("timeout 15 nc -w 10 $dns 53")
+            DataOutputStream(ParcelFileDescriptor.AutoCloseOutputStream(request)).use { stream ->
+                stream.writeShort(query.size)
+                stream.write(query)
+                stream.flush()
+                DataInputStream(ParcelFileDescriptor.AutoCloseInputStream(reply)).use {
+                    val length = it.readUnsignedShort()
+                    assertTrue(length > query.size)
+                    assertEquals(258, it.readUnsignedShort())
+                    assertEquals(0, it.readUnsignedShort() and 15)
+                    assertEquals(1, it.readUnsignedShort())
+                    assertEquals(1, it.readUnsignedShort())
                 }
             }
             val (output, input) = shell.executeShellCommandRw("timeout 15 nc -w 10 $name 9100")

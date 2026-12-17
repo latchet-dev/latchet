@@ -15,6 +15,14 @@ class StateTest {
         assertFalse(Screen(phase("stopped")).active)
     }
 
+    @Test fun oversizedDnsReplyInvitesTcpRetryWithOriginalQuestion() {
+        val query = byteArrayOf(12, 34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1)
+        val reply = udpAnswer(query, ByteArray(1600))
+        assertArrayEquals(query.copyOfRange(0, 2), reply.copyOfRange(0, 2))
+        assertEquals(0x82, reply[2].toInt() and 0x82)
+        assertArrayEquals(query.copyOfRange(4, query.size), reply.copyOfRange(4, reply.size))
+    }
+
     @Test fun privateTargetsCannotWidenToAnInternetRoute() {
         fun allows(a: Int, b: Int, bits: Int) = privateRoute(byteArrayOf(a.toByte(), b.toByte(), 0, 0), bits)
         assertTrue(allows(172, 16, 12))

@@ -734,13 +734,19 @@ fn start_interface(
         },
     };
     let runtime = runtime()?;
+    let resolver = stack.responder();
     let started = state.start(|| {
         let packet_task = runtime.spawn(async move {
             // The loop ends when the host detaches: the inbound queue closes and
             // the stack reads end of file, or the stack reports a device error.
             let _ = run_controlled(stack, io, events, update_queue).await;
         });
-        let pump_task = runtime.spawn(pump_flows(event_queue, node.clone(), names.clone()));
+        let pump_task = runtime.spawn(pump_flows(
+            event_queue,
+            node.clone(),
+            names.clone(),
+            resolver,
+        ));
         let watch_task = runtime.spawn(watch_netmap(node.clone(), updates, names));
         vec![packet_task, pump_task, watch_task]
     });
@@ -939,13 +945,24 @@ pub unsafe extern "C" fn latchet_packet_config_json(
 }
 
 /// Serves new flows until the event queue closes.
-async fn pump_flows(mut events: mpsc::Receiver<Event>, node: Arc<Node>, names: Names) {
+async fn pump_flows(
+    mut events: mpsc::Receiver<Event>,
+    node: Arc<Node>,
+    names: Names,
+    resolver: Option<Arc<Mutex<latchet_tun::Responder>>>,
+) {
     let mut flows = JoinSet::new();
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(Event::Tcp(flow)) => {
-                    flows.spawn(serve_tcp(flow, node.clone(), names.clone()));
+                    if flow.remote_addr() == std::net::SocketAddr::from((names.block.dns(), latchet_tun::dns::PORT)) {
+                        if let Some(resolver) = &resolver {
+                            flows.spawn(crate::sys::serve_dns(flow, resolver.clone()));
+                        }
+                    } else {
+                        flows.spawn(serve_tcp(flow, node.clone(), names.clone()));
+                    }
                 }
                 Some(Event::Udp(flow)) => {
                     flows.spawn(serve_udp(flow, node.clone(), names.clone()));
