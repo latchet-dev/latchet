@@ -48,6 +48,36 @@ jobs:
         with:
           tool: cargo-xwin
       - run: make check
+      - name: Guard against unapproved SDK budget increases
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          BASE_REF=""
+          if [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_REF="$PR_BASE_SHA"
+          else
+            if git rev-parse --verify -q origin/main >/dev/null 2>&1; then
+              MB="$(git merge-base HEAD origin/main 2>/dev/null || true)"
+              if [ -n "$MB" ] && [ "$MB" != "$HEAD_SHA" ]; then
+                BASE_REF="$MB"
+              fi
+            fi
+            if [ -z "$BASE_REF" ] && [ -n "$BEFORE_SHA" ] && \
+               [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && \
+               git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              BASE_REF="$BEFORE_SHA"
+            elif [ -z "$BASE_REF" ] && git rev-parse --verify -q HEAD~1 >/dev/null 2>&1; then
+              BASE_REF="$(git rev-parse HEAD~1)"
+            fi
+          fi
+          if [ -n "$BASE_REF" ] && [ "$(git rev-parse "$BASE_REF")" != "$HEAD_SHA" ]; then
+            python3 scripts/check-size-budgets.py \
+              --budgets scripts/size-budgets.json \
+              --guard-base-ref "$BASE_REF"
+          fi
       - name: Python binding
         run: |
           bindings/python/build.sh
@@ -318,6 +348,7 @@ jobs:
           BASE_SIZE="$RUNNER_TEMP/baseline-size.json"
           BASE_CRATES="$RUNNER_TEMP/baseline-crates.json"
           if [ -n "$BASE_REF" ] && [ "$(git rev-parse "$BASE_REF")" != "$HEAD_SHA" ]; then
+            echo "SDK_SIZE_BASE_REF=$BASE_REF" >> "$GITHUB_ENV"
             BASE_WT="$RUNNER_TEMP/base-worktree"
             git worktree remove --force "$BASE_WT" 2>/dev/null || true
             git worktree prune 2>/dev/null || true
@@ -357,6 +388,9 @@ jobs:
             --crate-attribution "$RUNNER_TEMP/current-crates.json"
             --report-md "$RUNNER_TEMP/sdk-size-report.md"
           )
+          if [ -n "${SDK_SIZE_BASE_REF:-}" ]; then
+            ARGS+=(--guard-base-ref "$SDK_SIZE_BASE_REF")
+          fi
           if [ -f "$RUNNER_TEMP/baseline-size.json" ]; then
             ARGS+=(--baseline-size-json "$RUNNER_TEMP/baseline-size.json")
           fi

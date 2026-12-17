@@ -1,54 +1,54 @@
 {
-  "notes": "Measured SDK size increment, release artifact, and idle memory ceilings (~1.5% headroom on CI-measured SDK targets). Increase only with justification in the commit message.",
+  "notes": "Measured SDK size increment, release artifact, and idle memory ceilings (~1.5% headroom on CI-measured SDK targets). Never raise sdk_size_increments without explicit reviewer approval and a commit message line 'SDK-BUDGET-APPROVED: <reason>'.",
   "sdk_size_increments": {
     "rust": {
       "x86_64-unknown-linux-gnu": {
-        "max_increment_bytes": 4090000,
-        "max_default_increment_bytes": 7360000
+        "max_increment_bytes": 4016000,
+        "max_default_increment_bytes": 7258000
       },
       "aarch64-unknown-linux-gnu": {
-        "max_increment_bytes": 3590000,
-        "max_default_increment_bytes": 6610000
+        "max_increment_bytes": 3518000,
+        "max_default_increment_bytes": 6510000
       },
       "x86_64-pc-windows-msvc": {
-        "max_increment_bytes": 4730000,
-        "max_default_increment_bytes": 7865000
+        "max_increment_bytes": 4659000,
+        "max_default_increment_bytes": 7764000
       },
       "aarch64-pc-windows-msvc": {
-        "max_increment_bytes": 4125000,
-        "max_default_increment_bytes": 6575000
+        "max_increment_bytes": 4051000,
+        "max_default_increment_bytes": 6472000
       },
       "aarch64-apple-darwin": {
-        "max_increment_bytes": 3690000,
-        "max_default_increment_bytes": 6730000
+        "max_increment_bytes": 3619000,
+        "max_default_increment_bytes": 6630000
       }
     },
     "python": {
       "linux_x86_64": {
-        "max_native_lib_bytes": 5660000,
-        "max_wheel_bytes": 2660000
+        "max_native_lib_bytes": 5570000,
+        "max_wheel_bytes": 2618000
       }
     },
     "node": {
       "linux-x64-gnu": {
-        "max_native_addon_bytes": 5590000,
-        "max_package_tgz_bytes": 2650000
+        "max_native_addon_bytes": 5507000,
+        "max_package_tgz_bytes": 2614000
       },
       "darwin-arm64": {
-        "max_native_addon_bytes": 4950000,
-        "max_package_tgz_bytes": 2520000
+        "max_native_addon_bytes": 4879000,
+        "max_package_tgz_bytes": 2483000
       }
     },
     "go": {
       "linux-amd64": {
-        "max_increment_bytes": 7490000,
-        "max_stripped_increment_bytes": 6760000,
-        "max_archive_bytes": 11820000
+        "max_increment_bytes": 7334000,
+        "max_stripped_increment_bytes": 6666000,
+        "max_archive_bytes": 11683000
       },
       "darwin-arm64": {
-        "max_increment_bytes": 8790000,
-        "max_stripped_increment_bytes": 6110000,
-        "max_archive_bytes": 13830000
+        "max_increment_bytes": 8633000,
+        "max_stripped_increment_bytes": 6013000,
+        "max_archive_bytes": 13688000
       }
     },
     "android": {

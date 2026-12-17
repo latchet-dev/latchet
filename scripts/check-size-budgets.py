@@ -7,7 +7,7 @@ Usage:
                                 [--report-md PATH] [--release-dir PATH]
                                 [--installer-dir PATH] [--sdk-dir PATH] [--memory-json PATH]
                                 [--resource-json PATH] [--validate-budgets]
-                                [--strict] [--self-test]
+                                [--guard-base-ref REF] [--strict] [--self-test]
 """
 
 from __future__ import annotations
@@ -15,8 +15,10 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import pathlib
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -24,6 +26,7 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_BUDGETS = ROOT / "scripts" / "size-budgets.json"
+SDK_BUDGET_APPROVED_RE = re.compile(r"^SDK-BUDGET-APPROVED:\s*\S+", re.MULTILINE)
 
 REQUIRED_BUDGET_SCHEMA = {
     "sdk_size_increments": {
@@ -701,6 +704,98 @@ def build_size_report_md(
     return "\n".join(lines)
 
 
+def _iter_sdk_budget_leaves(obj: object, prefix: str = "sdk_size_increments") -> dict[str, int]:
+    leaves: dict[str, int] = {}
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            path = f"{prefix}.{key}"
+            if isinstance(val, int) and not isinstance(val, bool):
+                leaves[path] = val
+            elif isinstance(val, dict):
+                leaves.update(_iter_sdk_budget_leaves(val, path))
+    return leaves
+
+
+def find_sdk_budget_increases(base_budgets: dict, cur_budgets: dict) -> list[tuple[str, int, int]]:
+    base_leaves = _iter_sdk_budget_leaves(base_budgets.get("sdk_size_increments", {}))
+    cur_leaves = _iter_sdk_budget_leaves(cur_budgets.get("sdk_size_increments", {}))
+    increases: list[tuple[str, int, int]] = []
+    for key in sorted(set(base_leaves) & set(cur_leaves)):
+        if cur_leaves[key] > base_leaves[key]:
+            increases.append((key, base_leaves[key], cur_leaves[key]))
+    return increases
+
+
+def has_sdk_budget_approval(commit_messages: list[str]) -> bool:
+    return any(SDK_BUDGET_APPROVED_RE.search(msg) is not None for msg in commit_messages)
+
+
+def check_sdk_budget_increases(
+    base_budgets: dict, cur_budgets: dict, commit_messages: list[str]
+) -> list[str]:
+    increases = find_sdk_budget_increases(base_budgets, cur_budgets)
+    if not increases or has_sdk_budget_approval(commit_messages):
+        return []
+    problems: list[str] = []
+    for key, old_val, new_val in increases:
+        problems.append(
+            f"{key} increased {old_val} -> {new_val} ({new_val - old_val:+} B) without approval; "
+            "add a line 'SDK-BUDGET-APPROVED: <reason>' to the commit message (requires reviewer approval)"
+        )
+    return problems
+
+
+def check_sdk_budget_guard_git(
+    budgets_path: pathlib.Path, cur_budgets: dict, base_ref: str, repo_root: pathlib.Path | None = None
+) -> list[str]:
+    root = (repo_root or ROOT).resolve()
+    resolved_budgets = budgets_path.resolve()
+    try:
+        rel_path = resolved_budgets.relative_to(root).as_posix()
+    except ValueError:
+        return [f"guard-base-ref: budgets path {budgets_path} is outside repository {root}"]
+
+    verify = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", f"{base_ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0:
+        return [f"guard-base-ref: unknown git commit {base_ref!r}"]
+
+    base_spec = f"{base_ref}:{rel_path}"
+    exists = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "-e", base_spec],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if exists.returncode != 0:
+        return []
+
+    show = subprocess.run(
+        ["git", "-C", str(root), "show", base_spec],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if show.returncode != 0:
+        return [f"guard-base-ref: failed to read {base_spec}: {show.stderr.strip()}"]
+    base_budgets = json.loads(show.stdout)
+
+    log = subprocess.run(
+        ["git", "-C", str(root), "log", "--format=%B%x1e", f"{base_ref}..HEAD", "--", rel_path],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if log.returncode != 0:
+        return [f"guard-base-ref: failed to read commit log for {base_ref}..HEAD: {log.stderr.strip()}"]
+    messages = [m for m in log.stdout.split("\x1e") if m.strip()]
+    return check_sdk_budget_increases(base_budgets, cur_budgets, messages)
+
+
 def run_self_test() -> int:
     budgets = {
         "sdk_size_increments": {
@@ -891,8 +986,61 @@ def run_self_test() -> int:
     assert "rust[x86_64-unknown-linux-gnu]" in md and "-100 B" in md, "report must include baseline delta"
     assert "Crate Delta vs Baseline" in md and "`latchet_core`" in md, "report must include crate attribution delta"
 
+    # Guard against unapproved increases to sdk_size_increments.
+    raised_sdk = json.loads(json.dumps(budgets))
+    raised_sdk["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]["max_increment_bytes"] = 1001
+    probs = check_sdk_budget_increases(budgets, raised_sdk, ["chore: bump budget"])
+    assert probs and "SDK-BUDGET-APPROVED: <reason>" in probs[0], "unapproved SDK budget increase must fail"
+    probs = check_sdk_budget_increases(budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:   \n"])
+    assert probs, "empty SDK-BUDGET-APPROVED reason must fail"
+    assert not check_sdk_budget_increases(
+        budgets, raised_sdk, ["feat: new feature\n\nSDK-BUDGET-APPROVED: reviewer approved +1 B"]
+    ), "approved SDK budget increase must pass"
+
+    lowered_sdk = json.loads(json.dumps(budgets))
+    lowered_sdk["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]["max_increment_bytes"] = 900
+    assert not check_sdk_budget_increases(budgets, lowered_sdk, []), "SDK budget decrease must pass without approval"
+
+    raised_cli_only = json.loads(json.dumps(budgets))
+    raised_cli_only["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"] = 2500
+    assert not check_sdk_budget_increases(
+        budgets, raised_cli_only, []
+    ), "non-sdk_size_increments increase must not trigger SDK budget guard"
+
+    # End-to-end git guard check in an isolated temporary repository.
+    with tempfile.TemporaryDirectory(prefix="latchet-budget-git-selftest.") as git_s:
+        repo = pathlib.Path(git_s)
+        bfile = repo / "scripts" / "size-budgets.json"
+        bfile.parent.mkdir(parents=True)
+        bfile.write_text(json.dumps(budgets, indent=2) + "\n", encoding="utf-8")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@e",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@e",
+        }
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "scripts/size-budgets.json"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "--no-gpg-sign", "-m", "base"], env=git_env, check=True)
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+        bfile.write_text(json.dumps(raised_sdk, indent=2) + "\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "commit", "-aq", "--no-gpg-sign", "-m", "raise without approval"], env=git_env, check=True)
+        probs = check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo)
+        assert probs and "max_increment_bytes" in probs[0], "git guard must reject unapproved SDK budget increase"
+
+        subprocess.run(
+            ["git", "-C", str(repo), "commit", "--amend", "-q", "--no-gpg-sign", "-m", "raise\n\nSDK-BUDGET-APPROVED: approved in review"],
+            env=git_env,
+            check=True,
+        )
+        assert not check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo), (
+            "git guard must allow SDK budget increase with SDK-BUDGET-APPROVED trailer"
+        )
+
     print(
-        "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, missing-entry, and attribution gates verified)"
+        "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, missing-entry, attribution, and SDK budget increase guard verified)"
     )
     return 0
 
@@ -913,6 +1061,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--memory-json", type=pathlib.Path)
     parser.add_argument("--resource-json", type=pathlib.Path)
     parser.add_argument("--validate-budgets", action="store_true")
+    parser.add_argument(
+        "--guard-base-ref",
+        metavar="REF",
+        help="fail if any sdk_size_increments budget increased vs REF without 'SDK-BUDGET-APPROVED: <reason>'",
+    )
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
@@ -930,17 +1083,20 @@ def main(argv: list[str]) -> int:
             args.memory_json,
             args.resource_json,
             args.validate_budgets,
+            args.guard_base_ref,
         )
     ):
         parser.error(
             "pass at least one target (--size-json, --release-dir, --installer-dir, --sdk-dir, "
-            "--binary, --memory-json, --resource-json, --validate-budgets) or --self-test"
+            "--binary, --memory-json, --resource-json, --validate-budgets, --guard-base-ref) or --self-test"
         )
 
     budgets = json.loads(args.budgets.read_text(encoding="utf-8"))
     problems: list[str] = []
     if args.validate_budgets:
         problems.extend(validate_budgets_config(budgets))
+    if args.guard_base_ref:
+        problems.extend(check_sdk_budget_guard_git(args.budgets, budgets, args.guard_base_ref))
     if args.size_json:
         size_data = _unwrap_size_json(json.loads(args.size_json.read_text(encoding="utf-8")))
         problems.extend(check_size_json(size_data, budgets, strict=args.strict))
