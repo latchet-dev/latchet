@@ -652,9 +652,11 @@ on a self-hosted server, run
 `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`).
 `latchet doctor --json` reports a policy that relates this node to no peer.
 
-**What to do.** Ask an administrator to allow that source, destination and port,
-or to add the route for the target. Never widen the bind, open a port or add a
-tunnel to get around it.
+**What to do.** Submit an access request from this node with
+`latchet request <node>:<port> --reason "<why>" --json` (add `--udp` for UDP),
+or ask an administrator to allow that source, destination and port in policy.
+Check the outcome with `latchet request --list --json`. Never widen the bind,
+open a port or add a tunnel to get around it.
 
 ### `ambiguous_route`
 

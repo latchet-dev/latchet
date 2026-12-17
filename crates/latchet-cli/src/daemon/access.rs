@@ -669,7 +669,9 @@ async fn remove_stale_resolver(settings: &TunSettings) {
 /// moment later; another program that grabs it in between makes the start
 /// fail like any taken port.
 fn free_port(ip: Ipv4Addr) -> Option<u16> {
-    for _ in 0..8 {
+    // Windows hands out TCP ephemeral ports that are often already taken by
+    // UDP sockets on a busy host, so a handful of tries is not enough there.
+    for _ in 0..64 {
         let tcp = std::net::TcpListener::bind(SocketAddrV4::new(ip, 0)).ok()?;
         let port = tcp.local_addr().ok()?.port();
         if std::net::UdpSocket::bind(SocketAddrV4::new(ip, port)).is_ok() {

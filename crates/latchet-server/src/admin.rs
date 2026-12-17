@@ -222,6 +222,9 @@ async fn dispatch(
         "policy.signable" => policy_signable(server, params),
         "policy.apply" => policy_apply(server, params, operator_uid),
         "policy.reject" => policy_reject(server, params),
+        "requests.list" => requests_list(server, params),
+        "requests.approve" => requests_approve(server, params, operator_uid),
+        "requests.deny" => requests_deny(server, params, operator_uid),
         "audit.key" => audit_key(server),
         "audit.export" => audit_export(server, params),
         "cross-org.record" => cross_org_record(server, params, operator_uid),
@@ -1302,6 +1305,59 @@ fn relay_remove(server: &Server, params: Value) -> Result<Value, ErrorObject> {
     })?;
     server.remove_relay(&id)?;
     Ok(serde_json::json!({ "id": id, "removed": true }))
+}
+
+// --- access requests -------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestsListParams {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+fn requests_list(server: &Server, params: Value) -> Result<Value, ErrorObject> {
+    let params: RequestsListParams = decode(params)?;
+    let status = match params.status.as_deref() {
+        None => None,
+        Some("pending") => Some(latchet_proto::control::AccessRequestStatus::Pending),
+        Some("approved") => Some(latchet_proto::control::AccessRequestStatus::Approved),
+        Some("denied") => Some(latchet_proto::control::AccessRequestStatus::Denied),
+        Some("expired") => Some(latchet_proto::control::AccessRequestStatus::Expired),
+        Some(other) => {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("Unknown access request status {other:?}."),
+            )
+            .with_hint("Use pending, approved, denied, or expired."));
+        }
+    };
+    let requests = server.admin_list_access_requests(status);
+    serde_json::to_value(serde_json::json!({ "requests": requests })).map_err(|_| internal())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestDecisionParams {
+    id: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+fn requests_approve(
+    server: &Server,
+    params: Value,
+    operator_uid: u32,
+) -> Result<Value, ErrorObject> {
+    let params: RequestDecisionParams = decode(params)?;
+    let outcome = server.admin_approve_access_request(&params.id, params.note, operator_uid)?;
+    serde_json::to_value(&outcome).map_err(|_| internal())
+}
+
+fn requests_deny(server: &Server, params: Value, operator_uid: u32) -> Result<Value, ErrorObject> {
+    let params: RequestDecisionParams = decode(params)?;
+    let view = server.admin_deny_access_request(&params.id, params.note, operator_uid)?;
+    serde_json::to_value(&view).map_err(|_| internal())
 }
 
 // --- names and suffix ------------------------------------------------------

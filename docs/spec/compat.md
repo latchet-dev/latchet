@@ -92,7 +92,8 @@ when they have no value (for example `names` when no custom name is visible to
 the receiver), not because the receiver might not understand them.
 
 Additive client-to-server methods and server push events added within version 2
-(such as `set_peer_relay`, `report_paths`, `peer_relay_wake`, `peer_relays`,
+(see `request_access`, `list_access_requests`, and `access_request_update` in
+[Control channel](control.md) section 7.5, and `set_peer_relay`, `report_paths`, `peer_relay_wake`, `peer_relays`,
 and `peer_relay_punch` in [Peer relay](peer-relay.md) section 5 and section 11)
 degrade without breaking the connection: an older server answers an unknown
 method with `unknown_method` and keeps the connection open, and an older node

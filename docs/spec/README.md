@@ -142,7 +142,8 @@ policy documents unless stated) follows RFC 8259 with these restrictions:
   requires a strict schema. Strict means an unknown member is rejected in the
   object that carries it and in every nested object: request `params` (including
   the objects inside arrays such as `candidates` and `services`), the `data` of
-  `netmap`, `netmap_delta`, `netmap_part`, `map_error`, `peer_relays`, and
+  `netmap`, `netmap_delta`, `netmap_part`, `map_error`, `access_request_update`,
+  `peer_relays`, and
   `peer_relay_punch` events (including every
   nested peer, relay, service and endpoint object), the policy document, the
   join key payload and the discovery document. Only response `result` objects

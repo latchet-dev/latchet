@@ -30,9 +30,10 @@ use latchet_core::tls::{
     peer_key_from_certificates, server_config_control, Identity, NodeKey, PeerFilter,
 };
 use latchet_proto::control::{
-    MintChildKeyParams, MintChildKeyResult, PeerRelayWakeParams, PushEvent, RegisterParams,
-    RegisterResult, ReportEventsParams, ReportPathsParams, SetEndpointsParams, SetPeerRelayParams,
-    SetServicesParams,
+    AccessRequestUpdate, ListAccessRequestsResult, MintChildKeyParams, MintChildKeyResult,
+    PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult, ReportEventsParams,
+    ReportPathsParams, RequestAccessParams, RequestAccessResult, SetEndpointsParams,
+    SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
@@ -87,6 +88,8 @@ pub mod limits {
     pub const PING_REFILL: Duration = Duration::from_millis(500);
     /// Minimum spacing between two `netmap_resync` requests on one connection.
     pub const NETMAP_RESYNC_INTERVAL: Duration = Duration::from_secs(1);
+    /// Minimum spacing between two `list_access_requests` calls on one connection.
+    pub const LIST_ACCESS_REQUESTS_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `set_peer_relay` requests on one connection.
     pub const SET_PEER_RELAY_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `report_paths` requests on one connection.
@@ -242,6 +245,38 @@ pub trait Handler: Send + Sync + 'static {
         key: NodeKey,
         params: MintChildKeyParams,
     ) -> impl Future<Output = Result<MintChildKeyResult, ErrorObject>> + Send;
+
+    /// Submits a node-side access request for administrator review.
+    ///
+    /// Never modifies policy or grants access. The default returns
+    /// `unknown_method`, matching servers that do not support access requests.
+    fn request_access(
+        &self,
+        _key: NodeKey,
+        _params: RequestAccessParams,
+    ) -> impl Future<Output = Result<RequestAccessResult, ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Returns this node's own access requests and their current status.
+    fn list_access_requests(
+        &self,
+        _key: NodeKey,
+    ) -> impl Future<Output = Result<ListAccessRequestsResult, ErrorObject>> + Send {
+        async { Err(ErrorObject::from_code(ErrorCode::UnknownMethod)) }
+    }
+
+    /// Subscribes to decision notifications for this node's access requests.
+    ///
+    /// Events are sent only after `watch_netmap` has been answered and never
+    /// interleaved inside a `netmap_part` sequence.
+    fn subscribe_access_requests(
+        &self,
+        _network: &NetworkId,
+        _key: NodeKey,
+    ) -> Option<tokio::sync::mpsc::Receiver<AccessRequestUpdate>> {
+        None
+    }
 
     /// Notes that a registered node answered as alive.
     ///

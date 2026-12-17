@@ -49,9 +49,9 @@ use crate::daemon::protocol::{check_port_list, Method};
 use crate::daemon::publications::{Exposed, Forwarded, Publications, StagedExpose, UdpExposed};
 use crate::daemon::server::{decode, Handler, HandlerFuture};
 use crate::daemon::view::{
-    doctor_snapshot, peer_views, route_views, services_view, status_view, ControlView,
-    DialCheckView, EventView, EventsView, ExposeView, ForwardView, LocalDnsView, LocalProxyView,
-    PingView, StatusView,
+    doctor_snapshot, peer_views, route_views, services_view, status_view, AccessRequestItemView,
+    AccessRequestSubmitView, AccessRequestsView, ControlView, DialCheckView, EventView, EventsView,
+    ExposeView, ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView,
 };
 use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
 use crate::sys::{socket, tun_bridge};
@@ -1667,6 +1667,22 @@ fn spawn_event_pump(
                     source: Some(ingress.source.to_string()),
                     message: None,
                 }),
+                NodeEvent::AccessRequestUpdate(update) => bus.push(EventView {
+                    seq: 0,
+                    ts: update.decided_at.unwrap_or(update.expires_at),
+                    kind: String::from("access_request"),
+                    node: None,
+                    name: Some(update.target.clone()),
+                    proto: update.proto.as_str().to_owned(),
+                    port: Some(update.port),
+                    result: update.status.as_str().to_owned(),
+                    ingress: None,
+                    source: None,
+                    message: Some(match &update.note {
+                        Some(note) => format!("{} ({note})", update.id),
+                        None => update.id.clone(),
+                    }),
+                }),
                 _ => {}
             }
         }
@@ -2033,6 +2049,11 @@ impl DaemonState {
                 let params: PolicyDraftCheckParams = decode(params)?;
                 crate::policy::draft_check(&self.inner.node, &params.policy)
             }
+            Method::RequestAccess => {
+                let params: RequestAccessDaemonParams = decode(params)?;
+                self.request_access(params).await
+            }
+            Method::ListAccessRequests => self.list_access_requests().await,
         }
     }
 
@@ -2902,6 +2923,94 @@ impl DaemonState {
         value(json!({ "stopped": true }))
     }
 
+    async fn request_access(
+        &self,
+        params: RequestAccessDaemonParams,
+    ) -> Result<Value, ErrorObject> {
+        let proto = match params.proto.as_str() {
+            "tcp" => Proto::Tcp,
+            "udp" => Proto::Udp,
+            other => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Unknown protocol {other:?}."),
+                )
+                .with_hint("Use tcp or udp."))
+            }
+        };
+        let mut target = params
+            .target
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if let Some(suffix) = self
+            .inner
+            .node
+            .status()
+            .network
+            .map(|network| network.suffix.to_ascii_lowercase())
+        {
+            let dot_suffix = format!(".{suffix}");
+            if let Some(short) = target.strip_suffix(&dot_suffix) {
+                if !short.contains('.') && NodeName::parse(short).is_ok() {
+                    target = short.to_owned();
+                }
+            }
+        }
+        let wire = latchet_proto::control::RequestAccessParams {
+            target: target.clone(),
+            proto,
+            port: params.port,
+            reason: params.reason.clone(),
+        };
+        wire.validate().map_err(|error| {
+            ErrorObject::new(ErrorCode::InvalidArgument, error.message).with_hint(error.hint)
+        })?;
+        let result = self
+            .inner
+            .node
+            .request_access(wire)
+            .await
+            .map_err(annotate_access_request_error)?;
+        value(AccessRequestSubmitView {
+            id: result.id,
+            target,
+            proto: proto.as_str().to_owned(),
+            port: params.port,
+            reason: params.reason,
+            status: result.status.as_str().to_owned(),
+            deduplicated: result.deduplicated,
+            created_at: result.created_at,
+            expires_at: result.expires_at,
+        })
+    }
+
+    async fn list_access_requests(&self) -> Result<Value, ErrorObject> {
+        let list = self
+            .inner
+            .node
+            .list_access_requests()
+            .await
+            .map_err(annotate_access_request_error)?;
+        let requests = list
+            .requests
+            .into_iter()
+            .map(|item| AccessRequestItemView {
+                id: item.id,
+                target: item.target,
+                proto: item.proto.as_str().to_owned(),
+                port: item.port,
+                reason: item.reason,
+                status: item.status.as_str().to_owned(),
+                note: item.note,
+                created_at: item.created_at,
+                expires_at: item.expires_at,
+                decided_at: item.decided_at,
+            })
+            .collect();
+        value(AccessRequestsView { requests })
+    }
+
     async fn dial_check(&self, params: DialCheckParams) -> Result<Value, ErrorObject> {
         let target = Target::from(params.node.clone());
         let peer = self.inner.node.resolve(&target)?;
@@ -3184,6 +3293,32 @@ struct PolicyExplainParams {
 #[serde(deny_unknown_fields)]
 struct PolicyDraftCheckParams {
     policy: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestAccessDaemonParams {
+    target: String,
+    #[serde(default = "default_proto")]
+    proto: String,
+    port: u16,
+    reason: String,
+}
+
+fn annotate_access_request_error(error: ErrorObject) -> ErrorObject {
+    if matches!(
+        error.code,
+        ErrorCode::UnknownMethod | ErrorCode::Unsupported
+    ) {
+        return ErrorObject::new(
+            error.code,
+            "This control server does not support node-side access requests.",
+        )
+        .with_hint(
+            "Upgrade the control server or ask an administrator to allow this access in policy.",
+        );
+    }
+    error
 }
 
 /// How long a ping waits for a name that is not in the map yet.

@@ -1513,10 +1513,13 @@ async fn connect_check(
                 format!("{label} accepted a connection in {} ms.", probe.elapsed_ms),
             )
         }
-        "policy_denied" => Check::fail(
+        "policy_denied" => Check::fail_with(
             &name,
             ErrorCode::PolicyDenied,
             format!("The policy does not allow this node to reach {node}:{port}."),
+            format!(
+                "Run `latchet request {node}:{port}{} --reason \"...\"` to ask an administrator for access.", if proto == "udp" { " --udp" } else { "" }
+            ),
         ),
         "port_not_published" => Check::fail(
             &name,

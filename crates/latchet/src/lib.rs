@@ -780,10 +780,16 @@ pub struct EventStream {
 impl EventStream {
     /// Waits for the next event. Returns `None` once the node is gone.
     pub async fn recv(&mut self) -> Option<NodeEvent> {
-        Some(match self.inner.recv_or_lag().await? {
-            Ok(event) => NodeEvent::from_core(event),
-            Err(missed) => lagged(missed),
-        })
+        loop {
+            match self.inner.recv_or_lag().await? {
+                Ok(event) => {
+                    if let Some(event) = NodeEvent::from_core(event) {
+                        return Some(event);
+                    }
+                }
+                Err(missed) => return Some(lagged(missed)),
+            }
+        }
     }
 }
 

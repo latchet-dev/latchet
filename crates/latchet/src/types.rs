@@ -735,8 +735,8 @@ pub enum NodeEvent {
 }
 
 impl NodeEvent {
-    pub(crate) fn from_core(event: core_node::NodeEvent) -> Self {
-        match event {
+    pub(crate) fn from_core(event: core_node::NodeEvent) -> Option<Self> {
+        Some(match event {
             core_node::NodeEvent::NetmapApplied { version } => Self::NetmapApplied { version },
             core_node::NodeEvent::NetmapRejected(error) => {
                 Self::NetmapRejected(Error::from_core(error))
@@ -773,7 +773,8 @@ impl NodeEvent {
                 undelivered_bytes,
                 streams,
             },
-        }
+            core_node::NodeEvent::AccessRequestUpdate(_) => return None,
+        })
     }
 }
 

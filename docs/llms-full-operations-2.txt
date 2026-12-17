@@ -982,6 +982,25 @@ Only summaries with `last_ts >= since` are written (`since` defaults to `0`).
 Events are self-reported by nodes for observation and policy drafting, not
 authoritative audit records.
 
+## Reviewing access requests
+
+Nodes can ask for access to a port with `latchet request <target>:<port> --reason "..."`.
+A request never changes the active policy. Review pending requests over the
+local administration socket:
+
+```sh
+latchet-server --data /var/lib/latchet admin requests list [--status pending] [--json]
+latchet-server --data /var/lib/latchet admin requests approve <request-id> [--note "..."] [--json]
+latchet-server --data /var/lib/latchet admin requests deny <request-id> [--note "..."] [--json]
+```
+
+`approve` creates a pending policy proposal without applying it; review and
+apply the proposal with `admin policy diff <proposal-id>` and
+`admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>`. `deny`
+notifies the requesting node with any optional `--note`. Every created request,
+approval, and denial is appended to `access-requests-audit.jsonl` in the data
+directory.
+
 
 <!-- source: https://docs.latchet.dev/operator/relay.md -->
 

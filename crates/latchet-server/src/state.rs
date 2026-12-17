@@ -21,9 +21,10 @@ use std::{fs, io};
 
 use latchet_core::sys::write_atomic_private;
 use latchet_proto::control::{
-    ConnectionEvent, EventDirection, EventResult, MintChildKeyParams, MintChildKeyResult,
-    PeerRelayWakeParams, PushEvent, RegisterParams, RegisterResult, ReportEventsParams,
-    ReportPathsParams, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
+    AccessRequestUpdate, ConnectionEvent, EventDirection, EventResult, ListAccessRequestsResult,
+    MintChildKeyParams, MintChildKeyResult, PeerRelayWakeParams, PushEvent, RegisterParams,
+    RegisterResult, ReportEventsParams, ReportPathsParams, RequestAccessParams,
+    RequestAccessResult, SetEndpointsParams, SetPeerRelayParams, SetServicesParams,
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, NetworkId, NodeId, NodeName, Tag};
@@ -47,6 +48,13 @@ use latchet_control::netmap::{
 use latchet_control::peer_relay::{
     assignment_changed, build_peer_relays_event, build_punch_event, build_wake_event,
     ticket_refresh_interval_secs, NodeAssignment, NodeSnapshot, RelayIndex, RuntimeNodeState,
+};
+
+mod access_requests;
+
+pub use access_requests::{
+    AccessRequestAuditRecord, AccessRequestStored, AdminAccessRequestView,
+    ApproveAccessRequestOutcome, ACCESS_REQUEST_AUDIT_FILE,
 };
 use latchet_policy as policy;
 use latchet_policy::{
@@ -514,6 +522,12 @@ pub struct ServerState {
     /// The custom names the administrator defined, sorted by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<NameDef>,
+    /// Node-submitted access requests (pending and recent decided/expired).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access_requests: Vec<AccessRequestStored>,
+    /// Monotonic sequence for access request IDs.
+    #[serde(default = "access_requests::default_next_access_request_id")]
+    pub next_access_request_id: u64,
 }
 
 fn empty_policy() -> PolicyDocument {
@@ -1115,6 +1129,11 @@ pub struct Server {
     state: Mutex<ServerState>,
     published_map_version: AtomicU64,
     map_watchers: Mutex<HashMap<NetworkId, watch::Sender<u64>>>,
+    /// Per-node rate limiter for `request_access` control calls.
+    access_request_rates: Mutex<access_requests::AccessRequestRateTable>,
+    /// Per-node push channels for `access_request_update` control events.
+    access_request_watchers:
+        Mutex<HashMap<[u8; 32], Vec<tokio::sync::mpsc::Sender<AccessRequestUpdate>>>>,
     compiled: Mutex<Option<CompiledCache>>,
     /// Serialises compiles so a hundred connections that miss the cache at the
     /// same time produce one compile instead of a hundred.
@@ -1316,6 +1335,8 @@ impl Server {
             state: Mutex::new(state),
             published_map_version: AtomicU64::new(version),
             map_watchers: Mutex::new(HashMap::new()),
+            access_request_rates: Mutex::new(access_requests::AccessRequestRateTable::default()),
+            access_request_watchers: Mutex::new(HashMap::new()),
             compiled: Mutex::new(None),
             compile_gate: Mutex::new(()),
             compile_count: std::sync::atomic::AtomicU64::new(0),
@@ -1993,6 +2014,8 @@ impl Server {
             events: Vec::new(),
             lock: lock_state,
             names: Vec::new(),
+            access_requests: Vec::new(),
+            next_access_request_id: 1,
         };
         let bytes = serde_json::to_vec(&state).map_err(|error| {
             ErrorObject::new(
@@ -5899,6 +5922,29 @@ impl crate::control::Handler for Server {
         params: MintChildKeyParams,
     ) -> Result<MintChildKeyResult, ErrorObject> {
         Server::mint_child_key(self, key, params)
+    }
+
+    async fn request_access(
+        &self,
+        key: [u8; 32],
+        params: RequestAccessParams,
+    ) -> Result<RequestAccessResult, ErrorObject> {
+        Server::request_access(self, key, params)
+    }
+
+    async fn list_access_requests(
+        &self,
+        key: [u8; 32],
+    ) -> Result<ListAccessRequestsResult, ErrorObject> {
+        Server::list_access_requests(self, key)
+    }
+
+    fn subscribe_access_requests(
+        &self,
+        _network: &NetworkId,
+        key: [u8; 32],
+    ) -> Option<tokio::sync::mpsc::Receiver<AccessRequestUpdate>> {
+        Some(self.subscribe_access_request_updates(key))
     }
 
     fn subscribe(&self, network: &NetworkId) -> watch::Receiver<u64> {

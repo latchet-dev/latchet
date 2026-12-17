@@ -99,6 +99,6 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to threat-model.md
 - [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to resource-usage.md
 - [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): troubleshooting.md
-- [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/path.md
-- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/relay.md to spec/approvals.md
-- [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/cross-org.md to spec/errors.md
+- [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/local-services.md
+- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/path.md to spec/lock.md
+- [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/approvals.md to spec/errors.md

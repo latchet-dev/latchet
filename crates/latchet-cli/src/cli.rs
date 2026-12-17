@@ -21,8 +21,9 @@ use serde_json::{json, Value};
 use crate::daemon;
 use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::{
-    ControlView, DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView,
-    PeerView, PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
+    AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView,
+    DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView, PeerView,
+    PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
 use crate::login::{login_command, LoginOptions};
@@ -392,6 +393,27 @@ pub enum Command {
     Ping {
         /// Peer node name.
         node: String,
+    },
+    /// Ask an administrator for access to a peer port, or check request status.
+    ///
+    /// Pass TARGET:PORT and --reason to submit a request; omit TARGET:PORT (or
+    /// pass --list) to list this node's requests and their status.
+    Request {
+        /// Destination as NODE:PORT, CUSTOM_NAME:PORT, or NODE_ID:PORT.
+        #[arg(value_name = "TARGET:PORT")]
+        target: Option<String>,
+        /// Why this node needs access (1 to 512 bytes; required when submitting).
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Request UDP access instead of TCP.
+        #[arg(long)]
+        udp: bool,
+        /// List this node's access requests and their current status.
+        #[arg(long)]
+        list: bool,
+        /// Show status for one request ID.
+        #[arg(long, value_name = "ID")]
+        id: Option<String>,
     },
     /// Log out of the network, delete the saved identity and stop the daemon.
     ///
@@ -1650,6 +1672,67 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 protocol::call_typed_once(&state_dir, Method::Ping, json!({ "node": node }))
                     .await?;
             print_ping(json, &view);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Request {
+            target,
+            reason,
+            udp,
+            list,
+            id,
+        } => {
+            let mode = parse_request_args(
+                target.as_deref(),
+                reason.as_deref(),
+                udp,
+                list,
+                id.as_deref(),
+            )?;
+            match mode {
+                RequestAction::Submit {
+                    target,
+                    proto,
+                    port,
+                    reason,
+                } => {
+                    let view: AccessRequestSubmitView = protocol::call_typed_once(
+                        &state_dir,
+                        Method::RequestAccess,
+                        json!({
+                            "target": target,
+                            "proto": proto,
+                            "port": port,
+                            "reason": reason,
+                        }),
+                    )
+                    .await?;
+                    print_access_request_submit(json, &view);
+                }
+                RequestAction::List { id } => {
+                    let view: AccessRequestsView = protocol::call_typed_once(
+                        &state_dir,
+                        Method::ListAccessRequests,
+                        json!({}),
+                    )
+                    .await?;
+                    if let Some(wanted_id) = id {
+                        let item = view
+                            .requests
+                            .into_iter()
+                            .find(|item| item.id == wanted_id)
+                            .ok_or_else(|| {
+                                ErrorObject::new(
+                                    ErrorCode::NotFound,
+                                    format!("No access request with id {wanted_id} was found for this node."),
+                                )
+                                .with_hint("Run `latchet request --list` to see this node's access requests.")
+                            })?;
+                        print_access_request_item(json, &item);
+                    } else {
+                        print_access_requests(json, &view);
+                    }
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         command @ (Command::Down | Command::Logout) => {
@@ -3699,6 +3782,143 @@ fn print_ping(json: bool, view: &PingView) {
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RequestAction {
+    Submit {
+        target: String,
+        proto: &'static str,
+        port: u16,
+        reason: String,
+    },
+    List {
+        id: Option<String>,
+    },
+}
+
+fn parse_request_args(
+    target: Option<&str>,
+    reason: Option<&str>,
+    udp: bool,
+    list: bool,
+    id: Option<&str>,
+) -> Result<RequestAction, ErrorObject> {
+    if list || id.is_some() || target.is_none() {
+        if target.is_some() || reason.is_some() || udp {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "Cannot combine --list or --id with a new request target, --reason, or --udp.",
+            )
+            .with_hint(
+                "Run `latchet request <target>:<port> --reason \"...\"` to submit a request, or `latchet request --list` to check status.",
+            ));
+        }
+        if let Some(id_val) = id {
+            latchet_proto::control::validate_access_request_id(id_val).map_err(|_| {
+                ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("Request id {id_val:?} is not valid."),
+                )
+                .with_hint("Use an id returned by `latchet request` or `latchet request --list`.")
+            })?;
+        }
+        return Ok(RequestAction::List {
+            id: id.map(str::to_owned),
+        });
+    }
+
+    let raw_target = target.expect("checked Some above").trim();
+    let (host_part, port_part) = raw_target.rsplit_once(':').ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("Target {raw_target:?} must include a port as TARGET:PORT."),
+        )
+        .with_hint("Write the target as `db:5432`, `api.internal:443`, or `<node-id>:5432`.")
+    })?;
+    let port: u16 = port_part.parse().ok().filter(|&p| p > 0).ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("Port {port_part:?} must be an integer between 1 and 65535."),
+        )
+        .with_hint("Write the target as `db:5432` with a port from 1 to 65535.")
+    })?;
+    let normalized_host = host_part.trim().trim_end_matches('.').to_ascii_lowercase();
+    latchet_proto::control::validate_access_request_target(&normalized_host).map_err(|error| {
+        ErrorObject::new(ErrorCode::InvalidArgument, error.message).with_hint(
+            "Use a node name (like `db`), a custom name (like `api.internal`), or a 64-character hex NodeId.",
+        )
+    })?;
+    let raw_reason = reason.ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "A reason is required when submitting an access request.",
+        )
+        .with_hint("Pass `--reason \"why this node needs access\"`.")
+    })?;
+    latchet_proto::control::validate_access_request_text(
+        raw_reason,
+        latchet_proto::limits::MAX_ACCESS_REQUEST_REASON_LEN,
+        "reason",
+    )
+    .map_err(|error| {
+        ErrorObject::new(ErrorCode::InvalidArgument, error.message).with_hint(
+            "Provide a single-line reason between 1 and 512 UTF-8 bytes without control characters.",
+        )
+    })?;
+    Ok(RequestAction::Submit {
+        target: normalized_host,
+        proto: if udp { "udp" } else { "tcp" },
+        port,
+        reason: raw_reason.to_owned(),
+    })
+}
+
+fn print_access_request_submit(json: bool, view: &AccessRequestSubmitView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    if view.deduplicated {
+        println!(
+            "Access request for {}:{} ({}) is already pending (id: {}).",
+            view.target, view.port, view.proto, view.id
+        );
+    } else {
+        println!(
+            "Requested {} access to {}:{} (id: {}). Waiting for an administrator to approve.",
+            view.proto, view.target, view.port, view.id
+        );
+    }
+}
+
+fn print_access_request_item(json: bool, item: &AccessRequestItemView) {
+    if json {
+        print_json(item);
+        return;
+    }
+    print!(
+        "{}  {:<8} {}:{} ({})  {}",
+        item.id, item.status, item.target, item.port, item.proto, item.reason
+    );
+    if let Some(note) = &item.note {
+        print!("  [note: {note}]");
+    }
+    println!();
+}
+
+fn print_access_requests(json: bool, view: &AccessRequestsView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    if view.requests.is_empty() {
+        println!("no access requests");
+        return;
+    }
+    for item in &view.requests {
+        print_access_request_item(false, item);
+    }
+}
+
 fn print_events(json: bool, view: &EventsView) {
     if json {
         print_json(view);
@@ -3744,6 +3964,15 @@ fn print_events(json: bool, view: &EventsView) {
                 port,
                 event.result,
                 event.name.as_deref().unwrap_or(&node)
+            ),
+            "access_request" => println!(
+                "{:<6} access request {:<8} {}:{} on {}  {}",
+                age_text(age),
+                event.result,
+                event.proto,
+                port,
+                event.name.as_deref().unwrap_or("unknown"),
+                event.message.as_deref().unwrap_or("")
             ),
             _ => println!(
                 "{:<6} {:<13} {}:{}  from {} ({})",
@@ -4632,6 +4861,73 @@ mod tests {
             user_stopped.hint.contains("--state-dir"),
             "{}",
             user_stopped.hint
+        );
+    }
+
+    #[test]
+    fn request_args_parse_submit_list_and_reject_bad_inputs() {
+        let submit = parse_request_args(
+            Some("DB.Internal.:5432"),
+            Some("Run read-only migration check"),
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            submit,
+            RequestAction::Submit {
+                target: "db.internal".into(),
+                proto: "tcp",
+                port: 5432,
+                reason: "Run read-only migration check".into(),
+            }
+        );
+
+        let udp =
+            parse_request_args(Some("db:514"), Some("Send syslog"), true, false, None).unwrap();
+        assert_eq!(
+            udp,
+            RequestAction::Submit {
+                target: "db".into(),
+                proto: "udp",
+                port: 514,
+                reason: "Send syslog".into(),
+            }
+        );
+
+        assert_eq!(
+            parse_request_args(None, None, false, false, None).unwrap(),
+            RequestAction::List { id: None }
+        );
+        assert_eq!(
+            parse_request_args(None, None, false, true, Some("ar_1")).unwrap(),
+            RequestAction::List {
+                id: Some("ar_1".into())
+            }
+        );
+
+        for (target, reason) in [
+            (Some("db"), Some("missing port")),
+            (Some("db:0"), Some("port zero")),
+            (Some("10.0.0.1:5432"), Some("ip literal")),
+            (Some("db:5432"), None),
+            (Some("db:5432"), Some("   ")),
+            (Some("db:5432"), Some("bad\nline")),
+        ] {
+            assert_eq!(
+                parse_request_args(target, reason, false, false, None)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidArgument
+            );
+        }
+
+        // PolicyDenied default hint must point to latchet request.
+        assert!(
+            ErrorCode::PolicyDenied.hint().contains("latchet request"),
+            "PolicyDenied hint must recommend latchet request: {}",
+            ErrorCode::PolicyDenied.hint()
         );
     }
 

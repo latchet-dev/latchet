@@ -353,6 +353,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "access_request"
+path = "fuzz_targets/access_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "peer_relay_ticket"
 path = "fuzz_targets/peer_relay_ticket.rs"
 test = false

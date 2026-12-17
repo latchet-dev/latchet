@@ -453,3 +453,39 @@ pub const MAX_CROSS_ORG_AUTHORIZATION_BYTES: usize = 16 << 10;
 /// Sized so the entry bound below always fits with margin: 4096 entries of 16
 /// and 32 bytes plus headers stay far under this ceiling.
 pub const MAX_CROSS_ORG_REVOCATION_BYTES: usize = 512 << 10;
+
+/// Largest accepted access request target string, in bytes.
+pub const MAX_ACCESS_REQUEST_TARGET_LEN: usize = MAX_HOSTNAME_LEN;
+
+/// Largest accepted access request reason, in UTF-8 bytes.
+pub const MAX_ACCESS_REQUEST_REASON_LEN: usize = 512;
+
+/// Largest accepted access request identifier, in ASCII bytes.
+pub const MAX_ACCESS_REQUEST_ID_LEN: usize = 64;
+
+/// Largest accepted administrator note on an access request, in UTF-8 bytes.
+pub const MAX_ACCESS_REQUEST_NOTE_LEN: usize = 256;
+
+/// Largest number of access requests returned by one `list_access_requests` call.
+pub const MAX_ACCESS_REQUESTS_LIST: usize = 32;
+
+/// Largest number of active `pending` access requests one node may hold at once.
+pub const MAX_PENDING_ACCESS_REQUESTS_PER_NODE: usize = 16;
+
+/// Largest number of active `pending` access requests one network may hold at once.
+pub const MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK: usize = 256;
+
+/// Largest total number of access request records stored per network.
+pub const MAX_STORED_ACCESS_REQUESTS_PER_NETWORK: usize = 1000;
+
+/// Default lifetime of an undecided `pending` access request, in seconds (7 days).
+pub const ACCESS_REQUEST_EXPIRY_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Maximum `request_access` calls accepted per node in any 10-minute window.
+pub const ACCESS_REQUEST_LIMIT_PER_10_MIN: u32 = 5;
+
+/// Maximum `request_access` calls accepted per node in any 24-hour window.
+pub const ACCESS_REQUEST_LIMIT_PER_DAY: u32 = 20;
+
+/// Largest number of `access_request_update` events cached locally on a node.
+pub const MAX_CACHED_ACCESS_REQUEST_UPDATES: usize = 32;
