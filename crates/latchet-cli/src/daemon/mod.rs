@@ -1729,11 +1729,8 @@ impl DaemonState {
         };
         view.access = self.inner.access.view();
         view.settings = self.settings_view().ok();
-        view.peer_relay = view::peer_relay_view(
-            &self.inner.node,
-            self.inner.node.peer_relay_offer_host(),
-            !self.inner.persist,
-        );
+        view.peer_relay =
+            view::peer_relay_view(&self.inner.node, self.inner.node.peer_relay_offer_host());
         view
     }
 

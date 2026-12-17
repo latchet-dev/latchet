@@ -5370,6 +5370,10 @@ impl Server {
             rt.capable = params.capable;
             rt.offer_host = params.offer_host;
             rt.control_ip = Some(control_ip);
+            // Force an initial peer_relays snapshot on every set_peer_relay (including
+            // concurrent reconnects before the prior connection closes), keeping
+            // last_version monotonic so events remain strictly ordered.
+            rt.last_host_allowed = None;
         }
         self.reconcile_peer_relays(false);
         Ok(())
@@ -11267,5 +11271,89 @@ mod tests {
             encoded.get("ephemeral_owner").is_none(),
             "ephemeral_owner: None must be omitted on serialization"
         );
+    }
+
+    #[test]
+    fn concurrent_reconnect_set_peer_relay_receives_initial_snapshot() {
+        let (directory, report) = initialized("peer-relay-reconnect");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open server");
+        let addr: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        let node_key = key(77);
+        server
+            .register(
+                node_key,
+                registration(Some("reconn-host"), Some(secret.as_str()), "host-a"),
+                addr,
+            )
+            .expect("register");
+        server
+            .set_endpoints(
+                node_key,
+                &SetEndpointsParams {
+                    candidates: vec![Endpoint {
+                        kind: latchet_proto::netmap::EndpointKind::Host,
+                        addr: EndpointAddr::parse("198.51.100.10:50000").unwrap(),
+                    }],
+                    home_relay: None,
+                },
+            )
+            .expect("set_endpoints");
+        server
+            .report_paths(
+                node_key,
+                ReportPathsParams {
+                    direct_peers: vec![],
+                    udp_relay_ok: true,
+                },
+            )
+            .expect("report_paths");
+        let net_id = server.snapshot().network.id;
+
+        // First connection subscribes and sends set_peer_relay -> receives v1 snapshot.
+        let mut rx1 = server
+            .subscribe_peer_relay(&net_id, node_key)
+            .expect("subscribe conn 1");
+        server
+            .set_peer_relay(
+                node_key,
+                SetPeerRelayParams {
+                    capable: true,
+                    offer_host: true,
+                },
+                addr,
+            )
+            .expect("set_peer_relay conn 1");
+        let ev1 = rx1.try_recv().expect("conn 1 initial peer_relays");
+        let PushEvent::PeerRelays(pr1) = ev1 else {
+            panic!("expected PeerRelays");
+        };
+        assert!(pr1.host_allowed);
+        assert_eq!(pr1.version, 1);
+
+        // Concurrent second connection arrives BEFORE conn 1 closes and sends set_peer_relay.
+        let mut rx2 = server
+            .subscribe_peer_relay(&net_id, node_key)
+            .expect("subscribe conn 2");
+        server
+            .set_peer_relay(
+                node_key,
+                SetPeerRelayParams {
+                    capable: true,
+                    offer_host: true,
+                },
+                addr,
+            )
+            .expect("set_peer_relay conn 2");
+        let ev2 = rx2
+            .try_recv()
+            .expect("conn 2 must immediately receive initial peer_relays snapshot");
+        let PushEvent::PeerRelays(pr2) = ev2 else {
+            panic!("expected PeerRelays");
+        };
+        assert!(pr2.host_allowed);
+        assert!(pr2.version > pr1.version, "version must stay monotonic");
+
+        let _ = fs::remove_dir_all(&directory);
     }
 }

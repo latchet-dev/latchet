@@ -110,7 +110,7 @@ r_pr_state() {
     cli node_j "$STATE_R" status 2>/dev/null | python3 -c "
 import json, sys
 pr = json.load(sys.stdin).get('peer_relay') or {}
-print(f\"{pr.get('state','')}:{pr.get('active_sessions',-1)}:{pr.get('enabled_local')}:{pr.get('allowed_admin')}\")
+print(f\"{pr.get('state','')}:{pr.get('active_sessions',-1)}:{pr.get('local_enabled')}:{pr.get('admin_allowed')}\")
 " 2>/dev/null | tr -d '\r'
 }
 

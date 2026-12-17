@@ -283,7 +283,7 @@ the pre-authentication defense in `latchet-relay`):
 * **Lifetime:** Default lifetime is **1800 seconds** (30 minutes; server
   configurable in `60..3600` seconds).
 * **Refresh:** The control plane pushes refreshed tickets at
-  `max(lifetime.saturating_sub(600), lifetime / 2, 5)` seconds (900 seconds by
+  `max(lifetime.saturating_sub(600), lifetime / 2, 5)` seconds (1200 seconds by
   default). Clients re-authenticate on the existing peer-relay session when
   remaining lifetime drops below 600 seconds and a newer ticket is available.
 * **Revocation / opt-out:**

@@ -219,6 +219,10 @@ impl<O> ForwardEngine<O> {
         unix_secs: u64,
         make_outbound: impl FnOnce() -> O,
     ) -> EngineOutcome<O> {
+        let key = match key {
+            SourceKey::Udp(addr) => SourceKey::Udp(canonical_sockaddr(addr)),
+            other => other,
+        };
         let Some(&type_byte) = buffer.first() else {
             return EngineOutcome::nothing();
         };
@@ -245,6 +249,7 @@ impl<O> ForwardEngine<O> {
                 key,
                 cookie_source,
                 observed,
+                preauth_key,
                 chained_peer,
                 buffer,
                 now_ms,
@@ -331,6 +336,7 @@ impl<O> ForwardEngine<O> {
         key: SourceKey,
         cookie_source: CookieSource,
         observed: EndpointAddr,
+        preauth_key: PreAuthSourceKey,
         chained_peer: Option<NodeId>,
         buffer: &mut [u8],
         now_ms: u64,
@@ -386,7 +392,18 @@ impl<O> ForwardEngine<O> {
                 if chained_peer.is_some_and(|peer| auth.node != peer) {
                     return (EngineAction::Nothing, [None, None]);
                 }
-                match self.auth.verify_for(cookie_source, &auth, unix_secs) {
+                if !self.auth.cookie_proven_for(cookie_source, &auth, unix_secs) {
+                    return (auth_error(auth.nonce, AuthErrCode::BadCookie), [None, None]);
+                }
+                let Some(entry) = self.preauth.entry(preauth_key, now_ms) else {
+                    self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
+                    return (EngineAction::Nothing, [None, None]);
+                };
+                if !entry.auth_allowed(now_ms) {
+                    self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
+                    return (EngineAction::Nothing, [None, None]);
+                }
+                match self.auth.verify_after_cookie(&auth, unix_secs) {
                     Ok(grant) => self.insert_session(
                         key,
                         grant,
@@ -395,7 +412,12 @@ impl<O> ForwardEngine<O> {
                         now_ms,
                         make_outbound(),
                     ),
-                    Err(code) => (auth_error(auth.nonce, code), [None, None]),
+                    Err(code) => {
+                        if code != AuthErrCode::BadCookie {
+                            entry.record_auth_failure(now_ms);
+                        }
+                        (auth_error(auth.nonce, code), [None, None])
+                    }
                 }
             }
             _ => (EngineAction::Nothing, [None, None]),

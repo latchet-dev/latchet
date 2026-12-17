@@ -233,38 +233,43 @@ pub struct StatusView {
 /// client `NodeId`s, IP addresses, or tickets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerRelayView {
-    /// True when local daemon configuration allows hosting peer relays.
-    pub enabled_local: bool,
-    /// True when the control plane currently authorizes this node to host (`host_allowed`).
-    pub allowed_admin: bool,
     /// One of `forwarding`, `standby`, `disabled_local`, `excluded_admin`, `ineligible`.
     pub state: String,
+    /// True when local daemon configuration allows hosting peer relays.
+    pub local_enabled: bool,
+    /// True when the control plane currently authorizes this node to host (`host_allowed`).
+    pub admin_allowed: bool,
     /// Active authenticated hosted sessions.
     pub active_sessions: usize,
     /// Configured maximum concurrent sessions (`64` by default).
     pub max_sessions: usize,
-    /// Total forwarded payload bytes relayed.
-    pub bytes_relayed: u64,
     /// Recent aggregate forwarding rate in bytes per second.
     pub rate_bps: u64,
     /// Configured aggregate byte-rate cap in bytes per second (`10 MiB/s` default).
     pub cap_bps: u64,
+    /// Total inbound forwarded payload bytes received from clients.
+    pub forwarded_bytes_in: u64,
+    /// Total outbound forwarded payload bytes relayed to clients.
+    pub forwarded_bytes_out: u64,
+    /// Total forwarded payload packets relayed.
+    pub forwarded_packets: u64,
     /// Total packets dropped due to rate limits.
     pub dropped_rate_limit: u64,
 }
 
 /// Builds the peer-relay status view for a running daemon node.
-pub fn peer_relay_view(node: &Node, local_enabled: bool, ephemeral: bool) -> Option<PeerRelayView> {
+pub fn peer_relay_view(node: &Node, local_enabled: bool) -> Option<PeerRelayView> {
     let stats = node.peer_relay_host_stats()?;
-    let allowed_admin = node.peer_relay_host_allowed();
+    let admin_allowed = node.peer_relay_host_allowed();
+    let event_received = node.peer_relay_event_received();
     let server_supported = node.peer_relay_server_supported();
     let status = node.status();
     let paused = matches!(status.state, ConnectionState::Paused);
     let state = if !local_enabled {
         "disabled_local"
-    } else if !server_supported || paused || ephemeral {
+    } else if !server_supported || paused || !event_received {
         "ineligible"
-    } else if !allowed_admin {
+    } else if !admin_allowed {
         "excluded_admin"
     } else if stats.active_sessions > 0 {
         "forwarding"
@@ -272,14 +277,16 @@ pub fn peer_relay_view(node: &Node, local_enabled: bool, ephemeral: bool) -> Opt
         "standby"
     };
     Some(PeerRelayView {
-        enabled_local: local_enabled,
-        allowed_admin,
         state: state.to_owned(),
+        local_enabled,
+        admin_allowed,
         active_sessions: stats.active_sessions,
         max_sessions: stats.max_sessions,
-        bytes_relayed: stats.forwarded_bytes_out,
         rate_bps: stats.rate_bps,
         cap_bps: stats.cap_bps,
+        forwarded_bytes_in: stats.forwarded_bytes_in,
+        forwarded_bytes_out: stats.forwarded_bytes_out,
+        forwarded_packets: stats.forwarded_packets,
         dropped_rate_limit: stats.dropped_rate_limit,
     })
 }

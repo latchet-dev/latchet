@@ -201,10 +201,11 @@ print(json.dumps({"ok_runs": ok_runs, "elapsed_s": round(time.monotonic() - t0, 
 PY
 )"
     bh_path="$(a_peer_path)"
-    if printf '%s' "$bh_res" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["ok_runs"] >= 4 else 1)' 2>/dev/null; then
-        mark blackhole-failover true "path=${bh_path},${bh_res}"
+    bh_drops="$(lab_compose exec -T node_j sh -c 'grep -c "blackhole_drop" /tmp/previl-bh.out 2>/dev/null || true' | tr -d '\r ')"
+    if [ "${bh_drops:-0}" -ge 1 ] && printf '%s' "$bh_res" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["ok_runs"] >= 4 else 1)' 2>/dev/null; then
+        mark blackhole-failover true "path=${bh_path},drops=${bh_drops},${bh_res}"
     else
-        mark blackhole-failover false "path=${bh_path},${bh_res}"
+        mark blackhole-failover false "path=${bh_path},drops=${bh_drops:-0},${bh_res}"
     fi
 fi
 stop_evil
@@ -242,10 +243,11 @@ for i in range(5):
 print(json.dumps({"ok_runs": ok_runs, "corrupt": corrupt}))
 PY
 )"
-    if printf '%s' "$tamper_res" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["corrupt"] == 0 and d["ok_runs"] >= 3 else 1)' 2>/dev/null; then
-        mark tamper-rejected true "$tamper_res"
+    tamper_hits="$(lab_compose exec -T node_j sh -c 'grep -c "tamper_sent" /tmp/previl-tamper.out 2>/dev/null || true' | tr -d '\r ')"
+    if [ "${tamper_hits:-0}" -ge 1 ] && printf '%s' "$tamper_res" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d["corrupt"] == 0 and d["ok_runs"] >= 3 else 1)' 2>/dev/null; then
+        mark tamper-rejected true "tamper_hits=${tamper_hits},${tamper_res}"
     else
-        mark tamper-rejected false "$tamper_res"
+        mark tamper-rejected false "tamper_hits=${tamper_hits:-0},${tamper_res}"
     fi
 fi
 stop_evil
@@ -278,8 +280,7 @@ except Exception:
     elif printf '%s' "$nodes_json" | grep -qF "$POISON_IP"; then
         mark no-observed-addr-poison false "POISONED IP ${POISON_IP} leaked into server node list!"
     else
-        # Even if clients stayed on platform relay without hitting poison-addr, double-check server state is clean.
-        mark no-observed-addr-poison true "poison_replies=${poison_sent:-0},published=0"
+        mark no-observed-addr-poison false "evil-poison received 0 traffic (poison_replies=${poison_sent:-0})"
     fi
 fi
 stop_evil

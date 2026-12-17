@@ -1322,14 +1322,16 @@ Output of `latchet status --json`, trimmed to the fields explained below:
     "local_proxy": "127.0.0.1:7378"
   },
   "peer_relay": {
-    "enabled_local": true,
-    "allowed_admin": true,
     "state": "standby",
+    "local_enabled": true,
+    "admin_allowed": true,
     "active_sessions": 0,
     "max_sessions": 64,
-    "bytes_relayed": 0,
     "rate_bps": 0,
     "cap_bps": 10485760,
+    "forwarded_bytes_in": 0,
+    "forwarded_bytes_out": 0,
+    "forwarded_packets": 0,
     "dropped_rate_limit": 0
   },
   "saved": {

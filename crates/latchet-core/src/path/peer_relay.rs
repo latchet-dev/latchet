@@ -290,6 +290,7 @@ enum RelayLinkState {
         started_at: Instant,
         last_sent_at: Instant,
         wake_sent: bool,
+        wake_peer: Option<NodeId>,
     },
     ChainedHello {
         platform_relay: RelayId,
@@ -327,10 +328,10 @@ struct RelayEntry {
     wake_grace: Vec<(NodeId, Instant)>,
     /// Last `peer_relay_wake` sent per peer (local throttle).
     last_wake_sent: Vec<(NodeId, Instant)>,
-    /// Pending ticket re-authentication cookie `(cookie, nonce, started_at)`.
-    reauth_cookie: Option<([u8; COOKIE_LEN], Nonce, Instant)>,
-    /// Pending ticket re-authentication `HELLO` `(nonce, started_at)`.
-    reauth_hello: Option<(Nonce, Instant)>,
+    /// Pending ticket re-authentication cookie `(cookie, nonce, started_at, last_sent_at)`.
+    reauth_cookie: Option<([u8; COOKIE_LEN], Nonce, Instant, Instant)>,
+    /// Pending ticket re-authentication `HELLO` `(nonce, started_at, last_sent_at)`.
+    reauth_hello: Option<(Nonce, Instant, Instant)>,
 }
 
 impl RelayEntry {
@@ -524,6 +525,13 @@ struct PendingRelayedPing {
     sent_at: Instant,
 }
 
+/// Non-peer-relay path class tracked for baseline QUIC loss measurement (§7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonPrPathKind {
+    Direct,
+    Platform,
+}
+
 /// Pure, synchronous state machine managing peer-relay client sessions,
 /// relayed probing, composite-cost path selection, and failover.
 ///
@@ -544,6 +552,8 @@ pub struct PeerRelayManager {
     relays: Vec<(NodeId, RelayEntry)>,
     /// Per-peer metrics on each peer relay: `((relay_key, peer), PathMetrics)`.
     metrics: Vec<((NodeId, NodeId), PathMetrics)>,
+    /// Per-peer baseline QUIC loss tracking for currently active direct/platform paths.
+    base_quic: Vec<(NodeId, NonPrPathKind, PathMetrics)>,
     /// Per-peer selected active peer relay (when a peer relay beats direct/platform).
     active: Vec<(NodeId, ActivePeerRelay)>,
     /// Dual-send fallback window per peer after a peer-relay failover (§7.4 #4).
@@ -609,6 +619,7 @@ impl PeerRelayManager {
             unsupported_peers: Vec::new(),
             relays: Vec::new(),
             metrics: Vec::new(),
+            base_quic: Vec::new(),
             active: Vec::new(),
             failover_dual_until: Vec::new(),
             had_direct: Vec::new(),
@@ -640,6 +651,11 @@ impl PeerRelayManager {
     /// Latest `host_allowed` value received from the control plane.
     pub fn host_allowed(&self) -> bool {
         self.host_allowed
+    }
+
+    /// True once at least one `peer_relays` event has been applied on the current connection.
+    pub fn event_received(&self) -> bool {
+        self.last_applied_version > 0
     }
 
     /// Current network ID from the last applied netmap.
@@ -730,6 +746,7 @@ impl PeerRelayManager {
         });
         self.had_direct.retain(|(peer, _)| is_known(peer));
         self.failover_dual_until.retain(|(peer, _)| is_known(peer));
+        self.base_quic.retain(|(peer, _, _)| is_known(peer));
     }
 
     fn is_known_peer(&self, peer: &NodeId) -> bool {
@@ -937,6 +954,7 @@ impl PeerRelayManager {
                     started_at: now,
                     last_sent_at: now,
                     wake_sent: send_wake,
+                    wake_peer: Some(peer),
                 };
             }
             RelayLinkState::Ready { last_used, .. } => {
@@ -1010,20 +1028,22 @@ impl PeerRelayManager {
                     return actions;
                 };
                 let auth_nonce = random_nonce();
-                if let Some((expected, _)) = entry.reauth_hello {
+                if let Some((expected, _, _)) = entry.reauth_hello {
                     if expected == ch.nonce {
-                        if let Some(auth_bytes) = build_auth_bytes(
-                            &self.signer,
-                            self.local,
-                            relay_key,
-                            ch.cookie,
-                            auth_nonce,
-                            &entry.candidate.ticket,
-                        ) {
-                            entry.reauth_hello = None;
-                            entry.reauth_cookie = Some((ch.cookie, auth_nonce, now));
-                            if let RelayLinkState::Ready { transport, .. } = &entry.state {
-                                actions.push(transport.emit(relay_key, auth_bytes));
+                        if let RelayLinkState::Ready { transport, .. } = &entry.state {
+                            if *transport == from_transport {
+                                if let Some(auth_bytes) = build_auth_bytes(
+                                    &self.signer,
+                                    self.local,
+                                    relay_key,
+                                    ch.cookie,
+                                    auth_nonce,
+                                    &entry.candidate.ticket,
+                                ) {
+                                    entry.reauth_hello = None;
+                                    entry.reauth_cookie = Some((ch.cookie, auth_nonce, now, now));
+                                    actions.push(transport.emit(relay_key, auth_bytes));
+                                }
                             }
                         }
                         return actions;
@@ -1082,19 +1102,22 @@ impl PeerRelayManager {
                     return actions;
                 };
                 let ticket_exp = entry.candidate.ticket_exp;
-                if let Some((_, expected_nonce, _)) = entry.reauth_cookie {
+                if let Some((_, expected_nonce, _, _)) = entry.reauth_cookie {
                     if expected_nonce == ok.nonce {
-                        entry.reauth_cookie = None;
                         if let RelayLinkState::Ready {
+                            transport,
                             session_ticket_exp,
                             last_rx,
                             missed_keepalives,
                             ..
                         } = &mut entry.state
                         {
-                            *session_ticket_exp = ticket_exp;
-                            *last_rx = now;
-                            *missed_keepalives = 0;
+                            if *transport == from_transport {
+                                entry.reauth_cookie = None;
+                                *session_ticket_exp = ticket_exp;
+                                *last_rx = now;
+                                *missed_keepalives = 0;
+                            }
                         }
                         return actions;
                     }
@@ -1119,10 +1142,15 @@ impl PeerRelayManager {
             }
             RelayMessage::AuthErr(err) => {
                 let fail = vec_get(&self.relays, &relay_key).is_some_and(|e| match &e.state {
-                    RelayLinkState::Auth { nonce, .. } => *nonce == err.nonce,
-                    _ => e
-                        .reauth_cookie
-                        .is_some_and(|(_, nonce, _)| nonce == err.nonce),
+                    RelayLinkState::Auth {
+                        transport, nonce, ..
+                    } => *nonce == err.nonce && *transport == from_transport,
+                    RelayLinkState::Ready { transport, .. } => {
+                        *transport == from_transport
+                            && e.reauth_cookie
+                                .is_some_and(|(_, nonce, _, _)| nonce == err.nonce)
+                    }
+                    _ => false,
                 });
                 if fail {
                     self.fail_relay(relay_key, now);
@@ -1132,13 +1160,14 @@ impl PeerRelayManager {
                 // observed_addr ignored (§3.3).
                 if let Some(entry) = vec_get_mut(&mut self.relays, &relay_key) {
                     if let RelayLinkState::Ready {
+                        transport,
                         last_rx,
                         keepalive_nonce,
                         missed_keepalives,
                         ..
                     } = &mut entry.state
                     {
-                        if *keepalive_nonce == Some(ack.nonce) {
+                        if *transport == from_transport && *keepalive_nonce == Some(ack.nonce) {
                             *last_rx = now;
                             *keepalive_nonce = None;
                             *missed_keepalives = 0;
@@ -1150,6 +1179,10 @@ impl PeerRelayManager {
                 let Some(entry) = vec_get_mut(&mut self.relays, &relay_key) else {
                     return actions;
                 };
+                if !matches!(&entry.state, RelayLinkState::Ready { transport, .. } if *transport == from_transport)
+                {
+                    return actions;
+                }
                 if !entry.matches_send_nonce(gone.nonce, gone.dst) {
                     return actions;
                 }
@@ -1181,9 +1214,15 @@ impl PeerRelayManager {
                 }
                 if let Some(entry) = vec_get_mut(&mut self.relays, &relay_key) {
                     if let RelayLinkState::Ready {
-                        last_rx, last_used, ..
+                        transport,
+                        last_rx,
+                        last_used,
+                        ..
                     } = &mut entry.state
                     {
+                        if *transport != from_transport {
+                            return actions;
+                        }
                         *last_rx = now;
                         *last_used = now;
                     } else {
@@ -1346,14 +1385,16 @@ impl PeerRelayManager {
                     started_at,
                     last_sent_at,
                     wake_sent,
+                    wake_peer,
                 } => {
                     let elapsed = now.saturating_duration_since(*started_at);
                     if !*wake_sent && elapsed >= DIRECT_PUNCH_DELAY {
-                        if let Some(target_peer) = active_peers
+                        let target_peer = active_peers
                             .iter()
                             .map(|p| p.peer)
                             .find(|&p| entry.candidate.allows_peer(p))
-                        {
+                            .or_else(|| wake_peer.filter(|&p| entry.candidate.allows_peer(p)));
+                        if let Some(target_peer) = target_peer {
                             *wake_sent = true;
                             let n = *nonce;
                             entry.set_wake(target_peer, now);
@@ -1477,13 +1518,41 @@ impl PeerRelayManager {
                             actions.push(transport.emit(relay_key, bytes));
                         }
                     }
+                    // Drive ticket re-authentication with retry and 3s timeout recovery.
+                    if let Some((nonce, started_at, last_sent_at)) = entry.reauth_hello {
+                        if now.saturating_duration_since(started_at) >= Duration::from_secs(3) {
+                            entry.reauth_hello = None;
+                        } else if now.saturating_duration_since(last_sent_at) >= HANDSHAKE_RETRY {
+                            entry.reauth_hello = Some((nonce, started_at, now));
+                            actions
+                                .push(transport.emit(relay_key, encode_hello(nonce, self.local)));
+                        }
+                    } else if let Some((cookie, nonce, started_at, last_sent_at)) =
+                        entry.reauth_cookie
+                    {
+                        if now.saturating_duration_since(started_at) >= Duration::from_secs(3) {
+                            entry.reauth_cookie = None;
+                        } else if now.saturating_duration_since(last_sent_at) >= HANDSHAKE_RETRY {
+                            entry.reauth_cookie = Some((cookie, nonce, started_at, now));
+                            if let Some(auth_bytes) = build_auth_bytes(
+                                &self.signer,
+                                self.local,
+                                relay_key,
+                                cookie,
+                                nonce,
+                                &entry.candidate.ticket,
+                            ) {
+                                actions.push(transport.emit(relay_key, auth_bytes));
+                            }
+                        }
+                    }
                     if session_ticket_exp.saturating_sub(unix_now) < TICKET_REAUTH_MARGIN_SECS
                         && entry.candidate.ticket_exp > *session_ticket_exp
                         && entry.reauth_hello.is_none()
                         && entry.reauth_cookie.is_none()
                     {
                         let nonce = random_nonce();
-                        entry.reauth_hello = Some((nonce, now));
+                        entry.reauth_hello = Some((nonce, now, now));
                         actions.push(transport.emit(relay_key, encode_hello(nonce, self.local)));
                     }
                 }
@@ -1555,14 +1624,63 @@ impl PeerRelayManager {
                 .map(|(k, _)| *k)
                 .collect();
 
-            let active_degraded = input
+            // Track QUIC packet loss on the active direct or platform-relay path (§7.2)
+            // when not currently routed through a peer relay.
+            let mut eff_input = input.clone();
+            if vec_get(&self.active, &peer).is_some() {
+                self.base_quic.retain(|(p, _, _)| *p != peer);
+            } else {
+                let cur_kind = if input.direct_ready {
+                    Some(NonPrPathKind::Direct)
+                } else if input.platform_ready {
+                    Some(NonPrPathKind::Platform)
+                } else {
+                    None
+                };
+                match (cur_kind, input.quic) {
+                    (Some(kind), Some(q)) => {
+                        let m = if let Some((_, prev_kind, m)) =
+                            self.base_quic.iter_mut().find(|(p, _, _)| *p == peer)
+                        {
+                            if *prev_kind != kind {
+                                *prev_kind = kind;
+                                *m = PathMetrics::default();
+                            }
+                            m
+                        } else {
+                            self.base_quic.push((peer, kind, PathMetrics::default()));
+                            &mut self.base_quic.last_mut().expect("pushed").2
+                        };
+                        m.update_from_quic(q);
+                        if m.quic_baseline.is_some() && m.loss_pct > 0.0 {
+                            match kind {
+                                NonPrPathKind::Direct if eff_input.direct_loss_pct.is_none() => {
+                                    eff_input.direct_loss_pct = Some(m.loss_pct);
+                                }
+                                NonPrPathKind::Platform
+                                    if eff_input.platform_loss_pct.is_none() =>
+                                {
+                                    eff_input.platform_loss_pct = Some(m.loss_pct);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    (None, _) => {
+                        self.base_quic.retain(|(p, _, _)| *p != peer);
+                    }
+                    _ => {}
+                }
+            }
+
+            let active_degraded = eff_input
                 .direct_loss_pct
                 .is_some_and(|l| l >= DEGRADED_LOSS_PCT)
-                || input
+                || eff_input
                     .platform_loss_pct
                     .is_some_and(|l| l >= DEGRADED_LOSS_PCT)
-                || input.platform_rtt_ms.is_some_and(|r| r >= 150.0);
-            if (!input.direct_ready || active_degraded) && !eligible_relays.is_empty() {
+                || eff_input.platform_rtt_ms.is_some_and(|r| r >= 150.0);
+            if (!eff_input.direct_ready || active_degraded) && !eligible_relays.is_empty() {
                 for &r in &eligible_relays {
                     let need_activate = vec_get(&self.relays, &r)
                         .is_some_and(|e| matches!(e.state, RelayLinkState::Idle));
@@ -1594,7 +1712,13 @@ impl PeerRelayManager {
                 }
             }
 
-            self.evaluate_selection(peer, input, &eligible_relays, direct_newly_verified, now);
+            self.evaluate_selection(
+                peer,
+                &eff_input,
+                &eligible_relays,
+                direct_newly_verified,
+                now,
+            );
         }
 
         actions
@@ -1820,7 +1944,7 @@ impl PeerRelayManager {
         {
             return None;
         }
-        let mut pong = Pong::new(ping.tx_id, self.local, src, ping.target_addr);
+        let mut pong = Pong::new(ping.tx_id, self.local, src, EndpointAddr::unspecified());
         let sig = self.signer.sign(&pong.signing_bytes());
         pong.sig.copy_from_slice(sig.as_ref());
         Some(pong.encode())
@@ -2238,6 +2362,12 @@ mod tests {
                 panic!("expected SendUdp PONG");
             };
             let (_, _, pong_payload) = RelaySend::decode_parts(send_b).unwrap();
+            let decoded_pong = Pong::decode(pong_payload).expect("valid relayed PONG");
+            assert_eq!(
+                decoded_pong.observed_addr,
+                EndpointAddr::unspecified(),
+                "spec §7.2: relayed PONG MUST set observed_addr to 0.0.0.0:0"
+            );
             let recv_at_a = RelayMessage::Recv(latchet_proto::relay::Recv {
                 src: nid(&node_b),
                 payload: pong_payload.to_vec(),
@@ -2272,5 +2402,193 @@ mod tests {
             .active_path_info(*nid(&node_b).as_bytes())
             .expect("peer relay must be selected over 120ms platform relay");
         assert_eq!(active.kind, PathKind::PeerRelay(peer_relay_id(nid(&relay))));
+    }
+
+    #[test]
+    fn reauth_retries_and_recovers_after_dropped_packet() {
+        let server = kp(41);
+        let node_a = kp(42);
+        let relay = kp(43);
+        let net = NetworkId::from_bytes([0xDD; 16]);
+        let trust = ServerKeyTrust::new(nid(&server), None);
+        let mut mgr = PeerRelayManager::new(nid(&node_a), &[42u8; 32], trust);
+        mgr.local_net = Some(net);
+        let addr: SocketAddr = "203.0.113.41:50000".parse().unwrap();
+        let now_unix = unix_secs();
+        let new_exp = now_unix + 1800;
+        mgr.apply_peer_relays(PeerRelaysEvent {
+            version: 1,
+            host_allowed: false,
+            relays: vec![PeerRelayCandidate {
+                id: peer_relay_id(nid(&relay)),
+                key: nid(&relay),
+                udp: vec![EndpointAddr::from_socket_addr(addr).unwrap()],
+                home_relay: None,
+                peers: vec![],
+                ticket: sign_ticket(&server, nid(&node_a), net, nid(&relay), new_exp),
+            }],
+        });
+
+        let t0 = Instant::now();
+        vec_get_mut(&mut mgr.relays, &nid(&relay)).unwrap().state = RelayLinkState::Ready {
+            transport: LinkTransport::Direct(addr),
+            keepalive: Duration::from_secs(30),
+            last_rx: t0,
+            last_keepalive_sent: None,
+            keepalive_nonce: None,
+            missed_keepalives: 0,
+            session_ticket_exp: now_unix + 300,
+            last_used: t0,
+        };
+
+        // Initial re-auth HELLO emitted.
+        let a0 = mgr.tick(t0, &[], &[]);
+        assert_eq!(a0.len(), 1);
+        let first_nonce = vec_get(&mgr.relays, &nid(&relay))
+            .unwrap()
+            .reauth_hello
+            .expect("reauth_hello set")
+            .0;
+
+        // Dropped HELLO must be retried after HANDSHAKE_RETRY (250 ms).
+        let a1 = mgr.tick(t0 + Duration::from_millis(300), &[], &[]);
+        assert_eq!(a1.len(), 1, "reauth HELLO must retry on packet loss");
+
+        // After 3s timeout, stale reauth_hello is cleared and a fresh HELLO starts.
+        let a2 = mgr.tick(t0 + Duration::from_secs(4), &[], &[]);
+        assert_eq!(a2.len(), 1, "timed-out reauth must start a fresh HELLO");
+        let second_nonce = vec_get(&mgr.relays, &nid(&relay))
+            .unwrap()
+            .reauth_hello
+            .expect("fresh reauth_hello set")
+            .0;
+        assert_ne!(first_nonce, second_nonce);
+
+        // Deliver CHALLENGE -> moves to reauth_cookie and emits AUTH.
+        let ch = RelayMessage::Challenge(latchet_proto::relay::Challenge {
+            nonce: second_nonce,
+            cookie: [0x55; COOKIE_LEN],
+            observed_addr: EndpointAddr::from_socket_addr(addr).unwrap(),
+        })
+        .encode()
+        .unwrap();
+        let a3 = mgr.on_udp_message(nid(&relay), addr, &ch, t0 + Duration::from_secs(4));
+        assert_eq!(a3.len(), 1);
+        assert!(vec_get(&mgr.relays, &nid(&relay))
+            .unwrap()
+            .reauth_cookie
+            .is_some());
+
+        // Dropped AUTH must also retry after HANDSHAKE_RETRY.
+        let a4 = mgr.tick(t0 + Duration::from_millis(4300), &[], &[]);
+        assert_eq!(a4.len(), 1, "reauth AUTH must retry on packet loss");
+
+        // Timeout clears stuck reauth_cookie so renewal never wedges permanently.
+        let a5 = mgr.tick(t0 + Duration::from_secs(8), &[], &[]);
+        assert_eq!(
+            a5.len(),
+            1,
+            "timed-out reauth AUTH must recover with new HELLO"
+        );
+        assert!(vec_get(&mgr.relays, &nid(&relay))
+            .unwrap()
+            .reauth_cookie
+            .is_none());
+        assert!(vec_get(&mgr.relays, &nid(&relay))
+            .unwrap()
+            .reauth_hello
+            .is_some());
+    }
+
+    #[test]
+    fn high_loss_direct_or_platform_triggers_peer_relay_activation_and_switch() {
+        let server = kp(51);
+        let node_a = kp(52);
+        let peer_b = kp(53);
+        let relay = kp(54);
+        let net = NetworkId::from_bytes([0xEE; 16]);
+        let trust = ServerKeyTrust::new(nid(&server), None);
+        let mut mgr = PeerRelayManager::new(nid(&node_a), &[52u8; 32], trust);
+        mgr.local_net = Some(net);
+        mgr.known_peers.push(nid(&peer_b));
+        let addr: SocketAddr = "203.0.113.51:50000".parse().unwrap();
+        mgr.apply_peer_relays(PeerRelaysEvent {
+            version: 1,
+            host_allowed: false,
+            relays: vec![PeerRelayCandidate {
+                id: peer_relay_id(nid(&relay)),
+                key: nid(&relay),
+                udp: vec![EndpointAddr::from_socket_addr(addr).unwrap()],
+                home_relay: None,
+                peers: vec![],
+                ticket: sign_ticket(&server, nid(&node_a), net, nid(&relay), unix_secs() + 1800),
+            }],
+        });
+
+        let t0 = Instant::now();
+        // Baseline direct QUIC stats: healthy direct path does NOT activate idle peer relay.
+        let base_in = vec![PeerEvalInput {
+            peer: nid(&peer_b),
+            direct_ready: true,
+            direct_rtt_ms: Some(15.0),
+            direct_loss_pct: None,
+            platform_ready: false,
+            platform_tcp: false,
+            platform_rtt_ms: None,
+            platform_loss_pct: None,
+            quic: Some(PeerQuicStats {
+                rtt_us: 15_000,
+                sent_packets: 100,
+                lost_packets: 0,
+                acks_rx: 50,
+            }),
+        }];
+        let a0 = mgr.tick(t0, &base_in, &[]);
+        assert!(a0.is_empty(), "healthy direct path must stay lazy");
+        assert!(matches!(
+            vec_get(&mgr.relays, &nid(&relay)).unwrap().state,
+            RelayLinkState::Idle
+        ));
+
+        // Now direct path suffers 30% QUIC loss over 40 sent packets (>= 20 threshold).
+        let lossy_in = vec![PeerEvalInput {
+            quic: Some(PeerQuicStats {
+                rtt_us: 15_000,
+                sent_packets: 140,
+                lost_packets: 12,
+                acks_rx: 60,
+            }),
+            ..base_in[0]
+        }];
+        let a1 = mgr.tick(t0 + Duration::from_secs(1), &lossy_in, &[]);
+        assert!(
+            !a1.is_empty(),
+            "degraded (>=20% loss) direct path must activate peer relay"
+        );
+        assert!(matches!(
+            vec_get(&mgr.relays, &nid(&relay)).unwrap().state,
+            RelayLinkState::DirectHello { .. }
+        ));
+
+        // Once the peer relay is Ready and measured clean, degraded direct switches to peer relay.
+        vec_get_mut(&mut mgr.relays, &nid(&relay)).unwrap().state = RelayLinkState::Ready {
+            transport: LinkTransport::Direct(addr),
+            keepalive: Duration::from_secs(10),
+            last_rx: t0 + Duration::from_secs(2),
+            last_keepalive_sent: None,
+            keepalive_nonce: None,
+            missed_keepalives: 0,
+            session_ticket_exp: unix_secs() + 1800,
+            last_used: t0 + Duration::from_secs(2),
+        };
+        let m = metrics_entry(&mut mgr.metrics, (nid(&relay), nid(&peer_b)));
+        m.record_probe_rtt(20.0);
+        m.record_probe_rtt(20.0);
+        m.record_probe_rtt(20.0);
+        mgr.tick(t0 + Duration::from_secs(2), &lossy_in, &[]);
+        assert!(
+            mgr.active_path_info(*nid(&peer_b).as_bytes()).is_some(),
+            "clean peer relay must take over from >=20% loss direct path"
+        );
     }
 }

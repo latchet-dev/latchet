@@ -14,7 +14,7 @@
 #   1. Control plane selects daemon R (not SDK node) and NAT punch succeeds on R's
 #      existing data-plane UDP socket (zero extra listening ports).
 #   2. A -> B uses path `peer-relay:pr-...`; R's `status --json` reports
-#      state="forwarding", active_sessions=2, bytes_relayed>0, zero peer NodeIds.
+#      state="forwarding", active_sessions=2, forwarded_bytes_out>0, zero peer NodeIds.
 #   3. Minimised network map: R's `peers --json` contains zero entries.
 #   4. 8 MiB bulk echo transfer passes SHA-256 verification; measures throughput & RTT.
 #
@@ -294,7 +294,7 @@ else
     mark transfer-sha256 false "$meas"
 fi
 
-# Verify R's status, active_sessions==2, bytes_relayed>0, no peer NodeId leak, no extra UDP ports, and empty peer map.
+# Verify R's status, active_sessions==2, forwarded_bytes_out>0, no peer NodeId leak, no extra UDP ports, and empty peer map.
 r_status="$(cli node_j "$STATE_R" status)"
 r_peers="$(cli node_j "$STATE_R" peers)"
 udp_ports_after="$(lab_compose exec -T node_j sh -c "ss -lunp 2>/dev/null | grep -c 'latchet' || true" | tr -d '\r ')"
@@ -303,12 +303,33 @@ if printf '%s' "$r_status" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 pr = d.get("peer_relay") or {}
-sys.exit(0 if pr.get("state") == "forwarding" and pr.get("active_sessions") == 2 and pr.get("bytes_relayed", 0) > 100000 else 1)
+sys.exit(0 if (
+    pr.get("state") == "forwarding"
+    and pr.get("local_enabled") is True
+    and pr.get("admin_allowed") is True
+    and pr.get("active_sessions") == 2
+    and pr.get("forwarded_bytes_in", 0) > 100000
+    and pr.get("forwarded_bytes_out", 0) > 100000
+    and pr.get("forwarded_packets", 0) > 100
+) else 1)
 ' 2>/dev/null; then
-    r_info="$(printf '%s' "$r_status" | python3 -c "import json,sys; pr=json.load(sys.stdin)['peer_relay']; print(f'state={pr[\"state\"]},sessions={pr[\"active_sessions\"]},bytes={pr[\"bytes_relayed\"]}')")"
+    r_info="$(printf '%s' "$r_status" | python3 -c "import json,sys; pr=json.load(sys.stdin)['peer_relay']; print(f'state={pr[\"state\"]},sessions={pr[\"active_sessions\"]},bytes_in={pr[\"forwarded_bytes_in\"]},bytes_out={pr[\"forwarded_bytes_out\"]},pkts={pr[\"forwarded_packets\"]}')")"
     mark host-status true "$r_info"
 else
     mark host-status false "$(printf '%s' "$r_status" | tr '\n' ' ' | head -c 300)"
+fi
+
+# Verify SDK node never hosts peer relays (peer_relay_hosting == false in admin node list).
+nodes_json="$(lab_exec node_wan "$(lab_binary latchet-server)" --json --data "$LATCHET_LAB_DATA" admin node list 2>/dev/null || true)"
+if printf '%s' "$nodes_json" | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin).get("nodes", [])
+sdk = [n for n in nodes if n.get("name") == "sdk-helper"]
+sys.exit(0 if sdk and sdk[0].get("peer_relay_hosting") is False else 1)
+' 2>/dev/null; then
+    mark sdk-never-hosts true
+else
+    mark sdk-never-hosts false "sdk-helper missing or hosting=true"
 fi
 
 if printf '%s' "$r_status" | grep -qF "$a_node_id" || printf '%s' "$r_status" | grep -qF "$b_node_id"; then

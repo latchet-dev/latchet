@@ -1739,6 +1739,14 @@ impl Node {
             .is_some_and(|path| path.peer_relay_host_allowed())
     }
 
+    /// True once at least one `peer_relays` event has been applied on the current connection.
+    #[cfg(feature = "daemon")]
+    pub fn peer_relay_event_received(&self) -> bool {
+        read(&self.inner.path)
+            .as_ref()
+            .is_some_and(|path| path.peer_relay_event_received())
+    }
+
     /// Aggregate statistics from the installed daemon peer-relay host, or `None` for client-only nodes.
     #[cfg(feature = "daemon")]
     pub fn peer_relay_host_stats(&self) -> Option<path::peer_relay::PeerRelayHostStats> {

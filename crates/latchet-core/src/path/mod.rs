@@ -1696,26 +1696,29 @@ impl PathLayer {
                                     | RELAY_PEER_GONE
                                     | RELAY_KEEPALIVE_ACK
                             ) {
-                                if let Some(platform_key) = self
-                                    .platform_relays
-                                    .read()
-                                    .expect("platform relays")
-                                    .iter()
-                                    .find(|(rid, _)| rid == &id)
-                                    .map(|(_, key)| *key)
-                                {
+                                // Only accept chained frames from an authenticated UDP platform relay (§6.1).
+                                let ready_handle =
+                                    self.relay_handle(&id).filter(RelayHandle::is_ready);
+                                if let (Some(handle), Some(platform_key)) = (
+                                    ready_handle,
+                                    self.platform_relays
+                                        .read()
+                                        .expect("platform relays")
+                                        .iter()
+                                        .find(|(rid, _)| rid == &id)
+                                        .map(|(_, key)| *key),
+                                ) {
                                     if self.handle_platform_recv_control(
                                         &id,
                                         platform_key,
                                         recv.src,
                                         &recv.payload,
                                     ) {
-                                        if let Some(handle) = self.relay_handle(&id) {
-                                            handle.note_inbound();
-                                        }
+                                        handle.note_inbound();
                                         return;
                                     }
                                 }
+                                return;
                             }
                             if matches!(
                                 classify(inner_first),
@@ -2345,27 +2348,30 @@ impl PathLayer {
         }
         match event.kind {
             PeerRelayPunchKind::Punch => {
+                // Spec §5.5: for "punch", relay MUST equal self.key.
                 #[cfg(feature = "daemon")]
-                if let (Some(host), Some(nonce), Some(addrs)) = (
-                    self.peer_relay_host
-                        .read()
-                        .expect("peer relay host")
-                        .clone(),
-                    event.decode_nonce(),
-                    event.addrs.as_deref(),
-                ) {
-                    let own_addrs: Vec<EndpointAddr> = self
-                        .candidates
-                        .read()
-                        .expect("candidates")
-                        .iter()
-                        .map(|e| e.addr)
-                        .collect();
-                    let mut emit_udp = |to: SocketAddr, bytes: &[u8]| {
-                        let target = socket_target(self.local_udp, to);
-                        let _ = self.udp.try_send_to(bytes, target);
-                    };
-                    host.on_punch(event.node, nonce, addrs, &own_addrs, &mut emit_udp);
+                if event.relay == NodeId::from_bytes(self.local) {
+                    if let (Some(host), Some(nonce), Some(addrs)) = (
+                        self.peer_relay_host
+                            .read()
+                            .expect("peer relay host")
+                            .clone(),
+                        event.decode_nonce(),
+                        event.addrs.as_deref(),
+                    ) {
+                        let own_addrs: Vec<EndpointAddr> = self
+                            .candidates
+                            .read()
+                            .expect("candidates")
+                            .iter()
+                            .map(|e| e.addr)
+                            .collect();
+                        let mut emit_udp = |to: SocketAddr, bytes: &[u8]| {
+                            let target = socket_target(self.local_udp, to);
+                            let _ = self.udp.try_send_to(bytes, target);
+                        };
+                        host.on_punch(event.node, nonce, addrs, &own_addrs, &mut emit_udp);
+                    }
                 }
             }
             PeerRelayPunchKind::Wake => {
@@ -2440,6 +2446,11 @@ impl PathLayer {
     /// Latest `host_allowed` boolean from the control plane.
     pub fn peer_relay_host_allowed(&self) -> bool {
         self.peer_relay.lock().expect("peer relay").host_allowed()
+    }
+
+    /// True once at least one `peer_relays` event has been received on the current connection.
+    pub fn peer_relay_event_received(&self) -> bool {
+        self.peer_relay.lock().expect("peer relay").event_received()
     }
 
     /// Snapshot of daemon peer-relay host aggregate counters, or `None` for SDK/client-only nodes.
