@@ -9,7 +9,7 @@ use crate::{
     workloads,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use latchet_proto::identity::NodeName;
+use latchet_proto::{discovery::JoinCredential, identity::NodeName, limits::MAX_JOIN_TOKEN_LEN};
 use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -20,6 +20,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
+use zeroize::Zeroizing;
 
 const LIMIT: usize = 256 * 1024;
 const HEADER: usize = 8192;
@@ -167,11 +168,22 @@ async fn check_namespace(
                 && r.body["metadata"]["deletionTimestamp"].is_null()
                 && r.body["data"]["LATCHET_JOIN"]
                     .as_str()
-                    .is_some_and(|v| !v.is_empty())
+                    .is_some_and(valid_join_key)
         });
         let ready = ready && permits_extra_container(&api, &ns).await;
         checks.send_replace((start, ready));
     }
+}
+
+fn valid_join_key(encoded: &str) -> bool {
+    // Allow the trailing newline of a file-backed Secret, as the CLI does.
+    if encoded.len() > (MAX_JOIN_TOKEN_LEN + 2).div_ceil(3) * 4 {
+        return false;
+    }
+    let Ok(bytes) = STANDARD.decode(encoded).map(Zeroizing::new) else {
+        return false;
+    };
+    std::str::from_utf8(&bytes).is_ok_and(|s| JoinCredential::parse(s.trim()).is_ok())
 }
 
 // Quota admission runs after mutation. A read of remaining capacity cannot

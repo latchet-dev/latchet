@@ -403,6 +403,15 @@ kc wait --for=condition=Ready pod/no-key --timeout=60s
 missing_warning() { kc get events --field-selector involvedObject.name=no-key,reason=InjectionSkipped -o name | grep -q injection; }
 wait_for 45 'missing credential warning' missing_warning
 kc delete pod no-key --wait=false
+step=malformed-join-secret
+kc create secret generic latchet-sidecar-join --from-literal=LATCHET_JOIN=invalid
+sed 's/name: web$/name: malformed/' "$examples/04-sidecar.yaml" | kc create -f -
+kc wait --for=condition=Ready pod/malformed --timeout=60s
+[ "$(kc get pod malformed -o jsonpath='{.spec.containers[*].name}')" = malformed ]
+bad_key_warning() { kc get events --field-selector involvedObject.name=malformed,reason=InjectionSkipped -o name | grep -q injection; }
+wait_for 45 'malformed credential warning' bad_key_warning
+kc delete pod malformed --wait=false
+kc delete secret latchet-sidecar-join
 printf '%s' "$op_join_token" | kc create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin >/dev/null
 # The invalid Deployment request (512Mi > 256Mi) must not enter Pod patches.
 step=independent-sidecar-resources

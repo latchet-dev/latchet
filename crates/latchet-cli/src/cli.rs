@@ -185,8 +185,8 @@ pub struct UpArgs {
     /// forwarded until an administrator approves a route through this node.
     #[arg(long)]
     pub router: bool,
-    /// Only forward to IPs in these IPv4 networks, even under a broader route.
-    #[arg(long, requires = "router", value_name = "CIDR,...")]
+    /// Limit an ephemeral router to these IPv4 networks, even under a broader route.
+    #[arg(long, requires_all = ["router", "ephemeral"], value_name = "CIDR,...")]
     pub router_cidrs: Option<String>,
     /// Offer or refuse to host peer relays for other nodes in the network (default: on).
     ///
