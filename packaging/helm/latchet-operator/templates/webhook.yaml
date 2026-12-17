@@ -79,7 +79,7 @@ rules:
     resourceNames: ["latchet-sidecar-join"]
     verbs: ["get"]
   - apiGroups: [""]
-    resources: ["pods"]
+    resources: ["pods", "resourcequotas", "limitranges"]
     verbs: ["list"]
   - apiGroups: [""]
     resources: ["events"]

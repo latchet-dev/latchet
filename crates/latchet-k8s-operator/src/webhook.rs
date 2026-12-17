@@ -132,6 +132,7 @@ async fn serve(
                 .as_str()
                 .is_some_and(|v| !v.is_empty())
     });
+    let ready = ready && permits_extra_container(api, ns).await;
     let body = review(&raw[offset..], cfg, ns, ready)?;
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -140,6 +141,62 @@ async fn serve(
     conn.write_all(head.as_bytes()).await.ok()?;
     conn.write_all(&body).await.ok()?;
     conn.shutdown().await.ok()
+}
+
+// Quota admission runs after mutation. A read of remaining capacity cannot
+// reserve it against concurrent creates, and Ignore cannot undo a later denial.
+async fn permits_extra_container(api: &K8sClient, ns: &str) -> bool {
+    for resource in ["resourcequotas", "limitranges"] {
+        let path = format!("/api/v1/namespaces/{ns}/{resource}?limit=8");
+        let Ok(resp) = api.request("GET", &path, None, None).await else {
+            return false;
+        };
+        if resp.status != 200
+            || resp.body["metadata"]["continue"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return false;
+        }
+        let Some(items) = resp.body["items"].as_array() else {
+            return false;
+        };
+        for item in items {
+            let spec = &item["spec"];
+            if resource == "resourcequotas" {
+                let Some(hard) = spec["hard"].as_object() else {
+                    return false;
+                };
+                if hard.keys().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "cpu"
+                            | "memory"
+                            | "requests.cpu"
+                            | "requests.memory"
+                            | "limits.cpu"
+                            | "limits.memory"
+                            | "requests.ephemeral-storage"
+                            | "limits.ephemeral-storage"
+                            | "ephemeral-storage"
+                    )
+                }) {
+                    return false;
+                }
+            } else {
+                let Some(limits) = spec["limits"].as_array() else {
+                    return false;
+                };
+                if limits
+                    .iter()
+                    .any(|v| matches!(v["type"].as_str(), Some("Pod" | "Container")))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn issue(dns: &str) -> Result<(TlsAcceptor, String), Box<dyn std::error::Error + Send + Sync>> {
@@ -365,7 +422,7 @@ async fn observe(api: Arc<K8sClient>, ns: String) {
                 let event = json!({"apiVersion":"v1","kind":"Event","metadata":{"name":format!("injection-{uid}"),"namespace":ns,"ownerReferences":[owner]},
                     "involvedObject":{"apiVersion":"v1","kind":"Pod","name":name,"uid":uid,"namespace":ns},
                     "reason":"InjectionSkipped","type":"Warning","source":{"component":"latchet-operator"},
-                    "message":"Latchet sidecar missing. Check the join Secret, Pod annotations and webhook availability, then recreate the Pod."});
+                    "message":"Latchet sidecar missing. Check namespace resource constraints, the join Secret, annotations and webhook availability, then recreate the Pod."});
                 let _ = api
                     .request(
                         "POST",

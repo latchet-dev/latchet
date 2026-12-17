@@ -407,11 +407,18 @@ wait_for 45 'working Pod admission' injected
 initial=$(bundle)
 [ -n "$initial" ]
 step=cpu-quota
-kc create quota sidecar --hard=limits.cpu=2
-sed '/image: nginx/a\
+kc create quota sidecar --hard=limits.cpu=100m
+kc wait --for=jsonpath='{.status.hard.limits\.cpu}'=100m quota/sidecar --timeout=45s
+sed 's/name: web$/name: quota-web/; /image: nginx/a\
       resources: {limits: {cpu: 100m}}' "$examples/04-sidecar.yaml" | kc create -f -
-kc wait --for=condition=Ready pod/web --timeout=60s
+kc wait --for=condition=Ready pod/quota-web --timeout=60s
+[ "$(kc get pod quota-web -o jsonpath='{.spec.containers[*].name}')" = quota-web ]
+quota_warning() { kc get events --field-selector involvedObject.name=quota-web,reason=InjectionSkipped -o name | grep -q injection; }
+wait_for 45 'quota warning' quota_warning
+kc delete pod quota-web
 kc delete quota sidecar
+wait_for 45 'injection after quota removal' injected
+kc create -f - < "$examples/04-sidecar.yaml"
 # Keep the target on the second API page. Empty offers use no router Pods.
 step=connector-pagination
 for n in 1 2 3 4; do
@@ -422,9 +429,16 @@ step=connector-registration
 wait_for 60 'router online' server_has_online_node cluster-router
 wait_for 60 'sidecar online' server_has_online_node pod-web-default
 step=rotation
-rotated() { local current; current=$(bundle) && [ -n "$current" ] && [ "$current" != "$initial" ]; }
-wait_for 60 'new admission certificate' rotated
-sleep 7
+rotated() {
+    bundle | python3 -c '
+import base64, re, sys
+def certs(value):
+    return set(re.findall(b"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", base64.b64decode(value), re.S))
+old, new = certs(sys.argv[1]), certs(sys.stdin.read())
+sys.exit(0 if old and new and old.isdisjoint(new) else 1)
+' "$initial"
+}
+wait_for 100 'old serving certificate removed from trust bundle' rotated
 injected
 
 # Apply the three example workflows + one foreign LoadBalancer Service that must be ignored.
@@ -554,6 +568,9 @@ kc delete pod web --wait=true
 step=withdraw-offer
 kc -n latchet-system patch connector cluster-router --type=merge -p '{"spec":{"cidrs":["10.43.0.1/16"]}}'
 wait_for 60 'withdrawn second-page router' server_lacks_node cluster-router
+kc -n latchet-system patch connector cluster-router --type=merge -p '{"spec":{"cidrs":["10.43.0.0/16"]}}'
+wait_for 60 'restored online router' server_has_online_node cluster-router
+step=delete-online-connector
 kc -n latchet-system delete connector cluster-router aa-1 aa-2 aa-3 aa-4
 wait_for 60 'sidecar logout' server_lacks_node pod-web-default
 wait_for 60 'router logout' server_lacks_node cluster-router

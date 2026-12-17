@@ -812,8 +812,10 @@ publishes TCP port 80 on `pod-web-default` and forwards loopback port 15432 to
 `latchet.dev/forward` to comma-separated `local=node:port` entries. Allow
 each connection in admin policy. Reserve the container name `latchet` and
 volume name `latchet-state`. The sidecar references only the local Secret.
-Admission skips injection if its key is missing. Budget for the additional
-container under namespace quotas. Its CPU limit equals the proxy CPU request.
+Admission skips injection if its key is missing or the namespace has a
+compute quota or a Pod or container LimitRange. Kubernetes checks quotas
+after mutation, when a sidecar could prevent the application from starting.
+Use a separate Service proxy in those namespaces.
 
 The operator generates a fresh TLS key in memory on startup and rotates it
 daily. Admission fails open after at most two seconds of webhook waiting.

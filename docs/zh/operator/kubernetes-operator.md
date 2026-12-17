@@ -1,4 +1,4 @@
-<!-- source-sha256: ced1ed56f73c18ee4dde98ac2d8e8e2eb112ebb0d8c3fa925e0c09cab2f42dd7 -->
+<!-- source-sha256: dc4518219653d5d560917423f31309b5e7126fb5b7e70cf94f7e1c8a49e14a42 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个受管 `Service` 对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -150,7 +150,7 @@ helm upgrade latchet-operator packaging/helm/latchet-operator -n latchet-system 
 kubectl apply -f packaging/kubernetes/operator-examples/04-sidecar.yaml
 ```
 
-只有新建且带有 `latchet.dev/inject: "true"` 注解的 Pod 才会注入 sidecar。请选择长期运行的 Linux Pod，使用独立的网络和进程命名空间。示例在 `pod-web-default` 上发布 TCP 端口 80，并把回环地址的 15432 端口转发到 `k8s-a:15432`。在 `latchet.dev/publish` 中填写端口，在 `latchet.dev/forward` 中填写 `本机端口=节点名:目标端口`，多项用英文逗号隔开。管理员需要在策略中逐项放行。缺少加入密钥时，算子会跳过注入。请为 sidecar 预留资源配额，CPU 上限与代理的 CPU 请求量相同。请预留容器名 `latchet` 和卷名 `latchet-state`。
+只有新建且带有 `latchet.dev/inject: "true"` 注解的 Pod 才会注入 sidecar。请选择长期运行的 Linux Pod，使用独立的网络和进程命名空间。示例在 `pod-web-default` 上发布 TCP 端口 80，并把回环地址的 15432 端口转发到 `k8s-a:15432`。在 `latchet.dev/publish` 中填写端口，在 `latchet.dev/forward` 中填写 `本机端口=节点名:目标端口`，多项用英文逗号隔开。管理员需要在策略中逐项放行。缺少加入密钥时，算子会跳过注入。Kubernetes 在注入后检查配额，额外容器会占用应用所需资源。命名空间设有计算资源配额，或 LimitRange 限制了 Pod 或容器时，算子会跳过注入，请改用独立的 Service 代理。请预留容器名 `latchet` 和卷名 `latchet-state`。
 
 算子启动时在内存中生成 TLS 私钥和证书，每天轮换。准入请求最多等 2 秒，注入失败时照常创建 Pod。算子恢复后，查看 Pod 有没有 `InjectionSkipped` 事件。修复注解或 webhook 后重新创建 Pod。算子检查前就已删除的 Pod 收不到事件。
 
