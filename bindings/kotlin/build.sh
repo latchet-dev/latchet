@@ -23,11 +23,13 @@ PROFILE=release
 JVM=false
 ANDROID=false
 TRACK_ALLOC=false
+APP=false
 API_LEVEL=26
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --jvm) JVM=true ;;
+        --app) ANDROID=true; APP=true ;;
         --android) ANDROID=true ;;
         --track-alloc) TRACK_ALLOC=true ;;
         --debug) PROFILE=debug ;;
@@ -48,6 +50,7 @@ build_archive() { # TRIPLE
     local flags=()
     [ "$PROFILE" = release ] && flags+=(--release)
     [ "$TRACK_ALLOC" = true ] && flags+=(--features track-alloc)
+    [ "$APP" = true ] && flags+=(--features packet)
     local upper_target var_name cur_flags remap_flags
     upper_target="$(printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_')"
     var_name="CARGO_TARGET_${upper_target}_RUSTFLAGS"
@@ -108,10 +111,15 @@ if [ "$ANDROID" = true ]; then
         export "CC_$env_triple=$clang" "AR_$env_triple=$bin/llvm-ar" "CARGO_TARGET_${upper}_LINKER=$clang"
         build_archive "$triple" || { echo "build.sh: the Rust library did not build for $abi" >&2; exit 1; }
         out="$KOTLIN_DIR/build/native-android/$abi"
+        extra=()
+        if [ "$APP" = true ]; then
+            out="$KOTLIN_DIR/build/native-app/$abi"
+            extra+=("$KOTLIN_DIR/app/packet.c")
+        fi
         mkdir -p "$out"
         # shellcheck disable=SC2046
         "$clang" $(link_flags) -Wl,-z,max-page-size=16384 -Wl,--icf=safe \
-            "$KOTLIN_DIR/native/latchet_jni.c" "$TARGET_DIR/$triple/$PROFILE/liblatchet_ffi.a" \
+            "${extra[@]}" "$KOTLIN_DIR/native/latchet_jni.c" "$TARGET_DIR/$triple/$PROFILE/liblatchet_ffi.a" \
             -ldl -lm -o "$out/liblatchet_jni.so" || exit 1
         echo "unstripped $abi: $(wc -c < "$out/liblatchet_jni.so") bytes"
         [ "$PROFILE" = release ] && "$bin/llvm-strip" --strip-all "$out/liblatchet_jni.so"

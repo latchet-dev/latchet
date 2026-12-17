@@ -1,0 +1,27 @@
+<resources>
+    <string name="join">Join a network</string>
+    <string name="key">Join key</string>
+    <string name="scan">Scan QR code</string>
+    <string name="sign">Sign in with Latchet</string>
+    <string name="approve">Confirm this phone in your browser.</string>
+    <string name="browser">Open browser</string>
+    <string name="cancel">Cancel</string>
+    <string name="vpn">Private network VPN</string>
+    <string name="connect">Connect</string>
+    <string name="offline">Offline</string>
+    <string name="connecting">Connecting…</string>
+    <string name="connected">Connected</string>
+    <string name="stopping">Disconnecting…</string>
+    <string name="node">Node</string>
+    <string name="network">Network</string>
+    <string name="failure">Connection failed. Check your network and join key, then try again.</string>
+    <string name="denied">VPN permission denied. Tap Connect and allow the VPN.</string>
+    <string name="camera">Camera unavailable. Allow camera access or paste a join key.</string>
+    <string name="login_error">Sign-in failed. Check your connection and sign in again.</string>
+    <string name="forget">Forget this network</string>
+    <string name="forget_hint">You will need to sign in again or use a new join key.</string>
+    <string name="intro">Use your private services from any app.</string>
+    <string name="scope">Only private traffic uses the VPN.</string>
+    <string name="wait">Waiting for approval…</string>
+    <string name="aim">Point your camera at the join code.</string>
+</resources>

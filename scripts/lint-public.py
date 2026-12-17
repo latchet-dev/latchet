@@ -116,7 +116,7 @@ CONTRAST_ZH = re.compile(r"^(?:\u4f46|\u4e0d\u8fc7|\u76f8\u53cd)")
 POLARITY_EN = re.compile(r"(?i)\b(?:not|never|without|same|different|only|before|after)\b")
 # These are language/format tokens, not milestone or checkpoint names.
 PLAN_LITERAL = {"X25519", "L2", "L3", "L4", "L7", "L8", "Q1", "Q3", "S1", "S2", "S3", "S4", "V4", "V6"}
-CHINESE_DOCS = {"README.zh.md"}
+CHINESE_DOCS = {"README.zh.md", "bindings/kotlin/app/src/main/res/values-zh/strings.xml"}
 LOCALE_PREFIXES = ("docs/zh/",)
 SITE_LOCALE_PREFIXES = ("zh/",)
 LANG_SWITCHER_RE = re.compile(r'<div class="langs">.*?</div>')

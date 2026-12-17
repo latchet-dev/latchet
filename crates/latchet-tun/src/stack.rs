@@ -338,7 +338,7 @@ impl Stack {
             if dst == state.address && ip.next_header() == IpProtocol::Udp {
                 if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
                     if udp.dst_port() == dns::PORT {
-                        let reply = state.responder().answer(udp.payload(), now_ms);
+                        let reply = state.responder().packet_answer(udp.payload(), now_ms);
                         if let Some(reply) = reply {
                             if state.out.len() < self.config.max_queued_packets {
                                 if let Some(packet) = udp_reply(dst, src, udp.src_port(), &reply) {

@@ -1,6 +1,7 @@
 {
     global:
         Java_dev_latchet_Native_*;
+        Java_dev_latchet_phone_Packet_*;
     local:
         *;
 };
