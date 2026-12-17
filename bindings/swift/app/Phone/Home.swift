@@ -8,8 +8,7 @@ struct PhoneApp: App {
 
 struct Home: View {
     @StateObject private var model = Model()
-    @State private var key = ""
-    @State private var scan = false
+    @State private var form = JoinForm()
     @State private var confirm = false
     @Environment(\.scenePhase) var phase
     private let accent = Color(red: 0, green: 0.53, blue: 0.45)
@@ -47,7 +46,7 @@ struct Home: View {
             await model.restore()
             #if targetEnvironment(simulator)
             let scene = ProcessInfo.processInfo.environment["SCREEN"]
-            scan = scene == "scan"
+            form.scanning = scene == "scan"
             confirm = scene == "forget"
             #endif
         }
@@ -60,18 +59,18 @@ struct Home: View {
             }
         }
         .onChange(of: phase) { if $0 == .active { model.refresh() } }
-        .sheet(isPresented: $scan) {
+        .sheet(isPresented: $form.scanning) {
             VStack {
                 Text("aim").padding()
                 #if targetEnvironment(simulator)
                 Color.black.overlay(Image(systemName: "viewfinder").font(.largeTitle).foregroundStyle(.white))
                 #else
                 Scanner { code in
-                    scan = false
+                    form.scanning = false
                     if let code { model.join(code) } else { model.error = "camera" }
                 }
                 #endif
-                Button("cancel") { scan = false }.padding()
+                Button("cancel") { form.scanning = false }.padding()
             }
         }
         .alert("forget", isPresented: $confirm) {
@@ -84,7 +83,7 @@ struct Home: View {
         Text("join").font(.largeTitle.bold())
         Text("intro").foregroundStyle(.secondary)
         VStack(alignment: .leading, spacing: 8) {
-            SecureField("key", text: $key).textContentType(.oneTimeCode)
+            SecureField("key", text: $form.key).textContentType(.oneTimeCode)
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .padding().background(.background, in: RoundedRectangle(cornerRadius: 14))
             if let error = model.error {
@@ -92,16 +91,16 @@ struct Home: View {
             }
         }
         Button {
-            model.join(key)
-            key = ""
+            model.join(form.key)
+            form.key = ""
         } label: {
             if model.busy { ProgressView().frame(maxWidth: .infinity) }
             else { Text("join_action").frame(maxWidth: .infinity) }
         }.buttonStyle(.borderedProminent).controlSize(.large)
-        Button { scan = true } label: {
+        Button { model.error = nil; form.scanning = true } label: {
             Label("scan", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
         }.buttonStyle(.bordered).controlSize(.large)
-        Button { key = ""; model.error = nil; model.signingIn = true } label: {
+        Button { form.key = ""; model.error = nil; model.signingIn = true } label: {
             Label("sign", systemImage: "person.crop.circle").frame(maxWidth: .infinity)
         }.buttonStyle(.bordered).controlSize(.large)
     }

@@ -44,6 +44,10 @@ struct Probe {
         precondition(Connection.status(.reasserting, requested: true) == .connecting)
         precondition(Connection.status(.disconnected, requested: true) == .failed)
         precondition(Connection.status(.disconnected, requested: false) == .offline)
+        var form = JoinForm(key: "pasted")
+        form.scanning = true
+        form.scanning = false
+        precondition(form.key.isEmpty)
         func plan(_ zones: [String], _ routes: [String]) -> Plan {
             Plan(address: "100.127.0.1", dns: "100.127.255.53", suffix: "example.test",
                  mtu: 1400, routes: routes, domains: zones)

@@ -16,6 +16,15 @@ enum Connection {
     }
 }
 
+struct JoinForm {
+    var key = ""
+    var scanning = false {
+        didSet {
+            if scanning { key = "" }
+        }
+    }
+}
+
 struct Grant {
     let key, name, network: String
 }
