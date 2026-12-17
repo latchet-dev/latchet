@@ -3447,18 +3447,15 @@ fn format_human_rate(bps: u64) -> String {
 fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView) -> String {
     match pr.state.as_str() {
         "forwarding" => format!(
-            "Peer relay: forwarding ({}/{} sessions, {} of {} cap, {} relayed)",
+            "Peer relay: forwarding ({}/{} sessions, {}, {} relayed)",
             pr.active_sessions,
             pr.max_sessions,
             format_human_rate(pr.rate_bps),
-            format_human_rate(pr.cap_bps),
             format_human_bytes(pr.forwarded_bytes_out),
         ),
         "standby" => format!(
-            "Peer relay: standby (on, {}/{} sessions, {} cap)",
-            pr.active_sessions,
-            pr.max_sessions,
-            format_human_rate(pr.cap_bps),
+            "Peer relay: standby (on, {}/{} sessions)",
+            pr.active_sessions, pr.max_sessions,
         ),
         "disabled_local" => {
             String::from("Peer relay: off (disabled locally; run latchet set relay on to enable)")

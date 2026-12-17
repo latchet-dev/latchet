@@ -101,6 +101,10 @@ impl ForwardLimits {
     }
 
     /// Tight host-protection defaults for a daemon peer relay (`docs/spec/peer-relay.md` §9.1).
+    ///
+    /// One session may consume roughly half the measured single-thread rate
+    /// for tiny frames (166k packets/s with DRR and loopback UDP). The burst
+    /// holds 20 ms of traffic. Neither byte bucket applies to peer relays.
     pub fn peer_relay_default() -> Self {
         Self {
             preauth_packets_per_sec: 50,
@@ -110,20 +114,20 @@ impl ForwardLimits {
             auth_failures_per_minute: 10,
             unproven_packets_per_sec: 500,
             unproven_packets_burst: 1_000,
-            session_packets_per_sec: 5_000,
-            session_packets_burst: 500,
-            session_bytes_per_sec: 5 * 1024 * 1024,
-            session_bytes_burst: 1024 * 1024,
+            session_packets_per_sec: 80_000,
+            session_packets_burst: 1_600,
+            session_bytes_per_sec: 0,
+            session_bytes_burst: 0,
             peer_gone_per_pair_per_sec: 1,
             peer_gone_per_source_per_sec: 10,
             peer_gone_pair_capacity: 32,
             max_sessions: 64,
             source_table_capacity: 256,
-            total_bytes_per_sec: 10 * 1024 * 1024,
-            total_bytes_burst: 2 * 1024 * 1024,
+            total_bytes_per_sec: 0,
+            total_bytes_burst: 0,
             network_max_sessions: 64,
             network_bytes_per_sec: 0,
-            network_bytes_burst: 2 * 1024 * 1024,
+            network_bytes_burst: 0,
             network_table_capacity: 1,
             keepalive_secs: DEFAULT_KEEPALIVE_SECS,
             max_payload: MAX_PEER_RELAY_PAYLOAD,
@@ -171,13 +175,8 @@ impl ForwardLimits {
                 "every rate limit and every burst must be at least 1",
             ));
         }
-        if self.session_bytes_per_sec == 0 {
-            return Err(CoreError::Config(
-                "the forwarded byte rate must be at least 1 byte per second",
-            ));
-        }
         let min_burst = self.max_payload as u64;
-        if self.session_bytes_burst < min_burst {
+        if self.session_bytes_per_sec > 0 && self.session_bytes_burst < min_burst {
             return Err(CoreError::Config(
                 "the forwarded byte burst must hold at least one maximum sized relay payload",
             ));
@@ -262,12 +261,10 @@ mod tests {
         limits.validate().unwrap();
         assert_eq!(limits.max_sessions, 64);
         assert_eq!(limits.network_table_capacity, 1);
-        assert_eq!(limits.total_bytes_per_sec, 10 * 1024 * 1024);
-        assert_eq!(limits.total_bytes_burst, 2 * 1024 * 1024);
-        assert_eq!(limits.session_bytes_per_sec, 5 * 1024 * 1024);
-        assert_eq!(limits.session_bytes_burst, 1024 * 1024);
-        assert_eq!(limits.session_packets_per_sec, 5_000);
-        assert_eq!(limits.session_packets_burst, 500);
+        assert_eq!(limits.total_bytes_per_sec, 0);
+        assert_eq!(limits.session_bytes_per_sec, 0);
+        assert_eq!(limits.session_packets_per_sec, 80_000);
+        assert_eq!(limits.session_packets_burst, 1_600);
         assert_eq!(limits.unproven_packets_per_sec, 500);
         assert_eq!(limits.unproven_packets_burst, 1_000);
         assert_eq!(limits.source_table_capacity, 256);

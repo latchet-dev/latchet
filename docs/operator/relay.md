@@ -83,9 +83,9 @@ not change.
 Online `latchet` daemons automatically help relay end-to-end encrypted traffic
 between peers in the same network when direct UDP fails or a peer-relay path
 has lower latency and loss than a platform relay. Peer relays reuse the daemon's
-existing UDP socket (no extra listening port), enforce tight resource caps
-(64 sessions, 10 MiB/s total, 5 MiB/s per session), and grant no application
-policy access. Embedded SDK nodes are client-only and never host peer relays.
+existing UDP socket and grant no application access. The daemon gives its own
+traffic priority. Up to 64 sessions share spare bandwidth without a fixed cap.
+The daemon drops relayed packets under congestion. Embedded SDK nodes are client-only and never host peer relays.
 
 Opt out locally on any daemon (takes effect immediately and cannot be overridden
 by the control plane):

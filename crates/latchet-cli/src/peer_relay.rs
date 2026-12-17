@@ -14,8 +14,8 @@ use latchet_proto::ip::EndpointAddr;
 use latchet_proto::limits::MAX_PEER_RELAY_UDP_ADDRS;
 use latchet_proto::relay::Nonce;
 use latchet_relay_core::{
-    canonical_sockaddr, Clock, EngineAction, ForwardEngine, ForwardLimits, SourceKey, SystemClock,
-    TokenBucket,
+    canonical_sockaddr, Clock, EngineAction, FairForwardQueue, ForwardEngine, ForwardLimits,
+    SendOutcome, SourceKey, SystemClock, TokenBucket,
 };
 
 /// Stack buffer size for in-place `SEND -> RECV` rewriting on immutable UDP slices (§9.1).
@@ -35,9 +35,11 @@ struct HostInner {
     admin_allowed: bool,
     local_net: Option<NetworkId>,
     server_keys: Vec<NodeId>,
-    engine: Option<ForwardEngine<()>>,
+    engine: Option<ForwardEngine<SourceKey>>,
     clock: SystemClock,
     punch_bucket: TokenBucket,
+    queue: FairForwardQueue,
+    yield_until: u64,
     /// Rolling 1-second throughput measurement window.
     rate_window_start_ms: u64,
     rate_window_start_bytes: u64,
@@ -64,7 +66,7 @@ impl HostInner {
         }
     }
 
-    fn ensure_engine(&mut self) -> Option<&mut ForwardEngine<()>> {
+    fn ensure_engine(&mut self) -> Option<&mut ForwardEngine<SourceKey>> {
         if !self.effective_allowed() {
             return None;
         }
@@ -91,6 +93,7 @@ impl HostInner {
             if let Some(engine) = self.engine.as_mut() {
                 engine.clear_sessions();
             }
+            self.queue.drop_all();
             self.engine = None;
             self.rate_bps = 0;
         }
@@ -104,7 +107,7 @@ pub struct DaemonPeerRelayHost {
 
 impl DaemonPeerRelayHost {
     /// Creates a new daemon peer-relay host with the default host-protection limits
-    /// (`64` sessions, `10 MiB/s` total, `5 MiB/s` per session, `5000 pkt/s`).
+    /// and 64 concurrent sessions.
     pub fn new(local_node: NodeId, signing_seed: &[u8; 32], local_enabled: bool) -> Arc<Self> {
         Self::with_limits(
             local_node,
@@ -134,6 +137,8 @@ impl DaemonPeerRelayHost {
                 server_keys: Vec::new(),
                 engine: None,
                 clock,
+                queue: FairForwardQueue::default(),
+                yield_until: 0,
                 punch_bucket: TokenBucket::new(PUNCH_BURST, PUNCH_RATE_PPS),
                 rate_window_start_ms: now_ms,
                 rate_window_start_bytes: 0,
@@ -175,7 +180,13 @@ impl DaemonPeerRelayHost {
         let Some(engine) = inner.ensure_engine() else {
             return;
         };
-        let outcome = engine.handle_in_place(source_key, &mut buf[..len], now_ms, unix_secs, || ());
+        let outcome =
+            engine.handle_in_place(source_key, &mut buf[..len], now_ms, unix_secs, || {
+                source_key
+            });
+        for old in outcome.evicted.into_iter().flatten() {
+            inner.queue.evict_session(*old.outbound());
+        }
         match outcome.action {
             EngineAction::Nothing => {}
             EngineAction::Reply(bytes) => match source_key {
@@ -190,15 +201,18 @@ impl DaemonPeerRelayHost {
                 net,
                 payload_len,
             } => {
-                let frame = &buf[start..end];
-                match dst_key {
-                    SourceKey::Udp(addr) => emit_udp(addr, frame),
-                    SourceKey::ViaPlatformRelay { relay, peer } => {
-                        emit_platform(relay, peer, frame)
-                    }
-                    SourceKey::Tcp(_) => {}
+                if now_ms < inner.yield_until {
+                    inner.queue.record_congested_drop(1);
+                } else {
+                    inner.queue.enqueue(
+                        source_key,
+                        dst_key,
+                        net,
+                        &buf[start..end],
+                        payload_len,
+                        now_ms,
+                    );
                 }
-                engine.record_tx(net, now_ms, payload_len);
             }
         }
     }
@@ -212,6 +226,7 @@ impl PeerRelayHost for DaemonPeerRelayHost {
             let net_changed = inner.local_net != Some(net);
             inner.local_net = Some(net);
             if net_changed {
+                inner.queue.drop_all();
                 inner.engine = None;
             }
         }
@@ -291,8 +306,41 @@ impl PeerRelayHost for DaemonPeerRelayHost {
     fn on_platform_peer_gone(&self, platform_relay: NodeId, peer: NodeId) {
         let mut inner = self.inner.lock().expect("peer relay host lock");
         if let Some(engine) = inner.engine.as_mut() {
-            engine.evict_platform_peer(platform_relay, peer);
+            if let Some(old) = engine.evict_platform_peer(platform_relay, peer) {
+                inner.queue.evict_session(*old.outbound());
+            }
         }
+    }
+
+    fn on_own_congestion(&self) {
+        let mut inner = self.inner.lock().expect("peer relay host lock");
+        inner.yield_until = inner.clock.now_millis() + latchet_relay_core::DEFAULT_MAX_SOJOURN_MS;
+        inner.queue.drop_all();
+    }
+
+    fn drain_queued(
+        &self,
+        udp: &mut dyn FnMut(SocketAddr, &[u8]) -> bool,
+        platform: &mut dyn FnMut(NodeId, NodeId, &[u8]) -> bool,
+    ) -> bool {
+        let mut inner = self.inner.lock().expect("peer relay host lock");
+        let now = inner.clock.now_millis();
+        let HostInner { engine, queue, .. } = &mut *inner;
+        let Some(engine) = engine else { return false };
+        queue.drain(now, |dst, net, len, frame| {
+            let accepted = match dst {
+                SourceKey::Udp(addr) => udp(addr, frame),
+                SourceKey::ViaPlatformRelay { relay, peer } => platform(relay, peer, frame),
+                SourceKey::Tcp(_) => false,
+            };
+            if accepted {
+                engine.record_tx(net, now, len);
+                SendOutcome::Sent
+            } else {
+                SendOutcome::Congested
+            }
+        });
+        !queue.is_empty()
     }
 
     fn tick(&self) {
@@ -300,7 +348,9 @@ impl PeerRelayHost for DaemonPeerRelayHost {
         let now_ms = inner.clock.now_millis();
         let unix_secs = inner.clock.unix_secs();
         if let Some(engine) = inner.engine.as_mut() {
-            engine.expire(now_ms, unix_secs);
+            for old in engine.expire(now_ms, unix_secs) {
+                inner.queue.evict_session(*old.outbound());
+            }
         }
         inner.update_rate_window(now_ms);
     }
@@ -321,8 +371,7 @@ impl PeerRelayHost for DaemonPeerRelayHost {
             forwarded_bytes_out: core.forwarded_bytes_out,
             forwarded_packets: core.forwarded_packets,
             rate_bps: inner.rate_bps,
-            cap_bps: inner.limits.total_bytes_per_sec,
-            dropped_rate_limit: core.dropped_rate_limit,
+            dropped_congestion: inner.queue.dropped_congested(),
         }
     }
 }
@@ -458,7 +507,6 @@ mod tests {
         let stats = host.stats();
         assert_eq!(stats.active_sessions, 2);
         assert_eq!(stats.max_sessions, 64);
-        assert_eq!(stats.cap_bps, 10 * 1024 * 1024);
 
         let send = RelaySend::encode_parts([0xAA; 16], &b_id, &[0x40, 1, 2, 3]).unwrap();
         let mut forwarded = Vec::new();
@@ -467,6 +515,13 @@ mod tests {
             &send,
             &mut |to, bytes| forwarded.push((to, bytes.to_vec())),
             &mut |_, _, _| {},
+        );
+        host.drain_queued(
+            &mut |to, bytes| {
+                forwarded.push((to, bytes.to_vec()));
+                true
+            },
+            &mut |_, _, _| false,
         );
         assert_eq!(forwarded.len(), 1);
         assert_eq!(forwarded[0].0, b_addr);
@@ -530,5 +585,56 @@ mod tests {
             EndpointAddr::new(Ipv4Addr::new(198, 51, 100, 9), 4000),
             &own
         ));
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_host_forwarding() {
+        use std::net::UdpSocket;
+        use std::time::Instant;
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = kp(0x10);
+        let host_kp = kp(0x11);
+        let relay_id = nid(&host_kp);
+        let net = NetworkId::from_bytes([0x99; 16]);
+        let limits = ForwardLimits {
+            session_packets_per_sec: u32::MAX,
+            session_packets_burst: u32::MAX,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let host = DaemonPeerRelayHost::with_limits(relay_id, &[0x11; 32], true, limits);
+        host.set_host_state(true, Some(net), &[nid(&server)]);
+
+        let a_addr: SocketAddr = "198.51.100.1:40001".parse().unwrap();
+        let b_addr: SocketAddr = rx.local_addr().unwrap();
+        let _a_id = auth_client(&host, &server, relay_id, net, 0x21, a_addr);
+        let b_id = auth_client(&host, &server, relay_id, net, 0x22, b_addr);
+
+        for size in [1, 1280] {
+            let frame = RelaySend::encode_parts([0xaa; 16], &b_id, &vec![0x40; size]).unwrap();
+            let mut recv = [0; 1400];
+            let t = Instant::now();
+            let before = host.stats().forwarded_packets;
+            for _ in 0..25000 {
+                for _ in 0..8 {
+                    host.on_udp_datagram(a_addr, &frame, &mut |_, _| {}, &mut |_, _, _| {});
+                }
+                host.drain_queued(
+                    &mut |dst, b| {
+                        tx.send_to(b, dst).unwrap();
+                        rx.recv(&mut recv).unwrap();
+                        true
+                    },
+                    &mut |_, _, _| false,
+                );
+            }
+            let seconds = t.elapsed().as_secs_f64();
+            let packets = host.stats().forwarded_packets - before;
+            println!(
+                "host size={size} packets={packets} seconds={seconds} pps={}",
+                packets as f64 / seconds
+            );
+        }
     }
 }

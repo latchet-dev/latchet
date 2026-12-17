@@ -245,16 +245,14 @@ pub struct PeerRelayView {
     pub max_sessions: usize,
     /// Recent aggregate forwarding rate in bytes per second.
     pub rate_bps: u64,
-    /// Configured aggregate byte-rate cap in bytes per second (`10 MiB/s` default).
-    pub cap_bps: u64,
     /// Total inbound forwarded payload bytes received from clients.
     pub forwarded_bytes_in: u64,
     /// Total outbound forwarded payload bytes relayed to clients.
     pub forwarded_bytes_out: u64,
     /// Total forwarded payload packets relayed.
     pub forwarded_packets: u64,
-    /// Total packets dropped due to rate limits.
-    pub dropped_rate_limit: u64,
+    /// Total packets dropped due to congestion.
+    pub dropped_congestion: u64,
 }
 
 /// Builds the peer-relay status view for a running daemon node.
@@ -283,11 +281,10 @@ pub fn peer_relay_view(node: &Node, local_enabled: bool) -> Option<PeerRelayView
         active_sessions: stats.active_sessions,
         max_sessions: stats.max_sessions,
         rate_bps: stats.rate_bps,
-        cap_bps: stats.cap_bps,
         forwarded_bytes_in: stats.forwarded_bytes_in,
         forwarded_bytes_out: stats.forwarded_bytes_out,
         forwarded_packets: stats.forwarded_packets,
-        dropped_rate_limit: stats.dropped_rate_limit,
+        dropped_congestion: stats.dropped_congestion,
     })
 }
 

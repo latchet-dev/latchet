@@ -12,6 +12,7 @@ pub mod config;
 pub mod cookie;
 pub mod engine;
 pub mod error;
+pub mod fair;
 pub mod limit;
 pub mod session;
 
@@ -21,6 +22,10 @@ pub use config::{check_server_keys, ForwardLimits, SESSION_EXPIRY_SECS};
 pub use cookie::{CookieSecret, CookieSource};
 pub use engine::{canonical_sockaddr, EngineAction, ForwardEngine, ForwardStats};
 pub use error::CoreError;
+pub use fair::{
+    FairForwardQueue, SendOutcome, DEFAULT_MAX_QUEUED_GLOBAL, DEFAULT_MAX_QUEUED_PER_SESSION,
+    DEFAULT_MAX_SOJOURN_MS,
+};
 pub use limit::{
     NetworkTable, PreAuthLimiter, PreAuthSourceKey, SessionRates, SourceEntry, TokenBucket,
     TotalByteLimiter,

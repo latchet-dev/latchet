@@ -125,7 +125,7 @@ impl PeerGoneRates {
 #[derive(Debug)]
 pub struct SessionRates {
     packets: TokenBucket,
-    bytes: TokenBucket,
+    bytes: Option<TokenBucket>,
     peer_gone: PeerGoneRates,
 }
 
@@ -137,22 +137,24 @@ impl SessionRates {
                 u64::from(limits.session_packets_burst),
                 u64::from(limits.session_packets_per_sec),
             ),
-            bytes: TokenBucket::new(limits.session_bytes_burst, limits.session_bytes_per_sec),
+            bytes: (limits.session_bytes_per_sec > 0).then(|| {
+                TokenBucket::new(limits.session_bytes_burst, limits.session_bytes_per_sec)
+            }),
             peer_gone: PeerGoneRates::new(limits),
         }
     }
 
     /// Charges one forwarded packet of `payload_len` bytes.
     pub fn allow_packet(&mut self, now_ms: u64, payload_len: u64) -> bool {
-        if !self.packets.try_take(now_ms, 1.0) {
-            return false;
-        }
-        self.bytes.try_take(now_ms, payload_len as f64)
+        self.packets.try_take(now_ms, 1.0) && self.allow_bytes(now_ms, payload_len)
     }
 
     /// Charges forwarded payload bytes without charging a packet.
     pub fn allow_bytes(&mut self, now_ms: u64, payload_len: u64) -> bool {
-        self.bytes.try_take(now_ms, payload_len as f64)
+        match &mut self.bytes {
+            Some(bytes) => bytes.try_take(now_ms, payload_len as f64),
+            None => true,
+        }
     }
 
     /// True when a `PEER_GONE` for this destination may be sent now.

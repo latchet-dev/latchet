@@ -387,8 +387,7 @@ impl PeerRelayHost for EvilPeerRelayHost {
             forwarded_bytes_out: core.forwarded_bytes_out,
             forwarded_packets: core.forwarded_packets,
             rate_bps: 0,
-            cap_bps: inner.limits.total_bytes_per_sec,
-            dropped_rate_limit: core.dropped_rate_limit,
+            dropped_congestion: 0,
         }
     }
 }

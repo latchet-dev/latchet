@@ -118,10 +118,8 @@ pub struct PeerRelayHostStats {
     pub forwarded_packets: u64,
     /// Recent aggregate forwarding rate in bytes per second.
     pub rate_bps: u64,
-    /// Configured aggregate byte-rate cap in bytes per second (`10 MiB/s` default).
-    pub cap_bps: u64,
-    /// Packets dropped due to rate limits.
-    pub dropped_rate_limit: u64,
+    /// Forwarding drops due to queue pressure or host congestion.
+    pub dropped_congestion: u64,
 }
 
 /// Optional daemon-only peer-relay forwarding host hook injected into `PathLayer`
@@ -165,6 +163,21 @@ pub trait PeerRelayHost: Send + Sync + 'static {
 
     /// Evicts a chained client session when the platform relay reports `PEER_GONE(dst = peer)`.
     fn on_platform_peer_gone(&self, platform_relay: NodeId, peer: NodeId);
+
+    /// Notifies the host that the daemon's own traffic experienced socket or link
+    /// congestion so queued/incoming relay forwarding yields immediately.
+    fn on_own_congestion(&self) {}
+
+    /// Drains bounded fair-share queued relay frames onto the UDP socket or platform
+    /// relays. Callbacks return `true` if accepted or `false` on `WouldBlock`/congestion.
+    /// Returns `true` when queued packets remain (socket congested; wait for writable).
+    fn drain_queued(
+        &self,
+        _emit_udp: &mut dyn FnMut(SocketAddr, &[u8]) -> bool,
+        _emit_platform: &mut dyn FnMut(NodeId, NodeId, &[u8]) -> bool,
+    ) -> bool {
+        false
+    }
 
     /// Periodic housekeeping (expires idle/ticket-expired hosted sessions and rolls rate window).
     fn tick(&self);
@@ -2871,5 +2884,123 @@ mod tests {
         mgr.on_network_change();
         assert!(!mgr.has_active_peer_relay(*nid(&peer_b).as_bytes()));
         assert!(!mgr.relay(&nid(&relay)).unwrap().is_ready());
+    }
+
+    /// Linux release microbenchmark. Run in separate processes with PROBE_COUNT=0 and 8.
+    #[test]
+    #[ignore]
+    fn measure_candidate_probes() {
+        let count: u8 = std::env::var("PROBE_COUNT").unwrap().parse().unwrap();
+        let server = kp(31);
+        let node_a = kp(32);
+        let node_b = kp(33);
+        let net = NetworkId::from_bytes([0xCC; 16]);
+        let trust = ServerKeyTrust::new(nid(&server), None);
+        let mut mgr_a = PeerRelayManager::new(nid(&node_a), &[32u8; 32], trust.clone());
+        let mut mgr_b = PeerRelayManager::new(nid(&node_b), &[33u8; 32], trust);
+        mgr_a.local_net = Some(net);
+        mgr_b.local_net = Some(net);
+        mgr_a.known_peers.push(nid(&node_b));
+        mgr_b.known_peers.push(nid(&node_a));
+
+        let keys: Vec<_> = (0..count).map(|i| nid(&kp(40 + i))).collect();
+        let make_ev = |client| PeerRelaysEvent {
+            version: 1,
+            host_allowed: false,
+            relays: keys
+                .iter()
+                .enumerate()
+                .map(|(i, &key)| PeerRelayCandidate {
+                    id: peer_relay_id(key),
+                    key,
+                    udp: vec![EndpointAddr::from_socket_addr(SocketAddr::from((
+                        [203, 0, 113, 19],
+                        50000 + i as u16,
+                    )))
+                    .unwrap()],
+                    home_relay: None,
+                    peers: vec![],
+                    ticket: sign_ticket(&server, client, net, key, unix_secs() + 1800),
+                })
+                .collect(),
+        };
+        let t0 = Instant::now();
+        for (mgr, client) in [(&mut mgr_a, nid(&node_a)), (&mut mgr_b, nid(&node_b))] {
+            let mut event = make_ev(client);
+            event.relays.sort_by_key(|r| r.key);
+            assert_eq!(mgr.apply_peer_relays(event), Some(false));
+            for (i, key) in keys.iter().enumerate() {
+                let addr = SocketAddr::from(([203, 0, 113, 19], 50000 + i as u16));
+                mgr.relay_mut(key).unwrap().ready = Some(ReadySession {
+                    transport: LinkTransport::Direct(addr),
+                    keepalive: Duration::from_secs(10),
+                    last_rx: t0,
+                    last_keepalive_sent: None,
+                    keepalive_nonce: None,
+                    missed_keepalives: 0,
+                    session_ticket_exp: unix_secs() + 1800,
+                    last_used: t0,
+                });
+            }
+        }
+        let cpu = || {
+            let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+            stat.rsplit_once(')')
+                .unwrap()
+                .1
+                .split_whitespace()
+                .skip(11)
+                .take(2)
+                .map(|x| x.parse::<u64>().unwrap())
+                .sum::<u64>()
+        };
+        let rss = || {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .unwrap()
+                .to_owned()
+        };
+        let before = cpu();
+        let rounds = 2000;
+        for round in 0..rounds {
+            let t_send = t0 + Duration::from_secs(round * 2);
+            for (i, &key) in keys.iter().enumerate() {
+                let addr = SocketAddr::from(([203, 0, 113, 19], 50000 + i as u16));
+                let ping_action = mgr_a
+                    .send_relayed_ping(key, nid(&node_b), t_send)
+                    .expect("relayed ping");
+                let ClientAction::SendUdp { bytes: send_a, .. } = ping_action else {
+                    panic!("expected SendUdp");
+                };
+                let (_, _, ping_payload) = RelaySend::decode_parts(&send_a).unwrap();
+                let recv_at_b = RelayMessage::Recv(latchet_proto::relay::Recv {
+                    src: nid(&node_a),
+                    payload: ping_payload.to_vec(),
+                })
+                .encode()
+                .unwrap();
+                let b_actions = mgr_b.on_udp_message(key, addr, &recv_at_b, t_send);
+                assert_eq!(b_actions.len(), 1, "B must reply with a valid PONG");
+                let ClientAction::SendUdp { bytes: send_b, .. } = &b_actions[0] else {
+                    panic!("expected SendUdp PONG");
+                };
+                let (_, _, pong_payload) = RelaySend::decode_parts(send_b).unwrap();
+                let recv_at_a = RelayMessage::Recv(latchet_proto::relay::Recv {
+                    src: nid(&node_b),
+                    payload: pong_payload.to_vec(),
+                })
+                .encode()
+                .unwrap();
+                mgr_a.on_udp_message(key, addr, &recv_at_a, t_send + Duration::from_millis(1));
+            }
+        }
+        println!(
+            "probe pair: candidates={count} simulated_seconds={} thread_ticks={} {}",
+            rounds * 2,
+            cpu() - before,
+            rss()
+        );
     }
 }

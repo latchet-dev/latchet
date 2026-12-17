@@ -77,6 +77,19 @@ pub struct RuntimeNodeState {
     pub tickets_issued_at: Option<Instant>,
 }
 
+impl RuntimeNodeState {
+    /// Keep at most four extra, most recently requested relays.
+    pub fn wake(&mut self, relay: NodeId, now: Instant) {
+        self.wake_relays.retain(|_, exp| *exp > now);
+        self.wake_relays.insert(relay, now + WAKE_RELAY_TTL);
+        if self.wake_relays.len() > MAX_PEER_RELAYS_EVENT - MAX_PEER_RELAYS_PROACTIVE {
+            if let Some((&old, _)) = self.wake_relays.iter().min_by_key(|(_, exp)| **exp) {
+                self.wake_relays.remove(&old);
+            }
+        }
+    }
+}
+
 /// Extracted valid unicast UDP addresses for a peer-relay host (`1..=4`, unique),
 /// preferring reflexive and globally routable candidates before private host ones.
 pub fn select_host_udp_addrs(endpoints: &[Endpoint]) -> Vec<EndpointAddr> {
@@ -196,23 +209,6 @@ fn spread_rank(network: NetworkId, seed_a: NodeId, seed_b: NodeId, host: NodeId)
     hash
 }
 
-/// Direct RTT between `a` and `b` if either reports a verified direct path to the other.
-fn direct_rtt(runtimes: &HashMap<NodeId, RuntimeNodeState>, a: NodeId, b: NodeId) -> Option<u32> {
-    let rtt_ab = runtimes
-        .get(&a)
-        .and_then(|rt| rt.direct_peers.iter().find(|p| p.peer == b))
-        .map(|p| u32::from(p.rtt_ms));
-    let rtt_ba = runtimes
-        .get(&b)
-        .and_then(|rt| rt.direct_peers.iter().find(|p| p.peer == a))
-        .map(|p| u32::from(p.rtt_ms));
-    match (rtt_ab, rtt_ba) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
 /// Computed peer-relay assignment for one capable online node before ticket signing.
 #[derive(Debug, Clone)]
 pub struct NodeAssignment {
@@ -245,246 +241,340 @@ pub fn compute_network_assignments(
     runtimes: &HashMap<NodeId, RuntimeNodeState>,
     now: Instant,
 ) -> HashMap<NodeId, NodeAssignment> {
-    let by_id: HashMap<NodeId, &NodeSnapshot> = nodes.iter().map(|n| (n.id, n)).collect();
-    let capable_set: HashSet<NodeId> = nodes
-        .iter()
-        .filter(|n| n.online && runtimes.get(&n.id).is_some_and(|rt| rt.capable))
-        .map(|n| n.id)
-        .collect();
+    let mut index = RelayIndex::default();
+    index.rebuild(network, network_enabled, nodes.to_vec(), runtimes, now)
+}
 
-    // Precompute reverse direct paths so a host whose peer reports a direct path to it qualifies.
-    let mut has_reverse_direct: HashSet<NodeId> = HashSet::new();
-    for (src, rt) in runtimes {
-        if by_id.get(src).is_some_and(|n| n.online) {
-            for dp in &rt.direct_peers {
-                if by_id.contains_key(&dp.peer) {
-                    has_reverse_direct.insert(dp.peer);
-                }
-            }
-        }
+type Ring = BTreeSet<(u64, NodeId)>;
+
+/// Network-local host and subscription indexes. Direct reports are stored once
+/// by the caller and once in reverse RTT order for destination lookups.
+#[derive(Default)]
+pub struct RelayIndex {
+    nodes: HashMap<NodeId, NodeSnapshot>,
+    policy: Option<std::sync::Arc<latchet_policy::CompiledPolicy>>,
+    hosts: Ring,
+    bridges: Ring,
+    incoming: HashMap<NodeId, BTreeSet<(u16, NodeId)>>,
+    users: HashMap<NodeId, HashSet<NodeId>>,
+    enabled: bool,
+}
+
+fn position(net: NetworkId, key: NodeId) -> (u64, NodeId) {
+    (spread_rank(net, key, key, key), key)
+}
+
+impl RelayIndex {
+    /// Supply the compiled policy for group-based visibility on the next rebuild.
+    pub fn set_policy(&mut self, policy: std::sync::Arc<latchet_policy::CompiledPolicy>) {
+        self.policy = Some(policy);
     }
 
-    // 1. Determine eligible hosts and their validated UDP addresses.
-    let mut eligible_hosts: Vec<NodeId> = Vec::new();
-    let mut host_udp: HashMap<NodeId, Vec<EndpointAddr>> = HashMap::new();
-    let mut host_allowed_map: HashMap<NodeId, bool> = HashMap::new();
-    for node in nodes {
-        let Some(rt) = runtimes.get(&node.id) else {
-            continue;
+    /// Snapshot membership, endpoints and policy only on network changes.
+    pub fn rebuild(
+        &mut self,
+        net: NetworkId,
+        enabled: bool,
+        nodes: Vec<NodeSnapshot>,
+        runtime: &HashMap<NodeId, RuntimeNodeState>,
+        now: Instant,
+    ) -> HashMap<NodeId, NodeAssignment> {
+        *self = Self {
+            enabled,
+            policy: self.policy.take(),
+            nodes: nodes.into_iter().map(|n| (n.id, n)).collect(),
+            ..Default::default()
         };
-        if !rt.capable || !node.online {
-            continue;
-        }
-        let allowed = is_server_eligible(
-            node,
-            rt,
-            network_enabled,
-            has_reverse_direct.contains(&node.id),
-        );
-        host_allowed_map.insert(node.id, allowed);
-        if allowed {
-            let udp = select_host_udp_addrs(&node.endpoints);
-            if !udp.is_empty() {
-                eligible_hosts.push(node.id);
-                host_udp.insert(node.id, udp);
-            }
-        }
-    }
-    eligible_hosts.sort_by_key(|id| *id.as_bytes());
-
-    // 2. Track per-client proactive assignments (capped at 4) and per-host load.
-    let mut proactive: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
-    let mut host_load: HashMap<NodeId, usize> =
-        eligible_hosts.iter().map(|&id| (id, 0usize)).collect();
-
-    // 2a. Symmetric Tier 1 & Tier 2 selection across mutually visible capable pairs (A < B).
-    let mut pairs: Vec<(NodeId, NodeId)> = Vec::new();
-    for node in nodes {
-        if !capable_set.contains(&node.id) {
-            continue;
-        }
-        for &peer in &node.visible_peers {
-            if node.id.as_bytes() < peer.as_bytes() && capable_set.contains(&peer) {
-                pairs.push((node.id, peer));
-            }
-        }
-    }
-    pairs.sort_by_key(|(a, b)| (*a.as_bytes(), *b.as_bytes()));
-    pairs.dedup();
-
-    for (a, b) in pairs {
-        // Score eligible hosts for this pair: (tier, rtt_sum, load, spread_hash).
-        let mut best: Option<(u8, u32, usize, u64, NodeId)> = None;
-        for &r in &eligible_hosts {
-            if r == a || r == b {
-                continue;
-            }
-            let rtt_a = direct_rtt(runtimes, r, a);
-            let rtt_b = direct_rtt(runtimes, r, b);
-            let r_node = by_id[&r];
-            let r_rt = &runtimes[&r];
-            let (tier, rtt_sum) = match (rtt_a, rtt_b) {
-                (Some(da), Some(db)) => (1u8, da.saturating_add(db)),
-                (Some(d), None) | (None, Some(d))
-                    if r_rt.udp_relay_ok && r_node.home_relay.is_some() =>
-                {
-                    (2u8, d)
-                }
-                (None, None) if r_rt.udp_relay_ok && r_node.home_relay.is_some() => {
-                    // Tier 2 general bridge (only if no direct-end bridge exists).
-                    (2u8, u32::MAX / 2)
-                }
-                _ => continue,
-            };
-            let load = host_load.get(&r).copied().unwrap_or(0);
-            let score = (tier, rtt_sum, load, spread_rank(network, a, b, r), r);
-            if best.is_none_or(|cur| score < cur) {
-                best = Some(score);
-            }
-        }
-        if let Some((_, _, _, _, r)) = best {
-            for client in [a, b] {
-                let list = proactive.entry(client).or_default();
-                if !list.contains(&r) && list.len() < MAX_PEER_RELAYS_PROACTIVE {
-                    list.push(r);
-                    *host_load.entry(r).or_insert(0) += 1;
+        if let Some(policy) = &self.policy {
+            let scopes = policy.relay_scopes(|id| {
+                runtime.get(&id).is_some_and(|r| r.capable)
+                    && self.nodes.get(&id).is_some_and(|n| n.online)
+            });
+            for (id, peers) in scopes {
+                if let Some(node) = self.nodes.get_mut(&id) {
+                    node.visible_peers = peers;
                 }
             }
         }
-    }
-
-    // 2b. Fill remaining proactive slots (up to 4) for each capable node from Tier 3 hosts.
-    let mut capable_sorted: Vec<NodeId> = capable_set.iter().copied().collect();
-    capable_sorted.sort_by_key(|id| *id.as_bytes());
-    for client in &capable_sorted {
-        let list = proactive.entry(*client).or_default();
-        if list.len() >= MAX_PEER_RELAYS_PROACTIVE {
-            continue;
-        }
-        let mut remaining: Vec<(u8, u32, usize, u64, NodeId)> = eligible_hosts
-            .iter()
-            .copied()
-            .filter(|&r| r != *client && !list.contains(&r))
-            .map(|r| {
-                let r_node = by_id[&r];
-                let r_rt = &runtimes[&r];
-                let (tier, rtt) = match direct_rtt(runtimes, r, *client) {
-                    Some(d) => (1u8, d),
-                    None if r_rt.udp_relay_ok && r_node.home_relay.is_some() => (2u8, 0),
-                    None => (3u8, 0),
-                };
-                let load = host_load.get(&r).copied().unwrap_or(0);
-                (
-                    tier,
-                    rtt,
-                    load,
-                    spread_rank(network, *client, *client, r),
-                    r,
-                )
-            })
-            .collect();
-        remaining.sort();
-        for (_, _, _, _, r) in remaining {
-            if list.len() >= MAX_PEER_RELAYS_PROACTIVE {
-                break;
-            }
-            list.push(r);
-            *host_load.entry(r).or_insert(0) += 1;
-        }
-    }
-
-    // 3. Build per-client NodeAssignment, adding active on-demand wake entries (up to 8 total)
-    //    and applying mixed 0.2.x explicit `peers` rules (§5.4 & §11).
-    let mut out = HashMap::new();
-    for &client in &capable_sorted {
-        let node = by_id[&client];
-        let rt = &runtimes[&client];
-        let host_allowed = host_allowed_map.get(&client).copied().unwrap_or(false);
-
-        let mut visible_capable: Vec<NodeId> = node
-            .visible_peers
-            .iter()
-            .copied()
-            .filter(|p| *p != client && capable_set.contains(p))
-            .collect();
-        visible_capable.sort_by_key(|id| *id.as_bytes());
-        visible_capable.dedup();
-        if visible_capable.len() > MAX_PEER_RELAY_SCOPED_PEERS {
-            visible_capable.truncate(MAX_PEER_RELAY_SCOPED_PEERS);
-        }
-
-        // Mixed 0.2.x check: if ANY visible peer in netmap.peers[] is NOT peer_relay_capable,
-        // `relays[].peers` MUST be populated explicitly with ONLY capable peers (never empty `[]`).
-        let is_mixed = node
-            .visible_peers
-            .iter()
-            .any(|p| *p != client && !capable_set.contains(p));
-
-        let mut selected: BTreeSet<NodeId> = BTreeSet::new();
-        if !is_mixed || !visible_capable.is_empty() {
-            if let Some(pro) = proactive.get(&client) {
-                for &r in pro {
-                    if r != client && host_udp.contains_key(&r) {
-                        selected.insert(r);
+        for (&id, rt) in runtime {
+            if self.nodes.get(&id).is_some_and(|n| n.online) {
+                for p in &rt.direct_peers {
+                    if self.nodes.contains_key(&p.peer) {
+                        self.incoming
+                            .entry(p.peer)
+                            .or_default()
+                            .insert((p.rtt_ms, id));
                     }
                 }
             }
-            // Add unexpired on-demand wake relays up to MAX_PEER_RELAYS_EVENT (8).
-            let mut wake_sorted: Vec<(Instant, NodeId)> = rt
-                .wake_relays
-                .iter()
-                .filter(|(&r, &exp)| exp > now && r != client && host_udp.contains_key(&r))
-                .map(|(&r, &exp)| (exp, r))
-                .collect();
-            wake_sorted.sort_by(|a, b| b.0.cmp(&a.0));
-            for (_, r) in wake_sorted {
-                if selected.len() >= MAX_PEER_RELAYS_EVENT {
-                    break;
-                }
-                selected.insert(r);
-            }
         }
-
-        let mut candidates: Vec<CandidatePlan> = selected
-            .into_iter()
-            .filter_map(|r| {
-                let udp = host_udp.get(&r)?.clone();
-                let r_node = by_id[&r];
-                let peers = if is_mixed {
-                    visible_capable
-                        .iter()
-                        .copied()
-                        .filter(|&p| p != r)
-                        .collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                };
-                if is_mixed && peers.is_empty() {
-                    return None;
-                }
-                Some(CandidatePlan {
-                    key: r,
-                    udp,
-                    home_relay: r_node.home_relay.clone(),
-                    peers,
-                })
-            })
-            .collect();
-        candidates.sort_by_key(|c| *c.key.as_bytes());
-        if candidates.len() > MAX_PEER_RELAYS_EVENT {
-            candidates.truncate(MAX_PEER_RELAYS_EVENT);
+        for &id in runtime.keys() {
+            self.update_host(net, id, runtime);
         }
-
-        out.insert(
-            client,
-            NodeAssignment {
-                host_allowed,
-                candidates,
-            },
-        );
+        self.plan(net, runtime.keys().copied(), runtime, now)
     }
 
-    out
+    /// Whether the network currently permits hosting.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The last network snapshot, indexed by node key.
+    pub fn node(&self, id: NodeId) -> Option<&NodeSnapshot> {
+        self.nodes.get(&id)
+    }
+
+    fn update_host(
+        &mut self,
+        net: NetworkId,
+        id: NodeId,
+        runtime: &HashMap<NodeId, RuntimeNodeState>,
+    ) -> bool {
+        let pos = position(net, id);
+        let node = self.nodes.get(&id);
+        let rt = runtime.get(&id);
+        let eligible = node.zip(rt).is_some_and(|(n, r)| {
+            is_server_eligible(
+                n,
+                r,
+                self.enabled,
+                self.incoming.get(&id).is_some_and(|v| !v.is_empty()),
+            )
+        });
+        let bridge = eligible
+            && rt.is_some_and(|r| r.udp_relay_ok)
+            && node.is_some_and(|n| n.home_relay.is_some());
+        let changed = if eligible {
+            self.hosts.insert(pos)
+        } else {
+            self.hosts.remove(&pos)
+        };
+        let bridge_changed = if bridge {
+            self.bridges.insert(pos)
+        } else {
+            self.bridges.remove(&pos)
+        };
+        changed || bridge_changed
+    }
+
+    /// Apply a new endpoint set or home relay for a node already in the index
+    /// and replan only that node and the nodes that use it as a relay.
+    /// Returns `None` when the node is not in the index yet; the caller then
+    /// rebuilds.
+    pub fn refresh_endpoints(
+        &mut self,
+        net: NetworkId,
+        id: NodeId,
+        endpoints: Vec<Endpoint>,
+        home_relay: Option<RelayId>,
+        runtime: &HashMap<NodeId, RuntimeNodeState>,
+        now: Instant,
+    ) -> Option<HashMap<NodeId, NodeAssignment>> {
+        let stored = self.nodes.get_mut(&id)?;
+        stored.endpoints = endpoints;
+        stored.home_relay = home_relay;
+        self.update_host(net, id, runtime);
+        let mut clients = self.users.get(&id).cloned().unwrap_or_default();
+        clients.insert(id);
+        Some(self.plan(net, clients, runtime, now))
+    }
+
+    /// Update the host and the nodes that use it.
+    pub fn update(
+        &mut self,
+        net: NetworkId,
+        id: NodeId,
+        previous: &[DirectPeerPath],
+        runtime: &HashMap<NodeId, RuntimeNodeState>,
+        now: Instant,
+    ) -> HashMap<NodeId, NodeAssignment> {
+        let mut touched = HashSet::from([id]);
+        for p in previous {
+            if let Some(back) = self.incoming.get_mut(&p.peer) {
+                back.remove(&(p.rtt_ms, id));
+                touched.insert(p.peer);
+            }
+        }
+        if let Some(rt) = runtime.get(&id) {
+            for p in &rt.direct_peers {
+                if self.nodes.contains_key(&p.peer) {
+                    self.incoming
+                        .entry(p.peer)
+                        .or_default()
+                        .insert((p.rtt_ms, id));
+                    touched.insert(p.peer);
+                }
+            }
+        }
+        // While a network has no more hosts than a node takes, every new host
+        // belongs in every node's list. Past that, a new host is not pushed
+        // to nodes that already have enough candidates: their tickets stay
+        // valid and the periodic ticket refresh reranks them. Cascading each
+        // new host to its ring neighbours sent tens of pushes per path report
+        // while a large network converged.
+        let mut clients = touched.clone();
+        for host in touched {
+            if self.update_host(net, host, runtime) {
+                if self.hosts.contains(&position(net, host))
+                    && self.hosts.len() <= MAX_PEER_RELAYS_PROACTIVE
+                {
+                    clients.extend(runtime.keys().copied());
+                }
+                if let Some(users) = self.users.get(&host) {
+                    clients.extend(users);
+                }
+            }
+        }
+        self.plan(net, clients, runtime, now)
+    }
+
+    /// Reissue tickets or include a wake without reranking unrelated nodes.
+    pub fn plan(
+        &mut self,
+        net: NetworkId,
+        clients: impl IntoIterator<Item = NodeId>,
+        runtime: &HashMap<NodeId, RuntimeNodeState>,
+        now: Instant,
+    ) -> HashMap<NodeId, NodeAssignment> {
+        let mut out = HashMap::new();
+        let capable = |id: &NodeId| {
+            runtime.get(id).is_some_and(|rt| rt.capable)
+                && self.nodes.get(id).is_some_and(|n| n.online)
+        };
+        for client in clients {
+            if !capable(&client) {
+                continue;
+            }
+            let rt = &runtime[&client];
+            let node = &self.nodes[&client];
+            let mut ranked = BTreeMap::<NodeId, u16>::new();
+            for (rtt, r) in rt.direct_peers.iter().map(|p| (p.rtt_ms, p.peer)).chain(
+                self.incoming
+                    .get(&client)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .take(latchet_proto::limits::MAX_DIRECT_PATH_PEERS),
+            ) {
+                if r != client && self.hosts.contains(&position(net, r)) {
+                    ranked
+                        .entry(r)
+                        .and_modify(|x| *x = (*x).min(rtt))
+                        .or_insert(rtt);
+                }
+            }
+            let mut choices = Vec::new();
+            for (r, rtt) in ranked {
+                let other = runtime[&r]
+                    .direct_peers
+                    .iter()
+                    .map(|p| (p.rtt_ms, p.peer))
+                    .chain(
+                        self.incoming
+                            .get(&r)
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .take(latchet_proto::limits::MAX_DIRECT_PATH_PEERS),
+                    )
+                    .filter(|(_, p)| {
+                        *p != client
+                            && capable(p)
+                            && self.policy.as_ref().map_or_else(
+                                || node.visible_peers.contains(p),
+                                |policy| policy.is_visible(client, *p),
+                            )
+                    })
+                    .map(|(d, _)| d)
+                    .min();
+                let tier = if other.is_some() {
+                    1
+                } else if self.bridges.contains(&position(net, r)) {
+                    2
+                } else {
+                    3
+                };
+                choices.push((
+                    tier,
+                    u32::from(rtt) + u32::from(other.unwrap_or(0)),
+                    spread_rank(net, client, client, r),
+                    r,
+                ));
+            }
+            let start = position(net, client);
+            for (tier, ring) in [(2, &self.bridges), (3, &self.hosts)] {
+                for (rank, &(_, r)) in ring
+                    .range(start..)
+                    .chain(ring.range(..start))
+                    .filter(|(_, r)| *r != client)
+                    .take(MAX_PEER_RELAYS_PROACTIVE)
+                    .enumerate()
+                {
+                    choices.push((tier, u32::MAX, rank as u64, r));
+                }
+            }
+            choices.sort_unstable();
+            let mut selected = BTreeSet::new();
+            for (_, _, _, r) in choices {
+                selected.insert(r);
+                if selected.len() == MAX_PEER_RELAYS_PROACTIVE {
+                    break;
+                }
+            }
+            for (&r, &exp) in &rt.wake_relays {
+                if exp > now
+                    && r != client
+                    && self.hosts.contains(&position(net, r))
+                    && selected.len() < MAX_PEER_RELAYS_EVENT
+                {
+                    selected.insert(r);
+                }
+            }
+            let mixed = node
+                .visible_peers
+                .iter()
+                .any(|p| *p != client && !capable(p));
+            let mut candidates = Vec::new();
+            for key in selected {
+                let host = &self.nodes[&key];
+                let mut peers = Vec::new();
+                if mixed {
+                    peers.extend(
+                        node.visible_peers
+                            .iter()
+                            .copied()
+                            .filter(|p| *p != key && *p != client && capable(p))
+                            .take(MAX_PEER_RELAY_SCOPED_PEERS),
+                    );
+                    if peers.is_empty() {
+                        continue;
+                    }
+                }
+                candidates.push(CandidatePlan {
+                    key,
+                    udp: select_host_udp_addrs(&host.endpoints),
+                    home_relay: host.home_relay.clone(),
+                    peers,
+                });
+            }
+            for key in &rt.assigned_relays {
+                if let Some(users) = self.users.get_mut(key) {
+                    users.remove(&client);
+                }
+            }
+            for c in &candidates {
+                self.users.entry(c.key).or_default().insert(client);
+            }
+            out.insert(
+                client,
+                NodeAssignment {
+                    host_allowed: self.hosts.contains(&start),
+                    candidates,
+                },
+            );
+        }
+        out
+    }
 }
 
 /// Builds a signed [`PeerRelaysEvent`] from a [`NodeAssignment`].

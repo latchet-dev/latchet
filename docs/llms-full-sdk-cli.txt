@@ -1264,7 +1264,9 @@ the node uses it when it starts.
 `settings router off, tun off, gateway off, local-proxy off, relay on`, plus a
 `Peer relay:` line showing aggregate hosting state (`forwarding`, `standby`,
 `disabled_local`, `excluded_admin`, or `ineligible`) without exposing relayed peer
-identities. A setting declared at
+identities. Sessions share spare bandwidth without a fixed cap. The daemon
+prioritizes its own traffic and counts congestion drops in `dropped_congestion`.
+A setting declared at
 start shows ` (start option)` after its value. In `status --json` they are under
 `settings`, with `declared` listing the declared ones and `error` saying why the
 last change could not be applied, and aggregate peer-relay counters are under
@@ -1328,11 +1330,10 @@ Output of `latchet status --json`, trimmed to the fields explained below:
     "active_sessions": 0,
     "max_sessions": 64,
     "rate_bps": 0,
-    "cap_bps": 10485760,
     "forwarded_bytes_in": 0,
     "forwarded_bytes_out": 0,
     "forwarded_packets": 0,
-    "dropped_rate_limit": 0
+    "dropped_congestion": 0
   },
   "saved": {
     "expose": [{"proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8080"}],

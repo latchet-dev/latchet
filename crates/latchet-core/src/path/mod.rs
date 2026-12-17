@@ -317,6 +317,24 @@ fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(feature = "daemon")]
+struct OwnSend<'a>(&'a AtomicU64);
+
+#[cfg(feature = "daemon")]
+impl<'a> OwnSend<'a> {
+    fn begin(count: &'a AtomicU64) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+#[cfg(feature = "daemon")]
+impl Drop for OwnSend<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// The path layer for one node.
 pub struct PathLayer {
     local: NodeKey,
@@ -403,6 +421,10 @@ pub struct PathLayer {
     /// Optional daemon-only peer-relay forwarding host injected by `latchet-cli`.
     #[cfg(feature = "daemon")]
     peer_relay_host: RwLock<Option<Arc<dyn peer_relay::PeerRelayHost>>>,
+    #[cfg(feature = "daemon")]
+    own_senders: AtomicU64,
+    #[cfg(feature = "daemon")]
+    relay_batch: AtomicU64,
     /// Shared queue + wakeup handle for `peer_relay_wake` control requests (reuses `dirty_services` mpsc).
     peer_relay_wake: RwLock<Option<(PeerRelayWakeQueue, mpsc::Sender<()>)>>,
     /// Known platform relays (`RelayId` <-> public key `NodeId`), needed only for daemon hosting.
@@ -676,6 +698,8 @@ impl Sender for PathLayer {
     }
 
     fn send(&self, peer: PeerKey, datagram: &[u8]) {
+        #[cfg(feature = "daemon")]
+        let _sending = OwnSend::begin(&self.own_senders);
         if self.is_paused() {
             return;
         }
@@ -687,6 +711,8 @@ impl Sender for PathLayer {
         if let Some((address, dual_until)) = self.direct_send_target(peer) {
             let address = socket_target(self.local_udp, address);
             let sent = self.udp.try_send_to(datagram, address);
+            #[cfg(feature = "daemon")]
+            self.note_own_udp_send(&sent);
             self.sends.direct(&sent, 1);
             // Right after a network change the direct path may be the one
             // that no longer works, so small packets take the relay as well.
@@ -716,6 +742,8 @@ impl Sender for PathLayer {
     /// datagram has to be wrapped per message, so those keep the one-datagram
     /// path.
     fn send_segmented(&self, peer: PeerKey, datagram: &[u8], segment_size: usize) {
+        #[cfg(feature = "daemon")]
+        let _sending = OwnSend::begin(&self.own_senders);
         if self.is_paused() {
             return;
         }
@@ -738,13 +766,25 @@ impl Sender for PathLayer {
             let packets = datagram.len().div_ceil(segment_size.max(1));
             let result = latchet_sys::send_segmented(fd, datagram, segment_size, address);
             match segmented_outcome(&result) {
-                Segmented::Sent => SendCounters::add(&self.sends.direct_sent, packets),
-                Segmented::Drop => SendCounters::add(&self.sends.direct_would_block, packets),
-                Segmented::Failed => SendCounters::add(&self.sends.direct_failed, packets),
+                Segmented::Sent => {
+                    SendCounters::add(&self.sends.direct_sent, packets);
+                }
+                Segmented::Drop => {
+                    #[cfg(feature = "daemon")]
+                    self.note_own_send_congested();
+                    SendCounters::add(&self.sends.direct_would_block, packets);
+                }
+                Segmented::Failed => {
+                    #[cfg(feature = "daemon")]
+                    self.note_own_send_congested();
+                    SendCounters::add(&self.sends.direct_failed, packets);
+                }
                 Segmented::OnePerPacket => {
                     SendCounters::add(&self.sends.segmented_unsupported, 1);
                     for chunk in datagram.chunks(segment_size.max(1)) {
                         let sent = self.udp.try_send_to(chunk, address);
+                        #[cfg(feature = "daemon")]
+                        self.note_own_udp_send(&sent);
                         self.sends.direct(&sent, 1);
                     }
                 }
@@ -910,6 +950,10 @@ impl PathLayer {
             )),
             #[cfg(feature = "daemon")]
             peer_relay_host: RwLock::new(None),
+            #[cfg(feature = "daemon")]
+            own_senders: AtomicU64::new(0),
+            #[cfg(feature = "daemon")]
+            relay_batch: AtomicU64::new(0),
             peer_relay_wake: RwLock::new(None),
             #[cfg(feature = "daemon")]
             platform_relays: RwLock::new(Vec::new()),
@@ -1428,6 +1472,10 @@ impl PathLayer {
         let sleep = tokio::time::sleep(RECEIVE_SCRATCH_IDLE);
         tokio::pin!(sleep);
         let mut shutdown = self.shutdown_signal();
+        #[cfg(feature = "daemon")]
+        let mut relay_wait_writable = false;
+        #[cfg(not(feature = "daemon"))]
+        let relay_wait_writable = false;
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -1438,12 +1486,25 @@ impl PathLayer {
                 _ = &mut sleep, if scratch.is_allocated() => {
                     scratch.maybe_release(sleep.as_mut());
                 }
+                ready = self.udp.writable(), if relay_wait_writable => {
+                    if ready.is_ok() {
+                        #[cfg(feature = "daemon")]
+                        {
+                            relay_wait_writable = self.drain_peer_relay_host();
+                        }
+                    } else {
+                        #[cfg(feature = "daemon")]
+                        {
+                            relay_wait_writable = false;
+                        }
+                    }
+                }
                 ready = self.udp.readable() => {
                     if let Err(error) = ready {
                         debug!(%error, "path socket readiness failed");
                         continue;
                     }
-                    loop {
+                    for _ in 0..64 {
                         let mut pooled = socket.receive_buffer();
                         let read = match pooled.as_mut() {
                             Some(buffer) => self.recv_run(fd, buffer.buffer()),
@@ -1467,6 +1528,10 @@ impl PathLayer {
                             }
                         }
                     }
+                    #[cfg(feature = "daemon")]
+                    {
+                        relay_wait_writable = self.drain_peer_relay_host();
+                    }
                 }
             }
         }
@@ -1480,6 +1545,10 @@ impl PathLayer {
         let sleep = tokio::time::sleep(RECEIVE_SCRATCH_IDLE);
         tokio::pin!(sleep);
         let mut shutdown = self.shutdown_signal();
+        #[cfg(feature = "daemon")]
+        let mut relay_wait_writable = false;
+        #[cfg(not(feature = "daemon"))]
+        let relay_wait_writable = false;
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -1490,13 +1559,26 @@ impl PathLayer {
                 _ = &mut sleep, if buffer.is_allocated() => {
                     buffer.maybe_release(sleep.as_mut());
                 }
+                ready = self.udp.writable(), if relay_wait_writable => {
+                    if ready.is_ok() {
+                        #[cfg(feature = "daemon")]
+                        {
+                            relay_wait_writable = self.drain_peer_relay_host();
+                        }
+                    } else {
+                        #[cfg(feature = "daemon")]
+                        {
+                            relay_wait_writable = false;
+                        }
+                    }
+                }
                 ready = self.udp.readable() => {
                     if let Err(error) = ready {
                         debug!(%error, "path socket readiness failed");
                         continue;
                     }
                     let buf = buffer.get_or_alloc(sleep.as_mut());
-                    loop {
+                    for _ in 0..8 {
                         let batch = match self.udp.try_io(Interest::READABLE, || {
                             latchet_sys::recv_batch(fd, buf, count, MAX_DATAGRAM)
                                 .map_err(udp_error)
@@ -1516,6 +1598,10 @@ impl PathLayer {
                             self.route(&buf[datagram.offset..end], datagram.addr);
                         }
                     }
+                    #[cfg(feature = "daemon")]
+                    {
+                        relay_wait_writable = self.drain_peer_relay_host();
+                    }
                 }
             }
         }
@@ -1525,11 +1611,28 @@ impl PathLayer {
     async fn receive_loop_plain(self: Arc<Self>) {
         let mut buffer = vec![0u8; MAX_DATAGRAM];
         let mut shutdown = self.shutdown_signal();
+        #[cfg(feature = "daemon")]
+        let mut relay_wait_writable = false;
+        #[cfg(not(feature = "daemon"))]
+        let relay_wait_writable = false;
         loop {
             tokio::select! {
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         return;
+                    }
+                }
+                ready = self.udp.writable(), if relay_wait_writable => {
+                    if ready.is_ok() {
+                        #[cfg(feature = "daemon")]
+                        {
+                            relay_wait_writable = self.drain_peer_relay_host();
+                        }
+                    } else {
+                        #[cfg(feature = "daemon")]
+                        {
+                            relay_wait_writable = false;
+                        }
                     }
                 }
                 received = self.udp.recv_from(&mut buffer) => {
@@ -1542,6 +1645,10 @@ impl PathLayer {
                     };
                     let datagram = &buffer[..length];
                     self.route(datagram, source);
+                    #[cfg(feature = "daemon")]
+                    {
+                        relay_wait_writable = self.drain_peer_relay_host();
+                    }
                 }
             }
         }
@@ -1628,6 +1735,11 @@ impl PathLayer {
                                 self.send_via_platform_relay_key(platform_key, dst, bytes);
                             };
                         host.on_udp_datagram(source, datagram, &mut emit_udp, &mut emit_platform);
+                        if first == RELAY_SEND
+                            && self.relay_batch.fetch_add(1, Ordering::Relaxed) % 8 == 7
+                        {
+                            self.drain_peer_relay_host();
+                        }
                     }
                     return;
                 }
@@ -1895,7 +2007,10 @@ impl PathLayer {
                 direct::Outbound::Direct { to, datagram } => {
                     if let Some(address) = to_socket_addr(to) {
                         let address = socket_target(self.local_udp, address);
-                        let _ = self.udp.try_send_to(&datagram, address);
+                        let sent = self.udp.try_send_to(&datagram, address);
+                        #[cfg(feature = "daemon")]
+                        self.note_own_udp_send(&sent);
+                        let _ = sent;
                     }
                 }
                 direct::Outbound::Relay { to, datagram } => {
@@ -2526,6 +2641,8 @@ impl PathLayer {
                     &mut emit_udp,
                     &mut emit_platform,
                 );
+                drop(host);
+                self.drain_peer_relay_host();
             }
             #[cfg(not(feature = "daemon"))]
             let _ = platform_relay_key;
@@ -2599,9 +2716,15 @@ impl PathLayer {
 
     /// Encapsulates `bytes` in a platform relay `0x26 SEND(dst, bytes)` on `platform_relay_id`.
     #[inline(never)]
-    fn send_via_platform_relay_id(&self, platform_relay_id: &RelayId, dst: NodeId, bytes: &[u8]) {
+    fn send_via_platform_relay_id(
+        &self,
+        platform_relay_id: &RelayId,
+        dst: NodeId,
+        bytes: &[u8],
+        forwarding: bool,
+    ) -> bool {
         let Some(message) = relay_client::encode_send(dst.as_bytes(), bytes) else {
-            return;
+            return false;
         };
         let handle = self
             .relays
@@ -2610,18 +2733,31 @@ impl PathLayer {
             .get(platform_relay_id)
             .cloned();
         if let Some(handle) = handle {
-            if let Err(mpsc::error::TrySendError::Full(_)) = handle
+            // Keep at least half of the channel available for local traffic.
+            if forwarding && handle.actions.capacity() <= handle.actions.max_capacity() / 2 {
+                return false;
+            }
+            if handle
                 .actions
                 .try_send(relay_client::Action::Send { message })
+                .is_err()
             {
                 SendCounters::add(&self.sends.relay_queue_full, 1);
+                return false;
             }
+            return true;
         }
+        false
     }
 
     /// Encapsulates `bytes` in a platform relay `0x26 SEND(dst, bytes)` addressed by platform relay key.
     #[cfg(feature = "daemon")]
-    fn send_via_platform_relay_key(&self, platform_relay_key: NodeId, dst: NodeId, bytes: &[u8]) {
+    fn send_via_platform_relay_key(
+        &self,
+        platform_relay_key: NodeId,
+        dst: NodeId,
+        bytes: &[u8],
+    ) -> bool {
         let relay_id = self
             .platform_relays
             .read()
@@ -2629,9 +2765,51 @@ impl PathLayer {
             .iter()
             .find(|(_, key)| *key == platform_relay_key)
             .map(|(rid, _)| rid.clone());
-        if let Some(relay_id) = relay_id {
-            self.send_via_platform_relay_id(&relay_id, dst, bytes);
+        match relay_id {
+            Some(relay_id) => self.send_via_platform_relay_id(&relay_id, dst, bytes, true),
+            None => false,
         }
+    }
+
+    #[cfg(feature = "daemon")]
+    fn note_own_send_congested(&self) {
+        if let Some(host) = self
+            .peer_relay_host
+            .read()
+            .expect("peer relay host")
+            .as_ref()
+        {
+            host.on_own_congestion();
+        }
+    }
+
+    #[cfg(feature = "daemon")]
+    fn note_own_udp_send(&self, result: &io::Result<usize>) {
+        if result.is_err() {
+            self.note_own_send_congested();
+        }
+    }
+
+    #[cfg(feature = "daemon")]
+    fn drain_peer_relay_host(&self) -> bool {
+        let Some(host) = self
+            .peer_relay_host
+            .read()
+            .expect("peer relay host")
+            .clone()
+        else {
+            return false;
+        };
+        let mut emit_udp = |to: SocketAddr, bytes: &[u8]| -> bool {
+            let target = socket_target(self.local_udp, to);
+            self.own_senders.load(Ordering::Acquire) == 0
+                && self.udp.try_send_to(bytes, target).is_ok()
+        };
+        let mut emit_platform = |plat_key: NodeId, dst: NodeId, bytes: &[u8]| -> bool {
+            self.own_senders.load(Ordering::Acquire) == 0
+                && self.send_via_platform_relay_key(plat_key, dst, bytes)
+        };
+        host.drain_queued(&mut emit_udp, &mut emit_platform)
     }
 
     #[inline(never)]
@@ -2660,14 +2838,17 @@ impl PathLayer {
         match action {
             peer_relay::ClientAction::SendUdp { to, bytes } => {
                 let target = socket_target(self.local_udp, to);
-                let _ = self.udp.try_send_to(&bytes, target);
+                let sent = self.udp.try_send_to(&bytes, target);
+                #[cfg(feature = "daemon")]
+                self.note_own_udp_send(&sent);
+                let _ = sent;
             }
             peer_relay::ClientAction::SendViaPlatformRelay {
                 platform_relay,
                 peer_relay,
                 bytes,
             } => {
-                self.send_via_platform_relay_id(&platform_relay, peer_relay, &bytes);
+                let _ = self.send_via_platform_relay_id(&platform_relay, peer_relay, &bytes, false);
             }
             peer_relay::ClientAction::ControlWake { relay, peer, nonce } => {
                 if let Some((queue, notify)) = self

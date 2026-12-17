@@ -46,8 +46,7 @@ use latchet_control::netmap::{
 };
 use latchet_control::peer_relay::{
     assignment_changed, build_peer_relays_event, build_punch_event, build_wake_event,
-    compute_network_assignments, ticket_refresh_interval_secs, NodeSnapshot, RuntimeNodeState,
-    WAKE_RELAY_TTL,
+    ticket_refresh_interval_secs, NodeAssignment, NodeSnapshot, RelayIndex, RuntimeNodeState,
 };
 use latchet_policy as policy;
 use latchet_policy::{
@@ -1248,6 +1247,7 @@ pub struct Server {
 
 #[derive(Default)]
 struct PeerRelayHub {
+    index: RelayIndex,
     runtimes: HashMap<NodeId, RuntimeNodeState>,
     subscribers: HashMap<NodeId, Vec<tokio::sync::mpsc::Sender<PushEvent>>>,
 }
@@ -2876,6 +2876,29 @@ impl Server {
             node.last_seen = now;
             Ok(())
         })?;
+        let (net, ttl, enabled) = self.relay_settings();
+        {
+            let mut hub = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let PeerRelayHub {
+                index, runtimes, ..
+            } = &mut *hub;
+            if index.enabled() == enabled {
+                if let Some(plans) = index.refresh_endpoints(
+                    net,
+                    node_id,
+                    params.candidates.clone(),
+                    params.home_relay.clone(),
+                    runtimes,
+                    Instant::now(),
+                ) {
+                    self.push_assignments(&mut hub, net, ttl, plans, false);
+                    return Ok(());
+                }
+            }
+        }
         self.reconcile_peer_relays(false);
         Ok(())
     }
@@ -5348,11 +5371,12 @@ impl Server {
         peer: SocketAddr,
     ) -> Result<(), ErrorObject> {
         let node_id = NodeId::from_bytes(key);
+        let compile = self.compiled()?;
+        if compile.policy.selector_input(node_id).is_none()
+            && !(compile.lagging_until_ms.is_some()
+                && self.lock().nodes.iter().any(|n| n.id == node_id))
         {
-            let guard = self.lock();
-            if !guard.nodes.iter().any(|node| node.id == node_id) {
-                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
-            }
+            return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
         }
         let control_ip = match peer.ip() {
             std::net::IpAddr::V6(v6) => v6
@@ -5361,12 +5385,14 @@ impl Server {
                 .unwrap_or(std::net::IpAddr::V6(v6)),
             v4 => v4,
         };
+        let (net, ttl, enabled) = self.relay_settings();
         {
             let mut hub = self
                 .peer_relay
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let rt = hub.runtimes.entry(node_id).or_default();
+            let was_capable = rt.capable;
             rt.capable = params.capable;
             rt.offer_host = params.offer_host;
             rt.control_ip = Some(control_ip);
@@ -5374,6 +5400,18 @@ impl Server {
             // concurrent reconnects before the prior connection closes), keeping
             // last_version monotonic so events remain strictly ordered.
             rt.last_host_allowed = None;
+            if was_capable
+                && params.capable
+                && hub.index.enabled() == enabled
+                && hub.index.node(node_id).is_some()
+            {
+                let PeerRelayHub {
+                    index, runtimes, ..
+                } = &mut *hub;
+                let plans = index.update(net, node_id, &[], runtimes, Instant::now());
+                self.push_assignments(&mut hub, net, ttl, plans, false);
+                return Ok(());
+            }
         }
         self.reconcile_peer_relays(false);
         Ok(())
@@ -5386,26 +5424,40 @@ impl Server {
         params: ReportPathsParams,
     ) -> Result<(), ErrorObject> {
         let node_id = NodeId::from_bytes(key);
-        let members: BTreeSet<NodeId> = {
-            let guard = self.lock();
-            if !guard.nodes.iter().any(|node| node.id == node_id) {
-                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
-            }
-            guard.nodes.iter().map(|node| node.id).collect()
-        };
-        let filtered = params
+        let compile = self.compiled()?;
+        if compile.policy.selector_input(node_id).is_none()
+            && !(compile.lagging_until_ms.is_some()
+                && self.lock().nodes.iter().any(|n| n.id == node_id))
+        {
+            return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
+        }
+        let filtered: Vec<_> = params
             .direct_peers
             .into_iter()
-            .filter(|entry| entry.peer != node_id && members.contains(&entry.peer))
+            .filter(|entry| {
+                entry.peer != node_id && compile.policy.selector_input(entry.peer).is_some()
+            })
             .collect();
+        let (net, ttl, enabled) = self.relay_settings();
         {
             let mut hub = self
                 .peer_relay
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let rt = hub.runtimes.entry(node_id).or_default();
-            rt.direct_peers = filtered;
+            if rt.direct_peers == filtered && rt.udp_relay_ok == params.udp_relay_ok {
+                return Ok(());
+            }
+            let old = std::mem::replace(&mut rt.direct_peers, filtered);
             rt.udp_relay_ok = params.udp_relay_ok;
+            let PeerRelayHub {
+                index, runtimes, ..
+            } = &mut *hub;
+            if index.enabled() == enabled && index.node(node_id).is_some() {
+                let plans = index.update(net, node_id, &old, runtimes, Instant::now());
+                self.push_assignments(&mut hub, net, ttl, plans, false);
+                return Ok(());
+            }
         }
         self.reconcile_peer_relays(false);
         Ok(())
@@ -5423,50 +5475,10 @@ impl Server {
             return Err(ErrorObject::from_code(ErrorCode::Forbidden));
         }
 
-        let (
-            network_id,
-            ticket_ttl,
-            caller_eps,
-            host_eps,
-            peer_online,
-            host_online,
-            network_enabled,
-            nodes,
-        ) = {
-            let guard = self.lock();
-            let Some(caller_node) = guard.nodes.iter().find(|n| n.id == caller) else {
-                return Err(ErrorObject::from_code(ErrorCode::Unauthorized));
-            };
-            let host_node = guard.nodes.iter().find(|n| n.id == params.relay);
-            let peer_node = guard.nodes.iter().find(|n| n.id == params.peer);
-            let snapshots: Vec<NodeSnapshot> = guard
-                .nodes
-                .iter()
-                .map(|n| NodeSnapshot {
-                    id: n.id,
-                    online: n.online,
-                    paused: n.paused,
-                    admin_excluded: n.peer_relay_excluded,
-                    endpoints: n.endpoints.clone(),
-                    home_relay: n.home_relay.clone(),
-                    visible_peers: compile.policy.visible_peers(n.id),
-                })
-                .collect();
-            (
-                guard.network.id,
-                guard.config.ticket_lifetime_secs.clamp(
-                    latchet_proto::limits::MIN_PEER_RELAY_TICKET_TTL_SECS,
-                    latchet_proto::limits::MAX_PEER_RELAY_TICKET_TTL_SECS,
-                ),
-                caller_node.endpoints.clone(),
-                host_node.map(|n| n.endpoints.clone()).unwrap_or_default(),
-                peer_node.is_some_and(|n| n.online && !n.paused),
-                host_node.is_some_and(|n| n.online && !n.paused),
-                guard.config.peer_relay_enabled,
-                snapshots,
-            )
-        };
-
+        let (network_id, ticket_ttl, network_enabled) = self.relay_settings();
+        if !network_enabled {
+            return Err(ErrorObject::from_code(ErrorCode::Forbidden));
+        }
         let now_inst = Instant::now();
         let now_unix = unix_now();
         let mut hub = self
@@ -5474,6 +5486,19 @@ impl Server {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        let caller_eps = hub
+            .index
+            .node(caller)
+            .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?
+            .endpoints
+            .clone();
+        let host = hub.index.node(params.relay);
+        let host_online = host.is_some_and(|n| n.online && !n.paused);
+        let host_eps = host.map(|n| n.endpoints.clone()).unwrap_or_default();
+        let peer_online = hub
+            .index
+            .node(params.peer)
+            .is_some_and(|n| n.online && !n.paused);
         let caller_assigned = hub
             .runtimes
             .get(&caller)
@@ -5495,17 +5520,12 @@ impl Server {
                 .is_some_and(|rt| rt.assigned_relays.contains(&params.relay))
         {
             if let Some(peer_rt) = hub.runtimes.get_mut(&params.peer) {
-                peer_rt
-                    .wake_relays
-                    .insert(params.relay, now_inst + WAKE_RELAY_TTL);
+                peer_rt.wake(params.relay, now_inst);
             }
-            let assignments = compute_network_assignments(
-                network_id,
-                network_enabled,
-                &nodes,
-                &hub.runtimes,
-                now_inst,
-            );
+            let PeerRelayHub {
+                index, runtimes, ..
+            } = &mut *hub;
+            let assignments = index.plan(network_id, [params.peer], runtimes, now_inst);
             if let Some(assignment) = assignments.get(&params.peer) {
                 let next_ver = hub
                     .runtimes
@@ -5621,7 +5641,7 @@ impl Server {
                     admin_excluded: n.peer_relay_excluded,
                     endpoints: n.endpoints.clone(),
                     home_relay: n.home_relay.clone(),
-                    visible_peers: compile.policy.visible_peers(n.id),
+                    visible_peers: Vec::new(),
                 })
                 .collect();
             let ttl = guard.config.ticket_lifetime_secs.clamp(
@@ -5637,19 +5657,47 @@ impl Server {
         };
 
         let now_inst = Instant::now();
-        let now_unix = unix_now();
-        let refresh_after = Duration::from_secs(ticket_refresh_interval_secs(ticket_ttl));
         let mut hub = self
             .peer_relay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let assignments = compute_network_assignments(
+        let PeerRelayHub {
+            index, runtimes, ..
+        } = &mut *hub;
+        index.set_policy(compile.policy);
+        let assignments = index.rebuild(network_id, network_enabled, nodes, runtimes, now_inst);
+        self.push_assignments(
+            &mut hub,
             network_id,
-            network_enabled,
-            &nodes,
-            &hub.runtimes,
-            now_inst,
+            ticket_ttl,
+            assignments,
+            force_ticket_refresh,
         );
+    }
+
+    fn relay_settings(&self) -> (NetworkId, u64, bool) {
+        let guard = self.lock();
+        (
+            guard.network.id,
+            guard.config.ticket_lifetime_secs.clamp(
+                latchet_proto::limits::MIN_PEER_RELAY_TICKET_TTL_SECS,
+                latchet_proto::limits::MAX_PEER_RELAY_TICKET_TTL_SECS,
+            ),
+            guard.config.peer_relay_enabled,
+        )
+    }
+
+    fn push_assignments(
+        &self,
+        hub: &mut PeerRelayHub,
+        network_id: NetworkId,
+        ticket_ttl: u64,
+        assignments: HashMap<NodeId, NodeAssignment>,
+        force_ticket_refresh: bool,
+    ) {
+        let now_inst = Instant::now();
+        let now_unix = unix_now();
+        let refresh_after = Duration::from_secs(ticket_refresh_interval_secs(ticket_ttl));
         for (node_id, assignment) in assignments {
             let Some(rt) = hub.runtimes.get(&node_id) else {
                 continue;
@@ -6553,6 +6601,7 @@ fn check_map_sizes(
 
 #[cfg(test)]
 mod tests {
+    mod relay_load;
     use super::*;
     use latchet_control::netmap::{encode_map_event, push_map, NetmapChange};
     use latchet_proto::control::PushEvent;

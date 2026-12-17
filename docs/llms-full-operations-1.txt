@@ -1088,10 +1088,10 @@ What a compromised peer relay **cannot** do:
   and `nonce`).
 - **Poison reflexive endpoint discovery.** Clients ignore `observed_addr`
   reported by a peer relay when publishing `set_endpoints` candidates.
-- **Exhaust its own host or amplify floods** beyond its built-in bounds (64
-  sessions, 10 MiB/s total / 5 MiB/s per-session caps, `< 256 KiB` host tables,
+- **Allocate unbounded session state or amplify floods** beyond its built-in bounds (64
+  sessions, bounded fair queues, `< 256 KiB` host tables,
   non-blocking drop-on-limit, zero pre-auth per-client state, replies no larger
-  than requests).
+  than requests). Authenticated sessions can use all spare bandwidth.
 - **Subvert the network lock.** Under a locked network, membership and policy
   still depend solely on offline network-key signatures (section 10).
 

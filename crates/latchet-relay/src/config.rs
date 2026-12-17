@@ -192,6 +192,13 @@ impl RelayLimits {
     /// Checks the limits against the ranges the protocol defines.
     pub fn validate(&self) -> Result<(), RelayError> {
         self.to_forward_limits().validate()?;
+
+        if self.session_bytes_per_sec == 0 {
+            return Err(RelayError::Config(
+                "the forwarded byte rate must be at least 1 byte per second",
+            ));
+        }
+
         if self.pair_packets_per_sec == 0 || self.pair_packets_burst == 0 {
             return Err(RelayError::Config(
                 "every rate limit and every burst must be at least 1",

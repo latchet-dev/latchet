@@ -497,6 +497,77 @@ impl CompiledPolicy {
         }
     }
 
+    /// Project mixed-version relay scopes without expanding policy groups into pairs.
+    /// An empty vector means wildcard. A legacy witness keeps an empty mixed
+    /// scope distinct from a wildcard when there are no capable destinations.
+    pub fn relay_scopes(&self, capable: impl Fn(NodeId) -> bool) -> BTreeMap<NodeId, Vec<NodeId>> {
+        let limit = latchet_proto::limits::MAX_PEER_RELAY_SCOPED_PEERS;
+        let mut mixed = BTreeMap::new();
+        for group in &self.groups {
+            for (left, right) in [
+                (&group.sources, &group.destinations),
+                (&group.destinations, &group.sources),
+            ] {
+                if let Some(&legacy) = right.iter().find(|p| !capable(**p)) {
+                    for &id in left {
+                        if capable(id) {
+                            mixed.insert(id, legacy);
+                        }
+                    }
+                }
+            }
+        }
+        for (&id, others) in &self.route_pairs {
+            if capable(id) {
+                if let Some(&legacy) = others.iter().find(|p| !capable(**p)) {
+                    mixed.insert(id, legacy);
+                }
+            }
+        }
+        if mixed.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut scopes = BTreeMap::<NodeId, BTreeSet<NodeId>>::new();
+        for group in &self.groups {
+            for (left, right) in [
+                (&group.sources, &group.destinations),
+                (&group.destinations, &group.sources),
+            ] {
+                let sample: Vec<_> = right
+                    .iter()
+                    .copied()
+                    .filter(|p| capable(*p))
+                    .take(limit + 1)
+                    .collect();
+                for &id in left {
+                    if mixed.contains_key(&id) {
+                        let peers = scopes.entry(id).or_default();
+                        for &p in &sample {
+                            if p != id {
+                                peers.insert(p);
+                                if peers.len() > limit {
+                                    peers.pop_last();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mixed
+            .into_iter()
+            .map(|(id, witness)| {
+                let mut peers = scopes.remove(&id).unwrap_or_default();
+                if let Some(others) = self.route_pairs.get(&id) {
+                    peers.extend(others.iter().copied().filter(|p| capable(*p)));
+                }
+                let mut out: Vec<_> = peers.into_iter().take(limit).collect();
+                out.push(witness);
+                (id, out)
+            })
+            .collect()
+    }
+
     /// The nodes that appear in one node's map, sorted by id.
     ///
     /// A peer is visible when either direction allows a port or a route relates

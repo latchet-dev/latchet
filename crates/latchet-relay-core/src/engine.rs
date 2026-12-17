@@ -119,6 +119,11 @@ impl<O> ForwardEngine<O> {
         limits: ForwardLimits,
     ) -> Result<Self, CoreError> {
         limits.validate()?;
+        if limits.max_sessions > 256 {
+            return Err(CoreError::Config(
+                "peer relays support at most 256 sessions",
+            ));
+        }
         let auth = Authenticator::for_peer_relay(server_keys, local_net, local_node)?;
         let signer = Ed25519KeyPair::from_seed_unchecked(signing_seed)
             .map_err(|_| CoreError::Config("invalid peer-relay signing key"))?;
@@ -203,6 +208,7 @@ impl<O> ForwardEngine<O> {
 
     /// Records a successfully delivered forwarded payload in aggregate counters.
     pub fn record_tx(&mut self, net: NetworkId, now_ms: u64, payload_len: u64) {
+        self.forwarded_packets = self.forwarded_packets.saturating_add(1);
         self.networks.record_tx(net, now_ms, payload_len);
         self.forwarded_bytes_out = self.forwarded_bytes_out.saturating_add(payload_len);
     }
@@ -487,7 +493,6 @@ impl<O> ForwardEngine<O> {
         frame[1..33].copy_from_slice(node.as_bytes());
         self.networks.record_rx(net, now_ms, payload_len);
         self.forwarded_bytes_in = self.forwarded_bytes_in.saturating_add(payload_len);
-        self.forwarded_packets = self.forwarded_packets.saturating_add(1);
         (
             EngineAction::ForwardSlice {
                 dst_key,

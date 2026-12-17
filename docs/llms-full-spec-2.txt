@@ -986,19 +986,14 @@ Admin controls exist ONLY on the server's owner-only local Unix admin socket
 
 ### 9.1 Peer-relay host resource limits
 
-Peer relays run on ordinary user daemons alongside application workloads, so
-their defaults are much tighter than a dedicated `latchet-relay` server. All
-limits are enforced inside `latchet-relay-core` via non-blocking token buckets
-and fixed-capacity tables (traffic above any limit is dropped immediately and
-never queued):
+Peer relays have no fixed bandwidth limit. The daemon gives its own traffic
+priority and shares spare capacity among authenticated sender sessions.
 
 | Limit | Default on peer-relay host | Hard ceiling |
 |---|---:|---:|
 | Concurrent authenticated hosted sessions (`max_sessions`) | 64 | 256 |
 | Hosted networks (`network_table_capacity`) | 1 (own network only) | 1 |
-| Total forwarded byte rate (`total_bytes_per_sec`) | 10 MiB/s (burst 2 MiB) | operator-configurable |
-| Per-session forwarded byte rate (`session_bytes_per_sec`) | 5 MiB/s (burst 1 MiB) | `<= total_bytes_per_sec` |
-| Per-session packet rate (`session_packets_per_sec`) | 5,000 pkt/s (burst 500) | 20,000 pkt/s |
+| Per-session CPU protection | 80,000 packets/s (burst 1,600) | 80,000 packets/s |
 | Pre-auth unproven global datagram rate | 500 pkt/s (burst 1,000) | 2,000 pkt/s |
 | Pre-auth source table capacity (`source_table_capacity`, keyed by `PreAuthSourceKey::{UdpIp(IpAddr), PlatformPeer(NodeId)}`) | 256 | 512 |
 | Pre-auth per-source datagrams / `HELLO`s | 50/s (burst 100) / 10/s (burst 20) | 100/s / 20/s |
@@ -1014,10 +1009,10 @@ Host self-protection rules:
 * **Non-blocking socket sharing:** Peer-relay sends MUST use non-blocking
   `try_send_to`; on `WouldBlock` or any kernel send error the relayed datagram
   is dropped immediately so the host's own QUIC sessions are never delayed.
-* **No payload buffering:** Forwarded `SEND` datagrams are rewritten in place
-  to `RECV` on mutable receive buffers (or into a fixed stack buffer
-  `[u8; 1400]` when the coalesced receive path hands out an immutable slice),
-  with zero per-packet heap allocation on the UDP forwarding hot path.
+* **Fair scheduling:** Use deficit round robin with a 1,500-byte quantum.
+  Queue at most eight frames per sender and 96 frames in total. Drop frames
+  older than 25 ms. Drop queued frames when the host detects congestion on
+  its own traffic. End-to-end QUIC handles the loss.
 
 ### 9.2 Visibility in `latchet status` and `latchet peers`
 
@@ -1036,8 +1031,7 @@ Host self-protection rules:
   "forwarded_bytes_out": 10485760,
   "forwarded_packets": 18240,
   "rate_bps": 412800,
-  "cap_bps": 10485760,
-  "dropped_rate_limit": 0
+  "dropped_congestion": 0
 }
 ~~~
 
@@ -1054,8 +1048,8 @@ MUST NOT list relayed client `NodeId`s, IP addresses, or tickets.
 
 Human-readable `latchet status` shows a single summary line, for example:
 
-* `Peer relay: forwarding (3/64 sessions, 403 KiB/s of 10 MiB/s cap, 20.0 MiB relayed)`
-* `Peer relay: standby (on, 0/64 sessions, 10 MiB/s cap)`
+* `Peer relay: forwarding (3/64 sessions, 403 KiB/s, 20.0 MiB relayed)`
+* `Peer relay: standby (on, 0/64 sessions)`
 * `Peer relay: off (disabled locally; run latchet set relay on to enable)`
 * `Peer relay: off (excluded by administrator)`
 
@@ -1089,8 +1083,8 @@ only and MUST NOT appear in control-plane `netmap` wire payloads.
 | `KEEPALIVE` (`0x29`) | 36 | `KEEPALIVE_ACK` (`0x2A`) | 24 or 36 |
 | `SEND` (`0x26`) | `50..1329` | `PEER_GONE` (`0x28`) | 49 |
 
-4. **Strict per-relay caps.** Bounded sessions (`64`), per-session and total
-   bandwidth (`5 MiB/s` / `10 MiB/s`), packet rate (`5,000 pkt/s`), and fixed
+4. **Strict per-relay caps.** Bounded sessions (`64`), bounded fair queues,
+   per-session CPU protection, and fixed
    table memory (`< 256 KiB`) prevent resource exhaustion on the host daemon.
 5. **No reflexive address poisoning.** Clients NEVER publish a peer relay's
    `observed_addr` into `set_endpoints`.
@@ -1228,7 +1222,7 @@ Tailscale's operational constraints:
 | **Platform relay / multi-hop chaining** | Single-hop UDP peer relay only; independent fallback to TCP DERP | Chains with platform relays and `0x2B`/`0x2C` multi-hop (`A --UDP--> R --Platform--> B`), capped at 1 peer relay + 1 platform path | End-to-end QUIC/TLS 1.3 ciphertext stays pinned to peer keys; peer relay never joins the trusted inter-relay `0x2C` backbone; unmodified 0.2.x platform relays enforce network isolation |
 | **Ticket & auth scoping** | ACL capability grants + VNI allocation | Control-signed domain-separated `peer-relay-ticket/1` bound to `(node, net, relay, exp)`, 30 min default lifetime, stateless HMAC-SHA256 cookie, `node_sig` bound to `relay_key` | Prevents cross-network, cross-relay, and platform-vs-peer ticket confusion; zero state before `AUTH`; anti-amplification on every reply |
 | **SDK / mobile footprint** | Shared client architecture; operators must avoid enabling on constrained devices | Structurally daemon-only; SDKs and mobile builds never link `latchet-relay-core` | Zero SDK binary growth and zero mobile battery impact by construction |
-| **Host resource caps & failover** | Relies mainly on ACL scoping for access control | Built-in tight host caps (`64` sessions, `10 MiB/s` total, `5 MiB/s` per session, `< 256 KiB` tables, non-blocking drop) + 2–5 s QUIC stall failover + `30 s..600 s` cooldown | Bounds host CPU/RAM/uplink impact and recovers quickly from overloaded or malicious peer relays without trusting peer-relay `observed_addr` |
+| **Host resource caps & failover** | Relies mainly on ACL scoping for access control | Built-in tight host caps (`64` sessions, fair scheduling, host priority, `< 256 KiB` tables, non-blocking drop) + 2–5 s QUIC stall failover + `30 s..600 s` cooldown | Bounds host CPU/RAM/uplink impact and recovers quickly from overloaded or malicious peer relays without trusting peer-relay `observed_addr` |
 
 
 <!-- source: https://docs.latchet.dev/spec/compat.md -->
