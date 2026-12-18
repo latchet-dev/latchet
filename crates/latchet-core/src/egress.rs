@@ -12,6 +12,7 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 #[cfg(feature = "daemon")]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -123,17 +124,16 @@ where
     connect_tcp_addrs_vec(addresses.into_iter().collect()).await
 }
 
-/// Single non-generic entry point so every call site shares one Happy Eyeballs
-/// state machine in the binary.
-#[inline(never)]
-async fn connect_tcp_addrs_vec(addresses: Vec<SocketAddr>) -> io::Result<(TcpStream, SocketAddr)> {
-    connect_addrs_with(
+type TcpRace = Pin<Box<dyn Future<Output = io::Result<(TcpStream, SocketAddr)>> + Send + Sync>>;
+
+// Share both polling and cancellation code across callers, including timeouts.
+fn connect_tcp_addrs_vec(addresses: Vec<SocketAddr>) -> TcpRace {
+    Box::pin(connect_addrs_with(
         addresses,
         &PREFERRED_FAMILY,
         CONNECTION_ATTEMPT_DELAY,
         connect_one,
-    )
-    .await
+    ))
 }
 
 /// Opens a TCP connection to one of the already resolved addresses using

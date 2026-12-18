@@ -332,7 +332,6 @@ struct StagedPrimary {
     previous: ControlEndpoint,
 }
 
-#[derive(Clone)]
 struct TransportParams {
     server_keys: Arc<ServerKeyTrust>,
     identity: Arc<Identity>,
@@ -1296,19 +1295,6 @@ impl ControlClient {
         wait_backoff(delay, outbox, events, commands, paused).await
     }
 
-    /// Dials one endpoint and authenticates the server on it.
-    ///
-    /// The TCP connection and the TLS handshake are separate deadlines: a name
-    /// that resolves but does not answer must not hold the attempt longer than
-    /// one connect timeout, and the handshake deadline covers a peer that
-    /// completes the TCP connection but never speaks.
-    async fn connect_transport(
-        &self,
-        endpoint: &ControlEndpoint,
-    ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NodeId>), ConnectionError> {
-        connect_transport_with(self.transport_params(), endpoint.clone()).await
-    }
-
     async fn connect_and_serve(
         &mut self,
         events: &mpsc::Sender<ControlEvent>,
@@ -1346,7 +1332,7 @@ impl ControlClient {
                     let dialed = tokio::select! {
                         biased;
                         _ = wait_until_paused(paused) => return Ok(Attempt::Paused),
-                        result = self.connect_transport(&endpoints[index]) => result,
+                        result = connect_transport(self.transport_params(), endpoints[index].clone()) => result,
                     };
                     match dialed {
                         Ok((tls, matched)) => {
@@ -1549,18 +1535,7 @@ impl ControlClient {
         let mut primary_probe = tokio::time::interval(probe_period);
         primary_probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         primary_probe.tick().await;
-        let probe_params = self.transport_params();
-        type ProbeFuture = Pin<
-            Box<
-                dyn Future<
-                        Output = Result<
-                            (tokio_rustls::client::TlsStream<TcpStream>, Option<NodeId>),
-                            ConnectionError,
-                        >,
-                    > + Send,
-            >,
-        >;
-        let mut probe_in_flight: Option<ProbeFuture> = None;
+        let mut probe_in_flight: Option<TransportFuture> = None;
         let mut logging_out = false;
         let mut last_frame = Instant::now();
         let mut stop = false;
@@ -1808,10 +1783,7 @@ impl ControlClient {
                     }
                 }
                 _ = primary_probe.tick(), if need_primary_probe && !logging_out && probe_in_flight.is_none() => {
-                    probe_in_flight = Some(Box::pin(connect_transport_with(
-                        probe_params.clone(),
-                        primary.clone(),
-                    )));
+                    probe_in_flight = Some(connect_transport(self.transport_params(), primary.clone()));
                 }
                 probed = async {
                     probe_in_flight
@@ -2290,6 +2262,15 @@ fn removed_on_server(code: ErrorCode) -> bool {
     matches!(code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
 }
 
+type TransportResult =
+    Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NodeId>), ConnectionError>;
+type TransportFuture = Pin<Box<dyn Future<Output = TransportResult> + Send>>;
+
+// Keep the TCP and TLS state machines out of both select loops.
+fn connect_transport(params: TransportParams, endpoint: ControlEndpoint) -> TransportFuture {
+    Box::pin(connect_transport_with(params, endpoint))
+}
+
 /// Dials one control endpoint and authenticates the server on it.
 ///
 /// The TCP connection and the TLS handshake are separate deadlines: a name that
@@ -2299,7 +2280,7 @@ fn removed_on_server(code: ErrorCode) -> bool {
 async fn connect_transport_with(
     params: TransportParams,
     endpoint: ControlEndpoint,
-) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<NodeId>), ConnectionError> {
+) -> TransportResult {
     // An IPv6 control endpoint is an address literal, which a socket address
     // string has to write in brackets.
     let host = endpoint.host();
