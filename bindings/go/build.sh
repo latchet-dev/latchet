@@ -173,8 +173,9 @@ for platform in "${PLATFORMS[@]}"; do
         riscv64gc-*) prefix="riscv64-linux-gnu-" ;;
         *) prefix="" ;;
     esac
+    # Compiler version strings repeat in each object and are unused by the linker.
     if command -v "${prefix}objcopy" >/dev/null 2>&1; then
-        "${prefix}objcopy" --remove-section=.llvmbc --remove-section=.llvmcmd \
+        "${prefix}objcopy" --remove-section=.comment --remove-section=.llvmbc --remove-section=.llvmcmd \
             "$destination/$ARCHIVE_NAME" 2>/dev/null || true
     fi
     if command -v "${prefix}strip" >/dev/null 2>&1; then

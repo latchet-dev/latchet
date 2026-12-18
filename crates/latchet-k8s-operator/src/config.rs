@@ -156,6 +156,10 @@ pub struct ServicePortPlan {
 /// Fully validated reconciliation plan for one managed Kubernetes Service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServicePlan {
+    /// Number of independent proxy identities.
+    pub replicas: u8,
+    /// Shared DNS label when running more than one proxy.
+    pub service_group: Option<NodeName>,
     /// Service namespace.
     pub namespace: String,
     /// Service name.
@@ -446,28 +450,20 @@ impl K8sService {
             };
         }
 
-        // Reject multi-replica requests explicitly until the multi-replica spec is implemented.
-        if let Some(raw_replicas) = self.annotations.get(ANN_REPLICAS) {
-            match raw_replicas.trim().parse::<u32>() {
-                Ok(1) => {}
-                Ok(n) => {
-                    return ServiceDisposition::Invalid {
-                        reason: format!(
-                            "Service {}/{} sets `{ANN_REPLICAS}={n}`, but multi-replica proxies are not implemented yet (only 1 is supported).",
-                            self.namespace, self.name
-                        ),
-                    };
-                }
-                Err(_) => {
-                    return ServiceDisposition::Invalid {
-                        reason: format!(
-                            "Service {}/{} has invalid `{ANN_REPLICAS}` value `{raw_replicas}`.",
-                            self.namespace, self.name
-                        ),
-                    };
+        let replicas = match self
+            .annotations
+            .get(ANN_REPLICAS)
+            .map(String::as_str)
+            .unwrap_or("1")
+            .as_bytes()
+        {
+            [n @ b'1'..=b'8'] => n - b'0',
+            _ => {
+                return ServiceDisposition::Invalid {
+                    reason: format!("Set {ANN_REPLICAS} to a number from 1 to 8."),
                 }
             }
-        }
+        };
 
         let mode = if raw_target.is_some() {
             ProxyMode::Egress
@@ -492,6 +488,13 @@ impl K8sService {
             _ => default_node_name(&self.namespace, &self.name),
         };
 
+        if self.annotations.contains_key(ANN_REPLICAS) && node_name.as_str().len() > 61 {
+            return ServiceDisposition::Invalid {
+                reason:
+                    "Use a node name of at most 61 characters to leave room for the replica number."
+                        .into(),
+            };
+        }
         let proxy_protocol = self
             .annotations
             .get(ANN_PROXY_PROTOCOL)
@@ -557,6 +560,11 @@ impl K8sService {
                     });
                 }
                 ServiceDisposition::Manage(Box::new(ServicePlan {
+                    replicas,
+                    service_group: self
+                        .annotations
+                        .contains_key(ANN_REPLICAS)
+                        .then(|| node_name.clone()),
                     namespace: self.namespace.clone(),
                     name: self.name.clone(),
                     uid: self.uid.clone(),
@@ -654,6 +662,11 @@ impl K8sService {
                     });
                 }
                 ServiceDisposition::Manage(Box::new(ServicePlan {
+                    replicas,
+                    service_group: self
+                        .annotations
+                        .contains_key(ANN_REPLICAS)
+                        .then(|| node_name.clone()),
                     namespace: self.namespace.clone(),
                     name: self.name.clone(),
                     uid: self.uid.clone(),
@@ -925,6 +938,24 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn fuzz_replica_annotation() {
+        let mut svc=K8sService::from_json(&json!({"metadata":{"namespace":"default","name":"web","uid":"abc","annotations":{"latchet.dev/expose":"true"}},"spec":{"ports":[{"port":80}]}})).unwrap();
+        for byte in 0..=255u8 {
+            for len in [0, 1, 2, 64, 4096] {
+                let value = char::from(byte).to_string().repeat(len);
+                svc.annotations.insert(ANN_REPLICAS.into(), value.clone());
+                match svc.classify("test") {
+                    ServiceDisposition::Manage(p) => {
+                        assert!((1..=8).contains(&p.replicas));
+                        assert_eq!(p.replicas.to_string(), value);
+                    }
+                    _ => assert!(!(len == 1 && (b'1'..=b'8').contains(&byte))),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn classifies_expose_loadbalancer_and_egress_services() {
         let expose = K8sService::from_json(&json!({
             "metadata": {
@@ -1032,7 +1063,7 @@ mod tests {
             ServiceDisposition::Invalid { .. }
         ));
 
-        let multi_rep = K8sService::from_json(&json!({
+        let mut multi_rep = K8sService::from_json(&json!({
             "metadata": {
                 "namespace": "default",
                 "name": "web",
@@ -1047,9 +1078,24 @@ mod tests {
         .unwrap();
         assert!(matches!(
             multi_rep.classify("c"),
-            ServiceDisposition::Invalid { .. }
+            ServiceDisposition::Manage(plan) if plan.replicas==3
         ));
 
+        multi_rep
+            .annotations
+            .insert(ANN_REPLICAS.into(), "1".into());
+        assert!(
+            matches!(multi_rep.classify("c"),ServiceDisposition::Manage(plan) if plan.replicas==1 && plan.service_group.is_some())
+        );
+        for count in ["0", "9", "01", "-1", "99999999999999999999999999"] {
+            multi_rep
+                .annotations
+                .insert(ANN_REPLICAS.into(), count.into());
+            assert!(matches!(
+                multi_rep.classify("c"),
+                ServiceDisposition::Invalid { .. }
+            ));
+        }
         let egress_with_selector = K8sService::from_json(&json!({
             "metadata": {
                 "namespace": "default",

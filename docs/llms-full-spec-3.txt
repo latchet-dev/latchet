@@ -369,7 +369,7 @@ suffix; a connector exposes only exact authorized services.
 
 # Multi-replica services
 
-Status: **Specification (not yet implemented in protocol version 2).** This
+Status: **Implemented in protocol version 2.** This
 document defines how one service name maps to multiple independent nodes, how
 callers pick a healthy replica and fail over when one stops, and which trust
 and policy rules prevent a node from hijacking another service's name.
@@ -379,7 +379,7 @@ are to be interpreted as described in RFC 2119.
 
 ## 1. Motivation and scope
 
-Today a node name in a Latchet network identifies exactly one node. A custom
+A node name in a Latchet network identifies exactly one node. A custom
 entry in `names[]` ([Network map](spec/netmap.md) section 1.6) already carries up
 to eight `targets`, and a peer entry already carries `online`, `paused`, and
 per-port TCP `available`, yet four pieces are needed for multi-replica
@@ -581,12 +581,6 @@ policy language.
   when finer per-replica access control is required.
 
 ## 6. Kubernetes operator integration
-
-Until this specification is implemented, `latchet-k8s-operator` runs single
-replica proxies (`replicas: 1`) and rejects `latchet.dev/replicas` values
-greater than `1` with an explicit error event.
-
-When implemented:
 
 * The operator accepts `latchet.dev/replicas: "<N>"` for `N` in `1..=8`.
 * Each replica runs as an independent Pod with its own in-memory Ed25519

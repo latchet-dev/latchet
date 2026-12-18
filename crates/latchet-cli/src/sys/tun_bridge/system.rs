@@ -722,11 +722,8 @@ impl RewriteHost for NodeRewriteHost {
                     node.dial_tcp_via(router, &target, port).await
                 }
                 RewriteTarget::Name(name) => {
-                    let peer = node.resolve(&latchet_core::node::Target::Name(name));
-                    match peer {
-                        Ok(peer) => node.dial_tcp(peer, port).await,
-                        Err(error) => Err(error),
-                    }
+                    node.dial_tcp_target(&latchet_core::node::Target::Name(name), port)
+                        .await
                 }
             }
             .map_err(io_failure)?;
@@ -743,11 +740,8 @@ impl RewriteHost for NodeRewriteHost {
                     node.dial_udp_via(router, &target, port).await
                 }
                 RewriteTarget::Name(name) => {
-                    let peer = node.resolve(&latchet_core::node::Target::Name(name));
-                    match peer {
-                        Ok(peer) => node.dial_udp(peer, port).await,
-                        Err(error) => Err(error),
-                    }
+                    node.dial_udp_target(&latchet_core::node::Target::Name(name), port)
+                        .await
                 }
             }
             .map_err(io_failure)?;

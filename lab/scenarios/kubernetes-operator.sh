@@ -641,12 +641,43 @@ for _ in $(seq 1 25); do
 done
 [ -n "$body_after_kill" ]
 
+step='three-proxies'
+kc -n default annotate svc hello-web latchet.dev/node-name=web latchet.dev/replicas=3 >/dev/null
+for i in 0 1 2; do wait_for 120 "proxy $i" server_has_online_node "web-$i"; done
+wait_for 90 'single proxy retired' server_lacks_node hello-web-default
+lab_compose exec -T node_wan "$(lab_binary latchet-server)" --json --data "$LATCHET_LAB_DATA" admin name add web.latchet.internal --node web-0 --node web-1 --node web-2 >/dev/null
+apply_policy_file '{"rules":[{"src":["node:k8s-a"],"dst":["node:web-0","node:web-1","node:web-2"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}'
+for i in 0 1 2; do wait_for 60 "proxy port $i" peer_has_port "web-$i" tcp:80; done
+lab_compose exec -T node_a "$binary" forward add 18084 web:80 --state-dir /tmp/k8s-op-a >/dev/null
+probe_replica() { lab_compose exec -T node_a curl -fsS --max-time 5 http://127.0.0.1:18084/ | grep -q 'Welcome to nginx'; }
+selected_replica() {
+    lab_compose exec -T node_a "$binary" status --json --state-dir /tmp/k8s-op-a |
+        python3 -c 'import json,sys; print(dict(json.load(sys.stdin)["replicas"])["web:80"])'
+}
+before=()
+for _ in {1..3}; do probe_replica; before+=("$(selected_replica)"); done
+[[ $(printf '%s\n' "${before[@]}" | sort -u | wc -l) -eq 3 ]]
+victim=$(kc -n latchet-system get pod -l "$web_proxy_selector" -o jsonpath='{.items[0].metadata.name}')
+kc -n latchet-system delete pod "$victim" --wait=false >/dev/null
+kc -n latchet-system wait --for=delete "pod/$victim" --timeout=60s >/dev/null
+after=()
+for _ in {1..6}; do probe_replica; after+=("$(selected_replica)"); done
+[[ $(printf '%s\n' "${after[@]}" | sort -u | wc -l) -eq 2 ]]
+
 # Clean deletion: remove annotation from hello-web and delete hello-lb & private-db.
 step='clean-deletion'
 kc -n default annotate svc hello-web latchet.dev/expose- >/dev/null
 kc -n default delete svc hello-lb private-db --wait=true --timeout=120s >/dev/null
 
-wait_for 90 'hello-web-default removed from server' server_lacks_node hello-web-default
+for i in 0 1 2; do
+    wait_for 90 "proxy $i removed from server" server_lacks_node "web-$i"
+done
+web_finalized() {
+    local finalizers
+    finalizers=$(kc -n default get svc hello-web -o jsonpath='{.metadata.finalizers}') || return 1
+    [[ "$finalizers" != *latchet.dev/finalizer* ]]
+}
+wait_for 90 'all web proxies removed' web_finalized
 wait_for 90 'hello-lb removed from server' server_lacks_node hello-lb
 wait_for 90 'private-db-default removed from server' server_lacks_node private-db-default
 

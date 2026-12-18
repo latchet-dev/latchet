@@ -163,6 +163,9 @@ impl TunView {
 /// A snapshot of the running node.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StatusView {
+    /// Most recently accepted replica by destination.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replicas: Vec<(String, String)>,
     /// Version of the binary.
     pub version: String,
     /// Short git commit identifier of this build, when present.
@@ -797,6 +800,7 @@ pub fn status_view(
 ) -> StatusView {
     let status = node.status();
     StatusView {
+        replicas: Default::default(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         commit: Some(latchet_proto::naming::BUILD_COMMIT.to_owned()),
         node: node.node_id().to_hex(),

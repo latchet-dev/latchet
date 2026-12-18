@@ -701,7 +701,7 @@ impl Responder {
             // other servers must be free to find a real `wpad` of the company
             // network elsewhere.
             let owned = self.under_suffix(&query.name)
-                || lookup_name(&self.records.custom, &query.name).is_some()
+                || self.custom_name(&query.name).is_some()
                 || self.covers_host(&query.name);
             let code = if owned { RCODE_NXDOMAIN } else { RCODE_REFUSED };
             return encode(&query, code, Answer::None);
@@ -732,10 +732,11 @@ impl Responder {
         // A custom name, or a name a route covers, gets a mapped address; the
         // connection to it decides the target. A custom name wins over a route
         // pattern because the administrator wrote it for exactly this name.
-        if lookup_name(&self.records.custom, &query.name).is_some() || self.covers_host(&query.name)
-        {
+        let service = self.custom_name(&query.name);
+        if service.is_some() || self.covers_host(&query.name) {
+            let host = service.unwrap_or(&query.name);
             if query.qtype == TYPE_A {
-                return match self.mapping.bind(&query.name, now_ms) {
+                return match self.mapping.bind(host, now_ms) {
                     Some(address) => encode(&query, RCODE_NOERROR, Answer::A(address, TTL_SECS)),
                     // Every address of the mapping range is in use. The name is
                     // known to be routable, so a server failure is the honest
@@ -744,7 +745,7 @@ impl Responder {
                 };
             }
             if query.qtype == TYPE_AAAA && self.records.overlay_v6.is_some() {
-                return match self.mapping.bind_v6(&query.name, now_ms) {
+                return match self.mapping.bind_v6(host, now_ms) {
                     Some(address) => encode(&query, RCODE_NOERROR, Answer::Aaaa(address, TTL_SECS)),
                     None => encode(&query, RCODE_SERVFAIL, Answer::None),
                 };
@@ -766,7 +767,7 @@ impl Responder {
     /// Answers without a TUN device: one fixed address for every private name.
     fn answer_placeholder(&self, query: &Query, address: Ipv4Addr) -> Option<Vec<u8>> {
         let known = self.records.names.contains_key(&query.name)
-            || lookup_name(&self.records.custom, &query.name).is_some()
+            || self.custom_name(&query.name).is_some()
             || self.covers_host(&query.name);
         if known {
             if query.qtype == TYPE_A {
@@ -856,7 +857,7 @@ impl Responder {
     pub fn owns(&self, name: &str) -> bool {
         if self.under_suffix(name)
             || self.records.names.contains_key(name)
-            || lookup_name(&self.records.custom, name).is_some()
+            || self.custom_name(name).is_some()
             || self.covers_host(name)
         {
             return true;
@@ -892,6 +893,18 @@ impl Responder {
                     .strip_suffix(name)
                     .is_some_and(|rest| rest.ends_with('.'))
         })
+    }
+
+    // Both forms of a service name must share one mapped address.
+    fn custom_name<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if name.contains('.') {
+            return lookup_name(&self.records.custom, name).map(|_| name);
+        }
+        self.records
+            .custom
+            .iter()
+            .find(|entry| entry.name.split_once('.') == Some((name, self.records.suffix.as_str())))
+            .map(|entry| entry.name.as_str())
     }
 
     /// True when the name is the network suffix or lies below it.
@@ -1619,6 +1632,8 @@ mod tests {
             .answer(&query(3, "postgres.latchet.internal", TYPE_A), 0)
             .expect("an answer");
         assert!(answer_address(&service).is_some());
+        let short = responder.answer(&query(7, "postgres", TYPE_A), 0).unwrap();
+        assert_eq!(answer_address(&short), answer_address(&service));
         // A name the wildcard does not cover is not ours.
         let other = responder
             .answer(&query(4, "www.example.com", TYPE_A), 0)

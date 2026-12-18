@@ -2733,6 +2733,7 @@ fn split_endpoint(endpoint: &str) -> Option<(String, u16)> {
 fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
     DoctorSnapshot {
         status: StatusView {
+            replicas: Default::default(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             commit: Some(naming::BUILD_COMMIT.to_owned()),
             node: String::new(),

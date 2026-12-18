@@ -1224,6 +1224,7 @@ impl WaitingStatus {
         let last_error = self.last_error.lock().ok().and_then(|guard| guard.clone());
         let code = last_error.as_ref().map(|e| e.code.as_str().to_owned());
         StatusView {
+            replicas: Default::default(),
             version: naming::PRODUCT_VERSION.to_owned(),
             commit: (!naming::BUILD_COMMIT.is_empty()).then(|| naming::BUILD_COMMIT.to_owned()),
             node: String::new(),
@@ -1743,6 +1744,7 @@ impl DaemonState {
                 self.inner.started_unix,
             )
         };
+        view.replicas = self.inner.node.chosen_replicas();
         view.access = self.inner.access.view();
         view.settings = self.settings_view().ok();
         view.peer_relay =
@@ -3013,17 +3015,25 @@ impl DaemonState {
 
     async fn dial_check(&self, params: DialCheckParams) -> Result<Value, ErrorObject> {
         let target = Target::from(params.node.clone());
-        let peer = self.inner.node.resolve(&target)?;
+
         let started = Instant::now();
         let dial = async {
             match params.proto.as_str() {
                 "udp" => {
-                    let socket = self.inner.node.dial_udp(peer, params.port).await?;
+                    let socket = self
+                        .inner
+                        .node
+                        .dial_udp_target(&target, params.port)
+                        .await?;
                     socket.close();
                     Ok::<(), ErrorObject>(())
                 }
                 _ => {
-                    let stream = self.inner.node.dial_tcp(peer, params.port).await?;
+                    let stream = self
+                        .inner
+                        .node
+                        .dial_tcp_target(&target, params.port)
+                        .await?;
                     drop(stream);
                     Ok(())
                 }
@@ -3031,6 +3041,11 @@ impl DaemonState {
         };
         let (result, code) = match tokio::time::timeout(Duration::from_secs(10), dial).await {
             Ok(Ok(())) => ("ok".to_owned(), None),
+            Ok(Err(error))
+                if matches!(error.code, ErrorCode::NotFound | ErrorCode::InvalidName) =>
+            {
+                return Err(error)
+            }
             Ok(Err(error)) => (
                 dial_result(error.code).to_owned(),
                 Some(error.code.as_str().to_owned()),
@@ -3569,6 +3584,7 @@ mod tests {
         use crate::daemon::view::{ControlView, NetworkView};
 
         let mut status = StatusView {
+            replicas: Default::default(),
             version: String::from("0.2.0"),
             commit: None,
             node: String::from("node1"),

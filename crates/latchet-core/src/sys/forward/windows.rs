@@ -8,12 +8,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::node::Target;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::NodeId;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::session::SessionLayer;
+use crate::services::ServiceHost;
 
 /// Reports that connecting to a Unix stream forward is not available here.
 pub async fn connect_local_forward(
@@ -24,9 +24,9 @@ pub async fn connect_local_forward(
 
 /// Reports that forwarding a local Unix stream socket is not available here.
 pub async fn forward_unix(
-    _session: Arc<SessionLayer>,
+    _session: Arc<dyn ServiceHost>,
     _path: PathBuf,
-    _peer: NodeId,
+    _peer: Target,
     _port: u16,
     _shutdown: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, ErrorObject> {

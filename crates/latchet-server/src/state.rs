@@ -2762,6 +2762,12 @@ impl Server {
                     .nodes
                     .iter()
                     .any(|node| node.id != node_id && node.name == verified.name)
+                    || latchet_proto::names::signed_services(
+                        &state.policy_document,
+                        &state.network.suffix,
+                    )
+                    .iter()
+                    .any(|s| s.name == verified.name.with_suffix(&state.network.suffix))
                 {
                     return Err(name_taken_locked());
                 }
@@ -3673,6 +3679,12 @@ impl Server {
         let mut warnings = Vec::new();
         self.update(true, true, |state| {
             let suffix = state.network.suffix.clone();
+            if state.lock.is_some() && !latchet_proto::names::outside_suffix(&name,&suffix) {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "Locked networks derive service names from signed destination tags.",
+                ).with_hint("Sign a policy with a tag:svc-<name> destination."));
+            }
             if name == suffix || name == format!("*.{suffix}") {
                 return Err(ErrorObject::new(
                     ErrorCode::InvalidArgument,
@@ -3687,7 +3699,9 @@ impl Server {
                 )
                 .with_hint("Remove it first to point it somewhere else."));
             }
-            if state.names.len() >= MAX_NAMES {
+            if state.names.len() >= MAX_NAMES || (state.lock.is_some() &&
+                state.names.iter().filter(|entry| latchet_proto::names::outside_suffix(&entry.name,&suffix)).count()
+                + latchet_proto::names::signed_service_tags(&state.policy_document,&suffix).len() >= MAX_NAMES) {
                 return Err(ErrorObject::new(
                     ErrorCode::ResourceLimit,
                     format!("A network has at most {MAX_NAMES} custom names."),
@@ -3803,6 +3817,44 @@ impl Server {
                 .with_hint("Use a name you control, for example int.example.com.")
         })?;
         self.update(true, true, |state| {
+            if state.names.iter().any(|entry| {
+                entry.name == suffix
+                    || entry.name == format!("*.{suffix}")
+                    || state
+                        .nodes
+                        .iter()
+                        .any(|n| n.name.with_suffix(&suffix) == entry.name)
+            }) {
+                return Err(ErrorObject::new(
+                    ErrorCode::NameTaken,
+                    "A custom name conflicts with the new suffix.",
+                )
+                .with_hint("Remove the conflicting name or choose a different suffix."));
+            }
+            if state.lock.is_some() {
+                let signed =
+                    latchet_proto::names::signed_service_tags(&state.policy_document, &suffix);
+                if signed.len()
+                    + state
+                        .names
+                        .iter()
+                        .filter(|n| latchet_proto::names::outside_suffix(&n.name, &suffix))
+                        .count()
+                    > MAX_NAMES
+                {
+                    return Err(ErrorObject::from_code(ErrorCode::ResourceLimit));
+                }
+                if signed
+                    .iter()
+                    .any(|(name, _)| latchet_proto::names::parse_name(name).is_err())
+                {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidName,
+                        "A service name would exceed the DNS length limit.",
+                    )
+                    .with_hint("Choose a shorter network suffix."));
+                }
+            }
             state.network.suffix = suffix.clone();
             Ok(())
         })
@@ -4364,6 +4416,39 @@ impl Server {
             } else if state.lock.is_some() {
                 return Err(locked_signed_required());
             }
+            if state.lock.is_some() {
+                let services = latchet_proto::names::signed_service_tags(
+                    &proposal.document,
+                    &state.network.suffix,
+                );
+                if services.len()
+                    + state
+                        .names
+                        .iter()
+                        .filter(|entry| {
+                            latchet_proto::names::outside_suffix(&entry.name, &state.network.suffix)
+                        })
+                        .count()
+                    > MAX_NAMES
+                    || services
+                        .iter()
+                        .any(|(name, _)| latchet_proto::names::parse_name(name).is_err())
+                {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidName,
+                        "The signed service names do not fit the network map.",
+                    )
+                    .with_hint("Use fewer service tags or a shorter suffix."));
+                }
+                if services.iter().any(|(name, _)| {
+                    state
+                        .nodes
+                        .iter()
+                        .any(|n| n.name.with_suffix(&state.network.suffix) == *name)
+                }) {
+                    return Err(name_taken_locked());
+                }
+            }
             let limits = policy_limits(&state.config)?;
             let nodes = node_infos(state);
             policy::validate_apply(&proposal.document, &nodes, &limits, now)
@@ -4375,7 +4460,14 @@ impl Server {
             // become effective.
             let compiled = policy::compile(&proposal.document, &nodes, now)
                 .map_err(|error| error.to_error_object())?;
-            check_map_sizes(state, &compiled, self.keys(), now)?;
+            check_map_sizes(
+                state,
+                &proposal.document,
+                signed.as_ref().map(|(encoded, _)| encoded.as_str()),
+                &compiled,
+                self.keys(),
+                now,
+            )?;
             state.policy_sha256 = proposal.policy_sha256.clone();
             state.policy_document = proposal.document.clone();
             // A replaced document is never served from the cache: the compile
@@ -4572,7 +4664,7 @@ impl Server {
         policy::run_tests(&document, &nodes).map_err(|error| error.to_error_object())?;
         let compiled =
             policy::compile(&document, &nodes, now).map_err(|error| error.to_error_object())?;
-        check_map_sizes(state, &compiled, self.keys(), now)?;
+        check_map_sizes(state, &document, None, &compiled, self.keys(), now)?;
         let diff = policy::diff(&state.policy_document, &document, &nodes, now)
             .map_err(|error| error.to_error_object())?;
         let policy_json = String::from_utf8(bytes.to_vec()).map_err(|_| {
@@ -4819,7 +4911,7 @@ impl Server {
                 guard.network.clone(),
                 guard.lock.clone(),
                 guard.config.ticket_lifetime_secs,
-                guard.names.clone(),
+                map_names(&guard, &guard.policy_document),
             )
         };
         let snapshot = Arc::new(NetmapSnapshot {
@@ -6613,12 +6705,42 @@ fn map_credentials(
     })
 }
 
+fn map_names(state: &ServerState, document: &PolicyDocument) -> Vec<NameDef> {
+    if state.lock.is_some() {
+        let mut names = latchet_proto::names::signed_services(document, &state.network.suffix);
+        names.extend(
+            state
+                .names
+                .iter()
+                .filter(|entry| {
+                    latchet_proto::names::outside_suffix(&entry.name, &state.network.suffix)
+                })
+                .cloned(),
+        );
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        names
+    } else {
+        state.names.clone()
+    }
+}
+
 fn check_map_sizes(
     state: &ServerState,
+    document: &PolicyDocument,
+    signed: Option<&str>,
     compiled: &CompiledPolicy,
     keys: &keys::ServerKeys,
     now: u64,
 ) -> Result<(), ErrorObject> {
+    let mut lock = state
+        .lock
+        .as_ref()
+        .map(crate::lock::LockState::netmap_material);
+    if let (Some(material), Some(encoded)) = (&mut lock, signed) {
+        material.signed_policy = encoded;
+        material.revoked_grants = &[];
+        material.revoked_nodes = &[];
+    }
     netmap::check_map_sizes(
         &state.nodes,
         MapInputs {
@@ -6627,11 +6749,8 @@ fn check_map_sizes(
             compiled,
             version: state.netmap_version,
             now,
-            lock: state
-                .lock
-                .as_ref()
-                .map(crate::lock::LockState::netmap_material),
-            names: &state.names,
+            lock,
+            names: &map_names(state, document),
         },
         |receiver| {
             map_credentials(
@@ -6882,6 +7001,34 @@ mod tests {
         assert!(!text.contains("overlay_cidr"), "{text}");
         assert!(!text.contains("\"ip\""), "{text}");
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_service_and_a_node_cannot_claim_each_others_names() {
+        let (directory, report) = initialized("service-admission");
+        let server = Server::open(&directory).unwrap();
+        let secret = secret_from_token(&report.token);
+        let first = register_node(&server, 3, "api-0", secret.as_str());
+        let suffix = server.snapshot().network.suffix.clone();
+        let members = std::slice::from_ref(&first.name);
+        assert_eq!(
+            server
+                .name_add(&format!("api-0.{suffix}"), members, &[])
+                .unwrap_err()
+                .code,
+            ErrorCode::NameTaken
+        );
+        server
+            .name_add(&format!("api.{suffix}"), members, &[])
+            .unwrap();
+        server.name_add("api-0.example.com", members, &[]).unwrap();
+        assert_eq!(
+            server.set_suffix("example.com").unwrap_err().code,
+            ErrorCode::NameTaken
+        );
+        let other = register_node(&server, 4, "api", secret.as_str());
+        assert_eq!(other.name.as_str(), "api-2");
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]

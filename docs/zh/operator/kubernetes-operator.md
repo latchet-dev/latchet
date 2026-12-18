@@ -1,7 +1,7 @@
-<!-- source-sha256: 7c2cee99caffbf8a029561bdfb3ddca7e8977705e808a936825eb3070df00cf0 -->
+<!-- source-sha256: 7ae9488685f8f026fb13df901c11455274d5095550475b679ee4b002a0db0409 -->
 # Kubernetes operator
 
-`latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个受管 `Service` 对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
+`latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
 
 访问规则仍然决定每条连接是否放行：operator 没有修改策略或批准访问的权限。在收紧过策略或初始无规则的网络里，管理员需要在控制面通过 `node:<名字>` 规则放行对应服务节点的流量。
 
@@ -15,7 +15,7 @@
 
   每个代理 Pod 以只读方式挂载这把 `Secret`，加入后得到该密钥固定的标签。策略里按 `node:<名字>` 区分不同服务。签发加入密钥的入口仍只留在服务端本机管理套接字上。
 
-* **托管云（范围受限的 operator 令牌）**：operator 定义了 `CredentialProvider` HTTP JSON 接口（`POST /v1/operator/join-keys` 与 `DELETE /v1/operator/join-keys/{key_id}`），对应一把限定在单个网络和允许标签集合内的 API 令牌，不具备策略修改权限。`Service` 可以通过 `latchet.dev/tags` 申请该范围内的标签子集。云端接口在托管服务侧单独实现。
+* **托管云**。把 API 地址设为 `https://<host>/api`。组织所有者为一个网络签发只有 `keys:create` 权限的令牌，设置 `key_ephemeral_only: true`。用 `operator_namespace` 指定 Service 所在的命名空间，用 `operator_services` 列出共享服务名。Service 可以通过 `latchet.dev/tags` 申请 `key_allowed_tags` 里的标签。每个副本单独领取加入密钥。
 
 ## 用 Helm 安装
 
@@ -132,10 +132,18 @@ spec:
 | `latchet.dev/proxy-protocol` | Expose、LoadBalancer | 设为 `"true"` 时给 TCP 目标流量加上 PROXY protocol v2 头 |
 | `latchet.dev/allow-from` | 出向（`target`） | 逗号分隔的 `key=value` Pod 标签，用于收窄出向 `NetworkPolicy` 来源 |
 | `latchet.dev/tags` | 托管云模式 | 在 operator 令牌允许范围内申请的标签，静态加入密钥模式下忽略 |
-| `latchet.dev/replicas` | 所有模式 | 目前必须为 `"1"`，大于 1 会被拒绝，待 [Multi-replica services](../spec/multi-replica-services.md) 实现后支持 |
+| `latchet.dev/replicas` | 所有模式 | 填 `"1"` 到 `"8"`。每个副本各用一把密钥。缩容时填 "1" 可保留共享服务名和 0 号副本。省略注解时使用独立节点。 |
 
 ## 安全边界
 
-* **按 Service 隔离**：每个 `Service` 独占代理 `Deployment`、内存 Ed25519 私钥（不落盘也不写进 `Secret`）、`ServiceAccount`，以及仅通过 `resourceNames` 限定到自身状态 `ConfigMap` 的 `Role`。
+* **副本隔离**。每个副本独占代理 `Deployment`、内存 Ed25519 私钥（不落盘也不写进 `Secret`）、`ServiceAccount`，以及仅通过 `resourceNames` 限定到自身状态 `ConfigMap` 的 `Role`。
 * **最小权限 RBAC**：自建模式下 operator 不需要任何 `Secret` 读写权限，也不持有 `pods/exec`。
 * **发布代理默认拒绝入站**：expose 与 LoadBalancer 代理只主动向外建连，均附带全拒绝入站 `NetworkPolicy`。
+
+## 发布 3 个副本
+
+如果独立节点已经占用 `web`，控制器会保留原代理。要沿用原名，先停止发布 Service，等旧节点退出。云端要先给 Operator 令牌授权 `web`，自托管可先用专属标签绑定，再发布多个副本。迁移期间服务会中断。要保持服务可用，可用另一个名称发布第二个 Service，等调用方验证连接成功后再停用原代理。
+
+设置 `latchet.dev/replicas: "3"` 和 `latchet.dev/node-name: "web"`。等 `web-0`、`web-1` 和 `web-2` 加入后，在自托管服务端运行 `latchet-server admin name add web.latchet.internal --node web-0 --node web-1 --node web-2`。把域名后缀换成你的网络后缀。Pod 换密钥后，管理员要更新绑定。
+
+要让新 Pod 自动加入服务，给这组代理单独签发带 `svc-web` 标签的加入密钥，用 `--tag svc-web` 绑定。其他服务不能共用这个标签。锁定网络从签名策略里的目标 `tag:svc-web` 和验证过的标签推导服务名 `web`。策略只给调用方放行服务端口。LoadBalancer 显示共享域名。调用方运行 `latchet status --json`，可在 `replicas` 里查看各目标最近选中的副本。

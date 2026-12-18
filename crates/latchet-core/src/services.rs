@@ -40,12 +40,9 @@ pub const PROXY_HEADER_LIMIT: usize = 8 * 1024;
 pub const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROXY_CLOSE_DRAIN_LIMIT: u64 = 64 * 1024;
 const PROXY_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long an exposed connection takes to reach the local service.
-const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Longest endpoint text accepted for a listen or local address.
 const MAX_ENDPOINT_TEXT: usize = 128;
-/// Most connections one expose listener forwards at the same time.
-const EXPOSE_CONNECTIONS: usize = 1024;
 /// Most connections one forward listener carries at the same time.
 pub(crate) const FORWARD_CONNECTIONS: usize = 256;
 /// Most tunnel connections one proxy carries at the same time.
@@ -93,6 +90,10 @@ const PROXY_TLV_VALUE_MAX: usize = 255;
 /// session layer pair, without a control plane, and keeps a node from being kept
 /// alive by a stray handle through a reference cycle.
 pub trait ServiceHost: fmt::Debug + Send + Sync {
+    /// Running node for symbolic forwarding.
+    fn node_handle(&self) -> Option<crate::node::Node> {
+        None
+    }
     /// The node's stream layer.
     fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject>;
     /// Resolves a dial target against the network map in force.
@@ -237,13 +238,13 @@ impl Services {
         options: ExposeOptions,
     ) -> ExposeHandle {
         let local = local.into();
+        listener.set_backend(local.clone());
         let (shutdown, shutdown_rx) = watch::channel(false);
         let services = self.clone();
         let task = tokio::spawn(expose_loop(
             services,
             listener,
             port,
-            local.clone(),
             options,
             shutdown_rx.clone(),
         ));
@@ -275,7 +276,7 @@ impl Services {
     pub async fn forward_tcp(
         self: &Arc<Self>,
         listen: SocketAddr,
-        peer: NodeId,
+        target: impl Into<Target>,
         port: u16,
     ) -> Result<ForwardHandle, ErrorObject> {
         if port == 0 {
@@ -286,9 +287,15 @@ impl Services {
         }
         let listener = bind_forward(listen).await?;
         let local = local_forward_addr(&listener)?;
-        let session = self.host.session()?;
+        self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let task = tokio::spawn(forward_loop(session, listener, peer, port, shutdown_rx));
+        let task = tokio::spawn(forward_loop(
+            self.host.clone(),
+            listener,
+            target.into(),
+            port,
+            shutdown_rx,
+        ));
         Ok(ForwardHandle {
             local,
             shutdown,
@@ -343,7 +350,7 @@ impl Services {
     pub async fn forward_unix(
         &self,
         path: PathBuf,
-        peer: NodeId,
+        peer: impl Into<Target>,
         port: u16,
     ) -> Result<UnixForwardHandle, ErrorObject> {
         if port == 0 {
@@ -352,11 +359,16 @@ impl Services {
                 "Port 0 is not a valid destination.",
             ));
         }
-        let session = self.host.session()?;
+        self.host.session()?;
         let (shutdown, shutdown_rx) = watch::channel(false);
-        let task =
-            crate::sys::forward::forward_unix(session, path.clone(), peer, port, shutdown_rx)
-                .await?;
+        let task = crate::sys::forward::forward_unix(
+            self.host.clone(),
+            path.clone(),
+            peer.into(),
+            port,
+            shutdown_rx,
+        )
+        .await?;
         Ok(UnixForwardHandle {
             path,
             shutdown,
@@ -899,28 +911,23 @@ async fn expose_loop(
     services: Arc<Services>,
     mut listener: session::TcpListener,
     port: u16,
-    local: LocalTarget,
+
     options: ExposeOptions,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let permits = Arc::new(Semaphore::new(EXPOSE_CONNECTIONS));
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
-            accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
+            accepted = listener.accept_backend() => {
+                let (stream, peer, (backend, permit)) = match accepted {
                     Ok(accepted) => accepted,
                     Err(_) => return,
                 };
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(peer = %peer.key.short(), "expose connection limit reached");
-                    continue;
-                };
                 let services = services.clone();
-                let local = local.clone();
+
                 tokio::spawn(async move {
                     let _permit = permit;
-                    forward_to_local(services, stream, peer, port, &local, options).await;
+                    forward_to_local(services, stream, peer, port, backend, options).await;
                 });
             }
         }
@@ -932,25 +939,9 @@ async fn forward_to_local(
     mut stream: session::TcpStream,
     peer: PeerInfo,
     port: u16,
-    local: &LocalTarget,
+    mut local_stream: tokio::net::TcpStream,
     options: ExposeOptions,
 ) {
-    let connected = tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, local.connect()).await;
-    let mut local_stream = match connected {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(error)) => {
-            // The published port stays published while the local service is
-            // down: a peer that dials it gets the session's not-published or
-            // unreachable answer, not a stale "up" in the network map. A health
-            // state for published services is raised from this branch.
-            debug!(%error, %local, "expose: the local service is unreachable");
-            return;
-        }
-        Err(_) => {
-            debug!(%local, "expose: connecting to the local service timed out");
-            return;
-        }
-    };
     // The local service sees this address as its peer; it is the key whois uses.
     let source = match local_stream.local_addr() {
         Ok(address) => address,
@@ -974,7 +965,7 @@ async fn forward_to_local(
     #[cfg(feature = "daemon")]
     if let Some(header) = header {
         if let Err(error) = local_stream.write_all(&header).await {
-            debug!(%error, %local, "expose: the proxy header could not be delivered");
+            debug!(%error, "expose: the proxy header could not be delivered");
             services.forget(source);
             return;
         }
@@ -985,10 +976,28 @@ async fn forward_to_local(
 
 // --------------------------------------------------------------- forward
 
+pub(crate) async fn open_target(
+    host: &dyn ServiceHost,
+    target: &Target,
+    port: u16,
+) -> Result<session::TcpStream, ErrorObject> {
+    if let Some(node) = host.node_handle() {
+        return node.dial_tcp_target(target, port).await;
+    }
+    let peer = match target {
+        Target::Key(key) => *key,
+        _ => host.resolve(target)?,
+    };
+    host.session()?
+        .dial_tcp(peer, port)
+        .await
+        .map_err(ErrorObject::from)
+}
+
 async fn forward_loop(
-    session: Arc<SessionLayer>,
+    host: Arc<dyn ServiceHost>,
     listener: tokio::net::TcpListener,
-    peer: NodeId,
+    target: Target,
     port: u16,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -999,19 +1008,19 @@ async fn forward_loop(
             accepted = listener.accept() => {
                 let Ok((local, _addr)) = accepted else { return };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(peer = %peer.short(), "forward connection limit reached");
+                    debug!(%target, "forward connection limit reached");
                     continue;
                 };
-                let session = session.clone();
+                let host=host.clone(); let target=target.clone();
                 // The connection is not owned by the listener handle: dropping
                 // the handle only stops new ones.
                 tokio::spawn(async move {
                     let _permit = permit;
                     let mut local = local;
-                    let mut remote = match session.dial_tcp(peer, port).await {
+                    let mut remote = match open_target(host.as_ref(),&target,port).await {
                         Ok(stream) => stream,
                         Err(error) => {
-                            debug!(%error, peer = %peer.short(), "forward: the dial failed");
+                            debug!(%error, %target, "forward: the dial failed");
                             return;
                         }
                     };
@@ -1641,11 +1650,8 @@ async fn connect_target(
             .map_err(ErrorObject::from);
     }
     let target = Target::from(host.to_owned());
-    if let Ok(peer) = services.host.resolve(&target) {
-        return session
-            .dial_tcp(peer, port)
-            .await
-            .map_err(ErrorObject::from);
+    if services.host.resolve(&target).is_ok() {
+        return open_target(services.host.as_ref(), &target, port).await;
     }
     let via_target = ViaTarget::parse_text(host).map_err(|_| {
         ErrorObject::new(

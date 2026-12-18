@@ -115,7 +115,18 @@ fn an_exact_name_beats_a_wildcard_and_a_wildcard_covers_what_is_below() {
 
 #[test]
 fn a_node_name_wins_over_a_custom_name() {
-    let map = map();
+    let mut map = map();
+    map.names.as_mut().unwrap().push(entry("*.internal", &[3]));
+    assert_eq!(
+        Target::from("WEB1.Latchet.internal.")
+            .resolve(&map)
+            .unwrap(),
+        key(2)
+    );
+    assert_eq!(
+        Target::from("ME.LATCHET.INTERNAL.").resolve(&map).unwrap(),
+        key(1)
+    );
     assert_eq!(
         Target::from("web1.latchet.internal")
             .candidates(&map)
@@ -172,4 +183,24 @@ fn a_delta_cannot_attach_an_ipv6_address_to_the_wrong_key() {
     // Another key's address is refused, so the control plane cannot lend one.
     let forged = merge_delta(&base, &delta(node_ip6(&network, &key(2))));
     assert_eq!(forged.unwrap_err(), NetmapError::Ip6);
+}
+
+#[test]
+fn short_services_require_exact_entries_and_never_shadow_nodes() {
+    let mut m = map();
+    m.names = Some(vec![
+        entry("*.latchet.internal", &[2]),
+        entry("db.latchet.internal", &[2, 3]),
+        entry("me.latchet.internal", &[3]),
+        entry("web1.latchet.internal", &[3]),
+    ]);
+    for name in ["db", "db.latchet.internal"] {
+        assert_eq!(
+            Target::from(name).candidates(&m).unwrap(),
+            vec![key(2), key(3)]
+        );
+    }
+    assert_eq!(Target::from("web1").resolve(&m).unwrap(), key(2));
+    assert_eq!(Target::from("me").resolve(&m).unwrap(), key(1));
+    assert!(Target::from("absent").resolve(&m).is_err());
 }

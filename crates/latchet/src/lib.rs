@@ -216,9 +216,8 @@ impl Node {
 
     #[inline(never)]
     async fn dial_target(&self, target: Target, port: u16) -> Result<TcpStream, Error> {
-        let peer = self.resolve_target(&target)?;
         self.inner
-            .dial_tcp(peer, port)
+            .dial_tcp_target(&target.0, port)
             .await
             .map(TcpStream::from_core)
             .map_err(Error::from_core)
@@ -414,9 +413,8 @@ impl Node {
 
     #[inline(never)]
     async fn dial_udp_target(&self, target: Target, port: u16) -> Result<UdpSocket, Error> {
-        let peer = self.resolve_target(&target)?;
         self.inner
-            .dial_udp(peer, port)
+            .dial_udp_target(&target.0, port)
             .await
             .map(UdpSocket::from_core)
             .map_err(Error::from_core)

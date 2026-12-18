@@ -12,14 +12,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::node::Target;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::NodeId;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+use crate::services::ServiceHost;
 use crate::services::FORWARD_CONNECTIONS;
-use crate::session::SessionLayer;
 
 /// Longest local socket path accepted before binding.
 ///
@@ -37,9 +37,9 @@ pub async fn connect_local_forward(
 
 /// Binds a Unix stream socket, makes it owner-only and forwards its connections.
 pub async fn forward_unix(
-    session: Arc<SessionLayer>,
+    session: Arc<dyn ServiceHost>,
     path: PathBuf,
-    peer: NodeId,
+    peer: Target,
     port: u16,
     shutdown: watch::Receiver<bool>,
 ) -> Result<JoinHandle<()>, ErrorObject> {
@@ -113,9 +113,9 @@ fn bind_error(path: &Path, error: &io::Error) -> ErrorObject {
 }
 
 async fn forward_loop(
-    session: Arc<SessionLayer>,
+    session: Arc<dyn ServiceHost>,
     listener: tokio::net::UnixListener,
-    peer: NodeId,
+    peer: Target,
     port: u16,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -129,10 +129,10 @@ async fn forward_loop(
                     debug!("unix forward connection limit reached");
                     continue;
                 };
-                let session = session.clone();
+                let session = session.clone();let peer=peer.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let mut remote = match session.dial_tcp(peer, port).await {
+                    let mut remote = match crate::services::open_target(session.as_ref(),&peer,port).await {
                         Ok(stream) => stream,
                         Err(error) => {
                             debug!(%error, "unix forward: the dial failed");

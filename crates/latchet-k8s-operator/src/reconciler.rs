@@ -30,6 +30,19 @@ pub struct ReconcileSummary {
     pub active_services: usize,
     /// True when at least one LoadBalancer, Egress, or teardown is waiting for pod convergence.
     pub needs_fast_requeue: bool,
+    /// Earliest renewal deadline across all issued credentials.
+    pub renew_at: Option<std::time::SystemTime>,
+}
+
+impl ReconcileSummary {
+    fn schedule_renewal(&mut self, expiry: u64) {
+        use std::time::{Duration, UNIX_EPOCH};
+        if let Some(deadline) =
+            UNIX_EPOCH.checked_add(Duration::from_secs(expiry.saturating_sub(30)))
+        {
+            self.renew_at = Some(self.renew_at.map_or(deadline, |old| old.min(deadline)));
+        }
+    }
 }
 
 /// Reconciles Kubernetes Services to isolated per-Service Latchet proxy Deployments.
@@ -66,8 +79,8 @@ impl<A: K8sApi> Reconciler<A> {
             .cloned()
             .unwrap_or_default();
 
-        let status_maps = self.list_status_config_maps().await?;
-        let proxy_pods = self.list_proxy_pods().await?;
+        let mut status_maps = self.list_status_config_maps().await?;
+        let mut proxy_pods = self.list_proxy_pods().await?;
         let existing_proxies = self.list_managed_proxy_names().await?;
 
         let mut active_proxies = BTreeSet::new();
@@ -76,6 +89,7 @@ impl<A: K8sApi> Reconciler<A> {
             resource_version,
             active_services: 0,
             needs_fast_requeue: false,
+            renew_at: None,
         };
 
         for raw in &raw_services {
@@ -89,6 +103,12 @@ impl<A: K8sApi> Reconciler<A> {
             match svc.classify(&self.cfg.cluster_name) {
                 ServiceDisposition::Ignored => {}
                 ServiceDisposition::Invalid { reason } => {
+                    // A bad edit is not a request to remove the last working proxies.
+                    active_proxies.insert(crate::config::proxy_resource_name(
+                        &svc.namespace,
+                        &svc.name,
+                    ));
+                    active_proxies.extend(numbered_proxies(&svc));
                     warn!(
                         namespace = %svc.namespace,
                         service = %svc.name,
@@ -101,6 +121,24 @@ impl<A: K8sApi> Reconciler<A> {
                     has_finalizer,
                     clear_lb_status,
                 } => {
+                    let mut waiting = false;
+                    for replica in numbered_proxies(&svc) {
+                        if existing_proxies.contains(&replica) || proxy_pods.contains_key(&replica)
+                        {
+                            cleaned_proxies.insert(replica.clone());
+                            match self.teardown_proxy(&replica, &proxy_pods, None).await {
+                                Ok(done) => waiting |= !done,
+                                Err(error) => {
+                                    warn!(proxy=%replica,%error,"failed cleaning up replica");
+                                    waiting = true;
+                                }
+                            }
+                        }
+                    }
+                    if waiting {
+                        summary.needs_fast_requeue = true;
+                        continue;
+                    }
                     cleaned_proxies.insert(proxy_name.clone());
                     match self
                         .teardown_proxy(&proxy_name, &proxy_pods, Some((&svc, clear_lb_status)))
@@ -137,30 +175,108 @@ impl<A: K8sApi> Reconciler<A> {
                 }
                 ServiceDisposition::Manage(plan) => {
                     summary.active_services += 1;
-                    active_proxies.insert(plan.proxy_name.clone());
+                    let mut plans = Vec::new();
+                    for i in 0..plan.replicas {
+                        let mut replica = (*plan).clone();
+                        if plan.service_group.is_some() {
+                            replica.proxy_name = crate::config::proxy_resource_name(
+                                &plan.namespace,
+                                &format!("{}#{i}", plan.name),
+                            );
+                            replica.node_name = latchet_proto::identity::NodeName::parse(&format!(
+                                "{}-{i}",
+                                plan.node_name.as_str()
+                            ))
+                            .map_err(|e| e.to_string())?;
+                        }
+                        plans.push(replica);
+                    }
+                    active_proxies.extend(plans.iter().map(|p| p.proxy_name.clone()));
+                    // Explicit replicas use numbered resources, including replicas=1.
+                    // Keep the other layout until the replacement can serve traffic.
+                    let previous: Vec<_> = if plan.service_group.is_some() {
+                        vec![plan.proxy_name.clone()]
+                    } else {
+                        numbered_proxies(&svc).collect()
+                    };
+                    let migrating = previous.iter().any(|name| existing_proxies.contains(name));
+                    // A node and a service cannot own the same DNS label.
+                    // Never retire the only owner to make a reservation succeed.
+                    if migrating
+                        && plan.service_group.is_some()
+                        && status_maps
+                            .get(&plan.proxy_name)
+                            .and_then(|s| s.fqdn.split_once('.'))
+                            .is_none_or(|(label, _)| label == plan.node_name.as_str())
+                    {
+                        active_proxies.extend(previous);
+                        warn!(service=%svc.name,namespace=%svc.namespace,
+                            "Keeping the standalone proxy. Choose a different service name or stop publishing, wait for the node name to be released, then reserve it and publish replicas.");
+                        continue;
+                    }
+                    if !svc.has_finalizer() {
+                        if let Err(error) = self.add_finalizer(&svc).await {
+                            active_proxies.extend(previous);
+                            warn!(service=%svc.name,%error,"failed adding Service finalizer");
+                            summary.needs_fast_requeue = true;
+                            continue;
+                        }
+                    }
+                    for replica in &plans {
+                        let result = self.reconcile_proxy(replica, &mut summary).await;
+                        if replica.mode == ProxyMode::Egress {
+                            if let Some(pods) = proxy_pods.get_mut(&replica.proxy_name) {
+                                for pod in pods {
+                                    pod.ready &= result.is_ok()
+                                        && pod.service_uid.as_deref() == Some(replica.uid.as_str())
+                                        && pod.group.as_deref()
+                                            == replica.service_group.as_ref().map(|g| g.as_str())
+                                        && pod.egress_revision.as_ref() == result.as_ref().ok();
+                                }
+                            }
+                        }
+                        if let Err(error) = result {
+                            status_maps.remove(&replica.proxy_name);
+                            warn!(service=%svc.name,proxy=%replica.proxy_name,%error,"failed reconciling proxy");
+                            summary.needs_fast_requeue = true;
+                        }
+                    }
+                    if migrating
+                        && !plans.iter().any(|p| {
+                            status_maps.get(&p.proxy_name).is_some_and(|s| s.online)
+                                && proxy_pods.get(&p.proxy_name).is_some_and(|pods| {
+                                    pods.iter().any(|pod| {
+                                        pod.ready
+                                            && !pod.deleting
+                                            && pod.service_uid.as_deref() == Some(p.uid.as_str())
+                                            && pod.group.as_deref()
+                                                == p.service_group.as_ref().map(|g| g.as_str())
+                                    })
+                                })
+                        })
+                    {
+                        active_proxies.extend(previous);
+                        summary.needs_fast_requeue = true;
+                        continue;
+                    }
                     match self
-                        .reconcile_service(&svc, &plan, &status_maps, &proxy_pods)
+                        .reconcile_status(&svc, &status_maps, &proxy_pods, &plans)
                         .await
                     {
                         Ok(true) => {}
                         Ok(false) => {
+                            active_proxies.extend(previous);
                             summary.needs_fast_requeue = true;
                         }
                         Err(error) => {
-                            warn!(
-                                namespace = %svc.namespace,
-                                service = %svc.name,
-                                proxy = %plan.proxy_name,
-                                %error,
-                                "failed reconciling Service; continuing with remaining Services"
-                            );
+                            active_proxies.extend(previous);
+                            warn!(service=%svc.name,%error,"failed updating Service status");
                             summary.needs_fast_requeue = true;
                         }
                     }
                 }
             }
         }
-
         // Garbage-collect any managed proxy resources whose owner Service vanished.
         for orphan in existing_proxies {
             if !active_proxies.contains(&orphan) && !cleaned_proxies.contains(&orphan) {
@@ -185,21 +301,16 @@ impl<A: K8sApi> Reconciler<A> {
         Ok(summary)
     }
 
-    async fn reconcile_service(
+    async fn reconcile_proxy(
         &self,
-        svc: &K8sService,
         plan: &ServicePlan,
-        status_maps: &BTreeMap<String, ProxyStatusData>,
-        proxy_pods: &BTreeMap<String, Vec<PodInfo>>,
-    ) -> Result<bool, String> {
-        if !svc.has_finalizer() {
-            self.add_finalizer(svc).await?;
-        }
-
+        summary: &mut ReconcileSummary,
+    ) -> Result<String, String> {
         let names = ProxyResourceNames::for_proxy(&plan.proxy_name);
         let ns = &self.cfg.proxy_namespace;
 
-        let (join_secret_name, join_secret_key) = self.ensure_join_secret(plan, &names).await?;
+        let (join_secret_name, join_secret_key, join_scope) =
+            self.ensure_join_secret(plan, &names, summary).await?;
 
         self.apply_object(
             &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
@@ -257,7 +368,25 @@ impl<A: K8sApi> Reconciler<A> {
             .await?;
         }
 
-        let dep = build_deployment(&self.cfg, plan, &join_secret_name, &join_secret_key);
+        let mut dep = build_deployment(&self.cfg, plan, &join_secret_name, &join_secret_key);
+        if let Some(group) = &plan.service_group {
+            dep["spec"]["template"]["metadata"]["labels"]["latchet.dev/service-group"] =
+                json!(group.as_str());
+        }
+        // Secret changes alone do not restart pods that joined with older grants.
+        if let Some(scope) = join_scope {
+            dep["spec"]["template"]["metadata"]["annotations"]["latchet.dev/join-scope"] =
+                json!(scope);
+        }
+        let mut revision = String::new();
+        if plan.mode == ProxyMode::Egress {
+            let template = &mut dep["spec"]["template"];
+            revision = hash_json(&json!([
+                template,
+                build_config_map(&self.cfg, plan)["data"]
+            ]));
+            template["metadata"]["annotations"]["latchet.dev/egress-revision"] = json!(revision);
+        }
         self.apply_object(
             &format!("/apis/apps/v1/namespaces/{ns}/deployments"),
             &format!(
@@ -268,16 +397,51 @@ impl<A: K8sApi> Reconciler<A> {
         )
         .await?;
 
+        Ok(revision)
+    }
+
+    async fn reconcile_status(
+        &self,
+        svc: &K8sService,
+        status_maps: &BTreeMap<String, ProxyStatusData>,
+        proxy_pods: &BTreeMap<String, Vec<PodInfo>>,
+        plans: &[ServicePlan],
+    ) -> Result<bool, String> {
+        let plan = &plans[0];
         let mut converged = true;
 
         if plan.mode == ProxyMode::LoadBalancer {
-            match status_maps.get(&plan.proxy_name) {
-                Some(status)
-                    if status.online && !status.fqdn.is_empty() && !status.ip6.is_empty() =>
-                {
-                    let desired = vec![(Some(status.fqdn.clone()), Some(status.ip6.clone()))];
+            match plans
+                .iter()
+                .filter(|p| {
+                    p.service_group.as_ref().is_none_or(|group| {
+                        proxy_pods.get(&p.proxy_name).is_some_and(|pods| {
+                            pods.iter().any(|pod| {
+                                pod.ready
+                                    && !pod.deleting
+                                    && pod.group.as_deref() == Some(group.as_str())
+                                    && pod.service_uid.as_deref() == Some(p.uid.as_str())
+                            })
+                        })
+                    })
+                })
+                .filter_map(|p| status_maps.get(&p.proxy_name))
+                .find(|s| s.online && !s.fqdn.is_empty() && !s.ip6.is_empty())
+            {
+                Some(status) => {
+                    let (fqdn, ip) = match &plan.service_group {
+                        Some(group) => {
+                            let (_, suffix) = status
+                                .fqdn
+                                .split_once('.')
+                                .ok_or("Missing network suffix")?;
+                            (group.with_suffix(suffix), None)
+                        }
+                        None => (status.fqdn.clone(), Some(status.ip6.clone())),
+                    };
+                    let desired = vec![(Some(fqdn.clone()), ip.clone())];
                     if svc.lb_ingress != desired {
-                        self.patch_lb_status(svc, Some((&status.fqdn, &status.ip6)))
+                        self.patch_lb_status(svc, Some((&fqdn, ip.as_deref().unwrap_or_default())))
                             .await?;
                         info!(
                             namespace = %svc.namespace,
@@ -295,11 +459,19 @@ impl<A: K8sApi> Reconciler<A> {
         }
 
         if plan.mode == ProxyMode::Egress {
-            let ready_ip = proxy_pods
-                .get(&plan.proxy_name)
-                .and_then(|pods| pods.iter().find(|p| p.ready && !p.deleting))
-                .and_then(|p| p.ip.as_deref());
-            let ep = build_egress_endpoints(plan, ready_ip);
+            let ips: Vec<_> = plans
+                .iter()
+                .filter_map(|p| proxy_pods.get(&p.proxy_name))
+                .flatten()
+                .filter(|p| p.ready && !p.deleting)
+                .filter_map(|p| p.ip.as_deref())
+                .collect();
+            let ready_ip = ips.first().copied();
+            let mut ep = build_egress_endpoints(plan, ready_ip);
+            if ready_ip.is_some() {
+                ep["subsets"][0]["addresses"] =
+                    json!(ips.iter().map(|ip| json!({"ip":ip})).collect::<Vec<_>>());
+            }
             self.apply_object(
                 &format!("/api/v1/namespaces/{}/endpoints", plan.namespace),
                 &format!(
@@ -338,34 +510,123 @@ impl<A: K8sApi> Reconciler<A> {
         &self,
         plan: &ServicePlan,
         names: &ProxyResourceNames,
-    ) -> Result<(String, String), String> {
-        // If a per-proxy minted Secret already exists, reuse it without re-minting.
+        summary: &mut ReconcileSummary,
+    ) -> Result<(String, String, Option<String>), String> {
+        let req = ProxyIdentityRequest::from_plan(&self.cfg.cluster_name, plan);
+        let issuer = self.creds.scope_id()?;
+        let scope = json!([
+            issuer,
+            req.cluster,
+            req.namespace,
+            req.service,
+            req.service_uid,
+            req.node_name,
+            req.service_group,
+            req.mode.as_str(),
+            req.requested_tags
+        ])
+        .to_string();
         let minted_path = format!(
             "/api/v1/namespaces/{}/secrets/{}",
             self.cfg.proxy_namespace, names.minted_join_secret
         );
+        let mut previous = None;
         if self.creds.kind() != "static-join-secret" {
             let existing = self.api.request("GET", &minted_path, None, None).await?;
             if existing.status == 200 {
-                return Ok((names.minted_join_secret.clone(), "LATCHET_JOIN".to_owned()));
+                let annotations = &existing.body["metadata"]["annotations"];
+                self.revoke_previous(&minted_path, annotations).await?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_secs();
+                if let Some(expiry) = annotations["latchet.dev/join-expiry"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&t| {
+                        t > now + 30
+                            && annotations["latchet.dev/join-scope"].as_str()
+                                == Some(scope.as_str())
+                    })
+                {
+                    summary.schedule_renewal(expiry);
+                    return Ok((
+                        names.minted_join_secret.clone(),
+                        "LATCHET_JOIN".to_owned(),
+                        Some(scope),
+                    ));
+                }
+                previous = annotations["latchet.dev/cloud-key-id"]
+                    .as_str()
+                    .map(|id| (id.to_owned(), annotations["latchet.dev/issuer"].clone()));
+            } else if existing.status != 404 {
+                expect_ok(&existing, "GET", &minted_path)?;
             }
         }
-
-        let req = ProxyIdentityRequest::from_plan(&self.cfg.cluster_name, plan);
         match self.creds.provision(&req).await? {
-            ProxyJoinSource::SharedSecret { secret_name, key } => Ok((secret_name, key)),
-            ProxyJoinSource::MintedKey { token, key_id, .. } => {
-                let secret =
+            ProxyJoinSource::SharedSecret { secret_name, key } => Ok((secret_name, key, None)),
+            ProxyJoinSource::MintedKey {
+                token,
+                key_id,
+                expires_at,
+                ..
+            } => {
+                if let Some(t) = expires_at {
+                    summary.schedule_renewal(t);
+                }
+                let mut secret =
                     build_minted_join_secret(&self.cfg, plan, token.as_str(), key_id.as_deref());
-                self.create_if_missing(
+                let annotations = &mut secret["metadata"]["annotations"];
+                annotations["latchet.dev/issuer"] = json!(issuer);
+                if let Some((old, old_issuer)) = previous {
+                    annotations["latchet.dev/previous-key-id"] = json!(old);
+                    annotations["latchet.dev/previous-issuer"] = old_issuer;
+                }
+                annotations["latchet.dev/join-scope"] = json!(scope);
+                annotations["latchet.dev/join-expiry"] =
+                    json!(expires_at.unwrap_or(u64::MAX).to_string());
+                self.apply_object(
                     &format!("/api/v1/namespaces/{}/secrets", self.cfg.proxy_namespace),
                     &minted_path,
                     &secret,
                 )
                 .await?;
-                Ok((names.minted_join_secret.clone(), "LATCHET_JOIN".to_owned()))
+                // A replacement token may own the old key. Mint first so the
+                // control plane can transfer the existing replica name.
+                self.revoke_previous(&minted_path, &secret["metadata"]["annotations"])
+                    .await?;
+                Ok((
+                    names.minted_join_secret.clone(),
+                    "LATCHET_JOIN".to_owned(),
+                    Some(scope),
+                ))
             }
         }
+    }
+
+    // Keep the old ID until revocation succeeds, including across restarts.
+    async fn revoke_previous(&self, path: &str, annotations: &Value) -> Result<(), String> {
+        let Some(id) = annotations["latchet.dev/previous-key-id"].as_str() else {
+            return Ok(());
+        };
+        let issuer = self.creds.scope_id()?;
+        self.creds
+            .revoke(
+                id,
+                annotations["latchet.dev/previous-issuer"].as_str() != Some(issuer.as_str()),
+            )
+            .await?;
+        let patch = json!({"metadata":{"annotations":{"latchet.dev/previous-key-id":null,"latchet.dev/previous-issuer":null}}});
+        let resp = self
+            .api
+            .request(
+                "PATCH",
+                path,
+                Some("application/merge-patch+json"),
+                Some(&patch),
+            )
+            .await?;
+        expect_ok(&resp, "PATCH", path)
     }
 
     /// Tears down one proxy Deployment and its child objects.
@@ -414,11 +675,17 @@ impl<A: K8sApi> Reconciler<A> {
                     .pointer("/metadata/annotations/latchet.dev~1cloud-key-id")
                     .and_then(Value::as_str)
                 {
-                    if let Err(error) = self.creds.revoke(key_id).await {
-                        warn!(proxy = %proxy_name, %error, "could not revoke minted cloud join key");
-                    }
+                    let issuer = self.creds.scope_id()?;
+                    let previous_account =
+                        resp.body["metadata"]["annotations"]["latchet.dev/issuer"].as_str()
+                            != Some(issuer.as_str());
+                    self.creds.revoke(key_id, previous_account).await?;
                 }
+                self.revoke_previous(&minted_path, &resp.body["metadata"]["annotations"])
+                    .await?;
                 self.delete_if_present(&minted_path).await?;
+            } else if resp.status != 404 {
+                expect_ok(&resp, "GET", &minted_path)?;
             }
         }
 
@@ -545,6 +812,7 @@ impl<A: K8sApi> Reconciler<A> {
             svc.namespace, svc.name
         );
         let lb = match ingress {
+            Some((fqdn, "")) => json!({"ingress":[{"hostname":fqdn}]}),
             Some((fqdn, ip6)) => json!({
                 "ingress": [{ "hostname": fqdn, "ip": ip6 }]
             }),
@@ -645,6 +913,18 @@ impl<A: K8sApi> Reconciler<A> {
                     })
                 });
             out.entry(proxy.to_owned()).or_default().push(PodInfo {
+                egress_revision: item
+                    .pointer("/metadata/annotations/latchet.dev~1egress-revision")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                group: item
+                    .pointer("/metadata/labels/latchet.dev~1service-group")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                service_uid: item
+                    .pointer("/metadata/labels/latchet.dev~1service-uid")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 ip,
                 ready,
                 deleting,
@@ -657,11 +937,17 @@ impl<A: K8sApi> Reconciler<A> {
         let selector = encode_query_value(&format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"));
         let ns = &self.cfg.proxy_namespace;
         let mut names = BTreeSet::new();
-        for path in [
+        let mut paths = vec![
             format!("/apis/apps/v1/namespaces/{ns}/deployments?labelSelector={selector}"),
             format!("/api/v1/namespaces/{ns}/configmaps?labelSelector={selector}"),
             format!("/api/v1/namespaces/{ns}/serviceaccounts?labelSelector={selector}"),
-        ] {
+        ];
+        if self.creds.kind() != "static-join-secret" {
+            paths.push(format!(
+                "/api/v1/namespaces/{ns}/secrets?labelSelector={selector}"
+            ));
+        }
+        for path in paths {
             let list = self.get_json(&path).await?;
             for item in list
                 .get("items")
@@ -802,6 +1088,10 @@ fn stamp_spec_hash(value: &mut Value, hash: &str) {
     }
 }
 
+fn numbered_proxies(svc: &K8sService) -> impl Iterator<Item = String> + '_ {
+    (0..8).map(|i| crate::config::proxy_resource_name(&svc.namespace, &format!("{}#{i}", svc.name)))
+}
+
 fn expect_ok(resp: &crate::k8s::ApiResponse, method: &str, path: &str) -> Result<(), String> {
     if (200..300).contains(&resp.status) {
         return Ok(());
@@ -826,6 +1116,9 @@ struct ProxyStatusData {
 
 #[derive(Debug, Clone)]
 struct PodInfo {
+    egress_revision: Option<String>,
+    group: Option<String>,
+    service_uid: Option<String>,
     ip: Option<String>,
     ready: bool,
     deleting: bool,
@@ -910,6 +1203,7 @@ mod tests {
                             "services"
                                 | "deployments"
                                 | "configmaps"
+                                | "secrets"
                                 | "pods"
                                 | "serviceaccounts"
                                 | "roles"
@@ -1031,6 +1325,124 @@ mod tests {
             resync_seconds: 30,
             manage_network_policies: true,
         }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_pod_gets_fresh_credentials_after_expiry_or_rename() {
+        struct Issuer(
+            std::sync::atomic::AtomicUsize,
+            Mutex<String>,
+            std::sync::atomic::AtomicBool,
+        );
+        impl CredentialProvider for Issuer {
+            fn scope_id(&self) -> Result<String, String> {
+                Ok(self.1.lock().unwrap().clone())
+            }
+            fn kind(&self) -> &'static str {
+                "hosted"
+            }
+            fn provision<'a>(
+                &'a self,
+                req: &'a ProxyIdentityRequest,
+            ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+                Box::pin(async move {
+                    let id = self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(ProxyJoinSource::MintedKey {
+                        key_id: Some(format!("{id}")),
+                        token: zeroize::Zeroizing::new(format!("key-{}-{id}", req.node_name)),
+                        granted_tags: vec![],
+                        expires_at: Some(if id == 0 { 1 } else { 4_000_000_000 }),
+                    })
+                })
+            }
+            fn revoke<'a>(&'a self, _: &'a str, _: bool) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async move {
+                    if self.2.load(std::sync::atomic::Ordering::Relaxed) {
+                        Err("offline".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+        let api = Arc::new(FakeK8s::default());
+        let issuer = Arc::new(Issuer(
+            Default::default(),
+            Mutex::new("first".to_owned()),
+            Default::default(),
+        ));
+        let rec = Reconciler::new(api.clone(), issuer.clone(), test_cfg());
+        let path = "/api/v1/namespaces/shop/services/web";
+        let mut svc = json!({
+            "metadata":{"namespace":"shop","name":"web","uid":"service-id",
+               "annotations":{"latchet.dev/expose":"true","latchet.dev/node-name":"store"}},
+            "spec":{"type":"ClusterIP","clusterIP":"10.43.0.22","ports":[{"port":80,"protocol":"TCP"}]}
+        });
+        api.insert(path, svc.clone());
+        rec.reconcile_all().await.unwrap();
+        let secret = format!(
+            "/api/v1/namespaces/latchet-system/secrets/{}-join",
+            proxy_resource_name("shop", "web")
+        );
+        let expired = api.get(&secret).unwrap();
+        let renewed = rec.reconcile_all().await.unwrap();
+        assert_eq!(
+            renewed.renew_at,
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(3_999_999_970))
+        );
+        assert_eq!(
+            rec.reconcile_all().await.unwrap().renew_at,
+            renewed.renew_at
+        );
+        let fresh = api.get(&secret).unwrap();
+        assert_ne!(
+            fresh["data"]["LATCHET_JOIN"],
+            expired["data"]["LATCHET_JOIN"]
+        );
+        let deployment = format!(
+            "/apis/apps/v1/namespaces/latchet-system/deployments/{}",
+            proxy_resource_name("shop", "web")
+        );
+        svc["metadata"]["annotations"]["latchet.dev/tags"] = json!("k8s-web");
+        api.insert(path, svc.clone());
+        rec.reconcile_all().await.unwrap();
+        let tagged = api.get(&deployment).unwrap();
+        svc["metadata"]["annotations"]
+            .as_object_mut()
+            .unwrap()
+            .remove("latchet.dev/tags");
+        api.insert(path, svc.clone());
+        rec.reconcile_all().await.unwrap();
+        assert_ne!(
+            tagged["spec"]["template"],
+            api.get(&deployment).unwrap()["spec"]["template"]
+        );
+        let fresh = api.get(&secret).unwrap();
+        svc["metadata"]["annotations"]["latchet.dev/node-name"] = json!("catalog");
+        api.insert(path, svc);
+        rec.reconcile_all().await.unwrap();
+        assert_ne!(
+            api.get(&secret).unwrap()["data"]["LATCHET_JOIN"],
+            fresh["data"]["LATCHET_JOIN"]
+        );
+        let previous = api.get(&deployment).unwrap();
+        *issuer.1.lock().unwrap() = "second".to_owned();
+        rec.reconcile_all().await.unwrap();
+        assert_ne!(
+            previous["spec"]["template"],
+            api.get(&deployment).unwrap()["spec"]["template"]
+        );
+        // A failed first reconcile can leave only the Secret behind.
+        api.objects
+            .lock()
+            .unwrap()
+            .retain(|name, _| name == &secret);
+        issuer.2.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(rec.reconcile_all().await.unwrap().needs_fast_requeue);
+        assert!(api.get(&secret).is_some());
+        issuer.2.store(false, std::sync::atomic::Ordering::Relaxed);
+        rec.reconcile_all().await.unwrap();
+        assert!(api.get(&secret).is_none());
     }
 
     #[tokio::test]
@@ -1230,20 +1642,19 @@ mod tests {
         );
 
         // Once proxy pod is Ready with podIP, Endpoints points to it.
+        let deployment = api
+            .get(&format!(
+                "/apis/apps/v1/namespaces/latchet-system/deployments/{}",
+                names.deployment
+            ))
+            .unwrap();
         api.insert(
             &format!(
                 "/api/v1/namespaces/latchet-system/pods/{}-pod-1",
                 names.deployment
             ),
             json!({
-                "metadata": {
-                    "name": format!("{}-pod-1", names.deployment),
-                    "namespace": "latchet-system",
-                    "labels": {
-                        LABEL_MANAGED_BY: MANAGED_BY_VALUE,
-                        LABEL_PROXY: proxy
-                    }
-                },
+                "metadata": deployment["spec"]["template"]["metadata"],
                 "status": {
                     "podIP": "10.42.0.77",
                     "conditions": [{"type": "Ready", "status": "True"}]
@@ -1266,6 +1677,17 @@ mod tests {
             api.writes.lock().unwrap().is_empty(),
             "unexpected writes: {:?}",
             api.writes.lock().unwrap()
+        );
+
+        let path = "/api/v1/namespaces/app/services/private-db";
+        let mut changed = api.get(path).unwrap();
+        changed["metadata"]["annotations"]["latchet.dev/target"] = json!("other:5432");
+        api.insert(path, changed);
+        assert!(rec.reconcile_all().await.unwrap().needs_fast_requeue);
+        assert_eq!(
+            api.get("/api/v1/namespaces/app/endpoints/private-db")
+                .unwrap()["subsets"],
+            json!([])
         );
 
         // Deleting the egress Service removes Deployment, waits for pod exit, then
@@ -1330,6 +1752,35 @@ mod tests {
                 names.deployment
             ))
             .is_some());
+
+        let mut upgrading = api.get(svc_path).unwrap();
+        upgrading["metadata"]["annotations"]["latchet.dev/replicas"] = json!("1");
+        let status_path = format!(
+            "/api/v1/namespaces/latchet-system/configmaps/{}",
+            names.status_map
+        );
+        let mut status = api.get(&status_path).unwrap();
+        status["data"] = json!({"online":"true","fqdn":"web-default.latchet.internal"});
+        api.insert(&status_path, status);
+        for name in ["x".repeat(62), "web-default".to_owned()] {
+            upgrading["metadata"]["annotations"]["latchet.dev/node-name"] = json!(name);
+            api.insert(svc_path, upgrading.clone());
+            rec.reconcile_all().await.unwrap();
+            assert!(api
+                .get(&format!(
+                    "/apis/apps/v1/namespaces/latchet-system/deployments/{}",
+                    names.deployment
+                ))
+                .is_some());
+        }
+
+        let numbered = proxy_resource_name("default", "web#0");
+        let deployment = format!("/apis/apps/v1/namespaces/latchet-system/deployments/{numbered}");
+        assert!(api.get(&deployment).is_none());
+        upgrading["metadata"]["annotations"]["latchet.dev/node-name"] = json!("store");
+        api.insert(svc_path, upgrading);
+        assert!(rec.reconcile_all().await.unwrap().needs_fast_requeue);
+        assert!(api.get(&deployment).is_some());
 
         // Remove latchet.dev/expose annotation from the live Service.
         let mut svc = api.get(svc_path).unwrap();

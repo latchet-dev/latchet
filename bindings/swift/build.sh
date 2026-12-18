@@ -53,6 +53,12 @@ flags=()
 # the objects were built for a newer system.
 export MACOSX_DEPLOYMENT_TARGET=12.0
 [ "$PROFILE" = release ] && flags+=(--release)
+# Keep the Linux host library compact without changing the transport profile.
+if [[ "$platform" == linux-* && "$PROFILE" == release ]]; then
+    for package in latchet-core latchet-proto latchet-ffi; do
+        flags+=(--config "profile.release.package.$package.opt-level=\"z\"")
+    done
+fi
 [ "$TRACK_ALLOC" = true ] && flags+=(--features track-alloc)
 upper_target="$(printf '%s' "$triple" | tr '[:lower:]-' '[:upper:]_')"
 var_name="CARGO_TARGET_${upper_target}_RUSTFLAGS"
@@ -66,7 +72,14 @@ archive="$TARGET_DIR/$triple/$PROFILE/liblatchet_ffi.a"
 [ -f "$archive" ] || { echo "build.sh: $archive is missing" >&2; exit 1; }
 
 mkdir -p "$SWIFT_DIR/lib/$platform"
-cp "$archive" "$SWIFT_DIR/lib/$platform/liblatchet_ffi.a"
+# Swift links native code. Drop the extra LLVM bitcode as in the Go archive.
+if [[ "$platform" == linux-* && "$PROFILE" == release ]]; then
+    objcopy --remove-section=.llvmbc --remove-section=.llvmcmd \
+        "$archive" "$SWIFT_DIR/lib/$platform/liblatchet_ffi.a" || exit 1
+else
+    cp "$archive" "$SWIFT_DIR/lib/$platform/liblatchet_ffi.a"
+fi
+archive="$SWIFT_DIR/lib/$platform/liblatchet_ffi.a"
 cp "$ROOT/crates/latchet-ffi/include/latchet.h" "$SWIFT_DIR/Sources/CLatchet/latchet.h"
 echo "built lib/$platform/liblatchet_ffi.a ($(wc -c < "$archive") bytes, as built)"
 

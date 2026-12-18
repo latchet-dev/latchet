@@ -469,6 +469,7 @@ fn visible_names(
     }
     let visible: HashMap<NodeId, &[Tag]> = peers
         .iter()
+        .filter(|p| !p.allow_out.is_empty())
         .map(|peer| (peer.key, peer.tags.as_slice()))
         .chain(std::iter::once((receiver, receiver_tags)))
         .collect();

@@ -205,7 +205,13 @@ impl Forwarded {
             declarative: None,
             _tcp: None,
             _unix: None,
-            udp: Some(tokio::spawn(run_udp_forward(socket, node, peer, view.port))),
+            udp: Some(tokio::spawn(run_udp_forward(
+                socket,
+                node,
+                peer,
+                view.port,
+                view.node.clone().into(),
+            ))),
         }
     }
 
@@ -742,7 +748,13 @@ fn proxy_view(proxy: &ProxyUrl) -> ProxyView {
 
 /// Each local source gets its own overlay association so replies have a socket
 /// address to return to, and dialing one association cannot block other sources.
-async fn run_udp_forward(socket: UdpSocket, node: Node, peer: NodeId, port: u16) {
+async fn run_udp_forward(
+    socket: UdpSocket,
+    node: Node,
+    peer: NodeId,
+    port: u16,
+    target: latchet_core::node::Target,
+) {
     use latchet_core::node::UdpDropReason;
 
     let socket = Arc::new(socket);
@@ -777,9 +789,10 @@ async fn run_udp_forward(socket: UdpSocket, node: Node, peer: NodeId, port: u16)
                     let (sender, receiver) = mpsc::channel(UDP_QUEUE);
                     let socket = socket.clone();
                     let node = node.clone();
+                    let target = target.clone();
                     tasks.spawn(async move {
                         if let Err(error) = run_udp_forward_association(
-                            socket, node, peer, port, source, receiver,
+                            socket, node, target, port, source, receiver,
                         ).await {
                             debug!(%error, "a UDP forward association closed");
                         }
@@ -798,12 +811,12 @@ async fn run_udp_forward(socket: UdpSocket, node: Node, peer: NodeId, port: u16)
 async fn run_udp_forward_association(
     socket: Arc<UdpSocket>,
     node: Node,
-    peer: NodeId,
+    target: latchet_core::node::Target,
     port: u16,
     source: SocketAddr,
     mut outgoing: mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), ErrorObject> {
-    let association = tokio::time::timeout(UDP_IDLE, node.dial_udp(peer, port))
+    let association = tokio::time::timeout(UDP_IDLE, node.dial_udp_target(&target, port))
         .await
         .map_err(|_| ErrorObject::from_code(ErrorCode::Timeout))??;
     loop {
@@ -815,7 +828,7 @@ async fn run_udp_forward_association(
             payload = association.recv() => match payload {
                 Some(payload) => {
                     if let Err(error) = socket.send_to(&payload, source).await {
-                        node.record_udp_drop(latchet_core::node::UdpDropReason::ReceiveDropped, Some(peer), Some(port));
+                        node.record_udp_drop(latchet_core::node::UdpDropReason::ReceiveDropped, Some(association.peer()), Some(port));
                         debug!(%error, "a UDP forward reply could not be sent");
                     }
                 }
