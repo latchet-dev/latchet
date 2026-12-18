@@ -28,7 +28,7 @@ use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NodeId, NodeName, Tag};
 use latchet_proto::netmap::Network;
-use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, Peer, RelayId, Service};
+use latchet_proto::netmap::{Endpoint, Netmap, Offers, PathInfo, PathKind, RelayId, Service};
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{RouteOut, ViaTarget};
 use serde::{Deserialize, Serialize};
@@ -304,7 +304,10 @@ pub enum Target {
 impl Target {
     /// Resolves the target against a network map.
     pub fn resolve(&self, netmap: &Netmap) -> Result<NodeId, ErrorObject> {
-        self.resolve_with_names(netmap, |peer| Some(&peer.name))
+        self.candidates(netmap)?
+            .first()
+            .copied()
+            .ok_or_else(|| not_visible(&self.as_text()))
     }
 
     /// Every node the target can mean, best guess first.
@@ -313,30 +316,19 @@ impl Target {
     /// visible nodes behind it, in the fixed order the map carries them; the
     /// caller picks one when it connects.
     pub fn candidates(&self, netmap: &Netmap) -> Result<Vec<NodeId>, ErrorObject> {
-        self.candidates_with_names(netmap, |peer| Some(&peer.name))
+        self.candidates_with_names(netmap, None)
+            .map(|(keys, _)| keys)
     }
 
-    fn resolve_with_names<'a>(
+    fn candidates_with_names(
         &self,
-        netmap: &'a Netmap,
-        name: impl Fn(&'a Peer) -> Option<&'a NodeName>,
-    ) -> Result<NodeId, ErrorObject> {
-        let candidates = self.candidates_with_names(netmap, name)?;
-        candidates
-            .first()
-            .copied()
-            .ok_or_else(|| not_visible(&self.as_text()))
-    }
-
-    fn candidates_with_names<'a>(
-        &self,
-        netmap: &'a Netmap,
-        name: impl Fn(&'a Peer) -> Option<&'a NodeName>,
-    ) -> Result<Vec<NodeId>, ErrorObject> {
+        netmap: &Netmap,
+        lock: Option<&crate::lock::NetworkLock>,
+    ) -> Result<(Vec<NodeId>, bool), ErrorObject> {
         match self {
             Target::Key(key) => {
                 if netmap.peers.iter().any(|peer| peer.key == *key) {
-                    Ok(vec![*key])
+                    Ok((vec![*key], false))
                 } else {
                     Err(not_visible(&key.short()))
                 }
@@ -345,23 +337,42 @@ impl Target {
                 if text.len() > MAX_TARGET_NAME {
                     return Err(invalid_name(text));
                 }
+                let normalized = text.trim_end_matches('.').to_ascii_lowercase();
+                let text = normalized.as_str();
                 let plain = NodeName::parse(text).ok();
                 let suffix = netmap.network.suffix.as_str();
                 // A node name wins over a custom name: the node's own name is
                 // the same on every machine and never moves.
+                if plain.as_ref() == Some(&netmap.self_node.name)
+                    || text == netmap.self_node.name.with_suffix(suffix)
+                {
+                    if lock.is_some_and(|l| l.own_name_is_ambiguous()) {
+                        return Err(not_visible(text));
+                    }
+                    return Ok((vec![netmap.self_node.key], false));
+                }
                 if let Some(peer) = netmap.peers.iter().find(|peer| {
-                    name(peer).is_some_and(|name| {
-                        plain.as_ref() == Some(name) || *text == name.with_suffix(suffix)
+                    let signed = match lock {
+                        Some(l) => l.dial_name(peer.key),
+                        None => Some(&peer.name),
+                    };
+                    signed.is_some_and(|name| {
+                        plain.as_ref() == Some(name) || text == name.with_suffix(suffix)
                     })
                 }) {
-                    return Ok(vec![peer.key]);
+                    return Ok((vec![peer.key], false));
                 }
-                if let Some(entry) = netmap
-                    .names
-                    .as_deref()
-                    .and_then(|names| latchet_proto::names::lookup_name(names, text))
-                {
-                    return Ok(entry.targets.iter().map(|target| target.node()).collect());
+                if let Some(entry) = netmap.names.as_deref().and_then(|names| match &plain {
+                    Some(label) => {
+                        let fqdn = label.with_suffix(suffix);
+                        names.iter().find(|n| n.name == fqdn)
+                    }
+                    None => latchet_proto::names::lookup_name(names, text),
+                }) {
+                    return Ok((
+                        entry.targets.iter().map(|target| target.node()).collect(),
+                        true,
+                    ));
                 }
                 if plain.is_none() && !text.ends_with(suffix) {
                     Err(invalid_name(text))
@@ -720,6 +731,7 @@ impl Join {
 }
 
 struct Inner {
+    replicas: Mutex<Replicas>,
     identity: Arc<Identity>,
     location: StateLocation,
     join: Join,
@@ -913,6 +925,9 @@ impl ServiceNode {
 }
 
 impl ServiceHost for ServiceNode {
+    fn node_handle(&self) -> Option<Node> {
+        self.node().ok()
+    }
     fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
         self.node()?.session()
     }
@@ -1363,6 +1378,7 @@ impl Node {
 
         let node = Node {
             inner: Arc::new(Inner {
+                replicas: Mutex::default(),
                 identity,
                 location: config.location,
                 join,
@@ -1514,10 +1530,7 @@ impl Node {
                 "This node has no network map yet.",
             )
         })?;
-        let candidates = match lock.as_ref() {
-            Some(lock) => target.candidates_with_names(&map, |peer| lock.dial_name(peer.key)),
-            None => target.candidates(&map),
-        }?;
+        let (candidates, _) = target.candidates_with_names(&map, lock.as_ref())?;
         drop(lock);
         Ok(self.pick_candidate(&map, &candidates))
     }
@@ -2157,8 +2170,20 @@ impl Node {
     /// The call returns once the control plane acknowledged the publication, so a
     /// peer that dials immediately afterwards does not race the network map.
     pub async fn listen_tcp(&self, port: u16) -> Result<TcpListener, ErrorObject> {
+        self.publish_listener(port, None).await
+    }
+
+    async fn publish_listener(
+        &self,
+        port: u16,
+        backend: Option<crate::services::LocalTarget>,
+    ) -> Result<TcpListener, ErrorObject> {
         let session = self.session()?;
-        let listener = session.listen_tcp(port).map_err(session_error)?;
+        let listener = match backend {
+            Some(target) => session.listen_backend(port, target),
+            None => session.listen_tcp(port),
+        }
+        .map_err(session_error)?;
         // The publication follows the listener; a listener that could not be
         // registered never shows up in the map.
         self.publish_service(Proto::Tcp, port);
@@ -2200,6 +2225,14 @@ impl Node {
     pub async fn dial_tcp(&self, peer: NodeId, port: u16) -> Result<TcpStream, ErrorObject> {
         let session = self.session()?;
         session.dial_tcp(peer, port).await.map_err(session_error)
+    }
+
+    /// Opens a single replica stream. The caller owns the failover budget.
+    pub async fn dial_replica(&self, peer: NodeId, port: u16) -> Result<TcpStream, ErrorObject> {
+        self.session()?
+            .dial_replica(peer, port)
+            .await
+            .map_err(session_error)
     }
 
     /// Opens a TCP connection to an external target through a router node.
@@ -2495,7 +2528,7 @@ impl Node {
     ) -> Result<crate::services::ExposeHandle, ErrorObject> {
         let local = crate::services::parse_target(&local, "The local service address")?;
         let services = self.services()?;
-        let listener = self.listen_tcp(port).await?;
+        let listener = self.publish_listener(port, Some(local.clone())).await?;
         Ok(services.expose_tcp(listener, port, local))
     }
 
@@ -2525,7 +2558,7 @@ impl Node {
     ) -> Result<crate::services::ExposeHandle, ErrorObject> {
         let local = crate::services::parse_target(&local, "The local service address")?;
         let services = self.services()?;
-        let listener = self.listen_tcp(port).await?;
+        let listener = self.publish_listener(port, Some(local.clone())).await?;
         Ok(services.expose_tcp_options(listener, port, local, options))
     }
 
@@ -2552,8 +2585,8 @@ impl Node {
         port: u16,
     ) -> Result<crate::services::ForwardHandle, ErrorObject> {
         let listen = crate::services::parse_endpoint(&listen, "The local listen address")?;
-        let peer = self.resolve(&target)?;
-        self.services()?.forward_tcp(listen, peer, port).await
+        self.resolve(&target)?;
+        self.services()?.forward_tcp(listen, target, port).await
     }
 
     /// Listens on a local address and forwards every connection through a router
@@ -2616,8 +2649,8 @@ impl Node {
         target: Target,
         port: u16,
     ) -> Result<crate::services::UnixForwardHandle, ErrorObject> {
-        let peer = self.resolve(&target)?;
-        self.services()?.forward_unix(path, peer, port).await
+        self.resolve(&target)?;
+        self.services()?.forward_unix(path, target, port).await
     }
 
     /// Starts the loopback HTTP CONNECT and SOCKS5 proxy for network services.
@@ -2836,6 +2869,13 @@ impl Node {
     /// True once the node has finished stopping.
     pub fn is_closed(&self) -> bool {
         self.inner.stop_gate.finished()
+    }
+
+    pub(crate) async fn stopped(&self) {
+        let mut states = self.inner.connection.subscribe();
+        let _ = states
+            .wait_for(|s| matches!(s, ConnectionState::Stopped))
+            .await;
     }
 
     /// Logs out of the control plane and stops the node.
@@ -3748,9 +3788,483 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Default)]
+struct Replicas {
+    version: u64,
+    failed_tcp: Vec<(NodeId, u16, std::time::Instant)>,
+    cursors: Vec<(String, usize)>,
+    #[cfg(feature = "daemon")]
+    chosen: Vec<(String, String)>,
+}
+
+// Recheck lazily after each await. Skipping a withdrawn peer costs no dial.
+fn attempts(
+    keys: Vec<NodeId>,
+    mut eligible: impl FnMut(NodeId) -> bool,
+) -> impl Iterator<Item = NodeId> {
+    keys.into_iter().filter(move |key| eligible(*key))
+}
+
+fn failed_open(replicas: &Mutex<Replicas>, peer: NodeId, port: u16, code: ErrorCode) -> bool {
+    if !matches!(
+        code,
+        ErrorCode::Timeout
+            | ErrorCode::PeerUnreachable
+            | ErrorCode::PeerPaused
+            | ErrorCode::ServiceUnavailable
+            | ErrorCode::PortNotPublished
+            | ErrorCode::IoError
+            | ErrorCode::Cancelled
+    ) {
+        return false;
+    }
+    let mut state = lock(replicas);
+    if state.failed_tcp.len() == 256 {
+        state.failed_tcp.remove(0);
+    }
+    state
+        .failed_tcp
+        .push((peer, port, std::time::Instant::now()));
+    true
+}
+
+async fn open_replica<T, F: std::future::Future<Output = Result<T, ErrorObject>>>(
+    replicas: &Mutex<Replicas>,
+    port: u16,
+    eligible: impl Iterator<Item = NodeId>,
+    dial: impl Fn(NodeId) -> F,
+) -> Result<(NodeId, T), ErrorObject> {
+    let mut last = ErrorObject::from_code(ErrorCode::Timeout);
+    for peer in eligible.take(3) {
+        match tokio::time::timeout(Duration::from_millis(1500), dial(peer))
+            .await
+            .unwrap_or_else(|_| Err(ErrorObject::from_code(ErrorCode::Timeout)))
+        {
+            Ok(stream) => return Ok((peer, stream)),
+            Err(e) if failed_open(replicas, peer, port, e.code) => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+impl Replicas {
+    fn order(
+        &mut self,
+        map: &Netmap,
+        name: &str,
+        mut keys: Vec<NodeId>,
+        proto: Proto,
+        port: u16,
+    ) -> Result<Vec<NodeId>, ErrorObject> {
+        let mut reason = ErrorCode::PolicyDenied;
+        keys.retain(|key| {
+            let Some(p) = map.peers.iter().find(|p| p.key == *key) else {
+                return false;
+            };
+            if !p.allow_out.allows(proto, port) {
+                return false;
+            }
+            if !p.online || p.paused {
+                if reason == ErrorCode::PolicyDenied {
+                    reason = if p.paused {
+                        ErrorCode::PeerPaused
+                    } else {
+                        ErrorCode::PeerUnreachable
+                    }
+                }
+                return false;
+            }
+            reason = ErrorCode::ServiceUnavailable;
+            p.services.iter().any(|s| {
+                s.proto == proto
+                    && s.port == port
+                    && (proto != Proto::Tcp || s.available != Some(false))
+            })
+        });
+        if keys.is_empty() {
+            return Err(ErrorObject::from_code(reason));
+        }
+        if self.version != map.version {
+            self.version = map.version;
+            self.failed_tcp.clear();
+        }
+        self.failed_tcp
+            .retain(|(_, _, t)| t.elapsed() < Duration::from_secs(5));
+        let healthy = |k: &NodeId| {
+            proto != Proto::Tcp
+                || !self
+                    .failed_tcp
+                    .iter()
+                    .any(|(id, p, _)| id == k && *p == port)
+        };
+        if keys.iter().any(healthy) {
+            keys.retain(healthy)
+        }
+        let i = self
+            .cursors
+            .iter()
+            .position(|(n, _)| n == name)
+            .unwrap_or_else(|| {
+                if self.cursors.len() == 1024 {
+                    self.cursors.remove(0);
+                }
+                self.cursors.push((name.to_owned(), 0));
+                self.cursors.len() - 1
+            });
+        let cursor = &mut self.cursors[i].1;
+        let n = keys.len();
+        keys.rotate_left(*cursor % n);
+        *cursor = cursor.wrapping_add(1);
+        Ok(keys)
+    }
+}
+
+impl Node {
+    fn selection(
+        &self,
+        target: &Target,
+        proto: Proto,
+        port: u16,
+    ) -> Result<(Vec<NodeId>, bool), ErrorObject> {
+        if port == 0 {
+            return Err(ErrorObject::from_code(ErrorCode::InvalidArgument));
+        }
+        let guard = read(&self.inner.lock);
+        let map = self
+            .netmap()
+            .ok_or_else(|| ErrorObject::from_code(ErrorCode::PeerUnreachable))?;
+        let (keys, service) = target.candidates_with_names(&map, guard.as_ref())?;
+        if !service {
+            return Ok((keys, false));
+        }
+        let name = target.as_text().trim_end_matches('.').to_ascii_lowercase();
+        lock(&self.inner.replicas)
+            .order(&map, &name, keys, proto, port)
+            .map(|keys| (keys, true))
+    }
+
+    #[cfg(feature = "daemon")]
+    /// Successful named dials, most recent peer per destination.
+    pub fn chosen_replicas(&self) -> Vec<(String, String)> {
+        lock(&self.inner.replicas).chosen.clone()
+    }
+
+    fn selected(&self, _target: &Target, _port: u16, _peer: NodeId) {
+        #[cfg(feature = "daemon")]
+        {
+            let mut state = lock(&self.inner.replicas);
+            let name = format!("{_target}:{_port}");
+            state.chosen.retain(|(n, _)| *n != name);
+            if state.chosen.len() == 256 {
+                state.chosen.remove(0);
+            }
+            state.chosen.push((name, _peer.to_hex()));
+        }
+    }
+
+    /// Candidates for an approved ingress that accepts any publisher.
+    pub fn tcp_publishers(
+        &self,
+        port: u16,
+    ) -> Result<impl Iterator<Item = NodeId> + '_, ErrorObject> {
+        let map = self
+            .netmap()
+            .ok_or_else(|| ErrorObject::from_code(ErrorCode::PeerUnreachable))?;
+        let keys = map.peers.iter().map(|p| p.key).collect();
+        let peers = lock(&self.inner.replicas).order(
+            &map,
+            &format!(":tcp:{port}"),
+            keys,
+            Proto::Tcp,
+            port,
+        )?;
+        Ok(attempts(peers, move |key| {
+            self.netmap()
+                .is_some_and(|map| Self::publishes(&map, Proto::Tcp, port, key))
+        }))
+    }
+    /// Cool down only failed opens, never a policy rejection.
+    pub fn failed_open(&self, peer: NodeId, port: u16, code: ErrorCode) -> bool {
+        failed_open(&self.inner.replicas, peer, port, code)
+    }
+    /// Selects a replica before returning the accepted stream.
+    #[inline(never)]
+    pub async fn dial_tcp_target(
+        &self,
+        target: &Target,
+        port: u16,
+    ) -> Result<TcpStream, ErrorObject> {
+        let (keys, service) = self.selection(target, Proto::Tcp, port)?;
+        if !service {
+            return self.dial_tcp(keys[0], port).await;
+        }
+        let eligible = attempts(keys, |key| {
+            self.replica_eligible(target, Proto::Tcp, port, key)
+        });
+        let (peer, stream) = open_replica(&self.inner.replicas, port, eligible, |peer| {
+            self.dial_replica(peer, port)
+        })
+        .await?;
+        self.selected(target, port, peer);
+        Ok(stream)
+    }
+
+    pub(crate) fn replica_eligible(
+        &self,
+        target: &Target,
+        proto: Proto,
+        port: u16,
+        key: NodeId,
+    ) -> bool {
+        let guard = read(&self.inner.lock);
+        let Some(map) = self.netmap() else {
+            return false;
+        };
+        let keys = target.candidates_with_names(&map, guard.as_ref());
+        keys.is_ok_and(|(keys, service)| service && keys.contains(&key))
+            && Self::publishes(&map, proto, port, key)
+    }
+
+    fn publishes(map: &Netmap, proto: Proto, port: u16, key: NodeId) -> bool {
+        map.peers.iter().any(|p| {
+            p.key == key
+                && p.online
+                && !p.paused
+                && p.allow_out.allows(proto, port)
+                && p.services.iter().any(|s| {
+                    s.proto == proto
+                        && s.port == port
+                        && (proto != Proto::Tcp || s.available != Some(false))
+                })
+        })
+    }
+    async fn associate_replica(
+        &self,
+        target: &Target,
+        port: u16,
+        key: NodeId,
+    ) -> Result<UdpSocket, ErrorObject> {
+        let socket = self.dial_udp(key, port).await?;
+        if !self.replica_eligible(target, Proto::Udp, port, key) {
+            return Err(ErrorObject::from_code(ErrorCode::ServiceUnavailable));
+        }
+        self.selected(target, port, key);
+        Ok(socket)
+    }
+    pub(crate) async fn open_udp_replica(
+        &self,
+        target: &Target,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        let (keys, service) = self.selection(target, Proto::Udp, port)?;
+        if !service {
+            return Err(ErrorObject::from_code(ErrorCode::NotFound));
+        }
+        self.associate_replica(target, port, keys[0]).await
+    }
+    /// Opens a datagram association on an eligible replica.
+    #[inline(never)]
+    pub async fn dial_udp_target(
+        &self,
+        target: &Target,
+        port: u16,
+    ) -> Result<UdpSocket, ErrorObject> {
+        let (keys, service) = self.selection(target, Proto::Udp, port)?;
+        if !service {
+            return self.dial_udp(keys[0], port).await;
+        }
+        let socket = self.associate_replica(target, port, keys[0]).await?;
+        Ok(socket.follow(self.clone(), target.clone(), port))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn one_dial_reaches_the_next_online_replica_after_backend_refusal() {
+        let first = NodeId::from_bytes([1; 32]);
+        let second = NodeId::from_bytes([2; 32]);
+        let healthy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = refused.local_addr().unwrap();
+        drop(refused);
+        let running = healthy.local_addr().unwrap();
+        let replicas = Mutex::new(Replicas::default());
+        let (selected, stream) = open_replica(
+            &replicas,
+            80,
+            attempts(vec![first, second], |_| true),
+            |peer| async move {
+                let addr = if peer == first { closed } else { running };
+                tokio::net::TcpStream::connect(addr)
+                    .await
+                    .map_err(|_| ErrorObject::from_code(ErrorCode::PeerUnreachable))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected, second);
+        assert_eq!(stream.peer_addr().unwrap(), running);
+        let denied = open_replica(
+            &replicas,
+            80,
+            [first, second].into_iter(),
+            |peer| async move {
+                if peer == first {
+                    Err(ErrorObject::from_code(ErrorCode::PolicyDenied))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn rotation_filters_unusable_ports_and_skips_failed_replicas_until_a_new_map() {
+        use latchet_proto::identity::NetworkId;
+        use latchet_proto::netmap::{Peer, RelayTicket, SelfNode};
+        use latchet_proto::policy::{AllowList, PortSpec};
+        let id = NetworkId::from_bytes([1; 16]);
+        let key = |i| NodeId::from_bytes([i; 32]);
+        let addr = |i| latchet_proto::names::node_ip6(&id, &key(i));
+        let mut map = Netmap {
+            version: 1,
+            network: Network {
+                id,
+                suffix: "latchet.internal".into(),
+            },
+            self_node: SelfNode {
+                key: key(9),
+                name: NodeName::parse("caller").unwrap(),
+                ip6: addr(9),
+                tags: vec![],
+                expires_at: None,
+                routes_in: None,
+                routes_out: None,
+            },
+            peers: (1..=8)
+                .map(|i| Peer {
+                    name: NodeName::parse(&format!("web-{i}")).unwrap(),
+                    key: key(i),
+                    ip6: addr(i),
+                    tags: vec![],
+                    online: i != 1,
+                    paused: i == 2,
+                    endpoints: vec![],
+                    home_relay: None,
+                    services: vec![Service {
+                        proto: Proto::Tcp,
+                        port: if i == 3 { 81 } else { 80 },
+                        available: (i == 4).then_some(false),
+                    }],
+                    allow_in: AllowList::empty(),
+                    allow_out: if i == 5 {
+                        AllowList::empty()
+                    } else {
+                        AllowList::canonicalise(vec![PortSpec::tcp(80)])
+                    },
+                    lock: None,
+                    offers: Default::default(),
+                })
+                .collect(),
+            relays: vec![],
+            relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
+            endpoints: vec![],
+            server_time: 0,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+        let mut state = Replicas::default();
+        let candidates = || (1..=8).map(key).collect();
+        assert_eq!(
+            state
+                .order(&map, "web", candidates(), Proto::Tcp, 80)
+                .unwrap(),
+            vec![key(6), key(7), key(8)]
+        );
+        assert_eq!(
+            state
+                .order(&map, "web", candidates(), Proto::Tcp, 80)
+                .unwrap()[0],
+            key(7)
+        );
+        state
+            .failed_tcp
+            .push((key(6), 80, std::time::Instant::now()));
+        assert_eq!(
+            state
+                .order(&map, "web", candidates(), Proto::Tcp, 80)
+                .unwrap(),
+            vec![key(7), key(8)]
+        );
+        for peer in &mut map.peers[5..] {
+            peer.allow_out = AllowList::canonicalise(vec![
+                PortSpec::tcp(80),
+                PortSpec::tcp(81),
+                PortSpec::udp(80),
+            ]);
+            peer.services.extend([
+                Service {
+                    proto: Proto::Tcp,
+                    port: 81,
+                    available: None,
+                },
+                Service {
+                    proto: Proto::Udp,
+                    port: 80,
+                    available: None,
+                },
+            ]);
+        }
+        for (proto, port) in [(Proto::Tcp, 81), (Proto::Udp, 80)] {
+            assert!(state
+                .order(&map, "other", candidates(), proto, port)
+                .unwrap()
+                .contains(&key(6)));
+        }
+        map.version += 1;
+        assert_eq!(
+            state
+                .order(&map, "web", candidates(), Proto::Tcp, 80)
+                .unwrap()[0],
+            key(6)
+        );
+        map.peers[0].online = true;
+        let ordered = Replicas::default()
+            .order(&map, "web", candidates(), Proto::Tcp, 80)
+            .unwrap();
+        let withdrawn = std::cell::Cell::new(false);
+        let mut remaining = attempts(ordered, |id| {
+            !withdrawn.get() || (id != key(6) && id != key(7))
+        });
+        assert_eq!(remaining.next(), Some(key(1)));
+        withdrawn.set(true);
+        assert_eq!(remaining.collect::<Vec<_>>(), vec![key(8)]);
+        map.peers[0].online = false;
+        for (i, code) in [
+            (1, ErrorCode::PeerUnreachable),
+            (2, ErrorCode::PeerPaused),
+            (3, ErrorCode::ServiceUnavailable),
+            (4, ErrorCode::ServiceUnavailable),
+            (5, ErrorCode::PolicyDenied),
+        ] {
+            assert_eq!(
+                state
+                    .order(&map, "web", vec![key(i)], Proto::Tcp, 80)
+                    .unwrap_err()
+                    .code,
+                code
+            );
+        }
+    }
 
     fn endpoint(text: &str) -> ControlEndpoint {
         ControlEndpoint::parse(text).expect("endpoint")

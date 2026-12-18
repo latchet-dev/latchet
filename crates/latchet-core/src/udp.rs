@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -298,53 +299,167 @@ async fn association_loop(
 /// Dropping the socket releases the association. Datagrams are unreliable and
 /// unordered; a payload that does not fit is dropped without an error.
 pub struct UdpSocket {
-    inner: session::UdpAssociation,
+    inner: Socket,
+}
+enum Socket {
+    Direct(Box<session::UdpAssociation>),
+    Service(Box<ServiceFlow>),
+}
+
+struct ServiceFlow {
+    closed: AtomicBool,
+    last: Arc<Mutex<(NodeId, u64)>>,
+    node: crate::node::Node,
+    outgoing: mpsc::Sender<Vec<u8>>,
+    incoming: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for ServiceFlow {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl UdpSocket {
     /// Wraps an association the session layer opened.
     pub fn new(inner: session::UdpAssociation) -> Self {
-        Self { inner }
+        Self {
+            inner: Socket::Direct(Box::new(inner)),
+        }
+    }
+
+    // send() is synchronous in all bindings. Keep the async replacement and
+    // datagram ordering in one task, bounded by the normal UDP queue size.
+    pub(crate) fn follow(
+        self,
+        node: crate::node::Node,
+        target: crate::node::Target,
+        port: u16,
+    ) -> Self {
+        let (outgoing, mut out) = mpsc::channel::<Vec<u8>>(SEND_QUEUE);
+        let (tx, incoming) = mpsc::channel(SEND_QUEUE);
+        let last = Arc::new(Mutex::new((self.peer(), self.flow_id())));
+        let updates = last.clone();
+        let owner = node.clone();
+        let initial = self.into_direct();
+        let task = tokio::spawn(async move {
+            let run = async {
+                let mut current: Option<Box<session::UdpAssociation>> = Some(initial);
+                let eligible = |a: &session::UdpAssociation| {
+                    node.replica_eligible(&target, Proto::Udp, port, a.peer())
+                };
+                loop {
+                    tokio::select! {
+                        packet=out.recv()=>{
+                            let Some(packet)=packet else{break};
+                            if !current.as_deref().is_some_and(eligible) {
+                                current=None;
+                                let Ok(next)=node.open_udp_replica(&target,port).await else{continue};
+                                *lock(&updates)=(next.peer(),next.flow_id());
+                                current=Some(next.into_direct());
+                            }
+                            if current.as_ref().unwrap().send(&packet).is_err(){current=None;}
+                        }
+                        data=async {current.as_ref().unwrap().recv().await},if current.is_some()=>match data {
+                            Some(data) if current.as_deref().is_some_and(eligible)=>{let _=tx.try_send(data);}
+                            _=>current=None,
+                        }
+                    }
+                }
+            };
+            tokio::select! { _ = node.stopped() => {}, _ = run => {} }
+        });
+        let service = Socket::Service(Box::new(ServiceFlow {
+            closed: AtomicBool::new(false),
+            last,
+            node: owner,
+            outgoing,
+            incoming: tokio::sync::Mutex::new(incoming),
+            task,
+        }));
+        Self { inner: service }
+    }
+
+    fn into_direct(self) -> Box<session::UdpAssociation> {
+        let Socket::Direct(a) = self.inner else {
+            unreachable!()
+        };
+        a
     }
 
     /// The peer behind this association.
     pub fn peer(&self) -> NodeId {
-        self.inner.peer()
+        match &self.inner {
+            Socket::Direct(a) => a.peer(),
+            Socket::Service(s) => lock(&s.last).0,
+        }
     }
 
     /// The flow id the association uses on the wire.
     pub fn flow_id(&self) -> u64 {
-        self.inner.flow_id()
+        match &self.inner {
+            Socket::Direct(a) => a.flow_id(),
+            Socket::Service(s) => lock(&s.last).1,
+        }
     }
 
-    /// Sends one datagram.
-    ///
-    /// A payload larger than MAX_PAYLOAD that does not fit the connection is
-    /// dropped silently, because UDP allows loss. A closed association is still
-    /// reported: nothing can be delivered after the peer released it.
+    /// Sends a datagram. Oversize packets and packets beyond queue capacity are dropped.
     pub fn send(&self, data: &[u8]) -> Result<(), ErrorObject> {
-        self.inner.send(data).map_err(ErrorObject::from)
+        let s = match &self.inner {
+            Socket::Direct(a) => return a.send(data).map_err(ErrorObject::from),
+            Socket::Service(s) => s,
+        };
+        if s.closed.load(Ordering::Acquire)
+            || s.node.is_closed()
+            || s.node.is_closing()
+            || (data.len() <= MAX_PAYLOAD
+                && matches!(
+                    s.outgoing.try_send(data.to_vec()),
+                    Err(mpsc::error::TrySendError::Closed(_))
+                ))
+        {
+            return Err(ErrorObject::from_code(ErrorCode::Cancelled));
+        }
+        Ok(())
     }
 
     /// Waits for the next datagram, or none once the association ended.
-    ///
-    /// Takes `&self` so a task can wait for a datagram while another one sends on
-    /// the same association.
     pub async fn recv(&self) -> Option<Vec<u8>> {
-        self.inner.recv().await
+        match &self.inner {
+            Socket::Direct(a) => a.recv().await,
+            Socket::Service(s) => {
+                let mut rx = s.incoming.lock().await;
+                if s.closed.load(Ordering::Acquire) {
+                    return None;
+                }
+                let data = rx.recv().await;
+                if s.closed.load(Ordering::Acquire) {
+                    None
+                } else {
+                    data
+                }
+            }
+        }
     }
 
     /// Releases the association now.
     pub fn close(&self) {
-        self.inner.close();
+        match &self.inner {
+            Socket::Direct(a) => a.close(),
+            Socket::Service(s) => {
+                s.closed.store(true, Ordering::Release);
+                s.task.abort()
+            }
+        }
     }
 }
 
 impl fmt::Debug for UdpSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UdpSocket")
-            .field("peer", &self.inner.peer().short())
-            .field("flow_id", &self.inner.flow_id())
+            .field("peer", &self.peer().short())
+            .field("flow_id", &self.flow_id())
             .finish_non_exhaustive()
     }
 }

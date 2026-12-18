@@ -519,12 +519,12 @@ async fn expose_forwards_to_a_local_service_and_whois_names_the_peer() {
     let host = FakeHost::new(&pair.a);
     let services = host.services();
     let listener = pair.a.layer.listen_tcp(80).expect("listen");
-    let handle = services.expose_tcp(listener, 80, local);
-
     let mut stream = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 80))
         .await
         .expect("dial timed out")
         .expect("dial");
+    // Transfer a listener with an already accepted stream in its backlog.
+    let handle = services.expose_tcp(listener, 80, local);
     stream.write_all(b"hello").await.expect("write");
     let mut echoed = [0u8; 5];
     stream.read_exact(&mut echoed).await.expect("read the echo");
@@ -1582,4 +1582,27 @@ async fn the_local_proxy_reports_a_public_destination_that_does_not_answer() {
     let head = read_until_blank_line(&mut client).await;
     assert_eq!(status_of(&head), 502, "{}", String::from_utf8_lossy(&head));
     echo.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_backend_fails_the_open_before_the_client_can_write() {
+    let pair = start_pair(
+        NodePlan::new("api").allow_in(vec![tcp(80)]),
+        NodePlan::new("client")
+            .allow_out(vec![tcp(80)])
+            .peer_services(vec![service(Proto::Tcp, 80)]),
+    )
+    .await;
+    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = unused.local_addr().unwrap();
+    drop(unused);
+    let host = FakeHost::new(&pair.a);
+    let _handle = host
+        .services()
+        .expose_tcp(pair.a.layer.listen_tcp(80).unwrap(), 80, addr);
+    let err = timeout(STEP, pair.b.layer.dial_tcp(pair.a.id(), 80))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::PeerUnreachable);
 }

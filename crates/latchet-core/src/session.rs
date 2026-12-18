@@ -996,6 +996,7 @@ struct UdpFlow {
 
 /// Per connection state shared by the connection task and its stream tasks.
 pub(crate) struct ConnectionState {
+    stale: AtomicBool,
     active_streams: AtomicUsize,
     pending_dials: AtomicUsize,
     idle_since: Mutex<Instant>,
@@ -1012,18 +1013,26 @@ pub(crate) struct ConnectionState {
 
 /// Keeps an idle connection from closing while a dial is opening a stream on it.
 struct DialGuard {
+    opening_replica: bool,
     state: Arc<ConnectionState>,
 }
 
 impl DialGuard {
     fn new(state: Arc<ConnectionState>) -> Self {
         state.pending_dials.fetch_add(1, Ordering::AcqRel);
-        Self { state }
+        Self {
+            state,
+            opening_replica: false,
+        }
     }
 }
 
 impl Drop for DialGuard {
     fn drop(&mut self) {
+        // The caller can cancel a replica open before QUIC reports a timeout.
+        if self.opening_replica {
+            self.state.stale.store(true, Ordering::Release);
+        }
         let remaining = self.state.pending_dials.fetch_sub(1, Ordering::AcqRel) - 1;
         if remaining == 0 && self.state.active_streams.load(Ordering::Acquire) == 0 {
             self.state.touch_idle();
@@ -1041,6 +1050,7 @@ impl ConnectionState {
         udp_drop_reporter: Arc<OnceLock<UdpDropReporter>>,
     ) -> Self {
         Self {
+            stale: AtomicBool::new(false),
             active_streams: AtomicUsize::new(0),
             pending_dials: AtomicUsize::new(0),
             idle_since: Mutex::new(Instant::now()),
@@ -1223,6 +1233,7 @@ struct ConnEntry {
 
 #[derive(Debug)]
 struct TcpSlot {
+    backend: Option<(crate::services::LocalTarget, Arc<Semaphore>)>,
     tx: mpsc::Sender<IncomingTcp>,
     generation: u64,
 }
@@ -1234,6 +1245,7 @@ struct UdpSlot {
 }
 
 struct IncomingTcp {
+    backend: Option<(tokio::net::TcpStream, OwnedSemaphorePermit)>,
     stream: TcpStream,
     peer: PeerInfo,
 }
@@ -1818,7 +1830,15 @@ impl SessionLayer {
     /// Only a port published here is reachable from peers; the protocol's
     /// publication check is exactly this registry.
     pub fn listen_tcp(&self, port: u16) -> Result<TcpListener, SessionError> {
-        self.inner.listen_tcp(port)
+        self.inner.listen_tcp(port, None)
+    }
+
+    pub(crate) fn listen_backend(
+        &self,
+        port: u16,
+        target: crate::services::LocalTarget,
+    ) -> Result<TcpListener, SessionError> {
+        self.inner.listen_tcp(port, Some(target))
     }
 
     /// Publish a UDP port on this node.
@@ -1828,7 +1848,15 @@ impl SessionLayer {
 
     /// Open a TCP connection to 'port' on 'peer'.
     pub async fn dial_tcp(&self, peer: NodeId, port: u16) -> Result<TcpStream, SessionError> {
-        self.inner.dial_tcp(peer, port).await
+        self.inner.dial_tcp(peer, port, true).await
+    }
+
+    pub(crate) async fn dial_replica(
+        &self,
+        peer: NodeId,
+        port: u16,
+    ) -> Result<TcpStream, SessionError> {
+        self.inner.dial_tcp(peer, port, false).await
     }
 
     /// Open a UDP association to 'port' on 'peer'.
@@ -2472,7 +2500,11 @@ impl Inner {
 
     // ------------------------------------------------------------- listening
 
-    fn listen_tcp(self: &Arc<Self>, port: u16) -> Result<TcpListener, SessionError> {
+    fn listen_tcp(
+        self: &Arc<Self>,
+        port: u16,
+        target: Option<crate::services::LocalTarget>,
+    ) -> Result<TcpListener, SessionError> {
         if port == 0 {
             return Err(SessionError::InvalidPort);
         }
@@ -2483,7 +2515,14 @@ impl Inner {
             if listeners.contains_key(&port) {
                 return Err(SessionError::PortInUse(port));
             }
-            listeners.insert(port, TcpSlot { tx, generation });
+            listeners.insert(
+                port,
+                TcpSlot {
+                    tx,
+                    generation,
+                    backend: target.map(backend_slot),
+                },
+            );
         }
         Ok(TcpListener {
             port,
@@ -2928,6 +2967,16 @@ impl Inner {
         if entry.state.closed.load(Ordering::Acquire) {
             return None;
         }
+        // Retire only the failed session, keeping accepted streams and
+        // concurrent opens alive until they finish.
+        if entry.state.stale.load(Ordering::Acquire)
+            && entry.state.active_streams.load(Ordering::Acquire) == 0
+            && entry.state.pending_dials.load(Ordering::Acquire) == 0
+        {
+            entry.state.closed.store(true, Ordering::Release);
+            entry.conn.close(CLOSE_NO_ERROR, b"");
+            return None;
+        }
         let guard = DialGuard::new(entry.state.clone());
         Some((entry.conn.clone(), entry.state.clone(), guard))
     }
@@ -3141,8 +3190,12 @@ impl Inner {
             .open_bi()
             .await
             .map_err(|_| SessionError::Unreachable)?;
-        if send.write_all(header).await.is_err() {
+        if let Err(error) = send.write_all(header).await {
             let _ = send.reset(VarInt::from_u32(0));
+            if matches!(error, quinn::WriteError::Stopped(code) if code.into_inner()==u64::from(STREAM_ERROR_NOT_ALLOWED))
+            {
+                return Err(SessionError::Denied);
+            }
             return Err(SessionError::Unreachable);
         }
         match tokio::time::timeout(status_timeout, read_status(&mut recv)).await {
@@ -3186,6 +3239,7 @@ impl Inner {
         self: &Arc<Self>,
         peer: NodeKey,
         header: Vec<u8>,
+        retry_session: bool,
     ) -> Result<
         (
             PeerConn,
@@ -3198,12 +3252,13 @@ impl Inner {
         SessionError,
     > {
         let mut last = SessionError::Unreachable;
-        for attempt in 0..2 {
+        for attempt in 0..=u8::from(retry_session) {
             let reused = self.live_connection(&peer).is_some();
             if attempt > 0 {
                 self.forget_connection(peer);
             }
-            let (conn, state, dial_guard) = self.connection(peer).await?;
+            let (conn, state, mut dial_guard) = self.connection(peer).await?;
+            dial_guard.opening_replica = !retry_session;
             // A reused session gets a shorter deadline: if it cannot answer a
             // fresh request it is most likely the leftover of a peer restart.
             let status_timeout = if reused {
@@ -3214,11 +3269,17 @@ impl Inner {
             let (send, recv, status) =
                 match Self::open_dial_stream(&conn, &header, status_timeout).await {
                     Ok(found) => found,
+                    Err(SessionError::Denied) => {
+                        dial_guard.opening_replica = false;
+                        return Err(SessionError::Denied);
+                    }
                     Err(error) => {
                         last = error;
                         continue;
                     }
                 };
+            dial_guard.opening_replica = false;
+            state.stale.store(false, Ordering::Release);
             return Ok((conn, send, recv, status, state, dial_guard));
         }
         Err(last)
@@ -3358,7 +3419,8 @@ impl Inner {
             target: target.clone(),
         }
         .encode();
-        let (_conn, send, recv, status, state, _dial_guard) = self.open_dial(via, header).await?;
+        let (_conn, send, recv, status, state, _dial_guard) =
+            self.open_dial(via, header, true).await?;
         if !status.is_success() {
             reset_dial_stream(send, 0);
             self.record(&via, Proto::Tcp, port, status_kind(status));
@@ -3434,7 +3496,7 @@ impl Inner {
         }
         .encode();
         let (conn, mut send, mut recv, status, state, _dial_guard) =
-            self.open_dial(via, header).await?;
+            self.open_dial(via, header, true).await?;
         if !status.is_success() {
             let _ = send.reset(VarInt::from_u32(0));
             self.record(&via, Proto::Udp, port, status_kind(status));
@@ -3483,6 +3545,7 @@ impl Inner {
         self: &Arc<Self>,
         peer: NodeId,
         port: u16,
+        retry_session: bool,
     ) -> Result<TcpStream, SessionError> {
         if self.refuses_new_work() || self.is_paused() {
             return Err(SessionError::Closed);
@@ -3494,7 +3557,7 @@ impl Inner {
         self.dial_target(key, Proto::Tcp, port)?;
         let header = StreamHeader::TcpConnect { port }.encode();
         let (_conn, send, recv, status, state, _dial_guard) =
-            match self.open_dial(key, header).await {
+            match self.open_dial(key, header, retry_session).await {
                 Ok(found) => found,
                 Err(error) => {
                     self.record(
@@ -3532,7 +3595,7 @@ impl Inner {
         self.dial_target(key, Proto::Udp, port)?;
         let header = StreamHeader::UdpAssoc { port }.encode();
         let (conn, mut send, mut recv, status, state, _dial_guard) =
-            match self.open_dial(key, header).await {
+            match self.open_dial(key, header, true).await {
                 Ok(found) => found,
                 Err(error) => {
                     self.record(
@@ -3848,8 +3911,8 @@ impl Inner {
         }
         let slot = lock(&self.tcp_listeners)
             .get(&port)
-            .map(|slot| slot.tx.clone());
-        let Some(tx) = slot else {
+            .map(|slot| (slot.tx.clone(), slot.backend.clone()));
+        let Some((tx, backend)) = slot else {
             self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::NotPublished);
             answer_status(&mut send, StreamStatus::PortNotPublished).await;
             return;
@@ -3874,10 +3937,12 @@ impl Inner {
                 return;
             }
         };
-        if !answer_status(&mut send, StreamStatus::Success).await {
-            return;
-        }
-        self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Allowed);
+        // A replica may be retried only until success is sent.
+        let needs_backend = backend.is_some();
+        let backend = match backend {
+            Some((target, permits)) => connect_backend(target, permits).await,
+            None => None,
+        };
         let shared = self.streams.register(
             *peer_entry.key.as_bytes(),
             Proto::Tcp,
@@ -3885,7 +3950,40 @@ impl Inner {
             Direction::Accepted,
             state,
         );
+        // Register before rechecking so a concurrent map change either
+        // denies the open here or finds the stream in its enforcement pass.
+        if !self
+            .netmap
+            .peer(&peer)
+            .is_some_and(|p| !p.paused && p.allow_in.allows(Proto::Tcp, port))
+        {
+            answer_status(&mut send, StreamStatus::PolicyDenied).await;
+            return;
+        }
+        // The publication may have been withdrawn or replaced while connecting.
+        let published = lock(&self.tcp_listeners)
+            .get(&port)
+            .is_some_and(|slot| slot.tx.same_channel(&tx));
+        if !published || tx.is_closed() {
+            answer_status(&mut send, StreamStatus::PortNotPublished).await;
+            return;
+        }
+        if needs_backend && backend.is_none() {
+            self.record_inbound(
+                &peer,
+                Proto::Tcp,
+                port,
+                ConnectionEventKind::DestinationUnreachable,
+            );
+            answer_status(&mut send, StreamStatus::TargetUnreachable).await;
+            return;
+        }
+        if !answer_status(&mut send, StreamStatus::Success).await {
+            return;
+        }
+        self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Allowed);
         permit.send(IncomingTcp {
+            backend,
             stream: TcpStream::new(shared, send, recv, self.spawner()),
             peer: peer_info,
         });
@@ -4431,7 +4529,62 @@ pub struct TcpListener {
     registration: ListenerRegistration,
 }
 
+async fn connect_backend(
+    target: crate::services::LocalTarget,
+    permits: Arc<Semaphore>,
+) -> Option<(tokio::net::TcpStream, OwnedSemaphorePermit)> {
+    let capacity = permits.try_acquire_owned().ok()?;
+    // Reply before a reused 0.2.x session times out (5s) and drops other streams.
+    let socket = tokio::time::timeout(Duration::from_secs(1), target.connect())
+        .await
+        .ok()?
+        .ok()?;
+    Some((socket, capacity))
+}
+
+fn backend_slot(
+    target: crate::services::LocalTarget,
+) -> (crate::services::LocalTarget, Arc<Semaphore>) {
+    (target, Arc::new(Semaphore::new(1024)))
+}
+
 impl TcpListener {
+    pub(crate) fn set_backend(&self, target: crate::services::LocalTarget) {
+        if let Some(slot) = lock(&self.registration.inner.tcp_listeners).get_mut(&self.port) {
+            slot.backend.get_or_insert_with(|| backend_slot(target));
+        }
+    }
+    pub(crate) async fn accept_backend(
+        &mut self,
+    ) -> Result<
+        (
+            TcpStream,
+            PeerInfo,
+            (tokio::net::TcpStream, OwnedSemaphorePermit),
+        ),
+        SessionError,
+    > {
+        loop {
+            let incoming = self.incoming.recv().await.ok_or(SessionError::Closed)?;
+            let backend = match incoming.backend {
+                Some(backend) => backend,
+                None => {
+                    // A plain listener may already have acknowledged streams
+                    // before expose_tcp took ownership. Forward those too.
+                    let (target, permits) = lock(&self.registration.inner.tcp_listeners)
+                        .get(&self.port)
+                        .and_then(|slot| slot.backend.clone())
+                        .ok_or(SessionError::Closed)?;
+                    let Some(backend) = connect_backend(target, permits).await else {
+                        continue;
+                    };
+                    backend
+                }
+            };
+            return Ok((incoming.stream, incoming.peer, backend));
+        }
+    }
+
     /// The published port.
     pub fn port(&self) -> u16 {
         self.port
@@ -5132,10 +5285,13 @@ fn reset_dial_stream(mut send: SendStream, code: u32) {
 
 async fn read_status(recv: &mut RecvStream) -> Result<StreamStatus, SessionError> {
     let mut status = [0u8; 1];
-    recv.read_exact(&mut status)
-        .await
-        .map_err(|_| SessionError::Unreachable)?;
-    Ok(StreamStatus::from_byte(status[0]))
+    match recv.read(&mut status).await {
+        Ok(Some(1)) => Ok(StreamStatus::from_byte(status[0])),
+        Err(error) if matches!(read_failure(&error), StreamFailure::PolicyDenied) => {
+            Err(SessionError::Denied)
+        }
+        _ => Err(SessionError::Unreachable),
+    }
 }
 
 async fn read_varint(recv: &mut RecvStream) -> Result<u64, SessionError> {

@@ -394,10 +394,8 @@ impl PeerNetwork for NodePeerNetwork {
         Box::pin(async move {
             let stream = match name? {
                 Some(name) => {
-                    let key = node
-                        .resolve(&latchet_core::node::Target::Name(name))
-                        .map_err(io_failure)?;
-                    node.dial_tcp(key, port).await
+                    node.dial_tcp_target(&latchet_core::node::Target::Name(name), port)
+                        .await
                 }
                 None => node.dial_tcp_to_ip(peer, port).await,
             }
@@ -412,10 +410,8 @@ impl PeerNetwork for NodePeerNetwork {
         Box::pin(async move {
             let socket = match name? {
                 Some(name) => {
-                    let key = node
-                        .resolve(&latchet_core::node::Target::Name(name))
-                        .map_err(io_failure)?;
-                    node.dial_udp(key, port).await
+                    node.dial_udp_target(&latchet_core::node::Target::Name(name), port)
+                        .await
                 }
                 None => node.dial_udp_to_ip(peer, port).await,
             }
@@ -492,8 +488,10 @@ impl PeerNetwork for NodePeerNetwork {
         let target = self.custom_name(name)?;
         let node = self.node.clone();
         Some(Box::pin(async move {
-            let peer = node.resolve(&target).map_err(io_failure)?;
-            let stream = node.dial_tcp(peer, port).await.map_err(io_failure)?;
+            let stream = node
+                .dial_tcp_target(&target, port)
+                .await
+                .map_err(io_failure)?;
             Ok(Box::new(stream) as Box<dyn PeerStream>)
         }))
     }
@@ -502,8 +500,10 @@ impl PeerNetwork for NodePeerNetwork {
         let target = self.custom_name(name)?;
         let node = self.node.clone();
         Some(Box::pin(async move {
-            let peer = node.resolve(&target).map_err(io_failure)?;
-            let socket = node.dial_udp(peer, port).await.map_err(io_failure)?;
+            let socket = node
+                .dial_udp_target(&target, port)
+                .await
+                .map_err(io_failure)?;
             Ok(pipes_for(socket))
         }))
     }

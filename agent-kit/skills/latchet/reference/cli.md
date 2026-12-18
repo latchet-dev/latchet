@@ -329,6 +329,13 @@ latchet proxy --json
 `--via`, not supported on Windows). Treat the URLs from `latchet proxy` as
 credentials; see [The proxy address](#the-proxy-address).
 
+When `api` names several replicas, each TCP connection picks an online,
+permitted publisher of the requested port. A failed open can try up to three
+replicas in total. UDP keeps the same replica while it remains eligible.
+Check `replicas` in `latchet status --json` for the last successful choice.
+A node name takes precedence over a service name. Only an administrator
+can bind a name on a self-hosted server.
+
 ### Saved ports and forwards
 
 On a node that keeps its state, `latchet expose add` and `latchet forward add` save what

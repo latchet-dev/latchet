@@ -2329,22 +2329,27 @@ impl Prober for NodeProber {
         let proto = proto.to_owned();
         Box::pin(async move {
             let target = Target::from(text.clone());
-            let peer = handle.resolve(&target)?;
+
             let started = Instant::now();
             let udp = proto == "udp";
             let dial = async move {
                 if udp {
-                    let socket = handle.dial_udp(peer, port).await?;
+                    let socket = handle.dial_udp_target(&target, port).await?;
                     socket.close();
                     Ok::<(), ErrorObject>(())
                 } else {
-                    let stream = handle.dial_tcp(peer, port).await?;
+                    let stream = handle.dial_tcp_target(&target, port).await?;
                     drop(stream);
                     Ok::<(), ErrorObject>(())
                 }
             };
             let (result, code) = match tokio::time::timeout(Duration::from_secs(10), dial).await {
                 Ok(Ok(())) => (String::from("ok"), None),
+                Ok(Err(error))
+                    if matches!(error.code, ErrorCode::NotFound | ErrorCode::InvalidName) =>
+                {
+                    return Err(error)
+                }
                 Ok(Err(error)) => {
                     let result = match error.code {
                         ErrorCode::PolicyDenied => "policy_denied",
@@ -2402,6 +2407,7 @@ mod tests {
 
     fn status(control: ControlView, peers: usize) -> StatusView {
         StatusView {
+            replicas: Default::default(),
             version: String::from("test"),
             commit: None,
             node: String::from("ab").repeat(32),

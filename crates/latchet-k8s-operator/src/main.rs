@@ -347,11 +347,18 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
         let next_wait = match reconciler.reconcile_all().await {
             Ok(summary) => {
                 write_ready_heartbeat(&cli.ready_file);
-                if summary.needs_fast_requeue {
+                let wait = if summary.needs_fast_requeue {
                     fast_interval
                 } else {
                     resync_interval
-                }
+                };
+                summary.renew_at.map_or(wait, |deadline| {
+                    wait.min(
+                        deadline
+                            .duration_since(std::time::SystemTime::now())
+                            .unwrap_or_default(),
+                    )
+                })
             }
             Err(err) => {
                 warn!(error = %err, "reconciliation pass failed; retrying");

@@ -105,6 +105,13 @@ impl PrivateNames {
         }
         for entry in map.names.as_deref().unwrap_or_default() {
             names.add_pattern(&entry.name);
+            if let Some((label, suffix)) = entry.name.split_once('.') {
+                if suffix == map.network.suffix
+                    && latchet_proto::identity::NodeName::parse(label).is_ok()
+                {
+                    names.exact.push(label.to_owned());
+                }
+            }
         }
         for route in map.self_node.routes_out.as_deref().unwrap_or_default() {
             for target in &route.targets {
@@ -184,7 +191,12 @@ pub fn is_private(map: &Netmap, host: &str) -> bool {
         return true;
     }
     let custom: &[NameEntry] = map.names.as_deref().unwrap_or_default();
-    if lookup_name(custom, &host).is_some() {
+    if lookup_name(custom, &host).is_some()
+        || (!host.contains('.')
+            && custom
+                .iter()
+                .any(|n| n.name.split_once('.') == Some((host.as_str(), suffix.as_str()))))
+    {
         return true;
     }
     map.self_node

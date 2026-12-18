@@ -379,6 +379,65 @@ pub fn node_ip6(network: &NetworkId, node: &NodeId) -> Ipv6Addr {
     Ipv6Addr::from(octets)
 }
 
+/// A custom name may survive network lock only outside the managed namespace.
+/// Wildcards above the suffix also cover every managed service.
+pub fn outside_suffix(name: &str, suffix: &str) -> bool {
+    fn under(name: &str, domain: &str) -> bool {
+        name == domain
+            || name
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }
+    !under(name, suffix)
+        && !name
+            .strip_prefix("*.")
+            .is_some_and(|domain| under(suffix, domain))
+}
+
+/// Signed destination tags reserve the corresponding service label. Never
+/// infer membership from the spelling of an individual node's name.
+pub fn signed_service_tags<'a>(
+    document: &'a crate::policy::PolicyDocument,
+    suffix: &str,
+) -> Vec<(String, &'a Tag)> {
+    let mut services = Vec::new();
+    for rule in &document.rules {
+        for selector in &rule.dst {
+            let crate::policy::Selector::Tag(tag) = selector else {
+                continue;
+            };
+            let Some(label) = tag
+                .as_str()
+                .strip_prefix("svc-")
+                .filter(|s| !crate::identity::is_reserved_label(s))
+                .and_then(|s| crate::identity::NodeName::parse(s).ok())
+            else {
+                continue;
+            };
+            let name = label.with_suffix(suffix);
+            // Keep even an overlong FQDN: callers must reject the suffix
+            // rather than silently releasing the signed service label.
+            if let Err(i) = services.binary_search_by(|(n, _): &(String, &Tag)| n.cmp(&name)) {
+                if services.len() <= MAX_NAMES {
+                    services.insert(i, (name, tag));
+                }
+            }
+        }
+    }
+    services
+}
+
+/// Name definitions for the control plane, derived from the signed policy.
+pub fn signed_services(document: &crate::policy::PolicyDocument, suffix: &str) -> Vec<NameDef> {
+    signed_service_tags(document, suffix)
+        .into_iter()
+        .map(|(name, tag)| NameDef {
+            name,
+            targets: vec![NameSource::Tag { tag: tag.clone() }],
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

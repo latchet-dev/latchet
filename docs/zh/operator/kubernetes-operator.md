@@ -1,7 +1,7 @@
-<!-- source-sha256: 8dcf5f6a84bcf10f99ea13dfe4c3d8104dc738c61f87fad6b69246826c1b357d -->
+<!-- source-sha256: 70c5be5eeac9208402466593e4fc25e895222ede1de065339bdc3c08a6f21e0c -->
 # Kubernetes operator
 
-`latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个受管 `Service` 对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
+`latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
 
 访问规则仍然决定每条连接是否放行：operator 没有修改策略或批准访问的权限。在收紧过策略或初始无规则的网络里，管理员需要在控制面通过 `node:<名字>` 规则放行对应服务节点的流量。
 
@@ -15,7 +15,7 @@
 
   每个代理 Pod 以只读方式挂载这把 `Secret`，加入后得到该密钥固定的标签。策略里按 `node:<名字>` 区分不同服务。签发加入密钥的入口仍只留在服务端本机管理套接字上。
 
-* **托管云（范围受限的 operator 令牌）**：operator 定义了 `CredentialProvider` HTTP JSON 接口（`POST /v1/operator/join-keys` 与 `DELETE /v1/operator/join-keys/{key_id}`），对应一把限定在单个网络和允许标签集合内的 API 令牌，不具备策略修改权限。`Service` 可以通过 `latchet.dev/tags` 申请该范围内的标签子集。云端接口在托管服务侧单独实现。
+* **托管云**。把 API 地址设为 `https://<host>/api`。组织所有者为一个网络签发只有 `keys:create` 权限的令牌，设置 `key_ephemeral_only: true`。用 `operator_namespace` 指定 Service 所在的命名空间，用 `operator_services` 列出共享服务名。Service 可以通过 `latchet.dev/tags` 申请 `key_allowed_tags` 里的标签。每个副本单独领取加入密钥。
 
 ## 用 Helm 安装
 
@@ -132,36 +132,74 @@ spec:
 | `latchet.dev/proxy-protocol` | Expose、LoadBalancer | 设为 `"true"` 时给 TCP 目标流量加上 PROXY protocol v2 头 |
 | `latchet.dev/allow-from` | 出向（`target`） | 逗号分隔的 `key=value` Pod 标签，用于收窄出向 `NetworkPolicy` 来源 |
 | `latchet.dev/tags` | 托管云模式 | 在 operator 令牌允许范围内申请的标签，静态加入密钥模式下忽略 |
-| `latchet.dev/replicas` | 所有模式 | 目前必须为 `"1"`，大于 1 会被拒绝，待 [Multi-replica services](../spec/multi-replica-services.md) 实现后支持 |
+| `latchet.dev/replicas` | 所有模式 | 填 `"1"` 到 `"8"`。每个副本各用一把密钥。缩容时填 "1" 可保留共享服务名和 0 号副本。省略注解时使用独立节点。 |
 
 ## 安全边界
 
-* **按 Service 隔离**：每个 `Service` 独占代理 `Deployment`、内存 Ed25519 私钥（不落盘也不写进 `Secret`）、`ServiceAccount`，以及仅通过 `resourceNames` 限定到自身状态 `ConfigMap` 的 `Role`。
-* **最小权限 RBAC**：自托管模式下，管理 Service 和 Connector 无须访问 Secret。开启注入后，算子只能读取应用命名空间的 `latchet-sidecar-join`，没有 `pods/exec` 权限。
+* **副本隔离**。每个副本独占代理 `Deployment`、内存 Ed25519 私钥（不落盘也不写进 `Secret`）、`ServiceAccount`，以及仅通过 `resourceNames` 限定到自身状态 `ConfigMap` 的 `Role`。
+* **最小权限 RBAC**：自建模式下 operator 不需要任何 `Secret` 读写权限，也不持有 `pods/exec`。
 * **发布代理默认拒绝入站**：expose 与 LoadBalancer 代理只主动向外建连，均附带全拒绝入站 `NetworkPolicy`。
 
-## 自动注入 sidecar
+## 用一个名称运行多个副本
 
-在 Kubernetes 1.30 或更高版本中，选一个可信的应用命名空间。能在里面创建 Pod 的人也能使用加入密钥。请在自托管服务端单独创建一把可重复使用的临时节点加入密钥，只授予必要的标签。把密钥放入 `LATCHET_SIDECAR_JOIN`，再创建 Secret。
+在 Service 上设置节点名和副本数（1 到 8）：
+
+```yaml
+metadata:
+  annotations:
+    latchet.dev/expose: "true"
+    latchet.dev/node-name: "web"
+    latchet.dev/replicas: "3"
+```
+
+Operator 会启动 `web-0`、`web-1` 和 `web-2`，每个副本用自己的密钥。调用方连接 `web.<后缀>`。每个新连接都会分给一个在线且被允许访问的副本，停掉其中一个，新连接照常建立。在调用方运行 `latchet status --json`，`replicas` 里是最近一次选中的副本。
+
+名称 `web` 要指向这些副本：
+
+* **托管云：** 在 Operator 令牌的 `operator_services` 里加上 `web`，新副本会自动用上这个名称。
+* **自托管服务端：** 把名称绑定到副本：
+
+  ```sh
+  latchet-server admin name add web.latchet.internal --node web-0 --node web-1 --node web-2
+  ```
+
+  Pod 重启后会用新密钥加入，所以重启后要再运行一次。想省掉这一步，给这些副本一把只有它们使用的标签的加入密钥，比如 `svc-web`，改用 `--tag svc-web` 绑定。锁定的网络里，由签名策略的目标 `tag:svc-web` 完成绑定。
+
+如果已经有一个单独的节点在用 `web`，Operator 不会动它。先停止发布那个 Service，或者用新名称发布副本，再把调用方切过去。要缩到一个副本，把值设成 `"1"`，不要删掉注解，这样名称会保留。
+
+## 给 Pod 加 Latchet sidecar
+
+需要 Kubernetes 1.30 或更高版本和自托管服务端。选一个应用命名空间。能在里面创建 Pod 的人都能用到它的加入密钥，所以单独建一把密钥，只带这些 Pod 需要的标签：
 
 ```sh
+latchet-server admin key create --reusable --ephemeral --tags k8s-sidecar
 printf '%s' "$LATCHET_SIDECAR_JOIN" | kubectl -n default create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin
-helm upgrade latchet-operator packaging/helm/latchet-operator -n latchet-system --reset-then-reuse-values --set injection.namespace=default --set connectors.enabled=true
+helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set injection.namespace=default
 kubectl apply -f packaging/kubernetes/operator-examples/04-sidecar.yaml
 ```
 
-只有新建且带有 `latchet.dev/inject: "true"` 注解的 Pod 才会注入 sidecar。请选择长期运行的 Linux Pod，使用独立的网络和进程命名空间。示例在 `pod-web-default` 上发布 TCP 端口 80，并把回环地址的 15432 端口转发到 `k8s-a:15432`。在 `latchet.dev/publish` 中填写端口，在 `latchet.dev/forward` 中填写 `本机端口=节点名:目标端口`，多项用英文逗号隔开。管理员需要在策略中逐项放行。缺少加入密钥时，算子会跳过注入。Kubernetes 在注入后检查配额，额外容器会占用应用所需资源。命名空间设有 ResourceQuota、LimitRange 或 Pod 设有整体资源预算时，算子会跳过注入，请改用独立的 Service 代理。sidecar 固定请求 25m CPU 和 32Mi 内存，内存上限为 256Mi。Helm 的代理资源配置只用于独立代理和路由节点。请预留容器名 `latchet` 和卷名 `latchet-state`。
+带 `latchet.dev/inject: "true"` 的新 Pod 会多一个 `latchet` 容器：
 
-算子启动时在内存中生成 TLS 私钥和证书，每天轮换。准入请求最多等 2 秒，注入失败时照常创建 Pod。算子恢复后，查看 Pod 有没有 `InjectionSkipped` 事件。修复注解或 webhook 后重新创建 Pod。算子检查前就已删除的 Pod 收不到事件。
+* `latchet.dev/publish: "80"` 在节点 `pod-<pod>-<命名空间>` 上发布 80 端口。
+* `latchet.dev/forward: "15432=k8s-a:15432"` 让应用通过 `127.0.0.1:15432` 访问 `k8s-a:15432`。
 
-## 用 Connector 提供路由
+每条连接仍要在管理侧策略里放行。
 
-升级旧版 Helm 发布前，先应用 Chart 中的 `crds/connectors.yaml`。在算子所在命名空间应用 `packaging/kubernetes/operator-examples/05-connector.yaml`。在 `spec.cidrs` 中填写 Pod、Service 或集群能访问的外部 IPv4 网段。示例使用 k3s 的 Service 网段。路由节点 `cluster-router` 只接受网段内的 IP 地址，即使管理策略允许更大的范围也一样。
+Operator 停机时，Pod 照常创建，只是没有 sidecar。Operator 恢复后会给这些 Pod 加一条 `InjectionSkipped` 事件，重建 Pod 就能加上 sidecar。命名空间设了 ResourceQuota 或 LimitRange，或者 Pod 设了 Pod 级资源时，Pod 也会不带 sidecar 创建，并收到同样的事件，因为多出的容器可能让 Pod 起不来。这时改用带 `latchet.dev/expose` 的 Service。
 
-管理员把下面的规则加入服务端策略的 `routes` 数组，就能允许一个来源访问指定 Service。请把示例 IP 换成实际的 ClusterIP。
+## 用 Connector 提供集群网段
+
+Connector 会运行一个路由节点，把集群能访问的 IPv4 网段（比如 Service 网段）提供给私网。它用 Operator 的加入密钥加入，所以需要自托管服务端：
+
+```sh
+helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true
+kubectl apply -f packaging/kubernetes/operator-examples/05-connector.yaml
+```
+
+示例以节点 `cluster-router` 提供 `10.43.0.0/16`。管理员批准路由之前，什么都访问不到。在服务端策略的 `routes` 里加下面这条，`k8s-a` 就能访问一个 Service 的 80 端口：
 
 ```json
 {"name":"web","via":"node:cluster-router","targets":["10.43.1.10/32"],"ports":["tcp:80"],"src":["node:k8s-a"]}
 ```
 
-算子无法应用入站策略时会把路由节点副本数降到 0。删除 Connector 后，Kubernetes 会清理路由节点的 Deployment 和拒绝入站连接的 NetworkPolicy。删除应用 Pod 会停止 sidecar。两种节点正常退出时都会注销。请管理员移除闲置的路由。两项功能目前使用自托管密钥，托管云需要按 Pod 和路由节点签发权限受限的临时加入密钥。
+路由节点只转发到它提供的网段内的地址，即使路由写得更宽也一样。删除 Connector 会移除路由节点，策略里对应的路由也要一并删掉。升级已有的 release 时，先应用 chart 里的 `crds/connectors.yaml`。

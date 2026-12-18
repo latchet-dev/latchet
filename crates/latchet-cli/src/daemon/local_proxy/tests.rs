@@ -102,6 +102,17 @@ fn local() -> SocketAddr {
 }
 
 #[test]
+fn short_service_names_stay_inside_the_proxy() {
+    let mut map = map();
+    map.names.as_mut().unwrap()[1].name = "web.acme.latchet".into();
+    assert!(is_private(&map, "web"));
+    assert!(PrivateNames::from_netmap(&map)
+        .exact
+        .iter()
+        .any(|name| name == "web"));
+}
+
+#[test]
 fn private_names_are_private() {
     let map = map();
     for host in [

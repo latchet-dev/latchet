@@ -41,8 +41,12 @@ pub struct ProxyIdentityRequest {
     pub namespace: String,
     /// Kubernetes Service name.
     pub service: String,
+    /// Kubernetes UID distinguishes a recreated Service from a key rotation.
+    pub service_uid: String,
     /// Requested Latchet node name.
     pub node_name: String,
+    /// Shared label requested only from the scoped credential issuer.
+    pub service_group: Option<String>,
     /// Proxy workflow (`expose`, `loadbalancer`, or `egress`).
     pub mode: ProxyMode,
     /// Optional tags requested via `latchet.dev/tags`.
@@ -56,7 +60,9 @@ impl ProxyIdentityRequest {
             cluster: cluster.to_owned(),
             namespace: plan.namespace.clone(),
             service: plan.name.clone(),
+            service_uid: plan.uid.clone(),
             node_name: plan.node_name.as_str().to_owned(),
+            service_group: plan.service_group.as_ref().map(|n| n.as_str().to_owned()),
             mode: plan.mode,
             requested_tags: plan.requested_tags.clone(),
         }
@@ -79,6 +85,8 @@ pub enum ProxyJoinSource {
         token: Zeroizing<String>,
         /// Opaque cloud key identifier used for revocation on teardown.
         key_id: Option<String>,
+        /// Unix deadline for reusing this join key.
+        expires_at: Option<u64>,
         /// Tags granted by the hosted control plane.
         granted_tags: Vec<String>,
     },
@@ -95,6 +103,11 @@ pub trait CredentialProvider: Send + Sync {
     /// Short provider name for startup logs.
     fn kind(&self) -> &'static str;
 
+    /// Non-secret identifier for deciding when a proxy must rejoin.
+    fn scope_id(&self) -> Result<String, String> {
+        Ok(self.kind().to_owned())
+    }
+
     /// Returns how the proxy for `req` receives its join key.
     fn provision<'a>(
         &'a self,
@@ -102,7 +115,11 @@ pub trait CredentialProvider: Send + Sync {
     ) -> BoxFuture<'a, Result<ProxyJoinSource, String>>;
 
     /// Revokes a previously minted per-service key when a Service is deleted.
-    fn revoke<'a>(&'a self, key_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn revoke<'a>(
+        &'a self,
+        key_id: &'a str,
+        previous_account: bool,
+    ) -> BoxFuture<'a, Result<(), String>>;
 }
 
 /// Open-source credential provider backed by a pre-created reusable Secret.
@@ -152,7 +169,11 @@ impl CredentialProvider for StaticJoinKeyProvider {
         })
     }
 
-    fn revoke<'a>(&'a self, _key_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn revoke<'a>(
+        &'a self,
+        _key_id: &'a str,
+        _previous_account: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -171,8 +192,12 @@ pub struct MintJoinKeyRequest {
     pub namespace: String,
     /// Kubernetes Service name.
     pub service: String,
+    /// Kubernetes UID distinguishes a recreated Service from a key rotation.
+    pub service_uid: String,
     /// Requested Latchet node name.
     pub node_name: String,
+    /// Shared label requested only from the scoped credential issuer.
+    pub service_group: Option<String>,
     /// Node classification for panel display (`k8s_service`).
     pub node_kind: String,
     /// Proxy workflow (`expose`, `loadbalancer`, or `egress`).
@@ -332,6 +357,15 @@ impl CredentialProvider for HostedCloudTokenProvider {
         "hosted-cloud-scoped-token"
     }
 
+    fn scope_id(&self) -> Result<String, String> {
+        let token = self.read_token()?;
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest
+            .update(format!("https://{}:{}{}\0", self.host, self.port, self.base_path).as_bytes());
+        digest.update(token.as_bytes());
+        Ok(hex::encode(digest.finish()))
+    }
+
     fn provision<'a>(
         &'a self,
         req: &'a ProxyIdentityRequest,
@@ -341,7 +375,9 @@ impl CredentialProvider for HostedCloudTokenProvider {
                 cluster: req.cluster.clone(),
                 namespace: req.namespace.clone(),
                 service: req.service.clone(),
+                service_uid: req.service_uid.clone(),
                 node_name: req.node_name.clone(),
+                service_group: req.service_group.clone(),
                 node_kind: "k8s_service".to_owned(),
                 mode: req.mode.as_str().to_owned(),
                 ephemeral: true,
@@ -367,12 +403,17 @@ impl CredentialProvider for HostedCloudTokenProvider {
             Ok(ProxyJoinSource::MintedKey {
                 token: Zeroizing::new(parsed.token),
                 key_id: Some(parsed.key_id),
+                expires_at: parsed.expires_at,
                 granted_tags: parsed.tags,
             })
         })
     }
 
-    fn revoke<'a>(&'a self, key_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+    fn revoke<'a>(
+        &'a self,
+        key_id: &'a str,
+        previous_account: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             if key_id.is_empty()
                 || !key_id
@@ -383,7 +424,13 @@ impl CredentialProvider for HostedCloudTokenProvider {
             }
             let suffix = format!("/v1/operator/join-keys/{key_id}");
             let (status, _) = self.request("DELETE", &suffix, None).await?;
-            if matches!(status, 200 | 204 | 404) {
+            if status == 403 && previous_account {
+                tracing::warn!(
+                    key_id,
+                    "revoke the old proxy key with its original operator account"
+                );
+                Ok(())
+            } else if matches!(status, 200 | 204 | 404) {
                 Ok(())
             } else {
                 Err(format!(
@@ -510,9 +557,11 @@ mod tests {
         )
         .unwrap();
         let req = ProxyIdentityRequest {
+            service_group: None,
             cluster: "prod".to_owned(),
             namespace: "shop".to_owned(),
             service: "web".to_owned(),
+            service_uid: "uid-1".to_owned(),
             node_name: "web-shop".to_owned(),
             mode: ProxyMode::Expose,
             requested_tags: vec![],
@@ -587,9 +636,11 @@ mod tests {
         )
         .unwrap();
         let req = ProxyIdentityRequest {
+            service_group: None,
             cluster: "prod".to_owned(),
             namespace: "shop".to_owned(),
             service: "web".to_owned(),
+            service_uid: "uid-1".to_owned(),
             node_name: "web-shop".to_owned(),
             mode: ProxyMode::LoadBalancer,
             requested_tags: vec![Tag::parse("k8s-web").unwrap()],
@@ -600,14 +651,16 @@ mod tests {
                 token,
                 key_id,
                 granted_tags,
+                expires_at,
             } => {
+                assert_eq!(expires_at, Some(1_800_000_000));
                 assert_eq!(token.as_str(), "latchet1.example");
                 assert_eq!(key_id.as_deref(), Some("jk_test_1"));
                 assert_eq!(granted_tags, vec!["k8s-web".to_owned()]);
             }
             other => panic!("unexpected {other:?}"),
         }
-        provider.revoke("jk_test_1").await.unwrap();
+        provider.revoke("jk_test_1", false).await.unwrap();
 
         server.await.unwrap();
         let _ = std::fs::remove_file(&token_file);

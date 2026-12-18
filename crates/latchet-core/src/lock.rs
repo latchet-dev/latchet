@@ -484,6 +484,10 @@ impl NetworkLock {
         self.verified.get(&peer).map(|entry| entry.tags.as_slice())
     }
 
+    pub(crate) fn own_name_is_ambiguous(&self) -> bool {
+        self.poisoned.contains(&self.name)
+    }
+
     /// Returns the signed name of an unambiguous member in the last verified map.
     pub(crate) fn dial_name(&self, peer: NodeId) -> Option<&NodeName> {
         let name = &self.verified.get(&peer)?.name;
@@ -865,6 +869,61 @@ impl NetworkLock {
         map.self_node.routes_out = (!routes_out.is_empty()).then_some(routes_out);
         map.self_node.routes_in = (!routes_in.is_empty()).then_some(routes_in);
         map.endpoints = endpoints;
+        // The server may withhold peers but cannot choose the binding.
+        use latchet_proto::names::{signed_service_tags, NameEntry, NameTarget, MAX_NAME_TARGETS};
+        let mut names = Vec::new();
+        let services = signed_service_tags(&document, &map.network.suffix);
+        if services.len() > latchet_proto::names::MAX_NAMES {
+            return Err(LockReject::UnusableMap);
+        }
+        for (name, tag) in services {
+            if latchet_proto::names::parse_name(&name).is_err() {
+                return Err(LockReject::UnusableMap);
+            }
+            // A valid, unscoped grant can sign a node name, but it cannot
+            // override a service label reserved by the signed policy.
+            let label = name.split('.').next().unwrap_or_default();
+            if self_name.as_str() == label || verified.values().any(|p| p.name.as_str() == label) {
+                return Err(LockReject::UnusableMap);
+            }
+            let mut keys: Vec<_> = map
+                .peers
+                .iter()
+                .filter(|p| p.tags.contains(tag) && !p.allow_out.is_empty())
+                .map(|p| p.key)
+                .collect();
+            if map.self_node.tags.contains(tag) {
+                keys.push(map.self_node.key)
+            }
+            keys.sort_unstable();
+            if !keys.is_empty() {
+                names.push(NameEntry {
+                    name,
+                    targets: keys
+                        .into_iter()
+                        .take(MAX_NAME_TARGETS)
+                        .map(|key| NameTarget::Node { key })
+                        .collect(),
+                });
+            }
+        }
+        for mut entry in map.names.take().unwrap_or_default() {
+            if !latchet_proto::names::outside_suffix(&entry.name, &map.network.suffix) {
+                continue;
+            }
+            entry.targets.retain(|t| {
+                t.node() == map.self_node.key
+                    || map
+                        .peers
+                        .iter()
+                        .any(|p| p.key == t.node() && !p.allow_out.is_empty())
+            });
+            if !entry.targets.is_empty() {
+                names.push(entry);
+            }
+        }
+        names.sort_by(|a, b| a.name.cmp(&b.name));
+        map.names = (!names.is_empty()).then_some(names);
         map.validate().map_err(|_| LockReject::UnusableMap)?;
         self.commit_policy(&policy, &digest)?;
         self.policy_not_after = policy.not_after;
@@ -1621,6 +1680,99 @@ pub(crate) mod tests {
             names: None,
             multihop_offers: None,
         }
+    }
+
+    #[test]
+    fn signed_services_skip_system_names() {
+        for tag in ["svc-wpad", "svc-isatap"] {
+            let policy = serde_json::from_slice(&policy_json("agent", tag, 80)).unwrap();
+            assert!(latchet_proto::names::signed_service_tags(&policy, "example").is_empty());
+        }
+    }
+
+    #[test]
+    fn service_bindings_come_only_from_signed_destinations_and_verified_tags() {
+        use latchet_proto::names::{NameEntry, NameTarget};
+        let (admission, admission_key) = key_pair();
+        let (network, _) = key_pair();
+        let token = locked_token(&admission, &network, admission_key);
+        let mut lock = NetworkLock::from_token(
+            &token,
+            NodeId::from_bytes([0x11; 32]),
+            test_name(),
+            1_760_000_000,
+        )
+        .unwrap()
+        .unwrap();
+        let real = NodeId::from_bytes([0x22; 32]);
+        let fake = NodeId::from_bytes([0x33; 32]);
+        let mut map = test_map(
+            signed_policy(&network, 1, policy_json("agent", "svc-web", 80)),
+            vec![
+                peer_entry(
+                    0x22,
+                    "a",
+                    &[],
+                    Some(peer_lock(&network, &admission, real, "a", &["svc-web"], 9)),
+                ),
+                peer_entry(
+                    0x33,
+                    "b",
+                    &["svc-web"],
+                    Some(peer_lock(&network, &admission, fake, "b", &["other"], 10)),
+                ),
+            ],
+        );
+        let mut oversized = map.clone();
+        oversized.network.suffix = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(60),
+        ]
+        .join(".");
+        assert!(matches!(
+            lock.apply_to_map(&mut oversized, 1_760_000_001),
+            Err(LockReject::UnusableMap)
+        ));
+        let mut collision = map.clone();
+        collision.peers[1] = peer_entry(
+            0x33,
+            "web",
+            &[],
+            Some(peer_lock(&network, &admission, fake, "web", &["other"], 10)),
+        );
+        assert!(matches!(
+            lock.apply_to_map(&mut collision, 1_760_000_001),
+            Err(LockReject::UnusableMap)
+        ));
+        let name = "web.latchet.internal".to_owned();
+        let external = NameEntry {
+            name: "www.example.org".to_owned(),
+            targets: vec![NameTarget::Node { key: real }],
+        };
+        map.names = Some(vec![
+            NameEntry {
+                name: "*.internal".to_owned(),
+                targets: vec![NameTarget::Node { key: real }],
+            },
+            NameEntry {
+                name: name.clone(),
+                targets: vec![NameTarget::Node { key: fake }],
+            },
+            external.clone(),
+        ]);
+        lock.apply_to_map(&mut map, 1_760_000_001).unwrap();
+        assert_eq!(
+            map.names.unwrap(),
+            vec![
+                NameEntry {
+                    name,
+                    targets: vec![NameTarget::Node { key: real }]
+                },
+                external
+            ]
+        );
     }
 
     #[test]
