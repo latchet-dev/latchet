@@ -131,6 +131,10 @@ pub struct NodeState {
     /// endpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_fallbacks: Vec<String>,
+    /// The canonical primary control endpoint when `control` is currently a
+    /// backup endpoint. Omitted when `control` itself is the primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_primary: Option<String>,
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
     /// Network id and suffix.
@@ -152,19 +156,54 @@ impl NodeState {
         result: &RegisterResult,
         endpoints: &[ControlEndpoint],
     ) -> Self {
+        Self::from_registration_with_primary(node_id, server_key, result, endpoints, None)
+    }
+
+    /// Builds the state to persist from a successful registration, recording
+    /// the canonical primary endpoint whenever the node registered through a
+    /// backup endpoint.
+    pub fn from_registration_with_primary(
+        node_id: NodeId,
+        server_key: NodeId,
+        result: &RegisterResult,
+        endpoints: &[ControlEndpoint],
+        primary: Option<&ControlEndpoint>,
+    ) -> Self {
         let (first, rest) = endpoints
             .split_first()
             .expect("a node registers through at least one control endpoint");
+        let control_primary = primary
+            .filter(|candidate| *candidate != first && endpoints.contains(*candidate))
+            .map(ToString::to_string);
         Self {
             version: STATE_VERSION,
             node_id,
             name: result.name.clone(),
             control: first.to_string(),
             control_fallbacks: rest.iter().map(ToString::to_string).collect(),
+            control_primary,
             server_key,
             network: result.network.clone(),
             lock_required: false,
         }
+    }
+
+    /// The canonical primary control endpoint recorded in the file, falling
+    /// back to `control` when no separate primary is recorded.
+    pub fn primary_endpoint(&self) -> Result<ControlEndpoint, ErrorObject> {
+        let all = self.endpoints()?;
+        if let Some(raw) = &self.control_primary {
+            let parsed = ControlEndpoint::parse(raw).map_err(|_| {
+                ErrorObject::new(
+                    ErrorCode::StateCorrupt,
+                    "The saved primary control endpoint is not a valid host:port pair.",
+                )
+            })?;
+            if all.contains(&parsed) {
+                return Ok(parsed);
+            }
+        }
+        Ok(all[0].clone())
     }
 
     /// The control endpoint that answered last.
@@ -973,6 +1012,7 @@ mod tests {
             name: NodeName::parse("laptop").expect("name"),
             control: "control.example:7000".to_owned(),
             control_fallbacks: vec!["198.51.100.7:7000".to_owned()],
+            control_primary: Some("198.51.100.7:7000".to_owned()),
             server_key: key(2),
             network: Network {
                 id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
@@ -1003,7 +1043,7 @@ mod tests {
     /// a change that cannot be read that way raises [`STATE_VERSION`].
     const STATE_LAYOUTS: &[(u32, &str)] = &[(
         1,
-        "control control_fallbacks lock_required name network network.id network.suffix node_id server_key version",
+        "control control_fallbacks control_primary lock_required name network network.id network.suffix node_id server_key version",
     )];
 
     #[test]
@@ -1087,6 +1127,9 @@ mod tests {
         old.as_object_mut()
             .expect("object")
             .remove("control_fallbacks");
+        old.as_object_mut()
+            .expect("object")
+            .remove("control_primary");
         fs::write(
             path.join(STATE_FILE),
             serde_json::to_vec(&old).expect("encode"),
@@ -1094,9 +1137,14 @@ mod tests {
         .expect("write");
         let loaded = load(&location).expect("load").expect("state");
         assert!(loaded.control_fallbacks.is_empty());
+        assert!(loaded.control_primary.is_none());
         let endpoints = loaded.endpoints().expect("endpoints");
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].to_string(), "control.example:7000");
+        assert_eq!(
+            loaded.primary_endpoint().expect("primary").to_string(),
+            "control.example:7000"
+        );
         let _ = fs::remove_dir_all(&path);
     }
 

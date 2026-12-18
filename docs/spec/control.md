@@ -102,7 +102,13 @@ Failure:
 
 1. Dial control endpoints from the join key in order (`u`, then each `m` entry)
    using a 5-second TCP connect timeout and 10-second TLS 1.3 handshake
-   timeout, verifying the pinned server key on each endpoint.
+   timeout, verifying the pinned server key on each endpoint. When the primary
+   endpoint (`u`, or the first entry of `control_endpoints`) fails and a backup
+   endpoint succeeds, the node remembers that working backup as its preferred
+   entry for 5 minutes so brief reconnects do not stall on an unreachable
+   primary, and while connected to a backup it probes the primary endpoint
+   every 5 minutes (completing TCP, TLS 1.3, pinned-key verification, and ALPN
+   `latchet-ctl/1`) and switches back once the primary recovers.
 2. Re-resolve DNS hostnames on every connection attempt.
 3. Send `register` as the first request; any other first request fails with
    `unauthorized` and closes the connection.
@@ -193,9 +199,12 @@ Both optional members are ordinary result members: a node that does not know
 them ignores them, and a server that does not send them changes nothing.
 
 A node keeps the control endpoints in its state file, the one that answered
-last first, and tries them in that order when it reconnects. A `control_endpoints`
-list replaces the saved list; the endpoint that just answered stays first when the
-new list contains it.
+last first, together with which endpoint is the canonical primary when it
+registered through a backup, and tries the remembered endpoint first while its
+sticky window holds. A `control_endpoints` list replaces the saved list (with
+its first entry as the canonical primary) and takes effect for the running
+control client as well as for later restarts; the endpoint that just answered
+stays first when the new list contains it.
 
 Behaviour:
 
@@ -657,6 +666,7 @@ deterministic behaviour in both mixed-version directions:
 |---|---|
 | TCP connect timeout | 5 s |
 | TLS handshake timeout | 10 s |
+| backup endpoint sticky window / primary probe interval | 5 min / 5 min |
 | maximum frame size | 1 MiB (1048576 bytes) |
 | minimum frame size | 2 bytes |
 | maximum in-flight requests per connection | 64 |

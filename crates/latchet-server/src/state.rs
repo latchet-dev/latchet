@@ -6260,6 +6260,14 @@ fn store_member_proof(
 
 fn register_result(state: &ServerState, index: usize) -> Result<RegisterResult, ErrorObject> {
     let node = &state.nodes[index];
+    let advertised = if state.config.advertise.is_empty() {
+        None
+    } else {
+        control_endpoints(&state.config)
+            .ok()
+            .filter(|list| !list.is_empty())
+            .map(|list| list.into_iter().map(|e| e.to_string()).collect())
+    };
     Ok(RegisterResult {
         name: node.name.clone(),
         tags: node.tags.clone(),
@@ -6269,7 +6277,7 @@ fn register_result(state: &ServerState, index: usize) -> Result<RegisterResult, 
         },
         expires_at: node.expires_at,
         notice: None,
-        control_endpoints: None,
+        control_endpoints: advertised,
     })
 }
 
