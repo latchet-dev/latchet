@@ -187,6 +187,7 @@ mapping_dev() {
 }
 first_dev="$(status_expr "$STATE_A" 'd["tun"]["device"]')"
 first6="$(status_expr "$STATE_A" 'd["tun"].get("ip6_prefix") or ""')"
+second_dev="$(status_expr "$STATE_C" 'd["tun"]["device"]')"
 second6="$(status_expr "$STATE_C" 'd["tun"].get("ip6_prefix") or ""')"
 owner6="$(mapping_dev)"
 if [ -n "$first6" ] && [ -z "$second6" ] && [ -n "$first_dev" ] && [ "$owner6" = "$first_dev" ]; then
@@ -237,7 +238,13 @@ else
     fail_step "second-hosts" "blocks=$count hosts=$(hosts_text | grep -n -i 'latchet\|b\.' | tr '\n' ' ' | head -c 600)"
 fi
 before_first="$(hosts_blocks | grep "|${first_prefix}\." | head -1)"
-lab_compose exec -T node_a "$LATCHET" down --state-dir "$STATE_C" >/dev/null 2>&1 || true
+# The down RPC acknowledges before the daemon starts teardown. Wait for
+# the second device to disappear, then read hosts once for the exact check.
+if ! lab_compose exec -T node_a "$LATCHET" down --state-dir "$STATE_C" >/dev/null 2>&1 || [ -z "$second_dev" ]; then
+    fail_step "second-down" "could not stop the second TUN daemon"
+elif ! lab_compose_timeout 20 exec -T node_a sh -c 'while ip -o link show dev "$1" >/dev/null 2>&1; do sleep 0.1; done' sh "$second_dev"; then
+    fail_step "second-down" "the second TUN device did not disappear"
+fi
 after="$(hosts_blocks)"
 if [ -n "$before_first" ] && [ "$after" = "$before_first" ]; then
     pass_step "second-stop"
