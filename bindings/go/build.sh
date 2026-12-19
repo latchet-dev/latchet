@@ -136,7 +136,8 @@ for platform in "${PLATFORMS[@]}"; do
     fi
     flags=()
     if [ "$PROFILE" = release ]; then
-        flags+=(--release)
+        # Use the workspace size setting for the QUIC wrapper, keeping quinn-proto at 3.
+        flags+=(--release --config 'profile.release.package.quinn.opt-level="s"')
     fi
     cross_compiler "$triple"
     upper_target="$(printf '%s' "$triple" | tr '[:lower:]-' '[:upper:]_')"

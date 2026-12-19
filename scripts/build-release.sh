@@ -143,7 +143,10 @@ build_linux() {
         esac
     done
     if [ "$cli" = true ]; then
-        CARGO_PROFILE_RELEASE_PANIC="$CLI_PANIC" build_linux_once "$target" -p latchet-cli ${options[@]+"${options[@]}"}
+        # Optimise the entire Linux CLI dependency graph for installer size.
+        # The package overrides for QUIC and ring still take precedence.
+        CARGO_PROFILE_RELEASE_PANIC="$CLI_PANIC" build_linux_once "$target" \
+            --config 'profile.release.opt-level="z"' -p latchet-cli ${options[@]+"${options[@]}"}
     fi
     if [ "$cli" = false ] || [ "$others" = true ]; then
         build_linux_once "$target" ${packages[@]+"${packages[@]}"} ${options[@]+"${options[@]}"}
