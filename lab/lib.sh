@@ -130,16 +130,15 @@ lab_dev_run() {
 lab_compose() {
     # Every service has an explicit container name. Avoid loading the whole
     # compose model for each poll. Leave option parsing to Compose.
-    if [[ ${LAB_PARALLEL:-0} == 1 && $1 == exec && ${2:-} == -T ]]; then
-        if [[ ${3:-} =~ ^[a-z][a-z0-9_]*$ ]]; then
-            docker exec -i "$LATCHET_LAB_PROJECT-${3//_/-}" "${@:4}"
-            return
-        elif [[ ${3:-} == -d && ${4:-} =~ ^[a-z][a-z0-9_]*$ ]]; then
-            docker exec -d "$LATCHET_LAB_PROJECT-${4//_/-}" "${@:5}"
-            return
-        fi
+    # A bare return in an EXIT trap would return the pre-trap status
+    # instead of the command status (notably in firewall cleanup loops).
+    if [[ ${LAB_PARALLEL:-0} == 1 && $1 == exec && ${2:-} == -T && ${3:-} =~ ^[a-z][a-z0-9_]*$ ]]; then
+        docker exec -i "$LATCHET_LAB_PROJECT-${3//_/-}" "${@:4}"
+    elif [[ ${LAB_PARALLEL:-0} == 1 && $1 == exec && ${2:-} == -T && ${3:-} == -d && ${4:-} =~ ^[a-z][a-z0-9_]*$ ]]; then
+        docker exec -d "$LATCHET_LAB_PROJECT-${4//_/-}" "${@:5}"
+    else
+        docker compose -p "$LATCHET_LAB_PROJECT" -f "$LAB_DIR/compose.yml" "$@"
     fi
-    docker compose -p "$LATCHET_LAB_PROJECT" -f "$LAB_DIR/compose.yml" "$@"
 }
 
 # Runs a lab command with a wall clock limit. `timeout` cannot run a shell
