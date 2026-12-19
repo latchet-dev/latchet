@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # mtu-partial-blackhole: bulk goodput on a direct path stays usable when the
 # network silently drops a large share of full-size UDP packets.
 #

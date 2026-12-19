@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # idle-probing: how many direct-path PINGs one idle node sends per second in a
 # network of 200 nodes.
 #
@@ -26,7 +27,7 @@ MAX_RATE="${IDLE_MAX_RATE:-1}"
 # One host per NAT (and the WAN host): the control plane admits 10 registrations
 # per source address per minute, and nodes behind one NAT share an address.
 # The measured node runs on node_a, whose NAT no background node uses.
-HOSTS="node_b node_c node_d node_e node_f node_wan"
+HOSTS="node_b node_c node_d node_e node_f node_wan node_j node_k node_l node_m node_p node_n node_o"
 # Seconds between two background starts on one host, under that limit.
 SPACING=7
 CURRENT_BIN_DIR="$LAB_NODE_BIN_DIR"
@@ -57,30 +58,37 @@ start_background() {
 measure_with() {
     local bin_dir="$1" label="$2" out="/tmp/idle-$2.out"
     LAB_NODE_BIN_DIR="$bin_dir"
-    lab_exec node_a rm -rf "/tmp/idle-$label" "$out" >/dev/null 2>&1 || true
+    lab_exec node_a sh -c "rm -rf /tmp/idle-$label; : >$out" >/dev/null 2>&1 || true
     lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $(lab_binary node-wait) --name idle-$label --state-dir /tmp/idle-$label --interval-ms 5000 --seconds $((WINDOW + 60)) >$out 2>/dev/null"
-    # node-wait ends on its own after the window plus the time to see the map.
-    lab_compose_timeout $((WINDOW + 120)) exec -T node_a sh -c "while pgrep -f '[i]dle-$label' >/dev/null; do sleep 2; done" >/dev/null 2>&1
-    lab_exec node_a cat "$out" | python3 -c '
-import json, sys
+    # Read until the first complete window. The extra minute in node-wait
+    # is a budget for map propagation, not part of the measurement.
+    lab_compose_timeout $((WINDOW + 120)) exec -T node_a python3 -c '
+import json, sys, time
 peers, window = int(sys.argv[1]), int(sys.argv[2])
-lines = [json.loads(line) for line in sys.stdin if line.startswith("{")]
-status = [line for line in lines if line.get("event") == "status"]
-# The window starts once the map shows the background nodes.
-start = next((s for s in status if len(s["peers"]) >= peers), None)
-if start is None:
-    most = max((len(s["peers"]) for s in status), default=0)
-    print(f"short {most}")
-    sys.exit(0)
-end = next((s for s in status if s["elapsed_s"] >= start["elapsed_s"] + window), None)
-if end is None:
+start = None
+most = 0
+deadline = time.monotonic() + window + 60
+while time.monotonic() < deadline:
+    with open(sys.argv[3]) as stream:
+        rows = [json.loads(line) for line in stream if line.startswith("{") and line.endswith("\n")]
+    status = [s for s in rows if s.get("event") == "status"]
+    most = max([most] + [len(s["peers"]) for s in status])
+    start = next((s for s in status if len(s["peers"]) >= peers), None)
+    if start:
+        end = next((s for s in status if s["elapsed_s"] >= start["elapsed_s"] + window), None)
+        if end:
+            break
+    time.sleep(1)
+else:
+    if start is None:
+        print(f"short {most}")
     sys.exit(0)
 seconds = end["elapsed_s"] - start["elapsed_s"]
 online = sum(1 for p in end["peers"] if p["online"])
 rate = (end["pings_sent"] - start["pings_sent"]) / seconds
 count = len(end["peers"])
 print(f"{rate:.2f} {count} {online}")
-' "$PEERS" "$WINDOW"
+' "$PEERS" "$WINDOW" "$out"
     lab_stop_one node_a
 }
 

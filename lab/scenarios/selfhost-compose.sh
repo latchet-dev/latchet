@@ -50,7 +50,7 @@ cleanup_stale_resources() {
     local stale
     docker rm -f "$web_app_ctr" "$web_ctr" "$client_ctr" "$neg_state_ctr" "${compose_project}-relay-ver" >/dev/null 2>&1 || true
     if [ -n "$work" ] && [ -f "$work/compose.yml" ]; then
-        docker compose -p "$compose_project" -f "$work/compose.yml" down -v --remove-orphans >/dev/null 2>&1 || true
+        docker compose -p "$compose_project" -f "$work/compose.yml" down --remove-orphans >/dev/null 2>&1 || true
     fi
     stale="$(docker ps -aq --filter "label=com.docker.compose.project=${compose_project}" 2>/dev/null || true)"
     if [ -n "$stale" ]; then

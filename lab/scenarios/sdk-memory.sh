@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # sdk-memory: resident memory of every SDK, in a small and in a large network.
 #
 # For each network size, one process per SDK (the Rust SDK, the CLI daemon, the
@@ -97,7 +98,7 @@ LATCHET="$(lab_binary latchet)"
 # Background nodes use the other NATs and the WAN host. The control plane admits
 # 10 registrations per source address per minute, so each host starts one
 # background node every SPACING seconds.
-HOSTS="node_b node_c node_d node_e node_f node_wan"
+HOSTS="node_b node_c node_d node_e node_f node_wan node_j node_k node_l node_m node_p node_n node_o"
 SPACING=7
 PREFIX="${LATCHET_LAB_PROJECT}-p4-"
 NODE_CTR="${PREFIX}node"
@@ -168,7 +169,8 @@ wait_event() {
 # heap field is never collapsed by shell whitespace splitting).
 sample_both() {
     box "$1" sh -c 'max_rss=0; max_heap=""; max_threads=0
-for _ in 1 2 3; do
+for sample in 1 2 3; do
+    [ "$sample" = 1 ] || sleep 0.5
     status=$(cat /proc/$(cat /tmp/mem/pid)/status 2>/dev/null || true)
     v=$(printf "%s\n" "$status" | awk "/^VmRSS:/ {print \$2}")
     t=$(printf "%s\n" "$status" | awk "/^Threads:/ {print \$2}")
@@ -185,7 +187,6 @@ for _ in 1 2 3; do
             fi
         fi
     fi
-    sleep 0.5
 done
 printf "%s|%s|%s\n" "$max_rss" "$max_heap" "$max_threads"' | tr -d '\r'
 }
@@ -441,7 +442,7 @@ control_start() { # COMMAND
 }
 
 start_go() {
-    printf 'echo $$ > /tmp/mem/pid\nexport %s\nexec /tmp/memory --name memory-go %s >/tmp/mem/out 2>/tmp/mem/err\n' \
+    printf 'echo $$ > /tmp/mem/pid\nexport %s\nexec /probes/memory --name memory-go %s >/tmp/mem/out 2>/tmp/mem/err\n' \
         "$JOIN" "$ARGS"
 }
 
@@ -466,11 +467,62 @@ wanted() {
     esac
 }
 
+build_go() {
+    if ! docker image inspect "$GO_IMAGE" >/dev/null 2>&1; then
+        return 1
+    elif ! timeout 1800 docker run --rm -v "$SOURCE":/work -w /work "$GO_IMAGE" bash -c 'bash bindings/go/build.sh --track-alloc' >"$WORK/go-build.log" 2>&1; then
+        return 1
+    fi
+    mkdir -p "$WORK/go-bin"
+    docker run --rm -v "$SOURCE/bindings/go":/app:ro -v "$SOURCE/lab/helpers":/helpers:ro \
+        -v "$WORK/go-bin":/out "$GO_IMAGE" bash -c 'mkdir -p /tmp/control-src && cd /tmp/control-src && cp /helpers/memory_control.go main.go && printf "module control\n\ngo 1.21\n" > go.mod && go build -o /out/control . && cd /app && go build -o /out/memory ./lab/memory' >>"$WORK/go-build.log" 2>&1
+}
+
+build_kotlin() {
+    if ! docker image inspect "$KOTLIN_IMAGE" >/dev/null 2>&1; then
+        return 1
+    elif ! timeout 3000 docker run --rm -v "$SOURCE":/work -w /work/bindings/kotlin \
+        -v latchet-cargo-registry:/usr/local/cargo/registry -v latchet-cargo-git:/usr/local/cargo/git \
+        -v latchet-kotlin-cargo-target:/target -e CARGO_TARGET_DIR=/target -v latchet-kotlin-gradle:/gradle-home \
+        "$KOTLIN_IMAGE" bash -c 'bash build.sh --jvm --track-alloc && gradle --no-daemon --console=plain :jvm:memoryDist' >"$WORK/kotlin-build.log" 2>&1; then
+        return 1
+    fi
+}
+
+build_android() {
+    if [ ! -e /dev/kvm ]; then
+        return 1
+    elif ! prepare_android; then
+        return 1
+    fi
+}
+
+build_swift() {
+    if ! docker image inspect "$SWIFT_IMAGE" >/dev/null 2>&1; then
+        return 1
+    elif ! timeout 3000 docker run --rm -v "$SOURCE":/work -w /work/bindings/swift \
+        -v latchet-swift-cargo-registry:/usr/local/cargo/registry -v latchet-swift-cargo-git:/usr/local/cargo/git \
+        -v latchet-swift-cargo-target:/target -e CARGO_TARGET_DIR=/target -v latchet-swift-memory-build:/swiftbuild \
+        "$SWIFT_IMAGE" bash -c 'bash build.sh --track-alloc && cd lab/memory && swift build -c release --scratch-path /swiftbuild -Xlinker -L/work/bindings/swift/lib/linux-x86_64' >"$WORK/swift-build.log" 2>&1; then
+        return 1
+    fi
+}
+
 # Finds or builds the tracking-allocator library probes (without touching shipped
 # dist wheels or npm tarballs). Containers come per network size, because each
 # size recreates the lab.
 find_artifacts() {
     local dev_image="${LATCHET_DEV_IMAGE:-latchet-lab-dev:local}"
+    # Separate target directories let these builds overlap. Python and Node
+    # share a Cargo target, as do the two Kotlin variants.
+    local sdk
+    local -A builds=()
+    for sdk in go kotlin swift; do
+        if wanted "$sdk"; then
+            "build_$sdk" &
+            builds[$sdk]=$!
+        fi
+    done
     WHEEL="${SDK_MEMORY_PYTHON_WHEEL:-}"
     PACKAGE="${SDK_MEMORY_NODE_PACKAGE:-}"
     if wanted python; then
@@ -521,47 +573,15 @@ find_artifacts() {
             fi
         fi
     fi
-    if wanted go; then
-        if ! docker image inspect "$GO_IMAGE" >/dev/null 2>&1; then
-            record go "FAIL(no $GO_IMAGE image)"
-            SDKS="${SDKS/go/}"
-        elif ! timeout 1800 docker run --rm -v "$SOURCE":/work -w /work "$GO_IMAGE" bash -c 'bash bindings/go/build.sh --track-alloc' >"$WORK/go-archive.log" 2>&1; then
-            record go "FAIL(static library did not build; see $WORK/go-archive.log)"
-            SDKS="${SDKS/go/}"
+    for sdk in "${!builds[@]}"; do
+        if ! wait "${builds[$sdk]}"; then
+            record "$sdk" "FAIL(probe build failed; see $WORK/$sdk-build.log)"
+            SDKS="${SDKS/$sdk/}"
         fi
-    fi
-    if wanted kotlin; then
-        if ! docker image inspect "$KOTLIN_IMAGE" >/dev/null 2>&1; then
-            record kotlin "FAIL(no $KOTLIN_IMAGE image; run lab/scenarios/sdk-kotlin.sh once to build it)"
-            SDKS="${SDKS/kotlin/}"
-        elif ! timeout 3000 docker run --rm -v "$SOURCE":/work -w /work/bindings/kotlin \
-            -v latchet-cargo-registry:/usr/local/cargo/registry -v latchet-cargo-git:/usr/local/cargo/git \
-            -v latchet-kotlin-cargo-target:/target -e CARGO_TARGET_DIR=/target -v latchet-kotlin-gradle:/gradle-home \
-            "$KOTLIN_IMAGE" bash -c 'bash build.sh --jvm --track-alloc && gradle --no-daemon --console=plain :jvm:memoryDist' >"$WORK/kotlin-build.log" 2>&1; then
-            record kotlin "FAIL(the probe did not build; see $WORK/kotlin-build.log)"
-            SDKS="${SDKS/kotlin/}"
-        fi
-    fi
-    if wanted android; then
-        if [ ! -e /dev/kvm ]; then
-            record android "FAIL(this host has no /dev/kvm)"
-            SDKS="${SDKS/android/}"
-        elif ! prepare_android; then
-            record android "FAIL(the Android libraries did not build; see $WORK/android-build.log)"
-            SDKS="${SDKS/android/}"
-        fi
-    fi
-    if wanted swift; then
-        if ! docker image inspect "$SWIFT_IMAGE" >/dev/null 2>&1; then
-            record swift "FAIL(no $SWIFT_IMAGE image; run lab/scenarios/sdk-swift.sh once to build it)"
-            SDKS="${SDKS/swift/}"
-        elif ! timeout 3000 docker run --rm -v "$SOURCE":/work -w /work/bindings/swift \
-            -v latchet-swift-cargo-registry:/usr/local/cargo/registry -v latchet-swift-cargo-git:/usr/local/cargo/git \
-            -v latchet-swift-cargo-target:/target -e CARGO_TARGET_DIR=/target -v latchet-swift-memory-build:/swiftbuild \
-            "$SWIFT_IMAGE" bash -c 'bash build.sh --track-alloc && cd lab/memory && swift build -c release --scratch-path /swiftbuild -Xlinker -L/work/bindings/swift/lib/linux-x86_64' >"$WORK/swift-build.log" 2>&1; then
-            record swift "FAIL(the probe did not build; see $WORK/swift-build.log)"
-            SDKS="${SDKS/swift/}"
-        fi
+    done
+    if wanted android && ! build_android; then
+        record android "FAIL(Android probe build failed; check /dev/kvm and $WORK/android-build.log)"
+        SDKS="${SDKS/android/}"
     fi
 }
 
@@ -590,8 +610,7 @@ prepare_go() {
     docker rm -f "$GO_CTR" >/dev/null 2>&1 || true
     timeout 120 docker run -e LATCHET_DATA_PLANE_THREAD -d --name "$GO_CTR" --network "container:$MEASURED_HOST" \
         -v "$SOURCE/bindings/go":/app:ro -v "$SOURCE/lab/helpers":/helpers:ro -v "$SECRETS_DIR":/lab-secrets:ro -w /app \
-        "$GO_IMAGE" sleep infinity >/dev/null || return 1
-    docker exec "$GO_CTR" bash -c 'mkdir -p /tmp/control-src && cd /tmp/control-src && cp /helpers/memory_control.go main.go && printf "module control\n\ngo 1.21\n" > go.mod && go build -o /tmp/control . && cd /app && go build -o /tmp/memory ./lab/memory' >"$WORK/go-build.log" 2>&1
+        -v "$WORK/go-bin":/probes:ro "$GO_IMAGE" sleep infinity >/dev/null
 }
 
 # The JVM and Swift containers join node_a's network namespace too. The JVM
@@ -685,11 +704,13 @@ build_network() { # SIZE
         [ "$count" -gt 0 ] && start_background "$service" "$first" "$count"
         first=$((first + count))
     done
-    sleep $((per_host * SPACING + 30))
+    # The last batch starts after per_host - 1 intervals. The map is
+    # authoritative once those joins have started.
+    if (( per_host > 1 )); then sleep $(((per_host - 1) * SPACING)); fi
     # The map check joins as one more node, then the measured node and the echo
     # service are both listed, so a full map holds the background nodes and the
     # echo service.
-    for _ in 1 2 3 4 5 6; do
+    for _ in 1 2 3 4 5 6 7 8; do
         seen="$(map_size)"
         [ "${seen:-0}" -ge $((background + 1)) ] && break
         sleep 20
@@ -766,7 +787,7 @@ else:
     if wanted go; then
         if prepare_go; then
             if [ "$size" = "${SIZES%% *}" ]; then
-                measure_gc_sdk "$size" go ctr:"$GO_CTR" "$(control_start /tmp/control)" control_
+                measure_gc_sdk "$size" go ctr:"$GO_CTR" "$(control_start /probes/control)" control_
             fi
             measure_gc_sdk "$size" go ctr:"$GO_CTR" "$(start_go)"
         else

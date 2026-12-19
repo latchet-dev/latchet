@@ -203,7 +203,7 @@ fi
 # --- archives and static checks ---------------------------------------------
 
 progress "building the C library for linux/amd64 and linux/arm64"
-if run_go_image 'bash bindings/go/build.sh --targets "linux/amd64 linux/arm64"' >/tmp/s16-build.log 2>&1; then
+if [[ ${LAB_PARALLEL:-0} == 1 ]] || run_go_image 'bash bindings/go/build.sh --targets "linux/amd64 linux/arm64"' >/tmp/s16-build.log 2>&1; then
     amd64_size=$(wc -c < "$GO_DIR/lib/linux_amd64/liblatchet_ffi.a" 2>/dev/null || echo 0)
     arm64_size=$(wc -c < "$GO_DIR/lib/linux_arm64/liblatchet_ffi.a" 2>/dev/null || echo 0)
     if [ "$amd64_size" -gt 0 ] && [ "$arm64_size" -gt 0 ]; then
@@ -308,7 +308,7 @@ python_ready=false
 python_wheel="$(ls -t "$PYTHON_DIR"/dist/latchet-*abi3*.whl 2>/dev/null | head -1)"
 if [ -z "$python_wheel" ]; then
     progress "building the Python wheel the peer needs"
-    if run_in_build_env 'cd bindings/python && bash build.sh' >/tmp/s16-python.log 2>&1; then
+    if [[ ${LAB_PARALLEL:-0} == 1 ]] || run_in_build_env 'cd bindings/python && bash build.sh' >/tmp/s16-python.log 2>&1; then
         python_wheel="$(ls -t "$PYTHON_DIR"/dist/latchet-*abi3*.whl 2>/dev/null | head -1)"
     fi
 fi
@@ -332,7 +332,7 @@ node_ready=false
 node_package="$(ls -t "$NODE_DIR"/dist/*.tgz 2>/dev/null | head -1)"
 if [ -z "$node_package" ]; then
     progress "building the Node package the peer needs"
-    if run_in_build_env 'cd bindings/node && bash build.sh --pack' >/tmp/s16-node.log 2>&1; then
+    if [[ ${LAB_PARALLEL:-0} == 1 ]] || run_in_build_env 'cd bindings/node && bash build.sh --pack' >/tmp/s16-node.log 2>&1; then
         node_package="$(ls -t "$NODE_DIR"/dist/*.tgz 2>/dev/null | head -1)"
     fi
 fi

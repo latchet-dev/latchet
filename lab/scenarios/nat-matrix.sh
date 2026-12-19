@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # nat-matrix: every pair of NAT behaviours (full cone, restricted cone, port
 # restricted cone, symmetric, carrier NAT, UDP blocked), plus two hosts behind
 # one hairpinning NAT, connects through the relay and either upgrades to a

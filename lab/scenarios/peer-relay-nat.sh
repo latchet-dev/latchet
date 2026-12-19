@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # peer-relay-nat: NAT-behind daemon R relays encrypted QUIC traffic between two
 # symmetric-NAT peers A and B with zero policy rules between R and {A, B}.
 #

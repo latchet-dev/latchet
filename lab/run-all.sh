@@ -1,64 +1,114 @@
 #!/usr/bin/env bash
-# Run every lab scenario and write the summary to target/lab-work/lab.json.
-# Usage: lab/run-all.sh [scenario-name-filter]
-#
-# Refresh example binaries required by the selected scenarios.
+# Run the lab and write lab.json. Usage: lab/run-all.sh [-j N] [filter | --exact NAME...]
 set -uo pipefail
+if [[ ${1:-} == -j ]]; then
+    exec python3 "$(dirname "$0")/lib/parallel.py" "$@"
+fi
 source "$(dirname "$0")/lib.sh"
 
-filter="${1:-}"
-# Keep the topology reserved for the full scenario run.
 if [ "${LAB_LOCK_HELD:-0}" != "1" ]; then
     exec "$LAB_DIR/lock.sh" "$0" "$@"
 fi
-mkdir -p "$LAB_WORK_DIR"
-tmp="$(mktemp)"
-trap 'rm -f "$tmp"' EXIT
+mkdir -p "$LAB_WORK_DIR" || exit 1
+if [[ ${1:-} == --exact ]]; then
+    shift
+    names=("$@")
+    for name in "${names[@]}"; do
+        if [[ ! $name =~ ^[a-z0-9-]+$ || ! -f $LAB_DIR/scenarios/$name.sh ]]; then
+            echo "Unknown scenario: $name" >&2
+            exit 2
+        fi
+    done
+else
+    filter="${1:-}"
+    names=()
+    for script in "$LAB_DIR"/scenarios/*.sh; do
+        name="$(basename "$script" .sh)"
+        [[ $name == *"$filter"* ]] || continue
+        case "$name" in
+            nat-matrix|roam-matrix) [[ $name == "$filter" ]] || continue ;;
+        esac
+        names+=("$name")
+    done
+fi
 
-if [ "${LATCHET_SKIP_PREFLIGHT:-0}" != "1" ]; then
+selected() {
+    local candidate
+    for candidate in "$@"; do
+        [[ " ${names[*]} " == *" $candidate "* ]] && return 0
+    done
+    return 1
+}
+
+phase="${LAB_PHASE:-serial}"
+if [[ $phase == serial && ${LATCHET_SKIP_PREFLIGHT:-0} != 1 ]]; then
     bash "$LAB_DIR/preflight.sh" || exit 1
 fi
-
-# The scenarios assume the topology is up and configured.
-if ! lab_compose ps --services --status running 2>/dev/null | grep -q .; then
+if [[ $phase == build ]]; then
     bash "$LAB_DIR/build-binaries.sh" || exit 1
+    if selected agent-kit agent-kit-evals node-sdk go-sdk shutdown-delivery sdk-regressions udp-languages python-sdk sandbox; then
+        lab_dev_run /work bash bindings/python/build.sh || exit 1
+    fi
+    if selected agent-kit agent-kit-evals node-sdk go-sdk shutdown-delivery sdk-regressions udp-languages router; then
+        lab_dev_run /work/bindings/node bash build.sh --pack || exit 1
+    fi
+    if selected go-sdk sdk-regressions udp-languages; then
+        go_image="${LATCHET_GO_IMAGE:-latchet-lab-go:local}"
+        if ! docker image inspect "$go_image" >/dev/null 2>&1; then
+            docker build --build-arg GO_IMAGE="${LATCHET_GO_BASE_IMAGE:-$(lab_registry_prefix)golang:1.25-bookworm}" \
+                -t "$go_image" "$ROOT_DIR/bindings/go/lab" || exit 1
+        fi
+        targets=linux/amd64
+        if selected go-sdk; then targets+=" linux/arm64"; fi
+        docker run --rm -v "$ROOT_DIR":/work -w /work \
+            -v latchet-cargo-registry:/usr/local/cargo/registry \
+            -v latchet-cargo-git:/usr/local/cargo/git \
+            -v "$ROOT_DIR/target/lab-go":/target -e CARGO_TARGET_DIR=/target \
+            "$go_image" bash bindings/go/build.sh --targets "$targets" || exit 1
+    fi
+    if selected profiles get-script get-upgrade; then
+        bash "$LAB_DIR/build-binaries.sh" musl || exit 1
+    fi
+elif ! lab_compose ps --services --status running 2>/dev/null | grep . >/dev/null; then
+    if [[ $phase == serial ]]; then
+        bash "$LAB_DIR/build-binaries.sh" || exit 1
+    fi
     bash "$LAB_DIR/up.sh" --no-check >/dev/null || exit 1
 fi
+if [[ $phase == start ]]; then exit 0; fi
 
-# Ask Cargo to check freshness; old binaries can still be executable.
-if [[ router == *"$filter"* ]]; then
-    bash "$ROOT_DIR/examples/customer-connector/vendor/build.sh" || exit 1
-fi
-if [[ sandbox-delegation == *"$filter"* ]]; then
-    bash "$ROOT_DIR/examples/agent-sandbox/build.sh" || exit 1
-fi
-if [[ cross-org == *"$filter"* || cross-org-adversarial == *"$filter"* || cross-org-audit == *"$filter"* ]]; then
-    connector_build="$ROOT_DIR/examples/customer-connector/connector/build.sh"
-    if command -v cargo >/dev/null 2>&1; then
-        bash "$connector_build" --lab || exit 1
-    else
-        lab_dev_run /work bash examples/customer-connector/connector/build.sh --lab || exit 1
+prepare_examples() {
+    # Ask Cargo to check freshness; old binaries can still be executable.
+    if selected router; then
+        bash "$ROOT_DIR/examples/customer-connector/vendor/build.sh" || exit 1
     fi
-fi
-if [[ systemd == *"$filter"* ]]; then
-    bash "$LAB_DIR/build-binaries.sh" panic-test || exit 1
-fi
-if [[ subagent-delegation == *"$filter"* ]]; then
-    bash "$ROOT_DIR/examples/agent-subagents/build.sh" || exit 1
-fi
+    if selected sandbox-delegation; then
+        bash "$ROOT_DIR/examples/agent-sandbox/build.sh" || exit 1
+    fi
+    if selected cross-org cross-org-adversarial cross-org-audit; then
+        connector_build="$ROOT_DIR/examples/customer-connector/connector/build.sh"
+        if command -v cargo >/dev/null 2>&1; then
+            bash "$connector_build" --lab || exit 1
+        else
+            lab_dev_run /work bash examples/customer-connector/connector/build.sh --lab || exit 1
+        fi
+    fi
+    if selected systemd; then
+        bash "$LAB_DIR/build-binaries.sh" panic-test || exit 1
+    fi
+    if selected subagent-delegation; then
+        bash "$ROOT_DIR/examples/agent-subagents/build.sh" || exit 1
+    fi
 
+}
+if [[ $phase != scenario ]]; then prepare_examples; fi
+if [[ $phase == build ]]; then exit 0; fi
+
+tmp="$(mktemp)"
+trap 'rm -f "$tmp"' EXIT
 failures=0
-for script in "$LAB_DIR"/scenarios/*.sh; do
-    name="$(basename "$script" .sh)"
-    case "$name" in
-        *"$filter"*) ;;
-        *) continue ;;
-    esac
-    # The two NAT measurements take hours and report numbers instead of a
-    # verdict on one behaviour: they run only when asked for by name.
-    case "$name" in
-        nat-matrix | roam-matrix) [ "$filter" = "$name" ] || continue ;;
-    esac
+for name in "${names[@]}"; do
+    script="$LAB_DIR/scenarios/$name.sh"
     rm -rf "$LAB_WORK_DIR/fail-logs/$name"
     start=$SECONDS
     output="$(bash "$script" 2>&1)"
@@ -90,6 +140,9 @@ for script in "$LAB_DIR"/scenarios/*.sh; do
     if [ "$status" -ne 0 ] || [ "$scenario_ok" != true ] || [ -n "$scenario_skipped" ]; then failures=$((failures + 1)); fi
 done
 
-python3 "$LAB_DIR/lib/summarize.py" "$tmp" "$LAB_WORK_DIR/lab.json"
-result=$?
-[ "$failures" -eq 0 ] && [ "$result" -eq 0 ]
+if [[ $phase == scenario ]]; then
+    cat "$tmp" > "$LAB_ROW" || exit 2
+else
+    python3 "$LAB_DIR/lib/summarize.py" "$tmp" "$LAB_WORK_DIR/lab.json" || exit 1
+fi
+[ "$failures" -eq 0 ]

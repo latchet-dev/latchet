@@ -118,7 +118,7 @@ wait_json_event() {
     local target="$1" file="$2" event="$3" timeout="${4:-60}"
     local deadline=$((SECONDS + timeout))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        if read_json_file "$target" "$file" | python3 -c '
+        if ready_output="$(read_json_file "$target" "$file")" && printf '%s\n' "$ready_output" | python3 -c '
 import json, sys
 wanted = sys.argv[1]
 for line in sys.stdin:
@@ -173,7 +173,7 @@ if [ -n "${W0_NODE_PACKAGE:-}" ]; then
     NODE_DIST="$(cd "$(dirname "$W0_NODE_PACKAGE")" && pwd)"
     PACKAGE="$(basename "$W0_NODE_PACKAGE")"
 else
-    if ! run_in_build_env 'cd bindings/node && bash build.sh --pack' >/tmp/s33-node.log 2>&1; then
+    if [[ ${LAB_PARALLEL:-0} != 1 ]] && ! run_in_build_env 'cd bindings/node && bash build.sh --pack' >/tmp/s33-node.log 2>&1; then
         lab_result "$SCENARIO" false "the Node package did not build"
         tail -5 /tmp/s33-node.log >&2
         exit 1
@@ -190,7 +190,7 @@ WHEEL=""
 if [ -n "${W0_PYTHON_WHEEL:-}" ]; then
     WHEEL="$W0_PYTHON_WHEEL"
 else
-    if run_in_build_env 'cd bindings/python && bash build.sh' >/tmp/s33-python.log 2>&1; then
+    if [[ ${LAB_PARALLEL:-0} == 1 ]] || run_in_build_env 'cd bindings/python && bash build.sh' >/tmp/s33-python.log 2>&1; then
         WHEEL="$(ls -t "$ROOT_DIR"/bindings/python/dist/latchet-*abi3*.whl 2>/dev/null | head -1)"
     fi
 fi
@@ -353,7 +353,7 @@ run_group() {
     *) return 0 ;;
     esac
     local failures=0 dial_failures=0 data_failures=0 exit_failures=0
-    local first_detail="" paths="" rep name client_name out status match
+    local first_detail="" paths="" rep name client_name out status match ready_output
     echo "shutdown-delivery: group $sdk $path cut=$CUT ($REPS x $BYTES bytes)" >&2
     for rep in $(seq 1 "$REPS"); do
         name="w0$(printf '%s%s%02d' "$sdk" "$path" "$rep" | tr -d '-')"
@@ -366,7 +366,7 @@ run_group() {
             stop_echo "$sdk" "$server" "$port"
             continue
         fi
-        SERVER_NAME="$(event_field "$(read_json_file "$server" "/tmp/w0-$name.out")" listening name)"
+        SERVER_NAME="$(event_field "$ready_output" listening name)"
         client_name="w0$(printf '%s%s%02dc' "$sdk" "$path" "$rep" | tr -d '-')"
         out="$(dial_echo "$sdk" "$client" "$client_name" "$SERVER_NAME" "$port")"
         status=$?

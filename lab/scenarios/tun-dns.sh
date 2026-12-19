@@ -104,6 +104,10 @@ sys.exit(0 if document.get("control", {}).get("state") == "registered" else 1)' 
 # were built would make this scenario test the previous behaviour, so build them
 # under the lab lock when the flags are missing.
 if ! lab_compose exec -T node_a "$LATCHET" up --help 2>/dev/null | grep -q -- '--dns'; then
+    if [[ ${LAB_PARALLEL:-0} == 1 ]]; then
+        lab_result "$SCENARIO" false "the prebuilt CLI did not report --dns"
+        exit 1
+    fi
     echo "tun-dns: rebuilding lab binaries for --dns" >&2
     if ! bash "$LAB_DIR/build-binaries.sh" >/tmp/s28-build.log 2>&1; then
         tail -20 /tmp/s28-build.log >&2 || true

@@ -210,7 +210,7 @@ done
 
 # The package is built from the repository with the project toolchain, the same
 # way the lab binaries are built.
-if ! run_in_build_env 'cd bindings/node && bash build.sh --pack' >/tmp/s13-build.log 2>&1; then
+if [[ ${LAB_PARALLEL:-0} != 1 ]] && ! run_in_build_env 'cd bindings/node && bash build.sh --pack' >/tmp/s13-build.log 2>&1; then
     lab_result "$SCENARIO" false "the Node package did not build"
     tail -20 /tmp/s13-build.log >&2
     exit 1
@@ -330,7 +330,7 @@ if [ -f "$PYTHON_DIR/lab/node_probe.py" ]; then
     # The wheel must come from this tree: a wheel left from an older build would
     # make the Python leg run a different SDK than the Node and Rust legs.
     python_wheel=""
-    if run_in_build_env 'cd bindings/python && bash build.sh' >/tmp/s13-python.log 2>&1; then
+    if [[ ${LAB_PARALLEL:-0} == 1 ]] || run_in_build_env 'cd bindings/python && bash build.sh' >/tmp/s13-python.log 2>&1; then
         python_wheel="$(ls -t "$PYTHON_DIR"/dist/latchet-*abi3*.whl 2>/dev/null | head -1)"
     fi
     if [ -n "$python_wheel" ]; then

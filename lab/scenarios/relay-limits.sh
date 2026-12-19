@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # relay-limits: two networks share one public relay and neither can
 # starve the other.
 #

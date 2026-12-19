@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # interactive-under-load: small request round trips between two nodes stay quick
 # while a bulk transfer fills the same session on a 10 Mbit/s path.
 #

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # peer-relay-chain: node A (blocked from platform relay P_r) reaches node B via
 # direct UDP to peer relay R chained with platform relay P_r (A -UDP-> R -P_r-> B).
 #

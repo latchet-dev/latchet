@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # roam-matrix: a node changes network while a peer is talking to it. Four ways
 # of changing (port restricted NAT to carrier NAT, carrier NAT to port restricted
 # NAT, port restricted NAT to the same NAT with a new address, and the network

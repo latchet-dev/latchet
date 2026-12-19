@@ -184,7 +184,7 @@ pcompose down --remove-orphans >/dev/null 2>&1 || true
 # start, and the bind mount is recreated before the server writes into it.
 rm -rf "${SCRATCH:?}/server"/* 2>/dev/null || true
 rm -f "$SCRATCH"/drafts/*.json 2>/dev/null || true
-if ! bash "$LAB_DIR/build-binaries.sh" musl >"$SCRATCH/logs/build-musl.log" 2>&1; then
+if [[ ${LAB_PARALLEL:-0} != 1 ]] && ! bash "$LAB_DIR/build-binaries.sh" musl >"$SCRATCH/logs/build-musl.log" 2>&1; then
     lab_result "$SCENARIO" false "the musl build failed; see target/lab-work/profiles/logs/build-musl.log"
     exit 1
 fi

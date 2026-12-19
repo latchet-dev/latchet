@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # power-modes: what an idle node sends in ten minutes without a power mode
 # (the desktop default), in the foreground mode, in the background mode and in
 # the silent mode, and whether each recovers as specified afterwards.
@@ -197,13 +198,15 @@ fi
 
 lab_exec node_wan sh -c "rm -rf /tmp/$PEER" >/dev/null 2>&1 || true
 lab_exec_detached node_wan sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $CURRENT_BIN_DIR/node-wait --name $PEER --state-dir /tmp/$PEER --interval-ms 60000 >/tmp/$PEER.out 2>/tmp/$PEER.log"
-sleep 10
+if ! lab_wait_for_text node_wan "/tmp/$PEER.out" '"event":"joined"' 30; then
+    lab_result "$SCENARIO" false "desktop peer did not join"
+    exit 1
+fi
 
 declare -A HOST=([default]=node_l [foreground]=node_m [background]=node_roam [silent]=node_k)
 declare -A START
 for mode in default foreground background silent; do
     start_measured "${HOST[$mode]}" "$mode" "$mode" "$CURRENT_BIN_DIR"
-    sleep 7
 done
 for mode in default foreground background silent; do
     if ! START[$mode]="$(window_start "${HOST[$mode]}" "$mode")"; then

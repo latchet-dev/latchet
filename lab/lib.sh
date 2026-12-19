@@ -6,7 +6,7 @@
 # never removes volumes and never touches anything not named by the compose
 # file in this directory.
 
-# Optional slot (1..50) to run multiple independent labs in parallel without
+# Optional slot (1..55) to run multiple independent labs in parallel without
 # colliding on subnets, container names, lock files, or work directories.
 # Operators can also set LAB_SUBNET_PREFIX (e.g. "10.210"), LAB_SUBNET6_PREFIX
 # (e.g. "fd10"), LATCHET_LAB_PROJECT, LAB_LOCK, and LAB_WORK_SUBDIR directly.
@@ -128,6 +128,17 @@ lab_dev_run() {
 }
 
 lab_compose() {
+    # Every service has an explicit container name. Avoid loading the whole
+    # compose model for each poll. Leave option parsing to Compose.
+    if [[ ${LAB_PARALLEL:-0} == 1 && $1 == exec && ${2:-} == -T ]]; then
+        if [[ ${3:-} =~ ^[a-z][a-z0-9_]*$ ]]; then
+            docker exec -i "$LATCHET_LAB_PROJECT-${3//_/-}" "${@:4}"
+            return
+        elif [[ ${3:-} == -d && ${4:-} =~ ^[a-z][a-z0-9_]*$ ]]; then
+            docker exec -d "$LATCHET_LAB_PROJECT-${4//_/-}" "${@:5}"
+            return
+        fi
+    fi
     docker compose -p "$LATCHET_LAB_PROJECT" -f "$LAB_DIR/compose.yml" "$@"
 }
 

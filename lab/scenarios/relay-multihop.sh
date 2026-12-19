@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# lab: exclusive
 # relay-multihop: exercise 3-relay multihop forwarding over real tc-shaped links
 # and mid-stream relay failover without dropping an active stream.
 #
