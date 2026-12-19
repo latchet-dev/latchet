@@ -435,7 +435,7 @@ check_secret "$user_key" "$output"
 # The container PATH lacks ~/.local/bin: the installer gives the line for the
 # login shell and uses the full path in the next step.
 # shellcheck disable=SC2088
-check_block "$output" '~/.local/bin is not on your PATH. To run latchet by name, run this and open a new terminal:' "echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
+check_block "$output" '~/.local/bin is not on your PATH (the installer does not edit your shell profile). To run latchet by name, run this and open a new terminal:' "echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
 check_block "$output" 'Publish a port so others can reach it:' '/home/installer/.local/bin/latchet expose add PORT'
 # Alpine has no systemd, so the node runs in the background and the installer
 # says it will not come back after a reboot.
