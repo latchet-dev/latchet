@@ -6,7 +6,8 @@
 # The previous release is the published 0.1.1 CLI (lab_old_node_binary in
 # lab/lib.sh; OLD_NODE_BINARY overrides it) and a 0.1.1 control plane
 # (OLD_SERVER_BINARY, a latchet-server built from the last 0.1.1 commit):
-#   git archive cecaed7 | tar -x -C DIR && (cd DIR && cargo build --release -p latchet-server)
+#   git clone https://github.com/latchet-dev/latchet-server DIR && git -C DIR checkout 21d03fd &&
+#     (cd DIR && cargo build --release -p latchet-server)
 #
 #   background    a 0.1.1 node runs in the background of a user without a user
 #                 service; the installer replaces it, the new node comes back

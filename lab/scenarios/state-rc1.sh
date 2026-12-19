@@ -14,7 +14,8 @@
 # lab_old_node_binary in lab/lib.sh; OLD_NODE_BINARY overrides it). The release
 # archives hold no control plane, so OLD_SERVER_BINARY must name a 0.1.1
 # latchet-server built from the last 0.1.1 commit:
-#   git archive cecaed7 | tar -x -C DIR && (cd DIR && cargo build --release -p latchet-server)
+#   git clone https://github.com/latchet-dev/latchet-server DIR && git -C DIR checkout 21d03fd &&
+#     (cd DIR && cargo build --release -p latchet-server)
 #
 # Usage: OLD_SERVER_BINARY=DIR/target/release/latchet-server lab/scenarios/state-rc1.sh
 set -euo pipefail
