@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from contextlib import ExitStack
 
@@ -139,7 +140,10 @@ def main():
         solo = [n for n in ordered if exclusive(n)]
         shared = [n for n in ordered if n not in solo]
         slots = slots[:max(1, len(shared))]
+        started = time.monotonic()
         run(first, "build", ordered)
+        print(f"Build finished in {time.monotonic() - started:.1f}s", flush=True)
+        started = time.monotonic()
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         # Each topology starts dozens of systemd scopes on the host.
         with ThreadPoolExecutor(min(2, len(slots))) as pool:
@@ -148,7 +152,10 @@ def main():
                 task.result()
         with ThreadPoolExecutor(len(slots)) as pool:
             failed = schedule(pool, slots, shared, tmp)
+            print(f"Parallel phase finished in {time.monotonic() - started:.1f}s", flush=True)
+            started = time.monotonic()
             failed |= schedule(pool, slots[:1], solo, tmp)
+            print(f"Exclusive phase finished in {time.monotonic() - started:.1f}s", flush=True)
         rows = tmp / "rows.tsv"
         rows.write_bytes(b"".join((tmp / n).read_bytes() for n in sorted(names)))
         result = subprocess.run([sys.executable, LAB / "lib/summarize.py", rows, output])

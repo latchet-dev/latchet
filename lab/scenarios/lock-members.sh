@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# lab: exclusive
+# Both the topology reset and the membership checks have fixed deadlines.
 # Exercise signed member limits, member expiry, and session recovery on live nodes.
 # Usage: bash lab/lock.sh bash lab/scenarios/lock-members.sh
 set -euo pipefail
