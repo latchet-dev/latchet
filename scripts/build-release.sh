@@ -60,16 +60,20 @@ CARGO="${CARGO:-cargo}"
 
 INSTALLER_DIST="${INSTALLER_DIST:-$ROOT/dist/installer}"
 
+# Keep the CLI and its companion programs in one build directory even
+# when the CLI adds flags. Each invocation copies all binaries from it.
+BUILD_SUFFIX="${RELEASE_RUSTFLAGS:+-flags}"
+
 # Run a command in the target's pinned Linux build image with /work mounted.
 in_build_image() {
     local target="$1"; shift
     local image="$BUILD_IMAGE" dockerfile="$ROOT/scripts/release-build.Dockerfile"
-    local target_dir="/work/target/build-image${RELEASE_RUSTFLAGS:+-flags}"
+    local target_dir="/work/target/build-image$BUILD_SUFFIX"
     if [ "$target" = riscv64gc-unknown-linux-gnu ]; then
         image="$BUILD_IMAGE_RISCV64"
         dockerfile="$ROOT/scripts/release-build-riscv64.Dockerfile"
         # Debian 12 proc macros/build scripts cannot execute in Debian 11 later.
-        target_dir="/work/target/build-image-riscv64${RELEASE_RUSTFLAGS:+-flags}"
+        target_dir="/work/target/build-image-riscv64$BUILD_SUFFIX"
     fi
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         docker build --build-arg "REGISTRY_PREFIX=${REGISTRY_PREFIX:-}" \
@@ -143,10 +147,16 @@ build_linux() {
         esac
     done
     if [ "$cli" = true ]; then
-        # Optimise the entire Linux CLI dependency graph for installer size.
-        # The package overrides for QUIC and ring still take precedence.
-        CARGO_PROFILE_RELEASE_PANIC="$CLI_PANIC" build_linux_once "$target" \
-            --config 'profile.release.opt-level="z"' -p latchet-cli ${options[@]+"${options[@]}"}
+        local opt=z cli_flags="${RELEASE_RUSTFLAGS:-}"
+        if [ "$target" = x86_64-unknown-linux-gnu ]; then
+            # z costs direct TUN throughput here. Limit inlining just enough
+            # to fit the installer with the pinned Rust toolchain.
+            opt=s
+            cli_flags="${cli_flags:+$cli_flags }-C llvm-args=-inline-threshold=49"
+        fi
+        RELEASE_RUSTFLAGS="$cli_flags" CARGO_PROFILE_RELEASE_PANIC="$CLI_PANIC" \
+            build_linux_once "$target" --config "profile.release.opt-level=\"$opt\"" \
+                -p latchet-cli ${options[@]+"${options[@]}"}
     fi
     if [ "$cli" = false ] || [ "$others" = true ]; then
         build_linux_once "$target" ${packages[@]+"${packages[@]}"} ${options[@]+"${options[@]}"}
@@ -253,7 +263,9 @@ PY
         install -m 0644 "$ROOT/packaging/$unit" "$scratch/payload/$unit"
     fi
     archive="latchet-$os-$arch$libc.$format"
-    if [ "$format" = zip ]; then
+    if [ "$target" = x86_64-unknown-linux-gnu ]; then
+        COPYFILE_DISABLE=1 tar -cf - -C "$scratch/payload" "$exe" "$unit" | gzip -9 >"$scratch/$archive"
+    elif [ "$format" = zip ]; then
         python3 -m zipfile -c "$scratch/$archive" "$scratch/payload/$exe"
     else
         # COPYFILE_DISABLE=1 stops macOS BSD tar from adding AppleDouble ._* metadata entries.
