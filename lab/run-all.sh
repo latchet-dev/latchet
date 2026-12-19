@@ -44,6 +44,18 @@ phase="${LAB_PHASE:-serial}"
 if [[ $phase == serial && ${LATCHET_SKIP_PREFLIGHT:-0} != 1 ]]; then
     bash "$LAB_DIR/preflight.sh" || exit 1
 fi
+topology_running() {
+    if [[ $phase == serial ]]; then
+        lab_compose ps --services --status running 2>/dev/null | grep -q .
+    else
+        # relay-dnat removes just its five containers on exit.
+        local running expected
+        running="$(lab_compose ps --services --status running | sort)" || return 1
+        expected="$(lab_compose config --services | sort)" || return 1
+        [[ -n $running && $running == "$expected" ]]
+    fi
+}
+
 if [[ $phase == build ]]; then
     bash "$LAB_DIR/build-binaries.sh" || exit 1
     if selected agent-kit agent-kit-evals node-sdk go-sdk shutdown-delivery sdk-regressions udp-languages python-sdk sandbox; then
@@ -69,7 +81,7 @@ if [[ $phase == build ]]; then
     if selected profiles get-script get-upgrade; then
         bash "$LAB_DIR/build-binaries.sh" musl || exit 1
     fi
-elif ! lab_compose ps --services --status running 2>/dev/null | grep . >/dev/null; then
+elif ! topology_running; then
     if [[ $phase == serial ]]; then
         bash "$LAB_DIR/build-binaries.sh" || exit 1
     fi
