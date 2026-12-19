@@ -28,7 +28,7 @@ fi
 # target/panic-test/x86_64-unknown-linux-gnu/release, for the systemd scenario
 # to check what a panic in the daemon does. Release builds never carry it.
 if [ "${1:-}" = panic-test ]; then
-    export RELEASE_COPY_DIR="target/panic-test/x86_64-unknown-linux-gnu/release"
+    export RELEASE_COPY_DIR="${RELEASE_COPY_DIR:-target/panic-test/x86_64-unknown-linux-gnu/release}"
     bash "$ROOT_DIR/scripts/build-release.sh" --build-linux x86_64-unknown-linux-gnu -p latchet-cli --features test-panic
     exit
 fi

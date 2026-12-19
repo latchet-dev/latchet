@@ -75,6 +75,11 @@ in_build_image() {
         # Debian 12 proc macros/build scripts cannot execute in Debian 11 later.
         target_dir="/work/target/build-image-riscv64$BUILD_SUFFIX"
     fi
+    # The lab alternates aborting CLI and unwinding server builds. Isolate
+    # their build scripts and outputs so Cargo can reuse both profiles.
+    if [ "${LAB_PARALLEL:-0}" = 1 ]; then
+        target_dir+="-lab${CARGO_PROFILE_RELEASE_PANIC:+-cli}"
+    fi
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         docker build --build-arg "REGISTRY_PREFIX=${REGISTRY_PREFIX:-}" \
             -t "$image" -f "$dockerfile" "$ROOT/scripts" >&2
@@ -184,7 +189,7 @@ build_linux_once() {
             out="${RELEASE_COPY_DIR:-target/$0/release}" &&
             cargo build --release --target "$0" "$@" &&
             mkdir -p "$out" &&
-            find "$CARGO_TARGET_DIR/$0/release" -maxdepth 1 -type f -perm -u+x -exec cp -p {} "$out/" \;' \
+            find "$CARGO_TARGET_DIR/$0/release" -maxdepth 1 -type f -perm -u+x -exec cp -p -t "$out/" {} +' \
             "$target" "$@"
     fi
 }

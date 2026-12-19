@@ -56,12 +56,23 @@ topology_running() {
     fi
 }
 
+# The last run may have left a daemon using an old inode. Publish whole
+# files by rename, including when fewer slots participate in this run.
+build_programs() (
+    local variant="$1" destination="$2" staging
+    staging="$(mktemp -d "$ROOT_DIR/target/lab-bin.XXXXXXXX")" || exit 1
+    trap 'rm -rf "$staging"' EXIT
+    RELEASE_COPY_DIR="${staging#"$ROOT_DIR"/}" bash "$LAB_DIR/build-binaries.sh" "$variant" || exit 1
+    mkdir -p "$ROOT_DIR/target/$destination" || exit 1
+    mv "$staging"/* "$ROOT_DIR/target/$destination/"
+)
+
 if [[ $phase == build ]]; then
-    bash "$LAB_DIR/build-binaries.sh" || exit 1
-    if selected agent-kit agent-kit-evals node-sdk go-sdk shutdown-delivery sdk-regressions udp-languages python-sdk sandbox; then
+    build_programs gnu x86_64-unknown-linux-gnu/release || exit 1
+    if selected agent-kit node-sdk go-sdk shutdown-delivery sdk-regressions udp-languages python-sdk sandbox; then
         lab_dev_run /work bash bindings/python/build.sh || exit 1
     fi
-    if selected agent-kit agent-kit-evals node-sdk go-sdk shutdown-delivery sdk-regressions udp-languages router; then
+    if selected agent-kit node-sdk go-sdk shutdown-delivery sdk-regressions udp-languages router; then
         lab_dev_run /work/bindings/node bash build.sh --pack || exit 1
     fi
     if selected go-sdk sdk-regressions udp-languages; then
@@ -79,7 +90,7 @@ if [[ $phase == build ]]; then
             "$go_image" bash bindings/go/build.sh --targets "$targets" || exit 1
     fi
     if selected profiles get-script get-upgrade; then
-        bash "$LAB_DIR/build-binaries.sh" musl || exit 1
+        build_programs musl x86_64-unknown-linux-musl/release || exit 1
     fi
 elif ! topology_running; then
     if [[ $phase == serial ]]; then
@@ -87,7 +98,11 @@ elif ! topology_running; then
     fi
     bash "$LAB_DIR/up.sh" --no-check >/dev/null || exit 1
 fi
-if [[ $phase == start ]]; then exit 0; fi
+if [[ $phase == start ]]; then
+    # A previous run can leave its control plane on the WAN host.
+    lab_stop_helpers node_wan
+    exit 0
+fi
 
 prepare_examples() {
     # Ask Cargo to check freshness; old binaries can still be executable.
@@ -106,7 +121,11 @@ prepare_examples() {
         fi
     fi
     if selected systemd; then
-        bash "$LAB_DIR/build-binaries.sh" panic-test || exit 1
+        if [[ $phase == build ]]; then
+            build_programs panic-test panic-test/x86_64-unknown-linux-gnu/release || exit 1
+        else
+            bash "$LAB_DIR/build-binaries.sh" panic-test || exit 1
+        fi
     fi
     if selected subagent-delegation; then
         bash "$ROOT_DIR/examples/agent-subagents/build.sh" || exit 1
