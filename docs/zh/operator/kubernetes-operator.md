@@ -1,4 +1,4 @@
-<!-- source-sha256: 3dcff71ead74347715ca812ea7462b81cffce9eb78d35ca3621510f7e258cdbe -->
+<!-- source-sha256: 14d3760d6ac01c3f7b39137aaf3871ca3d350d98477b57f961db3af81bbac1c6 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -135,7 +135,7 @@ spec:
 
 1. 启动独立代理 `Deployment`，把本地转发端口显式绑定到该 Pod 自己的 IP（由 `status.podIP` 注入 `LATCHET_FORWARD_BIND`，拒绝 `0.0.0.0`）。低于 `1024` 的服务端口会自动映射到非特权容器端口，Pod 继续以非 root 运行并移除全部 Linux capabilities。
 2. 创建 `NetworkPolicy`，只放行该 `Service` 所在命名空间内（以及设置了 `latchet.dev/allow-from` 时匹配标签的）Pod 访问声明的代理端口。
-3. 把 `Service` 对应的 `Endpoints` 指向就绪的代理 Pod IP。
+3. 代理 Pod 收到 `network map` 并监听所有配置端口后，operator 把 `Service` 的 `Endpoints` 指向代理 Pod。UDP 转发会等目标节点出现在 `network map` 里再开始监听。
 
 网络策略允许 `node:private-db-default` 访问 `db:5432` 后，集群内获得放行的 Pod 访问 `private-db.default.svc.cluster.local:5432` 就能连到远端节点。
 

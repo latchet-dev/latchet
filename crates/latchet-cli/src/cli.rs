@@ -1301,7 +1301,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 });
             }
             if ready {
-                let ok = status.control.is_registered() && status.map_version > 0;
+                let ok = status.ready;
                 if json {
                     print_json(&status);
                 } else if ok {

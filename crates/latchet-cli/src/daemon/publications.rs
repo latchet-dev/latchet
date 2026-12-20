@@ -279,11 +279,18 @@ pub struct Publications {
     exposed: Vec<Exposed>,
     udp: Vec<UdpExposed>,
     forwarded: Vec<Forwarded>,
+    /// An egress pod must listen on every configured port before it gets traffic.
+    pub(super) required_forwards: usize,
     proxy: Option<ProxyUrl>,
     saved: SavedPublications,
 }
 
 impl Publications {
+    pub(super) fn forwards_ready(&self) -> bool {
+        let declared = self.forwarded.iter().filter(|f| f.declarative.is_some());
+        self.required_forwards == 0 || declared.count() == self.required_forwards
+    }
+
     /// What the commands added and the next start restores.
     pub fn saved(&self) -> &SavedPublications {
         &self.saved

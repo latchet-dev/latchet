@@ -559,7 +559,12 @@ step='loadbalancer-status-writeback'
 wait_for 120 'hello-lb status.loadBalancer writeback' lb_status_present "hello-lb.latchet.internal"
 lb_status_ip=$(lb_status_present "hello-lb.latchet.internal")
 [ -n "$lb_status_ip" ]
-wait_for 120 'private-db Endpoints ready' egress_ep_ready
+# The default-deny map hides k8s-a, so the proxy cannot bind its forward yet.
+wait_for 120 'private-db Endpoints created' kc -n default get endpoints private-db
+kc -n default get endpoints private-db -o json | python3 -c '
+import json,sys
+assert not json.load(sys.stdin).get("subsets")
+'
 
 # Under default-deny policy, node_a sees zero peers and egress pod cannot reach k8s-a.
 step='default-deny-enforced'
@@ -591,6 +596,8 @@ apply_policy_file '{
   "tests": [],
   "endpoints": []
 }'
+
+wait_for 120 'private-db Endpoints ready' egress_ep_ready
 
 step=sidecar-traffic
 wait_for 60 'sidecar publication' peer_has_port pod-web-default tcp:80
@@ -788,6 +795,30 @@ for _ in $(seq 1 25); do
     sleep 2
 done
 [ -n "$body_after_kill" ]
+
+step='udp-before-target'
+kc -n default create -f - <<'EOF'
+apiVersion: v1
+kind: Service
+metadata:
+  name: private-dns
+  annotations:
+    latchet.dev/target: "dns:53"
+spec:
+  ports: [{port: 53, protocol: UDP}]
+EOF
+wait_for 90 'DNS proxy registration' server_has_online_node private-dns-default
+dns_pod=$(kc -n latchet-system get pod -l latchet.dev/service-name=private-dns -o jsonpath='{.items[0].metadata.name}')
+dns_cli() { kc -n latchet-system exec "$dns_pod" -- latchet --state-dir /var/lib/latchet/node --json "$@"; }
+dns_registered() { dns_cli status | python3 -c 'import json,sys; assert json.load(sys.stdin)["map_version"] > 0'; }
+wait_for 30 'DNS proxy network map' dns_registered
+if dns_cli status --ready >/dev/null; then
+    echo 'The DNS proxy is ready before it can listen.' >&2
+    exit 1
+fi
+[ -z "$(kc -n default get endpoints private-dns -o jsonpath='{.subsets}')" ]
+kc -n default delete service private-dns --timeout=120s
+wait_for 90 'DNS proxy removal' server_lacks_node private-dns-default
 
 step='three-proxies'
 kc -n default annotate svc hello-web latchet.dev/node-name=web latchet.dev/replicas=3 >/dev/null
