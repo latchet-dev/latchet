@@ -96,7 +96,7 @@ above `key_max_ttl_seconds` and a request that omits `ephemeral_only` under
 |---|---|---|
 | `token_limit` | the key request is outside the API token's limits | request inside the limits, or ask a person to create a wider token |
 | `delegation_denied` (self-hosted) | the orchestrator's key has no delegation scope | ask the human to create a delegable key; do not work around it |
-| `delegation_tag_denied` (self-hosted) | a tag outside the scope, or an empty list | mint a subset of the scope tags |
+| `delegation_tag_denied` (self-hosted) | a tag outside the scope, or an empty list | have the orchestrator request a subset of the scope tags |
 | `delegation_ttl_denied` (self-hosted) | the lifetime exceeds the scope | ask for a shorter lifetime |
 | `delegation_limit` (self-hosted) | the orchestrator holds the maximum number of live children | wait for children to expire, or ask the human to raise the scope |
 | the child disappears while the task is still running | `node_ttl_seconds` expired, or a self-hosted orchestrator stopped | set `node_ttl_seconds` long enough for the task, and keep a self-hosted orchestrator alive |
@@ -134,8 +134,7 @@ consequences when proposing a delegable key: revoking the key does not remove an
 already-joined orchestrator, and removing the orchestrator removes all of its
 children. See [Guardrails](guardrails.md).
 
-Mint a child token in the orchestrator program (there is no CLI command that
-mints child tokens):
+The orchestrator mints a child token through the SDK:
 
 ```rust
 use std::time::Duration;

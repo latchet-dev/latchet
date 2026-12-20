@@ -281,9 +281,7 @@ hosted REST API (or on a self-hosted control host with `--data` pointing at the
 server directory).
 
 **What to do.** Join again with `latchet login` or the join key for this
-network, or perform the administration action in the panel or hosted REST API
-(on a self-hosted server, on the control host). Administration is never
-available from a node or an SDK.
+network. For an administrative action, ask the network administrator.
 
 ### `forbidden`
 
@@ -496,7 +494,7 @@ not status 200 (a redirect counts), or the download took longer than 10 seconds.
 **How to confirm.** Run `curl -k https://<domain>/.well-known/latchet-join` from
 the same host, with `<domain>` taken from the end of the key.
 
-**What to do.** Publish the document the server printed with the key at that
+**What to do.** Ask the administrator to publish the document the server printed with the key at that
 URL, or start the node with the full join key instead.
 
 ### `discovery_too_large`
@@ -506,7 +504,7 @@ headers or more than 64 KiB of body.
 
 **How to confirm.** Fetch the URL with `curl -k -i` and look at its size.
 
-**What to do.** Serve the document file the server printed, unchanged, as the
+**What to do.** Ask the administrator to serve the document file the server printed, unchanged, as the
 only content at that path.
 
 ### `discovery_invalid`
@@ -518,8 +516,8 @@ server prints. Chunked transfer encoding is refused.
 **How to confirm.** Fetch the URL with `curl -k -i`; the body must be one JSON
 object with `payload` and `signature`.
 
-**What to do.** Publish the document exactly as the server printed it, as a
-static file. Configure the web server to send a `Content-Length` for it.
+**What to do.** Ask the administrator to serve the original document as a static
+file with a `Content-Length` header.
 
 ### `discovery_key_mismatch`
 
@@ -531,7 +529,7 @@ document, or the server key was rotated after the key was printed.
 was created for; on a self-hosted server, `latchet-server --data <dir> admin key list`
 marks keys created before a rotation.
 
-**What to do.** Fix the domain's document, or ask the administrator for a new
+**What to do.** Ask the administrator to fix the domain's document or issue a new
 join key.
 
 ### `discovery_signature_invalid`
@@ -879,7 +877,7 @@ message names the test index.
 panel or in the hosted API response (on a self-hosted server, run
 `latchet-server --data <dir> admin policy check latchet-policy.json`).
 
-**What to do.** Fix the rules or the test so the expectation holds, then submit
+**What to do.** Correct the draft rules to meet the test expectation, then submit
 the proposal again.
 
 ### `invalid_endpoint`

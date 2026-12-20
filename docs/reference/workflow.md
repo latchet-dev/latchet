@@ -155,7 +155,10 @@ You do not apply policy. A person approves it.
 
 Submit the draft as a proposal with an API token that has the `propose` scope.
 The human creates the token under **API tokens** in the panel
-(`https://app.latchet.dev`). A token cannot approve a proposal. This command uses `jq` to wrap the draft in `document`. The reviewer note (`note`) is optional. Set `ORG` and `NETWORK` to the organization and network IDs.
+(`https://app.latchet.dev`). A token cannot approve a proposal. The reviewer note (`note`) is optional.
+
+Set `ORG` and `NETWORK` to the organization and network IDs. Use `jq` to
+wrap the draft in `document`:
 
 ```sh
 curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \

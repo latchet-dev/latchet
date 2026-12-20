@@ -6,7 +6,9 @@ join key, and a node that disappears when the job ends.
 
 ## The join key
 
-Ask the network administrator for an ephemeral-only join key. The administrator creates it in the panel (https://app.latchet.dev): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
+Ask the network administrator for an ephemeral-only join key. In the panel (https://app.latchet.dev), the administrator opens **Join keys**
+and selects **New key**. They choose the ephemeral/CI option, attach the
+job's tag (for example `ci`) and set the key lifetime and use limit.
 
 The administrator can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
 
