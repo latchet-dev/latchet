@@ -844,7 +844,7 @@ pub(crate) fn lock_sdk_directory(directory: &Path) -> Result<SdkProcessLock, Err
         .truncate(false)
         .open(&lock_path)
         .map_err(|error| io_error("open", &lock_path, error))?;
-    file.try_lock().map_err(|error| match error {
+    latchet_sys::try_lock_exclusive(&file).map_err(|error| match error {
         fs::TryLockError::WouldBlock => ErrorObject::new(
             ErrorCode::AlreadyRunning,
             "Another SDK node is using this state directory.",

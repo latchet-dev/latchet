@@ -35,6 +35,12 @@ class AndroidLabTest {
                 val status = node.status()
                 assertEquals("registered", status.state)
                 assertTrue(status.name.isNotEmpty())
+                try {
+                    Latchet.up(join, stateDir.path).shutdown()
+                    throw AssertionError("A second node shared the state directory")
+                } catch (error: LatchetException) {
+                    assertEquals("already_running", error.code)
+                }
 
                 // The port may not have reached this node's map yet; retry that only.
                 var socket: LatchetSocket? = null
