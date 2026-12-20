@@ -17,6 +17,7 @@ if ($start -lt 0 -or $end -le $start) { throw 'get.ps1 no longer has the local p
 $block = $text.Substring($start, $end - $start)
 $wrapper = [scriptblock]::Create(@"
 param([switch]`$LocalProxy, [switch]`$Tun, [switch]`$NoTun, [switch]`$Ephemeral, [switch]`$User, `$state, [string]`$effectiveKind = 'server', [bool]`$registered = `$false)
+`$exe = Join-Path (Split-Path `$state) latchet.exe
 $block
 "`$proxyHint `$tunOn `$setTun"
 "@)
@@ -35,6 +36,9 @@ function Case($label, $saved, $arguments, $expected) {
 # The proxy hint follows the setting in force after this run, not the options alone.
 Case 'server: no setting, no option' $null @{ effectiveKind = 'server' } 'False False False'
 Case 'removed proxy-only computer keeps TUN off' '{"local_proxy":"127.0.0.1:7378"}' @{ effectiveKind = 'computer' } 'True False False'
+Set-Content -LiteralPath (Join-Path $root 'latchet.exe') -Value 'installed'
+Case 'rejoin with basic access and no preferences' $null @{ effectiveKind = 'computer' } 'False False False'
+Remove-Item -LiteralPath (Join-Path $root 'latchet.exe')
 Case 'computer fresh install defaults to TUN' $null @{ effectiveKind = 'computer'; registered = $false } 'False True True'
 Case 'computer with -NoTun skips default TUN' $null @{ effectiveKind = 'computer'; registered = $false; NoTun = $true } 'False False False'
 Case 'computer upgrade keeps non-TUN when not saved' $null @{ effectiveKind = 'computer'; registered = $true } 'False False False'
