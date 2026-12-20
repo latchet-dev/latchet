@@ -51,6 +51,21 @@ final class LabTests: XCTestCase {
         _ = done.wait(timeout: .now() + 30)
     }
 
+    func testConcurrentShutdownReleasesStateDirectory() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let node = try await Latchet.up(stateDirectory: directory, name: "swiftrestart")
+        let connection = try await node.dial(echoTarget, port: echoPort)
+        defer { connection.close() }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { await node.shutdown() }
+            group.addTask { await node.shutdown() }
+            try await group.next()
+            let restarted = try await Latchet.up(stateDirectory: directory)
+            await restarted.shutdown()
+        }
+    }
+
     // A node started moments ago reaches the other node's map asynchronously:
     // until then its name is unknown, then its port is unpublished.
     private let retryable: Set<String> = ["not_found", "port_not_published"]
