@@ -339,5 +339,27 @@ else
     mark direct-recovery false "a_path=${a_now:-none}"
 fi
 
+# Keep a stream open on the recovered direct path. Once B and C have
+# switched, probes must no longer keep the unused relay busy.
+forwarded() {
+    cli node_standby "$STATE_R" status | python3 -c 'import json,sys; print(json.load(sys.stdin)["peer_relay"]["forwarded_bytes_out"])'
+}
+sleep 5
+before=$(forwarded) || exit 1
+lab_exec node_a python3 - <<'PY' || exit 1
+import socket, time
+with socket.create_connection(("127.0.0.1", 19001), timeout=5) as s:
+    for _ in range(4):
+        s.sendall(b"direct")
+        assert s.recv(6, socket.MSG_WAITALL) == b"direct"
+        time.sleep(2)
+PY
+after=$(forwarded) || exit 1
+if [ "$before" -eq "$after" ]; then
+    mark idle-after-direct true
+else
+    mark idle-after-direct false "forwarded=$((after - before))"
+fi
+
 lab_result "$SCENARIO" "$ok" "$detail"
 [ "$ok" = true ]
