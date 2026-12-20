@@ -2124,7 +2124,7 @@ mod tests {
         // SAFETY: released once.
         unsafe { latchet_string_free(error) };
 
-        // Fallible close functions accept zero/invalid handles idempotently.
+        // SAFETY: Every close function below accepts a zero handle and a null out_error.
         unsafe {
             assert_eq!(
                 latchet_listener_close(LatchetListener::from_raw(0), std::ptr::null_mut()),
