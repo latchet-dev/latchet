@@ -1016,14 +1016,16 @@ installed service using the command in the hint (for example
 
 ### `already_running`
 
-**When it appears.** A daemon already owns this state directory, or `latchet up`
+**When it appears.** A daemon or SDK process owns this state directory, or `latchet up`
 was run with `--state-dir` omitted while an installed system or per-user service
 is already present on the machine, so a second daemon is refused.
 
-**How to confirm.** Run `latchet status --json` (with `sudo` for a system
-service on Linux/macOS); it answers from the running daemon.
+**How to confirm.** For an SDK node, check which application process uses the
+directory. Inspect the node with `node.status()` in that process. For a daemon,
+run `latchet status --json` (with `sudo` for a system service on Linux or macOS).
 
-**What to do.** Use the running daemon. If its status is `waiting`, write the
+**What to do.** Give each SDK worker its own state directory and node name.
+For a daemon, use the running instance. If its status is `waiting`, write the
 join key to the file named by `--join-file`. To sign in with a browser instead,
 run `latchet down` and then `latchet login` with the same `--state-dir`.
 For a separate daemon, choose a different `--state-dir`.

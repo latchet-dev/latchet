@@ -75,7 +75,8 @@ project root:
 python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Run one worker per node. For several workers, give each its own node name.
+Run this example with one worker. For multiple workers, give each its own
+state directory and node name.
 
 ## 4. Prove it without a browser
 
@@ -99,4 +100,4 @@ through the loopback proxy with `http://api.<suffix>:8000/`.
 | `policy_denied` on the peer | the policy does not allow peer → this node on `tcp:8000` | ask for a rule, do not bind wider |
 | `port_not_published` | `expose` was not reached, or its handle was dropped | keep the handle alive for the whole lifespan |
 | the service is reachable from the host's LAN | uvicorn was started with `--host 0.0.0.0` | bind `127.0.0.1` |
-| two nodes appear with the same name | a reloader or a second worker joined | one node per process, no reloader |
+| `already_running` | another worker holds the state directory | stop that worker or choose a different directory |

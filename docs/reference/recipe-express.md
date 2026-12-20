@@ -66,8 +66,8 @@ set it as `LATCHET_JOIN` for the service process, then start the server:
 node server.js
 ```
 
-Do not start the process twice (a cluster worker, a watcher, `nodemon`): each
-process joins as a separate node.
+Run one process with this configuration. If several workers each start a node,
+give each worker its own state directory and node name.
 
 ## 4. Prove it
 
