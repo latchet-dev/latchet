@@ -42,9 +42,10 @@ impl std::fmt::Debug for ListenerState {
 
 /// State behind a stream handle.
 ///
-/// The bytes travel over the descriptor the caller owns; the handle only
-/// remembers how to wait for the peer's acknowledgement.
+/// A peer can acknowledge only the bytes the local copy passed to QUIC.
+#[derive(Default)]
 pub(crate) struct StreamState {
+    pub(crate) copy_failed: std::sync::atomic::AtomicBool,
     /// Synthetic streams in bridge tests have no transport acknowledgement.
     pub(crate) ack: Option<latchet::SendAck>,
 }
@@ -298,7 +299,7 @@ mod tests {
         let mut table = Registry::default();
         let mut ids = Vec::with_capacity(128);
         for _ in 0..128 {
-            ids.push(table.insert(Entry::Stream(Arc::new(StreamState { ack: None }))));
+            ids.push(table.insert(Entry::Stream(Arc::new(StreamState::default()))));
         }
         let peak_cap = table.entries.capacity();
         assert!(peak_cap >= 128);

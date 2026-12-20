@@ -566,6 +566,9 @@ if docker run --rm -i --name "${CONTAINER_PREFIX}-go" \
 set -euo pipefail
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+gcc -Ibindings/go/include bindings/go/lab/c/stream_ack.c bindings/go/lib/linux_amd64/liblatchet_ffi.a \
+    -lpthread -lm -ldl -o "$TMP/stream_ack"
+"$TMP/stream_ack"
 mkdir -p "$TMP/app"
 cat > "$TMP/app/go.mod" <<'EOF'
 module sdkreggo

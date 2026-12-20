@@ -17,22 +17,22 @@ const MEMORY_FIRST_BRIDGE_BUFFER: usize = 4096;
 /// The first side is the network stream, the second the library's end of the
 /// caller's socket pair. When one direction ends the other side's write half is
 /// shut down, so the caller sees end of file and its peer sees a FIN.
-pub(crate) async fn run<S>(mut stream: S, mut local: RustEnd)
+pub(crate) async fn run<S>(mut stream: S, mut local: RustEnd) -> std::io::Result<(u64, u64)>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     if latchet_core::sys::MEMORY_FIRST {
         // Halves per-stream resident buffers when many bridged sockets sit idle
         // while keeping mobile single-stream throughput well above target.
-        let _ = tokio::io::copy_bidirectional_with_sizes(
+        tokio::io::copy_bidirectional_with_sizes(
             &mut stream,
             &mut local,
             MEMORY_FIRST_BRIDGE_BUFFER,
             MEMORY_FIRST_BRIDGE_BUFFER,
         )
-        .await;
+        .await
     } else {
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut local).await;
+        tokio::io::copy_bidirectional(&mut stream, &mut local).await
     }
 }
 
