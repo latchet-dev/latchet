@@ -62,13 +62,15 @@ async def up(
     This is a plain Python coroutine so the call can be made before the event
     loop exists, which asyncio.run(latchet.up(...)) depends on.
     """
-    return await _up(
+    node = await _up(
         join=join,
         name=name,
         ephemeral=ephemeral,
         state_dir=state_dir,
         shutdown_timeout=shutdown_timeout,
     )
+    node._claim()
+    return node
 
 # The Rust SDK calls the error type `Error`; Python code that follows that
 # documentation gets the same class under that name.

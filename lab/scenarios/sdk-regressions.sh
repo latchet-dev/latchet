@@ -119,7 +119,7 @@ WHEEL="$(find /work/bindings/python/dist -maxdepth 1 -name 'latchet-*.whl' | hea
 
 echo "CHECK python wait_closed (async + sync), queued-drop, dup-name, sdk-cli"
 TMP="$TMP" "$TMP/venv/bin/python" - <<'PY'
-import asyncio, gc, json, os, subprocess, latchet
+import asyncio, fcntl, gc, json, os, subprocess, latchet
 from latchet import sync
 
 tmp = os.environ["TMP"]
@@ -178,6 +178,25 @@ async def run_async():
             assert dup.name == "reg-py-srv-2", f"expected reg-py-srv-2, got {dup.name!r}"
         finally:
             await dup.shutdown()
+
+        # Take the first ready node and cancel the other joins.
+        paths = [f"{tmp}/candidate-{i}" for i in range(6)]
+        joins = [asyncio.create_task(latchet.up(join=join, state_dir=path)) for path in paths]
+        _, pending = await asyncio.wait(joins, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        for task in joins:
+            try:
+                node = await task
+            except asyncio.CancelledError:
+                continue
+            await node.shutdown()
+        await asyncio.sleep(1)
+        for path in paths:
+            lock = f"{path}/sdk.lock"
+            if os.path.exists(lock):
+                with open(lock) as file:
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         # 4. CLI status / down / doctor / up / logout / login report running SDK process cleanly
         pid = str(os.getpid())

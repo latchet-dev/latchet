@@ -100,6 +100,7 @@ fn validate_location(ephemeral: Option<bool>, state_dir: &Option<PathBuf>) -> Py
 #[pyclass(module = "latchet._latchet")]
 pub struct Node {
     inner: latchet::Node,
+    pending: bool,
     proxy: Arc<tokio::sync::Mutex<Option<latchet::ProxyUrl>>>,
 }
 
@@ -108,13 +109,30 @@ impl Node {
     pub fn new(inner: latchet::Node) -> Self {
         Self {
             inner,
+            pending: true,
             proxy: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+}
+
+// Cancellation can discard the Python future's result after registration.
+impl Drop for Node {
+    fn drop(&mut self) {
+        if self.pending {
+            let node = self.inner.clone();
+            pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
+                let _ = node.shutdown().await;
+            });
         }
     }
 }
 
 #[pymethods]
 impl Node {
+    fn _claim(&mut self) {
+        self.pending = false;
+    }
+
     /// This node's NodeId as 64 lowercase hexadecimal characters.
     #[getter]
     pub fn node_id(&self) -> String {

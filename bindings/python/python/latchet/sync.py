@@ -31,7 +31,6 @@ from ._latchet import (
     UdpDatagram,
     UdpListener as _UdpListener,
     UdpSocket as _UdpSocket,
-    up as _up,
 )
 
 __all__ = [
@@ -469,6 +468,8 @@ def up(
     `shutdown_timeout` bounds how long shutdown() waits for the peer to
     acknowledge in-flight data (default 2 seconds).
     """
+    from . import up as _up
+
     loop = _Loop("latchet-sync")
     try:
         node = loop.call(
