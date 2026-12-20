@@ -149,14 +149,13 @@ async def run_async():
 
         # 1b. wait_closed does not hang when the peer stops reading / resets abruptly
         ln_abort = await srv.listen(8305)
-        async def handle_abort():
-            ca, _ = await ln_abort.accept()
-            await ca.close()
-            del ca
-        ta = asyncio.create_task(handle_abort())
+        # Queue the payload before dropping the unread peer. Closing during
+        # write can fail the flush before the wait_closed check even starts.
         ca_cli = await cli.dial("reg-py-srv", 8305)
+        ca, _ = await ln_abort.accept()
         await ca_cli.write(b"x" * 65536)
-        await ta
+        await ca.close()
+        del ca
         await ca_cli.close()
         try:
             await asyncio.wait_for(ca_cli.wait_closed(), 5)
