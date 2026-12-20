@@ -145,40 +145,34 @@ network map:
 
 If `C` is non-empty and `E` is empty:
 
-* If no candidate in `C` permits `(proto, port)` in `allow_out`, fail with
-  `access_denied` without opening any stream.
-* Otherwise, if every allowed candidate is offline or paused, fail with
-  `peer_offline` or `peer_paused`.
-* Otherwise, if every allowed online candidate has `available: false` or does
-  not publish `(proto, port)`, fail with `service_unavailable` or
-  `port_not_published`.
+* Return `policy_denied` if no visible candidate allows the port.
+* If every allowed candidate is offline or paused, report the first allowed
+  candidate's state: `peer_paused` if paused, otherwise `peer_unreachable`.
+* If any allowed candidate is online and unpaused, return `service_unavailable`.
+  This includes a missing publication.
 
 ### 4.2 Selection order
 
 Among eligible replicas `E`:
 
 * Each new TCP dial selects a starting replica from `E` by rotating a per-name
-  cursor (round-robin) or random permutation, skipping replicas currently in
+  cursor (round-robin), skipping replicas currently in
   the 5-second local failure cooldown unless all eligible replicas are in
   cooldown.
 * Established TCP streams stay pinned to the replica that accepted them.
 
 ### 4.3 Failover on dial failure
 
-When dialing the chosen replica fails **before** the remote peer accepts the
-stream and before any application byte is sent:
+Try up to three distinct replicas in selection order. Each open has a
+1.5-second timeout. Stop as soon as a stream opens.
 
-* **Retry next eligible replica** on transient or replica-local failures:
-  transport connect timeout, session close during open, `peer_offline`,
-  `peer_paused`, `service_unavailable`, `port_not_published`, and
-  `connection_refused` from the remote service backend.
-* **Do NOT retry** on `access_denied` (policy denial) or `invalid_argument`.
-* **Bounded attempts:** try at most `min(|E|, 3)` distinct replicas per dial,
-  inside the caller's overall dial timeout.
-* **Local failure cooldown:** mark a replica that failed with a transient
-  error or `connection_refused` in a bounded local cooldown map for 5 seconds
-  (cleared early on a network map update) so subsequent dials prefer healthy
-  replicas before the next control-plane push arrives.
+On `timeout`, `peer_unreachable`, `peer_paused`, `service_unavailable`,
+`port_not_published`, `io_error` or `cancelled`, put the replica and TCP port
+in cooldown for five seconds and try the next candidate. A new network map
+version clears the cooldowns. If attempts run out, return the last error.
+
+Return any other error immediately, including `policy_denied` and
+`invalid_argument`.
 
 ### 4.4 UDP associations
 
