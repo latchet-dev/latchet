@@ -172,6 +172,16 @@ else
     fi
 fi
 
+# A service socket can close in the same poll that sent its only datagram.
+suffix="$(sed -n 's/^pub const DOMAIN_SUFFIX: &str = "\(.*\)";/\1/p' "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
+if lab_compose exec -T node_wan "$SERVER" --data "$DATA" admin name add "echo.$suffix" --node udp >/dev/null &&
+    lab_compose exec -T node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $(lab_binary node-udp-service)" &&
+    lab_compose exec -T node_d grep -q '"bytes":8,.*"peer":"oneshot"' /tmp/node-sdk-node_d.out; then
+    pass_step "udp-service"
+else
+    fail_step "udp-service" "missing one-shot datagram"
+fi
+
 # 6. A dial to a port the destination does not publish has its own code.
 unpublished="$(lab_compose exec -T node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $DIAL --target api --port 9999 --name probe" 2>&1)"
 if printf '%s' "$unpublished" | grep -q '"code":"port_not_published"'; then
