@@ -30,15 +30,14 @@ func check(_ status: Int32, _ error: UnsafeMutablePointer<CChar>?) throws {
     }
 }
 
-/// Checks a fallible FFI close call. Normal closes always return `LATCHET_OK`;
-/// any error means the Rust side panicked during teardown. Because Swift
-/// `close()` / `deinit` methods are non-throwing, `fatalError` fails fast
-/// rather than silently reporting an internal panic as success.
-func checkClose(_ status: Int32, _ error: UnsafeMutablePointer<CChar>?, _ what: String) {
+/// Nonthrowing close and deinit must keep releasing the remaining handles.
+@discardableResult
+func checkClose(_ status: Int32, _ error: UnsafeMutablePointer<CChar>?, _ what: String) -> LatchetError? {
     let json = takeString(error)
-    if status != LATCHET_OK {
-        fatalError("latchet \(what) close failed (\(status)): \(json ?? "internal error")")
-    }
+    guard status != LATCHET_OK else { return nil }
+    let failure = LatchetError(status: status, json: json)
+    FileHandle.standardError.write(Data("Latchet failed to close \(what) (\(failure.code)).\n".utf8))
+    return failure
 }
 
 /// Runs `body` with a pointer that is valid for `data`, also when it is empty:
