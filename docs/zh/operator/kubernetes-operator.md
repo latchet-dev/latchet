@@ -1,4 +1,4 @@
-<!-- source-sha256: 72d046780bef5dc41dbb9079af6d09f8dec0def3e4baedfd881350a5e2acdd2f -->
+<!-- source-sha256: 3dcff71ead74347715ca812ea7462b81cffce9eb78d35ca3621510f7e258cdbe -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -10,7 +10,7 @@
 * **自建开源服务端**：在控制服务器本机创建一把可重复使用的临时加入密钥，并存入 operator 所在命名空间的 `Secret`：
 
   ```sh
-  latchet-server admin key create --reusable --ephemeral --tags k8s-svc
+  latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-svc
   ```
 
   每个代理 Pod 以只读方式挂载这把 `Secret`，加入后得到该密钥固定的标签。策略里按 `node:<名字>` 区分不同服务。签发加入密钥的入口仍只留在服务端本机管理套接字上。
@@ -174,13 +174,13 @@ Operator 会启动 `web-0`、`web-1` 和 `web-2`，每个副本用自己的密�
 名称 `web` 要指向这些副本：
 
 * **托管云：** 在 Operator 令牌的 `operator_services` 里加上 `web`，新副本会自动用上这个名称。
-* **自托管服务端：** 把名称绑定到副本：
+* **自建服务器**。如果只有这组副本使用标签 `svc-web`，可以按标签绑定。Pod 重启后，名称会自动指向新副本。
 
   ```sh
-  latchet-server admin name add web.latchet.internal --node web-0 --node web-1 --node web-2
+  latchet-server --data /var/lib/latchet admin name add web.latchet.internal --tag svc-web
   ```
 
-  Pod 重启后会用新密钥加入，所以重启后要再运行一次。想省掉这一步，给这些副本一把只有它们使用的标签的加入密钥，比如 `svc-web`，改用 `--tag svc-web` 绑定。锁定的网络里，由签名策略的目标 `tag:svc-web` 完成绑定。
+  如果其他服务也用同一把密钥，改用 `--node web-0 --node web-1 --node web-2` 代替 `--tag svc-web`。Pod 重启后，先运行 `latchet-server --data /var/lib/latchet admin name remove web.latchet.internal`，再按节点名重新绑定。锁定的网络用签名策略里的目标 `tag:svc-web` 绑定名称。
 
 如果已经有一个单独的节点在用 `web`，Operator 不会动它。先停止发布那个 Service，或者用新名称发布副本，再把调用方切过去。要缩到一个副本，把值设成 `"1"`，不要删掉注解，这样名称会保留。
 
@@ -189,7 +189,13 @@ Operator 会启动 `web-0`、`web-1` 和 `web-2`，每个副本用自己的密�
 需要 Kubernetes 1.30 或更高版本和自托管服务端。选一个应用命名空间。能在里面创建 Pod 的人都能用到它的加入密钥，所以单独建一把密钥，只带这些 Pod 需要的标签：
 
 ```sh
-latchet-server admin key create --reusable --ephemeral --tags k8s-sidecar
+latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-sidecar
+```
+
+运行下一行，粘贴刚创建的密钥，按回车。再运行剩下的命令。
+
+```sh
+read -rs LATCHET_SIDECAR_JOIN
 printf '%s' "$LATCHET_SIDECAR_JOIN" | kubectl -n default create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set injection.namespace=default
 kubectl apply -f packaging/kubernetes/operator-examples/04-sidecar.yaml

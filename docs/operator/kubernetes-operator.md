@@ -16,7 +16,7 @@ rules on the control plane.
   server and store it in a Kubernetes `Secret` inside the operator namespace:
 
   ```sh
-  latchet-server admin key create --reusable --ephemeral --tags k8s-svc
+  latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-svc
   ```
 
   Every proxy pod mounts that `Secret` read-only and joins with the fixed tags
@@ -220,16 +220,18 @@ The name `web` must point at the replicas:
 
 * **Hosted cloud:** list `web` in the operator token's `operator_services`.
   New replicas take the name automatically.
-* **Self-hosted server:** bind the name to the replicas:
+* **Self-hosted server:** If only these replicas use the `svc-web` tag,
+  bind the name to that tag. New pods keep the binding after a restart.
 
   ```sh
-  latchet-server admin name add web.latchet.internal --node web-0 --node web-1 --node web-2
+  latchet-server --data /var/lib/latchet admin name add web.latchet.internal --tag svc-web
   ```
 
-  A restarted pod joins with a new key, so run the command again after a
-  restart. To skip that step, give the replicas a join key with a tag only
-  they use, such as `svc-web`, and bind with `--tag svc-web` instead. In a
-  locked network, a signed policy destination `tag:svc-web` does the binding.
+  If other services share the key, replace `--tag svc-web` with
+  `--node web-0 --node web-1 --node web-2`. After a pod restarts, run
+  `latchet-server --data /var/lib/latchet admin name remove web.latchet.internal`
+  before adding the node binding again. In a locked network, a signed policy
+  destination `tag:svc-web` does the binding.
 
 If a single node already uses the name `web`, the operator leaves it alone.
 Stop publishing that Service first, or publish the replicas under a new name
@@ -243,7 +245,13 @@ application namespace. Anyone who can create Pods in it can use its join key,
 so create a separate key with only the tags these Pods need:
 
 ```sh
-latchet-server admin key create --reusable --ephemeral --tags k8s-sidecar
+latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-sidecar
+```
+
+Run the next line, paste the new key and press Enter. Then run the remaining commands.
+
+```sh
+read -rs LATCHET_SIDECAR_JOIN
 printf '%s' "$LATCHET_SIDECAR_JOIN" | kubectl -n default create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set injection.namespace=default
 kubectl apply -f packaging/kubernetes/operator-examples/04-sidecar.yaml
