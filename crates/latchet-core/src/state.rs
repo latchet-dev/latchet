@@ -297,8 +297,7 @@ pub fn save(location: &StateLocation, state: &NodeState) -> Result<(), ErrorObje
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
+    create_state_directory(directory)?;
     let bytes = serde_json::to_vec_pretty(state).map_err(|_| {
         ErrorObject::new(ErrorCode::Internal, "The node state could not be encoded.")
     })?;
@@ -433,8 +432,7 @@ pub fn save_preferences(
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
+    create_state_directory(directory)?;
     let bytes = serde_json::to_vec(config).map_err(|_| {
         ErrorObject::new(
             ErrorCode::Internal,
@@ -581,8 +579,7 @@ pub fn save_local_names(location: &StateLocation, bytes: &[u8]) -> Result<(), Er
             "The local names are larger than the file may be.",
         ));
     }
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
+    create_state_directory(directory)?;
     let path = directory.join(LOCAL_NAMES_FILE);
     sys::write_atomic_private(&path, bytes).map_err(|error| io_error("write", &path, error))
 }
@@ -705,8 +702,7 @@ pub fn save_server_key_next(
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
+    create_state_directory(directory)?;
     let bytes = serde_json::to_vec(record).map_err(|_| {
         ErrorObject::new(
             ErrorCode::Internal,
@@ -821,7 +817,8 @@ pub struct SdkProcessLock {
     _file: fs::File,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[cfg(feature = "daemon")]
+#[derive(Deserialize)]
 struct SdkLockRecord {
     pid: u32,
 }
@@ -834,8 +831,7 @@ pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
 }
 
 pub(crate) fn lock_sdk_directory(directory: &Path) -> Result<SdkProcessLock, ErrorObject> {
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
+    create_state_directory(directory)?;
     let lock_path = directory.join(SDK_LOCK_FILE);
     let file = fs::OpenOptions::new()
         .read(true)
@@ -845,20 +841,15 @@ pub(crate) fn lock_sdk_directory(directory: &Path) -> Result<SdkProcessLock, Err
         .open(&lock_path)
         .map_err(|error| io_error("open", &lock_path, error))?;
     latchet_sys::try_lock_exclusive(&file).map_err(|error| match error {
-        fs::TryLockError::WouldBlock => ErrorObject::new(
-            ErrorCode::AlreadyRunning,
-            "Another SDK node is using this state directory.",
-        )
-        .with_hint("Stop that node or choose a different state directory."),
+        fs::TryLockError::WouldBlock => ErrorObject {
+            code: ErrorCode::AlreadyRunning,
+            message: "Another SDK node is using this state directory.".into(),
+            hint: "Stop that node or choose a different state directory.".into(),
+        },
         fs::TryLockError::Error(error) => io_error("lock", &lock_path, error),
     })?;
-    let record = SdkLockRecord {
-        pid: std::process::id(),
-    };
-    if let Ok(mut line) = serde_json::to_string(&record) {
-        line.push('\n');
-        let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
-    }
+    let line = format!("{{\"pid\":{}}}\n", std::process::id());
+    let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
     Ok(SdkProcessLock { _file: file })
 }
 
@@ -916,8 +907,7 @@ pub fn load_or_create_identity(location: &StateLocation) -> Result<Arc<Identity>
             .map(Arc::new)
             .map_err(|error| tls_error(&error));
     };
-    sys::create_private_dir(directory)
-        .map_err(|error| io_error("create the state directory", directory, error))?;
+    create_state_directory(directory)?;
     let path = directory.join(NODE_KEY_FILE);
     sys::secure_existing_node_key(&path)
         .map_err(|error| io_error("secure the node key", &path, error))?;
@@ -970,6 +960,11 @@ fn check_private(path: &Path) -> Result<(), ErrorObject> {
         "Run chmod 600 {} and start the node again.",
         path.display()
     )))
+}
+
+fn create_state_directory(directory: &Path) -> Result<(), ErrorObject> {
+    sys::create_private_dir(directory)
+        .map_err(|error| io_error("create the state directory", directory, error))
 }
 
 fn io_error(action: &str, path: &Path, error: io::Error) -> ErrorObject {
