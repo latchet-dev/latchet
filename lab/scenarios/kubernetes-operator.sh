@@ -304,7 +304,7 @@ echo "bridge sysctl before: $sysctl_before" >&2
 docker run -d --name "$k3s" --privileged --network "$wan_network" \
     --tmpfs /run --tmpfs /var/run --tmpfs /var/lib/rancher/k3s \
     "$k3s_image" server --disable traefik --disable servicelb \
-    --disable metrics-server \
+    --disable metrics-server --cluster-domain=corp.internal \
     --kubelet-arg=eviction-hard='nodefs.available<1%,imagefs.available<1%' \
     --kubelet-arg=image-gc-high-threshold=100 >/dev/null
 wait_for 240 'the k3s node to be Ready' node_ready
@@ -567,7 +567,7 @@ lab_compose exec -T node_a "$binary" peers --json --state-dir /tmp/k8s-op-a | py
 import json, sys
 assert len(json.load(sys.stdin).get("peers", [])) == 0
 '
-if run_cluster_http_probe probe-deny-policy backend http://private-db.default.svc.cluster.local:80/ >/dev/null; then
+if run_cluster_http_probe probe-deny-policy backend http://private-db.default.svc.corp.internal:80/ >/dev/null; then
     echo 'egress succeeded before policy allowed it' >&2
     exit 1
 fi
@@ -667,7 +667,7 @@ step='egress-allowed-and-network-policy'
 # Allowed pod (label app=backend in default namespace) reaches private node_a backend via Service DNS.
 egress_body=
 for _ in $(seq 1 15); do
-    if egress_body=$(run_cluster_http_probe probe-allow backend http://private-db.default.svc.cluster.local:80/) && grep -q 'private-peer-ok' <<<"$egress_body"; then
+    if egress_body=$(run_cluster_http_probe probe-allow backend http://private-db.default.svc.corp.internal:80/) && grep -q 'private-peer-ok' <<<"$egress_body"; then
         break
     fi
     egress_body=
@@ -676,7 +676,7 @@ done
 [ -n "$egress_body" ]
 
 # Non-matching pod (label app=intruder in default namespace) MUST be blocked by NetworkPolicy.
-if run_cluster_http_probe probe-intruder intruder http://private-db.default.svc.cluster.local:80/ >/dev/null; then
+if run_cluster_http_probe probe-intruder intruder http://private-db.default.svc.corp.internal:80/ >/dev/null; then
     echo 'NetworkPolicy failed to block unauthorized pod from reaching egress proxy' >&2
     exit 1
 fi
