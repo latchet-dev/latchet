@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         iproute2 iptables nftables iputils-ping traceroute \
         curl openssl socat netcat-openbsd tcpdump dnsutils \
         python3 jq ca-certificates procps openssh-client git \
-        systemd systemd-resolved dbus passwd \
+        systemd systemd-resolved dbus passwd sudo \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \

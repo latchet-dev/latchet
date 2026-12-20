@@ -129,6 +129,8 @@ install_system_login() {
 }
 
 installer_home=/tmp/installer-home
+lab_compose exec -T systemd useradd -m -d "$installer_home" installer
+lab_compose exec -T systemd sh -c 'echo "installer ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/installer'
 
 install_user_login() {
     # shellcheck disable=SC2016
@@ -179,7 +181,7 @@ lab_compose exec -T node_wan "$server" --data "$LATCHET_LAB_DATA" admin node rem
 # state.json is still on disk (removed while daemon was stopped).
 lab_compose exec -T systemd test -f /var/lib/latchet/state.json
 start_login_mock box-a
-out=$(install_system_login)
+out=$(install_system_login -u installer -e "HOME=$installer_home") || { printf '%s\n' "$out" >&2; exit 1; }
 grep -Fq 'This node was removed on the server. Signing in to rejoin...' <<<"$out"
 grep -Fq 'Connected to lab net as box-a.' <<<"$out"
 id_a3=$(node_id_of box-a)
