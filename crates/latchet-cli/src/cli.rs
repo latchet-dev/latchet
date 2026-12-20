@@ -3424,7 +3424,11 @@ fn print_status(json: bool, status: &StatusView) {
         None => println!("router   {}", if status.router { "on" } else { "off" }),
     }
     if let Some(pr) = &status.peer_relay {
-        println!("{}", peer_relay_status_line(pr));
+        let declared = status
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.declared.iter().any(|name| name == "relay"));
+        println!("{}", peer_relay_status_line(pr, declared));
     }
     for view in &status.saved.expose {
         println!(
@@ -3533,7 +3537,7 @@ fn format_human_rate(bps: u64) -> String {
     }
 }
 
-fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView) -> String {
+fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView, declared: bool) -> String {
     match pr.state.as_str() {
         "forwarding" => format!(
             "Peer relay: forwarding ({}/{} sessions, {}, {} relayed)",
@@ -3546,6 +3550,9 @@ fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView) -> String {
             "Peer relay: standby (on, {}/{} sessions)",
             pr.active_sessions, pr.max_sessions,
         ),
+        "disabled_local" if declared => {
+            String::from("Peer relay: off (change the start command or config file to enable)")
+        }
         "disabled_local" => {
             String::from("Peer relay: off (disabled locally; run latchet set relay on to enable)")
         }
