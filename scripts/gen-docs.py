@@ -600,8 +600,9 @@ def profiles_page():
     return "".join(parts)
 
 
-def error_codes_page():
+def error_codes_page(*, for_agents=False):
     """Generate reference/error-codes.md directly from docs/spec/errors.md."""
+    agent_hints = read_json("scripts/agent-error-hints.json") if for_agents else {}
     spec_text = read(ERRORS_SPEC)
     start = spec_text.find("## 2. The table")
     if start == -1:
@@ -639,6 +640,7 @@ def error_codes_page():
         parts.append(f"\n## {heading}\n\n")
         parts.append("| Code | Meaning | Action |\n|---|---|---|\n")
         for code, what, hint in rows:
+            hint = agent_hints.get(code, hint)
             parts.append(f"| `{code}` | {what} | {hint} |\n")
     return "".join(parts)
 
@@ -663,8 +665,12 @@ def generated_pages(ref_texts=None):
            for name, _description in REFERENCES},
     }
     outputs = {}
+    reader_wording = read_json("scripts/reader-wording.json")
     for source, page in source_to_page.items():
         text = reference_content(posixpath.basename(source), ref_texts) if page.startswith("reference/") else read(source)
+
+        for instruction, wording in reader_wording.get(posixpath.basename(source), {}).items():
+            text = text.replace(instruction, wording)
 
         def link(match):
             target, separator, anchor = match[1].partition("#")
@@ -1434,7 +1440,7 @@ def outputs(staging=False):
     # The profiles page is generated into the reference directory, so the page
     # and the files the render tool reads stay one source.
     files[PROFILES_PAGE] = profiles_page()
-    files[REFERENCE_DIR + "/error-codes.md"] = error_codes_page()
+    files[REFERENCE_DIR + "/error-codes.md"] = error_codes_page(for_agents=True)
     full_outputs, listing = full_text_parts(files, ref_texts)
     files[page_source("llms.txt")] = build_llms_txt(listing, data, ref_texts)
     files.update(full_outputs)

@@ -6,11 +6,9 @@ join key, and a node that disappears when the job ends.
 
 ## The join key
 
-Ask the network administrator for an ephemeral-only join key. In the panel (https://app.latchet.dev), the administrator opens **Join keys**
-and selects **New key**. They choose the ephemeral/CI option, attach the
-job's tag (for example `ci`) and set the key lifetime and use limit.
+Create an ephemeral-only join key in the panel (https://app.latchet.dev): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
 
-The administrator can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
+You can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
 response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
@@ -28,7 +26,7 @@ The `response` variable contains the key once:
 }
 ```
 
-Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Ask the administrator to put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it.
+Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it.
 
 ## The job
 
@@ -52,7 +50,7 @@ async def node():
 Rust: `Node::builder().join_from_env().ephemeral().build()`. Node.js:
 `up({ ephemeral: true })`.
 
-Ask for an `ephemeral_only` key and set `ephemeral` in the SDK. A node
+Set `ephemeral_only` on the join key as well as `ephemeral` in the SDK. A node
 that joined with an ordinary key stays in the network after the job until it is
 removed, even if it keeps its key in memory.
 
@@ -90,7 +88,7 @@ latchet doctor --json --connect db:5432
 
 ## Self-hosted
 
-On a self-hosted server, the administrator creates the ephemeral join key on the administration
+On a self-hosted server, create the ephemeral join key on the administration
 machine (see [Operate a Latchet server](../operator/server.md)):
 
 ```sh

@@ -72,8 +72,8 @@ production so the reloader does not create a second node.
 
 ## 3. Run it
 
-Ask the administrator to supply a join key as `LATCHET_JOIN` for the service.
-Then start uvicorn from the
+Create a join key under **Join keys** in the panel (https://app.latchet.dev),
+set it as `LATCHET_JOIN` for the service process, and start uvicorn from the
 project root:
 
 ```sh
@@ -84,8 +84,8 @@ Run one worker per node. For several workers, give each its own node name.
 
 ## 4. Prove it without a browser
 
-Ask the administrator to allow a peer to reach `api:8000`. Once approved,
-test from that peer:
+From a peer node that the policy allows to reach `api:8000` (approve the rule
+under **Access** in the panel):
 
 ```sh
 latchet doctor --json --connect api:8000     # real dial through the network
@@ -170,8 +170,8 @@ open; for any other request it throws, and `caller()` returns `null`.
 
 ## 3. Run it
 
-Ask the administrator to supply a join key as `LATCHET_JOIN` for the service.
-Then start the server:
+Create a join key under **Join keys** in the panel (https://app.latchet.dev),
+set it as `LATCHET_JOIN` for the service process, then start the server:
 
 ```sh
 node server.js
@@ -182,8 +182,8 @@ process joins as a separate node.
 
 ## 4. Prove it
 
-Ask the administrator to allow the calling peer to reach `api` on `tcp:8000`.
-Once approved, test from that peer:
+Approve a policy rule under **Access** in the panel allowing the calling peer to
+reach `api` on `tcp:8000`, then test from that peer:
 
 ```sh
 latchet doctor --json --connect api:8000
@@ -269,7 +269,7 @@ func main() {
 }
 ```
 
-The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Ask the administrator to supply it through the environment or a secret store. Never put it in `main.go`, a test fixture or a committed `.env`.
+The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Create the key under **Join keys** in the panel (https://app.latchet.dev), and keep it in the environment or a secret store. Never put it in `main.go`, a test fixture or a committed `.env`.
 
 `node.Listen` publishes the same port number the HTTP server would use, so peers
 address `api:8000`. The process opens no host port.
@@ -956,7 +956,8 @@ secrets:
     file: ./secrets/latchet_join
 ```
 
-Ask the administrator to store a join key in `./secrets/latchet_join`. Read the file at startup and pass its
+Create a join key under **Join keys** in the panel (https://app.latchet.dev)
+and store it in `./secrets/latchet_join`. Read the file at startup and pass its
 contents as `LATCHET_JOIN` to the app process.
 
 Keep `secrets/` out of git (`.gitignore`) and out of the image build context
@@ -973,7 +974,7 @@ environment variables or `--config`:
 ```yaml
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:0.2.0
+    image: ghcr.io/latchet-dev/latchet:latest
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -1014,22 +1015,12 @@ When the app container needs to reach peers directly by their private DNS names
 (without listing each port in `LATCHET_FORWARD`), enable TUN mode inside the
 `latchet` container's own network namespace. Both containers share `latchet0`,
 `/etc/hosts`, and `/etc/resolv.conf`, while the host's routes and DNS stay
-untouched.
-
-On a Linux host, build the sidecar from the repository root. The 0.2.0
-image checks the wrong state directory and lacks `iproute2`.
-
-```sh
-cargo build --release -p latchet-cli
-docker build -t latchet-tun:local -f packaging/docker/cli.Dockerfile target/release
-```
-
-Use that image in Compose:
+untouched:
 
 ```yaml
 services:
   latchet:
-    image: latchet-tun:local
+    image: ghcr.io/latchet-dev/latchet:latest
     user: "0"
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
@@ -1069,7 +1060,7 @@ to re-attach it.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| the node joins but peers cannot connect | no policy rule allows the traffic, or the exposed target port is wrong | ask the administrator to approve the rule and confirm the app listens on `127.0.0.1` on the exposed target port |
+| the node joins but peers cannot connect | no policy rule allows the traffic, or the exposed target port is wrong | approve the rule under **Access** in the panel, and confirm the app listens on `127.0.0.1` on the exposed target port |
 | the node cannot join | the address in the join key is unreachable from this Docker network | fix the routing; do not publish the app instead |
 | every restart creates a new node | no state directory, so the node is ephemeral | mount a volume for `--state-dir` when the node must keep its name |
 | the join key appears in container metadata | it was put in `environment:` | use a Compose secret or a mounted file |
@@ -1085,11 +1076,9 @@ join key, and a node that disappears when the job ends.
 
 ## The join key
 
-Ask the network administrator for an ephemeral-only join key. In the panel (https://app.latchet.dev), the administrator opens **Join keys**
-and selects **New key**. They choose the ephemeral/CI option, attach the
-job's tag (for example `ci`) and set the key lifetime and use limit.
+Create an ephemeral-only join key in the panel (https://app.latchet.dev): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
 
-The administrator can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
+You can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
 response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
@@ -1107,7 +1096,7 @@ The `response` variable contains the key once:
 }
 ```
 
-Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Ask the administrator to put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it.
+Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it.
 
 ## The job
 
@@ -1131,7 +1120,7 @@ async def node():
 Rust: `Node::builder().join_from_env().ephemeral().build()`. Node.js:
 `up({ ephemeral: true })`.
 
-Ask for an `ephemeral_only` key and set `ephemeral` in the SDK. A node
+Set `ephemeral_only` on the join key as well as `ephemeral` in the SDK. A node
 that joined with an ordinary key stays in the network after the job until it is
 removed, even if it keeps its key in memory.
 
@@ -1169,7 +1158,7 @@ latchet doctor --json --connect db:5432
 
 ## Self-hosted
 
-On a self-hosted server, the administrator creates the ephemeral join key on the administration
+On a self-hosted server, create the ephemeral join key on the administration
 machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
@@ -1356,7 +1345,7 @@ are refused.
 
 ## Self-hosted
 
-On a self-hosted server, the administrator manages node tags and policy proposals on the
+On a self-hosted server, manage node tags and policy proposals on the
 administration machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
@@ -1461,7 +1450,7 @@ machine. `dig` and `nslookup` may not see the name, so check with `getent` or
 
 ## Self-hosted
 
-On a self-hosted server, the administrator manages custom names on the administration machine (see
+On a self-hosted server, manage custom names on the administration machine (see
 [Operate a Latchet server](operator/server.md)):
 
 ```sh
@@ -1640,9 +1629,6 @@ authorization covers. The wire format is in
 | route to the connector | vendor network's policy | vendor approves |
 | vendor code (`dial_via`) | vendor application | you |
 
-The customer and vendor administrators perform the setup, signing and
-revocation steps below. Agents work on the vendor application.
-
 Only the two offline keys, the CAK and the VAK, can sign an authorization.
 
 ## 1. Exchange the public halves and the connector key
@@ -1752,7 +1738,7 @@ refused, and narrowing means signing a new authorization.
 
 ## Self-hosted
 
-Self-hosted administrators can also inspect node keys and record signed
+Self-hosted control servers can also inspect node keys and record signed
 authorizations in their approval logs (see
 [Operate a Latchet server](operator/server.md)):
 
@@ -1843,8 +1829,8 @@ docker run -d --name latchet-haproxy \
 
 ## Verify
 
-Ask the administrator to let `client` reach
-`service` on `tcp:18081`. Once approved, start a second node with its own join key and wait
+Approve a policy rule under **Access** in the panel that lets `client` reach
+`service` on `tcp:18081`. Start a second node with its own join key and wait
 until it is ready before starting the forward. Then send identity headers that
 the proxy must replace:
 
@@ -1877,9 +1863,6 @@ Make a TCP or UDP service inside a private Latchet network, such as a game
 server, reachable from the public internet. Public ingress on the hosted service
 (https://app.latchet.dev) is HTTPS-only, so raw TCP and UDP go through your own
 nginx and firewall on a machine that joins the network.
-
-The network administrator reviews and applies each proposal. The operator
-configures nginx and the firewall. Agents can draft changes for review.
 
 ## Architecture
 
@@ -1938,7 +1921,7 @@ entries in `rules`, `tests`, `routes` and `endpoints`):
 
 Submit the updated document as a proposal in the panel (**Access**) or through
 the REST API (`POST /api/v1/orgs/<org>/networks/<network>/proposals` with
-`{"document": <policy>}`). Ask the administrator to review the diff and select **Approve and apply**.
+`{"document": <policy>}`), review the diff, and select **Approve and apply**.
 
 ### 3. Forward the port onto loopback on the public node
 
@@ -2021,7 +2004,7 @@ and add this rule and tests without removing existing `rules`, `routes` or
 ```
 
 Submit the updated document as a proposal in the panel (**Access**) or through
-`POST .../proposals`. Ask the administrator to review the diff and select **Approve and apply**.
+`POST .../proposals`, review the diff, and select **Approve and apply**.
 
 ### 3. Forward UDP onto a distinct loopback port on the public node
 
@@ -2072,7 +2055,7 @@ address. To pass the external client's real IP to a PROXY-aware TCP backend on
 
 2. Start from the active policy under **Access** in the panel (or `GET .../policy`),
    add `{"src": ["node:edge"], "dst": ["node:app"], "ports": ["tcp:8081"]}` and
-   allow/deny tests, submit the proposal, and wait for administrator approval.
+   allow/deny tests, submit the proposal, and select **Approve and apply**.
 
 3. Forward `127.0.0.1:18081` on `edge` to `app:8081`:
 
@@ -2148,7 +2131,7 @@ public ports:
 
 ## Self-hosted
 
-On a self-hosted server, the administrator exports, checks, proposes and applies policy changes on the
+On a self-hosted server, export, check, propose and apply policy changes on the
 administration machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
@@ -2245,9 +2228,9 @@ Explain each part to the human before they propose it:
 - **src**: the vendor nodes or tags, not `*`. A tag is for "every node of this
   kind", which is a decision the customer makes.
 
-A new route always widens access. Ask the customer’s administrator to submit the full policy document as a proposal
+A new route always widens access. Submit the full policy document as a proposal
 in the panel (**Access**) or through `POST /api/v1/orgs/<org>/networks/<network>/proposals`,
-review the widening report and select
+review the widening report with the human, and wait for them to select
 **Approve and apply**.
 
 Never add an exit route (`0.0.0.0/0`) as part of this: that would let the vendor
@@ -2314,7 +2297,7 @@ SSLRequest or fetch a known response from an internal HTTP service.
 
 ## Self-hosted
 
-On a self-hosted server, the customer’s administrator checks, proposes and applies the policy draft on the
+On a self-hosted server, check, propose and apply the policy draft on the
 administration machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh

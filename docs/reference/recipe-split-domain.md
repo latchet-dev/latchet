@@ -90,7 +90,7 @@ machine. `dig` and `nslookup` may not see the name, so check with `getent` or
 
 ## Self-hosted
 
-On a self-hosted server, the administrator manages custom names on the administration machine (see
+On a self-hosted server, manage custom names on the administration machine (see
 [Operate a Latchet server](../operator/server.md)):
 
 ```sh

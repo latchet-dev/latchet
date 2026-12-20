@@ -44,7 +44,7 @@ environment variables or `--config`:
 ```yaml
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:0.2.0
+    image: ghcr.io/latchet-dev/latchet:latest
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -85,22 +85,12 @@ When the app container needs to reach peers directly by their private DNS names
 (without listing each port in `LATCHET_FORWARD`), enable TUN mode inside the
 `latchet` container's own network namespace. Both containers share `latchet0`,
 `/etc/hosts`, and `/etc/resolv.conf`, while the host's routes and DNS stay
-untouched.
-
-On a Linux host, build the sidecar from the repository root. The 0.2.0
-image checks the wrong state directory and lacks `iproute2`.
-
-```sh
-cargo build --release -p latchet-cli
-docker build -t latchet-tun:local -f packaging/docker/cli.Dockerfile target/release
-```
-
-Use that image in Compose:
+untouched:
 
 ```yaml
 services:
   latchet:
-    image: latchet-tun:local
+    image: ghcr.io/latchet-dev/latchet:latest
     user: "0"
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]

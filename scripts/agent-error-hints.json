@@ -1,0 +1,13 @@
+{
+  "unauthorized": "Register this node with a valid join key, or ask the administrator to run the command on the control host.",
+  "node_limit": "Ask the administrator to remove unused nodes or raise the limit.",
+  "state_old": "Ask the administrator to remove this node. Move the state directory away, then join again with `latchet login` or a new join key.",
+  "delegation_denied": "Ask the administrator for a join key for the child.",
+  "policy_denied": "Run `latchet request <node>:<port> --reason \"...\"` to ask an administrator for access.",
+  "policy_modified": "Ask the administrator to review and apply a verified proposal.",
+  "confirmation_required": "Ask the administrator to review the proposal digest and confirm the change.",
+  "cross_org_missing": "Ask both organizations to sign an authorization covering this node, target, and port.",
+  "cross_org_expired": "Ask both organizations for a new authorization with a valid time window.",
+  "cross_org_revoked": "Ask both organizations for a new authorization after resolving the revocation.",
+  "netmap_too_large": "Ask the administrator to narrow the policy to reduce map size."
+}

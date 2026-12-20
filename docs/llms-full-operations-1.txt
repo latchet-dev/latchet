@@ -388,8 +388,8 @@ See [Guardrails](reference/guardrails.md) for denial handling rules.
 
 ## Self-hosted
 
-On a self-hosted `latchet-server`, the administrator sets `SERVER_DATA_DIR` to the running
-server's data directory and runs policy commands on the administration machine
+On a self-hosted `latchet-server`, set `SERVER_DATA_DIR` to the running
+server's data directory and run policy commands on the administration machine
 (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
@@ -425,7 +425,7 @@ entry adds one implicit permission (gateway → target port) and nothing else.
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Running a standby control plane
 
-These steps are for the server administrator. This page applies to **self-hosted** `latchet-server` deployments (hosted
+This page applies to **self-hosted** `latchet-server` deployments (hosted
 networks at `https://app.latchet.dev` manage control-plane availability for
 you). It describes **cold standby**: one primary `latchet-server` runs, a
 second machine holds a restored copy, and an operator switches them manually.
@@ -628,7 +628,7 @@ Self-hosted Git service with an HTTP web UI and API, plus an optional SSH server
 
 | Port | Protocol | Why |
 | --- | --- | --- |
-| 22 | tcp | The SSH side of Gitea is a second authentication surface with its own keys. Publish HTTP on 3000 by default; if SSH is needed, put it on its own tagged node and ask the administrator to approve that tag separately. |
+| 22 | tcp | The SSH side of Gitea is a second authentication surface with its own keys. Publish HTTP on 3000 by default; if SSH is needed, put it on its own tagged node and approve that tag separately. |
 
 **Policy fragment:** generate with `scripts/profile render gitea --client node:app --server node:gitea`.
 

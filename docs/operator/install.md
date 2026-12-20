@@ -88,14 +88,21 @@ run `latchet set local-proxy on`.
 
 ## Unattended installs with a join key
 
-In CI, store the join key as the secret variable `LATCHET_JOIN`. In Bash or
-zsh, run this line, paste the key and press Enter. The terminal hides the key.
+In CI, store the join key as the secret variable `LATCHET_JOIN` and run the installer directly.
+
+For a manual install, run this in Bash or zsh, paste the key and press Enter.
 
 ```sh
 read -rs LATCHET_JOIN && export LATCHET_JOIN
 ```
 
-Run the installer. Use an ephemeral join key for this temporary node.
+On a persistent server, the installer reads the join key from `LATCHET_JOIN`.
+
+```sh
+curl -fsSL https://get.latchet.dev | sh
+```
+
+For a temporary node, set `LATCHET_JOIN` to an ephemeral join key.
 
 ```sh
 curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
@@ -153,8 +160,21 @@ until you confirm in the browser:
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
 ```
 
-In CI, store the join key as the secret variable `LATCHET_JOIN` and run the
-same command. The installer reads the key and skips browser confirmation.
+In CI, store the join key as the secret variable `LATCHET_JOIN` and run the installer directly.
+
+For a manual install, run this in PowerShell, paste the key and press Enter.
+
+```powershell
+$env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key' -AsSecureString)).Password
+```
+
+For a persistent server, run the installation command above.
+
+For a temporary node, set `LATCHET_JOIN` to an ephemeral join key.
+
+```powershell
+& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -User -Ephemeral
+```
 
 To hand a join key to the administrator window, the installer writes it to a
 file named `key` in a new folder `%TEMP%\latchet-<random>`. Only you and
@@ -260,9 +280,6 @@ services:
 
 ### TUN mode in Docker
 
-Image 0.2.0 lacks `iproute2` and checks the wrong state directory.
-[Build the TUN image](../reference/recipe-docker-compose.md#tun-mode-for-app-containers) first.
-
 TUN mode in Docker requires a Linux host with `/dev/net/tun`. The official image
 defaults to the non-root `latchet` user (uid 10001), where `--cap-add NET_ADMIN`
 does not grant effective capabilities. To run TUN mode with least privilege,
@@ -296,7 +313,7 @@ docker run -d --name latchet-tun --restart unless-stopped \
     -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
     -v latchet-tun-state:/var/lib/latchet-tun \
     -v /etc/hosts:/etc/hosts \
-    latchet-tun:local \
+    ghcr.io/latchet-dev/latchet:latest \
     up --tun
 # Add `-v /etc/resolv.conf:/etc/resolv.conf` and `--dns=resolv-conf` on hosts
 # with a plain /etc/resolv.conf (skip when /etc/resolv.conf is a symlink to
@@ -308,7 +325,7 @@ With Docker Compose:
 ~~~yaml
 services:
   latchet:
-    image: latchet-tun:local
+    image: ghcr.io/latchet-dev/latchet:latest
     network_mode: host
     user: "0"
     cap_drop: [ALL]
@@ -346,7 +363,7 @@ docker run -d --name latchet-tun --restart unless-stopped \
     -e LATCHET_JOIN \
     -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
     -v latchet-tun-state:/var/lib/latchet-tun \
-    latchet-tun:local \
+    ghcr.io/latchet-dev/latchet:latest \
     up --tun --dns=resolv-conf
 
 # Any app container sharing latchet-tun's network namespace reaches peers by name:
@@ -359,7 +376,7 @@ With Docker Compose:
 ~~~yaml
 services:
   latchet:
-    image: latchet-tun:local
+    image: ghcr.io/latchet-dev/latchet:latest
     user: "0"
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]

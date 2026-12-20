@@ -1,0 +1,58 @@
+{
+  "cold-standby.md": {
+    "These steps are for the server administrator. ": ""
+  },
+  "policy-guide.md": {
+    "the administrator sets `SERVER_DATA_DIR` to the running\nserver's data directory and runs": "set `SERVER_DATA_DIR` to the running\nserver's data directory and run"
+  },
+  "profiles.md": {
+    "ask the administrator to approve": "approve"
+  },
+  "recipe-ci-ephemeral.md": {
+    "Ask the network administrator for an ephemeral-only join key. In the panel (https://app.latchet.dev), the administrator opens **Join keys**\nand selects **New key**. They choose the ephemeral/CI option, attach the\njob's tag (for example `ci`)": "Create an ephemeral-only join key in the panel (https://app.latchet.dev): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`),",
+    "Ask the administrator to put": "Put",
+    "Ask for an `ephemeral_only` key and set": "Set `ephemeral_only` on the join key as well as",
+    "the administrator creates": "create",
+    "The administrator can also create the key": "You can also create the key"
+  },
+  "recipe-cross-org.md": {
+    "\nThe customer and vendor administrators perform the setup, signing and\nrevocation steps below. Agents work on the vendor application.\n": "",
+    "Self-hosted administrators can also inspect node keys and record signed\n": "Self-hosted control servers can also inspect node keys and record signed\n"
+  },
+  "recipe-customer-connector.md": {
+    "Ask the customer’s administrator to submit": "Submit",
+    "review the widening report and select\n": "review the widening report with the human, and wait for them to select\n",
+    "the customer’s administrator checks, proposes and applies": "check, propose and apply"
+  },
+  "recipe-docker-compose.md": {
+    "Ask the administrator to store a join key": "Create a join key under **Join keys** in the panel (https://app.latchet.dev)\nand store it",
+    "ask the administrator to approve the rule": "approve the rule under **Access** in the panel,"
+  },
+  "recipe-express.md": {
+    "Ask the administrator to supply a join key as `LATCHET_JOIN` for the service.\nThen": "Create a join key under **Join keys** in the panel (https://app.latchet.dev),\nset it as `LATCHET_JOIN` for the service process, then",
+    "Ask the administrator to allow the calling peer to reach `api` on `tcp:8000`.\nOnce approved,": "Approve a policy rule under **Access** in the panel allowing the calling peer to\nreach `api` on `tcp:8000`, then"
+  },
+  "recipe-fastapi.md": {
+    "Ask the administrator to supply a join key as `LATCHET_JOIN` for the service.\nThen": "Create a join key under **Join keys** in the panel (https://app.latchet.dev),\nset it as `LATCHET_JOIN` for the service process, and",
+    "Ask the administrator to allow a peer to reach `api:8000`. Once approved,\ntest from that peer:\n": "From a peer node that the policy allows to reach `api:8000` (approve the rule\nunder **Access** in the panel):\n"
+  },
+  "recipe-go.md": {
+    "Ask the administrator to supply it through": "Create the key under **Join keys** in the panel (https://app.latchet.dev), and keep it in"
+  },
+  "recipe-proxy-protocol.md": {
+    "Ask the administrator to let `client` reach\n`service` on `tcp:18081`. Once approved, start": "Approve a policy rule under **Access** in the panel that lets `client` reach\n`service` on `tcp:18081`. Start"
+  },
+  "recipe-public-tcp-udp.md": {
+    "\nThe network administrator reviews and applies each proposal. The operator\nconfigures nginx and the firewall. Agents can draft changes for review.\n": "",
+    "<policy>}`). Ask the administrator to review the diff": "<policy>}`), review the diff,",
+    ".../proposals`. Ask the administrator to review the diff": ".../proposals`, review the diff,",
+    "wait for administrator approval.\n": "select **Approve and apply**.\n",
+    "the administrator exports, checks, proposes and applies": "export, check, propose and apply"
+  },
+  "recipe-router.md": {
+    "the administrator manages": "manage"
+  },
+  "recipe-split-domain.md": {
+    "the administrator manages": "manage"
+  }
+}

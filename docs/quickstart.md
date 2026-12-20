@@ -13,7 +13,7 @@ to the other. You need Python 3.9 or newer and an email address.
 
 ## 2. Create two join keys
 
-A join key lets one process join the network. Ask the network administrator to create one for each process. The administrator follows these steps:
+A join key lets one process join the network. Create one for each process.
 
 1. Open the network and select **Join keys**, then **New key**.
 2. Enter a name, leave **Uses** at **One node (single use)**, and select
@@ -108,8 +108,9 @@ hosts on the network, see [Install a Latchet node](operator/install.md).
 
 ## Run the server yourself
 
-In this demo, the administrator starts a local control server and uses its
-join key to connect two nodes. One node calls a service on the other.
+This walkthrough runs its own control server on your machine, joins two nodes
+to it, and reaches a service published by one from the other. It uses a join
+key from that server, not from the hosted service.
 
 Run it in one Bash shell. You need the `latchet` CLI (see
 [Install a Latchet node](operator/install.md)), `latchet-server` (from the
@@ -137,9 +138,8 @@ trap cleanup EXIT
 
 Initialize the network and start the control server. The join key goes in
 `LATCHET_JOIN`, not in a file. Like the first hosted network, a newly
-initialized network lets all nodes reach published ports. Before production
-use, the administrator reviews and applies a narrower policy. See the
-[policy guide](reference/policy-guide.md#self-hosted).
+initialized network starts with one allow-all rule for published ports; tighten
+it with `admin policy propose` / `admin policy apply` before production use.
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \

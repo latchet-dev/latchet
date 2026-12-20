@@ -28,7 +28,8 @@ secrets:
     file: ./secrets/latchet_join
 ```
 
-Ask the administrator to store a join key in `./secrets/latchet_join`. Read the file at startup and pass its
+Create a join key under **Join keys** in the panel (https://app.latchet.dev)
+and store it in `./secrets/latchet_join`. Read the file at startup and pass its
 contents as `LATCHET_JOIN` to the app process.
 
 Keep `secrets/` out of git (`.gitignore`) and out of the image build context
@@ -45,7 +46,7 @@ environment variables or `--config`:
 ```yaml
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:0.2.0
+    image: ghcr.io/latchet-dev/latchet:latest
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -86,22 +87,12 @@ When the app container needs to reach peers directly by their private DNS names
 (without listing each port in `LATCHET_FORWARD`), enable TUN mode inside the
 `latchet` container's own network namespace. Both containers share `latchet0`,
 `/etc/hosts`, and `/etc/resolv.conf`, while the host's routes and DNS stay
-untouched.
-
-On a Linux host, build the sidecar from the repository root. The 0.2.0
-image checks the wrong state directory and lacks `iproute2`.
-
-```sh
-cargo build --release -p latchet-cli
-docker build -t latchet-tun:local -f packaging/docker/cli.Dockerfile target/release
-```
-
-Use that image in Compose:
+untouched:
 
 ```yaml
 services:
   latchet:
-    image: latchet-tun:local
+    image: ghcr.io/latchet-dev/latchet:latest
     user: "0"
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
@@ -141,7 +132,7 @@ to re-attach it.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| the node joins but peers cannot connect | no policy rule allows the traffic, or the exposed target port is wrong | ask the administrator to approve the rule and confirm the app listens on `127.0.0.1` on the exposed target port |
+| the node joins but peers cannot connect | no policy rule allows the traffic, or the exposed target port is wrong | approve the rule under **Access** in the panel, and confirm the app listens on `127.0.0.1` on the exposed target port |
 | the node cannot join | the address in the join key is unreachable from this Docker network | fix the routing; do not publish the app instead |
 | every restart creates a new node | no state directory, so the node is ephemeral | mount a volume for `--state-dir` when the node must keep its name |
 | the join key appears in container metadata | it was put in `environment:` | use a Compose secret or a mounted file |
