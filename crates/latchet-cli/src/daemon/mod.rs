@@ -540,10 +540,15 @@ async fn run_session(
                 && matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
             {
                 if let Some(expected) = saved_node_id {
-                    let _ = latchet_core::state::clear_identity_if_matches(
+                    if latchet_core::state::clear_identity_if_matches(
                         &StateLocation::directory(state_dir.clone()),
                         expected,
-                    );
+                    )? {
+                        if let Some((store, digest)) = &secret_sync {
+                            let mut guard = digest.lock().await;
+                            store.push_if_changed(&state_dir, &mut guard).await?;
+                        }
+                    }
                 }
             }
             return Err(missing_key_hint(error, join_token.is_some()));
