@@ -153,9 +153,14 @@ public final class Node: @unchecked Sendable {
     /// already written. Safe to call more than once; only the first call does
     /// the work, and the others return at once.
     public func shutdown() async {
-        let work = takeEverything()
-        guard let work else { return }
-        _ = try? await blocking { work(); return () }
+        guard let work = takeEverything() else { return }
+        // Once we own the handles, cancellation must not skip their release.
+        await withCheckedContinuation { done in
+            Thread.detachNewThread {
+                work()
+                done.resume()
+            }
+        }
     }
 
     /// `shutdown()` for code that cannot wait: it blocks the calling thread for
