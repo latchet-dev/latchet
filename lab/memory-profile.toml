@@ -1,0 +1,8 @@
+# The probe and plain Tokio control live in standalone workspaces. Use the
+# release size optimizations for both so the RSS delta compares linked code
+# built the same way, without changing the other lab programs.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -20,8 +20,8 @@ if [ "${1:-}" = memory-first ]; then
     release="$ROOT_DIR/scripts/build-release.sh"
     bash "$release" --build-linux "$triple" -p latchet-cli
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml
-    bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --features track-alloc
-    bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml
+    bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --features track-alloc --config lab/memory-profile.toml
+    bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml --config lab/memory-profile.toml
     exit
 fi
 # panic-test builds the glibc CLI with the test-panic feature into
@@ -49,8 +49,8 @@ for libc in "${libcs[@]}"; do
     if [[ ${LAB_PHASE:-} == programs ]]; then packages=(); fi
     bash "$release" --build-linux "$triple" "${packages[@]}" -p latchet-k8s-operator -p latchet-server -p latchet-relay
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml
-    bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --features track-alloc
-    bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml
+    bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --features track-alloc --config lab/memory-profile.toml
+    bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml --config lab/memory-profile.toml
     bash "$release" --build-linux "$triple" --manifest-path lab/evil-server/Cargo.toml
     # pmtu-df and policed-upload drive the network through this probe.
     bash "$release" --build-linux "$triple" --manifest-path lab/transport-probe/Cargo.toml
