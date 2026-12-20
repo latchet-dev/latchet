@@ -135,11 +135,11 @@ jobs:
               python:3.12-alpine@sha256:cacea6413405af7efdaae645a67f890109dc8a3b5f138162491a2e56e87306a8 \
               sh -c 'set -euo pipefail; pip install --no-cache-dir --no-deps /wheels/latchet-*.whl; python3 -c "import latchet; print(latchet.__version__, latchet.__commit__)"'
           else
-            extra=()
+            set --
             if [ "${{ matrix.manylinux }}" != "off" ]; then
-              extra+=(--compatibility "${{ matrix.manylinux }}")
+              set -- --compatibility "${{ matrix.manylinux }}"
             fi
-            bindings/python/build.sh --target "${{ matrix.target }}" --out-dir dist/python "${extra[@]}"
+            bindings/python/build.sh --target "${{ matrix.target }}" --out-dir dist/python "$@"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
