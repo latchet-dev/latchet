@@ -1543,11 +1543,13 @@ adds `"via"` and `"target"`:
 
 ```json
 {
-  "http_url": "http://127.0.0.1:41001/<token>",
-  "socks5_url": "socks5://127.0.0.1:41001/<token>",
+  "http_url": "http://<token>:<token>@127.0.0.1:41001",
+  "socks5_url": "socks5h://<token>:<token>@127.0.0.1:41001",
   "port": 41001
 }
 ```
+
+Use the returned URL directly so the client sends the credentials and uses the correct DNS mode.
 
 ### The proxy address
 
