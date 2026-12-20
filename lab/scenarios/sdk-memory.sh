@@ -98,7 +98,8 @@ LATCHET="$(lab_binary latchet)"
 # Background nodes use the other NATs and the WAN host. The control plane admits
 # 10 registrations per source address per minute, so each host starts one
 # background node every SPACING seconds.
-HOSTS="node_b node_c node_d node_e node_f node_wan node_j node_k node_l node_m node_p node_n node_o"
+BASE_HOSTS="node_b node_c node_d node_e node_f node_wan"
+HOSTS="$BASE_HOSTS node_j node_k node_l node_m node_p node_n node_o"
 SPACING=7
 PREFIX="${LATCHET_LAB_PROJECT}-p4-"
 NODE_CTR="${PREFIX}node"
@@ -694,9 +695,13 @@ build_network() { # SIZE
     lab_server_start || return 1
     lab_node_start node_a2 node-listen echo --port "$ECHO_PORT"
     lab_wait_for_text node_a2 /tmp/node-listen-node_a2.out '"event":"listening"' 90 || return 1
-    set -- $HOSTS
+    # Preserve the small-network budget fixture. Only large networks
+    # benefit from distributing registrations over additional NATs.
+    local hosts="$BASE_HOSTS"
+    if (( size > 10 )); then hosts="$HOSTS"; fi
+    set -- $hosts
     per_host=$(((background + $# - 1) / $#))
-    for service in $HOSTS; do
+    for service in "$@"; do
         count=$per_host
         if [ $((first + count)) -gt "$background" ]; then
             count=$((background - first))
@@ -706,7 +711,11 @@ build_network() { # SIZE
     done
     # The last batch starts after per_host - 1 intervals. The map is
     # authoritative once those joins have started.
-    if (( per_host > 1 )); then sleep $(((per_host - 1) * SPACING)); fi
+    if (( size <= 10 )); then
+        sleep $((per_host * SPACING + 30))
+    elif (( per_host > 1 )); then
+        sleep $(((per_host - 1) * SPACING))
+    fi
     # The map check joins as one more node, then the measured node and the echo
     # service are both listed, so a full map holds the background nodes and the
     # echo service.
