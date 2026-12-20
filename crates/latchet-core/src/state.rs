@@ -278,12 +278,12 @@ pub fn save(location: &StateLocation, state: &NodeState) -> Result<(), ErrorObje
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    create_state_directory(directory)?;
-    let bytes = serde_json::to_vec_pretty(state).map_err(|_| {
-        ErrorObject::new(ErrorCode::Internal, "The node state could not be encoded.")
-    })?;
-    let path = directory.join(STATE_FILE);
-    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+    write_state_file(
+        directory,
+        STATE_FILE,
+        serde_json::to_vec_pretty(state),
+        "The node state could not be encoded.",
+    )
 }
 
 /// What the local administrator switched on for this node.
@@ -393,15 +393,12 @@ pub fn save_preferences(
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    create_state_directory(directory)?;
-    let bytes = serde_json::to_vec(config).map_err(|_| {
-        ErrorObject::new(
-            ErrorCode::Internal,
-            "The node preferences could not be encoded.",
-        )
-    })?;
-    let path = directory.join(NODE_CONFIG_FILE);
-    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+    write_state_file(
+        directory,
+        NODE_CONFIG_FILE,
+        serde_json::to_vec(config),
+        "The node preferences could not be encoded.",
+    )
 }
 
 /// The address seed of TUN mode for a chosen local address block.
@@ -646,15 +643,12 @@ pub fn save_server_key_next(
     let Some(directory) = location.path() else {
         return Ok(());
     };
-    create_state_directory(directory)?;
-    let bytes = serde_json::to_vec(record).map_err(|_| {
-        ErrorObject::new(
-            ErrorCode::Internal,
-            "The announced server key could not be encoded.",
-        )
-    })?;
-    let path = directory.join(SERVER_KEY_NEXT_FILE);
-    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
+    write_state_file(
+        directory,
+        SERVER_KEY_NEXT_FILE,
+        serde_json::to_vec(record),
+        "The announced server key could not be encoded.",
+    )
 }
 
 /// Removes the persisted announced next server key.
@@ -919,6 +913,18 @@ fn read_state_file(path: &Path, name: &str, limit: usize) -> Result<Option<Vec<u
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(io_error("read", path, error)),
     }
+}
+
+fn write_state_file(
+    directory: &Path,
+    file: &str,
+    encoded: serde_json::Result<Vec<u8>>,
+    encoding_error: &str,
+) -> Result<(), ErrorObject> {
+    create_state_directory(directory)?;
+    let bytes = encoded.map_err(|_| ErrorObject::new(ErrorCode::Internal, encoding_error))?;
+    let path = directory.join(file);
+    sys::write_atomic_private(&path, &bytes).map_err(|error| io_error("write", &path, error))
 }
 
 fn parse_error(path: &Path, name: &str, error: serde_json::Error) -> ErrorObject {
