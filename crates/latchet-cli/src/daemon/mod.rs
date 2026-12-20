@@ -854,8 +854,7 @@ fn waiting_for_join_lines(path: &Path, in_kubernetes: bool) -> Vec<String> {
         ];
     }
     vec![format!(
-        "latchet: no join key yet (waiting for {}). Next: run latchet login, or write a join key to that file (latchet up --join-file {}).",
-        path.display(),
+        "latchet: no join key yet (waiting for {}). Next: write a join key to that file. To sign in with a browser instead, run latchet down, then latchet login.",
         path.display(),
     )]
 }
@@ -3691,9 +3690,12 @@ mod tests {
         let standalone =
             waiting_for_join_lines(path, is_kubernetes_join_wait(false, None)).join("\n");
         assert!(standalone.contains("no join key yet"), "{standalone}");
-        assert!(standalone.contains("latchet login"), "{standalone}");
         assert!(
-            standalone.contains("latchet up --join-file /tmp/join.token"),
+            standalone.contains("waiting for /tmp/join.token"),
+            "{standalone}"
+        );
+        assert!(
+            standalone.contains("run latchet down, then latchet login"),
             "{standalone}"
         );
 
