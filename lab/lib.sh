@@ -755,11 +755,15 @@ lab_server_start() { # [run flags...]
 lab_node_start() {
     local service="$1" binary="$2" name="$3"
     shift 3
-    local node_log=""
+    local node_env=""
     if [ -n "${LAB_NODE_LOG:-}" ]; then
-        node_log="RUST_LOG=$LAB_NODE_LOG "
+        node_env="RUST_LOG=$LAB_NODE_LOG "
     fi
-    lab_exec_detached "$service" sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) ${node_log}$(lab_binary "$binary") --name $name $* >/tmp/$binary-$service.out 2>/tmp/$binary-$service.log"
+    # Keep the RSS fixture's runtime size independent of slot width.
+    if [[ $binary == node-pin && -n ${LAB_CPUSET:-} ]]; then
+        node_env+="TOKIO_WORKER_THREADS=$(nproc) "
+    fi
+    lab_exec_detached "$service" sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) ${node_env}$(lab_binary "$binary") --name $name $* >/tmp/$binary-$service.out 2>/tmp/$binary-$service.log"
 }
 
 # Start a standalone relay (for scenarios that need more than one relay).
