@@ -11,7 +11,7 @@ and machines nobody sits at, use a
 
 ## Linux and macOS
 
-**A fresh install on a computer enables TUN and adds a virtual network
+**A fresh system install enables TUN and adds a virtual network
 adapter.** To skip the adapter, choose one of these commands.
 
 ```sh
@@ -31,11 +31,6 @@ curl -fsSL https://get.latchet.dev | sh
 The installer prints a link and a code, and opens the link if there is a
 browser. Confirm in the browser that this machine may join. The installer then
 finishes by itself. A self-hosted server has no sign-in page; use a join key.
-
-The installer treats a Linux desktop or a local Mac terminal as a computer.
-It treats an SSH session or Linux without a desktop as a server.
-Servers default to port forwarding. To choose explicitly, pass
-`--kind computer` or `--kind server`.
 
 The installer puts `latchet` in `/usr/local/bin`, keeps state in
 `/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
@@ -69,7 +64,6 @@ daemon runs in the background.
 | `--router` | Let this node forward traffic for the routes your policy allows. |
 | `--gateway` | Let this node serve public ingress on ports below 1024. |
 | `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
-| `--kind computer` or `--kind server` | Computers default to TUN. Servers default to port forwarding. |
 | `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
 
 With `--user`, the node starts when you log in: a systemd user service on
@@ -201,7 +195,6 @@ PowerShell.
 | `-Ephemeral` | Run a temporary node that lives in memory only. |
 | `-Name <node-name>` | Set the node name. |
 | `-Router` | Let this node forward traffic for the routes your policy allows. |
-| `-Kind computer` or `-Kind server` | Desktop Windows defaults to TUN. Windows Server defaults to port forwarding. |
 | `-Network <network>` | Preselect the network on the confirmation page. |
 | `-LocalProxy` | Turn on the local HTTP proxy. |
 | `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
@@ -217,7 +210,8 @@ and print the PAC URL instead. To point a PowerShell session at the proxy for
 If you choose No at the administrator prompt, nothing is installed. To use
 Latchet without a network adapter, run the installer with `-User -LocalProxy`.
 
-With `-Tun`, the installer also downloads Wintun, the network adapter driver of
+With TUN enabled (the default on a fresh system install), the installer
+also downloads Wintun, the network adapter driver of
 the WireGuard project, from `www.wintun.net`. It checks the SHA-256 checksum
 and the WireGuard LLC signature, and puts `wintun.dll` next to `latchet.exe`.
 See [Windows](operator/node-networking.md#windows).

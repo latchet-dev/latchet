@@ -290,8 +290,7 @@ pub enum Command {
         /// Save the join key to FILE as environment lines and exit, for installers.
         #[arg(long, hide = true, value_name = "FILE")]
         env_file: Option<PathBuf>,
-        /// Override the detected node kind (computer or server). Without it, Latchet detects this machine automatically.
-        #[arg(long, value_name = "computer|server")]
+        #[arg(long, hide = true)]
         kind: Option<String>,
         /// Network the confirmation page should preselect; you still confirm it.
         #[arg(long, value_name = "ID", value_parser = crate::login::parse_network_hint)]
@@ -933,7 +932,7 @@ fn parse_forward_bind(text: &str) -> Result<std::net::IpAddr, String> {
 }
 
 /// Refuses option combinations that cannot work, before anything starts.
-fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
+pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
     let UpArgs {
         tun,
         dns,
@@ -1271,7 +1270,6 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             network,
             args,
         } => {
-            check_up_args(&args)?;
             if !explicit_state_dir && !args.ephemeral && env_file.is_none() {
                 refuse_if_other_standard_daemon_running(&state_dir)?;
             }

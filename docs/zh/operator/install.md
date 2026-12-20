@@ -1,11 +1,11 @@
-<!-- source-sha256: 06e9d819eca4d890ef9efb62310c75c2edde7cc6979eb28c947d9794f24a0b64 -->
+<!-- source-sha256: 61ef6a8695f01c067430d868984da1af0a770bead052e46114cb922b75f8717a -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
 
 ## Linux 和 macOS
 
-**电脑首次安装时默认开启 TUN，会添加一张虚拟网卡。** 不想装网卡，可以选下面一条命令。
+**首次为所有用户安装时默认开启 TUN，会添加一张虚拟网卡。** 不想装网卡，可以选下面一条命令。
 
 ```sh
 # 用端口转发
@@ -22,8 +22,6 @@ curl -fsSL https://get.latchet.dev | sh
 ```
 
 安装脚本会打印一个链接和一个验证码；有浏览器的话会直接帮你打开链接。在浏览器里确认这台机器可以加入，脚本就会自己装完。自己部署的服务器没有登录页面，请用加入密钥。
-
-从 Linux 桌面或 Mac 上的终端安装时，安装程序按电脑处理。通过 SSH 安装，或在没有桌面的 Linux 上安装时，安装程序按服务器处理。服务器默认用端口转发。用 `--kind computer` 或 `--kind server` 可以自己选。
 
 安装脚本把 `latchet` 放到 `/usr/local/bin`，状态存在 `/var/lib/latchet`，并注册开机自启服务（Linux 用 systemd，macOS 用 launchd）。用 `sudo` 看状态：
 
@@ -47,7 +45,6 @@ sudo latchet status
 | `--router` | 允许这个节点按策略放行的路由替其他节点转发流量。 |
 | `--gateway` | 允许这个节点在 1024 以下的端口提供公网入口。 |
 | `--ephemeral` | 节点身份只留在内存里，配合临时加入密钥使用。 |
-| `--kind computer` 或 `--kind server` | 电脑默认开启 TUN。服务器默认用端口转发。 |
 | `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
 
 用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。安装脚本把 `latchet` 放到 `~/.local/bin`，不会自动改你的 shell 配置文件；如果 `~/.local/bin` 还没在 `PATH` 里，照着安装脚本最后打印的命令执行一次（比如 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`）再重开终端，或者直接用 `~/.local/bin/latchet` 调用。
@@ -136,7 +133,6 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 | `-Ephemeral` | 启动只留在内存里的临时节点。 |
 | `-Name <node-name>` | 设置节点名。 |
 | `-Router` | 允许这个节点按策略放行的路由替其他节点转发流量。 |
-| `-Kind computer` 或 `-Kind server` | 桌面版 Windows 默认开启 TUN。Windows Server 默认用端口转发。 |
 | `-Network <network>` | 在确认页预先选中这个网络。 |
 | `-LocalProxy` | 开启本机 HTTP 代理。 |
 | `-Tun` | 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping <node-name>`。需要管理员权限，所以装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。 |
@@ -146,7 +142,7 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 
 在管理员授权提示里选「否」，就什么都不装。想不装网卡，改用 `-User -LocalProxy`。
 
-用 `-Tun` 时，安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
+首次为所有用户安装时默认开启 TUN。开启 TUN 时，安装脚本还会从 `www.wintun.net` 下载 WireGuard 项目的网卡驱动 Wintun，核对 SHA-256 校验和与 WireGuard LLC 的签名，再把 `wintun.dll` 放到 `latchet.exe` 旁边。见 [Windows](node-networking.md#windows)。
 
 ## Docker
 

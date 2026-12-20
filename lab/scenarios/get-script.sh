@@ -200,17 +200,15 @@ output=$(printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan
 [ "$result" -ne 0 ]
 record 'An unknown option' "$output"
 debian_key=$(key)
-output=$(printf '%s\n' "$debian_key" | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" --name get-debian --router 2>&1)
+output=$(printf '%s\n' "$debian_key" | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" --name get-debian --router --no-tun 2>&1)
 check_secret "$debian_key" "$output"
 # Which libc archive was chosen is not the user's business.
 not grep -Fq 'Using the' <<<"$output"
 grep -Eq '^Installed Latchet [0-9][^ ]*\.$' <<<"$output"
 # ssh-keygen is present here, so the signature was checked and no fallback notice appears.
 not grep -Fq 'Verified SHA-256 only' <<<"$output"
-# A headless Linux container is auto-detected as a server with basic access (no TUN),
-# so there is no PATH hint and the next step is exposing a port.
 not grep -Fq 'is not on your PATH' <<<"$output"
-check_block "$output" 'Publish a port so others can reach it:' 'latchet expose add PORT'
+check_block "$output" 'Reach a port on another node, then open http://localhost:8080:' 'latchet forward add 8080 NODE:8080'
 check_block "$output" 'The node starts at boot. To stop it:' 'systemctl disable --now latchet.service'
 grep -Eq '^Connected as get-debian\.$' <<<"$output"
 record 'Debian with systemd, system service, join key' "$output"
@@ -379,7 +377,7 @@ if [ "$result" -ne 0 ]; then login_diagnostics "$output"; exit 1; fi
 check_secret "$login_key" "$(lab_compose exec -T systemd ps ax -o args=)"
 check_secret "$login_key" "$(lab_compose exec -T systemd journalctl -u latchet --no-pager)"
 [ "$(lab_compose exec -T systemd cat /tmp/login-mock.network)" = "$network_id" ]
-[ "$(lab_compose exec -T systemd cat /tmp/login-mock.kind)" = server ]
+lab_compose exec -T systemd test ! -e /tmp/login-mock.kind
 grep -Fxq 'Your code: BCDF-GHJK' <<<"$output"
 grep -Fxq 'Waiting for you to confirm in the browser...' <<<"$output"
 check_block "$output" 'Open this link to sign in:' 'http://127.0.0.1:7400/device?code=BCDF-GHJK'
@@ -412,7 +410,7 @@ docker exec "$alpine" test ! -e /usr/local/bin/latchet
 
 step='alpine-install'
 alpine_key=$(key)
-output=$(printf '%s\n' "$alpine_key" | docker exec -i "$alpine" sh -c "$install_cmd" sh "$wan_base/real" --name get-alpine 2>&1)
+output=$(printf '%s\n' "$alpine_key" | docker exec -i "$alpine" sh -c "$install_cmd" sh "$wan_base/real" --no-tun --name get-alpine 2>&1)
 check_secret "$alpine_key" "$output"
 # Alpine has no glibc, so the static musl archive is the one installed.
 not grep -Fq 'Using the' <<<"$output"
@@ -436,7 +434,7 @@ check_secret "$user_key" "$output"
 # login shell and uses the full path in the next step.
 # shellcheck disable=SC2088
 check_block "$output" '~/.local/bin is not on your PATH (the installer does not edit your shell profile). To run latchet by name, run this and open a new terminal:' "echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc"
-check_block "$output" 'Publish a port so others can reach it:' '/home/installer/.local/bin/latchet expose add PORT'
+check_block "$output" 'Reach a port on another node, then open http://localhost:8080:' '/home/installer/.local/bin/latchet forward add 8080 NODE:8080'
 # Alpine has no systemd, so the node runs in the background and the installer
 # says it will not come back after a reboot.
 check_block "$output" 'This node runs in the background and will not start again after a reboot. To stop it:' '/home/installer/.local/bin/latchet --state-dir /home/installer/.latchet down'
@@ -471,7 +469,7 @@ not grep -Fq 'is not on your PATH' <<<"$output"
 runtime=$(sed -n 's/^    .* --state-dir \([^ ]*\) down$/\1/p' <<<"$output")
 [ -n "$runtime" ]
 # An ephemeral node keeps its state in a temporary directory, so the hints name it.
-check_block "$output" 'Publish a port so others can reach it:' "latchet expose add PORT --state-dir $runtime"
+check_block "$output" 'Reach a port on another node, then open http://localhost:8080:' "latchet forward add 8080 NODE:8080 --state-dir $runtime"
 record 'Alpine without systemd, --user --ephemeral, join key' "$output"
 docker exec "$alpine" test ! -e "$runtime/node.key"
 docker exec "$alpine" test ! -e "$runtime/state.json"
@@ -593,8 +591,7 @@ import json, sys
 doc = json.load(sys.stdin)
 assert any(item["port"] == 18089 for item in doc["published"]), doc
 '
-# Default non-gateway systemd install clears CapabilityBoundingSet= (zero caps),
-# so ordinary nodes hold no capabilities (including no CAP_NET_BIND_SERVICE).
+# Without TUN or the gateway, the service holds no capabilities.
 default_pid=$(system_pid)
 default_capbnd=$(lab_compose exec -T systemd awk '/^CapBnd:/{print $2}' "/proc/$default_pid/status" | tr -d '\r')
 default_capeff=$(lab_compose exec -T systemd awk '/^CapEff:/{print $2}' "/proc/$default_pid/status" | tr -d '\r')
@@ -668,8 +665,8 @@ if ! lab_cloud_mode && [ "${LAB_LOCKED:-0}" != "1" ]; then
     [ "$bound_8443" = true ]
 fi
 
-step='debian-default-has-no-tun'
-# The default install is userspace: the machine gets no network device.
+step='debian-no-tun'
+# Reinstalls preserve the original --no-tun choice.
 not lab_check systemd ip link show latchet0
 not lab_compose exec -T systemd grep -Fq -e '--tun' -e 'net/tun' -e '/etc/hosts' /etc/systemd/system/latchet.service.d/installer.conf
 
@@ -934,6 +931,7 @@ sleep 60
 old_key=$(key)
 printf '%s\n' "$old_key" | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" --name get-state-old >/dev/null 2>&1
 wait_identity "${system_status[@]}" >/dev/null
+[ "$(system_setting tun)" = True ]
 lab_compose exec -T systemd grep -Fxq 'RestartPreventExitStatus=78' /etc/systemd/system/latchet.service
 lab_compose exec -T systemd systemctl stop latchet.service
 # A format older than the first one this release reads.
@@ -999,9 +997,10 @@ printf '%s\n' "$login_key" > "$work/login.key"
 chmod 0644 "$work/login.key"
 start_login_mock approve
 result=0
-output=$(lab_compose exec -T systemd sh -c "$login_cmd" sh "$wan_base/real" http://127.0.0.1:7400 </dev/null 2>&1) || result=$?
+output=$(lab_compose exec -T systemd sh -c "$login_cmd" sh "$wan_base/real" http://127.0.0.1:7400 --kind server </dev/null 2>&1) || result=$?
 check_secret "$login_key" "$output"
 if [ "$result" -ne 0 ]; then login_diagnostics "$output"; exit 1; fi
+[ "$(lab_compose exec -T systemd cat /tmp/login-mock.kind)" = server ]
 not grep -Fq 'already a node' <<<"$output"
 grep -Fxq 'Your code: BCDF-GHJK' <<<"$output"
 grep -Eq '^Connected to .+ as get-login(-[0-9]+)?\.$' <<<"$output"

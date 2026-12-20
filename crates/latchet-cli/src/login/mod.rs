@@ -421,10 +421,6 @@ pub fn parse_network_hint(raw: &str) -> Result<String, String> {
 }
 
 /// The request body of the authorize call.
-///
-/// `kind` carries the explicit or auto-detected classification (`computer` or
-/// `server`) so the control plane can pick the node's icon; `network` is sent
-/// only when the installer was given a network hint.
 pub fn authorize_body(kind: Option<&str>, network: Option<&str>) -> String {
     let hostname = clip(&latchet_core::control::hostname(), 100);
     let mut body = json!({
@@ -561,10 +557,7 @@ pub async fn login_command(
         )
         .with_hint(hint));
     }
-    let resolved_kind = match kind {
-        Some(raw) => sys::node_kind::NodeKind::parse(raw)?,
-        None => sys::node_kind::detect(),
-    };
+    let kind = kind.map(sys::node_kind::NodeKind::parse).transpose()?;
     let server = Server::parse(server).map_err(|reason| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -581,11 +574,23 @@ pub async fn login_command(
     } else {
         None
     };
+    if env_file.is_none()
+        && installed_service.is_none()
+        && !args.ephemeral
+        && !args.tun
+        && args.local_proxy.is_none()
+        && !state_dir.join(state::NODE_CONFIG_FILE).exists()
+        && sys::uninstall::is_elevated()
+    {
+        args.tun = true;
+    }
+    crate::cli::check_up_args(&args)?;
     if installed_service.is_some() {
         ensure_state_dir_writable(&state_dir)?;
     }
 
-    let authorization = authorize(&server, Some(resolved_kind.as_str()), network).await?;
+    let authorization =
+        authorize(&server, kind.map(sys::node_kind::NodeKind::as_str), network).await?;
     if json_output {
         println!("{}", pending_json(&authorization));
     } else {

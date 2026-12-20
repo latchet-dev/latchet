@@ -7,8 +7,7 @@
 #        administrator window and Windows asks once.
 #        Use -Version to select a version, -User to install without admin rights, -Ephemeral for a temporary node,
 #        -Tun to reach other nodes by name from every program, -LocalProxy to serve the local HTTP and SOCKS5 proxy,
-#        -Kind computer|server to override automatic detection (desktop Windows defaults to computer with TUN;
-#        Windows Server defaults to server with basic access), or -Router to enable routing.
+#        or -Router to enable routing.
 #        -Network ID makes the confirmation page preselect that network.
 #        -Tun, -Router and -LocalProxy turn on settings of the node, which stay until "latchet set" turns them off;
 #        running the installer again only upgrades.
@@ -58,29 +57,6 @@ if ($Kind) {
     }
 }
 
-# Win32_OperatingSystem.ProductType: 1 = Workstation, 2 = Domain Controller, 3 = Server.
-function Get-LatchetWindowsProductType {
-    try {
-        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop | Select-Object -First 1
-        if ($os -and $null -ne $os.ProductType) { return [int]$os.ProductType }
-    } catch { }
-    try {
-        $reg = Get-ItemPropertyValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\ProductOptions' -Name 'ProductType' -ErrorAction Stop
-        switch ($reg) {
-            'WinNT' { return 1 }
-            'LanmanNT' { return 2 }
-            'ServerNT' { return 3 }
-        }
-    } catch { }
-    return 1
-}
-
-function Resolve-LatchetNodeKind {
-    param([string]$ExplicitKind, [int]$ProductType = 1)
-    if ($ExplicitKind) { return $ExplicitKind.ToLowerInvariant() }
-    if ($ProductType -eq 2 -or $ProductType -eq 3) { return 'server' }
-    return 'computer'
-}
 # Query the host CPU so a shell running under emulation gets the native binary.
 $architecture = Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1 -ExpandProperty Architecture
 $arch = switch ($architecture) {
@@ -273,14 +249,12 @@ if ($registered) {
         throw "This machine is already a node.`n`nTo rejoin with a new key, run this first:`n`n    $logout"
     }
 }
-$effectiveKind = Resolve-LatchetNodeKind -ExplicitKind $Kind -ProductType (Get-LatchetWindowsProductType)
 # Whether the node serves the local proxy and runs TUN after this run, for the
 # hint at the end and for wintun.dll: this run turns it on, or an earlier
-# latchet set did. On a fresh system install, a computer defaults to TUN unless
-# -LocalProxy was chosen explicitly; a server defaults to basic access.
+# latchet set did. Fresh system installs default to TUN.
 $proxyHint = [bool]$LocalProxy
 $setTun = [bool]$Tun
-if (-not $registered -and -not (Test-Path -LiteralPath $exe) -and -not (Test-Path -LiteralPath (Join-Path $state 'node-config.json')) -and -not $Ephemeral -and -not $User -and -not $Tun -and -not $NoTun -and -not $LocalProxy -and $effectiveKind -eq 'computer') {
+if (-not $registered -and -not (Test-Path -LiteralPath $exe) -and -not (Test-Path -LiteralPath (Join-Path $state 'node-config.json')) -and -not $Ephemeral -and -not $User -and -not $Tun -and -not $NoTun -and -not $LocalProxy) {
     $setTun = $true
 }
 $tunOn = $setTun
@@ -443,9 +417,6 @@ function Write-LatchetProxyHint {
     if ($tunOn) {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'
         Write-LatchetCommand 'ping NAME'
-        Write-LatchetParagraph ($(if ($User) { 'Publish a port so others can reach it:' } else { $as + 'publish a port so others can reach it:' }))
-        Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
-    } elseif (-not $proxyHint -and ($effectiveKind -eq 'server' -or $Kind -eq 'server')) {
         Write-LatchetParagraph ($(if ($User) { 'Publish a port so others can reach it:' } else { $as + 'publish a port so others can reach it:' }))
         Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
     }
@@ -868,7 +839,7 @@ function Invoke-LatchetDeviceLogin {
     Remove-Item -LiteralPath $loginFile -Force -ErrorAction SilentlyContinue
     $loginArguments = @('login', '--state-dir', $state, '--env-file', $loginFile)
     if ($Name) { $loginArguments += @('--name', $Name) }
-    if ($Kind -or $effectiveKind -ceq 'server') { $loginArguments += @('--kind', $effectiveKind) }
+    if ($Kind) { $loginArguments += @('--kind', $Kind) }
     if ($Network) { $loginArguments += @('--network', $Network) }
     $ErrorActionPreference = 'Continue'
     # The sign-in prints its own paragraph: the link, the code, the wait.

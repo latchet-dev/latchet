@@ -16,7 +16,7 @@ $end = $text.IndexOf('# Saves what -Tun, -Router and -LocalProxy turn on')
 if ($start -lt 0 -or $end -le $start) { throw 'get.ps1 no longer has the local proxy hint decision this test reads.' }
 $block = $text.Substring($start, $end - $start)
 $wrapper = [scriptblock]::Create(@"
-param([switch]`$LocalProxy, [switch]`$Tun, [switch]`$NoTun, [switch]`$Ephemeral, [switch]`$User, `$state, [string]`$effectiveKind = 'server', [bool]`$registered = `$false)
+param([switch]`$LocalProxy, [switch]`$Tun, [switch]`$NoTun, [switch]`$Ephemeral, [switch]`$User, `$state, [bool]`$registered = `$false)
 `$exe = Join-Path (Split-Path `$state) latchet.exe
 $block
 "`$proxyHint `$tunOn `$setTun"
@@ -34,43 +34,25 @@ function Case($label, $saved, $arguments, $expected) {
     if ($result -eq $expected) { Write-Output "PASS $label" } else { Write-Output "FAIL $label : $result (expected $expected)"; $script:failures++ }
 }
 # The proxy hint follows the setting in force after this run, not the options alone.
-Case 'server: no setting, no option' $null @{ effectiveKind = 'server' } 'False False False'
-Case 'removed proxy-only computer keeps TUN off' '{"local_proxy":"127.0.0.1:7378"}' @{ effectiveKind = 'computer' } 'True False False'
+Case 'removed proxy-only node keeps TUN off' '{"local_proxy":"127.0.0.1:7378"}' @{} 'True False False'
 Set-Content -LiteralPath (Join-Path $root 'latchet.exe') -Value 'installed'
-Case 'rejoin with basic access and no preferences' $null @{ effectiveKind = 'computer' } 'False False False'
+Case 'rejoin with basic access and no preferences' $null @{} 'False False False'
 Remove-Item -LiteralPath (Join-Path $root 'latchet.exe')
-Case 'computer fresh install defaults to TUN' $null @{ effectiveKind = 'computer'; registered = $false } 'False True True'
-Case 'computer with -NoTun skips default TUN' $null @{ effectiveKind = 'computer'; registered = $false; NoTun = $true } 'False False False'
-Case 'computer upgrade keeps non-TUN when not saved' $null @{ effectiveKind = 'computer'; registered = $true } 'False False False'
-Case 'computer with -LocalProxy skips default TUN' $null @{ effectiveKind = 'computer'; LocalProxy = $true } 'True False False'
-Case 'computer with -User never runs TUN' $null @{ effectiveKind = 'computer'; User = $true } 'False False False'
-Case 'this run turns the proxy on' $null @{ LocalProxy = $true; effectiveKind = 'server' } 'True False False'
-Case 'an earlier latchet set turned it on' '{"router":false,"local_proxy":"127.0.0.1:7378"}' @{ effectiveKind = 'server' } 'True False False'
-Case 'an ephemeral node reads no saved setting' '{"local_proxy":"127.0.0.1:7378","tun":true}' @{ Ephemeral = $true; User = $true; effectiveKind = 'computer' } 'False False False'
-Case 'this run turns TUN on' $null @{ Tun = $true; effectiveKind = 'server' } 'False True True'
-Case 'an earlier latchet set turned TUN on' '{"tun":true}' @{ effectiveKind = 'server'; registered = $true } 'False True False'
-Case 'a user install never runs TUN' '{"tun":true}' @{ User = $true; effectiveKind = 'server' } 'False False False'
+Case 'fresh install defaults to TUN' $null @{} 'False True True'
+Case 'with -NoTun skips default TUN' $null @{ NoTun = $true } 'False False False'
+Case 'upgrade keeps non-TUN when not saved' $null @{ registered = $true } 'False False False'
+Case 'with -LocalProxy skips default TUN' $null @{ LocalProxy = $true } 'True False False'
+Case 'with -User never runs TUN' $null @{ User = $true } 'False False False'
+Case 'this run turns the proxy on' $null @{ LocalProxy = $true } 'True False False'
+Case 'an earlier latchet set turned it on' '{"router":false,"local_proxy":"127.0.0.1:7378"}' @{} 'True False False'
+Case 'an ephemeral node reads no saved setting' '{"local_proxy":"127.0.0.1:7378","tun":true}' @{ Ephemeral = $true; User = $true } 'False False False'
+Case 'this run turns TUN on' $null @{ Tun = $true } 'False True True'
+Case 'an earlier latchet set turned TUN on' '{"tun":true}' @{ registered = $true } 'False True False'
+Case 'a user install never runs TUN' '{"tun":true}' @{ User = $true } 'False False False'
 
-# Node kind auto-detection on Windows: Workstation -> computer, Domain Controller / Server -> server; explicit -Kind overrides.
-$kindStart = $text.IndexOf('function Resolve-LatchetNodeKind')
-$kindEnd = $text.IndexOf('# Query the host CPU')
-if ($kindStart -lt 0 -or $kindEnd -le $kindStart) { throw 'get.ps1 no longer has Resolve-LatchetNodeKind this test reads.' }
-. ([scriptblock]::Create($text.Substring($kindStart, $kindEnd - $kindStart)))
-foreach ($pair in @(
-    @('Workstation (ProductType=1)', '', 1, 'computer'),
-    @('Domain Controller (ProductType=2)', '', 2, 'server'),
-    @('Windows Server (ProductType=3)', '', 3, 'server'),
-    @('Explicit -Kind server on Workstation', 'server', 1, 'server'),
-    @('Explicit -Kind computer on Server', 'computer', 3, 'computer'),
-    @('Mixed-case -Kind Server normalizes to lowercase', 'Server', 1, 'server'),
-    @('Mixed-case -Kind COMPUTER normalizes to lowercase', 'COMPUTER', 3, 'computer')
-)) {
-    $got = Resolve-LatchetNodeKind -ExplicitKind $pair[1] -ProductType $pair[2]
-    if ($got -ceq $pair[3]) { Write-Output "PASS kind: $($pair[0]) -> $got" } else { Write-Output "FAIL kind: $($pair[0]): got '$got', expected '$($pair[3])'"; $failures++ }
-}
 # Unknown -Kind fails with a message that names computer and server; mixed-case valid values normalize to lowercase.
 $kindValStart = $text.IndexOf("if (`$Kind) {")
-$kindValEnd = $text.IndexOf('# Win32_OperatingSystem.ProductType')
+$kindValEnd = $text.IndexOf('# Query the host CPU')
 if ($kindValStart -lt 0 -or $kindValEnd -le $kindValStart) { throw 'get.ps1 no longer has the -Kind validation this test reads.' }
 $kindValFn = [scriptblock]::Create("param([string]`$Kind)`n" + $text.Substring($kindValStart, $kindValEnd - $kindValStart) + "`n`$Kind")
 $normServer = & $kindValFn 'Server'
@@ -330,14 +312,6 @@ Layout 'TUN install' @(
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
-$tunOn = $false; $proxyHint = $false; $Kind = 'server'
-Layout 'server install without TUN publishes a port' @(
-    'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
-    'In a PowerShell window opened as administrator, publish a port so others can reach it:', '',
-    '    & "C:\Program Files\Latchet\latchet.exe" expose add PORT --state-dir "C:\Program Files\Latchet\state"') {
-    Write-LatchetResult $status
-}
-$Kind = ''
 $tunOn = $false; $proxyHint = $true; $User = $true; $oldVersion = ''; $newVersion = '0.1.0'
 Layout 'user install, local proxy reports browser readiness' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop.', '',

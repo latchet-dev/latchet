@@ -41,8 +41,9 @@ latchet login --no-browser --json                   # pending, approved, then sa
 `latchet login` asks the hosted service for a link and a code. It opens the
 link in the browser when the session has one (never over SSH) and waits until
 the person signs in, picks the network and confirms. Then it starts the node
-exactly as `latchet up --join` does—or, when a system or per-user service is
-installed and `--state-dir` is omitted, saves the node identity in that
+with TUN by default for a fresh, persistent login as root or Administrator
+unless you request a local proxy. When a system or per-user service is
+installed and `--state-dir` is omitted, it saves the node identity in that
 service's state directory and starts the service if permitted (otherwise
 printing the start command). For an installed service, `--relay off` or
 `--relay on` saves the relay setting across restarts. The join key is used
@@ -55,10 +56,6 @@ It takes the options of `latchet up`, plus:
 * `--network <network-id>`: the network the person copied the command from. The
   confirmation page selects it and the person still confirms. A network the
   person cannot use is ignored and the page lets them choose.
-* `--kind <computer|server>`: override the detected node kind. Without it,
-  `latchet login` detects automatically (graphical non-SSH Linux session, local
-  macOS terminal, or Windows desktop as `computer`; headless/SSH Linux, macOS
-  over SSH, or Windows Server as `server`). Unknown values fail with a hint.
 
 Without `--name` the node gets the name chosen in the browser. `latchet login`
 takes no `--join`.
