@@ -89,6 +89,7 @@ class Node internal constructor(
     private val defaultTimeout: Duration,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
+    private var closeError: Throwable? = null
     private val services = ServiceHandles()
     private val listeners: MutableSet<Closeable> = ConcurrentHashMap.newKeySet()
 
@@ -104,16 +105,17 @@ class Node internal constructor(
      * Stops the node and everything it started. It waits up to the shutdown
      * timeout (two seconds by default) for the peers to acknowledge data
      * already written, so call it off the main thread or use [shutdown].
-     * Safe to call more than once; only the first call does the work.
+     * Concurrent callers wait for the same result.
      */
+    @Synchronized
     override fun close() {
+        closeError?.let { throw it }
         if (closed.getAndSet(true)) return
-        var firstError: Throwable? = null
         fun record(error: Throwable) {
-            if (firstError == null) {
-                firstError = error
+            if (closeError == null) {
+                closeError = error
             } else {
-                firstError!!.addSuppressed(error)
+                closeError!!.addSuppressed(error)
             }
         }
         // UDP receives and accepts that are already waiting wake up when their
@@ -149,7 +151,7 @@ class Node internal constructor(
                 record(error)
             }
         }
-        if (firstError != null) throw firstError!!
+        closeError?.let { throw it }
     }
 
     /** [close] without blocking the caller's thread. */

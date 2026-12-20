@@ -21,6 +21,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import org.junit.jupiter.api.AfterAll
@@ -76,6 +77,26 @@ class LabTest {
                 if (e.code !in RETRYABLE || System.nanoTime() > deadline) throw e
                 kotlinx.coroutines.delay(300)
             }
+        }
+    }
+
+    @Test
+    fun concurrentShutdownReleasesStateDirectory() = runBlocking {
+        lab()
+        val directory = kotlin.io.path.createTempDirectory().toFile()
+        try {
+            val node = Latchet.up(null, directory, name = "kotlinrestart")
+            node.dial(echoTarget, echoPort).use {
+                val first = async(Dispatchers.IO) { node.close() }
+                val second = async(Dispatchers.IO) { node.close() }
+                select<Unit> {
+                    first.onAwait { }
+                    second.onAwait { }
+                }
+                Latchet.up(null, directory).close()
+            }
+        } finally {
+            directory.deleteRecursively()
         }
     }
 
