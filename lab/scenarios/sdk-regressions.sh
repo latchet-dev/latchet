@@ -103,7 +103,7 @@ pass_step "control-plane"
 # --- Part 1: Python + Node + CLI regressions in dev image on lab wan ---
 PYNODE_LOG="$LAB_WORK_DIR/sdkreg-pynode.log"
 mkdir -p "$LAB_WORK_DIR"
-if docker run --rm --name "${CONTAINER_PREFIX}-pynode" \
+if docker run --rm -i --name "${CONTAINER_PREFIX}-pynode" \
     --network "$NETWORK" \
     -e LATCHET_JOIN="$JOIN_KEY" \
     -v "$ROOT_DIR":/work:ro \
@@ -123,7 +123,7 @@ import asyncio, gc, json, os, subprocess, latchet
 from latchet import sync
 
 tmp = os.environ["TMP"]
-join = os.environ["LATCHET_JOIN"]
+join = os.environ.pop("LATCHET_JOIN")
 cli_bin = "/work/target/x86_64-unknown-linux-gnu/release/latchet"
 
 async def run_async():
@@ -451,7 +451,7 @@ fi
 
 # --- Part 2: Go regressions (queued close zero-panic + waitClosed + dup-name + restart) ---
 GO_LOG="$LAB_WORK_DIR/sdkreg-go.log"
-if docker run --rm --name "${CONTAINER_PREFIX}-go" \
+if docker run --rm -i --name "${CONTAINER_PREFIX}-go" \
     --network "$NETWORK" \
     -e LATCHET_JOIN="$JOIN_KEY" \
     -v "$ROOT_DIR":/work:ro \
