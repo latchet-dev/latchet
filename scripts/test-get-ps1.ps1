@@ -300,6 +300,7 @@ Layout 'account login, name taken, local proxy' @(
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
 $proxyHint = $false; $tunOn = $true; $networkName = ''; $nodeName = ''; $oldVersion = ''; $newVersion = '0.1.0'
+$status = [pscustomobject]@{ name = 'laptop'; access = @{ mode = 'tun' } }
 Layout 'TUN install' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
     'Reach other nodes by name, for example:', '',
@@ -312,6 +313,13 @@ Layout 'TUN install' @(
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+Layout 'TUN unavailable' @(
+    'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
+    'TUN is off. The device is unavailable.', '',
+    'Browsers on this machine can now open private DNS names through the local proxy.') {
+    Write-LatchetResult ([pscustomobject]@{ name = 'laptop'; access = @{ mode = 'local-proxy'; reason = 'The device is unavailable.' } })
+}
+$status = [pscustomobject]@{ name = 'laptop'; access = @{ mode = 'local-proxy' } }
 $tunOn = $false; $proxyHint = $true; $User = $true; $oldVersion = ''; $newVersion = '0.1.0'
 Layout 'user install, local proxy reports browser readiness' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
@@ -325,6 +333,7 @@ Layout 'local proxy fallback when note is unavailable' @(
     '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --state-dir "C:\Program Files\Latchet\state"') {
     Write-LatchetResult $status
 }
+$status = [pscustomobject]@{ name = 'laptop'; access = @{ mode = 'none' } }
 $User = $false; $proxyHint = $false
 $tunOn = $false
 $oldVersion = '0.1.0'; $newVersion = '0.1.0'

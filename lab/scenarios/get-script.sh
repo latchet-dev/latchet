@@ -753,6 +753,15 @@ printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/rea
 lab_compose exec -T systemd grep -Eq '^AmbientCapabilities=.*CAP_NET_ADMIN' "$tun_unit"
 check_tun_install
 
+step='debian-tun-unavailable'
+lab_exec systemd sh -c 'printf "[Service]\nPrivateDevices=yes\n" > /etc/systemd/system/latchet.service.d/private.conf'
+output=$(printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" --tun 2>&1)
+lab_exec systemd rm /etc/systemd/system/latchet.service.d/private.conf
+lab_exec systemd latchet status --json --state-dir /var/lib/latchet |
+    python3 -c 'import json,sys; assert json.load(sys.stdin)["access"]["mode"] == "local-proxy"'
+not grep -Fq 'ping NAME' <<<"$output"
+grep -Fq 'TUN is off' <<<"$output"
+
 step='debian-uninstall'
 # Run the documented Linux system uninstall one-liner (without sudo as root)
 # and confirm binary, service, and state are removed while app files stay intact.
