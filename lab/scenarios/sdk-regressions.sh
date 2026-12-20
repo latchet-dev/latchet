@@ -160,7 +160,7 @@ async def run_async():
         await ca_cli.close()
         try:
             await asyncio.wait_for(ca_cli.wait_closed(), 5)
-        except Exception:
+        except latchet.LatchetError:
             pass
         await ln_abort.close()
 
