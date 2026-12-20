@@ -1,4 +1,4 @@
-<!-- source-sha256: 02d54dc225aa086b49583b2f2f4548a6973fdedb66d4f52d58e1453fad2498bb -->
+<!-- source-sha256: cb5d61956e890eb1e3d2fee9e1a8d85fa5f314f72417670895bb3376cb75f6ed -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
@@ -98,11 +98,13 @@ bindings/swift/build.sh
 | SDK | 命令 |
 |---|---|
 | Python | `bindings/python/build.sh` 再 `pip install bindings/python/dist/latchet-*.whl` |
-| Node.js | `bindings/node/build.sh` 再 `npm install bindings/node` |
+| Node.js | `bindings/node/build.sh` 再 `npm install ./bindings/node` |
 | Rust | 让 `Cargo.toml` 指向 `crates/latchet` |
 | Go | `bindings/go/build.sh` 再让 `go.mod` 的 `replace` 指向 `bindings/go` |
 | Kotlin（JVM / Android） | `bindings/kotlin/build.sh --jvm` （构建 Android 用 `--android`，并设置 `ANDROID_NDK_HOME`），然后用 Gradle 执行 `:jvm:jar` 或 `:android:assembleRelease` |
 | Swift | `bindings/swift/build.sh` （macOS 上也可以用 `bindings/swift/build-xcframework.sh`） |
+
+在其他项目里运行 `npm install` 时，填入 Latchet 源码中 `bindings/node` 的相对路径或绝对路径。
 
 ## 离线和镜像环境
 

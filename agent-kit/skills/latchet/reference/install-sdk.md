@@ -123,11 +123,14 @@ To build any SDK from a clone of
 | SDK | Command |
 |---|---|
 | Python | `bindings/python/build.sh` then `pip install bindings/python/dist/latchet-*.whl` |
-| Node.js | `bindings/node/build.sh` then `npm install bindings/node` |
+| Node.js | `bindings/node/build.sh` then `npm install ./bindings/node` |
 | Rust | Point `Cargo.toml` at `crates/latchet` |
 | Go | `bindings/go/build.sh` then point `go.mod` `replace` at `bindings/go` |
 | Kotlin (JVM / Android) | `bindings/kotlin/build.sh --jvm` (or `--android` with `ANDROID_NDK_HOME`), then Gradle `:jvm:jar` or `:android:assembleRelease` |
 | Swift | `bindings/swift/build.sh` (or `bindings/swift/build-xcframework.sh` on macOS) |
+
+From another project, run `npm install` with the relative or absolute path to
+`bindings/node` in your Latchet checkout.
 
 ## Offline and mirrored installs
 

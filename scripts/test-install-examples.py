@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 
@@ -25,6 +26,21 @@ class InstallExamples(unittest.TestCase):
                         ["docker", "compose", "--env-file", os.devnull, "-p", "latchet-doc", "-f", "-", "config", "--quiet"],
                         input=project, text=True, check=True, env={"PATH": os.environ["PATH"]},
                     )
+
+    def test_node_source_install(self):
+        for guide in GUIDES:
+            page = guide / "reference/install-sdk.md"
+            row = next(line for line in page.read_text().splitlines() if line.startswith("| Node.js |"))
+            package = re.search(r"`npm install ([^`]+)`", row)[1]
+            with self.subTest(page=page), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                (project / "bindings").symlink_to(ROOT / "bindings", target_is_directory=True)
+                (project / "package.json").write_text("{}")
+                subprocess.run(
+                    ["npm", "install", "--offline", "--ignore-scripts", "--no-audit", package],
+                    cwd=project, env={**os.environ, "GIT_ALLOW_PROTOCOL": ""}, check=True,
+                )
+                self.assertTrue((project / "node_modules/latchet").samefile(ROOT / "bindings/node"))
 
 
 if __name__ == "__main__":
