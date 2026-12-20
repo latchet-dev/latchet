@@ -828,7 +828,6 @@ pub struct Builder {
 impl std::fmt::Debug for Builder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Builder")
-            .field("token", &self.token)
             .field("join_from_env", &self.join_from_env)
             .field("state_dir", &self.state_dir)
             .field("ephemeral", &self.ephemeral)
@@ -1034,6 +1033,12 @@ fn invalid_name(text: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builder_debug_omits_join_token() {
+        let builder = Node::builder().join_token("example-credential");
+        assert!(!format!("{builder:?}").contains("example-credential"));
+    }
 
     /// The node handle is passed between tasks and stored in shared state, so it
     /// has to be cheap to clone and safe to share.
