@@ -961,7 +961,7 @@ Three additive protocol version 2 methods support daemon-hosted peer relays:
 `set_peer_relay` (called only after `watch_netmap` succeeds), `report_paths`,
 and `peer_relay_wake`. Servers MUST NOT push `peer_relays` or
 `peer_relay_punch` before `watch_netmap` succeeds or between consecutive
-`netmap_part` events. Parameter schemas, rate limits, and 0.2.x fallback
+`netmap_part` events. Parameter schemas, rate limits, and 0.2.0 fallback
 behavior are specified in [Peer relay](spec/peer-relay.md) section 5 and section 11.
 
 ### 6.12 `request_access`
@@ -1203,21 +1203,21 @@ Behaviour:
   `status`/`decided_at` combinations are protocol violations that close the
   control connection.
 
-### 7.5 Compatibility with 0.2.x nodes and servers
+### 7.5 Compatibility with 0.2.0 nodes and servers
 
 Access requests remain inside protocol version 2 (`register.protocol = 2`) with
 deterministic behaviour in both mixed-version directions:
 
-* **0.2.x node with a new server**: The node registers normally and never calls
+* **0.2.0 node with a new server**: The node registers normally and never calls
   `request_access` or `list_access_requests`. Because the server sends
   `access_request_update` only after answering `watch_netmap` and never inside
   a `netmap_part` sequence (section 7.4), if the server sends one (for example
   after a node identity previously submitted a request and then downgraded), a
-  0.2.x node decodes it in its steady-state loop as an unknown event name
+  0.2.0 node decodes it in its steady-state loop as an unknown event name
   (section 3.3), ignores it, and keeps the connection open.
-* **New node with a 0.2.x server**: The node registers normally and all
+* **New node with a 0.2.0 server**: The node registers normally and all
   existing methods and events work unchanged. If the user runs
-  `request_access` or `list_access_requests`, the 0.2.x server replies with
+  `request_access` or `list_access_requests`, the 0.2.0 server replies with
   `unknown_method` and keeps the connection open (section 8). The node MUST
   treat `unknown_method` (and `unsupported`) on these two methods as a
   permanent per-call error without reconnecting and inform the caller that the

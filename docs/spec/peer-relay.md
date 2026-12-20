@@ -301,7 +301,7 @@ the pre-authentication defense in `latchet-relay`):
 All control-plane additions stay within protocol version **2** as additive
 methods and push events so `register`, `set_endpoints`, `set_services`,
 `netmap`, `netmap_delta`, `netmap_part`, and `netmap.relay_ticket` keep their
-exact 0.2.x strict schemas ([Control channel](control.md),
+exact 0.2.0 strict schemas ([Control channel](control.md),
 [Protocol version](compat.md)).
 
 Servers MUST NOT send `peer_relays` or `peer_relay_punch` before the client's
@@ -325,7 +325,7 @@ Parameters (strict):
 
 Result: `{}`. Rate limit: 1 per second.
 
-Errors: `invalid_params`, `rate_limited`, `unknown_method` (on 0.2.x servers),
+Errors: `invalid_params`, `rate_limited`, `unknown_method` (on 0.2.0 servers),
 `internal`.
 
 ### 5.2 `report_paths` (client -> server method)
@@ -348,7 +348,7 @@ member of the node's network.
 
 Result: `{}`. Rate limit: 1 per 5 seconds.
 
-Errors: `invalid_params`, `rate_limited`, `unknown_method` (on 0.2.x servers),
+Errors: `invalid_params`, `rate_limited`, `unknown_method` (on 0.2.0 servers),
 `internal`.
 
 ### 5.3 `peer_relay_wake` (client -> server method)
@@ -372,7 +372,7 @@ Behaviour:
   minimised network map invariant). If either check fails, the server returns
   `forbidden` without revealing non-visible nodes.
 * If `peer` is in the caller's `peers[]` but is NOT `peer_relay_capable` (for
-  example a 0.2.x node), the server returns `unsupported` so the caller stops
+  example a 0.2.0 node), the server returns `unsupported` so the caller stops
   attempting peer-relay paths to that peer without penalizing `relay`.
 * If `peer` is online and `peer_relay_capable` and `relay` is not yet in
   `peer`'s currently pushed `peer_relays` list (for example due to regional
@@ -389,7 +389,7 @@ Behaviour:
 Result: `{}`.
 
 Errors: `invalid_params`, `forbidden`, `unsupported`, `rate_limited`,
-`unknown_method` (on 0.2.x servers), `internal`.
+`unknown_method` (on 0.2.0 servers), `internal`.
 
 ### 5.4 `peer_relays` (server -> client event)
 
@@ -433,7 +433,7 @@ Each entry in `relays[]` (strict):
 | `key` | string | 64 lowercase hex | Peer-relay NodeId; MUST NOT equal `self.key` |
 | `udp` | array of string | `1..4` entries | Validated unicast UDP candidates (`<ip>:<port>` or `[<ipv6>]:<port>`), no duplicates |
 | `home_relay` | string or null | optional | Platform relay ID where `R` is reachable for chaining (section 6); `null` when unavailable |
-| `peers` | array of string | `0..256` entries, sorted ascending, unique | Optional scoping hint listing `peer_relay_capable` peer keys that `R` is specifically selected for. When ALL visible peers in the receiver's `netmap.peers[]` are `peer_relay_capable`, empty `[]` means general candidate; whenever ANY visible peer in `netmap.peers[]` is NOT `peer_relay_capable` (mixed 0.2.x network), the server MUST populate `peers` explicitly with ONLY `peer_relay_capable` peer keys (and omit `R` or send `relays: []` when none exist) |
+| `peers` | array of string | `0..256` entries, sorted ascending, unique | Optional scoping hint listing `peer_relay_capable` peer keys that `R` is specifically selected for. When ALL visible peers in the receiver's `netmap.peers[]` are `peer_relay_capable`, empty `[]` means general candidate; whenever ANY visible peer in `netmap.peers[]` is NOT `peer_relay_capable` (network with 0.2.0 nodes), the server MUST populate `peers` explicitly with ONLY `peer_relay_capable` peer keys (and omit `R` or send `relays: []` when none exist) |
 | `ticket` | object | `{"payload": base64url, "sig": base64url}` | Control-plane-signed `peer-relay-ticket/1` ticket where `node == self.key`, `net == network.id`, and `relay == entry.key` |
 
 Validation (layered so `host_allowed: false` revocation never fails on transient
@@ -704,7 +704,7 @@ or platform relays as a client.
   refuses to change it with `invalid_argument` and an actionable hint.
 * **Persistence:** Stored in `node-config.json` as optional `relay: bool`
   (omitted / absent defaults to `true`, preserving full forward/backward
-  compatibility with 0.2.x `node-config.json` files).
+  compatibility with 0.2.0 `node-config.json` files).
 * **Immediate effect:** Switching `relay` to `off` immediately clears the local
   peer-relay session table, stops answering host-side `0x20`/`0x23`/`0x26`/
   `0x29` frames, and sends `set_peer_relay { capable: true, offer_host: false }`
@@ -803,7 +803,7 @@ Host self-protection rules:
 | `standby` | Hosting is active and ready, `active_sessions == 0` |
 | `disabled_local` | Opted out locally (`latchet set relay off` or start flag/config) |
 | `excluded_admin` | Excluded by administrator (per-node or network-wide) |
-| `ineligible` | Online but not currently qualified (UDP unreachable, paused, or 0.2.x server) |
+| `ineligible` | Online but not currently qualified (UDP unreachable, paused, or 0.2.0 server) |
 
 Privacy rule: `latchet status` MUST report aggregate counts and rates ONLY; it
 MUST NOT list relayed client `NodeId`s, IP addresses, or tickets.
@@ -905,15 +905,15 @@ section 8.3). See also [Threat model](../threat-model.md).
 ## 11. Protocol version 2 compatibility
 
 Peer relay uses additive protocol version 2 methods and events while leaving
-all 0.2.x strict schemas untouched. Every mixed deployment has deterministic
+all 0.2.0 strict schemas untouched. Every mixed deployment has deterministic
 behavior:
 
 | Deployment pair | Deterministic behavior |
 |---|---|
-| **New node + 0.2.x server** | Node registers with `protocol: 2`, calls `watch_netmap`, and after `watch_netmap` succeeds calls `set_peer_relay` inside the main event loop. The 0.2.x server responds `unknown_method` and keeps the connection open ([Control channel](control.md) section 8). The node disables peer-relay client and host features for that connection (no `report_paths`, no `peer_relay_wake`, `status` shows `ineligible`), does not reconnect, and operates identically to 0.2.x. |
-| **0.2.x node + new server** | The 0.2.x node never calls `set_peer_relay`. The server marks it `peer_relay_capable = false, offer_host = false`, NEVER selects it as a peer relay, NEVER places peer relays in `netmap.relays[]`, NEVER changes `netmap` or `netmap.relay_ticket`, and NEVER sends `peer_relays` or `peer_relay_punch`. Even if an unknown event arrived after `watch_netmap`, 0.2.x ignores unknown event names without closing the connection. |
-| **New node `A` + 0.2.x node `B` (on new server)** | Whenever any visible peer in `A`'s `netmap.peers[]` is not `peer_relay_capable`, the server populates `peer_relays.relays[].peers` explicitly with ONLY `peer_relay_capable` peers (never empty wildcard `[]`), omitting 0.2.x `B`, and returns `unsupported` if `A` calls `peer_relay_wake` naming `B`. `A` and `B` communicate via direct UDP or platform relays exactly as in 0.2.x, while `A` can still use peer relays to reach other new nodes `C`. |
-| **New node + 0.2.x platform relay** | Chained peer-relay traffic rides inside standard `0x26 SEND` / `0x27 RECV` (and `0x2B` / `0x2C` multihop) with payloads `<= 1350` bytes. Unmodified 0.2.x platform relays carry chained peer-relay traffic transparently. |
+| **New node + 0.2.0 server** | Node registers with `protocol: 2`, calls `watch_netmap`, and after `watch_netmap` succeeds calls `set_peer_relay` inside the main event loop. The 0.2.0 server responds `unknown_method` and keeps the connection open ([Control channel](control.md) section 8). The node disables peer-relay client and host features for that connection (no `report_paths`, no `peer_relay_wake`, `status` shows `ineligible`), does not reconnect, and operates identically to 0.2.0. |
+| **0.2.0 node + new server** | The 0.2.0 node never calls `set_peer_relay`. The server marks it `peer_relay_capable = false, offer_host = false`, NEVER selects it as a peer relay, NEVER places peer relays in `netmap.relays[]`, NEVER changes `netmap` or `netmap.relay_ticket`, and NEVER sends `peer_relays` or `peer_relay_punch`. Even if an unknown event arrived after `watch_netmap`, 0.2.0 ignores unknown event names without closing the connection. |
+| **New node `A` + 0.2.0 node `B` (on new server)** | Whenever any visible peer in `A`'s `netmap.peers[]` is not `peer_relay_capable`, the server populates `peer_relays.relays[].peers` explicitly with ONLY `peer_relay_capable` peers (never empty wildcard `[]`), omitting 0.2.0 `B`, and returns `unsupported` if `A` calls `peer_relay_wake` naming `B`. `A` and `B` communicate via direct UDP or platform relays exactly as in 0.2.0, while `A` can still use peer relays to reach other new nodes `C`. |
+| **New node + 0.2.0 platform relay** | Chained peer-relay traffic rides inside standard `0x26 SEND` / `0x27 RECV` (and `0x2B` / `0x2C` multihop) with payloads `<= 1350` bytes. Unmodified 0.2.0 platform relays carry chained peer-relay traffic transparently. |
 
 ## 12. New Apache-2.0 crate boundary (`latchet-relay-core`)
 
@@ -981,7 +981,7 @@ Tailscale's operational constraints:
 | **Activation** | Manual opt-in per relay (`--relay-server-port`) plus explicit ACL `grants` required before use | On by default for eligible daemons; automatic control-plane selection; local (`latchet set relay off`) and admin opt-outs only narrow | Hosting grants zero application policy (`allow_in`/`allow_out`); either opt-out tears down hosted sessions within seconds |
 | **Listening ports** | Dedicated static UDP port per peer relay plus manual router port forwarding / cloud firewall rule | Zero extra ports: reuses the node's existing data-plane UDP socket via disjoint first-byte demux | No new internet-facing listening port added to the host |
 | **Relay behind NAT** | Relay node itself must be directly reachable on its configured UDP port; fails behind restricted NAT without port forwarding | Works behind NAT via existing verified direct paths (Tier 1) or control-coordinated bounded NAT punching (Tier 2/3) | Punch triggers are server-authorized, capped at 4 validated endpoints, rate-limited on server and host, keep zero pre-auth state, and never amplify |
-| **Platform relay / multi-hop chaining** | Single-hop UDP peer relay only; independent fallback to TCP DERP | Chains with platform relays and `0x2B`/`0x2C` multi-hop (`A --UDP--> R --Platform--> B`), capped at 1 peer relay + 1 platform path | End-to-end QUIC/TLS 1.3 ciphertext stays pinned to peer keys; peer relay never joins the trusted inter-relay `0x2C` backbone; unmodified 0.2.x platform relays enforce network isolation |
+| **Platform relay / multi-hop chaining** | Single-hop UDP peer relay only; independent fallback to TCP DERP | Chains with platform relays and `0x2B`/`0x2C` multi-hop (`A --UDP--> R --Platform--> B`), capped at 1 peer relay + 1 platform path | End-to-end QUIC/TLS 1.3 ciphertext stays pinned to peer keys; peer relay never joins the trusted inter-relay `0x2C` backbone; unmodified 0.2.0 platform relays enforce network isolation |
 | **Ticket & auth scoping** | ACL capability grants + VNI allocation | Control-signed domain-separated `peer-relay-ticket/1` bound to `(node, net, relay, exp)`, 30 min default lifetime, stateless HMAC-SHA256 cookie, `node_sig` bound to `relay_key` | Prevents cross-network, cross-relay, and platform-vs-peer ticket confusion; zero state before `AUTH`; anti-amplification on every reply |
 | **SDK / mobile footprint** | Shared client architecture; operators must avoid enabling on constrained devices | Structurally daemon-only; SDKs and mobile builds never link `latchet-relay-core` | Zero SDK binary growth and zero mobile battery impact by construction |
 | **Host resource caps & failover** | Relies mainly on ACL scoping for access control | Built-in tight host caps (`64` sessions, fair scheduling, host priority, `< 256 KiB` tables, non-blocking drop) + 2–5 s QUIC stall failover + `30 s..600 s` cooldown | Bounds host CPU/RAM/uplink impact and recovers quickly from overloaded or malicious peer relays without trusting peer-relay `observed_addr` |
