@@ -101,7 +101,11 @@ start_daemon() { # SERVICE NAME STATE TOKEN_FILE [extra up args...]
 }
 
 cleanup() {
+    if [ -n "${trace_dir:-}" ]; then
+        rm -rf "$trace_dir"
+    fi
     for r in router_b router_e; do
+        lab_exec "$r" nft delete table ip prnat >/dev/null 2>&1 || true
         clear_router_tc "$r"
     done
     for svc in node_b node_e node_j node_k node_wan; do
@@ -217,8 +221,47 @@ else
     mark peer-relay-path false "got=${peer_path:-none} expected=peer-relay:${r_pr_id}"
 fi
 
+# Count embedded relay UDP RECV frames on egress, including IP and UDP headers.
+trace_dir="$(mktemp -d)" || exit 1
+for router in router_b router_e; do
+    lab_exec "$router" nft -f - <<NFT || exit 1
+table ip prnat {
+    chain incoming {
+        type filter hook prerouting priority 0; policy accept;
+        ip saddr ${WAN}.20 ip protocol udp @th,64,8 0x27 counter
+    }
+}
+NFT
+done
+
+sample_paths() {
+    local a b r p q pid failed=0
+    cli node_b "$STATE_A" peers >"$trace_dir/a" & a=$!
+    cli node_e "$STATE_B" peers >"$trace_dir/b" & b=$!
+    cli node_j "$STATE_R" status >"$trace_dir/r" & r=$!
+    lab_exec router_b nft -j list chain ip prnat incoming >"$trace_dir/p" & p=$!
+    lab_exec router_e nft -j list chain ip prnat incoming >"$trace_dir/q" & q=$!
+    for pid in "$a" "$b" "$r" "$p" "$q"; do
+        wait "$pid" || failed=1
+    done
+    [ "$failed" = 0 ] || return 1
+    python3 - "$trace_dir" <<'PY'
+import json, pathlib, sys, time
+root = pathlib.Path(sys.argv[1])
+def path(side, name):
+    return next(p["path"] for p in json.loads((root / side).read_text())["peers"] if p["name"] == name)
+host = json.loads((root / "r").read_text())["peer_relay"]
+rules = [obj for side in ("p", "q") for obj in json.loads((root / side).read_text())["nftables"]]
+platform = sum(e["counter"]["bytes"] for obj in rules for e in obj.get("rule", {}).get("expr", []) if "counter" in e)
+print(f'{time.monotonic():.3f}', path("a", "app-b"), path("b", "app-a"), host["forwarded_bytes_out"], platform, host["dropped_congestion"])
+PY
+}
+
+echo "seconds A B peer_bytes platform_udp_bytes congestion_drops" >&2
+sample_paths >>"$trace_dir/samples" || ok=false
+
 # Measure throughput (8 MiB echo + SHA-256) and 20-sample TCP RTT over peer relay R.
-meas="$(lab_compose exec -T node_b python3 - <<'PY'
+lab_compose exec -T node_b python3 - >"$trace_dir/result" <<'PY' &
 import hashlib, json, socket, statistics, time
 
 # 1. RTT: 20 small request/reply round-trips on one live forwarded connection
@@ -287,7 +330,16 @@ print(json.dumps({
     "err": err,
 }))
 PY
-)"
+transfer=$!
+while kill -0 "$transfer" 2>/dev/null; do
+    sleep 1 & timer=$!
+    sample_paths >>"$trace_dir/samples" || ok=false
+    wait "$timer"
+done
+wait "$transfer" || ok=false
+sample_paths >>"$trace_dir/samples" || ok=false
+cat "$trace_dir/samples" >&2
+meas="$(cat "$trace_dir/result")"
 if printf '%s' "$meas" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") else 1)' 2>/dev/null; then
     stats_str="$(printf '%s' "$meas" | python3 -c "import json,sys; d=json.load(sys.stdin); print(f'{d[\"mib_s\"]}MiB/s,p50={d[\"rtt_p50_ms\"]}ms,p95={d[\"rtt_p95_ms\"]}ms')")"
     mark transfer-sha256 true "$stats_str"
