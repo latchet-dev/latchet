@@ -1135,7 +1135,7 @@ Sign in with your Latchet account from the browser:
 
 ```sh
 latchet login --state-dir /tmp/state-api            # prints a link and a code on stderr
-latchet login --no-browser --json                   # one JSON line with the link and code, then one when approved
+latchet login --no-browser --json                   # pending, approved, then saved for an installed service
 ```
 
 `latchet login` asks the hosted service for a link and a code. It opens the
@@ -1164,7 +1164,12 @@ takes no `--join`.
 
 With `--json` the first line has `"login":"pending"`, `verification_uri`,
 `verification_uri_complete`, `user_code` and `expires_in`. The second has
-`"login":"approved"`, `network` and `node`.
+`"login":"approved"`, `network` and `node`. This confirms browser approval.
+
+When login saves the identity for an installed service, a third line reports
+`"login":"saved"`, `network`, `node`, `state_dir` and `service_started`.
+If `service_started` is false, login still exits successfully and the line
+includes `start_command`. Run that command to start the service.
 
 It stops with an error when:
 
