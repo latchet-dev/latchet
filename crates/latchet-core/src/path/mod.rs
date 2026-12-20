@@ -684,11 +684,7 @@ impl PathLayer {
 impl Sender for PathLayer {
     fn udp_payload_ceiling(&self, peer: PeerKey) -> Option<usize> {
         if self.peer_relay_active.load(Ordering::Relaxed)
-            && self
-                .peer_relay
-                .lock()
-                .expect("peer relay")
-                .has_active_peer_relay(peer)
+            && self.lock_peer_relay().has_active_peer_relay(peer)
         {
             return Some(MAX_PEER_RELAY_PAYLOAD);
         }
@@ -718,9 +714,7 @@ impl Sender for PathLayer {
             // that no longer works, so small packets take the relay as well.
             let failover_dual = self.peer_relay_active.load(Ordering::Relaxed)
                 && self
-                    .peer_relay
-                    .lock()
-                    .expect("peer relay")
+                    .lock_peer_relay()
                     .in_failover_dual_send(peer, std::time::Instant::now());
             if datagram.len() <= DUAL_SEND_MAX_LEN
                 && (failover_dual
@@ -748,12 +742,7 @@ impl Sender for PathLayer {
             return;
         }
         if self.peer_relay_active.load(Ordering::Relaxed)
-            && self
-                .peer_relay
-                .lock()
-                .expect("peer relay")
-                .active_path_info(peer)
-                .is_some()
+            && self.lock_peer_relay().active_path_info(peer).is_some()
         {
             for chunk in datagram.chunks(segment_size.max(1)) {
                 Sender::send(self, peer, chunk);
@@ -1103,12 +1092,7 @@ impl PathLayer {
     /// What path is in use for one peer.
     pub fn path_info(&self, peer: PeerKey) -> Option<PathInfo> {
         if self.peer_relay_active.load(Ordering::Relaxed) {
-            if let Some(info) = self
-                .peer_relay
-                .lock()
-                .expect("peer relay")
-                .active_path_info(peer)
-            {
+            if let Some(info) = self.lock_peer_relay().active_path_info(peer) {
                 return Some(info);
             }
         }
@@ -1241,7 +1225,7 @@ impl PathLayer {
         }
         self.store_netmap(netmap.clone());
         {
-            let mut pr = self.peer_relay.lock().expect("peer relay");
+            let mut pr = self.lock_peer_relay();
             pr.on_netmap(&netmap);
             #[cfg(feature = "daemon")]
             let (allowed, local_net) = (pr.host_allowed(), pr.local_net());
@@ -1851,7 +1835,7 @@ impl PathLayer {
                 }
                 // 3. Relay-to-node messages from an assigned direct peer relay.
                 let pr_actions = {
-                    let mut pr = self.peer_relay.lock().expect("peer relay");
+                    let mut pr = self.lock_peer_relay();
                     if let Some(relay_key) = pr.candidate_for_udp_or_challenge(source, datagram) {
                         let actions = pr.on_udp_message(relay_key, source, datagram, now);
                         self.peer_relay_active
@@ -2352,11 +2336,17 @@ impl PathLayer {
         }
     }
 
+    // Share the lock and poison check across send, receive and control paths.
+    #[inline(never)]
+    fn lock_peer_relay(&self) -> std::sync::MutexGuard<'_, peer_relay::PeerRelayManager> {
+        self.peer_relay.lock().expect("peer relay")
+    }
+
     /// Installs the daemon-only peer-relay forwarding host hook.
     #[cfg(feature = "daemon")]
     pub fn install_peer_relay_host(&self, host: Arc<dyn peer_relay::PeerRelayHost>) {
         let (allowed, local_net) = {
-            let pr = self.peer_relay.lock().expect("peer relay");
+            let pr = self.lock_peer_relay();
             (pr.host_allowed(), pr.local_net())
         };
         let keys = self.server_keys.ticket_keys(crate::server_key::unix_now());
@@ -2377,7 +2367,7 @@ impl PathLayer {
     fn try_send_peer_relay(&self, peer: PeerKey, datagram: &[u8]) -> bool {
         let now = std::time::Instant::now();
         let pr_send = {
-            let mut pr = self.peer_relay.lock().expect("peer relay");
+            let mut pr = self.lock_peer_relay();
             if pr.has_active_peer_relay(peer) {
                 Some(pr.send_quic(peer, datagram, now))
             } else {
@@ -2422,7 +2412,7 @@ impl PathLayer {
         #[cfg(feature = "daemon")]
         let (changed, local_net);
         {
-            let mut pr = self.peer_relay.lock().expect("peer relay");
+            let mut pr = self.lock_peer_relay();
             let c = pr.apply_peer_relays(event);
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
@@ -2501,7 +2491,7 @@ impl PathLayer {
                 let relay_key = event.relay;
                 let now = std::time::Instant::now();
                 let actions = {
-                    let mut pr = self.peer_relay.lock().expect("peer relay");
+                    let mut pr = self.lock_peer_relay();
                     let actions = pr.on_wake_event(event.node, relay_key, now);
                     self.peer_relay_active
                         .store(pr.has_active_or_dual(), Ordering::Release);
@@ -2518,14 +2508,14 @@ impl PathLayer {
 
     /// Resets per-connection peer-relay state after a control-plane reconnect.
     pub fn on_peer_relay_control_reconnected(&self) {
-        let mut pr = self.peer_relay.lock().expect("peer relay");
+        let mut pr = self.lock_peer_relay();
         pr.on_control_reconnected();
     }
 
     /// Disables peer-relay features on the current connection when the server is 0.2.x.
     pub fn on_peer_relay_server_unsupported(&self) {
         {
-            let mut pr = self.peer_relay.lock().expect("peer relay");
+            let mut pr = self.lock_peer_relay();
             pr.on_server_unsupported();
             self.peer_relay_active.store(false, Ordering::Release);
             self.peer_relay_has_candidates
@@ -2545,7 +2535,7 @@ impl PathLayer {
 
     /// Marks `peer` as non-peer-relay-capable after `peer_relay_wake` returned `unsupported`.
     pub fn on_peer_relay_peer_unsupported(&self, peer: NodeId) {
-        let mut pr = self.peer_relay.lock().expect("peer relay");
+        let mut pr = self.lock_peer_relay();
         pr.mark_peer_unsupported(peer);
         self.peer_relay_active
             .store(pr.has_active_or_dual(), Ordering::Release);
@@ -2560,7 +2550,7 @@ impl PathLayer {
             .expect("peer relay host")
             .clone()
         {
-            let local_net = self.peer_relay.lock().expect("peer relay").local_net();
+            let local_net = self.lock_peer_relay().local_net();
             let keys = self.server_keys.ticket_keys(crate::server_key::unix_now());
             host.set_host_state(false, local_net, &keys);
         }
@@ -2569,13 +2559,13 @@ impl PathLayer {
     /// Latest `host_allowed` boolean from the control plane.
     #[cfg(feature = "daemon")]
     pub fn peer_relay_host_allowed(&self) -> bool {
-        self.peer_relay.lock().expect("peer relay").host_allowed()
+        self.lock_peer_relay().host_allowed()
     }
 
     /// True once at least one `peer_relays` event has been received on the current connection.
     #[cfg(feature = "daemon")]
     pub fn peer_relay_event_received(&self) -> bool {
-        self.peer_relay.lock().expect("peer relay").event_received()
+        self.lock_peer_relay().event_received()
     }
 
     /// Snapshot of daemon peer-relay host aggregate counters, or `None` for SDK/client-only nodes.
@@ -2660,7 +2650,7 @@ impl PathLayer {
         ) {
             let now = std::time::Instant::now();
             let actions = {
-                let mut pr = self.peer_relay.lock().expect("peer relay");
+                let mut pr = self.lock_peer_relay();
                 if pr.has_candidate(src) {
                     let actions =
                         pr.on_chained_message(src, platform_relay_id.clone(), payload, now);
@@ -2708,7 +2698,7 @@ impl PathLayer {
         #[cfg(not(feature = "daemon"))]
         let _ = platform_relay_key;
         let now = std::time::Instant::now();
-        let mut pr = self.peer_relay.lock().expect("peer relay");
+        let mut pr = self.lock_peer_relay();
         pr.on_platform_peer_gone(platform_relay_id, dst, now);
         self.peer_relay_active
             .store(pr.has_active_or_dual(), Ordering::Release);
@@ -3107,7 +3097,7 @@ impl PathLayer {
         self.relay_notify.notify_one();
         self.dispatch_path_messages(out);
         {
-            let mut pr = self.peer_relay.lock().expect("peer relay");
+            let mut pr = self.lock_peer_relay();
             pr.on_network_change();
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
@@ -3252,7 +3242,7 @@ impl PathLayer {
         self.relays.lock().expect("relay table").clear();
         self.direct.lock().expect("direct path").pause();
         {
-            let mut pr = self.peer_relay.lock().expect("peer relay");
+            let mut pr = self.lock_peer_relay();
             pr.on_network_change();
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
