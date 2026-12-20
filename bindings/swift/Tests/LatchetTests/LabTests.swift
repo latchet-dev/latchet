@@ -395,6 +395,15 @@ final class LabTests: XCTestCase {
         XCTAssertTrue(listener.isClosed)
     }
 
+    func testDroppingNodeReleasesForwardPort() async throws {
+        var node: Node? = try await Latchet.up(name: "swiftdrop", ephemeral: true)
+        let port = try await node!.forward(to: echoTarget, port: echoPort)
+        node = nil
+        // Deinit stops the node on a background thread.
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        XCTAssertThrowsError(try PlainTcp(port: port))
+    }
+
     func testClosedNodeRefusesFurtherCalls() async throws {
         let (_, _) = try await LabNodes.shared.nodes()
         let extra = try await Latchet.up(name: "swiftextra", ephemeral: true, timeout: 90)
