@@ -2,3 +2,4 @@
 # published twice, so when one was broken the module moved to the next number.
 # Format: RELEASE=GO_MODULE_VERSION
 0.2.0=0.2.1
+0.2.1=0.2.2
