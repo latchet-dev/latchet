@@ -50,6 +50,22 @@ services:
     volumes:
       - latchet-relay-data:/data
 
+  # The 0.2.0 CLI wrote this volume as uid 10001. Transfer ownership
+  # before starting the TUN daemon without filesystem capabilities.
+  tun-state:
+    image: ghcr.io/latchet-dev/latchet:0.2.0
+    profiles: ["tun"]
+    user: "0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["chown", "-hR", "0:0", "/var/lib/latchet-tun"]
+    command: []
+    volumes:
+      - latchet-cli-state:/var/lib/latchet-tun
+
   # The daemon with TUN mode is optional and needs the host TUN device.
   # Runs as uid 0 with every capability dropped except NET_ADMIN, so
   # /dev/net/tun, `ip`, /etc/hosts, and /etc/resolv.conf work while keeping
@@ -58,6 +74,9 @@ services:
   cli-tun:
     image: ghcr.io/latchet-dev/latchet:0.2.0
     container_name: latchet-package-cli
+    depends_on:
+      tun-state:
+        condition: service_completed_successfully
     profiles: ["tun"]
     restart: unless-stopped
     user: "0"
@@ -70,9 +89,9 @@ services:
       LATCHET_STATE_DIR: /var/lib/latchet-tun
       LATCHET_JOIN: "${LATCHET_JOIN:-}"
     volumes:
-      - latchet-cli-tun-state:/var/lib/latchet-tun
+      - latchet-cli-state:/var/lib/latchet-tun
 
 volumes:
   latchet-server-data:
   latchet-relay-data:
-  latchet-cli-tun-state:
+  latchet-cli-state:

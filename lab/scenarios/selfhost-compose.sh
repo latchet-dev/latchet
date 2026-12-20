@@ -48,7 +48,7 @@ work=
 
 cleanup_stale_resources() {
     local stale
-    docker rm -f "$web_app_ctr" "$web_ctr" "$client_ctr" "$neg_state_ctr" "${compose_project}-relay-ver" >/dev/null 2>&1 || true
+    docker rm -f "${compose_project}-old-cli" "$web_app_ctr" "$web_ctr" "$client_ctr" "$neg_state_ctr" "${compose_project}-relay-ver" >/dev/null 2>&1 || true
     if [ -n "$work" ] && [ -f "$work/compose.yml" ]; then
         docker compose -p "$compose_project" -f "$work/compose.yml" down --remove-orphans >/dev/null 2>&1 || true
     fi
@@ -60,7 +60,7 @@ cleanup_stale_resources() {
     docker volume rm \
         "${compose_project}_latchet-server-data" \
         "${compose_project}_latchet-relay-data" \
-        "${compose_project}_latchet-cli-tun-state" \
+        "${compose_project}_latchet-cli-state" \
         "$web_vol" "$client_vol" "$neg_vol" >/dev/null 2>&1 || true
     docker network rm "$net" >/dev/null 2>&1 || true
 }
@@ -223,6 +223,25 @@ env -u LATCHET_SERVER_KEY -u LATCHET_RELAY_ADVERTISE \
 wait_for 30 'compose server admin ready' \
     docker compose -p "$compose_project" -f "$work/compose.yml" exec -T server \
     latchet-server --json --data /data admin status
+
+step='upgrade-cli-tun'
+old="${compose_project}-old-cli"
+# Register as the old image user. The old image lacks the tools to bring up TUN.
+docker run -d --name "$old" --network "$net" -e LATCHET_JOIN="$join_key" \
+    -e LATCHET_NAME=upgrade-tun -v "${compose_project}_latchet-cli-state:/var/lib/latchet" \
+    ghcr.io/latchet-dev/latchet:0.2.0 --state-dir /var/lib/latchet up >/dev/null
+wait_for 45 '0.2.0 node ready' docker exec "$old" latchet --state-dir /var/lib/latchet status --ready
+docker exec "$old" latchet --state-dir /var/lib/latchet set router on >/dev/null
+old_id=$(docker exec "$old" latchet --state-dir /var/lib/latchet --json status | python3 -c 'import json,sys; print(json.load(sys.stdin)["node"])')
+docker stop "$old" >/dev/null
+env -u LATCHET_JOIN docker compose -p "$compose_project" -f "$work/compose.yml" up -d cli-tun
+wait_for 45 'upgraded TUN node ready' docker exec "${compose_project}-cli" latchet status --ready
+docker exec "${compose_project}-cli" latchet --json status | python3 -c '
+import json,sys
+s=json.load(sys.stdin)
+assert s["node"] == sys.argv[1] and s["settings"]["router"] and s["access"]["mode"] == "tun"
+assert s["control"]["state"] == "registered"
+' "$old_id"
 
 step='compose-relay-up'
 # Start standalone relay on a brand-new named volume with LATCHET_SERVER_KEY
