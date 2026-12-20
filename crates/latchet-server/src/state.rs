@@ -1816,7 +1816,7 @@ impl Server {
                 key,
                 finished_at: Instant::now(),
                 cost,
-                compiled,
+                compiled: Arc::clone(&compiled),
             });
             newer
         };
@@ -1829,6 +1829,11 @@ impl Server {
         guard.netmap_version = guard.netmap_version.saturating_add(1);
         self.mark_changed();
         self.publish_netmap_version(&guard);
+        // A tag edit can change relay scopes even when the policy document
+        // stays the same. Use the compile that reached the map, including a deferred one.
+        if guard.policy_generation == key.policy_generation {
+            self.rebuild_peer_relays(guard, compiled, false);
+        }
     }
 
     /// Creates a new network in an empty data directory.
