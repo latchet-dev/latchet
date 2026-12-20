@@ -283,9 +283,10 @@ On a self-hosted server, export, check, propose and apply policy changes on the
 administration machine (see [Operate a Latchet server](../operator/server.md)):
 
 ```sh
-latchet-server admin policy show > latchet-policy.json
+latchet-server --data /var/lib/latchet --json admin policy show |
+  jq '.document' > latchet-policy.json
 # Edit latchet-policy.json to add the rule and tests, then:
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```

@@ -1350,10 +1350,10 @@ On a self-hosted server, manage node tags and policy proposals on the
 administration machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin node tags NAME --add TAG --remove TAG
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+latchet-server --data /var/lib/latchet admin node tags NAME --add TAG --remove TAG
+latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```
 
 
@@ -1745,9 +1745,9 @@ authorizations in their approval logs (see
 [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin node list
-latchet-server admin cross-org record --file auth.final.coa --role customer
-latchet-server admin cross-org record --file auth.final.coa --role vendor
+latchet-server --data /var/lib/latchet admin node list
+latchet-server --data /var/lib/latchet admin cross-org record --file auth.final.coa --role customer
+latchet-server --data /var/lib/latchet admin cross-org record --file auth.final.coa --role vendor
 ```
 
 
@@ -2148,11 +2148,12 @@ On a self-hosted server, export, check, propose and apply policy changes on the
 administration machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin policy show > latchet-policy.json
+latchet-server --data /var/lib/latchet --json admin policy show |
+  jq '.document' > latchet-policy.json
 # Edit latchet-policy.json to add the rule and tests, then:
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```
 
 
@@ -2314,9 +2315,9 @@ On a self-hosted server, check, propose and apply the policy draft on the
 administration machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```
 
 
@@ -2446,7 +2447,7 @@ sandbox-1 (tags: agent, ephemeral, cannot delegate)
 The administrator creates the delegable key on the administration machine:
 
 ```sh
-latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
     --delegable-tags agent --delegable-max-ttl 10m --delegable-max-children 2 \
     --yes-delegable
 ```
@@ -2491,7 +2492,7 @@ Python and Node.js, a `Duration` in Rust and Go) and maximum joins (default 1 in
 Python and Node.js). A minted child keeps its key in memory (ephemeral), cannot
 mint further tokens, never outlives the orchestrator and is removed with any
 unused tokens when the orchestrator is removed or expires. The administrator can inspect parent-child
-nodes on the server with `latchet-server admin node list`.
+nodes on the server with `latchet-server --data /var/lib/latchet admin node list`.
 
 
 <!-- source: https://docs.latchet.dev/reference/recipe-sub-agents.md -->
@@ -2553,7 +2554,7 @@ scope on the administration machine (see
 [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
     --delegable-tags subagent --delegable-max-ttl 10m \
     --delegable-max-children 10 --yes-delegable
 ```
@@ -2573,4 +2574,4 @@ let worker_token = node.mint_join_token(&["subagent"], Duration::from_secs(500),
 Requests outside the scope are rejected with `delegation_tag_denied`,
 `delegation_ttl_denied` or `delegation_limit`. Removing the orchestrator stops
 it and removes all of its children. The administrator can inspect active workers on the server with
-`latchet-server admin node list`.
+`latchet-server --data /var/lib/latchet admin node list`.
