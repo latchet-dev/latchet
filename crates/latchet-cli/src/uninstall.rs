@@ -159,15 +159,6 @@ pub async fn run(options: UninstallOptions) -> Result<ExitCode, ErrorObject> {
         .unwrap_or_else(|| layout.default_state_dir.clone());
     let state_dir = validate_state_dir(&raw_state_dir, options.purge)?;
 
-    if options.purge {
-        if let Some(sdk) = latchet_core::state::active_sdk_process(&state_dir) {
-            return Err(protocol::sdk_process_running_error(
-                &state_dir,
-                &sdk,
-                protocol::SdkCliAction::Logout,
-            ));
-        }
-    }
     let plan = build_plan(layout, state_dir, options.purge);
     if plan.nothing_to_do() {
         let report = UninstallReport {
@@ -662,6 +653,15 @@ fn render_plan_text(plan: &UninstallPlan) -> String {
 }
 
 async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, ErrorObject> {
+    if plan.purge {
+        if let Some(sdk) = latchet_core::state::active_sdk_process(&plan.state_dir) {
+            return Err(protocol::sdk_process_running_error(
+                &plan.state_dir,
+                &sdk,
+                protocol::SdkCliAction::Logout,
+            ));
+        }
+    }
     let mut removed = Vec::new();
     let mut skipped = Vec::new();
     let mut warnings = Vec::new();
@@ -1294,6 +1294,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_an_sdk_started_after_the_preview() {
+        let root = temp_dir("sdk-preview");
+        let dir = root.join("state");
+        std::fs::create_dir(&dir).unwrap();
+        let key = dir.join("node.key");
+        std::fs::write(&key, "saved").unwrap();
+        let plan = build_plan(fake_layout(InstallScope::User, &root), dir.clone(), true);
+        let lock = latchet_core::state::acquire_sdk_lock(&StateLocation::directory(dir)).unwrap();
+        let result = execute_uninstall(plan).await;
+        assert!(key.exists(), "purge deleted the active SDK key");
+        assert_eq!(result.unwrap_err().code, ErrorCode::AlreadyRunning);
+        drop(lock);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
