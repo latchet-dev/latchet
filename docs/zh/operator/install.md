@@ -1,4 +1,4 @@
-<!-- source-sha256: ee8116eac14b2c47a23b5562e840ec46dbd5fd0f687b087c7968db345f0b74bd -->
+<!-- source-sha256: 5cdeae29e5302c038004b7ccb96734e62a2c0f3d1ab687a7b61bff39a007e3a8 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -44,16 +44,15 @@ sudo latchet status
 
 ## 用加入密钥无人值守安装
 
-加入密钥让机器不用人在浏览器前也能加入。把密钥作为参数传进去：
+在 CI 里，把加入密钥存成机密变量 `LATCHET_JOIN`。在 Bash 或 zsh 里，先运行下面这行，再粘贴加入密钥，按回车。输入时屏幕上看不到密钥。
 
 ```sh
-curl -fsSL https://get.latchet.dev | sh -s -- '<join-key>'
+read -rs LATCHET_JOIN && export LATCHET_JOIN
 ```
 
-想让密钥不留在 shell 参数和历史记录里，就设置 `LATCHET_JOIN`，命令行里不写密钥：
+运行安装命令。临时节点用临时加入密钥。
 
 ```sh
-export LATCHET_JOIN='<join-key>'   # 实际使用时从你的密钥管理里读出来
 curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 ```
 

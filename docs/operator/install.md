@@ -78,18 +78,16 @@ run `latchet set local-proxy on`.
 
 ## Unattended installs with a join key
 
-A join key lets a machine join without anyone at a browser. Pass it as the
-argument:
+In CI, store the join key as the secret variable `LATCHET_JOIN`. In Bash or
+zsh, run this line, paste the key and press Enter. The terminal hides the key.
 
 ```sh
-curl -fsSL https://get.latchet.dev | sh -s -- '<join-key>'
+read -rs LATCHET_JOIN && export LATCHET_JOIN
 ```
 
-To keep the key out of shell arguments and history, set `LATCHET_JOIN` and
-leave out the argument:
+Run the installer. Use an ephemeral join key for this temporary node.
 
 ```sh
-export LATCHET_JOIN='<join-key>'   # in practice, read from your secret store
 curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 ```
 
