@@ -6,12 +6,13 @@ the service turns it into request headers. This recipe uses HAProxy 3.0.
 
 ## Publish the service with the PROXY header
 
-Sign in with `latchet login`, or run the daemon with a join key from **Join keys**
-in the panel (https://app.latchet.dev) in `LATCHET_JOIN`. When `status --json`
-shows `"ready":true`, publish the proxy port with `--proxy-protocol` (TCP only):
+Sign in with `latchet --state-dir /tmp/latchet-service login --name service`.
+Alternatively, set `LATCHET_JOIN` to a join key from **Join keys** in the panel
+and run `latchet --state-dir /tmp/latchet-service up --name service`.
+
+In another terminal, check the status. Publish the TCP port once `ready` is true.
 
 ```sh
-latchet --state-dir /tmp/latchet-service up --name service &
 latchet --state-dir /tmp/latchet-service status --json
 latchet --state-dir /tmp/latchet-service expose add 18081 --target 127.0.0.1:18081 --proxy-protocol --json
 ```
@@ -75,14 +76,18 @@ docker run -d --name latchet-haproxy \
 
 ## Verify
 
-Ask the administrator to let `client` reach
-`service` on `tcp:18081`. Once approved, start a second node with its own join key and wait
-until it is ready before starting the forward. Then send identity headers that
-the proxy must replace:
+Set `LATCHET_JOIN` to a separate join key for the client.
 
 ```sh
 latchet --state-dir /tmp/latchet-client up --name client &
 latchet --state-dir /tmp/latchet-client status --json
+```
+
+Once the client is ready, ask the administrator to allow `client` to reach
+`service` on `tcp:18081`. After approval, start the forward and send headers
+that the proxy must replace.
+
+```sh
 latchet --state-dir /tmp/latchet-client forward add 18443 service:18081
 curl -sS -H 'X-Latchet-Node: forged' -H 'X-Latchet-Tags: forged' http://127.0.0.1:18443/
 ```
