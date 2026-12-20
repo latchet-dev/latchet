@@ -954,6 +954,7 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
             &state_dir,
             plan.layout.expected_uid,
             preserve_proxy_backup,
+            sdk_lock,
             &mut removed,
             &mut purge_skipped,
             &mut warnings,
