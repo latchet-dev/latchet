@@ -689,7 +689,7 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
         match call {
             Ok(Ok(reply)) => {
                 daemon_stopped = true;
-                logged_out = plan.purge && reply["logged_out"] != false;
+                logged_out = plan.purge && protocol::logout_completed(&state_dir, &reply);
             }
             Ok(Err(err)) if plan.purge && err.code == ErrorCode::NotFound => {
                 daemon_stopped = true;

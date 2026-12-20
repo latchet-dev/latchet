@@ -181,26 +181,36 @@ else
 fi
 
 # Purge while the control plane is offline can stop the daemon but cannot log out.
-lab_exec_detached systemd sh -c 'export LATCHET_JOIN="$(cat /lab-secrets/uninstall-join.token)"; exec "$1" up --state-dir /var/lib/latchet --name purge-offline' sh "$LATCHET"
-for _ in {1..60}; do
-    if s "$LATCHET" --state-dir /var/lib/latchet --json status | grep -q '"registered"'; then break; fi
-    sleep 0.5
-done
-s "$LATCHET" --state-dir /var/lib/latchet down
-lab_compose_timeout 10 exec -T systemd sh -c 'while test -S /var/lib/latchet/daemon.sock; do sleep 0.1; done'
-lab_exec systemd iptables -I OUTPUT -p tcp --dport 7300 -j DROP
-lab_exec_detached systemd "$LATCHET" up --state-dir /var/lib/latchet
-for _ in {1..30}; do
-    connecting=$(s "$LATCHET" --state-dir /var/lib/latchet --json status)
-    if grep -q '"connecting"' <<<"$connecting"; then break; fi
-    sleep 0.5
-done
-offline=$(s "$LATCHET" uninstall --system --purge --yes --json)
-lab_exec systemd iptables -D OUTPUT -p tcp --dport 7300 -j DROP
-if grep -q '"connecting"' <<<"$connecting" && [ "$(json_field daemon_stopped <<<"$offline")" = true ] && [ "$(json_field logged_out <<<"$offline")" = false ]; then
-    pass_step "system.offline-purge"
+offline_purge() {
+    lab_exec_detached systemd sh -c 'export LATCHET_JOIN="$(cat /lab-secrets/uninstall-join.token)"; exec "$1" up --state-dir /var/lib/latchet --name "$2"' sh "$1" "$3"
+    for _ in {1..60}; do
+        if s "$LATCHET" --state-dir /var/lib/latchet --json status | grep -q '"registered"'; then break; fi
+        sleep 0.5
+    done
+    s "$LATCHET" --state-dir /var/lib/latchet down
+    lab_compose_timeout 10 exec -T systemd sh -c 'while test -S /var/lib/latchet/daemon.sock; do sleep 0.1; done'
+    lab_exec systemd iptables -I OUTPUT -p tcp --dport 7300 -j DROP
+    lab_exec_detached systemd "$1" up --state-dir /var/lib/latchet
+    for _ in {1..30}; do
+        connecting=$(s "$LATCHET" --state-dir /var/lib/latchet --json status)
+        if grep -q '"connecting"' <<<"$connecting"; then break; fi
+        sleep 0.5
+    done
+    offline=$(s "$LATCHET" uninstall --system --purge --yes --json)
+    lab_exec systemd iptables -D OUTPUT -p tcp --dport 7300 -j DROP
+    if grep -q '"connecting"' <<<"$connecting" && [ "$(json_field daemon_stopped <<<"$offline")" = true ] && [ "$(json_field logged_out <<<"$offline")" = false ]; then
+        pass_step "$2"
+    else
+        fail_step "$2" "logged_out=$(json_field logged_out <<<"$offline")"
+    fi
+}
+offline_purge "$LATCHET" system.offline-purge purge-offline
+# Protocol 2 also accepts the stop-only reply from a connecting 0.2.0 daemon.
+if docker run --rm --entrypoint cat ghcr.io/latchet-dev/latchet:0.2.0 /usr/local/bin/latchet |
+    s sh -c 'cat > /tmp/latchet-old && chmod +x /tmp/latchet-old'; then
+    offline_purge /tmp/latchet-old system.legacy-offline-purge purge-legacy
 else
-    fail_step "system.offline-purge" "logged_out=$(json_field logged_out <<<"$offline")"
+    fail_step system.legacy-offline-purge "could not copy the 0.2.0 daemon"
 fi
 
 # --- 2. Per-user install (--user) -> join -> proxy set -> uninstall -> purge -
