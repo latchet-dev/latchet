@@ -274,10 +274,11 @@ $nodeName = if ($registered) { '' } else { $Name }
 # Saves what -Tun, -Router and -LocalProxy turn on with latchet set, while the
 # node is stopped; the node reads it at every start. An ephemeral node saves nothing.
 function Set-LatchetSettings {
+    param([switch]$DeferProxy)
     if ($Ephemeral) { return }
     $settings = @()
     if ($Router) { $settings += 'router' }
-    if ($LocalProxy) { $settings += 'local-proxy' }
+    if ($LocalProxy -and -not $DeferProxy) { $settings += 'local-proxy' }
     if ($setTun) { $settings += 'tun' }
     foreach ($setting in $settings) {
         $ErrorActionPreference = 'Continue'
@@ -964,6 +965,10 @@ switch ($Operation) {
         $ErrorActionPreference = 'Stop'
         $result = @{ stopped = $stopped } | ConvertTo-Json -Compress
     }
+    'Proxy' {
+        & $exe set local-proxy on --state-dir $state --json | Out-Null
+        $result = @{ enabled = ($LASTEXITCODE -eq 0) } | ConvertTo-Json -Compress
+    }
     'Status' {
         if (-not (Test-Path -LiteralPath (Join-Path $state 'state.json')) -and
             -not (Test-Path -LiteralPath $joinFile)) {
@@ -1196,7 +1201,13 @@ try {
     }
     Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
     if ($tunOn) { Copy-Item -LiteralPath $verifiedWintun -Destination (Join-Path $installDir 'wintun.dll') -Force }
-    Set-LatchetSettings
+    $userRoot = if ($global:LatchetCallerLocalAppData) { $global:LatchetCallerLocalAppData } else { [Environment]::GetFolderPath('LocalApplicationData') }
+    $migrating = -not $Ephemeral -and -not $previous -and $userRoot -and
+        (Test-Path -LiteralPath (Join-Path $userRoot 'Latchet\latchet.exe'))
+    # Leave the old proxy serving until registration succeeds. Only SYSTEM
+    # can change settings through the new daemon's pipe.
+    $deferProxy = $migrating -and $LocalProxy
+    Set-LatchetSettings -DeferProxy:$deferProxy
     [IO.File]::WriteAllText($launcher, $launcherSource)
     $taskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $launcher
     $action = New-ScheduledTaskAction -Execute $powerShellExe -Argument $taskArguments
@@ -1252,6 +1263,10 @@ try {
             Write-LatchetOtherDaemonWarning
         } elseif ($status.connected) {
             if (-not $Ephemeral) { Remove-LatchetUserInstall }
+            if ($deferProxy) {
+                $proxy = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Proxy -ResultPath $resultPath
+                if (-not $proxy.enabled) { throw 'The node connected but its proxy could not start. Check port 7378 and run the installer again.' }
+            }
             Write-LatchetResult $status
             Write-LatchetPathNote
             Write-LatchetOtherDaemonWarning
