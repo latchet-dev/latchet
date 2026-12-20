@@ -40,7 +40,7 @@ latchet expose add 8080 --target 127.0.0.1:8080 --json
 ### 2. Allow `edge` to reach `app:8080` in policy
 
 A policy proposal replaces the whole policy document, so start from the current
-policy to keep existing rules, routes and `endpoints`. In the panel, open the
+policy. In the panel, open the
 network and select **Access** → **Show the effective policy document**, or fetch
 it with an API token. Set `ORG` and `NETWORK` to the organization and network IDs.
 
@@ -52,8 +52,11 @@ printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
 
 The policy is the `document` field of the response.
 
-Add the allow rule and tests below into the policy document (preserving existing
-entries in `rules`, `tests`, `routes` and `endpoints`):
+The starter rule allows every port, including TCP 22. Ask the administrator
+to review existing traffic and replace that rule and its starter tests with
+explicit rules and tests for the access the network needs. Keep other rules,
+tests, routes and endpoints. Add the following entries if `edge` should have
+access to TCP 8080 but not TCP 22 on `app`.
 
 ```json
 // Add to "rules":
@@ -135,9 +138,11 @@ latchet expose add 27015 --target 127.0.0.1:27015 --udp --json
 
 ### 2. Allow `udp:27015` in policy
 
-Start from the current policy under **Access** in the panel (or `GET .../policy`)
-and add this rule and tests without removing existing `rules`, `routes` or
-`endpoints`:
+Start from the current policy under **Access** in the panel (or `GET .../policy`).
+If it still allows all traffic, ask the administrator to replace the starter
+rule and its tests with explicit rules and tests for required traffic.
+Keep other entries. Add these examples if `edge` should reach UDP 27015 but
+not TCP 22 on `app`.
 
 ```json
 // Add to "rules":
