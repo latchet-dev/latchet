@@ -191,8 +191,7 @@ pub struct StatusView {
     /// being supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
-    /// True when the node is registered and holds a network map, which is
-    /// when peers can be reached. The same test as `latchet status --ready`.
+    /// The result of `latchet status --ready`, including egress listeners for proxy pods.
     pub ready: bool,
     /// Version of the network map in force.
     pub map_version: u64,
@@ -813,7 +812,9 @@ pub fn status_view(
         control: ControlView::from_state(&status.state),
         control_kx: status.control_kx.clone(),
         notice: status.notice.clone(),
-        ready: status.state.is_registered() && status.map_version > 0,
+        ready: status.state.is_registered()
+            && status.map_version > 0
+            && publications.forwards_ready(),
         map_version: status.map_version,
         peers: status.peers.len(),
         published: publications.published_ports().len(),

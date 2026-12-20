@@ -644,6 +644,9 @@ async fn run_session(
             socket_address,
             started_unix,
             publications: Mutex::new(Publications::default()),
+            egress_proxy: options.ephemeral
+                && status_publisher.is_some()
+                && !options.forward_bind.is_loopback(),
             bus,
             access,
             persist: !options.ephemeral,
@@ -1739,6 +1742,7 @@ struct StateInner {
     socket_address: String,
     started_unix: u64,
     publications: Mutex<Publications>,
+    egress_proxy: bool,
     bus: Arc<EventBus>,
     /// The TUN bridge or the local proxy, and how applications reach the
     /// network through them.
@@ -1792,6 +1796,9 @@ impl DaemonState {
             let mut publications = self.inner.publications.lock().expect("publications");
             let e = publications.remove_stale_declarative_exposes(&desired.exposes);
             let _ = publications.remove_stale_declarative_forwards(&desired.forwards);
+            if self.inner.egress_proxy {
+                publications.required_forwards = desired.forwards.len();
+            }
             e
         };
         if removed_exposes > 0 {

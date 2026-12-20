@@ -802,7 +802,9 @@ For egress Services, the operator:
 2. Creates a `NetworkPolicy` allowing ingress to the proxy pod only from pods
    in the Service's namespace (and matching `latchet.dev/allow-from` labels
    when set) on the declared proxy ports.
-3. Keeps the Service's `Endpoints` pointed at the ready egress proxy pod IP.
+3. Points the Service's `Endpoints` at the proxy pod once it has a network map
+   and listens on every configured port. A UDP forward waits for its target
+   to appear in the map before listening.
 
 Allowed pods reach the remote private node through ordinary Kubernetes DNS
 (`private-db.default.svc.cluster.local:5432`) once network policy allows
