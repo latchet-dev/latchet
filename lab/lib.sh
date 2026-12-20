@@ -371,6 +371,7 @@ lab_check() {
 lab_stop_helpers() {
     local service
     for service in "$@"; do
+        if [[ -n ${LAB_SERVICES:-} && " $LAB_SERVICES " != *" $service "* ]]; then continue; fi
         lab_compose exec -T "$service" sh -c "
             pkill -9 -f '[l]atchet-server' >/dev/null 2>&1
             pkill -9 -f '[l]atchet-relay' >/dev/null 2>&1

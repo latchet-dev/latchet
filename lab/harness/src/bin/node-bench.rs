@@ -448,6 +448,12 @@ async fn upload(args: &Args, name: Option<&str>) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let peer_key = peer.key;
+    // With loss in both directions the first dial can expire while the
+    // peers are still learning their routes. Establish the direct path
+    // before opening the single upload stream.
+    if !wait_direct(&node, peer_key).await {
+        return ExitCode::FAILURE;
+    }
     let stream = match node.dial(Target::from(target_text.clone()), port).await {
         Ok(stream) => stream,
         Err(error) => return fail(&error),

@@ -47,47 +47,80 @@ def cpu_sets():
     return list(cores.values())
 
 
-# Only start the LANs used by the scenario. Matrix and restricted-network
-# fixtures also exercise the IPv6, carrier NAT and proxy routers.
+# Each entry lists LANs (one router and node apiece), extra services and
+# scenarios. Unlisted scenarios get the complete topology. The memory probe
+# selects its own services according to network size.
+TOPOLOGIES = [
+    ("", "", "approvals happy-eyeballs prometheus python-sdk sdk-regressions"),
+    ("", "systemd", "get-script get-upgrade reinstall systemd"),
+    ("a", "",
+        "backup-restore docker-sidecar join-short kubernetes-operator kubernetes lock "
+        "registration-rate restricted-network sdk-kotlin sdk-swift version-mismatch"),
+    ("a", "node_a2",
+        "direct-same-lan forward-ports lock-issuance path-candidates publish-persist state-rc1 stream-pin udp-dns "
+        "udp-wireguard"),
+    ("a", "node_a2 proxy", "proxy-persist"),
+    ("a", "node_a2 systemd proxy", "settings"),
+    ("a", "proxy", "multiaddr"),
+    ("a", "systemd", "uninstall up-guard"),
+    ("ab", "",
+        "access-requests cli-diagnostics events-export late-control-plane relay-e2e relay-pool "
+        "relay-session token-brand topology tun-avoid-docker tun-avoid-fakeip-dns tun-avoid-fakeip "
+        "tun-avoid-routes tun-avoid-runtime-dns-listen tun-avoid-runtime tun-avoid-tailscale "
+        "tun-conflicts tun-device-lost tun-fallback-proxy tun-ipv6-leak tun-leak-guard tun-no-dns "
+        "tun-refused tun-resolver-fails tun-stale-rule tun-tailscale tun"),
+    ("ab", "node_a2", "lock-members tun-docker-bridge tun-docker-dns tun-ipv6 tun-traceroute"),
+    ("ab", "node_a2 proxy", "local-proxy"),
+    ("ab", "node_b2", "daemon-cli"),
+    ("ab", "proxy", "local-proxy-pac"),
+    ("abc", "", "dns-conflict-hosts go-sdk node-sdk packet-abi sandbox-delegation tun-fakeip-restart"),
+    ("abc", "node_a2 node_b2 systemd proxy", "dns-split"),
+    ("abc", "systemd", "tun-dns"),
+    ("abcd", "", "tun-custom-names tun-fakeip-churn tun-fakeip-ephemeral tun-routes udp-languages"),
+    ("abcde", "", "multi-replica"),
+    ("abcdef", "node_a2 node_b2 node_c2 node_standby", "cold-standby"),
+    ("abg", "node_a2 node_ll router_i proxy", "network-restricted"),
+    ("abcdefjklmnop", "router_ni router_oi", "idle-probing"),
+    ("abce", "node_a2", "router"),
+    ("abce", "node_c2", "key-rotation"),
+    ("abd", "", "control-failover ingress tun-fakeip"),
+    ("abd", "node_a2", "udp-datagrams"),
+    ("abde", "node_a2", "shutdown-delivery"),
+    ("abde", "node_b2 proxy", "sdk-services"),
+    ("abde", "node_standby", "relay-multihop"),
+    ("abe", "node_a2", "interactive-under-load"),
+    ("abe", "node_a2 node_b2", "ambiguous-route"),
+    ("ad", "",
+        "direct-forged-liveness direct-upload-loss exit-icmp exit-traceroute full-tunnel hole-punch "
+        "mtu-partial-blackhole router-runtime"),
+    ("ad", "node_a2", "relay-dnat"),
+    ("ad", "node_ds router_ds", "nat-asymmetric"),
+    ("ade", "", "pmtu-df policed-upload"),
+    ("adj", "node_standby", "peer-relay-chain"),
+    ("ae", "proxy", "proxy-protocol"),
+    ("aef", "", "cross-org"),
+    ("ah", "node_a2 node_ds node_v6 router_ds router_v6", "ipv6"),
+    ("ah", "node_a2 proxy", "single-port"),
+    ("b", "systemd", "dns-conflict-readonly dns-conflict-resolved dns-resolved-stopped"),
+    ("be", "", "relay-failover relay-stats roaming symmetric"),
+    ("cf", "", "udp-blocked"),
+    ("be", "node_b2", "pq-kx"),
+    ("be", "node_b2 proxy", "expose-extras"),
+    ("bej", "", "peer-relay-optout"),
+    ("bejk", "", "peer-relay-evil peer-relay-nat"),
+    ("e", "", "cross-org-audit relay-limits subagent-delegation"),
+    ("ef", "", "cross-org-adversarial"),
+    ("f", "", "sandbox"),
+    ("klm", "node_roam", "power-modes"),
+]
+
+
 def services(name):
-    if name in {"nat-matrix", "roam-matrix", "network-restricted", "ipv6",
-                "nat-asymmetric", "idle-probing", "sdk-memory", "restricted-network",
-                "single-port", "happy-eyeballs", "multiaddr", "power-modes"}:
-        return ""
-    lans = "ab"
-    extra = ["node_wan", "node_a2", "node_b2"]
-    if name in {"peer-relay-nat", "peer-relay-evil", "peer-relay-optout"}:
-        lans += "ejk"
-    elif name in {"hole-punch", "symmetric", "roaming", "udp-blocked", "direct-same-lan",
-                  "relay-failover", "cold-standby", "key-rotation", "cross-org",
-                  "cross-org-adversarial", "multi-replica", "shutdown-delivery", "sandbox"}:
-        lans += "cdef"
-        extra += ["node_c2", "node_standby"]
-    elif name in {"topology", "lock-issuance", "lock-members", "pq-kx", "interactive-under-load",
-                  "ambiguous-route", "proxy-protocol", "relay-limits", "relay-stats",
-                  "cross-org-audit", "subagent-delegation", "expose-extras"}:
-        lans += "e"
-    elif name.startswith(("tun-", "dns-")) or name in {
-            "tun", "daemon-cli", "access-requests", "up-guard", "systemd", "get-script",
-            "get-upgrade", "reinstall", "uninstall", "relay-e2e", "relay-pool",
-            "registration-rate", "token-brand", "approvals", "lock", "version-mismatch"}:
-        if name in {"tun-dns", "dns-split", "dns-conflict-hosts", "tun-fakeip-restart"}:
-            lans += "c"
-        if name in {"tun-fakeip", "tun-custom-names", "tun-routes", "tun-fakeip-churn",
-                    "tun-fakeip-ephemeral"}:
-            lans += "cd"
-    else:
-        lans += "cde"
-    if name in {"peer-relay-chain", "relay-multihop", "control-failover"}:
-        extra.append("node_standby")
-    if name in {"systemd", "settings", "up-guard", "get-script", "get-upgrade",
-                "reinstall", "uninstall", "tun-dns", "dns-split", "dns-conflict-resolved",
-                "dns-conflict-readonly", "dns-resolved-stopped"}:
-        extra.append("systemd")
-    if name in {"proxy-protocol", "proxy-persist", "local-proxy", "local-proxy-pac",
-                "dns-split", "settings", "sdk-services", "expose-extras"}:
-        extra.append("proxy")
-    return " ".join(extra + [f"{kind}_{lan}" for lan in lans for kind in ("router", "node")])
+    for lans, extras, scenarios in TOPOLOGIES:
+        if name in scenarios.split():
+            hosts = [f"{kind}_{lan}" for lan in lans for kind in ("router", "node")]
+            return " ".join(["node_wan", *hosts, *extras.split()])
+    return ""
 
 
 def run(slot, phase, names, row=None, **options):
@@ -254,7 +287,7 @@ def main():
             durations.update(estimates(output))
         ordered = sorted(names, key=lambda n: (-durations.get(n, float("inf")), n))
         started = time.monotonic()
-        with ThreadPoolExecutor(4) as builds:
+        with ThreadPoolExecutor(5) as builds:
             if split_memory:
                 source = ROOT / "target/memory-source"
                 if source.exists():
@@ -262,7 +295,7 @@ def main():
                 shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(".git", "target", "node_modules", ".gradle", ".build"))
                 (source / "target").mkdir()
             # CLI and unwinding binaries have independent Cargo targets.
-            jobs = [builds.submit(run, first, phase, ordered) for phase in ("cli", "programs", "build")]
+            jobs = [builds.submit(run, first, phase, ordered) for phase in ("cli", "programs", "build", "examples")]
             if split_memory:
                 jobs.append(builds.submit(run, first, "probe", ["sdk-memory"], SDK_MEMORY_STAGE="build"))
             for job in jobs:

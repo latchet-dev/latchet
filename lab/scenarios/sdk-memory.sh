@@ -212,9 +212,27 @@ peak_read() {
     box "$1" sh -c 'awk "/VmHWM/ {print \$2}" /proc/$(cat /tmp/mem/pid)/status 2>/dev/null' | tr -d '\r'
 }
 
-# Open file descriptors of the process in /tmp/mem/pid.
+# An interface dump opens a temporary NETLINK_ROUTE socket. Under bridge
+# churn it can wait on the routing lock during the sample. Wait for the dump
+# to finish, then count every descriptor, including the route subscription.
 fd_count() {
-    box "$1" sh -c 'ls /proc/$(cat /tmp/mem/pid)/fd 2>/dev/null | wc -l' | tr -d '\r '
+    box "$1" sh -ec '
+        proc=/proc/$(cat /tmp/mem/pid)
+        for i in $(seq 1 40); do
+            before=$(ls -ln "$proc/fd") || continue
+            queries=$(awk "\$2 == 0 && \$3 != 0 && \$4 == 0 {print \$10}" "$proc/net/netlink")
+            after=$(ls -ln "$proc/fd") || continue
+            busy=false
+            for inode in $queries; do
+                case "$after" in *"socket:[$inode]"*) busy=true ;; esac
+            done
+            if [ "$before" = "$after" ] && [ "$busy" = false ]; then
+                printf "%s\n" "$after" | grep -c "^l"
+                exit
+            fi
+            sleep 0.25
+        done
+        exit 1'
 }
 
 row() { # SIZE SDK MOMENT KB
@@ -270,7 +288,11 @@ EOF
         stop_measured "$where"
         return
     fi
-    [ "$repeat" -gt 1 ] && fds_idle="$(fd_count "$where")"
+    if [ "$repeat" -gt 1 ] && ! fds_idle="$(fd_count "$where")"; then
+        record "$sdk@$size" "FAIL(could not sample descriptors at idle)"
+        stop_measured "$where"
+        return
+    fi
     box "$where" touch /tmp/mem/conns
     if ! wait_event "$where" connections-open 300; then
         record "$sdk${prefix:+-control}@$size" "FAIL(connections did not open)"
@@ -328,7 +350,11 @@ EOF
             heap_readings="$heap_readings $round_heap"
         fi
     done
-    [ "$repeat" -gt 1 ] && fds_after="$(fd_count "$where")"
+    if [ "$repeat" -gt 1 ] && ! fds_after="$(fd_count "$where")"; then
+        record "$sdk@$size" "FAIL(could not sample descriptors after transfer)"
+        stop_measured "$where"
+        return
+    fi
     box "$where" touch /tmp/mem/quit
     sleep 1
     stop_measured "$where"
@@ -478,7 +504,9 @@ wanted() {
 build_go() {
     if ! docker image inspect "$GO_IMAGE" >/dev/null 2>&1; then
         return 1
-    elif ! timeout 1800 docker run --rm -v "$SOURCE":/work -w /work "$GO_IMAGE" bash -c 'bash bindings/go/build.sh --track-alloc' >"$WORK/go-build.log" 2>&1; then
+    elif ! timeout 1800 docker run --rm -v "$SOURCE":/work -w /work \
+        -v "$ROOT_DIR/target/lab-memory-go":/target -e CARGO_TARGET_DIR=/target \
+        "$GO_IMAGE" bash bindings/go/build.sh --track-alloc >"$WORK/go-build.log" 2>&1; then
         return 1
     fi
     mkdir -p "$WORK/go-bin"

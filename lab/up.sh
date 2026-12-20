@@ -21,6 +21,25 @@ else
 fi
 lab_wait_ready
 
+# Do address discovery, routing and firewall setup in one exec per router.
+configure_router() {
+    local router=$1 rules=$2 lan=$3 public=$4 host=$5 gateway=${6:-$LAB_NET_WAN.1}
+    lab_compose exec -T "$router" sh -ec '
+        addresses=$(ip -o -4 addr show)
+        iface() {
+            echo "$addresses" | awk -v prefix="$1" "index(\$4, prefix) == 1 { print \$2; exit }"
+        }
+        wan_if=$(iface "${1%.*}.")
+        lan_if=$(iface "$2")
+        test -n "$wan_if" && test -n "$lan_if" || exit 1
+        ip route replace default via "$1"
+        nft flush ruleset
+        sed -e "s|__WAN_IF__|$wan_if|g" -e "s|__LAN_IF__|$lan_if|g" \
+            -e "s|__CIDR__|${2}0/24|g" -e "s|__WAN_IP__|$3|g" \
+            -e "s|__LAN_HOST__|$4|g" -e "s|__PROXY_IP__|$5|g" | nft -f -
+    ' sh "$gateway" "$lan" "$public" "$host" "$LATCHET_LAB_PROXY_IP" <"$LAB_DIR/nft/$rules"
+}
+
 # Routers: default route out of the WAN side, then the NAT rules for their LAN.
 for spec in "router_a port-preserving.nft ${LAB_NET_LAN_A}. ${LAB_NET_WAN}.10 ${LAB_NET_LAN_A}.20" \
             "router_b symmetric.nft ${LAB_NET_LAN_B}. ${LAB_NET_WAN}.11 ${LAB_NET_LAN_B}.20" \
@@ -30,12 +49,7 @@ for spec in "router_a port-preserving.nft ${LAB_NET_LAN_A}. ${LAB_NET_WAN}.10 ${
             "router_f udp-blocked.nft ${LAB_NET_LAN_F}. ${LAB_NET_WAN}.15 ${LAB_NET_LAN_F}.20"; do
     set -- $spec
     enabled "$1" || continue
-    router="$1"; rules="$2"; lan_prefix="$3"; wan_ip="$4"; lan_host="$5"
-    wan_if="$(lab_iface_for_addr "$router" "${LAB_NET_WAN}.")"
-    lan_if="$(lab_iface_for_addr "$router" "$lan_prefix")"
-    lan_cidr="${lan_prefix}0/24"
-    lab_set_default_route "$router" "${LAB_NET_WAN}.1"
-    lab_apply_nft "$router" "$rules" "$wan_if" "$lan_if" "$lan_cidr" "$wan_ip" "$lan_host"
+    configure_router "$@"
 done
 
 # LAN nodes: send everything that is not on the LAN to the router.
@@ -55,12 +69,7 @@ for spec in "router_g proxy-only.nft ${LAB_NET_LAN_G}. ${LAB_NET_WAN}.16 ${LAB_N
             "router_i link-local.nft ${LAB_NET_LAN_I}. ${LAB_NET_WAN}.18 ${LAB_NET_LAN_I}.20"; do
     set -- $spec
     enabled "$1" || continue
-    router="$1"; rules="$2"; lan_prefix="$3"; wan_ip="$4"; lan_host="$5"
-    wan_if="$(lab_iface_for_addr "$router" "${LAB_NET_WAN}.")"
-    lan_if="$(lab_iface_for_addr "$router" "$lan_prefix")"
-    lan_cidr="${lan_prefix}0/24"
-    lab_set_default_route "$router" "${LAB_NET_WAN}.1"
-    lab_apply_nft "$router" "$rules" "$wan_if" "$lan_if" "$lan_cidr" "$wan_ip" "$lan_host"
+    configure_router "$@"
 done
 
 # NAT behaviour matrix routers. The carrier NAT is two routers in a row: the
@@ -75,22 +84,13 @@ for spec in "router_j restricted-cone.nft ${LAB_NET_LAN_J}. ${LAB_NET_WAN}.50 ${
             "router_o cgnat-outer.nft ${LAB_NET_MID_O}. ${LAB_NET_WAN}.56 ${LAB_NET_MID_O}.11"; do
     set -- $spec
     enabled "$1" || continue
-    router="$1"; rules="$2"; lan_prefix="$3"; wan_ip="$4"; lan_host="$5"
-    wan_if="$(lab_iface_for_addr "$router" "${LAB_NET_WAN}.")"
-    lan_if="$(lab_iface_for_addr "$router" "$lan_prefix")"
-    lan_cidr="${lan_prefix}0/24"
-    lab_set_default_route "$router" "${LAB_NET_WAN}.1"
-    lab_apply_nft "$router" "$rules" "$wan_if" "$lan_if" "$lan_cidr" "$wan_ip" "$lan_host"
+    configure_router "$@"
 done
 for spec in "router_ni ${LAB_NET_MID_N}. ${LAB_NET_LAN_N}. ${LAB_NET_MID_N}.10 ${LAB_NET_MID_N}.11 ${LAB_NET_LAN_N}.20" \
             "router_oi ${LAB_NET_MID_O}. ${LAB_NET_LAN_O}. ${LAB_NET_MID_O}.10 ${LAB_NET_MID_O}.11 ${LAB_NET_LAN_O}.20"; do
     set -- $spec
     enabled "$1" || continue
-    router="$1"; mid_prefix="$2"; lan_prefix="$3"; outer="$4"; wan_ip="$5"; lan_host="$6"
-    wan_if="$(lab_iface_for_addr "$router" "$mid_prefix")"
-    lan_if="$(lab_iface_for_addr "$router" "$lan_prefix")"
-    lab_set_default_route "$router" "$outer"
-    lab_apply_nft "$router" port-restricted-cone.nft "$wan_if" "$lan_if" "${lan_prefix}0/24" "$wan_ip" "$lan_host"
+    configure_router "$1" port-restricted-cone.nft "$3" "$5" "$6" "$4"
 done
 for spec in "node_j ${LAB_NET_LAN_J}.10" "node_k ${LAB_NET_LAN_K}.10" "node_l ${LAB_NET_LAN_L}.10" "node_m ${LAB_NET_LAN_M}.10" \
             "node_p ${LAB_NET_LAN_P}.10" "node_p2 ${LAB_NET_LAN_P}.10" "node_n ${LAB_NET_LAN_N}.10" "node_o ${LAB_NET_LAN_O}.10" \

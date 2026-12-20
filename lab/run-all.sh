@@ -122,8 +122,12 @@ prepare_examples() {
     fi
 
 }
-if [[ $phase != scenario ]]; then prepare_examples; fi
 if [[ $phase == build ]]; then exit 0; fi
+if [[ $phase == examples ]]; then
+    prepare_examples
+    exit $?
+fi
+if [[ $phase == serial ]]; then prepare_examples; fi
 
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
