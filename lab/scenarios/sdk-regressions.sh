@@ -546,6 +546,10 @@ func main() {
 	// 1. Listener.Close and Node.Close with queued un-accepted connection must not panic.
 	srv, err := latchet.Up(ctx, latchet.Options{Name: "reg-go-srv", StateDir: tmp + "/srv1"})
 	if err != nil { panic(err) }
+	_, err = latchet.Up(ctx, latchet.Options{StateDir: tmp + "/srv1"})
+	if e, ok := err.(*latchet.Error); !ok || e.Code != "already_running" {
+		panic("a second SDK node must not share a running node's state directory")
+	}
 	ln, err := srv.Listen(8320)
 	if err != nil { panic(err) }
 	cli, err := latchet.Up(ctx, latchet.Options{Name: "reg-go-cli", Ephemeral: true})

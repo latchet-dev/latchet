@@ -1242,6 +1242,10 @@ impl Node {
                 "The router role is not enabled in this build.",
             ));
         }
+        let sdk_lock = match (config.daemon, &config.location) {
+            (false, StateLocation::Directory(dir)) => Some(state::lock_sdk_directory(dir)?),
+            _ => None,
+        };
         let mut preferences = state::load_preferences(&config.location)?;
         if config.router && !preferences.router {
             preferences.router = true;
@@ -1418,12 +1422,6 @@ impl Node {
         let (connection, _) = watch::channel(ConnectionState::Connecting);
         let (map_version, _) = watch::channel(0u64);
         let (silent, _) = watch::channel(false);
-
-        let sdk_lock = if config.daemon {
-            None
-        } else {
-            state::acquire_sdk_lock(&config.location)
-        };
 
         let node = Node {
             inner: Arc::new(Inner {
