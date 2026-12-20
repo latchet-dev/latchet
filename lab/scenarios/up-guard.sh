@@ -295,7 +295,7 @@ done
 login_rc=0
 login_out=""
 if [ "$mock_up" = true ]; then
-    login_out="$(lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR LATCHET_JOIN && timeout 45 /usr/local/bin/latchet login --no-browser --server http://127.0.0.1:7400' 2>&1)" || login_rc=$?
+    login_out="$(lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR LATCHET_JOIN && timeout 45 /usr/local/bin/latchet login --relay off --no-browser --server http://127.0.0.1:7400' 2>&1)" || login_rc=$?
 else
     login_rc=99
     login_out="device_login_mock did not listen on 127.0.0.1:7400"
@@ -320,6 +320,11 @@ if [ "$login_rc" -eq 0 ] \
 fi
 if [ "$relogin_ok" = true ]; then
     pass_step "system-deleted.login-and-start"
+    if lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /var/lib/latchet --json status | python3 -c 'import json,sys; assert json.load(sys.stdin)["settings"]["relay"] is False'; then
+        pass_step "system-deleted.relay-off"
+    else
+        fail_step "system-deleted.relay-off" "login did not preserve --relay off"
+    fi
 else
     svc_now="$(lab_compose exec -T systemd systemctl is-active latchet.service 2>/dev/null | tr -d '\r\n' || true)"
     has_sys_state="$(lab_check systemd test -f /var/lib/latchet/state.json && echo yes || echo no)"
