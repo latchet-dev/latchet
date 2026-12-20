@@ -773,13 +773,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.images_from_tag || github.sha }}
-      - name: Build the CLI, the control server and the relay
+      - name: Build the CLI, the control server, the relay and the operator
         run: |
           set -euo pipefail
-          scripts/build-release.sh --build-linux "${{ matrix.target }}" \
-            -p latchet-cli -p latchet-server -p latchet-relay
+          packages=(-p latchet-cli -p latchet-server -p latchet-relay)
+          names=(latchet latchet-server latchet-relay)
+          if [[ -f packaging/docker/operator.Dockerfile ]]; then
+            packages+=(-p latchet-k8s-operator)
+            names+=(latchet-k8s-operator)
+          fi
+          scripts/build-release.sh --build-linux "${{ matrix.target }}" "${packages[@]}"
           mkdir -p "out/${{ matrix.target }}"
-          for name in latchet latchet-server latchet-relay; do
+          for name in "${names[@]}"; do
             cp "target/${{ matrix.target }}/release/$name" "out/${{ matrix.target }}/$name"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -805,6 +810,11 @@ jobs:
       # Emulators for the foreign architectures, registered with the kernel's
       # binfmt_misc; the runner's Docker already ships buildx. Plain commands
       # instead of third-party actions keep the allowed-actions list short.
+      - name: Select the images supported by the release tag
+        run: |
+          images="latchet-cli latchet-server latchet-relay"
+          if [[ -f packaging/docker/operator.Dockerfile ]]; then images+=" latchet-operator"; fi
+          echo "IMAGES=$images" >> "$GITHUB_ENV"
       - name: Register the arm64 and riscv64 emulators
         run: |
           set -euo pipefail
@@ -825,22 +835,33 @@ jobs:
         run: |
           set -euo pipefail
           for arch in amd64 arm64 riscv64; do
-            for image in latchet-cli latchet-server latchet-relay; do
+            for image in $IMAGES; do
               docker run --rm --platform "linux/$arch" "$image:ci-$arch" --version
             done
+          done
+      - name: Package and render both Helm charts
+        if: inputs.images_from_tag == ''
+        run: |
+          set -euo pipefail
+          scripts/build-release.sh --package-helm
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          for chart in latchet latchet-operator; do
+            helm template "$chart" "dist/helm/$chart-$version.tgz" --namespace latchet-system >/dev/null
           done
       - name: Save the images
         run: |
           set -euo pipefail
           refs=()
           for arch in amd64 arm64 riscv64; do
-            for image in latchet-cli latchet-server latchet-relay; do refs+=("$image:ci-$arch"); done
+            for image in $IMAGES; do refs+=("$image:ci-$arch"); done
           done
           docker save "${refs[@]}" | gzip -1 > images.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: container-images
-          path: images.tar.gz
+          path: |
+            images.tar.gz
+            dist/helm/*.tgz
           compression-level: 0
           retention-days: 3
 
@@ -888,7 +909,9 @@ jobs:
         run: |
           set -euo pipefail
           gunzip -c images.tar.gz | docker load
-          for pair in latchet-cli:latchet latchet-server:latchet-server latchet-relay:latchet-relay; do
+          pairs=(latchet-cli:latchet latchet-server:latchet-server latchet-relay:latchet-relay)
+          if [[ -f packaging/docker/operator.Dockerfile ]]; then pairs+=(latchet-operator:latchet-operator); fi
+          for pair in "${pairs[@]}"; do
             local_name="${pair%%:*}"
             remote="ghcr.io/latchet-dev/${pair#*:}"
             refs=()
@@ -903,6 +926,12 @@ jobs:
             digest="$(docker buildx imagetools inspect "$remote:$VERSION" --format '{{json .Manifest}}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')"
             case "$digest" in sha256:[0-9a-f][0-9a-f]*) ;; *) echo "no digest for $remote:$VERSION"; exit 1 ;; esac
             echo "${pair%%:*}=$digest" >> "$GITHUB_OUTPUT"
+          done
+      - name: Push the packaged charts
+        if: inputs.images_from_tag == ''
+        run: |
+          for chart in dist/helm/*.tgz; do
+            helm push "$chart" oci://ghcr.io/latchet-dev/charts
           done
       # Build provenance for what was just pushed, stored beside each image in
       # ghcr.io. Only this job attests: it runs after approval, never in a dry run.
@@ -929,4 +958,11 @@ jobs:
         with:
           subject-name: ghcr.io/latchet-dev/latchet-relay
           subject-digest: ${{ steps.push.outputs.latchet-relay }}
+          push-to-registry: true
+      - name: Attest the build provenance of the operator image
+        if: inputs.images_from_tag == ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/latchet-dev/latchet-operator
+          subject-digest: ${{ steps.push.outputs.latchet-operator }}
           push-to-registry: true

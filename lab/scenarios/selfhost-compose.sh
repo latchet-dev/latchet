@@ -76,7 +76,7 @@ cleanup() {
         docker logs --tail 50 "$client_ctr" >&2 2>&1 || true
     fi
     cleanup_stale_resources
-    docker image rm "$cli_image" "$server_image" "$relay_image" >/dev/null 2>&1 || true
+    docker image rm "$cli_image" "$server_image" "$relay_image" "latchet-operator:$image_tag" >/dev/null 2>&1 || true
     if [ -n "$work" ]; then
         rm -rf -- "$work" || true
     fi
@@ -147,7 +147,7 @@ env -u LATCHET_SERVER_KEY -u LATCHET_RELAY_ADVERTISE -u LATCHET_JOIN \
 
 step='images'
 mkdir -p "$work/dist/bin"
-for bin_name in latchet latchet-server latchet-relay; do
+for bin_name in latchet latchet-server latchet-relay latchet-k8s-operator; do
     src="$(resolve_host_binary "$bin_name")"
     cp "$src" "$work/dist/bin/$bin_name"
     chmod 0755 "$work/dist/bin/$bin_name"

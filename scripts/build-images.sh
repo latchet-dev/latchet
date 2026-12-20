@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the local Docker images for the control server, the relay and the CLI.
+# Build the local Docker images for the control server, the relay, the CLI and the operator.
 #
 # Usage: scripts/build-images.sh
 #        ARCHES="amd64 riscv64" scripts/build-images.sh
@@ -67,4 +67,5 @@ build() {
 
 build latchet-server server.Dockerfile "latchet-server:$TAG"
 build latchet-relay relay.Dockerfile "latchet-relay:$TAG"
+build latchet-k8s-operator operator.Dockerfile "latchet-operator:$TAG"
 build latchet cli.Dockerfile "latchet-cli:$TAG"

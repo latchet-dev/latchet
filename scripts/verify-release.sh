@@ -43,10 +43,12 @@ for pkg in latchet latchet-linux-x64-gnu latchet-linux-x64-musl latchet-linux-ar
 done
 
 # Images and chart.
-for image in latchet latchet-server latchet-relay; do
+for image in latchet latchet-server latchet-relay latchet-operator; do
     check "image ghcr.io/latchet-dev/$image:$VERSION" docker manifest inspect "ghcr.io/latchet-dev/$image:$VERSION"
 done
-check "Helm chart $VERSION" docker run --rm alpine/helm:3.17.3 show chart oci://ghcr.io/latchet-dev/charts/latchet --version "$VERSION"
+for chart in latchet latchet-operator; do
+    check "Helm chart $chart $VERSION" docker run --rm alpine/helm:3.17.3 show chart oci://ghcr.io/latchet-dev/charts/"$chart" --version "$VERSION"
+done
 
 # Go: the proxy's latest is this release, and a program links against it the way a user builds.
 [ "$(json_field https://proxy.golang.org/latchet.dev/latchet/@latest 'd["Version"]')" = "v$GO_VERSION" ] \
