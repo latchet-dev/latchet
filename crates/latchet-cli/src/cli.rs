@@ -1158,8 +1158,9 @@ pub(crate) async fn start_up(
         status_configmap_namespace,
     } = args;
     let router_env = std::env::var("LATCHET_ROUTER").ok();
-    let static_config =
+    let mut static_config =
         crate::config::parse_static_config(&expose, &forward, router, router_env.as_deref())?;
+    static_config.relay = relay.map(|mode| matches!(mode, RelayMode::On));
     daemon::up(&daemon::UpOptions {
         join,
         join_file,
@@ -1177,7 +1178,6 @@ pub(crate) async fn start_up(
         gateway,
         router,
         router_cidrs,
-        relay: relay.map(|mode| matches!(mode, RelayMode::On)),
         cross_org_dir,
         bypass_mark,
         exit_node,

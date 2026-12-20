@@ -120,10 +120,28 @@ for service in node_a node_a2; do
 done
 
 step=nodes
-start_node node_a st-host "$HOST_STATE" /lab-secrets/join.token
+lab_exec node_a sh -c 'echo "relay on" > /tmp/st-node.conf'
+start_node node_a st-host "$HOST_STATE" /lab-secrets/join.token --config /tmp/st-node.conf --relay off
 start_node node_a2 st-peer "$PEER_STATE" /lab-secrets/join.token
 identity=$(node_id)
 not listening node_a 7378
+
+step=relay-precedence
+[ "$(setting relay)" = False ]
+
+step=relay-reload
+stop_node node_a "$HOST_STATE"
+lab_exec node_a sh -c ': > /tmp/st-node.conf'
+lab_exec_detached node_a "$LATCHET" up --state-dir "$HOST_STATE" --config /tmp/st-node.conf
+wait_registered node_a "$HOST_STATE"
+lab_exec node_a sh -c 'echo "relay off" > /tmp/st-node.conf'
+for _ in {1..20}; do [ "$(setting relay)" = False ] && break; sleep 0.5; done
+[ "$(setting relay)" = False ]
+[[ $(setting declared) == *relay* ]]
+not cli node_a "$HOST_STATE" set relay on
+lab_exec node_a sh -c ': > /tmp/st-node.conf'
+for _ in {1..20}; do [[ $(setting declared) != *relay* ]] && break; sleep 0.5; done
+cli node_a "$HOST_STATE" set relay on >/dev/null
 
 step=local-proxy-on
 out=$(cli node_a "$HOST_STATE" set local-proxy on)

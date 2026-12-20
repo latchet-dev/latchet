@@ -147,12 +147,9 @@ impl Change {
     }
 }
 
-/// The settings the start command or the config file declares.
-pub fn declared(options: &UpOptions, desired: &DeclarativeConfig) -> Vec<String> {
+/// Declarations that stay fixed until restart. Router and relay reload with the file.
+pub fn startup_declarations(options: &UpOptions, desired: &DeclarativeConfig) -> Vec<String> {
     let mut names = Vec::new();
-    if options.router || desired.router.is_some() {
-        names.push(String::from("router"));
-    }
     if options.tun {
         names.push(String::from("tun"));
     }
@@ -161,9 +158,6 @@ pub fn declared(options: &UpOptions, desired: &DeclarativeConfig) -> Vec<String>
     }
     if options.local_proxy.is_some() || desired.local_proxy.is_some() {
         names.push(String::from("local-proxy"));
-    }
-    if options.relay.is_some() || desired.relay.is_some() {
-        names.push(String::from("relay"));
     }
     names
 }
