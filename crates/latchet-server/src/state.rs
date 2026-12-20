@@ -5739,25 +5739,24 @@ impl Server {
             .live_connections
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let still_online = live.contains_key(&node_id);
-        {
-            let mut hub = self
-                .peer_relay
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(list) = hub.subscribers.get_mut(&node_id) {
-                list.retain(|sender| !sender.is_closed());
-                if list.is_empty() {
-                    hub.subscribers.remove(&node_id);
-                }
-            }
-            if !still_online {
-                hub.runtimes.remove(&node_id);
+        let offline = !live.contains_key(&node_id);
+        let snapshot = offline.then(|| Self::relay_snapshot(self.lock()));
+        let mut hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(list) = hub.subscribers.get_mut(&node_id) {
+            list.retain(|sender| !sender.is_closed());
+            if list.is_empty() {
+                hub.subscribers.remove(&node_id);
             }
         }
-        drop(live);
-        if !still_online {
-            self.reconcile_peer_relays(false);
+        if let Some(snapshot) = snapshot {
+            hub.runtimes.remove(&node_id);
+            drop(live);
+            // No planner may see a host without its runtime. Keep the current
+            // policy and rebuild membership before releasing the relay lock.
+            self.replan_peer_relays(&mut hub, snapshot, false);
         }
     }
 
@@ -5776,35 +5775,42 @@ impl Server {
         policy: Arc<CompiledPolicy>,
         force_ticket_refresh: bool,
     ) {
-        let (network_id, network_enabled, nodes) = {
-            let snapshots: Vec<NodeSnapshot> = guard
-                .nodes
-                .iter()
-                .map(|n| NodeSnapshot {
-                    id: n.id,
-                    online: n.online,
-                    paused: n.paused,
-                    admin_excluded: n.peer_relay_excluded,
-                    endpoints: n.endpoints.clone(),
-                    home_relay: n.home_relay.clone(),
-                    visible_peers: Vec::new(),
-                })
-                .collect();
-            (guard.network.id, guard.config.peer_relay_enabled, snapshots)
-        };
-        drop(guard);
-
-        let now_inst = Instant::now();
+        let snapshot = Self::relay_snapshot(guard);
         let mut hub = self
             .peer_relay
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let PeerRelayHub {
-            index, runtimes, ..
-        } = &mut *hub;
-        index.set_policy(policy);
-        let assignments = index.rebuild(network_id, network_enabled, nodes, runtimes, now_inst);
-        self.push_assignments(&mut hub, network_id, assignments, force_ticket_refresh);
+        hub.index.set_policy(policy);
+        self.replan_peer_relays(&mut hub, snapshot, force_ticket_refresh);
+    }
+
+    fn relay_snapshot(guard: MutexGuard<'_, ServerState>) -> (NetworkId, bool, Vec<NodeSnapshot>) {
+        let snapshots: Vec<NodeSnapshot> = guard
+            .nodes
+            .iter()
+            .map(|n| NodeSnapshot {
+                id: n.id,
+                online: n.online,
+                paused: n.paused,
+                admin_excluded: n.peer_relay_excluded,
+                endpoints: n.endpoints.clone(),
+                home_relay: n.home_relay.clone(),
+                visible_peers: Vec::new(),
+            })
+            .collect();
+        (guard.network.id, guard.config.peer_relay_enabled, snapshots)
+    }
+
+    fn replan_peer_relays(
+        &self,
+        hub: &mut PeerRelayHub,
+        (net, enabled, nodes): (NetworkId, bool, Vec<NodeSnapshot>),
+        force_ticket_refresh: bool,
+    ) {
+        let assignments = hub
+            .index
+            .rebuild(net, enabled, nodes, &hub.runtimes, Instant::now());
+        self.push_assignments(hub, net, assignments, force_ticket_refresh);
     }
 
     fn relay_settings(&self) -> (NetworkId, bool) {
@@ -11535,6 +11541,59 @@ mod tests {
             encoded.get("ephemeral_owner").is_none(),
             "ephemeral_owner: None must be omitted on serialization"
         );
+    }
+
+    #[tokio::test]
+    async fn endpoint_changes_while_a_direct_relay_reconnects() {
+        use crate::control::Handler;
+        use latchet_proto::control::DirectPeerPath;
+
+        let (directory, report) = initialized("relay-endpoints");
+        let server = Server::open(&directory).unwrap();
+        let secret = secret_from_token(&report.token);
+        register_node(&server, 1, "caller", secret.as_str());
+        register_node(&server, 2, "edge", secret.as_str());
+        let addr = "198.51.100.10:40000".parse().unwrap();
+        let endpoints = |port| SetEndpointsParams {
+            candidates: vec![Endpoint {
+                kind: latchet_proto::netmap::EndpointKind::Host,
+                addr: EndpointAddr::parse(&format!("198.51.100.10:{port}")).unwrap(),
+            }],
+            home_relay: None,
+        };
+        let offer = SetPeerRelayParams {
+            capable: true,
+            offer_host: true,
+        };
+        server.set_peer_relay(key(1), offer, addr).unwrap();
+        server
+            .report_paths(
+                key(1),
+                ReportPathsParams {
+                    direct_peers: vec![DirectPeerPath {
+                        peer: NodeId::from_bytes(key(2)),
+                        rtt_ms: 12,
+                    }],
+                    udp_relay_ok: true,
+                },
+            )
+            .unwrap();
+        let caller = server.clone();
+        let changes = std::thread::spawn(move || {
+            for port in 40000..41000 {
+                caller.set_endpoints(key(1), &endpoints(port)).unwrap();
+            }
+        });
+        for _ in 0..100 {
+            server.set_endpoints(key(2), &endpoints(50000)).unwrap();
+            server.set_peer_relay(key(2), offer, addr).unwrap();
+            server.disconnected(key(2), true).await;
+            server
+                .register(key(2), registration(None, None, "host"), addr)
+                .unwrap();
+        }
+        changes.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
