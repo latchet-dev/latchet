@@ -493,6 +493,14 @@ spec:
     - port: 80
 ---
 apiVersion: v1
+kind: Endpoints
+metadata:
+  name: private-db
+subsets:
+  - addresses: [{ip: 192.0.2.10}]
+    ports: [{name: http, port: 80}]
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: private-db
@@ -559,6 +567,14 @@ step='loadbalancer-status-writeback'
 wait_for 120 'hello-lb status.loadBalancer writeback' lb_status_present "hello-lb.latchet.internal"
 lb_status_ip=$(lb_status_present "hello-lb.latchet.internal")
 [ -n "$lb_status_ip" ]
+step='manual-endpoints'
+kc -n default get endpoints private-db -o json | python3 -c '
+import json,sys
+ep = json.load(sys.stdin)
+assert ep["subsets"][0]["addresses"] == [{"ip":"192.0.2.10"}], ep.get("subsets")
+assert "app.kubernetes.io/managed-by" not in ep["metadata"].get("labels", {})
+'
+kc -n default delete endpoints private-db >/dev/null
 # The default-deny map hides k8s-a, so the proxy cannot bind its forward yet.
 wait_for 120 'private-db Endpoints created' kc -n default get endpoints private-db
 kc -n default get endpoints private-db -o json | python3 -c '

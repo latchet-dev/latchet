@@ -137,8 +137,9 @@ kubectl -n default get svc hello-lb -o jsonpath='{.status.loadBalancer.ingress}'
 ## 3. Reach a private Latchet node from pods in the cluster
 
 Create a selector-less `Service` with `latchet.dev/target` set to
-`<node>:<port>` (or `<node>` for 1:1 multi-port forwarding). Omit
-`spec.selector` so the operator manages the Service's `Endpoints`.
+`<node>:<port>` (or `<node>` for 1:1 multi-port forwarding). If you manage
+the Service's `Endpoints` by hand, delete them when you want the operator
+to take over.
 
 ```yaml
 apiVersion: v1
