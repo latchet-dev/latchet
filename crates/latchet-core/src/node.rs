@@ -854,6 +854,13 @@ struct Inner {
 }
 
 impl Inner {
+    fn abort_tasks(&self) {
+        let tasks = std::mem::take(&mut *lock(&self.tasks));
+        for task in tasks {
+            task.abort();
+        }
+    }
+
     fn node_id(&self) -> NodeId {
         NodeId::from_bytes(self.identity.node_key())
     }
@@ -1497,33 +1504,17 @@ impl Node {
         struct Registering<'a>(&'a Inner);
         impl Drop for Registering<'_> {
             fn drop(&mut self) {
-                for task in lock(&self.0.tasks).drain(..) {
-                    task.abort();
-                }
+                self.0.abort_tasks();
                 *lock(&self.0.sdk_lock) = None;
             }
         }
         let registering = Registering(&node.inner);
         let ready = tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready(&mut refused)).await;
         std::mem::forget(registering);
-        match ready {
-            Ok(Ok(())) => match node.start_network() {
-                Ok(()) => match gateway_starter.map_or(Ok(()), |start| start(&node)) {
-                    Ok(()) => Ok(node),
-                    Err(error) => {
-                        let _ = node.shutdown().await;
-                        Err(error)
-                    }
-                },
-                Err(error) => {
-                    let _ = node.shutdown().await;
-                    Err(error)
-                }
-            },
-            Ok(Err(error)) => {
-                let _ = node.shutdown().await;
-                Err(error)
-            }
+        let result = match ready {
+            Ok(registered) => registered
+                .and_then(|()| node.start_network())
+                .and_then(|()| gateway_starter.map_or(Ok(()), |start| start(&node))),
             Err(_) => {
                 let endpoints = lock(&node.inner.join.endpoints).clone();
                 let outbound_proxy = node.inner.proxy.as_ref().and_then(|proxy| {
@@ -1533,10 +1524,14 @@ impl Node {
                     });
                     hits_proxy.then(|| proxy.proxy().to_string())
                 });
-                let _ = node.shutdown().await;
                 Err(startup_timeout_error(refused, outbound_proxy.as_deref()))
             }
+        };
+        if let Err(error) = result {
+            let _ = node.shutdown().await;
+            return Err(error);
         }
+        Ok(node)
     }
 
     /// The node's own key.
@@ -3042,10 +3037,7 @@ impl Node {
         // clients again. The session has drained and the control connection
         // has shut down above, so these loops have no work left that matters
         // after the stop.
-        let tasks: Vec<JoinHandle<()>> = lock(&self.inner.tasks).drain(..).collect();
-        for task in tasks {
-            task.abort();
-        }
+        self.inner.abort_tasks();
         let path_shutdown = read(&self.inner.path_shutdown).clone();
         if let Some(shutdown) = path_shutdown.as_ref() {
             shutdown.send_replace(true);
