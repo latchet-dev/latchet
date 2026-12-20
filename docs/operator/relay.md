@@ -87,13 +87,12 @@ existing UDP socket and grant no application access. The daemon gives its own
 traffic priority. Up to 64 sessions share spare bandwidth without a fixed cap.
 The daemon drops relayed packets under congestion. Embedded SDK nodes are client-only and never host peer relays.
 
-Opt out locally on any daemon (takes effect immediately and cannot be overridden
-by the control plane):
+To stop hosting peer relays, choose the option that matches your daemon:
 
-```sh
-latchet set relay off
-latchet up --relay=off
-```
+* On a running daemon, run `latchet set relay off`. It takes effect immediately.
+* To start a foreground daemon with hosting off, run `latchet up --relay=off`.
+* If the start command, environment or config file sets `relay`, turn it off
+  there and restart the daemon.
 
 Or exclude a node or disable peer relays for the network on a self-hosted
 control server:
