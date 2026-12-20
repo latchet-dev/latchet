@@ -420,19 +420,19 @@ async def main():
 asyncio.run(main())
 EOF
 
-SRV_STATE="$TMP/py-nd-srv" "$TMP/venv/bin/python" "$TMP/py_srv.py" >"$TMP/py-srv1.log" 2>&1 &
+SRV_STATE="$TMP/nd-srv" "$TMP/venv/bin/python" "$TMP/py_srv.py" >"$TMP/py-srv1.log" 2>&1 &
 PY_PID=$!
 for _ in $(seq 1 40); do grep -q READY "$TMP/py-srv1.log" && break; sleep 0.2; done
 node "$TMP/nd_cli.mjs" fresh
 kill -TERM "$PY_PID"; wait "$PY_PID" || true
 
-SRV_STATE="$TMP/py-nd-srv" "$TMP/venv/bin/python" "$TMP/py_srv.py" >"$TMP/py-srv2.log" 2>&1 &
+SRV_STATE="$TMP/nd-srv" "$TMP/venv/bin/python" "$TMP/py_srv.py" >"$TMP/py-srv2.log" 2>&1 &
 PY_PID=$!
 for _ in $(seq 1 40); do grep -q READY "$TMP/py-srv2.log" && break; sleep 0.2; done
 node "$TMP/nd_cli.mjs" fresh
 kill -9 "$PY_PID"; wait "$PY_PID" 2>/dev/null || true
 
-SRV_STATE="$TMP/py-nd-srv" "$TMP/venv/bin/python" "$TMP/py_srv.py" >"$TMP/py-srv3.log" 2>&1 &
+SRV_STATE="$TMP/nd-srv" "$TMP/venv/bin/python" "$TMP/py_srv.py" >"$TMP/py-srv3.log" 2>&1 &
 PY_PID=$!
 for _ in $(seq 1 40); do grep -q READY "$TMP/py-srv3.log" && break; sleep 0.2; done
 node "$TMP/nd_cli.mjs" fresh
