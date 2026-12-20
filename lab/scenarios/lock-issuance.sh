@@ -101,7 +101,20 @@ error=$(lab_compose_timeout 12 exec -T node_a sh -ec '
 ' sh "$TOKENS/tampered" "$CLI" "$REJECTED") || status=$?
 [ "$status" -eq 1 ]
 python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["code"]=="join_secret_invalid" and "grant failed verification" in d["message"]' <<<"$error"
-lab_exec node_a python3 -c 'from pathlib import Path; import sys; assert not list(Path(sys.argv[1]).glob("*"))' "$REJECTED"
+# Persistent starts take the shared directory lock before reading state.
+# Rejection must leave no identity and release that empty lock.
+lab_exec node_a python3 - "$REJECTED" <<'PYLOCK'
+import fcntl
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+lock = directory / "sdk.lock"
+assert list(directory.iterdir()) == [lock]
+with lock.open("rb") as file:
+    assert file.read() == b""
+    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+PYLOCK
 pass
 
 step=locked-cli-joined

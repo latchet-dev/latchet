@@ -81,6 +81,22 @@ if [ "$booted" != true ]; then
 fi
 echo "emulator-test: booted after $((SECONDS - deadline + 900)) s of waiting"
 
+# The system image can finish booting with no active network. The lab
+# network has no public internet, so keep the emulator on its local route.
+adb_in shell settings put global captive_portal_mode 0 || exit 1
+adb_in shell svc data enable || exit 1
+adb_in shell svc wifi enable || exit 1
+if [ -n "${LATCHET_LAB_WAN_IP:-}" ]; then
+    while ! adb_in shell ip -4 route get "$LATCHET_LAB_WAN_IP" >/dev/null 2>&1; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "emulator-test: Android has no route to the lab control plane" >&2
+            adb_in shell ip -4 route show table all >&2
+            exit 1
+        fi
+        sleep 2
+    done
+fi
+
 adb_in install -r -t "/work/${apk#"$ROOT/"}" || exit 1
 token="$(cat "$SECRETS/join.token")"
 if [ "$MODE" = memory ]; then
