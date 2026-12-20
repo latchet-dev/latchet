@@ -1,4 +1,4 @@
-<!-- source-sha256: 669478a41a3c55d36ff9c776b238f22fb67d83fc678d3eb1e78e1daab7391357 -->
+<!-- source-sha256: 7c0e47d8f2d7aaa0dcc4391d201094b5fb56e8a468527a5748e17c3852119545 -->
 # 快速开始
 
 把两个 Python 进程接入你的网络，并让一个进程访问另一个进程提供的 HTTP 服务。需要 Python 3.9 或更新版本，以及一个邮箱地址。
@@ -96,7 +96,7 @@ SDK 的调用见 [Python 参考](reference/api-python.md)。其他语言见[安�
 
 ## 自己运行服务端
 
-这个演示在你本机运行自己的控制服务器，接入两个节点，再从一个节点访问另一个节点发布的服务。它用的是这台服务器给出的加入密钥，不是托管服务的密钥。
+管理员在自己的电脑上启动控制服务器，用服务器签发的加入密钥接入两个节点。一个节点访问另一个节点发布的服务。
 
 请在同一个 Bash 会话里做完。需要 `latchet` CLI（见[安装 Latchet 节点](operator/install.md)）、`latchet-server`（从容器镜像 `ghcr.io/latchet-dev/latchet-server` 获取或用 Rust 源码构建，见[运行控制服务器](operator/server.md#run-a-server)；安装脚本只装 `latchet` 客户端）、Python 3 和 `curl`。
 
@@ -118,7 +118,7 @@ trap cleanup EXIT
 
 ### 2. 创建网络
 
-初始化网络并启动控制服务器。加入密钥放在 `LATCHET_JOIN` 里，不写进文件。和托管面板的第一个网络一样，新初始化的网络默认带有一条允许网内互通已发布端口的规则；接入正式环境前请用 `admin policy propose` 和 `admin policy apply` 收紧规则。
+初始化网络并启动控制服务器。加入密钥存放在 `LATCHET_JOIN` 里。新网络默认允许所有节点访问已发布的端口。投入使用前，管理员按[策略指南](reference/policy-guide.md#self-hosted)审核并收紧访问权限。
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
