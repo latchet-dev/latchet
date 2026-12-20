@@ -782,16 +782,23 @@ pub unsafe extern "C" fn latchet_up(
     })
 }
 
-fn close_node_handle(node: LatchetNode) {
+fn close_node_handle(node: LatchetNode) -> Result<(), FfiError> {
     let taken = registry().take_node(node.raw());
     if let Some(node) = taken {
-        let _ = block_on(
-            SHUTDOWN_TIMEOUT_MS as i32,
-            SHUTDOWN_TIMEOUT_MS,
-            "Shutting the node down",
-            node.shutdown(),
-        );
+        wait_for_shutdown(node.shutdown())?;
     }
+    Ok(())
+}
+
+fn wait_for_shutdown(
+    shutdown: impl Future<Output = Result<(), latchet::Error>>,
+) -> Result<(), FfiError> {
+    block_on(
+        SHUTDOWN_TIMEOUT_MS as i32,
+        SHUTDOWN_TIMEOUT_MS,
+        "Shutting the node down",
+        shutdown,
+    )
 }
 
 /// Stops a node, releases its handle, and reports any internal failure instead
@@ -806,10 +813,7 @@ fn close_node_handle(node: LatchetNode) {
 /// may be null or point to a writable `char *`.
 #[no_mangle]
 pub unsafe extern "C" fn latchet_node_close(node: LatchetNode, out_error: *mut *mut c_char) -> i32 {
-    call(out_error, || {
-        close_node_handle(node);
-        Ok(())
-    })
+    call(out_error, || close_node_handle(node))
 }
 
 /// Stops a node and releases its handle.
@@ -827,7 +831,7 @@ pub unsafe extern "C" fn latchet_node_close(node: LatchetNode, out_error: *mut *
 #[no_mangle]
 pub unsafe extern "C" fn latchet_node_free(node: LatchetNode) {
     release(|| {
-        close_node_handle(node);
+        let _ = close_node_handle(node);
     });
 }
 
@@ -2091,6 +2095,19 @@ mod tests {
         assert!(unsafe { options_in(&options) }.is_err());
         // SAFETY: a null pointer is rejected.
         assert!(unsafe { options_in(std::ptr::null()) }.is_err());
+    }
+
+    #[test]
+    fn failed_shutdown_is_reported_to_the_caller() {
+        let status = call(std::ptr::null_mut(), || {
+            wait_for_shutdown(async {
+                Err(latchet::Error::new(
+                    latchet::ErrorCode::Internal,
+                    "Shutdown failed.",
+                ))
+            })
+        });
+        assert_eq!(status, crate::error::STATUS_ERROR);
     }
 
     /// Releasing a node must not unwind into C whatever happens inside.
