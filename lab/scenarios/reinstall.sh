@@ -162,6 +162,7 @@ grep -Fq 'Connected as box-a.' <<<"$out"
 [ "$(node_id_of box-a)" = "$id_a1" ]
 
 step='scenario-a-removed-while-running'
+lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /var/lib/latchet set tun off
 lab_compose exec -T node_wan "$server" --data "$LATCHET_LAB_DATA" admin node remove box-a >/dev/null
 wait_no_proc '[l]atchet up --state-dir /var/lib/latchet'
 # Running daemon exited cleanly (0), systemd did not restart-loop, and stale state.json was cleared.
@@ -172,7 +173,8 @@ lab_compose exec -T systemd journalctl -u latchet.service -n 20 --no-pager -o ca
 
 step='scenario-a-removed-while-stopped-get-sh-recovers'
 start_login_mock box-a
-out=$(install_system_login)
+out=$(install_system_login -e DISPLAY=:0)
+lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /var/lib/latchet --json status | python3 -c 'import json,sys; assert json.load(sys.stdin)["settings"]["tun"] is False'
 grep -Fq 'Connected to lab net as box-a.' <<<"$out"
 id_a2=$(node_id_of box-a)
 [ -n "$id_a2" ] && [ "$id_a2" != "$id_a1" ]
