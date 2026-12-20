@@ -1210,8 +1210,10 @@ Host self-protection rules:
 | `forwarding` | Hosting is active and `active_sessions > 0` |
 | `standby` | Hosting is active and ready, `active_sessions == 0` |
 | `disabled_local` | Opted out locally (`latchet set relay off` or start flag/config) |
-| `excluded_admin` | Excluded by administrator (per-node or network-wide) |
-| `ineligible` | Online but not currently qualified (UDP unreachable, paused, or 0.2.0 server) |
+| `excluded_admin` | The server ruled out hosting because of an administrator setting or network conditions such as a missing UDP address |
+| `ineligible` | The node is paused, the server lacks peer relay support, or the first relay update has not arrived |
+
+`admin_allowed` reports the server’s combined decision (`host_allowed`).
 
 Privacy rule: `latchet status` MUST report aggregate counts and rates ONLY; it
 MUST NOT list relayed client `NodeId`s, IP addresses, or tickets.
@@ -1222,7 +1224,7 @@ Human-readable `latchet status` shows a single summary line, for example:
 * `Peer relay: standby (on, 0/64 sessions)`
 * `Peer relay: off (disabled locally; run latchet set relay on to enable)`
 * `Peer relay: off (change the start command or config file to enable)`
-* `Peer relay: off (excluded by administrator)`
+* `Peer relay: ineligible`
 
 In `latchet peers` and `latchet peers --json`, a peer currently reached via a
 peer relay reports `path` as `peer-relay:<id>` (direct peer relay) or

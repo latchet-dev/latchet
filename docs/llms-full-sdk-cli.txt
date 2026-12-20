@@ -1270,9 +1270,9 @@ startup.
 
 `latchet status` prints one line with the current values, for example
 `settings router off, tun off, gateway off, local-proxy off, relay on`, plus a
-`Peer relay:` line showing aggregate hosting state (`forwarding`, `standby`,
-`disabled_local`, `excluded_admin`, or `ineligible`) without exposing relayed peer
-identities. Sessions share spare bandwidth without a fixed cap. The daemon
+`Peer relay:` line. Both `excluded_admin` and `ineligible` in JSON appear as
+`Peer relay: ineligible`. The server checks settings and network conditions.
+Sessions share spare bandwidth without a fixed cap. The daemon
 prioritizes its own traffic and counts congestion drops in `dropped_congestion`.
 A setting declared at
 start shows ` (start option)` after its value. In `status --json` they are under
