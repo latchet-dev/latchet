@@ -845,7 +845,7 @@ struct Inner {
     shutdown_timeout_ms: AtomicU64,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Held until shutdown and any logout cleanup finish.
-    sdk_lock: Mutex<Option<state::SdkProcessLock>>,
+    sdk_lock: Mutex<Option<Arc<state::SdkProcessLock>>>,
     #[cfg(feature = "transport-probe")]
     probe_transport: path::ProbeTransportMode,
 }
@@ -1480,7 +1480,7 @@ impl Node {
                     config.shutdown_timeout.as_millis().min(u64::MAX as u128) as u64,
                 ),
                 tasks: Mutex::new(Vec::new()),
-                sdk_lock: Mutex::new(sdk_lock),
+                sdk_lock: Mutex::new(sdk_lock.map(Arc::new)),
                 #[cfg(feature = "transport-probe")]
                 probe_transport,
             }),
@@ -2932,7 +2932,21 @@ impl Node {
     /// Its identity is void, so the local registration is cleared and the
     /// caller gets [ErrorCode::NotFound] to report that outcome.
     pub async fn logout(&self) -> Result<(), ErrorObject> {
+        // Keep the directory locked through local cleanup, even after stop
+        // releases the node's own reference.
+        let _directory_lock = lock(&self.inner.sdk_lock).clone();
         match self.stop(true).await {
+            Ok(()) => state::clear_registration(&self.inner.location),
+            Err(error)
+                if error.code == ErrorCode::NodeRemoved
+                    || error.code == ErrorCode::NodeExpired =>
+            {
+                state::clear_registration(&self.inner.location)?;
+                Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    "This node was already removed on the server. The local registration has been cleared.",
+                ))
+            }
             // A node removed while it was connected loses its session before
             // the logout can be answered. Try once more with the saved identity:
             // the server then reports the identity as removed and the local
@@ -2947,7 +2961,7 @@ impl Node {
                     Err(error) => Err(error),
                 }
             }
-            result => result,
+            Err(error) => Err(error),
         }
     }
 
@@ -3044,22 +3058,11 @@ impl Node {
             stop_gateway();
         }
         self.inner.connection.send_replace(ConnectionState::Stopped);
-        let _directory_lock = lock(&self.inner.sdk_lock).take();
-        if !logout {
-            return Ok(());
-        }
-        match logout_result {
-            Ok(()) => state::clear_registration(&self.inner.location),
-            Err(error)
-                if error.code == ErrorCode::NodeRemoved || error.code == ErrorCode::NodeExpired =>
-            {
-                state::clear_registration(&self.inner.location)?;
-                Err(ErrorObject::new(
-                    ErrorCode::NotFound,
-                    "This node was already removed on the server. The local registration has been cleared.",
-                ))
-            }
-            Err(error) => Err(error),
+        *lock(&self.inner.sdk_lock) = None;
+        if logout {
+            logout_result
+        } else {
+            Ok(())
         }
     }
 
