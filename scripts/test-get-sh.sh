@@ -209,7 +209,7 @@ retire_check() { # LABEL NAME PLATFORM WANT-BIN(gone|kept) WANT-SERVICE(gone|kep
     h="$work/home-$name"
     : > "$work/calls"
     out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$h" SUDO_USER= DOAS_USER= work="$work" platform="$plat" agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
-        sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+        sh -c 'set -eu; printed=false; . "$work/retire.sh"; prepare_user_install; retire_user_install' 2>&1) || true
     ok=true
     if [ "$4" = gone ]; then [ ! -e "$h/.local/bin/latchet" ] || ok=false; else [ -e "$h/.local/bin/latchet" ] || [ -L "$h/.local/bin/latchet" ] || ok=false; fi
     if [ "$plat" = darwin ]; then svc=$h/Library/LaunchAgents/com.latchet.agent.plist; else svc=$h/.config/systemd/user/latchet.service; fi
@@ -270,7 +270,7 @@ mkdir -p "$h_symbin/.local" "$h_symbin/.latchet"
 echo secret-state > "$h_symbin/.latchet/state.json"
 ln -s "$work/ext-bin" "$h_symbin/.local/bin"
 out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$h_symbin" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
-    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; prepare_user_install; retire_user_install' 2>&1) || true
 if [ -f "$work/ext-bin/latchet" ] && case $out in *'was not installed by this script'*) true ;; *) false ;; esac; then
     echo 'PASS retire: symlinked ~/.local/bin is not traversed'
 else
@@ -282,7 +282,7 @@ echo secret-state > "$h_symsvc/.latchet/state.json"
 printf '[Unit]\nDescription=Latchet node\n\n[Service]\nType=simple\nExecStart="%s/.local/bin/latchet" up --state-dir "%s/.latchet" --json\n' "$h_symsvc" "$h_symsvc" > "$work/ext-svc/latchet.service"
 ln -s "$work/ext-svc" "$h_symsvc/.config/systemd/user"
 out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$h_symsvc" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
-    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; prepare_user_install; retire_user_install' 2>&1) || true
 if [ -f "$work/ext-svc/latchet.service" ] && case $out in *'was not made by this installer'*) true ;; *) false ;; esac; then
     echo 'PASS retire: symlinked ~/.config/systemd/user is not traversed'
 else
@@ -294,7 +294,7 @@ echo secret-state > "$h_symla/.latchet/state.json"
 printf '<key>Label</key>\n<string>com.latchet.agent</string>\n<string>exec "%s/.local/bin/latchet" up --state-dir "%s/.latchet" --json</string>\n' "$h_symla" "$h_symla" > "$work/ext-la/com.latchet.agent.plist"
 ln -s "$work/ext-la" "$h_symla/Library/LaunchAgents"
 out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$h_symla" SUDO_USER= DOAS_USER= work="$work" platform=darwin agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
-    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; prepare_user_install; retire_user_install' 2>&1) || true
 if [ -f "$work/ext-la/com.latchet.agent.plist" ] && case $out in *'was not made by this installer'*) true ;; *) false ;; esac; then
     echo 'PASS retire: symlinked Library/LaunchAgents is not traversed'
 else
@@ -326,7 +326,7 @@ if [ "${1:-}" = -u ]; then echo 999999; else exec /usr/bin/id "$@"; fi
 FAKEID
 chmod +x "$work/owner-bin/id"
 out=$(env PATH="$work/owner-bin:$work/svc:$PATH" CALLS="$work/calls" HOME="$work/home-wrong-owner" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
-    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; prepare_user_install; retire_user_install' 2>&1) || true
 if [ -f "$work/home-wrong-owner/.local/bin/latchet" ] && [ -f "$work/home-wrong-owner/.config/systemd/user/latchet.service" ]; then
     echo 'PASS retire: home owned by another uid is left alone'
 else
@@ -355,7 +355,7 @@ chmod +x "$work/drop-bin/runuser" "$work/drop-bin/getent" "$work/drop-bin/id"
 my_uid=$(id -u)
 my_gid=$(id -g)
 out=$(env PATH="$work/drop-bin:$work/svc:$PATH" CALLS="$work/calls" FAKE_UID="$my_uid" FAKE_GID="$my_gid" FAKE_HOME="$work/home-root-drop" HOME=/root SUDO_USER=alice DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=true binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
-    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; prepare_user_install; retire_user_install' 2>&1) || true
 if [ ! -e "$work/home-root-drop/.local/bin/latchet" ] &&
     [ ! -e "$work/home-root-drop/.config/systemd/user/latchet.service" ] &&
     [ ! -L "$work/home-root-drop/.config/systemd/user/default.target.wants/latchet.service" ] &&
@@ -370,7 +370,7 @@ fi
 # Invalid HOME values (/, relative, missing) do nothing cleanly.
 for bad_home in '/' 'relative/home' "$work/does-not-exist"; do
     out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$bad_home" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
-        sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || { echo "FAIL retire: bad HOME '$bad_home' errored"; failures=$((failures + 1)); continue; }
+        sh -c 'set -eu; printed=false; . "$work/retire.sh"; prepare_user_install; retire_user_install' 2>&1) || { echo "FAIL retire: bad HOME '$bad_home' errored"; failures=$((failures + 1)); continue; }
     [ -z "$out" ] && echo "PASS retire: ignores bad HOME '$bad_home'" || { echo "FAIL retire: bad HOME '$bad_home' printed: $out"; failures=$((failures + 1)); }
 done
 # Odd home characters in a systemd user unit are also recognized and removed.
@@ -382,7 +382,7 @@ odd_unit_bin=$(sh -c '. "$1"; unit_word "$2"' sh "$work/retire.sh" "$odd_h/.loca
 odd_unit_state=$(sh -c '. "$1"; unit_word "$2"' sh "$work/retire.sh" "$odd_h/.latchet")
 printf '[Unit]\nDescription=Latchet node\n\n[Service]\nType=simple\nExecStart=/bin/sh -c '\''exec "$$0" "$$@"'\'' "%s" up --state-dir "%s" --json\n' "$odd_unit_bin" "$odd_unit_state" > "$odd_h/.config/systemd/user/latchet.service"
 out=$(env PATH="$work/svc:$PATH" CALLS="$work/calls" HOME="$odd_h" SUDO_USER= DOAS_USER= work="$work" platform=linux agent_label=com.latchet.agent root=false binary=/usr/local/bin/latchet bin_dir=/usr/local/bin \
-    sh -c 'set -eu; printed=false; . "$work/retire.sh"; retire_user_install' 2>&1) || true
+    sh -c 'set -eu; printed=false; . "$work/retire.sh"; prepare_user_install; retire_user_install' 2>&1) || true
 if [ ! -e "$odd_h/.local/bin/latchet" ] && [ ! -e "$odd_h/.config/systemd/user/latchet.service" ] && [ -d "$odd_h/.latchet" ] && case $out in *'its login service'*) true ;; *) false ;; esac; then
     echo 'PASS retire: odd-home systemd user install is removed, state kept'
 else
