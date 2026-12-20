@@ -1596,6 +1596,10 @@ impl PeerRelayManager {
                 .direct_loss_pct
                 .is_some_and(|l| l >= DEGRADED_LOSS_PCT)
                 || eff_input.direct_rtt_ms.is_some_and(|r| r >= 150.0);
+            // Probing an unused relay keeps its session alive after direct recovery.
+            if eff_input.direct_ready && !active_degraded && ps.active.is_none() {
+                continue;
+            }
             if !eff_input.direct_ready || active_degraded {
                 for &r in eligible_relays {
                     // A shared session can already be ready before this peer joins it.
