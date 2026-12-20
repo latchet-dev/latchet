@@ -1241,6 +1241,12 @@ async fn run(
     );
     let mut ticket_refresh = tokio::time::interval(ticket_refresh_interval);
     ticket_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut peer_refresh = tokio::time::interval(Duration::from_secs(
+        latchet_control::peer_relay::ticket_refresh_interval_secs(
+            latchet_proto::limits::DEFAULT_PEER_RELAY_TICKET_TTL_SECS,
+        ),
+    ));
+    peer_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut interrupt = signal(SignalKind::interrupt()).map_err(io_error)?;
     let mut terminate = signal(SignalKind::terminate()).map_err(io_error)?;
 
@@ -1266,6 +1272,7 @@ async fn run(
                     Err(error) => warn!(code = %error.code, "reaping failed"),
                 }
             }
+            _ = peer_refresh.tick() => server.reconcile_peer_relays(true),
             _ = ticket_refresh.tick() => {
                 if let Err(error) = server.refresh_maps() {
                     warn!(code = %error.code, "relay ticket refresh failed");
