@@ -1272,13 +1272,7 @@ impl PeerRelayManager {
                     .filter(|a| a.relay_key == relay_key);
                 if let Some(active) = active_for_relay {
                     if active.established || !in_grace {
-                        let ps = self.peer_state_mut(gone.dst);
-                        ps.active = None;
-                        ps.failover_dual_until = Some(now + FAILOVER_DUAL_SEND);
-                        // A probe sent before PEER_GONE cannot establish that the
-                        // destination is still attached when cooldown ends.
-                        swap_retain!(&mut self.metrics, |(key, _)| *key != (relay_key, gone.dst));
-                        self.penalize_relay(relay_key, now);
+                        self.fail_peer_path(gone.dst, relay_key, now);
                     }
                 }
             }
@@ -1536,9 +1530,7 @@ impl PeerRelayManager {
                     }
                 }
                 if stalled {
-                    self.peers[pidx].active = None;
-                    self.peers[pidx].failover_dual_until = Some(now + FAILOVER_DUAL_SEND);
-                    self.penalize_relay(relay_key, now);
+                    self.fail_peer_path(peer, relay_key, now);
                 } else {
                     self.peers[pidx].active = Some(active);
                 }
@@ -2117,6 +2109,15 @@ impl PeerRelayManager {
             }
         };
         Some((action, nonce))
+    }
+
+    fn fail_peer_path(&mut self, peer: NodeId, relay_key: NodeId, now: Instant) {
+        let ps = self.peer_state_mut(peer);
+        ps.active = None;
+        ps.failover_dual_until = Some(now + FAILOVER_DUAL_SEND);
+        // A probe on the failed path must not suppress a wake after cooldown.
+        swap_retain!(&mut self.metrics, |(key, _)| *key != (relay_key, peer));
+        self.penalize_relay(relay_key, now);
     }
 
     #[inline(never)]
