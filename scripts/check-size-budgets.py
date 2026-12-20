@@ -770,29 +770,21 @@ def check_sdk_budget_guard_git(
     if exists.returncode != 0:
         return []
 
-    show = subprocess.run(
-        ["git", "-C", str(root), "show", base_spec],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if show.returncode != 0:
-        return [f"guard-base-ref: failed to read {base_spec}: {show.stderr.strip()}"]
-    base_budgets = json.loads(show.stdout)
+    git = ["git", "-C", str(root)]
 
+    def at(revision: str) -> dict:
+        return json.loads(subprocess.check_output([*git, "show", f"{revision}:{rel_path}"]))
+
+    # Follow the commits that changed the file through the CI merge commit.
     revisions = subprocess.check_output(
-        ["git", "-C", str(root), "log", "--reverse", "--first-parent", "--format=%H",
-         f"{base_ref}..HEAD", "--", rel_path], text=True,
+        [*git, "log", "--reverse", "--format=%H", f"{base_ref}..HEAD", "--", rel_path], text=True,
     )
     problems = []
     for revision in revisions.splitlines():
-        git = ["git", "-C", str(root), "show"]
-        message = subprocess.check_output([*git, "-s", "--format=%B", revision], text=True)
-        updated = json.loads(subprocess.check_output([*git, f"{revision}:{rel_path}"]))
-        for problem in check_sdk_budget_increases(base_budgets, updated, message):
+        message = subprocess.check_output([*git, "show", "-s", "--format=%B", revision], text=True)
+        for problem in check_sdk_budget_increases(at(revision + "^"), at(revision), message):
             problems.append(f"{revision[:12]}: {problem}")
-        base_budgets = updated
-    problems.extend(check_sdk_budget_increases(base_budgets, cur_budgets, ""))
+    problems.extend(check_sdk_budget_increases(at("HEAD"), cur_budgets, ""))
     return problems
 
 
@@ -1033,6 +1025,8 @@ def run_self_test() -> int:
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "--no-gpg-sign", "-m", "base"], env=git_env, check=True)
         base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
+        # A pull request runs on a synthetic merge of the topic into its base.
+        subprocess.run(["git", "-C", str(repo), "switch", "-qc", "topic"], check=True)
         bfile.write_text(json.dumps(raised_sdk, indent=2) + "\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(repo), "commit", "-aq", "--no-gpg-sign", "-m", "raise without approval"], env=git_env, check=True)
         probs = check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo)
@@ -1046,6 +1040,10 @@ def run_self_test() -> int:
         assert not check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo), (
             "git guard must allow SDK budget increase with SDK-BUDGET-APPROVED trailer"
         )
+
+        subprocess.run(["git", "-C", str(repo), "switch", "-q", "--detach", base_sha], check=True)
+        subprocess.run(["git", "-C", str(repo), "merge", "--no-ff", "--no-gpg-sign", "-qm", "merge topic", "topic"], env=git_env, check=True)
+        assert not check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo)
 
         raised_sdk["sdk_size_increments"]["python"]["linux_x86_64"]["max_wheel_bytes"] += 100
         bfile.write_text(json.dumps(raised_sdk), encoding="utf-8")
