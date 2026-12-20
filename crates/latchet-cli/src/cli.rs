@@ -1750,6 +1750,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 json!({})
             };
             let result = protocol::call_once(&state_dir, Method::Down, params).await;
+            let result = match result {
+                Ok(reply) if logout && reply["logged_out"] == false => {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                }
+                other => other,
+            };
             let (removed, was_running) = match result {
                 Ok(_) => (false, true),
                 Err(error) if logout && error.code == ErrorCode::NotFound => (true, true),
