@@ -142,7 +142,7 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `make lint-public` | content lint, shellcheck and the secret scan |
 | `make licenses` | the license split |
 | `lab/build-image.sh`, `lab/up.sh`, `lab/down.sh` | build, start and remove the container lab |
-| `lab/run-all.sh [filter]` | run on Linux with up to 8 slots, one group of CPU cores per slot. A filter matches a substring. Results go to `target/lab-work-1/lab.json` by default |
+| `lab/run-all.sh [filter]` | run on Linux with up to 8 slots, one group of CPU cores per slot. New scenarios start one at a time while host network queries are backed up. A filter matches a substring. Results go to `target/lab-work-1/lab.json` by default |
 | `LAB_SLOT=20 lab/run-all.sh -j 8 [filter]` | reserve slots 20–27 for a full run. Sibling threads stay together. Dedicated measurements run alongside other scenarios. SDK memory uses up to seven slots. The first slot holds `target/lab-work-20/lab.json` and failure logs |
 | `lab/affected.sh BASE [HEAD] \| xargs -r lab/run-all.sh --exact` | run the scenarios selected by the diff on Linux |
 | `python3 lab/lib/parallel.py --update target/lab-work-20/lab.json` | update the duration table from successful runs |

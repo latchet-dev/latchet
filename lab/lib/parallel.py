@@ -166,6 +166,15 @@ def memory_jobs(limit):
     return jobs
 
 
+def network_backlog():
+    # ifupdown can spawn a route dump for every veth hotplug. A short burst
+    # is normal. Sustained queues made even a teardown exceed 90 seconds.
+    queries = subprocess.run(["ps", "-C", "ifquery", "-o", "stat=,etimes="],
+                             stdout=subprocess.PIPE, text=True)
+    return sum(state.startswith("D") and int(age) >= 30
+               for state, age in (line.split() for line in queries.stdout.splitlines()))
+
+
 def schedule(pool, slots, names, tmp, probes):
     pending = names.copy()
     active = {}
@@ -180,8 +189,19 @@ def schedule(pool, slots, names, tmp, probes):
             task = pool.submit(run, slot, "probe", ["sdk-memory"], SDK_MEMORY_SDKS=sdks,
                                SDK_MEMORY_STAGE="measure", SDK_MEMORY_PART_SIZES=sizes)
             active[None, task] = slot
+    limit = len(slots)
     while pending or active:
+        # Let running measurements finish. Keep one slot moving even if
+        # unrelated work on the host keeps the queue full.
+        if pending and len(slots) > 1:
+            blocked_queries = network_backlog()
+            new_limit = 1 if blocked_queries >= 64 else len(slots)
+            if limit != new_limit:
+                limit = new_limit
+                print(f"Host network queries blocked: {blocked_queries}, concurrency: {limit}", flush=True)
         for slot in slots:
+            if len(active) >= limit:
+                break
             if slot in active.values() or (remaining and slot == slots[0]):
                 continue
             busy = {name for name, _ in active}
