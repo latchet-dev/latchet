@@ -332,6 +332,37 @@ async fn run_session(
         }
     })?;
 
+    // Keep the SDK out from the first state read through logout. CLI probes
+    // use shared locks too, so they still recognize only an SDK as exclusive.
+    let _identity_lock = if options.ephemeral {
+        None
+    } else {
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(state_dir.join(latchet_core::state::SDK_LOCK_FILE))
+            .map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("Could not open the state directory lock: {error}."),
+                )
+            })?;
+        file.try_lock_shared().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => ErrorObject::new(
+                ErrorCode::AlreadyRunning,
+                "An SDK node is using this state directory.",
+            )
+            .with_hint("Stop that node or choose a different state directory."),
+            std::fs::TryLockError::Error(error) => ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not lock the state directory: {error}."),
+            ),
+        })?;
+        Some(file)
+    };
+
     let secret_sync = match &options.state_secret {
         Some(secret_name) => {
             let store = K8sSecretStore::from_env(
