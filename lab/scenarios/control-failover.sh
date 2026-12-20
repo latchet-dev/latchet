@@ -193,7 +193,7 @@ else
     fail_step "token-carries-m" "u=${primary_u:-none} m=${backup_m:-none}"
 fi
 
-if ! lab_server_start; then
+if ! LAB_SERVER_LOG=info,latchet_server::state=debug lab_server_start; then
     lab_result "$SCENARIO" false "the control plane did not start"
     exit 1
 fi
@@ -262,6 +262,14 @@ else
     fail_step "stay-on-backup" "online=$(node_online cn-a) state=[$fields_still]"
 fi
 
+# Both addresses reach the same server. Count publications from A so cached
+# server state cannot hide a missing update on the new connection.
+node_a_id="$(lab_exec node_a "$LATCHET" --json --state-dir "$STATE_A" status | python3 -c 'import json,sys; print(json.load(sys.stdin)["node"])')"
+endpoint_count() {
+    lab_exec node_wan grep -F 'endpoints received' /tmp/server.log | grep -Fc "$node_a_id"
+}
+before_switch="$(endpoint_count)"
+
 # Restore primary reachability; periodic probe must switch cn-a back to primary.
 restore_primary
 switched=false
@@ -283,6 +291,16 @@ if [ "$switched" = true ] && [ "$has_switchback_log" = true ] && [ "$(node_onlin
     pass_step "switchback-to-primary"
 else
     fail_step "switchback-to-primary" "switched=$switched log=$has_switchback_log state=[$(state_json_fields)]"
+fi
+
+deadline=$((SECONDS + 8))
+while [ "$SECONDS" -lt "$deadline" ] && [ "$(endpoint_count)" -le "$before_switch" ]; do
+    sleep 0.5
+done
+if [ "$before_switch" -gt 0 ] && [ "$(endpoint_count)" -gt "$before_switch" ]; then
+    pass_step republish-endpoints
+else
+    fail_step republish-endpoints "before=$before_switch after=$(endpoint_count)"
 fi
 
 # Verify mesh traffic still works cleanly after switching back to primary.
