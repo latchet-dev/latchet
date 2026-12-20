@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "dev.latchet"
-version = "0.2.0"
+version = "0.2.2"
 
 base.archivesName.set("latchet-jvm")
 

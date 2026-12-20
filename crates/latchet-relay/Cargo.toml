@@ -11,10 +11,10 @@ name = "latchet-relay"
 path = "src/main.rs"
 
 [dependencies]
-latchet-core = { version = "0.2.0", path = "../latchet-core" }
-latchet-proto = { version = "0.2.0", path = "../latchet-proto" }
-latchet-relay-core = { version = "0.2.0", path = "../latchet-relay-core" }
-latchet-sys = { version = "0.2.0", path = "../latchet-sys" }
+latchet-core = { version = "0.2.2", path = "../latchet-core" }
+latchet-proto = { version = "0.2.2", path = "../latchet-proto" }
+latchet-relay-core = { version = "0.2.2", path = "../latchet-relay-core" }
+latchet-sys = { version = "0.2.2", path = "../latchet-sys" }
 clap = { workspace = true }
 hex = { workspace = true }
 ring = { workspace = true }

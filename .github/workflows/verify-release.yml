@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Release to check (for example 0.2.0)
+        description: Release to check (for example 0.2.2)
         type: string
         required: true
       check_sites:

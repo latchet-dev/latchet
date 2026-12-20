@@ -1,9 +1,5 @@
 # What is stable
 
-This page says which parts of Latchet you can build on and which parts may
-still change. It covers the interfaces a program or a script uses: the SDKs,
-the C ABI, the CLI and the error codes.
-
 ## The promise
 
 A **stable** interface keeps working when you upgrade within the same minor
@@ -14,10 +10,9 @@ in a new major version.
 
 An **experimental** interface may change or disappear in any release.
 
-Adding is not breaking. A later version may add a function, an option, an
-error code, an event kind or a field in JSON output. Write programs so that an
-addition does not break them: ignore fields you do not know, keep a default
-branch when you switch on an event kind or an error code.
+Releases may add functions, options, error codes, events and JSON fields.
+Ignore unknown fields and handle unknown events and error codes with a
+default branch.
 
 ## Stable
 
@@ -59,6 +54,14 @@ From the first release after 0.2.0 that moves the protocol past version 2, the
 hosted service supports the current and the previous protocol version side by
 side. Before it drops the older one, `latchet status` and the panel show a
 notice for at least 6 months.
+
+## Upgrading from 0.2.0 to 0.2.2
+
+Give each persistent SDK node its own state directory. Stop the daemon
+before starting an SDK node with the same directory.
+
+Check the return value of `latchet_stream_wait_closed`. It now reports
+send failures instead of returning success.
 
 ## Upgrading from 0.1 to 0.2.0
 

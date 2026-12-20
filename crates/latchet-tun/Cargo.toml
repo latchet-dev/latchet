@@ -18,7 +18,7 @@ include = ["Cargo.toml", "src/**"]
 # The DNS records and route targets come from the network map types, so this
 # crate uses the same parsing and matching code as the node instead of a second
 # copy of it.
-latchet-proto = { version = "0.2.0", path = "../latchet-proto" }
+latchet-proto = { version = "0.2.2", path = "../latchet-proto" }
 # SHA-256 spreads peer names over the pinned local addresses. ring is already
 # the one cryptography provider of the protocol crate, so this adds no crate.
 ring = { workspace = true }
