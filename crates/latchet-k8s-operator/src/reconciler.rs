@@ -68,17 +68,7 @@ impl<A: K8sApi> Reconciler<A> {
 
     /// Runs one full idempotent reconciliation pass across all watched Services.
     pub async fn reconcile_all(&self) -> Result<ReconcileSummary, String> {
-        let svc_list = self.get_json(&self.services_list_path()).await?;
-        let resource_version = svc_list
-            .pointer("/metadata/resourceVersion")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let raw_services = svc_list
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-
+        let (raw_services, resource_version) = self.list(&self.services_list_path()).await?;
         let mut status_maps = self.list_status_config_maps().await?;
         let mut proxy_pods = self.list_proxy_pods().await?;
         let existing_proxies = self.list_managed_proxy_names().await?;
@@ -846,14 +836,9 @@ impl<A: K8sApi> Reconciler<A> {
             "/api/v1/namespaces/{}/configmaps?labelSelector={selector}",
             self.cfg.proxy_namespace
         );
-        let list = self.get_json(&path).await?;
+        let (list, _) = self.list(&path).await?;
         let mut out = BTreeMap::new();
-        for item in list
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for item in &list {
             let Some(proxy) = item
                 .pointer("/metadata/labels/latchet.dev~1proxy")
                 .and_then(Value::as_str)
@@ -886,14 +871,9 @@ impl<A: K8sApi> Reconciler<A> {
             "/api/v1/namespaces/{}/pods?labelSelector={selector}",
             self.cfg.proxy_namespace
         );
-        let list = self.get_json(&path).await?;
+        let (list, _) = self.list(&path).await?;
         let mut out: BTreeMap<String, Vec<PodInfo>> = BTreeMap::new();
-        for item in list
-            .get("items")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for item in &list {
             let Some(proxy) = item
                 .pointer("/metadata/labels/latchet.dev~1proxy")
                 .and_then(Value::as_str)
@@ -954,13 +934,8 @@ impl<A: K8sApi> Reconciler<A> {
             ));
         }
         for path in paths {
-            let list = self.get_json(&path).await?;
-            for item in list
-                .get("items")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            let (list, _) = self.list(&path).await?;
+            for item in &list {
                 if let Some(proxy) = item
                     .pointer("/metadata/labels/latchet.dev~1proxy")
                     .and_then(Value::as_str)
@@ -972,10 +947,33 @@ impl<A: K8sApi> Reconciler<A> {
         Ok(names)
     }
 
-    async fn get_json(&self, path: &str) -> Result<Value, String> {
-        let resp = self.api.request("GET", path, None, None).await?;
-        expect_ok(&resp, "GET", path)?;
-        Ok(resp.body)
+    // Complete the snapshot before deciding which proxies are orphaned.
+    async fn list(&self, path: &str) -> Result<(Vec<Value>, Option<String>), String> {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let mut cursor = String::new();
+        let mut items = Vec::new();
+        loop {
+            let page = format!(
+                "{path}{sep}limit=4&continue={}",
+                encode_query_value(&cursor)
+            );
+            let mut resp = self.api.request("GET", &page, None, None).await?;
+            expect_ok(&resp, "GET", path)?;
+            items.append(
+                resp.body["items"]
+                    .as_array_mut()
+                    .ok_or_else(|| format!("Missing items in {path}"))?,
+            );
+            let meta = &resp.body["metadata"];
+            let next = meta["continue"].as_str().unwrap_or_default();
+            if next.is_empty() {
+                return Ok((items, meta["resourceVersion"].as_str().map(str::to_owned)));
+            }
+            if next == cursor || next.len() > 4096 {
+                return Err(format!("Invalid continuation token for {path}"));
+            }
+            cursor = next.to_owned();
+        }
     }
 
     async fn create_if_missing(
@@ -1221,7 +1219,7 @@ mod tests {
                     if is_collection {
                         let prefix = format!("{base_path}/");
                         let want_status_only = query.is_some_and(|q| q.contains("status"));
-                        let items: Vec<Value> = store
+                        let mut items: Vec<Value> = store
                             .iter()
                             .filter(|(k, v)| {
                                 let matches_prefix = if base_path == "/api/v1/services" {
@@ -1242,10 +1240,20 @@ mod tests {
                             })
                             .map(|(_, v)| v.clone())
                             .collect();
+                        // Put the second Service on a separate page.
+                        let mut cursor = "";
+                        if base_path == "/api/v1/services" && items.len() == 2 {
+                            if query.is_some_and(|q| q.contains("continue=next%3D")) {
+                                items.remove(0);
+                            } else {
+                                cursor = "next=";
+                                items.truncate(1);
+                            }
+                        }
                         return Ok(ApiResponse {
                             status: 200,
                             body: json!({
-                                "metadata": { "resourceVersion": "42" },
+                                "metadata": { "resourceVersion": "42", "continue": cursor },
                                 "items": items
                             }),
                         });
