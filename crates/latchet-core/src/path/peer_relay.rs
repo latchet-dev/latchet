@@ -1433,6 +1433,20 @@ impl PeerRelayManager {
             .is_some_and(|until| now < until)
     }
 
+    // A final QUIC ACK need not elicit a reply. Time spent between flows
+    // must not count towards the next flow's blackhole window.
+    pub(super) fn on_flow_idle(&mut self, peer: NodeId) {
+        if let Some(active) = self
+            .peers
+            .iter_mut()
+            .find(|p| p.peer == peer)
+            .and_then(|p| p.active.as_mut())
+        {
+            active.tx_without_rx_since = None;
+            active.stall_quic_base = None;
+        }
+    }
+
     /// Drives handshakes (300ms punch, 1s chained fallback), keepalives, ticket
     /// re-authentication, end-to-end relayed `PING` probes, stall detection, and
     /// composite-cost path selection across active/dialing peers (§7).
@@ -2600,6 +2614,17 @@ mod tests {
             .active_path_info(*nid(&node_b).as_bytes())
             .expect("peer relay must be selected over 120ms platform relay");
         assert_eq!(active.kind, PathKind::PeerRelay(peer_relay_id(nid(&relay))));
+
+        let peer = *nid(&node_b).as_bytes();
+        let last_ack = t0 + Duration::from_millis(3100);
+        mgr_a.send_quic(peer, &[0x40; 64], last_ack).unwrap();
+        mgr_a.on_flow_idle(nid(&node_b));
+        let resumed = last_ack + Duration::from_secs(3);
+        mgr_a.tick(resumed, &inputs, &[]);
+        assert!(mgr_a.has_active_peer_relay(peer));
+        mgr_a.send_quic(peer, &[0x40; 64], resumed).unwrap();
+        mgr_a.tick(resumed + Duration::from_secs(2), &inputs, &[]);
+        assert!(mgr_a.in_failover_dual_send(peer, resumed + Duration::from_secs(2)));
     }
 
     #[test]

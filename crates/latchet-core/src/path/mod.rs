@@ -2923,6 +2923,7 @@ impl PathLayer {
                 }
             }
         }
+        let mut idle = Vec::new();
         if !inputs.is_empty() {
             {
                 let peers = lock_unpoison(&self.peers);
@@ -2955,14 +2956,22 @@ impl PathLayer {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
             {
+                let flows = self.flows.read().expect("flow query").clone();
                 for inp in &mut inputs {
                     inp.quic = quic_query(inp.peer.as_bytes());
+                    if inp.quic.is_some() && flows.as_ref().is_some_and(|f| !f(inp.peer.as_bytes()))
+                    {
+                        idle.push(inp.peer);
+                    }
                 }
             }
         }
         let has_peers = !inputs.is_empty();
         let actions = {
             let mut pr = lock_unpoison(&self.peer_relay);
+            for peer in idle {
+                pr.on_flow_idle(peer);
+            }
             let actions = pr.tick(now, &inputs, &ready_platform_relays);
             self.peer_relay_active
                 .store(pr.has_active_or_dual(), Ordering::Release);
