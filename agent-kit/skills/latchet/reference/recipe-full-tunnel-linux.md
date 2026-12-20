@@ -21,9 +21,13 @@ instead (see [The proxy address](cli.md#the-proxy-address)).
 
 ## Steps
 
-On a new machine, sign in with `sudo latchet login --tun --exit-node --name laptop`
-(or pass a join key from **Join keys** in `LATCHET_JOIN`). Once the machine has
-joined, start it with:
+For an installed service, add `--tun --exit-node` to its start command.
+Sign in with `sudo latchet login --name laptop` or restart the service if
+already signed in.
+
+Without a service, `sudo latchet login --tun --exit-node --name laptop`
+signs in and runs the node. On later starts, or with a join key in
+`LATCHET_JOIN`, run
 
 ```sh
 sudo latchet up --tun --exit-node --name laptop
