@@ -402,10 +402,14 @@ function Get-LatchetProxyNote {
 }
 
 function Write-LatchetProxyHint {
+    param($Access)
     # The state folder of a system install is readable only by administrators,
     # so the commands below need an administrator window.
     $as = if ($User) { '' } else { 'In a PowerShell window opened as administrator, ' }
-    if ($proxyHint) {
+    if ($Access.reason) {
+        Write-LatchetParagraph ("TUN is off. " + $Access.reason)
+    }
+    if ($proxyHint -or $Access.mode -eq 'local-proxy') {
         $proxyNote = Get-LatchetProxyNote
         if ($proxyNote) {
             Write-LatchetParagraph $proxyNote
@@ -414,7 +418,7 @@ function Write-LatchetProxyHint {
             Write-LatchetCommand ('& "{0}" local-proxy --state-dir "{1}"' -f $exe, $state)
         }
     }
-    if ($tunOn) {
+    if ($Access.mode -eq 'tun') {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'
         Write-LatchetCommand 'ping NAME'
         Write-LatchetParagraph ($(if ($User) { 'Publish a port so others can reach it:' } else { $as + 'publish a port so others can reach it:' }))
@@ -443,7 +447,7 @@ function Write-LatchetResult {
     if (-not $registered -and $nodeName -and $nodeName -ne $Status.name) {
         Write-Output ('The name {0} was taken, so this node got {1}.' -f $nodeName, $Status.name)
     }
-    Write-LatchetProxyHint
+    Write-LatchetProxyHint $Status.access
 }
 
 # One copy of the function serves the installer and the launcher it writes
@@ -974,7 +978,7 @@ switch ($Operation) {
             if ($LASTEXITCODE -eq 0) {
                 $status = $json | ConvertFrom-Json
                 if ($status.control.state -eq 'registered') {
-                    $result = @{ configured = $true; connected = $true; name = $status.name } | ConvertTo-Json -Compress
+                    $result = @{ configured = $true; connected = $true; name = $status.name; access = $status.access } | ConvertTo-Json -Compress
                     break
                 }
                 if ($status.control.state -eq 'failed' -and $status.control.code -in @('node_removed', 'node_expired')) {

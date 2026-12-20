@@ -1299,6 +1299,12 @@ if [ "$ephemeral" = false ]; then
     check_command_path
     warn_other_running_daemon
 fi
+tun_reason=$(status_field reason)
+if [ "$tun" = true ] && [ -n "$tun_reason" ]; then
+    tun=false
+    para "TUN is off. $tun_reason"
+    if [ "$(status_field mode)" = local-proxy ]; then local_proxy=true; fi
+fi
 proxy_note=
 if [ "$local_proxy" = true ]; then
     proxy_note=$(state_run "$binary" --state-dir "$state_dir" local-proxy --summary 2>/dev/null || true)
