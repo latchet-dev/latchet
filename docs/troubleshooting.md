@@ -1022,9 +1022,10 @@ is already present on the machine, so a second daemon is refused.
 **How to confirm.** Run `latchet status --json` (with `sudo` for a system
 service on Linux/macOS); it answers from the running daemon.
 
-**What to do.** Use the running daemon (or run `latchet login` if it has not
-joined a network yet), stop it with `latchet down`, or pass `--state-dir <dir>`
-explicitly if you intentionally want a separate daemon.
+**What to do.** Use the running daemon. If its status is `waiting`, write the
+join key to the file named by `--join-file`. To sign in with a browser instead,
+run `latchet down` and then `latchet login` with the same `--state-dir`.
+For a separate daemon, choose a different `--state-dir`.
 
 ### `io_error`
 

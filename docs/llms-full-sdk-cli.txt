@@ -1187,9 +1187,10 @@ latchet up --name api --state-dir /tmp/state-api
 the first registration: in an unlocked network, if another node already holds
 that name, the control plane assigns a numbered suffix (such as `api-2`) and
 logs a warning; in a locked network, a collision fails with `name_taken`. Once
-connected, it prints the network it joined; if no join key is present yet (such
-as while waiting on `--join-file`), it prints next steps (`latchet login` or
-`latchet up --join-file`).
+connected, it prints the network it joined. If the daemon is waiting for
+`--join-file`, write the join key to that file. To sign in with a browser,
+stop the daemon with `latchet down` first. Run `latchet login` in the same
+state directory.
 When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
 installation already exists on the machine, `latchet up` exits non-zero and
 points to that service instead of starting a second daemon; pass `--state-dir`
