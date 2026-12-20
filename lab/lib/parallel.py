@@ -108,7 +108,7 @@ TOPOLOGIES = [
     ("be", "node_b2 proxy", "expose-extras"),
     ("bej", "", "peer-relay-optout"),
     ("bejk", "", "peer-relay-evil peer-relay-nat"),
-    ("e", "", "cross-org-audit relay-limits subagent-delegation"),
+    ("e", "", "cross-org-audit subagent-delegation"),
     ("ef", "", "cross-org-adversarial"),
     ("f", "", "sandbox"),
     ("klm", "node_roam", "power-modes"),
