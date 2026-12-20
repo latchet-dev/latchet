@@ -418,8 +418,9 @@ lab_compose exec -T node_a sh -c "
 if wait_socket node_a /tmp/upguard-unjoined/daemon.sock; then
     sleep 0.5
     wait_log="$(lab_compose exec -T node_a cat /tmp/upguard-wait.log 2>/dev/null || true)"
-    if printf '%s' "$wait_log" | grep -q 'latchet login' \
-        && printf '%s' "$wait_log" | grep -q -- '--join-file'; then
+    if printf '%s' "$wait_log" | grep -Fq 'latchet down, then latchet login' \
+        && printf '%s' "$wait_log" | grep -Fq 'waiting for /tmp/upguard-missing.token' \
+        && printf '%s' "$wait_log" | grep -Fq 'write a join key to that file'; then
         pass_step "unjoined-fg.waiting-hint"
     else
         fail_step "unjoined-fg.waiting-hint" "log=$(printf '%s' "$wait_log" | tr '\n' ' ' | head -c 160)"
