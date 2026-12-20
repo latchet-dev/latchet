@@ -830,8 +830,12 @@ struct SdkLockRecord {
 /// node and records the process id in `sdk.pid`. Returns `None` in ephemeral
 /// mode or when the lock cannot be taken.
 pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
-    let directory = location.path()?;
-    let _ = sys::create_private_dir(directory);
+    lock_sdk_directory(location.path()?).ok()
+}
+
+pub(crate) fn lock_sdk_directory(directory: &Path) -> Result<SdkProcessLock, ErrorObject> {
+    sys::create_private_dir(directory)
+        .map_err(|error| io_error("create the state directory", directory, error))?;
     let lock_path = directory.join(SDK_LOCK_FILE);
     let file = fs::OpenOptions::new()
         .read(true)
@@ -839,18 +843,15 @@ pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
         .create(true)
         .truncate(false)
         .open(&lock_path)
-        .ok()?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
-            tracing::warn!(
-                path = %directory.display(),
-                "state directory is already locked by another running SDK process"
-            );
-            return None;
-        }
-        Err(fs::TryLockError::Error(_)) => return None,
-    }
+        .map_err(|error| io_error("open", &lock_path, error))?;
+    file.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => ErrorObject::new(
+            ErrorCode::AlreadyRunning,
+            "Another SDK node is using this state directory.",
+        )
+        .with_hint("Stop that node or choose a different state directory."),
+        fs::TryLockError::Error(error) => io_error("lock", &lock_path, error),
+    })?;
     let record = SdkLockRecord {
         pid: std::process::id(),
     };
@@ -858,7 +859,7 @@ pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
         line.push('\n');
         let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
     }
-    Some(SdkProcessLock { _file: file })
+    Ok(SdkProcessLock { _file: file })
 }
 
 /// Reports an embedded SDK process currently holding `state_dir`, or `None`
