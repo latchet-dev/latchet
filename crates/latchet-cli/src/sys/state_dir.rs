@@ -77,11 +77,11 @@ pub fn system_state_dir() -> Option<PathBuf> {
 pub fn system_permission_hint() -> &'static str {
     #[cfg(unix)]
     {
-        "Run with sudo, run as the user that owns that directory (the service account, in a container), or start a user daemon with latchet up."
+        "Run with sudo or as the owner of the state directory. In a container, use the service account."
     }
     #[cfg(windows)]
     {
-        "Run from an administrator PowerShell, or start a user daemon with latchet up."
+        "Open PowerShell as an administrator and run the command again."
     }
 }
 

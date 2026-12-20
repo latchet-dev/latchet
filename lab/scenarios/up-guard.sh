@@ -153,6 +153,20 @@ else
     fail_step "system.install" "system service did not register"
 fi
 
+# A user who cannot reach the system service cannot start a second default daemon.
+denied="$(lab_compose exec -T systemd setpriv --reuid=65534 --regid=65534 --clear-groups \
+    env HOME=/tmp /usr/local/bin/latchet status --json 2>&1)"
+hint="$(printf '%s' "$denied" | json_field hint)"
+second="$(lab_compose exec -T systemd setpriv --reuid=65534 --regid=65534 --clear-groups \
+    env HOME=/tmp /usr/local/bin/latchet up --json 2>&1)"
+if [ "$(printf '%s' "$denied" | json_field code)" = permission_denied ] \
+    && [ "$(printf '%s' "$second" | json_field code)" = already_running ] \
+    && [[ $hint == *sudo* && $hint != *"latchet up"* ]]; then
+    pass_step "system.permission-hint"
+else
+    fail_step "system.permission-hint" "$hint (up: $(printf '%s' "$second" | json_field code))"
+fi
+
 # --- 3. root running `latchet up` without --state-dir is refused -------------
 # Reproduce the exact owner flow: root in /var/lib/latchet runs `latchet up`.
 up_rc=0
