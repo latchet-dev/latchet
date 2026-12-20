@@ -515,9 +515,8 @@ pub struct NodeConfig {
     /// Optional informational hostname sent during registration instead of the
     /// operating system host name (1..=253 printable ASCII `0x21..=0x7e`).
     pub hostname: Option<String>,
-    /// True when started by the CLI daemon or CLI tooling rather than an
-    /// embedded SDK process. Embedded SDK nodes hold `sdk.lock` in their state
-    /// directory so CLI commands can tell them apart from a stopped daemon.
+    /// CLI nodes share the directory lock with CLI probes. SDK nodes take
+    /// it exclusively so the CLI can identify a running SDK process.
     pub daemon: bool,
 }
 
@@ -845,9 +844,7 @@ struct Inner {
     /// binding can adjust it after the node started.
     shutdown_timeout_ms: AtomicU64,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Advisory lock held by an embedded SDK node on its state directory until
-    /// shutdown so the CLI can distinguish a running SDK process from a stopped
-    /// daemon.
+    /// Held until shutdown and any logout cleanup finish.
     sdk_lock: Mutex<Option<state::SdkProcessLock>>,
     #[cfg(feature = "transport-probe")]
     probe_transport: path::ProbeTransportMode,
@@ -1242,10 +1239,11 @@ impl Node {
                 "The router role is not enabled in this build.",
             ));
         }
-        let sdk_lock = match (config.daemon, &config.location) {
-            (false, StateLocation::Directory(dir)) => Some(state::lock_sdk_directory(dir)?),
-            _ => None,
-        };
+        let sdk_lock = config
+            .location
+            .path()
+            .map(|dir| state::lock_directory(dir, config.daemon))
+            .transpose()?;
         let mut preferences = state::load_preferences(&config.location)?;
         if config.router && !preferences.router {
             preferences.router = true;
@@ -2935,17 +2933,6 @@ impl Node {
     /// caller gets [ErrorCode::NotFound] to report that outcome.
     pub async fn logout(&self) -> Result<(), ErrorObject> {
         match self.stop(true).await {
-            Ok(()) => state::clear_registration(&self.inner.location),
-            Err(error)
-                if error.code == ErrorCode::NodeRemoved
-                    || error.code == ErrorCode::NodeExpired =>
-            {
-                state::clear_registration(&self.inner.location)?;
-                Err(ErrorObject::new(
-                    ErrorCode::NotFound,
-                    "This node was already removed on the server. The local registration has been cleared.",
-                ))
-            }
             // A node removed while it was connected loses its session before
             // the logout can be answered. Try once more with the saved identity:
             // the server then reports the identity as removed and the local
@@ -2960,7 +2947,7 @@ impl Node {
                     Err(error) => Err(error),
                 }
             }
-            Err(error) => Err(error),
+            result => result,
         }
     }
 
@@ -3057,11 +3044,22 @@ impl Node {
             stop_gateway();
         }
         self.inner.connection.send_replace(ConnectionState::Stopped);
-        *lock(&self.inner.sdk_lock) = None;
-        if logout {
-            logout_result
-        } else {
-            Ok(())
+        let _directory_lock = lock(&self.inner.sdk_lock).take();
+        if !logout {
+            return Ok(());
+        }
+        match logout_result {
+            Ok(()) => state::clear_registration(&self.inner.location),
+            Err(error)
+                if error.code == ErrorCode::NodeRemoved || error.code == ErrorCode::NodeExpired =>
+            {
+                state::clear_registration(&self.inner.location)?;
+                Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    "This node was already removed on the server. The local registration has been cleared.",
+                ))
+            }
+            Err(error) => Err(error),
         }
     }
 

@@ -283,6 +283,22 @@ async def run_async():
 
 asyncio.run(run_async())
 
+# A running CLI daemon owns the same persistent identity as an SDK node.
+state = f"{tmp}/py-srv"
+command = [cli_bin, "--state-dir", state, "--json"]
+with subprocess.Popen(command + ["up"], stdout=subprocess.PIPE, text=True) as daemon:
+    assert json.loads(daemon.stdout.readline())["event"] == "started"
+    try:
+        with sync.up(state_dir=state):
+            raise AssertionError("SDK reused the running daemon's identity")
+    except latchet.LatchetError as error:
+        assert error.code == "already_running", error
+    finally:
+        subprocess.run(command + ["down"], check=True)
+        daemon.communicate()
+with sync.up(state_dir=state) as reopened:
+    assert reopened.name == "reg-py-srv"
+
 # Sync API wait_closed regression
 with sync.up(join=join, name="reg-pysync-srv", ephemeral=True) as s, \
      sync.up(join=join, name="reg-pysync-cli", ephemeral=True) as c:
