@@ -5,6 +5,11 @@ import XCTest
 
 /// Calls the native library without a network: loading, versions and the error path.
 final class NativeTests: XCTestCase {
+    func testCloseFailureReturnsControlToTheCaller() {
+        XCTAssertEqual(checkClose(1, nil, "node")?.status, 1)
+        XCTAssertNil(checkClose(0, nil, "service"))
+    }
+
     func testTheLibraryLoadsAndAgreesOnTheVersion() {
         XCTAssertFalse(Latchet.version.isEmpty)
         XCTAssertFalse(Latchet.commit.isEmpty)
