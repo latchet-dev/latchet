@@ -66,8 +66,8 @@ To exclude an individual daemon from hosting peer relays, or to toggle peer
 relays for the entire network:
 
 ```sh
-latchet-server --data /var/lib/latchet admin node peer-relay <node-name-or-id> off
-latchet-server --data /var/lib/latchet admin node peer-relay <node-name-or-id> on
+latchet-server --data /var/lib/latchet admin node peer-relay <node-name> off
+latchet-server --data /var/lib/latchet admin node peer-relay <node-name> on
 latchet-server --data /var/lib/latchet admin relay peer-relay off
 latchet-server --data /var/lib/latchet admin relay peer-relay on
 ```
