@@ -765,6 +765,8 @@ prepare_user_install() {
         fi
     fi
     [ "$bin_ours" = true ] || [ "$service_ours" = true ] || return 0
+    # A stopped user install still needs the new service rolled back on failure.
+    resume_user=stopped
     # An online node loses its saved identity when replaced under the same name.
     if [ "$service_ours" = true ]; then
         if [ "$platform" = darwin ]; then
@@ -776,7 +778,7 @@ prepare_user_install() {
     fi
     prev_pids=$(daemon_pids "$prev_state")
     if [ -n "$prev_pids" ]; then
-        if [ -z "$resume_user" ] && [ "$bin_ours" = true ]; then resume_user=background; fi
+        if [ "$resume_user" = stopped ] && [ "$bin_ours" = true ]; then resume_user=background; fi
         # shellcheck disable=SC2086
         as_prev_user kill -TERM $prev_pids 2>/dev/null || true
         waited=0
