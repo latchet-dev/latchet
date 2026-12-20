@@ -107,8 +107,13 @@ impl ConnInner {
         if self.writer.send(WriteCommand::Flush(ack)).await.is_err() {
             return Err(closed_error("flush a closed connection"));
         }
-        let _ = wait.await;
-        Ok(())
+        wait.await.map_err(|_| {
+            local_error(
+                "io_error",
+                "The connection closed before the queued data was written.",
+                "Open a new connection.",
+            )
+        })
     }
 
     async fn shutdown(&self) {
