@@ -124,6 +124,9 @@ type Node struct {
 	timeout time.Duration
 	closed  atomic.Bool
 
+	closeMu  sync.Mutex
+	closeErr error
+
 	servicesMu sync.Mutex
 	services   []uint64
 
@@ -217,12 +220,17 @@ func Up(ctx context.Context, options Options) (*Node, error) {
 // transfer matters, or WaitClosed on the connection that carried it.
 //
 // It is safe to call more than once and from several goroutines; only the
-// first call does the work and later calls return at once. Connections
+// first call does the work and all calls wait for its result. Connections
 // already handed out end when the node closes; a UDP receive that is waiting
 // reports net.ErrClosed and a UDP association reports io.EOF.
 func (n *Node) Close() error {
-	if n == nil || n.closed.Swap(true) {
+	if n == nil {
 		return nil
+	}
+	n.closeMu.Lock()
+	defer n.closeMu.Unlock()
+	if n.closed.Swap(true) {
+		return n.closeErr
 	}
 	// The handles are detached from the node first and closed after the lock is
 	// released: their Close forgets them from the same map, so closing one while
@@ -234,10 +242,9 @@ func (n *Node) Close() error {
 	}
 	n.listeners = nil
 	n.listenersMu.Unlock()
-	var firstErr error
 	recordErr := func(err error) {
-		if firstErr == nil && err != nil {
-			firstErr = err
+		if n.closeErr == nil && err != nil {
+			n.closeErr = err
 		}
 	}
 	for _, listener := range streams {
@@ -284,7 +291,7 @@ func (n *Node) Close() error {
 	if failure := ffiNodeClose(n.handle); failure != nil {
 		recordErr(failure)
 	}
-	return firstErr
+	return n.closeErr
 }
 
 // Shutdown is Close under the name the other SDKs use.

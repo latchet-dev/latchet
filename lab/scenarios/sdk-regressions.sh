@@ -588,13 +588,17 @@ func main() {
 	c2, err := cli.Dial(ctx, "reg-go-srv", 8321)
 	if err != nil { panic(err) }
 	time.Sleep(300 * time.Millisecond)
-	if err := srv.Close(); err != nil { panic(err) }
+	closed := make(chan error, 2)
+	go func() { closed <- srv.Close() }()
+	go func() { closed <- srv.Shutdown() }()
+	if err := <-closed; err != nil { panic(err) }
 	_ = ln2.Close()
 	_ = c2.Close()
 
 	// 3. Restart server with same state dir, verify dial + CloseWrite + WaitClosed + read reply.
 	srv2, err := latchet.Up(ctx, latchet.Options{Name: "reg-go-srv", StateDir: tmp + "/srv1"})
 	if err != nil { panic(err) }
+	if err := <-closed; err != nil { panic(err) }
 	ln3, err := srv2.Listen(8322)
 	if err != nil { panic(err) }
 	done := make(chan error, 1)
