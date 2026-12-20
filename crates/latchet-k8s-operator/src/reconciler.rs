@@ -492,6 +492,9 @@ impl<A: K8sApi> Reconciler<A> {
                 plan.namespace, plan.name
             );
             let ep = self.api.request("GET", &ep_path, None, None).await?;
+            if ep.status != 404 {
+                expect_ok(&ep, "GET", &ep_path)?;
+            }
             if ep.status == 200
                 && ep
                     .body
@@ -729,6 +732,9 @@ impl<A: K8sApi> Reconciler<A> {
                 svc.namespace, svc.name
             );
             let ep = self.api.request("GET", &ep_path, None, None).await?;
+            if ep.status != 404 {
+                expect_ok(&ep, "GET", &ep_path)?;
+            }
             if ep.status == 200
                 && ep
                     .body
@@ -1703,6 +1709,15 @@ mod tests {
             "/api/v1/namespaces/latchet-system/pods/{}-pod-1",
             names.deployment
         ));
+        let ep = "/api/v1/namespaces/app/endpoints/private-db";
+        api.fail_paths.lock().unwrap().insert(ep.into());
+        rec.reconcile_all().await.unwrap();
+        assert_eq!(
+            api.get("/api/v1/namespaces/app/services/private-db")
+                .unwrap()["metadata"]["finalizers"],
+            json!([FINALIZER])
+        );
+        api.fail_paths.lock().unwrap().remove(ep);
         let s5 = rec.reconcile_all().await.unwrap();
         assert!(!s5.needs_fast_requeue);
         assert!(api
