@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# lab: exclusive
+# Host scheduling delays can bunch retransmissions into the 1.5 ms capture window.
 # pq-kx: the post-quantum hybrid key exchange between nodes.
 #
 # A dialer joins, dials the listener directly (same LAN) and through the relay
