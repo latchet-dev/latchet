@@ -417,21 +417,33 @@ else
     mark zero-extra-ports false "before=${udp_ports_before} after=${udp_ports_after}"
 fi
 
-# A keeps B in its map after B closes the last QUIC connection. Count only
-# peer-relay KEEPALIVE packets from A to R, excluding the platform relay.
-cli node_e "$STATE_B" down >/dev/null || exit 1
-sleep 65
+# Background mode closes the idle QUIC connection while both peers stay online.
+cli node_b "$STATE_A" down >/dev/null || exit 1
+lab_exec_detached node_b sh -c "
+    export LATCHET_JOIN=\$(cat /lab-secrets/prnat-app.token) RUST_LOG=latchet_core::session=debug
+    exec $WAITNODE --name app-c --power-mode background --ping app-b --ping-once >/tmp/prnat-c.out 2>/tmp/prnat-c.log
+"
+lab_wait_for_text node_b /tmp/prnat-c.out "peer-relay:$r_pr_id" 30 || exit 1
+lab_wait_for_text node_b /tmp/prnat-c.log "closing a connection without a flow" 30 || exit 1
+
+# Count C's KEEPALIVE packets to R before and after the idle deadline.
 lab_exec router_b nft add rule ip prnat incoming ip daddr "${WAN}.50" ip protocol udp @th,64,8 0x29 counter || exit 1
-sleep 12
-keepalives="$(lab_exec router_b nft -j list chain ip prnat incoming | python3 -c '
+keepalive_count() {
+    lab_exec router_b nft -j list chain ip prnat incoming | python3 -c '
 import json,sys
 rules = [o["rule"] for o in json.load(sys.stdin)["nftables"] if "rule" in o]
 print(next(e["counter"]["packets"] for e in rules[-1]["expr"] if "counter" in e))
-')"
-if [ "$keepalives" = 0 ]; then
-    mark idle-expiry true
+'
+}
+sleep 65
+before="$(keepalive_count)" || exit 1
+sleep 12
+after="$(keepalive_count)" || exit 1
+keepalives=$((after - before))
+if [ "$before" -gt 0 ] && [ "$keepalives" = 0 ]; then
+    mark idle-expiry true "before=$before"
 else
-    mark idle-expiry false "keepalives=$keepalives"
+    mark idle-expiry false "before=$before keepalives=$keepalives"
 fi
 
 lab_result "$SCENARIO" "$ok" "$detail"
