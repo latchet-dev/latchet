@@ -1,4 +1,4 @@
-<!-- source-sha256: b531d50e58ef732c27ef67d3a0a17f79f5963df8c722c04c3c4bf7f3b5ec7dfa -->
+<!-- source-sha256: d2156e5be238ac238ecfde8bdd9e674473af9f359fd8a49bf6d6ba24826d83b2 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -196,6 +196,9 @@ services:
       latchet:
         condition: service_healthy
     restart: unless-stopped
+
+volumes:
+  latchet-state:
 ~~~
 
 ### 在 Docker 里开启 TUN 模式

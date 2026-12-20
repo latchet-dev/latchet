@@ -274,6 +274,9 @@ services:
       latchet:
         condition: service_healthy
     restart: unless-stopped
+
+volumes:
+  latchet-state:
 ~~~
 
 ### TUN mode in Docker
