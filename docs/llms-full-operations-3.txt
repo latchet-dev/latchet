@@ -660,9 +660,10 @@ on a self-hosted server, run
 `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`).
 `latchet doctor --json` reports a policy that relates this node to no peer.
 
-**What to do.** Submit an access request from this node with
-`latchet request <node>:<port> --reason "<why>" --json` (add `--udp` for UDP),
-or ask an administrator to allow that source, destination and port in policy.
+**What to do.** A standalone `doctor` check stops its node when it finishes.
+Ask an administrator for access. If the node that needs access runs a daemon,
+you can request access there with
+`latchet request <node>:<port> --reason "<why>" --json` (add `--udp` for UDP).
 Check the outcome with `latchet request --list --json`. Never widen the bind,
 open a port or add a tunnel to get around it.
 

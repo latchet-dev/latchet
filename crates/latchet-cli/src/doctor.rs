@@ -866,7 +866,7 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     checks.push(policy_check(&inputs.snapshot, registered));
     checks.push(services_check(&inputs.snapshot, registered, prober).await);
     for target in &inputs.targets {
-        checks.push(connect_check(&inputs.snapshot, registered, target, prober).await);
+        checks.push(connect_check(&inputs.snapshot, &inputs.mode, target, prober).await);
     }
     checks.extend(route_checks(&inputs.snapshot, registered));
     checks.extend(access_checks(&inputs.snapshot));
@@ -1452,7 +1452,7 @@ fn resolve_connect_proto(snapshot: &DoctorSnapshot, target: &ConnectTarget) -> S
 
 async fn connect_check(
     snapshot: &DoctorSnapshot,
-    registered: bool,
+    mode: &str,
     target: &ConnectTarget,
     prober: &dyn Prober,
 ) -> Check {
@@ -1462,7 +1462,7 @@ async fn connect_check(
         Some(proto) => format!("connect:{proto}:{node}:{port}"),
         None => format!("connect:{node}:{port}"),
     };
-    if !registered {
+    if !snapshot.status.control.is_registered() {
         return Check::fail_with(
             &name,
             ErrorCode::ControlUnavailable,
@@ -1517,9 +1517,12 @@ async fn connect_check(
             &name,
             ErrorCode::PolicyDenied,
             format!("The policy does not allow this node to reach {node}:{port}."),
-            format!(
-                "Run `latchet request {node}:{port}{} --reason \"...\"` to ask an administrator for access.", if proto == "udp" { " --udp" } else { "" }
-            ),
+            if mode == "standalone" {
+                format!("Ask an administrator for {proto} access to {node}:{port} from the node you plan to use.")
+            } else {
+                let flag = if proto == "udp" { " --udp" } else { "" };
+                format!("Run `latchet request {node}:{port}{flag} --reason \"...\"` to ask an administrator for access.")
+            },
         ),
         "port_not_published" => Check::fail(
             &name,
@@ -3454,7 +3457,7 @@ mod tests {
         }
         let snap = snapshot(registered(), Vec::new(), Vec::new());
         let target = ConnectTarget::auto("srv", 18080);
-        let check = connect_check(&snap, true, &target, &NotFoundProber).await;
+        let check = connect_check(&snap, "daemon", &target, &NotFoundProber).await;
         assert_eq!(check.verdict, Verdict::Fail);
         assert_eq!(check.code.as_deref(), Some("not_found"));
         assert!(check.message.ends_with('.'));
@@ -3475,7 +3478,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
         );
-        let short_circuit = connect_check(&unregistered, false, &target, &NotFoundProber).await;
+        let short_circuit = connect_check(&unregistered, "daemon", &target, &NotFoundProber).await;
         assert_eq!(short_circuit.verdict, Verdict::Fail);
         assert_eq!(short_circuit.code.as_deref(), Some("control_unavailable"));
     }

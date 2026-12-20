@@ -285,6 +285,23 @@ else
     fail_step "audit-log" "${audit_ok:-missing}"
 fi
 
+# A standalone check stops its node before the user can submit a request.
+lab_compose exec -T node_b "$LATCHET" expose add 8001 --target 127.0.0.1:8080 --state-dir /tmp/state-b >/dev/null
+lab_compose exec -T node_a "$LATCHET" down --state-dir /tmp/state-a >/dev/null
+standalone="$(lab_compose exec -T node_a "$LATCHET" doctor --connect b:8001 --json --state-dir /tmp/state-a)"
+if printf '%s' "$standalone" | python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+assert doc["mode"] == "standalone"
+check = next(c for c in doc["checks"] if c["name"] == "connect:b:8001")
+assert check["code"] == "policy_denied", check
+assert "administrator" in check["hint"] and "latchet request" not in check["hint"], check
+'; then
+    pass_step "standalone-denied-hint"
+else
+    fail_step "standalone-denied-hint" "expected administrator advice without a daemon command"
+fi
+
 result_emitted=1
 lab_result "$SCENARIO" "$ok" "$detail"
 [ "$ok" = "true" ]
