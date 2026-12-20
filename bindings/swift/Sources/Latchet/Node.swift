@@ -120,6 +120,7 @@ public final class Node: @unchecked Sendable {
     private let handle: latchet_node
     private let defaultTimeout: TimeInterval
     private let lock = NSLock()
+    private let closeLock = NSLock()
     private var closed = false
     private var services: [latchet_service] = []
     private var children: [ObjectIdentifier: Releasable] = [:]
@@ -148,13 +149,12 @@ public final class Node: @unchecked Sendable {
     /// Stops the node and everything it started, and waits up to the shutdown
     /// timeout (two seconds by default) for the peers to acknowledge data
     /// already written. Safe to call more than once; only the first call does
-    /// the work, and the others return at once.
+    /// the work, and the others wait for it.
     public func shutdown() async {
-        guard let work = takeEverything() else { return }
         // Once we own the handles, cancellation must not skip their release.
         await withCheckedContinuation { done in
             Thread.detachNewThread {
-                work()
+                self.close()
                 done.resume()
             }
         }
@@ -163,7 +163,7 @@ public final class Node: @unchecked Sendable {
     /// `shutdown()` for code that cannot wait: it blocks the calling thread for
     /// up to a few seconds, so call it off the main thread.
     public func close() {
-        takeEverything()?()
+        closeLock.locked { takeEverything()?() }
     }
 
     private func takeEverything() -> (@Sendable () -> Void)? {
