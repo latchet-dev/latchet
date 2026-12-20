@@ -726,15 +726,11 @@ def find_sdk_budget_increases(base_budgets: dict, cur_budgets: dict) -> list[tup
     return increases
 
 
-def has_sdk_budget_approval(commit_messages: list[str]) -> bool:
-    return any(SDK_BUDGET_APPROVED_RE.search(msg) is not None for msg in commit_messages)
-
-
 def check_sdk_budget_increases(
-    base_budgets: dict, cur_budgets: dict, commit_messages: list[str]
+    base_budgets: dict, cur_budgets: dict, message: str
 ) -> list[str]:
     increases = find_sdk_budget_increases(base_budgets, cur_budgets)
-    if not increases or has_sdk_budget_approval(commit_messages):
+    if not increases or SDK_BUDGET_APPROVED_RE.search(message):
         return []
     problems: list[str] = []
     for key, old_val, new_val in increases:
@@ -793,10 +789,10 @@ def check_sdk_budget_guard_git(
         git = ["git", "-C", str(root), "show"]
         message = subprocess.check_output([*git, "-s", "--format=%B", revision], text=True)
         updated = json.loads(subprocess.check_output([*git, f"{revision}:{rel_path}"]))
-        for problem in check_sdk_budget_increases(base_budgets, updated, [message]):
+        for problem in check_sdk_budget_increases(base_budgets, updated, message):
             problems.append(f"{revision[:12]}: {problem}")
         base_budgets = updated
-    problems.extend(check_sdk_budget_increases(base_budgets, cur_budgets, []))
+    problems.extend(check_sdk_budget_increases(base_budgets, cur_budgets, ""))
     return problems
 
 
@@ -993,30 +989,30 @@ def run_self_test() -> int:
     # Guard against unapproved increases to sdk_size_increments.
     raised_sdk = json.loads(json.dumps(budgets))
     raised_sdk["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]["max_increment_bytes"] = 1001
-    probs = check_sdk_budget_increases(budgets, raised_sdk, ["chore: bump budget"])
+    probs = check_sdk_budget_increases(budgets, raised_sdk, "chore: bump budget")
     assert probs and "SDK-BUDGET-APPROVED: <reason>" in probs[0], "unapproved SDK budget increase must fail"
-    probs = check_sdk_budget_increases(budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:   \n"])
+    probs = check_sdk_budget_increases(budgets, raised_sdk, "chore: bump\n\nSDK-BUDGET-APPROVED:   \n")
     assert probs, "empty SDK-BUDGET-APPROVED reason must fail"
     probs = check_sdk_budget_increases(
-        budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:\nSigned-off-by: Test <t@e>\n"]
+        budgets, raised_sdk, "chore: bump\n\nSDK-BUDGET-APPROVED:\nSigned-off-by: Test <t@e>\n"
     )
     assert probs, "empty SDK-BUDGET-APPROVED followed by Signed-off-by must fail"
     probs = check_sdk_budget_increases(
-        budgets, raised_sdk, ["chore: bump\n\nSDK-BUDGET-APPROVED:   \nSigned-off-by: Test <t@e>\n"]
+        budgets, raised_sdk, "chore: bump\n\nSDK-BUDGET-APPROVED:   \nSigned-off-by: Test <t@e>\n"
     )
     assert probs, "whitespace-only SDK-BUDGET-APPROVED followed by Signed-off-by must fail"
     assert not check_sdk_budget_increases(
-        budgets, raised_sdk, ["feat: new feature\n\nSDK-BUDGET-APPROVED: reviewer approved +1 B"]
+        budgets, raised_sdk, "feat: new feature\n\nSDK-BUDGET-APPROVED: reviewer approved +1 B"
     ), "approved SDK budget increase must pass"
 
     lowered_sdk = json.loads(json.dumps(budgets))
     lowered_sdk["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]["max_increment_bytes"] = 900
-    assert not check_sdk_budget_increases(budgets, lowered_sdk, []), "SDK budget decrease must pass without approval"
+    assert not check_sdk_budget_increases(budgets, lowered_sdk, ""), "SDK budget decrease must pass without approval"
 
     raised_cli_only = json.loads(json.dumps(budgets))
     raised_cli_only["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"] = 2500
     assert not check_sdk_budget_increases(
-        budgets, raised_cli_only, []
+        budgets, raised_cli_only, ""
     ), "non-sdk_size_increments increase must not trigger SDK budget guard"
 
     # End-to-end git guard check in an isolated temporary repository.
