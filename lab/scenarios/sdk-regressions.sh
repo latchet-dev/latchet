@@ -455,6 +455,7 @@ if docker run --rm --name "${CONTAINER_PREFIX}-go" \
     --network "$NETWORK" \
     -e LATCHET_JOIN="$JOIN_KEY" \
     -v "$ROOT_DIR":/work:ro \
+    -v "$LAB_WORK_DIR":/results \
     -w /work \
     "$GO_IMAGE" bash -s >"$GO_LOG" 2>&1 <<'INNER'
 set -euo pipefail
@@ -479,6 +480,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 	"time"
 
 	"latchet.dev/latchet"
@@ -487,6 +489,18 @@ import (
 func main() {
 	tmp := os.Getenv("TMP")
 	ctx := context.Background()
+
+	if os.Getenv("OFFLINE") != "" {
+		_, err := latchet.Up(ctx, latchet.Options{StateDir: tmp, Timeout: 500 * time.Millisecond})
+		if e, ok := err.(*latchet.Error); !ok || e.Code != "timeout" { panic("expected offline join timeout") }
+		lock, err := os.Open(tmp + "/sdk.lock")
+		if err != nil { panic(err) }
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			panic("timed-out join still owns sdk.lock")
+		}
+		return
+	}
 
 	// 1. Listener.Close and Node.Close with queued un-accepted connection must not panic.
 	srv, err := latchet.Up(ctx, latchet.Options{Name: "reg-go-srv", StateDir: tmp + "/srv1"})
@@ -562,8 +576,8 @@ func main() {
 EOF
 
 cd "$TMP/app"
-CGO_ENABLED=1 go build -o "$TMP/sdkreggo" .
-TMP="$TMP" "$TMP/sdkreggo"
+CGO_ENABLED=1 go build -o /results/sdkreggo .
+TMP="$TMP" /results/sdkreggo
 INNER
 then
     if grep -q "panicked at" "$GO_LOG"; then
@@ -574,5 +588,14 @@ then
 else
     fail_step "go-regressions" "$(tail -8 "$GO_LOG" | tr '\n' ' ')"
 fi
+
+if docker run --rm --name "${CONTAINER_PREFIX}-go" --network none \
+    -e LATCHET_JOIN="$JOIN_KEY" -e OFFLINE=1 -e TMP=/tmp/state \
+    -v "$LAB_WORK_DIR/sdkreggo":/sdkreggo:ro "$GO_IMAGE" /sdkreggo; then
+    pass_step "offline-join"
+else
+    fail_step "offline-join" "startup did not release the state directory"
+fi
+rm -f "$LAB_WORK_DIR/sdkreggo"
 
 finish

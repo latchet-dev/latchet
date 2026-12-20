@@ -1492,7 +1492,21 @@ impl Node {
         lock(&node.inner.tasks).extend(tasks);
 
         let mut refused = None;
-        match tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready(&mut refused)).await {
+        // A caller can cancel registration before it ever receives a Node.
+        // No network or gateway has started yet, only the control tasks.
+        struct Registering<'a>(&'a Inner);
+        impl Drop for Registering<'_> {
+            fn drop(&mut self) {
+                for task in lock(&self.0.tasks).drain(..) {
+                    task.abort();
+                }
+                *lock(&self.0.sdk_lock) = None;
+            }
+        }
+        let registering = Registering(&node.inner);
+        let ready = tokio::time::timeout(STARTUP_TIMEOUT, node.wait_ready(&mut refused)).await;
+        std::mem::forget(registering);
+        match ready {
             Ok(Ok(())) => match node.start_network() {
                 Ok(()) => match gateway_starter.map_or(Ok(()), |start| start(&node)) {
                     Ok(()) => Ok(node),
