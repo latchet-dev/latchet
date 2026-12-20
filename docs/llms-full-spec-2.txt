@@ -1222,6 +1222,7 @@ Human-readable `latchet status` shows a single summary line, for example:
 * `Peer relay: forwarding (3/64 sessions, 403 KiB/s, 20.0 MiB relayed)`
 * `Peer relay: standby (on, 0/64 sessions)`
 * `Peer relay: off (disabled locally; run latchet set relay on to enable)`
+* `Peer relay: off (change the start command or config file to enable)`
 * `Peer relay: off (excluded by administrator)`
 
 In `latchet peers` and `latchet peers --json`, a peer currently reached via a
