@@ -2075,9 +2075,10 @@ impl Node {
                         if changed.is_err() {
                             return;
                         }
+                        // A primary probe can replace a registered connection directly.
+                        published = None;
+                        inner.paths_report_reset.store(true, Ordering::Release);
                         if !states.borrow_and_update().is_registered() {
-                            published = None;
-                            inner.paths_report_reset.store(true, Ordering::Release);
                             continue;
                         }
                     }
