@@ -742,7 +742,7 @@ pub struct ActiveSdkProcess {
     pub pid: Option<u32>,
 }
 
-/// Held by a persistent node for as long as it uses a state directory.
+/// Held by an embedded SDK node for as long as it uses a state directory.
 ///
 /// The operating system releases the underlying file lock when this guard
 /// drops or if the process exits abruptly, so a crashed SDK process never
@@ -764,13 +764,10 @@ struct SdkLockRecord {
 /// node and records the process id in `sdk.pid`. Returns `None` in ephemeral
 /// mode or when the lock cannot be taken.
 pub fn acquire_sdk_lock(location: &StateLocation) -> Option<SdkProcessLock> {
-    lock_directory(location.path()?, false).ok()
+    lock_sdk_directory(location.path()?).ok()
 }
 
-pub(crate) fn lock_directory(
-    directory: &Path,
-    daemon: bool,
-) -> Result<SdkProcessLock, ErrorObject> {
+pub(crate) fn lock_sdk_directory(directory: &Path) -> Result<SdkProcessLock, ErrorObject> {
     create_state_directory(directory)?;
     let lock_path = directory.join(SDK_LOCK_FILE);
     let file = fs::OpenOptions::new()
@@ -780,14 +777,7 @@ pub(crate) fn lock_directory(
         .truncate(false)
         .open(&lock_path)
         .map_err(|error| io_error("open", &lock_path, error))?;
-    // The daemon socket already excludes a second daemon. A shared lock
-    // bars SDK nodes but lets active_sdk_process distinguish the two owners.
-    if daemon {
-        file.try_lock_shared()
-    } else {
-        latchet_sys::try_lock_exclusive(&file)
-    }
-    .map_err(|error| match error {
+    latchet_sys::try_lock_exclusive(&file).map_err(|error| match error {
         fs::TryLockError::WouldBlock => ErrorObject {
             code: ErrorCode::AlreadyRunning,
             message: "Another node is using this state directory.".into(),
@@ -795,10 +785,8 @@ pub(crate) fn lock_directory(
         },
         fs::TryLockError::Error(error) => io_error("lock", &lock_path, error),
     })?;
-    if !daemon {
-        let line = format!("{{\"pid\":{}}}\n", std::process::id());
-        let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
-    }
+    let line = format!("{{\"pid\":{}}}\n", std::process::id());
+    let _ = sys::write_atomic_private(&directory.join(SDK_PID_FILE), line.as_bytes());
     Ok(SdkProcessLock { _file: file })
 }
 
@@ -812,8 +800,7 @@ pub fn active_sdk_process(state_dir: &Path) -> Option<ActiveSdkProcess> {
     let file = fs::OpenOptions::new().read(true).open(&lock_path).ok()?;
     match file.try_lock_shared() {
         Ok(()) => {
-            // No process holds an exclusive lock; the file is left over from
-            // a stopped or crashed process.
+            // A daemon can hold a shared lock. Only an SDK locks exclusively.
             let _ = file.unlock();
             None
         }

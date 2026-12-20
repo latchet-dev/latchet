@@ -515,8 +515,9 @@ pub struct NodeConfig {
     /// Optional informational hostname sent during registration instead of the
     /// operating system host name (1..=253 printable ASCII `0x21..=0x7e`).
     pub hostname: Option<String>,
-    /// CLI nodes share the directory lock with CLI probes. SDK nodes take
-    /// it exclusively so the CLI can identify a running SDK process.
+    /// True when started by the CLI daemon or CLI tooling rather than an
+    /// embedded SDK process. Embedded SDK nodes hold `sdk.lock` in their state
+    /// directory so CLI commands can tell them apart from a stopped daemon.
     pub daemon: bool,
 }
 
@@ -844,8 +845,10 @@ struct Inner {
     /// binding can adjust it after the node started.
     shutdown_timeout_ms: AtomicU64,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Held until shutdown and any logout cleanup finish.
-    sdk_lock: Mutex<Option<Arc<state::SdkProcessLock>>>,
+    /// Advisory lock held by an embedded SDK node on its state directory until
+    /// shutdown so the CLI can distinguish a running SDK process from a stopped
+    /// daemon.
+    sdk_lock: Mutex<Option<state::SdkProcessLock>>,
     #[cfg(feature = "transport-probe")]
     probe_transport: path::ProbeTransportMode,
 }
@@ -1239,11 +1242,10 @@ impl Node {
                 "The router role is not enabled in this build.",
             ));
         }
-        let sdk_lock = config
-            .location
-            .path()
-            .map(|dir| state::lock_directory(dir, config.daemon))
-            .transpose()?;
+        let sdk_lock = match (config.daemon, &config.location) {
+            (false, StateLocation::Directory(dir)) => Some(state::lock_sdk_directory(dir)?),
+            _ => None,
+        };
         let mut preferences = state::load_preferences(&config.location)?;
         if config.router && !preferences.router {
             preferences.router = true;
@@ -1480,7 +1482,7 @@ impl Node {
                     config.shutdown_timeout.as_millis().min(u64::MAX as u128) as u64,
                 ),
                 tasks: Mutex::new(Vec::new()),
-                sdk_lock: Mutex::new(sdk_lock.map(Arc::new)),
+                sdk_lock: Mutex::new(sdk_lock),
                 #[cfg(feature = "transport-probe")]
                 probe_transport,
             }),
@@ -2932,9 +2934,6 @@ impl Node {
     /// Its identity is void, so the local registration is cleared and the
     /// caller gets [ErrorCode::NotFound] to report that outcome.
     pub async fn logout(&self) -> Result<(), ErrorObject> {
-        // Keep the directory locked through local cleanup, even after stop
-        // releases the node's own reference.
-        let _directory_lock = lock(&self.inner.sdk_lock).clone();
         match self.stop(true).await {
             Ok(()) => state::clear_registration(&self.inner.location),
             Err(error)
