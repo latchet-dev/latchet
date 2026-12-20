@@ -74,7 +74,7 @@ opt-level = 3
 ## Go
 
 ```sh
-go get latchet.dev/latchet@v0.2.1
+go get latchet.dev/latchet@v0.2.2
 ```
 
 Requires Go 1.21 or newer. The module carries the prebuilt static library for

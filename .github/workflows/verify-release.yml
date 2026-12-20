@@ -40,5 +40,5 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${VERSION#v}"
-          go_version="$(sed -n "s/^${VERSION}=//p" scripts/go-module-versions.txt)"
-          bash scripts/verify-release.sh "$VERSION" "${go_version:-$VERSION}"
+          go_version="$(sh scripts/go-module-version.sh "$VERSION")"
+          bash scripts/verify-release.sh "$VERSION" "$go_version"
