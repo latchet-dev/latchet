@@ -100,6 +100,53 @@ if [ -z "$JOIN_KEY" ]; then
 fi
 pass_step "control-plane"
 
+# Run beside the admin socket so the same client sees the service move.
+if lab_compose exec -T node_wan sh -c 'cat >/tmp/sdk.whl && python3 -m zipfile -e /tmp/sdk.whl /tmp/sdk' <"$WHEEL" &&
+    lab_compose exec -T node_wan env PYTHONPATH=/tmp/sdk python3 - "$(lab_binary latchet-server)" "$LATCHET_LAB_DATA" <<'PY'
+import asyncio, pathlib, subprocess, sys, latchet
+
+async def move_service():
+    join = pathlib.Path("/lab-secrets/join.token").read_text()
+    a = await latchet.up(join=join, name="udp-a", ephemeral=True)
+    b = await latchet.up(join=join, name="udp-b", ephemeral=True)
+    first = await a.bind_udp(8307)
+    second = await b.bind_udp(8307)
+    def point_to(node):
+        subprocess.run([sys.argv[1], "--data", sys.argv[2], "admin", "name", "add",
+                        "echo." + a.network["suffix"], "--node", node.name], check=True)
+    point_to(a)
+    client = await latchet.up(join=join, name="udp-client", ephemeral=True)
+    # Flow IDs start at zero on each connection. Use one on A before dialing.
+    warm = await client.dial_udp(a.name, 8307)
+    sock = await client.dial_udp("echo", 8307)
+    assert sock.peer.key == a.node_id
+    old_flow = sock.flow_id
+    warm.close()
+    subprocess.run([sys.argv[1], "--data", sys.argv[2], "admin", "name", "remove",
+                    "echo." + a.network["suffix"]], check=True)
+    point_to(b)
+    first.close()
+    await a.shutdown()
+    while any(p.peer.name == a.name and p.online for p in client.status().peers):
+        await asyncio.sleep(0.05)
+    await sock.send(b"after-switch")
+    packet = await second.recv_from()
+    await second.send_to(packet.peer, packet.data)
+    assert await sock.recv() == b"after-switch"
+    assert sock.peer.key == b.node_id and sock.flow_id != old_flow, (sock.peer.name, sock.flow_id, old_flow)
+    sock.close()
+    second.close()
+    await client.shutdown()
+    await b.shutdown()
+
+asyncio.run(asyncio.wait_for(move_service(), 30))
+PY
+then
+    pass_step "python-udp-reselection"
+else
+    fail_step "python-udp-reselection" "wrong service peer or flow"
+fi
+
 # --- Part 1: Python + Node + CLI regressions in dev image on lab wan ---
 PYNODE_LOG="$LAB_WORK_DIR/sdkreg-pynode.log"
 mkdir -p "$LAB_WORK_DIR"

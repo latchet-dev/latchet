@@ -273,13 +273,7 @@ impl Node {
                 .dial_udp(Target::from(target), port)
                 .await
                 .map_err(from_error)?;
-            let key = socket.peer();
-            let peer = node
-                .peers()
-                .into_iter()
-                .find(|candidate| candidate.key == key)
-                .map(|candidate| PeerInfo::from_peer(&candidate));
-            Ok(UdpSocket::new(socket, peer))
+            Ok(UdpSocket::new(socket, node))
         })
     }
 
@@ -328,13 +322,7 @@ impl Node {
                 .dial_udp_via(Target::from(router), &target, port)
                 .await
                 .map_err(from_error)?;
-            let key = socket.peer();
-            let peer = node
-                .peers()
-                .into_iter()
-                .find(|candidate| candidate.key == key)
-                .map(|candidate| PeerInfo::from_peer(&candidate));
-            Ok(UdpSocket::new(socket, peer))
+            Ok(UdpSocket::new(socket, node))
         })
     }
 

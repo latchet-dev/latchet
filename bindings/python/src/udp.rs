@@ -180,27 +180,17 @@ fn listener_closed() -> PyErr {
 /// A UDP association this node opened to a peer port.
 #[pyclass(module = "latchet._latchet")]
 pub struct UdpSocket {
-    inner: Mutex<Option<Arc<latchet::UdpSocket>>>,
-    peer: Option<PeerInfo>,
-    flow_id: u64,
+    inner: Arc<latchet::UdpSocket>,
+    node: latchet::Node,
 }
 
 impl UdpSocket {
     /// Wraps an association the node opened.
-    pub fn new(socket: latchet::UdpSocket, peer: Option<PeerInfo>) -> Self {
+    pub fn new(socket: latchet::UdpSocket, node: latchet::Node) -> Self {
         Self {
-            flow_id: socket.flow_id(),
-            inner: Mutex::new(Some(Arc::new(socket))),
-            peer,
+            inner: Arc::new(socket),
+            node,
         }
-    }
-
-    fn handle(&self) -> PyResult<Arc<latchet::UdpSocket>> {
-        self.inner
-            .lock()
-            .map_err(|_| socket_closed())?
-            .clone()
-            .ok_or_else(socket_closed)
     }
 }
 
@@ -209,13 +199,18 @@ impl UdpSocket {
     /// The peer behind this association, when the network map can name it.
     #[getter]
     pub fn peer(&self) -> Option<PeerInfo> {
-        self.peer.clone()
+        let key = self.inner.peer();
+        self.node
+            .peers()
+            .iter()
+            .find(|p| p.key == key)
+            .map(PeerInfo::from_peer)
     }
 
     /// The flow id this association uses on the wire.
     #[getter]
     pub fn flow_id(&self) -> u64 {
-        self.flow_id
+        self.inner.flow_id()
     }
 
     /// Sends one datagram.
@@ -225,7 +220,7 @@ impl UdpSocket {
     /// `latchet.UDP_MAX_PAYLOAD` is refused here, before anything is sent.
     pub fn send<'py>(&self, py: Python<'py>, data: Vec<u8>) -> PyResult<Bound<'py, PyAny>> {
         check_size(data.len())?;
-        let socket = self.handle()?;
+        let socket = self.inner.clone();
         py_future(py, async move {
             socket.send(&data).map_err(from_error)?;
             Ok(())
@@ -235,36 +230,22 @@ impl UdpSocket {
     /// Waits for the next datagram, or None once the association ended or was
     /// closed.
     pub fn recv<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let socket = self.inner.lock().map_err(|_| socket_closed())?.clone();
-        match socket {
-            Some(socket) => py_future(py, async move { Ok(socket.recv().await) }),
-            None => py_future(py, async move { Ok(None::<Vec<u8>>) }),
-        }
+        let socket = self.inner.clone();
+        py_future(py, async move { Ok(socket.recv().await) })
     }
 
     /// Releases the association now.
     pub fn close(&self) {
-        let taken = self.inner.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(socket) = taken {
-            socket.close();
-        }
+        self.inner.close();
     }
 
     fn __repr__(&self) -> String {
         format!(
             "UdpSocket(peer={:?}, flow_id={})",
-            self.peer.as_ref().map(PeerInfo::key),
-            self.flow_id
+            self.peer().as_ref().map(PeerInfo::key),
+            self.inner.flow_id()
         )
     }
-}
-
-fn socket_closed() -> PyErr {
-    local_error(
-        "cancelled",
-        "the UDP association is closed",
-        "Open a new association with await node.dial_udp(target, port).",
-    )
 }
 
 /// Reads a peer from a `PeerInfo` or from a NodeId in hex.
