@@ -345,7 +345,12 @@ lab_compose exec -T node_a sh -c "
     rm -rf /root/.latchet /root/.local/state/latchet
     LATCHET_JOIN='$node_token' '$LATCHET' up --state-dir /root/.latchet --name user-inst --relay off > /tmp/upguard-user.log 2>&1 &
 "
-if wait_socket node_a /root/.latchet/daemon.sock; then
+# The socket appears before registration publishes the effective relay setting.
+if lab_compose exec -T node_a timeout 30 sh -c '
+    until test -S /root/.latchet/daemon.sock && "$1" --state-dir /root/.latchet status --ready >/dev/null 2>&1; do
+        sleep 0.2
+    done
+' sh "$LATCHET"; then
     if lab_compose exec -T node_a "$LATCHET" --state-dir /root/.latchet status | grep -F 'Peer relay: off' | grep -Fq 'start command'; then
         pass_step "user-install.declared-relay"
     else
@@ -381,7 +386,7 @@ if wait_socket node_a /root/.latchet/daemon.sock; then
         fail_step "user-install.stopped-refused" "rc=$user_stop_rc out=$(printf '%s' "$user_stop_out" | tr '\n' ' ' | head -c 160)"
     fi
 else
-    fail_step "user-install.running-refused" "user daemon socket did not appear"
+    fail_step "user-install.running-refused" "user daemon did not become ready"
 fi
 
 # User systemd service installed with deleted ~/.latchet: status points to ~/.latchet.
