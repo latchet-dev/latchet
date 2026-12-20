@@ -34,6 +34,30 @@ pub use netwatch::{drain_network_monitor, open_network_monitor};
 
 use std::net::SocketAddr;
 
+/// Takes an exclusive, nonblocking lock until the file is closed.
+pub fn try_lock_exclusive(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
+    #[cfg(not(target_os = "android"))]
+    {
+        file.try_lock()
+    }
+
+    // Rust 1.89 does not implement File::try_lock on Android.
+    #[cfg(target_os = "android")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the borrowed file keeps its descriptor open throughout flock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        Err(if error.kind() == std::io::ErrorKind::WouldBlock {
+            std::fs::TryLockError::WouldBlock
+        } else {
+            std::fs::TryLockError::Error(error)
+        })
+    }
+}
+
 /// The platform's raw socket handle type.
 #[cfg(unix)]
 pub type RawSocket = std::os::fd::RawFd;
