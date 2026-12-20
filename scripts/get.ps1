@@ -1222,7 +1222,6 @@ try {
     Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
     if ($tunOn) { Copy-Item -LiteralPath $verifiedWintun -Destination (Join-Path $installDir 'wintun.dll') -Force }
     Set-LatchetSettings
-    Remove-LatchetUserInstall
     [IO.File]::WriteAllText($launcher, $launcherSource)
     $taskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $launcher
     $action = New-ScheduledTaskAction -Execute $powerShellExe -Argument $taskArguments
@@ -1277,6 +1276,7 @@ try {
             Write-LatchetPathNote
             Write-LatchetOtherDaemonWarning
         } elseif ($status.connected) {
+            if (-not $Ephemeral) { Remove-LatchetUserInstall }
             Write-LatchetResult $status
             Write-LatchetPathNote
             Write-LatchetOtherDaemonWarning

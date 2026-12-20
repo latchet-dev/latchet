@@ -943,10 +943,6 @@ warn_other_running_daemon() {
     fi
 }
 
-# Stop and remove any earlier per-user install before starting the system
-# service so the two nodes do not compete for ports or leave a stale command.
-if [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then retire_user_install; fi
-
 start_service() {
 case "$mode" in
     systemd)
@@ -1271,6 +1267,8 @@ if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_k
     fi
 fi
 [ -s "$work/status" ] || report_connect_failure
+# Keep the user service available until its replacement has connected.
+if [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then retire_user_install; fi
 if [ "$bootstrap" = true ]; then
     state_run rm -f "$bootstrap_file"
     bootstrap=false

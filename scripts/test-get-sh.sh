@@ -150,7 +150,7 @@ if sh "$here/get.sh" --network 'a;b' 2>&1 | grep -q 'network ID is invalid'; the
 # nothing else; the state directory stays. The functions are cut out of get.sh
 # and run with a stand-in service manager.
 rs=$(grep -n '^same_path() {' "$here/get.sh" | cut -d: -f1)
-re=$(awk -v s="$rs" 'NR > s && /^# Stop and remove any earlier per-user install/ {print NR; exit}' "$here/get.sh")
+re=$(awk -v s="$rs" 'NR > s && /^start_service\(\) \{/ {print NR; exit}' "$here/get.sh")
 [ -n "$rs" ] && [ -n "$re" ]
 {
     sed -n '/^unit_word() /,/^xml_text() /p' "$here/get.sh"
