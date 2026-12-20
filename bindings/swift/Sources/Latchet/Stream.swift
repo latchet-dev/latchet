@@ -2,11 +2,11 @@ import CLatchet
 import Dispatch
 import Foundation
 
-/// Reads and writes on one descriptor with DispatchIO, and owns the descriptor.
+/// Owns a socket and its DispatchIO channels.
 ///
 /// Reads are buffered by one chunk at a time: at most one read of `chunkSize`
 /// bytes is outstanding, so a slow consumer holds back the sender instead of
-/// filling memory. The descriptor is closed exactly once, by the channel's
+/// filling memory. Each descriptor is closed exactly once, by its channel's
 /// cleanup handler, after `close()` stopped every operation.
 final class FdStream: @unchecked Sendable {
     static let chunkSize = 64 * 1024
@@ -15,6 +15,7 @@ final class FdStream: @unchecked Sendable {
     let fd: Int32
     private let queue: DispatchQueue
     private let io: DispatchIO
+    private var writer: DispatchIO?
     private let lock = NSLock()
 
     private var closed = false
@@ -88,12 +89,18 @@ final class FdStream: @unchecked Sendable {
     /// Writes all of `data`; returns when the system has accepted it.
     func write(_ data: Data) async throws {
         if data.isEmpty { return }
-        if isClosed { throw LatchetError.closed("connection") }
+        let channel = try lock.locked { () throws -> DispatchIO in
+            if closed { throw LatchetError.closed("connection") }
+            if let writer { return writer }
+            let channel = try writeChannel(fd: fd, queue: queue, reader: io)
+            writer = channel
+            return channel
+        }
         let payload = withBytes(data) { pointer, count in
             DispatchData(bytes: UnsafeRawBufferPointer(start: pointer, count: count))
         }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            io.write(offset: 0, data: payload, queue: queue) { done, _, error in
+            channel.write(offset: 0, data: payload, queue: queue) { done, _, error in
                 guard done else { return }
                 if error == 0 {
                     continuation.resume()
@@ -131,7 +138,10 @@ final class FdStream: @unchecked Sendable {
         // Wake blocked operations first: closing a descriptor does not stop an
         // operation that is already waiting on it.
         sysShutdown(fd, 2)
+        let writing = writer
+        writer = nil
         lock.unlock()
+        if let writing, writing !== io { writing.close(flags: .stop) }
         io.close(flags: .stop)
         pending?.resume(throwing: LatchetError.closed("connection"))
     }

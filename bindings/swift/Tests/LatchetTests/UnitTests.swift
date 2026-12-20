@@ -135,6 +135,27 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(reply.map { String(decoding: $0, as: UTF8.self) }, "still")
     }
 
+    func testFullDuplexEchoAcrossManyReadChunks() async throws {
+        let (client, server) = try pair()
+        defer { client.close(); server.close() }
+        let data = payload(1024 * 1024)
+        let echo = Task {
+            while let chunk = try await server.read(upTo: 8192) {
+                try await server.write(chunk)
+            }
+            try server.shutdown(1)
+        }
+        let writer = Task {
+            try await client.write(data)
+            try client.shutdown(1)
+        }
+        var received = Data()
+        while let chunk = try await client.read(upTo: 65536) { received.append(chunk) }
+        try await writer.value
+        try await echo.value
+        XCTAssertEqual(received, data)
+    }
+
     func testClosingWakesAReadThatIsWaiting() async throws {
         let (a, b) = try pair()
         defer { b.close() }

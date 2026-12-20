@@ -3,6 +3,23 @@ import Foundation
 // The only file that knows which operating system it runs on. Everything else
 // calls these functions.
 
+/// A Linux duplex transfer stalled with bytes queued and EPOLLIN disabled.
+/// Give writes their own epoll registration so they cannot disarm reads.
+/// Both descriptors share the same half-close.
+func writeChannel(fd: Int32, queue: DispatchQueue, reader: DispatchIO) throws -> DispatchIO {
+    #if os(Linux)
+    let copy = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+    guard copy >= 0 else {
+        throw LatchetError.io("The socket could not be duplicated for writing", errno: errno)
+    }
+    return DispatchIO(type: .stream, fileDescriptor: copy, queue: queue) { _ in
+        sysClose(copy)
+    }
+    #else
+    return reader
+    #endif
+}
+
 /// Half-closes (0 read, 1 write) or fully closes (2) a socket without
 /// releasing the descriptor.
 @discardableResult
