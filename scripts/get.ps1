@@ -1277,6 +1277,12 @@ try {
             if ($reported) { throw $reported }
             throw 'Timed out after 60s waiting to connect. Check the join key and network, then retry.'
         }
+    } catch {
+        if ($migrating -and -not $status.connected) {
+            Stop-ScheduledTask -TaskName $taskName -TaskPath '\'
+            Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false
+        }
+        throw
     } finally {
         Remove-Item -LiteralPath $joinFile -ErrorAction SilentlyContinue
     }
