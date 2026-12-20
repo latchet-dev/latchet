@@ -1,5 +1,7 @@
 package dev.latchet
 
+import java.util.concurrent.CyclicBarrier
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -8,6 +10,28 @@ import kotlin.test.assertTrue
 
 /** Checks that need no network and no native library. */
 class UnitTest {
+    @Test
+    fun concurrentServiceRegistrationAndCloseReleaseEveryHandleOnce() {
+        val start = CyclicBarrier(2)
+        val ids = 1L..5000L
+        val batches = ids.map { ServiceHandles() }
+        val returned = mutableListOf<Long>()
+        val held = mutableListOf<Long>()
+        val registering = thread {
+            for ((index, batch) in batches.withIndex()) {
+                start.await()
+                val id = index + 1L
+                if (!batch.keep(id)) returned.add(id)
+            }
+        }
+        for (services in batches) {
+            start.await()
+            held.addAll(services.takeAll())
+        }
+        registering.join()
+        assertTrue((held + returned).sorted() == ids.toList(), "lost or duplicated service handle")
+    }
+
     @Test
     fun jsonReadsTheShapesTheLibraryReturns() {
         val value = Json.parse(
