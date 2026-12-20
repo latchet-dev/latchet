@@ -231,7 +231,7 @@ Pick the setup that matches what needs to reach what:
 - **Both:** combine `LATCHET_EXPOSE` with `LATCHET_FORWARD` or `--tun` in the same Latchet container.
 
 Set `LATCHET_JOIN` on first start using the official image
-`ghcr.io/latchet-dev/latchet:latest` (or pin a release tag such as `0.2.0`). The
+`ghcr.io/latchet-dev/latchet:latest`. The
 image is built for amd64, arm64 and riscv64. It runs as the non-root user
 `latchet` (uid `10001`) with `LATCHET_STATE_DIR=/var/lib/latchet` already set
 and owned by `10001:10001`. Mount a named volume at `/var/lib/latchet` (and
