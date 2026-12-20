@@ -27,9 +27,9 @@
 #                    `latchet up` refuses and `latchet status` points to
 #                    `~/.latchet` with `latchet login`
 #   unjoined-fg      a foreground daemon started unjoined with `--join-file`
-#                    prints next-step hints (`latchet login`, `--join-file`)
+#                    names the file and says to stop before login
 #                    instead of hanging silently; without any key it exits 78
-#                    with the same hints
+#                    with both ways to join
 #
 # Usage: lab/scenarios/up-guard.sh
 set -uo pipefail
@@ -432,8 +432,9 @@ lab_compose exec -T node_a sh -c "
 if wait_socket node_a /tmp/upguard-unjoined/daemon.sock; then
     sleep 0.5
     wait_log="$(lab_compose exec -T node_a cat /tmp/upguard-wait.log 2>/dev/null || true)"
-    if printf '%s' "$wait_log" | grep -q 'latchet login' \
-        && printf '%s' "$wait_log" | grep -q -- '--join-file'; then
+    if printf '%s' "$wait_log" | grep -q 'latchet down.*latchet login' \
+        && printf '%s' "$wait_log" | grep -Fq '/tmp/upguard-missing.token' \
+        && printf '%s' "$wait_log" | grep -q 'write a join key'; then
         pass_step "unjoined-fg.waiting-hint"
     else
         fail_step "unjoined-fg.waiting-hint" "log=$(printf '%s' "$wait_log" | tr '\n' ' ' | head -c 160)"
