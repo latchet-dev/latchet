@@ -685,6 +685,18 @@ function Remove-LatchetUserInstall {
         Write-LatchetParagraph "$prevExe was not installed by this script, so it was left alone. If typing latchet runs it instead of $SystemExe, remove it or put $SystemDir first on PATH."
         return
     }
+    $proxyBackup = Join-Path $prevState 'system-proxy.json'
+    if (Test-Path -LiteralPath $proxyBackup) {
+        # Only the verified system binary may run elevated. The user daemon
+        # restores the proxy in its own session before answering down.
+        $ErrorActionPreference = 'Continue'
+        & $SystemExe down --state-dir $prevState --json 2>&1 | Out-Null
+        $ErrorActionPreference = 'Stop'
+        if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $proxyBackup)) {
+            Write-LatchetParagraph "The user proxy could not be restored. Run latchet down --state-dir `"$prevState`" as the original user before removing $prevExe."
+            return
+        }
+    }
     try {
         $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $prevExe })
         foreach ($proc in $running) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
