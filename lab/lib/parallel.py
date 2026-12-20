@@ -44,8 +44,8 @@ def run(slot, phase, names, row=None):
                LAB_PHASE=phase, LAB_ROW=str(row),
                COMPOSE_PARALLEL_LIMIT="4")
     cmd = [LAB / "run-all.sh", "--exact", *names]
-    if phase == "preflight":
-        cmd = [LAB / "preflight.sh"]
+    if phase in {"preflight", "down"}:
+        cmd = [LAB / f"{phase}.sh"]
     result = subprocess.run(cmd, env=env, cwd=ROOT, stdin=subprocess.DEVNULL)
     if phase != "scenario" or not row.exists():
         result.check_returncode()
@@ -152,6 +152,11 @@ def main():
                 task.result()
         with ThreadPoolExecutor(len(slots)) as pool:
             failed = schedule(pool, slots, shared, tmp)
+            if solo:
+                # A finished scenario can leave a running server. Release
+                # idle topologies before measuring CPU, RSS and packet timing.
+                for slot in slots[1:]:
+                    run(slot, "down", [])
             print(f"Parallel phase finished in {time.monotonic() - started:.1f}s", flush=True)
             started = time.monotonic()
             failed |= schedule(pool, slots[:1], solo, tmp)
