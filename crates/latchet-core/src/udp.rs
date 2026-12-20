@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use latchet_proto::errors::{ErrorCode, ErrorObject};
@@ -307,18 +306,10 @@ enum Socket {
 }
 
 struct ServiceFlow {
-    closed: AtomicBool,
     last: Arc<Mutex<(NodeId, u64)>>,
     node: crate::node::Node,
-    outgoing: mpsc::Sender<Vec<u8>>,
+    outgoing: watch::Sender<Option<mpsc::Sender<Vec<u8>>>>,
     incoming: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for ServiceFlow {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 impl UdpSocket {
@@ -343,7 +334,7 @@ impl UdpSocket {
         let updates = last.clone();
         let owner = node.clone();
         let initial = self.into_direct();
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             let run = async {
                 let mut current: Option<Box<session::UdpAssociation>> = Some(initial);
                 let eligible = |a: &session::UdpAssociation| {
@@ -371,12 +362,10 @@ impl UdpSocket {
             tokio::select! { _ = node.stopped() => {}, _ = run => {} }
         });
         let service = Socket::Service(Box::new(ServiceFlow {
-            closed: AtomicBool::new(false),
             last,
             node: owner,
-            outgoing,
+            outgoing: watch::Sender::new(Some(outgoing)),
             incoming: tokio::sync::Mutex::new(incoming),
-            task,
         }));
         Self { inner: service }
     }
@@ -410,12 +399,15 @@ impl UdpSocket {
             Socket::Direct(a) => return a.send(data).map_err(ErrorObject::from),
             Socket::Service(s) => s,
         };
-        if s.closed.load(Ordering::Acquire)
-            || s.node.is_closed()
+        let outgoing = s.outgoing.borrow();
+        let Some(tx) = outgoing.as_ref() else {
+            return Err(ErrorObject::from_code(ErrorCode::Cancelled));
+        };
+        if s.node.is_closed()
             || s.node.is_closing()
             || (data.len() <= MAX_PAYLOAD
                 && matches!(
-                    s.outgoing.try_send(data.to_vec()),
+                    tx.try_send(data.to_vec()),
                     Err(mpsc::error::TrySendError::Closed(_))
                 ))
         {
@@ -430,14 +422,12 @@ impl UdpSocket {
             Socket::Direct(a) => a.recv().await,
             Socket::Service(s) => {
                 let mut rx = s.incoming.lock().await;
-                if s.closed.load(Ordering::Acquire) {
-                    return None;
-                }
-                let data = rx.recv().await;
-                if s.closed.load(Ordering::Acquire) {
-                    None
-                } else {
-                    data
+                let mut open = s.outgoing.subscribe();
+                open.borrow().as_ref()?;
+                tokio::select! {
+                    biased;
+                    _ = open.changed() => None,
+                    data = rx.recv() => data,
                 }
             }
         }
@@ -448,8 +438,9 @@ impl UdpSocket {
         match &self.inner {
             Socket::Direct(a) => a.close(),
             Socket::Service(s) => {
-                s.closed.store(true, Ordering::Release);
-                s.task.abort()
+                // Wake receivers now. Dropping the last sender lets the worker
+                // drain accepted packets before it releases the association.
+                s.outgoing.send_replace(None);
             }
         }
     }
