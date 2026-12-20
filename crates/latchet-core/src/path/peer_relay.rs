@@ -1275,6 +1275,9 @@ impl PeerRelayManager {
                         let ps = self.peer_state_mut(gone.dst);
                         ps.active = None;
                         ps.failover_dual_until = Some(now + FAILOVER_DUAL_SEND);
+                        // A probe sent before PEER_GONE cannot establish that the
+                        // destination is still attached when cooldown ends.
+                        swap_retain!(&mut self.metrics, |(key, _)| *key != (relay_key, gone.dst));
                         self.penalize_relay(relay_key, now);
                     }
                 }
