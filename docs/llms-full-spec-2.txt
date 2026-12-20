@@ -689,11 +689,10 @@ the pre-authentication defense in `latchet-relay`):
   eligible, non-excluded peer-relay hosts and delivers them inside the
   `peer_relays` push event (section 5.4). Tickets are NEVER placed in `netmap`
   and NEVER logged.
-* **Lifetime:** Default lifetime is **1800 seconds** (30 minutes; server
-  configurable in `60..3600` seconds).
-* **Refresh:** The control plane pushes refreshed tickets at
-  `max(lifetime.saturating_sub(600), lifetime / 2, 5)` seconds (1200 seconds by
-  default). Clients re-authenticate on the existing peer-relay session when
+* **Lifetime:** Peer-relay tickets are valid for **1800 seconds** (30 minutes).
+  `--ticket-lifetime-secs` controls platform relay tickets only.
+* **Refresh:** The control plane pushes new tickets every 1200 seconds.
+  Clients re-authenticate on the existing peer-relay session when the
   remaining lifetime drops below 600 seconds and a newer ticket is available.
 * **Revocation / opt-out:**
   * Local opt-out (`latchet set relay off`) tears down all hosted sessions on
