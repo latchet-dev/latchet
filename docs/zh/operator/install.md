@@ -1,4 +1,4 @@
-<!-- source-sha256: 14fa26893738d618b756d86a590453b4519a1b4ee590066154e0d65d5760adf1 -->
+<!-- source-sha256: b859283dedf23c592ca54ed85f7e7c5c1af67e788d5ca0cb960d63be950ca5f8 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -100,11 +100,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
 ```
 
-无人值守安装时传加入密钥。CI 里可以设置 `LATCHET_JOIN`，不用传 `-Key`：
-
-```powershell
-& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key '<join-key>'
-```
+在 CI 里，把加入密钥存成机密变量 `LATCHET_JOIN`，再运行上面的命令。安装程序会读取密钥，跳过浏览器确认。
 
 安装脚本会把加入密钥写进新建文件夹 `%TEMP%\latchet-<随机串>` 里名为 `key` 的文件，交给管理员窗口。只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时删除整个文件夹。如果安装脚本中途被强行结束，文件夹可能残留，里面还有密钥。请手动删除；账户有其他人共用的话，再撤销这把密钥。
 

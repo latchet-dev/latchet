@@ -158,12 +158,8 @@ until you confirm in the browser:
 & ([scriptblock]::Create((irm https://get.latchet.dev/windows)))
 ```
 
-For an unattended install, pass a join key. In CI, set `LATCHET_JOIN` and
-leave out `-Key`:
-
-```powershell
-& ([scriptblock]::Create((irm https://get.latchet.dev/windows))) -Key '<join-key>'
-```
+In CI, store the join key as the secret variable `LATCHET_JOIN` and run the
+same command. The installer reads the key and skips browser confirmation.
 
 To hand a join key to the administrator window, the installer writes it to a
 file named `key` in a new folder `%TEMP%\latchet-<random>`. Only you and
