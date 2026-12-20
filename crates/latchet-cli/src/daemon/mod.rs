@@ -300,30 +300,6 @@ async fn run_session(
     };
     let initial_desired = DeclarativeConfig::merge(&options.static_config, &initial_file_cfg)?;
     let declared = settings::startup_declarations(options, &initial_desired);
-    let saved = if options.ephemeral {
-        latchet_core::state::NodePreferences::default()
-    } else {
-        latchet_core::state::load_preferences(&StateLocation::directory(options.state_dir.clone()))
-            .map_err(|error| {
-                let kind = if error.code == ErrorCode::PermissionDenied
-                    || error.message.contains("Permission denied")
-                    || error.message.contains("Operation not permitted")
-                {
-                    std::io::ErrorKind::PermissionDenied
-                } else {
-                    std::io::ErrorKind::Other
-                };
-                match crate::sys::tun::state_dir_permission_hint(
-                    &options.state_dir,
-                    &std::io::Error::from(kind),
-                ) {
-                    Some(hint) => error.with_hint(hint),
-                    None => error,
-                }
-            })?
-    };
-    let options = &settings::with_saved(options, &saved);
-
     let state_dir = options.state_dir.clone();
     if protocol::Client::connect(&state_dir).await.is_ok() {
         return Err(ErrorObject::from_code(ErrorCode::AlreadyRunning));
@@ -367,6 +343,30 @@ async fn run_session(
         }
         None => None,
     };
+
+    let saved = if options.ephemeral {
+        latchet_core::state::NodePreferences::default()
+    } else {
+        latchet_core::state::load_preferences(&StateLocation::directory(options.state_dir.clone()))
+            .map_err(|error| {
+                let kind = if error.code == ErrorCode::PermissionDenied
+                    || error.message.contains("Permission denied")
+                    || error.message.contains("Operation not permitted")
+                {
+                    std::io::ErrorKind::PermissionDenied
+                } else {
+                    std::io::ErrorKind::Other
+                };
+                match crate::sys::tun::state_dir_permission_hint(
+                    &options.state_dir,
+                    &std::io::Error::from(kind),
+                ) {
+                    Some(hint) => error.with_hint(hint),
+                    None => error,
+                }
+            })?
+    };
+    let options = &settings::with_saved(options, &saved);
 
     let status_publisher = match &options.status_configmap {
         Some(cm_name) => Some(K8sStatusPublisher::from_env(
