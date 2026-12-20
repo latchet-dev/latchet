@@ -1792,9 +1792,9 @@ pub unsafe extern "C" fn latchet_mint_join_token(
 /// `stream` is the handle `latchet_dial`, `latchet_dial_via` or
 /// `latchet_accept` returned next to the descriptor. Half-close the descriptor
 /// first (`shutdown(fd, SHUT_WR)`): that queues the end of the data, and this
-/// call waits for the peer's transport to confirm it received everything. A
-/// stream that already finished reports success. The handle stays valid after
-/// the descriptor is closed, until it is released.
+/// call waits for the peer's transport to confirm it received everything.
+/// A failed acknowledgement returns an error even after the stream ends.
+/// The handle stays valid after the descriptor is closed, until it is released.
 ///
 /// # Safety
 ///
