@@ -10,7 +10,7 @@ $errors = $null
 [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$null, [ref]$errors)
 if ($errors) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
 
-$text = Get-Content -LiteralPath $script -Raw
+$text = (Get-Content -LiteralPath $script -Raw).Replace("`r`n", "`n")
 $start = $text.IndexOf('# Whether the node serves the local proxy and runs TUN after this run')
 $end = $text.IndexOf('# Saves what -Tun, -Router and -LocalProxy turn on')
 if ($start -lt 0 -or $end -le $start) { throw 'get.ps1 no longer has the local proxy hint decision this test reads.' }
