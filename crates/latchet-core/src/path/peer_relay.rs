@@ -1890,6 +1890,8 @@ impl PeerRelayManager {
                 loss,
             )
         });
+        // Without a peer relay, the sender always takes verified direct UDP first.
+        let baseline = direct_cost.or(platform_cost);
         let cur_active = self.peers[pidx].active;
 
         if direct_newly_verified {
@@ -1945,7 +1947,7 @@ impl PeerRelayManager {
                 active.chained,
                 100.0 + pr_bias(active.chained),
             );
-            for (c_cost, c_loss) in [direct_cost, platform_cost].into_iter().flatten() {
+            if let Some((c_cost, c_loss)) = baseline {
                 if should_switch_path(active_cost, active_loss, c_cost, c_loss, hold_active, true) {
                     self.peers[pidx].active = None;
                     return;
@@ -1973,7 +1975,7 @@ impl PeerRelayManager {
         };
         let take_over = if !input.direct_ready && !input.platform_ready {
             true
-        } else if let Some((cur_cost, cur_loss)) = direct_cost.or(platform_cost) {
+        } else if let Some((cur_cost, cur_loss)) = baseline {
             should_switch_path(cur_cost, cur_loss, r_cost, r_loss, false, confirmed)
         } else {
             false
