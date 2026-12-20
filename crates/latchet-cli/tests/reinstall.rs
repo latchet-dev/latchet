@@ -456,6 +456,11 @@ async fn running_daemon_exits_cleanly_with_rejoined_message_when_replaced() {
         stdout.contains("\"event\":\"removed\"") && stdout.contains("\"reason\":\"replaced\""),
         "expected JSON removed/replaced event, got:\n{stdout}"
     );
+    assert!(stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|event| event["event"] == "removed"
+            && event["hint"].as_str().is_some_and(|hint| !hint.is_empty())));
     assert!(!state_dir.join("state.json").exists());
     assert!(!state_dir.join("node.key").exists());
 }
