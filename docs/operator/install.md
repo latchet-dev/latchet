@@ -264,6 +264,9 @@ services:
 
 ### TUN mode in Docker
 
+Image 0.2.0 lacks `iproute2` and checks the wrong state directory.
+[Build the TUN image](../reference/recipe-docker-compose.md#tun-mode-for-app-containers) first.
+
 TUN mode in Docker requires a Linux host with `/dev/net/tun`. The official image
 defaults to the non-root `latchet` user (uid 10001), where `--cap-add NET_ADMIN`
 does not grant effective capabilities. To run TUN mode with least privilege,
@@ -297,7 +300,7 @@ docker run -d --name latchet-tun --restart unless-stopped \
     -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
     -v latchet-tun-state:/var/lib/latchet-tun \
     -v /etc/hosts:/etc/hosts \
-    ghcr.io/latchet-dev/latchet:latest \
+    latchet-tun:local \
     up --tun
 # Add `-v /etc/resolv.conf:/etc/resolv.conf` and `--dns=resolv-conf` on hosts
 # with a plain /etc/resolv.conf (skip when /etc/resolv.conf is a symlink to
@@ -309,7 +312,7 @@ With Docker Compose:
 ~~~yaml
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:latest
+    image: latchet-tun:local
     network_mode: host
     user: "0"
     cap_drop: [ALL]
@@ -347,7 +350,7 @@ docker run -d --name latchet-tun --restart unless-stopped \
     -e LATCHET_JOIN \
     -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
     -v latchet-tun-state:/var/lib/latchet-tun \
-    ghcr.io/latchet-dev/latchet:latest \
+    latchet-tun:local \
     up --tun --dns=resolv-conf
 
 # Any app container sharing latchet-tun's network namespace reaches peers by name:
@@ -360,7 +363,7 @@ With Docker Compose:
 ~~~yaml
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:latest
+    image: latchet-tun:local
     user: "0"
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]

@@ -1,4 +1,4 @@
-<!-- source-sha256: be2bd14fb4da803b45eb03355f8e0d8e9505f56613974ab804f058f339bde2aa -->
+<!-- source-sha256: 14fa26893738d618b756d86a590453b4519a1b4ee590066154e0d65d5760adf1 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -183,6 +183,8 @@ services:
 
 ### 在 Docker 里开启 TUN 模式
 
+镜像 0.2.0 缺少 `iproute2`，健康检查也会读错目录。先[构建 TUN 镜像](../reference/recipe-docker-compose.md#tun-mode-for-app-containers)。
+
 Docker 里的 TUN 模式需要 Linux 宿主机提供 `/dev/net/tun`。官方镜像默认以非 root 用户 `latchet`（uid 10001）运行，此时单独加 `--cap-add NET_ADMIN` 不会拿到有效 capability。为了把权限收窄到最低，需要同时传 `--user 0 --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true` 并把状态目录设为 `LATCHET_STATE_DIR=/var/lib/latchet-tun`（镜像里该目录属主为 root，所以 uid 0 仅保留 `CAP_NET_ADMIN` 一项权限，不需要 `CAP_DAC_OVERRIDE` 或 `CAP_NET_RAW`）。不开 TUN 的默认用法（`compose-node.yml`、`compose-sidecar.yml`）仍保持非 root 和 `cap_drop: [ALL]` 不变。
 
 #### 宿主机全局访问私网（`network_mode: host`）
@@ -201,7 +203,7 @@ docker run -d --name latchet-tun --restart unless-stopped \
     -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
     -v latchet-tun-state:/var/lib/latchet-tun \
     -v /etc/hosts:/etc/hosts \
-    ghcr.io/latchet-dev/latchet:latest \
+    latchet-tun:local \
     up --tun
 # 宿主机 /etc/resolv.conf 为普通文件（非 systemd-resolved 符号链接）时，
 # 可额外加上 `-v /etc/resolv.conf:/etc/resolv.conf` 并把启动参数改为 `up --tun --dns=resolv-conf`。
@@ -212,7 +214,7 @@ Docker Compose 写法：
 ~~~yaml
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:latest
+    image: latchet-tun:local
     network_mode: host
     user: "0"
     cap_drop: [ALL]
@@ -247,7 +249,7 @@ docker run -d --name latchet-tun --restart unless-stopped \
     -e LATCHET_JOIN \
     -e LATCHET_STATE_DIR=/var/lib/latchet-tun \
     -v latchet-tun-state:/var/lib/latchet-tun \
-    ghcr.io/latchet-dev/latchet:latest \
+    latchet-tun:local \
     up --tun --dns=resolv-conf
 
 # 共用 latchet-tun 网络命名空间的容器可以直接用节点名访问私网服务：
@@ -260,7 +262,7 @@ Docker Compose 写法：
 ~~~yaml
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:latest
+    image: latchet-tun:local
     user: "0"
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
