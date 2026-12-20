@@ -55,10 +55,8 @@ pub fn render_node_conf(plan: &ServicePlan) -> String {
             for port in &plan.ports {
                 match port.proto {
                     Proto::Tcp => {
-                        let target = format!(
-                            "{}.{}.svc:{}",
-                            plan.name, plan.namespace, port.service_port
-                        );
+                        let target =
+                            format!("{}.{}.svc:{}", plan.name, plan.namespace, port.service_port);
                         if plan.proxy_protocol {
                             lines.push(format!(
                                 "expose {} --target {} --proxy-protocol",
