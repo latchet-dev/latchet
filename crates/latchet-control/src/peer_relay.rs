@@ -357,8 +357,33 @@ impl RelayIndex {
         changed || bridge_changed
     }
 
+    fn update_host_clients(
+        &mut self,
+        net: NetworkId,
+        host: NodeId,
+        runtime: &HashMap<NodeId, RuntimeNodeState>,
+        clients: &mut HashSet<NodeId>,
+    ) {
+        // While a network has no more hosts than a node takes, every new host
+        // belongs in every node's list. Past that, a new host is not pushed
+        // to nodes that already have enough candidates: their tickets stay
+        // valid and the periodic ticket refresh reranks them. Cascading each
+        // new host to its ring neighbours sent tens of pushes per path report
+        // while a large network converged.
+        if self.update_host(net, host, runtime) {
+            if self.hosts.contains(&position(net, host))
+                && self.hosts.len() <= MAX_PEER_RELAYS_PROACTIVE
+            {
+                clients.extend(runtime.keys().copied());
+            }
+            if let Some(users) = self.users.get(&host) {
+                clients.extend(users);
+            }
+        }
+    }
+
     /// Apply a new endpoint set or home relay for a node already in the index
-    /// and replan only that node and the nodes that use it as a relay.
+    /// and replan clients affected by the address or eligibility change.
     /// Returns `None` when the node is not in the index yet; the caller then
     /// rebuilds.
     pub fn refresh_endpoints(
@@ -373,9 +398,9 @@ impl RelayIndex {
         let stored = self.nodes.get_mut(&id)?;
         stored.endpoints = endpoints;
         stored.home_relay = home_relay;
-        self.update_host(net, id, runtime);
         let mut clients = self.users.get(&id).cloned().unwrap_or_default();
         clients.insert(id);
+        self.update_host_clients(net, id, runtime, &mut clients);
         Some(self.plan(net, clients, runtime, now))
     }
 
@@ -406,24 +431,9 @@ impl RelayIndex {
                 }
             }
         }
-        // While a network has no more hosts than a node takes, every new host
-        // belongs in every node's list. Past that, a new host is not pushed
-        // to nodes that already have enough candidates: their tickets stay
-        // valid and the periodic ticket refresh reranks them. Cascading each
-        // new host to its ring neighbours sent tens of pushes per path report
-        // while a large network converged.
         let mut clients = touched.clone();
         for host in touched {
-            if self.update_host(net, host, runtime) {
-                if self.hosts.contains(&position(net, host))
-                    && self.hosts.len() <= MAX_PEER_RELAYS_PROACTIVE
-                {
-                    clients.extend(runtime.keys().copied());
-                }
-                if let Some(users) = self.users.get(&host) {
-                    clients.extend(users);
-                }
-            }
+            self.update_host_clients(net, host, runtime, &mut clients);
         }
         self.plan(net, clients, runtime, now)
     }
@@ -730,6 +740,34 @@ mod tests {
             home_relay: Some(RelayId::parse("r1").unwrap()),
             visible_peers: visible,
         }
+    }
+
+    #[test]
+    fn first_relay_endpoint_reaches_existing_clients() {
+        let net = NetworkId::from_bytes([1; 16]);
+        let client = node(1, vec![], "198.51.100.1:4000", EndpointKind::Reflexive);
+        let mut host = node(2, vec![], "198.51.100.2:4000", EndpointKind::Reflexive);
+        let endpoints = std::mem::take(&mut host.endpoints);
+        let (a, r) = (client.id, host.id);
+        let runtime = HashMap::from([(a, false), (r, true)].map(|(id, offer_host)| {
+            (
+                id,
+                RuntimeNodeState {
+                    capable: true,
+                    offer_host,
+                    udp_relay_ok: true,
+                    ..Default::default()
+                },
+            )
+        }));
+        let now = Instant::now();
+        let mut index = RelayIndex::default();
+        let initial = index.rebuild(net, true, vec![client, host], &runtime, now);
+        assert!(initial[&a].candidates.is_empty());
+        let updates = index
+            .refresh_endpoints(net, r, endpoints, None, &runtime, now)
+            .unwrap();
+        assert_eq!(updates[&a].candidates[0].key, r);
     }
 
     #[test]
