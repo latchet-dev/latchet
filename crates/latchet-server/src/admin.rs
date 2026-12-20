@@ -2720,6 +2720,7 @@ mod tests {
             )
             .unwrap();
 
+        let before_issue = crate::state::unix_now();
         // Capable nodes advertise set_peer_relay; old_node never calls it.
         server
             .set_peer_relay(
@@ -2775,6 +2776,9 @@ mod tests {
         assert!(!alpha_ev.host_allowed);
         assert_eq!(alpha_ev.relays.len(), 1);
         assert_eq!(alpha_ev.relays[0].key, NodeId::from_bytes(host));
+        let ticket = &alpha_ev.relays[0].ticket;
+        let payload = ticket.decoded_peer_relay_payload().unwrap();
+        assert!((before_issue + 1800..=crate::state::unix_now() + 1800).contains(&payload.exp));
         // Mixed 0.2.x network: peers MUST be explicitly populated with capable peers only, omitting old_node.
         assert_eq!(alpha_ev.relays[0].peers, vec![NodeId::from_bytes(beta)]);
 
