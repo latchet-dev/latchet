@@ -1316,7 +1316,7 @@ impl WaitingStatus {
 
     fn stop(&self) -> Result<Value, ErrorObject> {
         let _ = self.shutdown.send(true);
-        value(json!({ "stopped": true }))
+        value(json!({ "stopped": true, "logged_out": false }))
     }
 }
 

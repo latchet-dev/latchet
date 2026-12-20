@@ -180,6 +180,29 @@ else
     fail_step "system.purge" "unexpected purge output or leftover files: $sys_purge"
 fi
 
+# Purge while the control plane is offline can stop the daemon but cannot log out.
+lab_exec_detached systemd sh -c 'export LATCHET_JOIN="$(cat /lab-secrets/uninstall-join.token)"; exec "$1" up --state-dir /var/lib/latchet --name purge-offline' sh "$LATCHET"
+for _ in {1..60}; do
+    if s "$LATCHET" --state-dir /var/lib/latchet --json status | grep -q '"registered"'; then break; fi
+    sleep 0.5
+done
+s "$LATCHET" --state-dir /var/lib/latchet down
+lab_compose_timeout 10 exec -T systemd sh -c 'while test -S /var/lib/latchet/daemon.sock; do sleep 0.1; done'
+lab_exec systemd iptables -I OUTPUT -p tcp --dport 7300 -j DROP
+lab_exec_detached systemd "$LATCHET" up --state-dir /var/lib/latchet
+for _ in {1..30}; do
+    connecting=$(s "$LATCHET" --state-dir /var/lib/latchet --json status)
+    if grep -q '"connecting"' <<<"$connecting"; then break; fi
+    sleep 0.5
+done
+offline=$(s "$LATCHET" uninstall --system --purge --yes --json)
+lab_exec systemd iptables -D OUTPUT -p tcp --dport 7300 -j DROP
+if grep -q '"connecting"' <<<"$connecting" && [ "$(json_field daemon_stopped <<<"$offline")" = true ] && [ "$(json_field logged_out <<<"$offline")" = false ]; then
+    pass_step "system.offline-purge"
+else
+    fail_step "system.offline-purge" "logged_out=$(json_field logged_out <<<"$offline")"
+fi
+
 # --- 2. Per-user install (--user) -> join -> proxy set -> uninstall -> purge -
 a sh -c '
 if [ -e /usr/bin/gsettings ] && ! grep -q uninstall-standin /usr/bin/gsettings 2>/dev/null; then
