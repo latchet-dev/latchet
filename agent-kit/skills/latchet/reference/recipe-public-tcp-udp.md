@@ -45,7 +45,8 @@ network and select **Access** → **Show the effective policy document**, or fet
 it with an API token. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -fsS -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -H @- \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/policy"
 ```
 

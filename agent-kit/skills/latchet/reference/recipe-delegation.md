@@ -30,7 +30,8 @@ to bound how long the key can admit a node, and pass `node_ttl_seconds` (60 to
 31536000) to bound how long the worker node itself stays alive after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
   -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}')
