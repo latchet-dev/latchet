@@ -130,11 +130,8 @@ public final class Node: @unchecked Sendable {
     }
 
     deinit {
-        let handle = self.handle
-        let already = lock.locked { closed }
-        if !already {
-            // Stopping waits for the peers; do it off the thread that dropped the node.
-            Thread.detachNewThread { Node.release(handle) }
+        if let work = takeEverything() {
+            Thread.detachNewThread { work() }
         }
     }
 
