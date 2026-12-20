@@ -9,6 +9,9 @@ Connect a Linux, macOS, or Windows machine to your network. For CI, containers
 and machines nobody sits at, use a
 [join key](operator/install.md#unattended-installs-with-a-join-key) instead of the browser.
 
+Joining does not open the machine to the network. Other nodes reach only the
+ports you publish, and only when a policy rule allows it.
+
 ## Linux and macOS
 
 **A fresh system install enables TUN and adds a virtual network
