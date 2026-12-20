@@ -278,8 +278,8 @@ pub enum Command {
     /// the browser, and joins the network you chose. When a system or per-user
     /// service is installed and `--state-dir` is omitted, saves the node
     /// identity in that service's state directory and starts the service when
-    /// permitted. Takes the same options as up. Use --join with up instead when
-    /// you have a join key.
+    /// permitted. The service keeps an explicit --relay setting across restarts.
+    /// Takes the same options as up. Use --join with up instead when you have a join key.
     Login {
         /// Sign-in site to use.
         #[arg(long, env = naming::LOGIN_SERVER_ENV, value_name = "URL", default_value = naming::login_base())]

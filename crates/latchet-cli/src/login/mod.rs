@@ -723,7 +723,8 @@ async fn register_for_installed_service(
         }
     })?;
     let location = StateLocation::directory(state_dir.clone());
-    if args.router || args.tun || args.gateway || args.local_proxy.is_some() {
+    if args.router || args.tun || args.gateway || args.local_proxy.is_some() || args.relay.is_some()
+    {
         let mut preferences = state::load_preferences(&location)?;
         if args.router {
             preferences.router = true;
@@ -736,6 +737,9 @@ async fn register_for_installed_service(
         }
         if let Some(addr) = args.local_proxy {
             preferences.local_proxy = Some(addr);
+        }
+        if let Some(relay) = args.relay {
+            preferences.relay = Some(matches!(relay, crate::cli::RelayMode::On));
         }
         state::save_preferences(&location, &preferences)?;
     }
