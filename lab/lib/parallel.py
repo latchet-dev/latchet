@@ -285,7 +285,9 @@ def main():
                 run(slot, "preflight", [])
         if output.exists():
             durations.update(estimates(output))
-        ordered = sorted(names, key=lambda n: (-durations.get(n, float("inf")), n))
+        # The host-network TUN reads the host routing table. Start it with
+        # the long measurements, before short scenarios churn veth pairs.
+        ordered = sorted(names, key=lambda n: (n != "docker-tun", -durations.get(n, float("inf")), n))
         started = time.monotonic()
         with ThreadPoolExecutor(5) as builds:
             if split_memory:
