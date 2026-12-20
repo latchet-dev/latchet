@@ -586,18 +586,12 @@ where
             "A local socket pair could not be created: {error}."
         )),
     })?;
-    let state = Arc::new(StreamState::new(ack));
     let handle = if wanted {
-        registry().insert(Entry::Stream(Arc::clone(&state)))
+        registry().insert(Entry::Stream(Arc::new(StreamState { ack })))
     } else {
         0
     };
-    runtime.spawn(async move {
-        bridge::run(stream, local).await;
-        // The copy is over: there is nothing left to acknowledge, so a wait
-        // that arrives from now on returns at once.
-        state.finish();
-    });
+    runtime.spawn(bridge::run(stream, local));
     Ok(Bridged { handle, descriptor })
 }
 
@@ -1818,9 +1812,7 @@ pub unsafe extern "C" fn latchet_stream_wait_closed(
                 "Use the handle latchet_dial or latchet_accept returned, and release it only once with latchet_stream_free.",
             )
         })?;
-        let Some(ack) = state.ack() else {
-            // The stream already finished; the peer was acknowledged or the
-            // connection is gone, and there is nothing left to wait for.
+        let Some(ack) = &state.ack else {
             return Ok(());
         };
         block_on(

@@ -499,6 +499,11 @@ func main() {
 	if err != nil { panic(err) }
 	time.Sleep(300 * time.Millisecond)
 	if err := ln.Close(); err != nil { panic(err) }
+	// The unaccepted peer dropped the stream without reading. Finish both
+	// directions of the local bridge before asking for the transport result.
+	if err := c.(*latchet.Conn).CloseWrite(); err != nil { panic(err) }
+	_, _ = io.Copy(io.Discard, c)
+	if err := c.(*latchet.Conn).WaitClosed(); err == nil { panic("dropped stream reported as acknowledged") }
 	_ = c.Close()
 
 	// 2. Node.Close with a queued connection on an open listener.
@@ -532,8 +537,8 @@ func main() {
 	c3, err := cli.Dial(ctx, "reg-go-srv", 8322)
 	if err != nil { panic(err) }
 	if _, err := c3.Write([]byte("GO-PING")); err != nil { panic(err) }
-	if err := c3.CloseWrite(); err != nil { panic(err) }
-	if err := c3.WaitClosed(); err != nil { panic(err) }
+	if err := c3.(*latchet.Conn).CloseWrite(); err != nil { panic(err) }
+	if err := c3.(*latchet.Conn).WaitClosed(); err != nil { panic(err) }
 	reply, err := io.ReadAll(c3)
 	if err != nil { panic(err) }
 	if string(reply) != "GO-PONG" { panic("bad reply: " + string(reply)) }

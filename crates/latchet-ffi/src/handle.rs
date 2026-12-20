@@ -45,33 +45,8 @@ impl std::fmt::Debug for ListenerState {
 /// The bytes travel over the descriptor the caller owns; the handle only
 /// remembers how to wait for the peer's acknowledgement.
 pub(crate) struct StreamState {
-    /// The acknowledgement of the stream's written data, until the copy ends.
-    ack: Mutex<Option<latchet::SendAck>>,
-}
-
-impl StreamState {
-    /// The state of a stream whose copy is about to start.
-    pub(crate) fn new(ack: Option<latchet::SendAck>) -> Self {
-        Self {
-            ack: Mutex::new(ack),
-        }
-    }
-
-    /// The acknowledgement to wait for, or `None` once the copy has ended.
-    pub(crate) fn ack(&self) -> Option<latchet::SendAck> {
-        self.ack
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    /// Records that the copy has ended, so a later wait returns at once.
-    pub(crate) fn finish(&self) {
-        *self
-            .ack
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    }
+    /// Synthetic streams in bridge tests have no transport acknowledgement.
+    pub(crate) ack: Option<latchet::SendAck>,
 }
 
 impl std::fmt::Debug for StreamState {
@@ -323,7 +298,7 @@ mod tests {
         let mut table = Registry::default();
         let mut ids = Vec::with_capacity(128);
         for _ in 0..128 {
-            ids.push(table.insert(Entry::Stream(Arc::new(StreamState::new(None)))));
+            ids.push(table.insert(Entry::Stream(Arc::new(StreamState { ack: None }))));
         }
         let peak_cap = table.entries.capacity();
         assert!(peak_cap >= 128);
