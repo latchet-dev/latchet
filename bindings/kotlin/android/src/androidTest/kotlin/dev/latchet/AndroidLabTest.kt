@@ -3,6 +3,9 @@ package dev.latchet
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
 import kotlin.time.Duration.Companion.minutes
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -28,6 +31,22 @@ class AndroidLabTest {
         val port = (args.getString("echoPort") ?: "9100").toInt()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val stateDir = File(context.filesDir, "latchet-test").apply { mkdirs() }
+
+        // Android can finish booting before the emulator routes traffic to
+        // the lab. Wait for that route before starting the single timed join.
+        args.getString("controlHost")?.let { host ->
+            val endpoint = InetSocketAddress(host, 7300)
+            val deadline = System.nanoTime() + 30_000_000_000L
+            while (true) {
+                try {
+                    Socket().use { it.connect(endpoint, 2000) }
+                    break
+                } catch (e: IOException) {
+                    if (System.nanoTime() >= deadline) throw e
+                    Thread.sleep(500)
+                }
+            }
+        }
 
         runBlocking {
             val node = Latchet.up(join, stateDir.path, name = "androidtest", timeout = 2.minutes)

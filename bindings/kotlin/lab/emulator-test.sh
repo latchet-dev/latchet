@@ -93,7 +93,11 @@ if [ "$MODE" = memory ]; then
     printf '%s' "$output" | grep -q '^OK (1 test)'
     exit
 fi
-output="$(adb_in shell am instrument -w -e class dev.latchet.AndroidLabTest -e joinKey "$token" -e echoTarget "$ECHO_TARGET" -e echoPort "$ECHO_PORT" \
+control=()
+if [ -n "${LATCHET_LAB_WAN_IP:-}" ]; then
+    control=(-e controlHost "$LATCHET_LAB_WAN_IP")
+fi
+output="$(adb_in shell am instrument -w -e class dev.latchet.AndroidLabTest "${control[@]}" -e joinKey "$token" -e echoTarget "$ECHO_TARGET" -e echoPort "$ECHO_PORT" \
     dev.latchet.test/androidx.test.runner.AndroidJUnitRunner 2>&1)"
 # The output must not carry the token, but be safe in the log.
 printf '%s\n' "${output//$token/<token>}"
