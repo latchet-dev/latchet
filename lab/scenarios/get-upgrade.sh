@@ -283,6 +283,17 @@ lab_compose exec -T -u installer "${user_env[@]}" systemd systemctl --user is-ac
 sysx test -x "$BIN"
 UNIT=$HOME_DIR/.config/systemd/user/latchet.service
 sysx test -f "$UNIT"
+step=user-to-system-failure
+sysx touch /etc/systemd/system/latchet.service.d
+if lab_compose exec -T -e SUDO_USER=installer -e "LATCHET_JOIN=$(sysx cat /var/tmp/upgrade.join | tr -d '\r')" systemd \
+    sh -c "$install_cmd" sh "$wan_base/real" --name upg-sys </dev/null; then
+    exit 1
+fi
+sysx rm /etc/systemd/system/latchet.service.d
+sysx test -x "$BIN"
+sysx test -f "$UNIT"
+lab_compose exec -T -u installer "${user_env[@]}" systemd systemctl --user is-active --quiet latchet.service
+step=user-to-system
 result=0
 output=$(lab_compose exec -T -e SUDO_USER=installer -e "LATCHET_JOIN=$(sysx cat /var/tmp/upgrade.join | tr -d '\r')" systemd \
     sh -c "$install_cmd" sh "$wan_base/real" --name upg-sys 2>&1 </dev/null) || result=$?
