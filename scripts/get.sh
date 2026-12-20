@@ -312,6 +312,7 @@ fi
 # was requested explicitly; a server defaults to basic access. Re-runs keep the
 # existing settings.
 if [ "$registered" = false ] && [ "$ephemeral" = false ] && [ "$user_mode" = false ] &&
+    ! state_run test -f "$state_dir/node-config.json" &&
     [ "$tun" = false ] && [ "$no_tun" = false ] && [ "$local_proxy" = false ] && [ "$effective_kind" = computer ]; then
     tun=true
     set_tun=true
