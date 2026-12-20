@@ -5711,13 +5711,20 @@ impl Server {
     }
 
     /// Cleans up closed peer-relay subscribers and resets runtime state when a node goes offline.
-    fn cleanup_peer_relay_connection(&self, key: [u8; 32]) {
+    fn cleanup_peer_relay_connection(
+        &self,
+        key: [u8; 32],
+        #[cfg(test)] before_cleanup: impl FnOnce(),
+    ) {
         let node_id = NodeId::from_bytes(key);
-        let still_online = self
+        #[cfg(test)]
+        before_cleanup();
+        // Registration must not publish a new offer between the count check and removal.
+        let live = self
             .live_connections
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(&node_id);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let still_online = live.contains_key(&node_id);
         {
             let mut hub = self
                 .peer_relay
@@ -5733,6 +5740,7 @@ impl Server {
                 hub.runtimes.remove(&node_id);
             }
         }
+        drop(live);
         if !still_online {
             self.reconcile_peer_relays(false);
         }
@@ -6090,7 +6098,12 @@ impl crate::control::Handler for Server {
                 .retain(|_, sender| sender.receiver_count() != 0);
         }
         Server::connection_closed(self, key, counted);
-        Server::cleanup_peer_relay_connection(self, key);
+        Server::cleanup_peer_relay_connection(
+            self,
+            key,
+            #[cfg(test)]
+            || {},
+        );
     }
 }
 
@@ -11521,6 +11534,54 @@ mod tests {
             encoded.get("ephemeral_owner").is_none(),
             "ephemeral_owner: None must be omitted on serialization"
         );
+    }
+
+    #[test]
+    fn reconnect_during_disconnect_keeps_new_relay_offer() {
+        let (directory, report) = initialized("relay-disconnect");
+        let server = Server::open(&directory).unwrap();
+        let key = key(77);
+        let addr = "198.51.100.10:40000".parse().unwrap();
+        let secret = secret_from_token(&report.token);
+        server
+            .register(
+                key,
+                registration(Some("host"), Some(secret.as_str()), "host"),
+                addr,
+            )
+            .unwrap();
+        server.connection_closed(key, true);
+        let id = NodeId::from_bytes(key);
+        server.cleanup_peer_relay_connection(key, || {
+            server
+                .register(key, registration(None, None, "host"), addr)
+                .unwrap();
+            server
+                .set_endpoints(
+                    key,
+                    &SetEndpointsParams {
+                        candidates: vec![Endpoint {
+                            kind: latchet_proto::netmap::EndpointKind::Host,
+                            addr: EndpointAddr::parse("198.51.100.10:50000").unwrap(),
+                        }],
+                        home_relay: None,
+                    },
+                )
+                .unwrap();
+            server
+                .set_peer_relay(
+                    key,
+                    SetPeerRelayParams {
+                        capable: true,
+                        offer_host: true,
+                    },
+                    addr,
+                )
+                .unwrap();
+            assert!(server.is_peer_relay_hosting(id));
+        });
+        assert!(server.is_peer_relay_hosting(id));
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
