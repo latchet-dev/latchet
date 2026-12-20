@@ -215,6 +215,9 @@ wait_registered node_a "$HOST_STATE"
 
 step=ephemeral
 start_node node_a st-eph "$EPH_STATE" /lab-secrets/st-eph.token --ephemeral
+cli node_a "$EPH_STATE" set relay off >/dev/null
+cli node_a "$EPH_STATE" set router on >/dev/null
+cli node_a "$EPH_STATE" status | field 'd["settings"]["router"] and not d["settings"]["relay"]' | grep -Fxq True
 result=0
 out=$(cli node_a "$EPH_STATE" set tun on) || result=$?
 [ "$result" -eq 1 ]
