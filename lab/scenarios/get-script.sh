@@ -557,7 +557,8 @@ python3 -c '
 import json, sys
 doc = json.loads(sys.argv[1])
 assert doc["code"] == "permission_denied", doc
-assert "owns that directory" in doc["hint"], doc
+assert "owner of the state directory" in doc["hint"], doc
+assert "service account" in doc["hint"], doc
 ' "$denied"
 
 step='debian-auto-discover-system-daemon'
