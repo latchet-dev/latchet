@@ -278,6 +278,14 @@ lab_exec() {
     lab_compose exec -T "$service" "$@"
 }
 
+# The down RPC replies before the daemon removes its routes. Wait for
+# the named device, since another TUN daemon may share the namespace.
+lab_wait_tun_down() {
+    lab_compose_timeout 20 exec -T "$1" sh -c '
+        while ip -o link show dev "$1" >/dev/null 2>&1; do sleep 0.1; done
+    ' sh "$2"
+}
+
 # Print one JSON result line.
 lab_result() {
     local scenario="$1" ok="$2" detail="$3"

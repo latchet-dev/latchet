@@ -85,7 +85,10 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 if [ "$body" = ttb ]; then pass_step "tcp-by-name"; else fail_step "tcp-by-name" "body=[$body]"; fi
-a "$LATCHET" down --state-dir "$STATE" >/dev/null 2>&1 || true
+if ! a "$LATCHET" down --state-dir "$STATE" >/dev/null 2>&1 || ! lab_wait_tun_down node_a latchet0; then
+    fail_step "tun-down" "the first daemon did not release its TUN device"
+    exit 1
+fi
 
 # Without TUN the node runs, and doctor says which block TUN mode would use.
 a sh -c "rm -rf $STATE"
