@@ -1591,7 +1591,13 @@ impl PeerRelayManager {
                 || eff_input.direct_rtt_ms.is_some_and(|r| r >= 150.0);
             if !eff_input.direct_ready || active_degraded {
                 for &r in eligible_relays {
-                    if self.relay(&r).is_some_and(RelayEntry::is_idle) {
+                    // A shared session can already be ready before this peer joins it.
+                    if self.relay(&r).is_some_and(RelayEntry::is_idle)
+                        || self
+                            .metric(r, peer)
+                            .and_then(|m| m.last_probe_sent)
+                            .is_none_or(|at| elapsed_ge(now, at, IDLE_SESSION_TIMEOUT))
+                    {
                         self.activate_relay_into(r, peer, true, now, &mut actions);
                     }
                 }
@@ -2611,6 +2617,16 @@ mod tests {
             .active_path_info(*nid(&node_b).as_bytes())
             .expect("peer relay must be selected over 120ms platform relay");
         assert_eq!(active.kind, PathKind::PeerRelay(peer_relay_id(nid(&relay))));
+
+        let second = nid(&kp(35));
+        mgr_a.known_peers.push(second);
+        sort_node_ids(&mut mgr_a.known_peers);
+        let actions = mgr_a.tick(
+            t0 + Duration::from_secs(3),
+            &[inputs[0], PeerEvalInput::new(second)],
+            &[],
+        );
+        assert!(actions.iter().any(|a| matches!(a, ClientAction::ControlWake { relay: r, peer, .. } if *r == nid(&relay) && *peer == second)));
 
         let peer = *nid(&node_b).as_bytes();
         let last_ack = t0 + Duration::from_millis(3100);
