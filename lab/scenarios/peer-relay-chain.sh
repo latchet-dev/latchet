@@ -35,6 +35,7 @@ PLATFORM_WAN="${WAN}.20"
 
 STATE_A="/tmp/prchain-a"
 STATE_B="/tmp/prchain-b"
+STATE_C="/tmp/prchain-c"
 STATE_R="/tmp/prchain-r"
 
 ok=true
@@ -131,6 +132,7 @@ r_node_id="$(cli node_standby "$STATE_R" status | python3 -c 'import json,sys; p
 r_pr_id="pr-${r_node_id:0:16}"
 
 start_daemon node_d app-b "$STATE_B" /lab-secrets/join.token || { lab_result "$SCENARIO" false "app-b did not start"; exit 1; }
+start_daemon node_d app-c "$STATE_C" /lab-secrets/join.token || { lab_result "$SCENARIO" false "app-c did not start"; exit 1; }
 start_daemon node_a app-a "$STATE_A" /lab-secrets/join.token || { lab_result "$SCENARIO" false "app-a did not start"; exit 1; }
 
 lab_exec_detached node_d python3 -c '
@@ -155,6 +157,7 @@ while True:
 '
 sleep 0.5
 cli node_d "$STATE_B" expose add 9001 --target 127.0.0.1:9001 >/dev/null
+cli node_d "$STATE_C" expose add 9001 --target 127.0.0.1:9001 >/dev/null || exit 1
 cli node_a "$STATE_A" forward add 19001 app-b:9001 >/dev/null
 
 # Cold dial from A -> B: A has NO platform relay path, so ONLY chained peer relay works!
@@ -265,10 +268,7 @@ else
 fi
 
 # C shares B's network restrictions and echo service, but has no session on R.
-STATE_C=/tmp/prchain-c
-if start_daemon node_d app-c "$STATE_C" /lab-secrets/join.token \
-    && cli node_d "$STATE_C" expose add 9001 --target 127.0.0.1:9001 >/dev/null \
-    && cli node_a "$STATE_A" forward add 19002 app-c:9001 >/dev/null \
+if cli node_a "$STATE_A" forward add 19002 app-c:9001 >/dev/null \
     && lab_exec node_a python3 -c '
 import socket
 with socket.create_connection(("127.0.0.1", 19002), timeout=10) as s:

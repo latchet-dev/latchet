@@ -1911,7 +1911,14 @@ impl PeerRelayManager {
             let loss = m.map(|m| m.loss_pct).unwrap_or(0.0);
             let effective_cost = match m.and_then(|m| m.srtt_ms) {
                 Some(s) => composite_cost_ms(s, loss, bias),
-                None if !input.direct_ready && !input.platform_ready => 50.0 + bias,
+                // A ready session to R says nothing about P's attachment. During
+                // wake-up, let a signed PONG confirm P before starting QUIC's stall clock.
+                None if !input.direct_ready
+                    && !input.platform_ready
+                    && !entry.in_wake_grace(peer, now) =>
+                {
+                    50.0 + bias
+                }
                 None => continue,
             };
             let replace = best_pr.is_none_or(|(_, _, cur_cost, cur_loss, _)| {
