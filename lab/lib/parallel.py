@@ -308,7 +308,10 @@ def main():
             durations.update(estimates(output))
         # The host-network TUN reads the host routing table. Start it with
         # the long measurements, before short scenarios churn veth pairs.
-        ordered = sorted(names, key=lambda n: (n != "docker-tun", -durations.get(n, float("inf")), n))
+        # Also exercise relay fallback before the host accumulates route
+        # queries. Its keepalive budget is part of the test.
+        priority = {"docker-tun": 0, "nat-asymmetric": 1}
+        ordered = sorted(names, key=lambda n: (priority.get(n, 2), -durations.get(n, float("inf")), n))
         started = time.monotonic()
         with ThreadPoolExecutor(5) as builds:
             if split_memory:

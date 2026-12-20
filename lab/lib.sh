@@ -288,8 +288,9 @@ lab_wait_tun_down() {
 
 # Print one JSON result line.
 lab_result() {
-    local scenario="$1" ok="$2" detail="$3"
-    printf '{"scenario":"%s","ok":%s,"detail":"%s"}\n' "$scenario" "$ok" "${detail//\"/\\\"}"
+    python3 -c 'import json, sys
+name, ok, detail = sys.argv[1:]
+print(json.dumps({"scenario": name, "ok": ok == "true", "detail": detail}, separators=(",", ":")))' "$1" "$2" "$3"
 }
 
 # Start a command detached inside a lab container.
