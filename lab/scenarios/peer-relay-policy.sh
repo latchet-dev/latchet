@@ -23,7 +23,8 @@ policy() {
     id=$(lab_control_policy_propose /tmp/scope.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
     lab_control_policy_apply "$id" "${lock_args[@]}" >/dev/null
 }
-caller() { lab_exec node_a "$LATCHET" --json --state-dir /tmp/caller "$@"; }
+state=/tmp/caller
+caller() { lab_exec node_a "$LATCHET" --json --state-dir "$state" "$@"; }
 wait_peers() {
     local deadline=$((SECONDS + 15))
     until caller peers | python3 -c '
@@ -55,21 +56,38 @@ lab_exec node_a sh -ec "
     iptables -A OUTPUT -p tcp --dport 7301 -j DROP
 "
 # A locked network's initial grant admitted the legacy node only.
-lab_control_key_create "${lock_args[@]}" --reusable --max-uses 3 |
+lab_control_key_create "${lock_args[@]}" --reusable --max-uses 4 |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["token"], end="")' |
     lab_exec node_wan sh -c 'cat >/lab-secrets/join.token'
 tl_up node_standby edge /tmp/edge
 tl_peer node_d target /tmp/target
 tl_up node_a caller /tmp/caller
 wait_peers legacy
+if [[ $LAB_LOCKED == 0 ]]; then
+    tl_up node_a tagged /tmp/tagged
+fi
 
 step=grant
-policy '{"rules":[{"src":["*"],"dst":["node:legacy"],"ports":["tcp:8000"]},{"src":["node:caller"],"dst":["node:target"],"ports":["tcp:8000"]}],"tests":[],"endpoints":[]}'
+policy '{"rules":[{"src":["*"],"dst":["node:legacy"],"ports":["tcp:8000"]},{"src":["node:caller","tag:web"],"dst":["node:target"],"ports":["tcp:8000"]}],"tests":[],"endpoints":[]}'
 wait_peers legacy target
 step=relay-after-grant
-caller forward add 18080 target:8000 >/dev/null
-[[ $(lab_exec node_a curl -fsS --max-time 15 http://127.0.0.1:18080/) == target ]]
-caller peers | python3 -c '
+check_relay() {
+    caller forward add "$1" target:8000 >/dev/null
+    [[ $(lab_exec node_a curl -fsS --max-time 15 "http://127.0.0.1:$1/") == target ]]
+    caller peers | python3 -c '
 import json,sys
 assert any(p["name"] == "target" and (p.get("path") or "").startswith("peer-relay:") for p in json.load(sys.stdin)["peers"])
 '
+}
+check_relay 18080
+
+# A signed declaration fixes the node's tags in a locked network.
+if [[ $LAB_LOCKED == 0 ]]; then
+    step=tag
+    state=/tmp/tagged
+    wait_peers legacy
+    tl_admin node tags tagged --add web >/dev/null
+    wait_peers legacy target
+    step=relay-after-tag
+    check_relay 18081
+fi
