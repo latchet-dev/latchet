@@ -796,10 +796,7 @@ async fn bare_up_and_login_refuse_when_another_standard_daemon_is_running_and_st
         }
     }
     let root = {
-        #[cfg(target_os = "macos")]
-        let base = std::path::PathBuf::from("/tmp");
-        #[cfg(not(target_os = "macos"))]
-        let base = std::env::temp_dir();
+        let base = support::sys::short_temp_root();
         let path = base.join(format!("lch-dd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("short temp root");
@@ -808,18 +805,7 @@ async fn bare_up_and_login_refuse_when_another_standard_daemon_is_running_and_st
 
     let fake_home = root.0.join("h");
     let xdg_state = root.0.join("x");
-    #[cfg(target_os = "macos")]
-    let (installer_dir, default_dir) = (
-        fake_home.join(".latchet"),
-        fake_home.join("Library/Application Support/latchet"),
-    );
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let (installer_dir, default_dir) = (fake_home.join(".latchet"), xdg_state.join("latchet"));
-    #[cfg(windows)]
-    let (installer_dir, default_dir) = (
-        xdg_state.join("Latchet").join("state"),
-        xdg_state.join("latchet"),
-    );
+    let (installer_dir, default_dir) = support::sys::state_dirs(&fake_home, &xdg_state);
     std::fs::create_dir_all(&installer_dir).expect("installer dir");
     std::fs::create_dir_all(&default_dir).expect("default dir");
 
