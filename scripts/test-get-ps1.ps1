@@ -450,6 +450,19 @@ Set-Content -LiteralPath (Join-Path $uState 'state.json') -Value '{}'
 $script:fakeProcesses = @([pscustomobject]@{ ProcessId = 77; CommandLine = ('latchet.exe --json up --state-dir "' + $uState + '"') })
 $script:stopped = @()
 $script:printed = $false
+$backup = Join-Path $uState 'system-proxy.json'
+Set-Content -LiteralPath $backup -Value '{}'
+& {
+    function Invoke-UserDown { $global:LASTEXITCODE = 1 }
+    Remove-LatchetUserInstall -LocalAppData $uApp -SystemExe Invoke-UserDown -SystemDir $sysDirTest
+}
+if (-not (Test-Path -LiteralPath $uExe) -or $script:stopped.Count -or -not (Test-Path -LiteralPath $backup)) {
+    Write-Output 'FAIL ps1 retire: failed proxy recovery must leave the user installation running'
+    $failures++
+}
+Remove-Item -LiteralPath $backup
+[IO.File]::WriteAllBytes($uExe, $fakePeBytes)
+$script:stopped = @()
 $out = (Remove-LatchetUserInstall -LocalAppData $uApp -SystemExe $sysExeTest -SystemDir $sysDirTest) -join ' '
 if (-not (Test-Path -LiteralPath $uExe) -and (Test-Path -LiteralPath (Join-Path $uState 'state.json')) -and (($script:stopped -join ',') -eq '77') -and $out -like '*Removed the earlier per-user install of Latchet*') {
     Write-Output 'PASS ps1 retire: per-user latchet.exe stopped and removed, state kept'
