@@ -149,7 +149,7 @@ function Invoke-LatchetElevated {
     # the loop guard in the command itself.
     $folder = Join-Path ([IO.Path]::GetTempPath()) ('latchet-' + [Guid]::NewGuid().ToString('N'))
     try {
-        $info = [IO.Directory]::CreateDirectory($folder)
+        [void][IO.Directory]::CreateDirectory($folder)
         $acl = New-Object Security.AccessControl.DirectorySecurity
         $acl.SetAccessRuleProtection($true, $false)
         $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
@@ -157,7 +157,7 @@ function Invoke-LatchetElevated {
         foreach ($sid in $sids) {
             $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inherit, 'None', 'Allow')))
         }
-        $info.SetAccessControl($acl)
+        Set-Acl -LiteralPath $folder -AclObject $acl
         $file = Join-Path $folder 'install.ps1'
         $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes($ScriptText)
         [IO.File]::WriteAllBytes($file, $bytes)
