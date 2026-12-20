@@ -336,7 +336,10 @@ pub enum Command {
     Routes,
     /// Change a setting of this node: router, tun, gateway, local-proxy or relay.
     ///
-    /// The setting is saved in the state directory and kept at the next start.
+    /// A persistent node keeps settings across restarts. On an ephemeral node,
+    /// only router and relay can change at runtime, until the node stops.
+    /// Pass --tun, --gateway or --local-proxy when starting it.
+    ///
     /// router and relay switch at once; the others start the node again inside the
     /// daemon, which takes a few seconds and keeps its identity. tun and
     /// gateway need the permission the installer grants with --tun and

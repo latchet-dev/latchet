@@ -1244,8 +1244,8 @@ latchet set gateway on
 latchet set local-proxy on                            # or off, or 127.0.0.1:<port>
 ```
 
-The five settings are `router`, `relay`, `tun`, `gateway` and `local-proxy`. Each one is
-saved in the state directory and kept at the next start. `router` and `relay` switch at once
+The five settings are `router`, `relay`, `tun`, `gateway` and `local-proxy`. A persistent node
+saves them in its state directory and keeps them across restarts. `router` and `relay` switch at once
 without restarting the daemon (`relay` defaults to `on` for eligible daemons; setting `relay off`
 tears down hosted peer-relay sessions immediately and cannot be overridden by an administrator).
 The other three make the daemon start the node again inside its own process, which
@@ -1256,9 +1256,11 @@ permission the installer grants with `--tun` and `--gateway`. A setting that the
 start command (`latchet up --tun`, `--gateway`, `--router`, `--relay`, `--local-proxy`,
 `LATCHET_ROUTER`, `LATCHET_RELAY`, `LATCHET_LOCAL_PROXY`) or the `--config` file declares wins at
 every start, and `latchet set` refuses to change it; change it where the node is
-started. A node started with `--ephemeral` saves no settings, so `latchet set`
-refuses there too. With no daemon running, `latchet set` saves the setting, and
-the node uses it when it starts.
+started. With no daemon running, `latchet set` saves the setting for the next start.
+
+On a node started with `--ephemeral`, `latchet set` can change `router` and
+`relay` until the node stops. Pass `--tun`, `--gateway` or `--local-proxy` at
+startup.
 
 `latchet status` prints one line with the current values, for example
 `settings router off, tun off, gateway off, local-proxy off, relay on`, plus a
