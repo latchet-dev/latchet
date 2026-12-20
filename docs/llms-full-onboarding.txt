@@ -497,7 +497,8 @@ Set `ORG` and `NETWORK` to the organization and network IDs. Use `jq` to
 wrap the draft in `document`:
 
 ```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/proposals" \
   -d "$(jq -n --slurpfile draft latchet-policy.json '{document: $draft[0]}')"

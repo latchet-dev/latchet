@@ -29,7 +29,8 @@ the key can be used, and set `node_ttl_seconds` to bound how long the worker
 node stays active after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
   -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"node_ttl_seconds":500,"max_uses":1,"ephemeral_only":true}')
@@ -54,7 +55,7 @@ scope on the administration machine (see
 [Operate a Latchet server](../operator/server.md)):
 
 ```sh
-latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
     --delegable-tags subagent --delegable-max-ttl 10m \
     --delegable-max-children 10 --yes-delegable
 ```
@@ -74,4 +75,4 @@ let worker_token = node.mint_join_token(&["subagent"], Duration::from_secs(500),
 Requests outside the scope are rejected with `delegation_tag_denied`,
 `delegation_ttl_denied` or `delegation_limit`. Removing the orchestrator stops
 it and removes all of its children. The administrator can inspect active workers on the server with
-`latchet-server admin node list`.
+`latchet-server --data /var/lib/latchet admin node list`.

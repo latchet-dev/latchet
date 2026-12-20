@@ -114,8 +114,6 @@ pub struct UpOptions {
     pub router: bool,
     /// Comma-separated IPv4 networks offered by a Connector.
     pub router_cidrs: Option<String>,
-    /// Explicitly allow or disallow peer-relay hosting at start (`--relay=on|off`).
-    pub relay: Option<bool>,
     /// Run the cross-organization mode with the objects in this directory.
     pub cross_org_dir: Option<PathBuf>,
     /// Firewall mark for every socket the daemon opens.
@@ -301,31 +299,7 @@ async fn run_session(
         None => (None, DeclarativeConfig::default()),
     };
     let initial_desired = DeclarativeConfig::merge(&options.static_config, &initial_file_cfg)?;
-    let declared = settings::declared(options, &initial_desired);
-    let saved = if options.ephemeral {
-        latchet_core::state::NodePreferences::default()
-    } else {
-        latchet_core::state::load_preferences(&StateLocation::directory(options.state_dir.clone()))
-            .map_err(|error| {
-                let kind = if error.code == ErrorCode::PermissionDenied
-                    || error.message.contains("Permission denied")
-                    || error.message.contains("Operation not permitted")
-                {
-                    std::io::ErrorKind::PermissionDenied
-                } else {
-                    std::io::ErrorKind::Other
-                };
-                match crate::sys::tun::state_dir_permission_hint(
-                    &options.state_dir,
-                    &std::io::Error::from(kind),
-                ) {
-                    Some(hint) => error.with_hint(hint),
-                    None => error,
-                }
-            })?
-    };
-    let options = &settings::with_saved(options, &saved);
-
+    let declared = settings::startup_declarations(options, &initial_desired);
     let state_dir = options.state_dir.clone();
     if protocol::Client::connect(&state_dir).await.is_ok() {
         return Err(ErrorObject::from_code(ErrorCode::AlreadyRunning));
@@ -369,6 +343,30 @@ async fn run_session(
         }
         None => None,
     };
+
+    let saved = if options.ephemeral {
+        latchet_core::state::NodePreferences::default()
+    } else {
+        latchet_core::state::load_preferences(&StateLocation::directory(options.state_dir.clone()))
+            .map_err(|error| {
+                let kind = if error.code == ErrorCode::PermissionDenied
+                    || error.message.contains("Permission denied")
+                    || error.message.contains("Operation not permitted")
+                {
+                    std::io::ErrorKind::PermissionDenied
+                } else {
+                    std::io::ErrorKind::Other
+                };
+                match crate::sys::tun::state_dir_permission_hint(
+                    &options.state_dir,
+                    &std::io::Error::from(kind),
+                ) {
+                    Some(hint) => error.with_hint(hint),
+                    None => error,
+                }
+            })?
+    };
+    let options = &settings::with_saved(options, &saved);
 
     let status_publisher = match &options.status_configmap {
         Some(cm_name) => Some(K8sStatusPublisher::from_env(
@@ -542,19 +540,23 @@ async fn run_session(
                 && matches!(error.code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
             {
                 if let Some(expected) = saved_node_id {
-                    let _ = latchet_core::state::clear_identity_if_matches(
+                    if latchet_core::state::clear_identity_if_matches(
                         &StateLocation::directory(state_dir.clone()),
                         expected,
-                    );
+                    )? {
+                        if let Some((store, digest)) = &secret_sync {
+                            let mut guard = digest.lock().await;
+                            store.push_if_changed(&state_dir, &mut guard).await?;
+                        }
+                    }
                 }
             }
             return Err(missing_key_hint(error, join_token.is_some()));
         }
     };
 
-    let want_relay = options
+    let want_relay = initial_desired
         .relay
-        .or(initial_desired.relay)
         .unwrap_or_else(|| saved.relay_enabled());
     let mut peer_relay_host_slot: Option<Arc<crate::peer_relay::DaemonPeerRelayHost>> = None;
     node.install_peer_relay_host_with(|local_id, seed| {
@@ -644,7 +646,7 @@ async fn run_session(
             access,
             persist: !options.ephemeral,
             forward_bind: options.forward_bind,
-            declared,
+            declared: Mutex::new(declared),
             restart: Mutex::new(None),
             setting_error: Mutex::new(failed_change),
         }),
@@ -1316,7 +1318,7 @@ impl WaitingStatus {
 
     fn stop(&self) -> Result<Value, ErrorObject> {
         let _ = self.shutdown.send(true);
-        value(json!({ "stopped": true }))
+        value(json!({ "stopped": true, "logged_out": false }))
     }
 }
 
@@ -1746,7 +1748,7 @@ struct StateInner {
     /// Bind address used by TCP and UDP forward listeners (defaults to 127.0.0.1).
     forward_bind: std::net::IpAddr,
     /// Settings the start command or the config file declares.
-    declared: Vec<String>,
+    declared: Mutex<Vec<String>>,
     /// Set when `latchet set` saved a change that needs a new start: the
     /// preferences from before it.
     restart: Mutex<Option<latchet_core::state::NodePreferences>>,
@@ -1797,15 +1799,29 @@ impl DaemonState {
             tokio::task::yield_now().await;
         }
 
-        if let Some(want_router) = desired.router {
-            if self.inner.node.is_router() != want_router {
-                self.inner.node.set_router(want_router)?;
+        {
+            let mut declared = self.inner.declared.lock().expect("declared settings");
+            let was_declared = declared.iter().any(|name| name == "relay");
+            declared.retain(|name| name != "router" && name != "relay");
+            if let Some(router) = desired.router {
+                declared.push("router".into());
+                if self.inner.node.is_router() != router {
+                    self.inner.node.set_router(router)?;
+                }
             }
-        }
-        if let Some(want_relay) = desired.relay {
-            if self.inner.node.peer_relay_offer_host() != want_relay {
-                self.inner.peer_relay_host.set_local_enabled(want_relay);
-                self.inner.node.set_peer_relay_offer_host(want_relay);
+            let relay = match desired.relay {
+                Some(on) => {
+                    declared.push("relay".into());
+                    Some(on)
+                }
+                None if was_declared => Some(self.saved_preferences()?.relay_enabled()),
+                None => None,
+            };
+            if let Some(on) = relay {
+                if self.inner.node.peer_relay_offer_host() != on {
+                    self.inner.peer_relay_host.set_local_enabled(on);
+                    self.inner.node.set_peer_relay_offer_host(on);
+                }
             }
         }
 
@@ -2854,13 +2870,14 @@ impl DaemonState {
     /// The saved settings, what declares them, and the last failed change.
     fn settings_view(&self) -> Result<settings::SettingsView, ErrorObject> {
         let saved = self.saved_preferences()?;
+        let declared = self.inner.declared.lock().expect("declared settings");
         Ok(settings::SettingsView {
             router: self.inner.node.is_router(),
             tun: self.inner.access.wants_tun(),
-            gateway: self.inner.declared.iter().any(|name| name == "gateway") || saved.gateway,
+            gateway: declared.iter().any(|name| name == "gateway") || saved.gateway,
             local_proxy: self.inner.access.local_proxy().address.clone(),
             relay: self.inner.node.peer_relay_offer_host(),
-            declared: self.inner.declared.clone(),
+            declared: declared.clone(),
             error: self
                 .inner
                 .setting_error
@@ -2883,7 +2900,8 @@ impl DaemonState {
     /// node again in this process, which `restart` tells the command line.
     fn set_setting(&self, params: settings::SetParams) -> Result<Value, ErrorObject> {
         let change = settings::Change::parse(&params)?;
-        if self.inner.declared.iter().any(|name| name == change.name()) {
+        let declared = self.inner.declared.lock().expect("declared settings");
+        if declared.iter().any(|name| name == change.name()) {
             return Err(settings::declared_error(change.name()));
         }
         if let settings::Change::Router(on) = change {

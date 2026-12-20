@@ -300,6 +300,7 @@ Layout 'account login, name taken, local proxy' @(
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
 $proxyHint = $false; $tunOn = $true; $networkName = ''; $nodeName = ''; $oldVersion = ''; $newVersion = '0.1.0'
+$status = [pscustomobject]@{ name = 'laptop'; access = @{ mode = 'tun' } }
 Layout 'TUN install' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
     'Reach other nodes by name, for example:', '',
@@ -312,6 +313,13 @@ Layout 'TUN install' @(
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+Layout 'TUN unavailable' @(
+    'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
+    'TUN is off. The device is unavailable.', '',
+    'Browsers on this machine can now open private DNS names through the local proxy.') {
+    Write-LatchetResult ([pscustomobject]@{ name = 'laptop'; access = @{ mode = 'local-proxy'; reason = 'The device is unavailable.' } })
+}
+$status = [pscustomobject]@{ name = 'laptop'; access = @{ mode = 'local-proxy' } }
 $tunOn = $false; $proxyHint = $true; $User = $true; $oldVersion = ''; $newVersion = '0.1.0'
 Layout 'user install, local proxy reports browser readiness' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
@@ -325,6 +333,7 @@ Layout 'local proxy fallback when note is unavailable' @(
     '    & "C:\Program Files\Latchet\latchet.exe" local-proxy --state-dir "C:\Program Files\Latchet\state"') {
     Write-LatchetResult $status
 }
+$status = [pscustomobject]@{ name = 'laptop'; access = @{ mode = 'none' } }
 $User = $false; $proxyHint = $false
 $tunOn = $false
 $oldVersion = '0.1.0'; $newVersion = '0.1.0'
@@ -408,6 +417,76 @@ if ($retireBlock -notmatch '&\s+\$prevExe' -and $retireBlock -notmatch 'Start-Pr
     Write-Output 'PASS ps1 retire: never executes user-writable latchet.exe'
 } else {
     Write-Output 'FAIL ps1 retire: still executes $prevExe'; $failures++
+}
+# Run the installer's task handoff with a user proxy holding the listening port.
+$saveStart = $text.IndexOf('function Set-LatchetSettings')
+$saveEnd = $text.IndexOf('# TUN mode on Windows', $saveStart)
+. ([scriptblock]::Create($text.Substring($saveStart, $saveEnd - $saveStart)))
+$taskStart = $text.LastIndexOf('    if ($tunOn) { Copy-Item')
+$taskEnd = $text.LastIndexOf("} finally {")
+$handoff = [scriptblock]::Create($text.Substring($taskStart, $taskEnd - $taskStart))
+foreach ($timeout in $false, $true) {
+    & {
+        $installDir = $launcherDir
+        $launcher = Join-Path $installDir 'task-test.ps1'
+        $joinFile = Join-Path $installDir 'join.env'
+        $Key = 'test'
+        $registered = $false
+        $previous = $null
+        $Ephemeral = $false
+        $LocalProxy = $true
+        $proxyHint = $true
+        $global:LatchetCallerLocalAppData = $root
+        $tunOn = $false
+        [void][IO.Directory]::CreateDirectory((Join-Path $root 'Latchet'))
+        Set-Content (Join-Path $root 'Latchet/latchet.exe') 'user'
+        $old = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+        $old.Start()
+        $new = [Net.Sockets.TcpListener]::new($old.LocalEndpoint)
+        $task = @{ running = $false; enabled = $false; proxy = $false }
+        $exe = 'Invoke-TestLatchet'
+        function Invoke-TestLatchet {
+            if ($args[0] -eq 'set' -and $args[1] -eq 'local-proxy') { $task.proxy = $true }
+            $global:LASTEXITCODE = 0
+        }
+        function New-ScheduledTaskAction {}
+        function New-ScheduledTaskSettingsSet {}
+        function New-ScheduledTaskTrigger {}
+        function Register-ScheduledTask { $task.enabled = $true }
+        function Start-ScheduledTask {
+            $task.running = $true
+            if ($task.proxy -and -not $timeout) { $new.Start() }
+        }
+        function Stop-ScheduledTask { $task.running = $false }
+        function Unregister-ScheduledTask { $task.enabled = $false }
+        function Invoke-LatchetTaskCommand {
+            param($Operation)
+            if ($Operation -eq 'Proxy') { $new.Start(); return @{ enabled = $true } }
+            return @{ connected = -not $timeout; configured = $true }
+        }
+        function Remove-LatchetUserInstall { $old.Stop() }
+        function Write-LatchetPathNote {}
+        function Write-LatchetOtherDaemonWarning {}
+        function Write-LatchetResult {}
+        function Get-LatchetDaemonError {}
+        try {
+            $failure = ''
+            try { & $handoff | Out-Null } catch { $failure = $_.Exception.Message }
+            if ($timeout) {
+                if ($failure -notlike '*Timed out*' -or $task.running -or $task.enabled -or -not $old.Server.IsBound) {
+                    Write-Output "FAIL timed out migration left the new task or lost the old proxy: $failure"
+                    $script:failures++
+                }
+            } elseif ($failure -or -not $new.Server.IsBound) {
+                Write-Output "FAIL user proxy handoff: $failure"
+                $script:failures++
+            }
+        } finally {
+            $new.Stop()
+            $old.Stop()
+            Remove-Variable LatchetCallerLocalAppData -Scope Global
+        }
+    }
 }
 # Minimal valid PE header (MZ + e_lfanew=64 + PE\0\0).
 $fakePeBytes = New-Object byte[] 68

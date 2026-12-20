@@ -11,7 +11,8 @@ Create an ephemeral-only join key in the panel (https://app.latchet.dev): open t
 You can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
   -d '{"name":"ci-tests","tags":["ci"],"ttl_seconds":3600,"max_uses":20,"ephemeral_only":true}')

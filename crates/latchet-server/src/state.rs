@@ -4348,6 +4348,7 @@ impl Server {
         audit.reserve_policy_entry()?;
         let mut candidate = guard.clone();
         let state = &mut candidate;
+        let compiled;
         let summary = {
             let index = state
                 .proposals
@@ -4459,7 +4460,7 @@ impl Server {
             // The node set may have grown since the proposal was created, so the
             // frame size limit is checked again for the document that is about to
             // become effective.
-            let compiled = policy::compile(&proposal.document, &nodes, now)
+            compiled = policy::compile(&proposal.document, &nodes, now)
                 .map_err(|error| error.to_error_object())?;
             check_map_sizes(
                 state,
@@ -4524,7 +4525,11 @@ impl Server {
             }
         };
         self.commit_candidate(&mut guard, candidate, true)?;
-        Self::reconcile_approval(&guard, &mut audit).map_err(|error| {
+        let approval = Self::reconcile_approval(&guard, &mut audit);
+        drop(audit);
+        // The policy is already active even if publishing its approval failed.
+        self.rebuild_peer_relays(guard, Arc::new(compiled), false);
+        approval.map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,
                 format!(
@@ -5757,8 +5762,16 @@ impl Server {
         let Ok(compile) = self.compiled() else {
             return;
         };
+        self.rebuild_peer_relays(self.lock(), compile.policy, force_ticket_refresh);
+    }
+
+    fn rebuild_peer_relays(
+        &self,
+        guard: MutexGuard<'_, ServerState>,
+        policy: Arc<CompiledPolicy>,
+        force_ticket_refresh: bool,
+    ) {
         let (network_id, network_enabled, nodes) = {
-            let guard = self.lock();
             let snapshots: Vec<NodeSnapshot> = guard
                 .nodes
                 .iter()
@@ -5774,6 +5787,7 @@ impl Server {
                 .collect();
             (guard.network.id, guard.config.peer_relay_enabled, snapshots)
         };
+        drop(guard);
 
         let now_inst = Instant::now();
         let mut hub = self
@@ -5783,7 +5797,7 @@ impl Server {
         let PeerRelayHub {
             index, runtimes, ..
         } = &mut *hub;
-        index.set_policy(compile.policy);
+        index.set_policy(policy);
         let assignments = index.rebuild(network_id, network_enabled, nodes, runtimes, now_inst);
         self.push_assignments(&mut hub, network_id, assignments, force_ticket_refresh);
     }

@@ -278,6 +278,14 @@ else
     fail_step "system-deleted.explicit-override" "flag=$(printf '%s' "$exp_flag_out" | tr '\n' ' ' | head -c 100) env=$(printf '%s' "$exp_env_out" | tr '\n' ' ' | head -c 100)"
 fi
 
+# An installed service cannot adopt a foreground exit route. Reject it before sign-in.
+unsupported=$(lab_compose exec -T systemd env -u LATCHET_JOIN /usr/local/bin/latchet login --tun --exit-node --json --no-browser --server http://127.0.0.1:7400)
+if [[ $? != 0 && $unsupported == *'"invalid_argument"'* ]]; then
+    pass_step "system-login.start-options"
+else
+    fail_step "system-login.start-options" "expected rejection before contacting the login server"
+fi
+
 # Run `latchet login` without --state-dir against the local mock sign-in server:
 # it must write identity to /var/lib/latchet (not /root/.local/state/latchet),
 # start latchet.service, exit cleanly, and `latchet status` must then succeed.

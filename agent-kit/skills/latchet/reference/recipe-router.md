@@ -177,8 +177,8 @@ On a self-hosted server, the administrator manages node tags and policy proposal
 administration machine (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 
 ```sh
-latchet-server admin node tags NAME --add TAG --remove TAG
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+latchet-server --data /var/lib/latchet admin node tags NAME --add TAG --remove TAG
+latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```

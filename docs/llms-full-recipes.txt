@@ -1081,7 +1081,8 @@ Create an ephemeral-only join key in the panel (https://app.latchet.dev): open t
 You can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
   -d '{"name":"ci-tests","tags":["ci"],"ttl_seconds":3600,"max_uses":20,"ephemeral_only":true}')
@@ -1349,10 +1350,10 @@ On a self-hosted server, manage node tags and policy proposals on the
 administration machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin node tags NAME --add TAG --remove TAG
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+latchet-server --data /var/lib/latchet admin node tags NAME --add TAG --remove TAG
+latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```
 
 
@@ -1378,7 +1379,8 @@ To do the same through the REST API, use an API token with the `names:write`
 scope. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/names" \
   -d '{"name":"api.example.com","nodes":["web1"]}'
@@ -1488,9 +1490,13 @@ instead (see [The proxy address](reference/cli.md#the-proxy-address)).
 
 ## Steps
 
-On a new machine, sign in with `sudo latchet login --tun --exit-node --name laptop`
-(or pass a join key from **Join keys** in `LATCHET_JOIN`). Once the machine has
-joined, start it with:
+For an installed service, add `--tun --exit-node` to its start command.
+Sign in with `sudo latchet login --name laptop` or restart the service if
+already signed in.
+
+Without a service, `sudo latchet login --tun --exit-node --name laptop`
+signs in and runs the node. On later starts, or with a join key in
+`LATCHET_JOIN`, run
 
 ```sh
 sudo latchet up --tun --exit-node --name laptop
@@ -1743,9 +1749,9 @@ authorizations in their approval logs (see
 [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin node list
-latchet-server admin cross-org record --file auth.final.coa --role customer
-latchet-server admin cross-org record --file auth.final.coa --role vendor
+latchet-server --data /var/lib/latchet admin node list
+latchet-server --data /var/lib/latchet admin cross-org record --file auth.final.coa --role customer
+latchet-server --data /var/lib/latchet admin cross-org record --file auth.final.coa --role vendor
 ```
 
 
@@ -1760,12 +1766,13 @@ the service turns it into request headers. This recipe uses HAProxy 3.0.
 
 ## Publish the service with the PROXY header
 
-Sign in with `latchet login`, or run the daemon with a join key from **Join keys**
-in the panel (https://app.latchet.dev) in `LATCHET_JOIN`. When `status --json`
-shows `"ready":true`, publish the proxy port with `--proxy-protocol` (TCP only):
+Sign in with `latchet --state-dir /tmp/latchet-service login --name service`.
+Alternatively, set `LATCHET_JOIN` to a join key from **Join keys** in the panel
+and run `latchet --state-dir /tmp/latchet-service up --name service`.
+
+In another terminal, check the status. Publish the TCP port once `ready` is true.
 
 ```sh
-latchet --state-dir /tmp/latchet-service up --name service &
 latchet --state-dir /tmp/latchet-service status --json
 latchet --state-dir /tmp/latchet-service expose add 18081 --target 127.0.0.1:18081 --proxy-protocol --json
 ```
@@ -1829,14 +1836,18 @@ docker run -d --name latchet-haproxy \
 
 ## Verify
 
-Approve a policy rule under **Access** in the panel that lets `client` reach
-`service` on `tcp:18081`. Start a second node with its own join key and wait
-until it is ready before starting the forward. Then send identity headers that
-the proxy must replace:
+Set `LATCHET_JOIN` to a separate join key for the client.
 
 ```sh
 latchet --state-dir /tmp/latchet-client up --name client &
 latchet --state-dir /tmp/latchet-client status --json
+```
+
+Once the client is ready, ask the administrator to allow `client` to reach
+`service` on `tcp:18081`. After approval, start the forward and send headers
+that the proxy must replace.
+
+```sh
 latchet --state-dir /tmp/latchet-client forward add 18443 service:18081
 curl -sS -H 'X-Latchet-Node: forged' -H 'X-Latchet-Tags: forged' http://127.0.0.1:18443/
 ```
@@ -1896,19 +1907,23 @@ latchet expose add 8080 --target 127.0.0.1:8080 --json
 ### 2. Allow `edge` to reach `app:8080` in policy
 
 A policy proposal replaces the whole policy document, so start from the current
-policy to keep existing rules, routes and `endpoints`. In the panel, open the
+policy. In the panel, open the
 network and select **Access** → **Show the effective policy document**, or fetch
 it with an API token. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -fsS -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -H @- \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/policy"
 ```
 
 The policy is the `document` field of the response.
 
-Add the allow rule and tests below into the policy document (preserving existing
-entries in `rules`, `tests`, `routes` and `endpoints`):
+The starter rule allows every port, including TCP 22. Ask the administrator
+to review existing traffic and replace that rule and its starter tests with
+explicit rules and tests for the access the network needs. Keep other rules,
+tests, routes and endpoints. Add the following entries if `edge` should have
+access to TCP 8080 but not TCP 22 on `app`.
 
 ```json
 // Add to "rules":
@@ -1990,9 +2005,11 @@ latchet expose add 27015 --target 127.0.0.1:27015 --udp --json
 
 ### 2. Allow `udp:27015` in policy
 
-Start from the current policy under **Access** in the panel (or `GET .../policy`)
-and add this rule and tests without removing existing `rules`, `routes` or
-`endpoints`:
+Start from the current policy under **Access** in the panel (or `GET .../policy`).
+If it still allows all traffic, ask the administrator to replace the starter
+rule and its tests with explicit rules and tests for required traffic.
+Keep other entries. Add these examples if `edge` should reach UDP 27015 but
+not TCP 22 on `app`.
 
 ```json
 // Add to "rules":
@@ -2135,11 +2152,12 @@ On a self-hosted server, export, check, propose and apply policy changes on the
 administration machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin policy show > latchet-policy.json
+latchet-server --data /var/lib/latchet --json admin policy show |
+  jq '.document' > latchet-policy.json
 # Edit latchet-policy.json to add the rule and tests, then:
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```
 
 
@@ -2301,9 +2319,9 @@ On a self-hosted server, check, propose and apply the policy draft on the
 administration machine (see [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin policy check latchet-policy.json
-latchet-server admin policy propose latchet-policy.json
-latchet-server admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
+latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+latchet-server --data /var/lib/latchet admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>
 ```
 
 
@@ -2342,7 +2360,8 @@ to bound how long the key can admit a node, and pass `node_ttl_seconds` (60 to
 31536000) to bound how long the worker node itself stays alive after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
   -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}')
@@ -2432,7 +2451,7 @@ sandbox-1 (tags: agent, ephemeral, cannot delegate)
 The administrator creates the delegable key on the administration machine:
 
 ```sh
-latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
     --delegable-tags agent --delegable-max-ttl 10m --delegable-max-children 2 \
     --yes-delegable
 ```
@@ -2477,7 +2496,7 @@ Python and Node.js, a `Duration` in Rust and Go) and maximum joins (default 1 in
 Python and Node.js). A minted child keeps its key in memory (ephemeral), cannot
 mint further tokens, never outlives the orchestrator and is removed with any
 unused tokens when the orchestrator is removed or expires. The administrator can inspect parent-child
-nodes on the server with `latchet-server admin node list`.
+nodes on the server with `latchet-server --data /var/lib/latchet admin node list`.
 
 
 <!-- source: https://docs.latchet.dev/reference/recipe-sub-agents.md -->
@@ -2513,7 +2532,8 @@ the key can be used, and set `node_ttl_seconds` to bound how long the worker
 node stays active after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
   -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"node_ttl_seconds":500,"max_uses":1,"ephemeral_only":true}')
@@ -2538,7 +2558,7 @@ scope on the administration machine (see
 [Operate a Latchet server](operator/server.md)):
 
 ```sh
-latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
     --delegable-tags subagent --delegable-max-ttl 10m \
     --delegable-max-children 10 --yes-delegable
 ```
@@ -2558,4 +2578,4 @@ let worker_token = node.mint_join_token(&["subagent"], Duration::from_secs(500),
 Requests outside the scope are rejected with `delegation_tag_denied`,
 `delegation_ttl_denied` or `delegation_limit`. Removing the orchestrator stops
 it and removes all of its children. The administrator can inspect active workers on the server with
-`latchet-server admin node list`.
+`latchet-server --data /var/lib/latchet admin node list`.

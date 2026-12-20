@@ -313,7 +313,17 @@ bootstrap_file=/etc/latchet/join.env
 if [ "$user_mode" = true ]; then bootstrap_file=$state_dir/join.env; fi
 new_binary=
 resume_user=
+new_autostart=false
 cleanup() {
+    if [ -n "$resume_user" ]; then
+        stop_service_for_login
+        if [ "$new_autostart" = true ]; then
+            case "$mode" in
+                systemd) as_root systemctl disable latchet.service ;;
+                launchd) as_root rm -f "$system_plist" ;;
+            esac
+        fi
+    fi
     case "$resume_user" in
         systemd) prev_systemctl start latchet.service ;;
         launchd) launchctl bootstrap "gui/$prev_uid" "$prev_service" ;;
@@ -1072,6 +1082,12 @@ esac
 }
 if [ "$configured" = true ] && [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then
     prepare_user_install
+    if [ -n "$resume_user" ]; then
+        case "$mode" in
+            systemd) as_root systemctl is-enabled --quiet latchet.service || new_autostart=true ;;
+            launchd) [ -f "$system_plist" ] || new_autostart=true ;;
+        esac
+    fi
 fi
 start_service
 
@@ -1298,6 +1314,12 @@ fi
 if [ "$ephemeral" = false ]; then
     check_command_path
     warn_other_running_daemon
+fi
+tun_reason=$(status_field reason)
+if [ "$tun" = true ] && [ -n "$tun_reason" ]; then
+    tun=false
+    para "TUN is off. $tun_reason"
+    if [ "$(status_field mode)" = local-proxy ]; then local_proxy=true; fi
 fi
 proxy_note=
 if [ "$local_proxy" = true ]; then

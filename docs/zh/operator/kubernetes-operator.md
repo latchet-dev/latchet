@@ -154,7 +154,7 @@ spec:
 ## 安全边界
 
 * **副本隔离**。每个副本独占代理 `Deployment`、内存 Ed25519 私钥（不落盘也不写进 `Secret`）、`ServiceAccount`，以及仅通过 `resourceNames` 限定到自身状态 `ConfigMap` 的 `Role`。
-* **最小权限 RBAC**：自建模式下 operator 不需要任何 `Secret` 读写权限，也不持有 `pods/exec`。
+* 自建模式下，Operator 管理 Service 和 Connector 时无需读写 Secret。开启 sidecar 注入后，Operator 需要读取应用命名空间里的 `latchet-sidecar-join`。Operator 没有 `pods/exec` 权限。
 * **发布代理默认拒绝入站**：expose 与 LoadBalancer 代理只主动向外建连，均附带全拒绝入站 `NetworkPolicy`。
 
 ## 用一个名称运行多个副本

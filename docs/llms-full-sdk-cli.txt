@@ -1144,11 +1144,13 @@ with TUN by default for a fresh, persistent login as root or Administrator
 unless you request a local proxy. When a system or per-user service is
 installed and `--state-dir` is omitted, it saves the node identity in that
 service's state directory and starts the service if permitted (otherwise
-printing the start command). For an installed service, `--relay off` or
-`--relay on` saves the relay setting across restarts. The join key is used
+printing the start command). Login passes the name and saves `--tun` (with
+automatic DNS), `--local-proxy`, `--router`, `--gateway` and `--relay` across
+service restarts. Put other startup options in the service command or use
+a separate `--state-dir` to run in the foreground. The join key is used
 once and is never printed.
 
-It takes the options of `latchet up`, plus:
+Foreground login takes the options of `latchet up`. Both modes accept
 
 * `--server <url>` (`LATCHET_LOGIN_SERVER`, default `https://app.latchet.dev`).
 * `--no-browser`: print the link and code instead of opening the browser.
@@ -1187,9 +1189,10 @@ latchet up --name api --state-dir /tmp/state-api
 the first registration: in an unlocked network, if another node already holds
 that name, the control plane assigns a numbered suffix (such as `api-2`) and
 logs a warning; in a locked network, a collision fails with `name_taken`. Once
-connected, it prints the network it joined; if no join key is present yet (such
-as while waiting on `--join-file`), it prints next steps (`latchet login` or
-`latchet up --join-file`).
+connected, it prints the network it joined. If the daemon is waiting for
+`--join-file`, write the join key to that file. To sign in with a browser,
+stop the daemon with `latchet down` first. Run `latchet login` in the same
+state directory.
 When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
 installation already exists on the machine, `latchet up` exits non-zero and
 points to that service instead of starting a second daemon; pass `--state-dir`
@@ -1225,7 +1228,8 @@ In containers and Kubernetes, declare these at startup:
   the arguments of `latchet expose add` and `latchet forward add`.
 * `LATCHET_ROUTER`: `on`/`off` (`true`/`false`, `1`/`0`).
 * `--relay <on|off>` (`LATCHET_RELAY`): enable or disable peer-relay hosting at
-  start (default `on` for daemons).
+  start (default `on` for daemons). This option overrides `relay` in the config
+  file, including after a reload.
 * `--join-file <file>` (`LATCHET_JOIN_FILE`): on the first start, wait for a
   mounted Secret file to become non-empty.
 * `--state-secret <secret>` (`LATCHET_STATE_SECRET`, optional

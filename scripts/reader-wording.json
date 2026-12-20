@@ -39,9 +39,6 @@
   "recipe-go.md": {
     "Ask the administrator to supply it through": "Create the key under **Join keys** in the panel (https://app.latchet.dev), and keep it in"
   },
-  "recipe-proxy-protocol.md": {
-    "Ask the administrator to let `client` reach\n`service` on `tcp:18081`. Once approved, start": "Approve a policy rule under **Access** in the panel that lets `client` reach\n`service` on `tcp:18081`. Start"
-  },
   "recipe-public-tcp-udp.md": {
     "\nThe network administrator reviews and applies each proposal. The operator\nconfigures nginx and the firewall. Agents can draft changes for review.\n": "",
     "<policy>}`). Ask the administrator to review the diff": "<policy>}`), review the diff,",

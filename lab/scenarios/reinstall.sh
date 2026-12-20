@@ -239,6 +239,27 @@ grep -Fq 'Connected to lab net as box-c.' <<<"$out"
 id_c1=$(node_id_of box-c)
 [ -n "$id_c1" ]
 
+step='migration-timeout'
+started=$SECONDS
+key --max-uses 1 > "$work/migration.key"
+lab_exec systemd iptables -I OUTPUT -p tcp --dport 7300 -j DROP
+# shellcheck disable=SC2016
+if out=$(lab_compose exec -T -e SUDO_USER=installer systemd sh -c '
+    export LATCHET_DOWNLOAD_BASE="$1" LATCHET_JOIN="$(cat "$2")"
+    curl -fsSL "$1/get.sh" | sh -s -- --name box-new
+' sh "$wan_base/real" "$fixture/migration.key" 2>&1); then exit 1; fi
+lab_exec systemd iptables -D OUTPUT -p tcp --dport 7300 -j DROP
+[ "$((SECONDS - started))" -ge 60 ]
+grep -Fq 'could not open a connection' <<<"$out"
+if lab_check systemd systemctl is-active --quiet latchet.service ||
+    lab_check systemd systemctl is-enabled --quiet latchet.service; then
+    echo 'The failed migration left the system service running or enabled.' >&2
+    exit 1
+fi
+lab_compose_timeout 30 exec -T -u installer systemd sh -c '
+    until "$1/.local/bin/latchet" --state-dir "$1/.latchet" status --ready; do sleep 0.5; done
+' sh "$installer_home"
+step='scenario-c-user-to-system'
 start_login_mock box-c
 out=$(install_system_login -e SUDO_USER=installer) || { printf '%s\n' "$out" >&2; exit 1; }
 grep -Fq 'Connected to lab net as box-c.' <<<"$out"

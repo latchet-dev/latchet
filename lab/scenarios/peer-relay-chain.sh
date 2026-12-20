@@ -81,14 +81,14 @@ start_daemon() {
 }
 
 flush_fw() {
-    for svc in node_a node_d; do
+    for svc in node_a node_d node_j; do
         lab_compose exec -T "$svc" sh -c 'iptables -F OUTPUT 2>/dev/null || true; iptables -F INPUT 2>/dev/null || true' >/dev/null 2>&1 || true
     done
 }
 
 cleanup() {
     flush_fw
-    for svc in node_a node_d node_standby node_wan; do
+    for svc in node_a node_d node_j node_standby node_wan; do
         lab_stop_helpers "$svc"
         lab_compose exec -T "$svc" sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1; pkill -9 -f '[p]rchain-echo' >/dev/null 2>&1; rm -rf /tmp/prchain-* ; true" >/dev/null 2>&1 || true
     done
@@ -283,6 +283,32 @@ else
     mark shared-relay false
 fi
 
+# D's control connection stays up while its data network is down. After the
+# first dial fails, only the route to the already shared R comes back.
+lab_exec node_j sh -ec "
+    iptables -A OUTPUT -p udp -j DROP
+    iptables -A OUTPUT -p tcp --dport 7301 -j DROP
+" || exit 1
+start_daemon node_j app-d /tmp/prchain-d /lab-secrets/join.token || exit 1
+lab_exec_detached node_j python3 /lab/identity_http.py app-d 8080
+cli node_j /tmp/prchain-d expose add 8000 --target 127.0.0.1:8080 >/dev/null || exit 1
+cli node_a "$STATE_A" forward add 19003 app-d:8000 >/dev/null || exit 1
+request_d() {
+    lab_exec node_a curl -fsS --max-time 15 http://127.0.0.1:19003/
+}
+if request_d 2>/dev/null; then
+    mark partition false "D answered during outage"
+    exit 1
+fi
+lab_exec node_j iptables -I OUTPUT -p udp -d "$EDGE_R_WAN" -j ACCEPT || exit 1
+sleep 35
+if [ "$(request_d)" = app-d ]; then
+    mark redial-after-cooldown true
+else
+    mark redial-after-cooldown false
+fi
+cli node_j /tmp/prchain-d down >/dev/null || exit 1
+
 # Unblock direct UDP between A and B -> must upgrade to `direct`.
 flush_fw
 direct_ok=false
@@ -311,6 +337,28 @@ if [ "$direct_ok" = true ]; then
     mark direct-recovery true "path=direct"
 else
     mark direct-recovery false "a_path=${a_now:-none}"
+fi
+
+# Keep a stream open on the recovered direct path. Once B and C have
+# switched, probes must no longer keep the unused relay busy.
+forwarded() {
+    cli node_standby "$STATE_R" status | python3 -c 'import json,sys; print(json.load(sys.stdin)["peer_relay"]["forwarded_bytes_out"])'
+}
+sleep 5
+before=$(forwarded) || exit 1
+lab_exec node_a python3 - <<'PY' || exit 1
+import socket, time
+with socket.create_connection(("127.0.0.1", 19001), timeout=5) as s:
+    for _ in range(4):
+        s.sendall(b"direct")
+        assert s.recv(6, socket.MSG_WAITALL) == b"direct"
+        time.sleep(2)
+PY
+after=$(forwarded) || exit 1
+if [ "$before" -eq "$after" ]; then
+    mark idle-after-direct true
+else
+    mark idle-after-direct false "forwarded=$((after - before))"
 fi
 
 lab_result "$SCENARIO" "$ok" "$detail"

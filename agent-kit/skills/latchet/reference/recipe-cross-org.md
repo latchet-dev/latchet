@@ -135,7 +135,7 @@ authorizations in their approval logs (see
 [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 
 ```sh
-latchet-server admin node list
-latchet-server admin cross-org record --file auth.final.coa --role customer
-latchet-server admin cross-org record --file auth.final.coa --role vendor
+latchet-server --data /var/lib/latchet admin node list
+latchet-server --data /var/lib/latchet admin cross-org record --file auth.final.coa --role customer
+latchet-server --data /var/lib/latchet admin cross-org record --file auth.final.coa --role vendor
 ```

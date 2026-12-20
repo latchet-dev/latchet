@@ -1275,6 +1275,9 @@ impl PeerRelayManager {
                         let ps = self.peer_state_mut(gone.dst);
                         ps.active = None;
                         ps.failover_dual_until = Some(now + FAILOVER_DUAL_SEND);
+                        // A probe sent before PEER_GONE cannot establish that the
+                        // destination is still attached when cooldown ends.
+                        swap_retain!(&mut self.metrics, |(key, _)| *key != (relay_key, gone.dst));
                         self.penalize_relay(relay_key, now);
                     }
                 }
@@ -1593,6 +1596,10 @@ impl PeerRelayManager {
                 .direct_loss_pct
                 .is_some_and(|l| l >= DEGRADED_LOSS_PCT)
                 || eff_input.direct_rtt_ms.is_some_and(|r| r >= 150.0);
+            // Probing an unused relay keeps its session alive after direct recovery.
+            if eff_input.direct_ready && !active_degraded && ps.active.is_none() {
+                continue;
+            }
             if !eff_input.direct_ready || active_degraded {
                 for &r in eligible_relays {
                     // A shared session can already be ready before this peer joins it.
@@ -1883,6 +1890,8 @@ impl PeerRelayManager {
                 loss,
             )
         });
+        // Without a peer relay, the sender always takes verified direct UDP first.
+        let baseline = direct_cost.or(platform_cost);
         let cur_active = self.peers[pidx].active;
 
         if direct_newly_verified {
@@ -1938,7 +1947,7 @@ impl PeerRelayManager {
                 active.chained,
                 100.0 + pr_bias(active.chained),
             );
-            for (c_cost, c_loss) in [direct_cost, platform_cost].into_iter().flatten() {
+            if let Some((c_cost, c_loss)) = baseline {
                 if should_switch_path(active_cost, active_loss, c_cost, c_loss, hold_active, true) {
                     self.peers[pidx].active = None;
                     return;
@@ -1966,7 +1975,7 @@ impl PeerRelayManager {
         };
         let take_over = if !input.direct_ready && !input.platform_ready {
             true
-        } else if let Some((cur_cost, cur_loss)) = direct_cost.or(platform_cost) {
+        } else if let Some((cur_cost, cur_loss)) = baseline {
             should_switch_path(cur_cost, cur_loss, r_cost, r_loss, false, confirmed)
         } else {
             false

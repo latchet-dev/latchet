@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{
     K8sService, OperatorConfig, ProxyMode, ServiceDisposition, ServicePlan, FINALIZER,
-    LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE,
+    LABEL_MANAGED_BY, LABEL_ROLE, LABEL_SVC_NAMESPACE, MANAGED_BY_VALUE,
 };
 
 const ANN_SPEC_HASH: &str = "latchet.dev/spec-hash";
@@ -920,7 +920,11 @@ impl<A: K8sApi> Reconciler<A> {
     }
 
     async fn list_managed_proxy_names(&self) -> Result<BTreeSet<String>, String> {
-        let selector = encode_query_value(&format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}"));
+        let mut labels = format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}");
+        if let Some(ns) = &self.cfg.watch_namespace {
+            labels.push_str(&format!(",{LABEL_SVC_NAMESPACE}={ns}"));
+        }
+        let selector = encode_query_value(&labels);
         let ns = &self.cfg.proxy_namespace;
         let mut names = BTreeSet::new();
         let mut paths = vec![

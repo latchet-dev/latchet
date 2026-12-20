@@ -17,7 +17,8 @@ To do the same through the REST API, use an API token with the `names:write`
 scope. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/names" \
   -d '{"name":"api.example.com","nodes":["web1"]}'

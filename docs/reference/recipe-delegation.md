@@ -31,7 +31,8 @@ to bound how long the key can admit a node, and pass `node_ttl_seconds` (60 to
 31536000) to bound how long the worker node itself stays alive after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
+  curl -fsS -X POST -H @- \
   -H 'content-type: application/json' \
   "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
   -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}')
@@ -121,7 +122,7 @@ sandbox-1 (tags: agent, ephemeral, cannot delegate)
 The administrator creates the delegable key on the administration machine:
 
 ```sh
-latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
     --delegable-tags agent --delegable-max-ttl 10m --delegable-max-children 2 \
     --yes-delegable
 ```
@@ -166,4 +167,4 @@ Python and Node.js, a `Duration` in Rust and Go) and maximum joins (default 1 in
 Python and Node.js). A minted child keeps its key in memory (ephemeral), cannot
 mint further tokens, never outlives the orchestrator and is removed with any
 unused tokens when the orchestrator is removed or expires. The administrator can inspect parent-child
-nodes on the server with `latchet-server admin node list`.
+nodes on the server with `latchet-server --data /var/lib/latchet admin node list`.

@@ -279,7 +279,8 @@ pub enum Command {
     /// service is installed and `--state-dir` is omitted, saves the node
     /// identity in that service's state directory and starts the service when
     /// permitted. The service keeps an explicit --relay setting across restarts.
-    /// Takes the same options as up. Use --join with up instead when you have a join key.
+    /// The service accepts --name, --tun, --dns=auto, --local-proxy, --router,
+    /// --gateway and --relay. Use a separate --state-dir for other up options.
     Login {
         /// Sign-in site to use.
         #[arg(long, env = naming::LOGIN_SERVER_ENV, value_name = "URL", default_value = naming::login_base())]
@@ -1157,8 +1158,9 @@ pub(crate) async fn start_up(
         status_configmap_namespace,
     } = args;
     let router_env = std::env::var("LATCHET_ROUTER").ok();
-    let static_config =
+    let mut static_config =
         crate::config::parse_static_config(&expose, &forward, router, router_env.as_deref())?;
+    static_config.relay = relay.map(|mode| matches!(mode, RelayMode::On));
     daemon::up(&daemon::UpOptions {
         join,
         join_file,
@@ -1176,7 +1178,6 @@ pub(crate) async fn start_up(
         gateway,
         router,
         router_cidrs,
-        relay: relay.map(|mode| matches!(mode, RelayMode::On)),
         cross_org_dir,
         bypass_mark,
         exit_node,
@@ -1749,6 +1750,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 json!({})
             };
             let result = protocol::call_once(&state_dir, Method::Down, params).await;
+            let result = match result {
+                Ok(reply) if logout && reply["logged_out"] == false => {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                }
+                other => other,
+            };
             let (removed, was_running) = match result {
                 Ok(_) => (false, true),
                 Err(error) if logout && error.code == ErrorCode::NotFound => (true, true),
@@ -3557,7 +3564,7 @@ fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView, declared: boo
         "disabled_local" => {
             String::from("Peer relay: off (disabled locally; run latchet set relay on to enable)")
         }
-        "excluded_admin" => String::from("Peer relay: off (excluded by administrator)"),
+        // The server combines administrator policy and network eligibility in one flag.
         _ => String::from("Peer relay: ineligible"),
     }
 }

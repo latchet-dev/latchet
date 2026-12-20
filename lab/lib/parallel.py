@@ -96,6 +96,7 @@ TOPOLOGIES = [
     ("ad", "node_a2", "relay-dnat"),
     ("ad", "node_ds router_ds", "nat-asymmetric"),
     ("ade", "", "pmtu-df policed-upload"),
+    ("ad", "node_standby", "peer-relay-policy peer-relay-selection"),
     ("adj", "node_standby", "peer-relay-chain"),
     ("ae", "proxy", "proxy-protocol"),
     ("aef", "", "cross-org"),

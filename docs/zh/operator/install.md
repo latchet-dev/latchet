@@ -1,4 +1,4 @@
-<!-- source-sha256: d2de4ec1c5382fb5373401e6c8ff7d6655c83fec717f21945196e1146c18ef24 -->
+<!-- source-sha256: b531d50e58ef732c27ef67d3a0a17f79f5963df8c722c04c3c4bf7f3b5ec7dfa -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -67,6 +67,7 @@ read -rs LATCHET_JOIN && export LATCHET_JOIN
 
 ```sh
 curl -fsSL https://get.latchet.dev | sh
+unset LATCHET_JOIN
 ```
 
 安装临时节点时，用临时加入密钥设置 `LATCHET_JOIN`。
@@ -77,7 +78,7 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 
 ## 再运行一次安装命令
 
-再运行一次同样的命令就是升级，节点的身份和设置都保持原样。
+升级时，去掉 `LATCHET_JOIN`，再运行安装命令。节点会保留原来的身份和设置。
 
 `--tun`、`--local-proxy`、`--gateway`、`--router` 会打开节点的一项设置，和 `latchet set tun on` 等命令效果一样。重跑时带上其中某一个，只会打开这一项，其他的不受影响。要关掉就用 `latchet set`，例如 `latchet set local-proxy off`；见[设置](../reference/cli.md#settings)。
 
@@ -115,7 +116,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key' -AsSecureString)).Password
 ```
 
-常驻服务器用上面的安装命令。
+常驻服务器用上面的安装命令。装好后运行 `Remove-Item Env:LATCHET_JOIN`。升级时不用再传加入密钥。
 
 安装临时节点时，用临时加入密钥设置 `LATCHET_JOIN`。
 
@@ -157,7 +158,7 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 - **用 Docker 让整台宿主机访问私网**：给 Latchet 容器配 `network_mode: host` 并开启 `--tun`（加 `--user 0`、`/dev/net/tun`、`NET_ADMIN`、`LATCHET_STATE_DIR=/var/lib/latchet-tun`，并挂载 `/etc/hosts` 或配合 `/etc/resolv.conf` 与 `--dns=resolv-conf`，见[宿主机全局访问私网](#宿主机全局访问私网network_mode-host)）。
 - **两者都要**：在同一个 Latchet 容器里同时配置 `LATCHET_EXPOSE` 和 `LATCHET_FORWARD`（或 `--tun`）。
 
-用官方镜像 `ghcr.io/latchet-dev/latchet:latest`（或固定到某个发布标签，比如 `0.2.0`），首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构，默认以非 root 用户 `latchet`（uid `10001`）运行，环境变量 `LATCHET_STATE_DIR` 默认指向 `/var/lib/latchet`（属主 `10001:10001`）。把命名卷挂到 `/var/lib/latchet` 就能在重建容器时保留节点身份；如果改用宿主机目录挂载或自定义 `--state-dir`，请先对该目录执行 `chown 10001:10001`。
+用官方镜像 `ghcr.io/latchet-dev/latchet:latest`，首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构，默认以非 root 用户 `latchet`（uid `10001`）运行，环境变量 `LATCHET_STATE_DIR` 默认指向 `/var/lib/latchet`（属主 `10001:10001`）。把命名卷挂到 `/var/lib/latchet` 就能在重建容器时保留节点身份；如果改用宿主机目录挂载或自定义 `--state-dir`，请先对该目录执行 `chown 10001:10001`。
 
 发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明：
 
