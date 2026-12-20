@@ -1477,6 +1477,10 @@ impl PeerRelayManager {
             }
         }
         for ps in &mut self.peers {
+            // Visibility in the map outlives the last QUIC connection.
+            if ps.active.is_some() && !active_peers.iter().any(|input| input.peer == ps.peer) {
+                ps.active = None;
+            }
             if ps.failover_dual_until.is_some_and(|until| now >= until) {
                 ps.failover_dual_until = None;
             }
@@ -2836,6 +2840,11 @@ mod tests {
             mgr.active_path_info(*nid(&peer_b).as_bytes()).is_some(),
             "clean peer relay must take over from >=20% loss direct path"
         );
+
+        // The peer is still visible, but the last QUIC connection has closed.
+        let idle = t0 + Duration::from_secs(62);
+        assert!(mgr.tick(idle, &[], &[]).is_empty());
+        assert!(!mgr.has_live_work());
     }
 
     #[test]
