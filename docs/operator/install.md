@@ -6,6 +6,19 @@ and machines nobody sits at, use a
 
 ## Linux and macOS
 
+**A fresh install on a computer enables TUN and adds a virtual network
+adapter.** To skip the adapter, choose one of these commands.
+
+```sh
+# Use port forwarding
+curl -fsSL https://get.latchet.dev | sh -s -- --no-tun
+
+# Install for your user only and enable the HTTP proxy
+curl -fsSL https://get.latchet.dev | sh -s -- --user --local-proxy
+```
+
+For the default settings, run this command.
+
 ```sh
 curl -fsSL https://get.latchet.dev | sh
 ```
@@ -14,13 +27,10 @@ The installer prints a link and a code, and opens the link if there is a
 browser. Confirm in the browser that this machine may join. The installer then
 finishes by itself. A self-hosted server has no sign-in page; use a join key.
 
-The same command works for both computers and servers. Without `--kind`, the
-installer detects the machine automatically: a Linux desktop session
-(`DISPLAY`, `WAYLAND_DISPLAY`, or a `loginctl` `x11`/`wayland` session) that is
-not over SSH, a local macOS terminal, or desktop Windows is treated as a
-computer and defaults to TUN; headless or SSH Linux, macOS over SSH, and
-Windows Server are treated as a server and default to basic access. Pass
-`--kind computer` or `--kind server` (or `-Kind` on Windows) to override.
+The installer treats a Linux desktop or a local Mac terminal as a computer.
+It treats an SSH session or Linux without a desktop as a server.
+Servers default to port forwarding. To choose explicitly, pass
+`--kind computer` or `--kind server`.
 
 The installer puts `latchet` in `/usr/local/bin`, keeps state in
 `/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
@@ -47,14 +57,14 @@ daemon runs in the background.
 | Option | What it does |
 | --- | --- |
 | `--user` | Install without root, in `~/.local/bin`, with state in `~/.latchet`. |
-| `--tun` | Turn on TUN (see [Userspace or TUN](#userspace-or-tun)). Needs root, so it cannot be combined with `--user`. |
-| `--no-tun` | Skip the automatic TUN default on computers and use standard access instead. |
-| `--local-proxy` | Turn on the local HTTP proxy (see [Userspace or TUN](#userspace-or-tun)). Works with every other option. |
+| `--tun` | Turn on TUN (see [Three ways to connect](#three-ways-to-connect)). Needs root, so it cannot be combined with `--user`. |
+| `--no-tun` | Use port forwarding without a virtual adapter. |
+| `--local-proxy` | Turn on the local HTTP proxy (see [Three ways to connect](#three-ways-to-connect)). Works with every other option. |
 | `--name <node-name>` | Set the node name. |
 | `--router` | Let this node forward traffic for the routes your policy allows. |
 | `--gateway` | Let this node serve public ingress on ports below 1024. |
 | `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
-| `--kind <computer|server>` | Override automatic computer/server detection (`computer` defaults to TUN; `server` defaults to basic access). |
+| `--kind computer` or `--kind server` | Computers default to TUN. Servers default to port forwarding. |
 | `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
 
 With `--user`, the node starts when you log in: a systemd user service on
@@ -122,7 +132,7 @@ declared with `LATCHET_EXPOSE`, `LATCHET_FORWARD` or a config file are applied
 from the declaration at every start instead; see
 [Saved ports and forwards](../reference/cli.md#saved-ports-and-forwards).
 
-## Userspace or TUN
+## Three ways to connect
 
 A node gives the programs on its machine access to the network in one of three ways:
 
@@ -170,11 +180,11 @@ PowerShell.
 | `-Ephemeral` | Run a temporary node that lives in memory only. |
 | `-Name <node-name>` | Set the node name. |
 | `-Router` | Let this node forward traffic for the routes your policy allows. |
-| `-Kind <computer|server>` | Override automatic computer/server detection (desktop Windows defaults to `computer` with TUN; Windows Server defaults to `server` with basic access). |
+| `-Kind computer` or `-Kind server` | Desktop Windows defaults to TUN. Windows Server defaults to port forwarding. |
 | `-Network <network>` | Preselect the network on the confirmation page. |
 | `-LocalProxy` | Turn on the local HTTP proxy. |
 | `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
-| `-NoTun` | Skip the automatic TUN default on desktop Windows and use standard access instead. |
+| `-NoTun` | Use port forwarding without a virtual adapter. |
 
 With `-LocalProxy` and `-User` (without `-Ephemeral`), Latchet sets the current
 user's automatic proxy URL (PAC) when no other system proxy is active. Browsers

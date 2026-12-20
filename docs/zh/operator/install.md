@@ -1,9 +1,21 @@
-<!-- source-sha256: 5cdeae29e5302c038004b7ccb96734e62a2c0f3d1ab687a7b61bff39a007e3a8 -->
+<!-- source-sha256: be2bd14fb4da803b45eb03355f8e0d8e9505f56613974ab804f058f339bde2aa -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
 
 ## Linux 和 macOS
+
+**电脑首次安装时默认开启 TUN，会添加一张虚拟网卡。** 不想装网卡，可以选下面一条命令。
+
+```sh
+# 用端口转发
+curl -fsSL https://get.latchet.dev | sh -s -- --no-tun
+
+# 只给当前用户安装，开启 HTTP 代理
+curl -fsSL https://get.latchet.dev | sh -s -- --user --local-proxy
+```
+
+要用默认设置，运行下面的命令。
 
 ```sh
 curl -fsSL https://get.latchet.dev | sh
@@ -11,7 +23,7 @@ curl -fsSL https://get.latchet.dev | sh
 
 安装脚本会打印一个链接和一个验证码；有浏览器的话会直接帮你打开链接。在浏览器里确认这台机器可以加入，脚本就会自己装完。自己部署的服务器没有登录页面，请用加入密钥。
 
-电脑和服务器都用同一条命令。不传 `--kind` 时，安装脚本会自动判断当前机器：Linux 上有图形会话（`DISPLAY`、`WAYLAND_DISPLAY` 或 `loginctl` 会话类型为 `x11`/`wayland`）且不是经 SSH 连接、macOS 本机终端、桌面版 Windows 按电脑处理，默认开启 TUN；无图形界面或经 SSH 登录的 Linux、经 SSH 登录的 macOS、Windows Server 按服务器处理，默认基础接入。需要覆盖时传 `--kind computer` 或 `--kind server`（Windows 上用 `-Kind`）。
+从 Linux 桌面或 Mac 上的终端安装时，安装程序按电脑处理。通过 SSH 安装，或在没有桌面的 Linux 上安装时，安装程序按服务器处理。服务器默认用端口转发。用 `--kind computer` 或 `--kind server` 可以自己选。
 
 安装脚本把 `latchet` 放到 `/usr/local/bin`，状态存在 `/var/lib/latchet`，并注册开机自启服务（Linux 用 systemd，macOS 用 launchd）。用 `sudo` 看状态：
 
@@ -28,14 +40,14 @@ sudo latchet status
 | 选项 | 作用 |
 | --- | --- |
 | `--user` | 不用 root，装到 `~/.local/bin`，状态放在 `~/.latchet`。 |
-| `--tun` | 开启 TUN（见[用户态还是 TUN](#用户态还是-tun)）。需要 root，所以不能和 `--user` 一起用。 |
-| `--no-tun` | 跳过电脑上默认开启 TUN 的行为，改用基础接入。 |
-| `--local-proxy` | 开启本机 HTTP 代理（见[用户态还是 TUN](#用户态还是-tun)）。可以和其他选项一起用。 |
+| `--tun` | 开启 TUN（见[三种接入方式](#三种接入方式)）。需要 root，所以不能和 `--user` 一起用。 |
+| `--no-tun` | 使用端口转发，不装虚拟网卡。 |
+| `--local-proxy` | 开启本机 HTTP 代理（见[三种接入方式](#三种接入方式)）。可以和其他选项一起用。 |
 | `--name <node-name>` | 设置节点名。 |
 | `--router` | 允许这个节点按策略放行的路由替其他节点转发流量。 |
 | `--gateway` | 允许这个节点在 1024 以下的端口提供公网入口。 |
 | `--ephemeral` | 节点身份只留在内存里，配合临时加入密钥使用。 |
-| `--kind <computer|server>` | 覆盖自动判断的节点类型（`computer` 默认开启 TUN，`server` 默认基础接入）。 |
+| `--kind computer` 或 `--kind server` | 电脑默认开启 TUN。服务器默认用端口转发。 |
 | `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
 
 用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。安装脚本把 `latchet` 放到 `~/.local/bin`，不会自动改你的 shell 配置文件；如果 `~/.local/bin` 还没在 `PATH` 里，照着安装脚本最后打印的命令执行一次（比如 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`）再重开终端，或者直接用 `~/.local/bin/latchet` 调用。
@@ -70,7 +82,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 
 用 `latchet expose add` 发布的端口、用 `latchet forward add` 开的转发，会存在节点的状态目录里。服务重启（重启机器或升级）后它们自己回来，不用再敲一遍命令。`latchet expose del` 和 `latchet forward del` 会停掉它们并删掉保存的记录。用 `--ephemeral` 安装的节点什么都不保存。用 `LATCHET_EXPOSE`、`LATCHET_FORWARD` 或配置文件声明的端口，每次启动时按声明重新应用；详见[已保存的端口和转发](../reference/cli.md#saved-ports-and-forwards)。
 
-## 用户态还是 TUN
+## 三种接入方式
 
 节点可以用三种方式让本机程序访问网络：
 
@@ -106,11 +118,11 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 | `-Ephemeral` | 启动只留在内存里的临时节点。 |
 | `-Name <node-name>` | 设置节点名。 |
 | `-Router` | 允许这个节点按策略放行的路由替其他节点转发流量。 |
-| `-Kind <computer|server>` | 覆盖自动判断的节点类型（桌面版 Windows 默认按 `computer` 开启 TUN，Windows Server 默认按 `server` 基础接入）。 |
+| `-Kind computer` 或 `-Kind server` | 桌面版 Windows 默认开启 TUN。Windows Server 默认用端口转发。 |
 | `-Network <network>` | 在确认页预先选中这个网络。 |
 | `-LocalProxy` | 开启本机 HTTP 代理。 |
 | `-Tun` | 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping <node-name>`。需要管理员权限，所以装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。 |
-| `-NoTun` | 跳过桌面版 Windows 上默认开启 TUN 的行为，改用基础接入。 |
+| `-NoTun` | 使用端口转发，不装虚拟网卡。 |
 
 `-LocalProxy` 配合 `-User`（且不带 `-Ephemeral`）安装、本机又没有其他系统代理时，Latchet 会设置当前用户的自动代理 URL（PAC）。浏览器直接可用，不需要管理员权限。系统安装（SYSTEM 身份）和 `-Ephemeral` 节点不改代理设置，只打印 PAC 地址。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，运行 `latchet local-proxy --env | Invoke-Expression`。
 

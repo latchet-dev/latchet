@@ -58,7 +58,7 @@ request which applies (ask one concrete question only if it is still unclear):
 | Task | Read |
 |---|---|
 | Add Latchet to a project, step by step | [Add Latchet to a project](reference/workflow.md) |
-| Let a whole machine or container reach the private network (TUN, local proxy) | [Userspace or TUN](<DOCS_URL>/operator/install.md#userspace-or-tun), [TUN mode in Docker](<DOCS_URL>/operator/install.md#tun-mode-in-docker), [Local proxy](<DOCS_URL>/operator/local-proxy.md) |
+| Let a whole machine or container reach the private network (TUN, local proxy) | [Three ways to connect](<DOCS_URL>/operator/install.md#three-ways-to-connect), [TUN mode in Docker](<DOCS_URL>/operator/install.md#tun-mode-in-docker), [Local proxy](<DOCS_URL>/operator/local-proxy.md) |
 | Every CLI command and its JSON output | [Command line reference](reference/cli.md) |
 | Write or review a policy, explain a denial | [Policy guide](reference/policy-guide.md) |
 | Policy for a well-known service (Postgres, Redis, ...) | [Service profiles](reference/profiles.md) |
