@@ -3564,7 +3564,7 @@ fn peer_relay_status_line(pr: &crate::daemon::view::PeerRelayView, declared: boo
         "disabled_local" => {
             String::from("Peer relay: off (disabled locally; run latchet set relay on to enable)")
         }
-        "excluded_admin" => String::from("Peer relay: off (excluded by administrator)"),
+        // The server combines administrator policy and network eligibility in one flag.
         _ => String::from("Peer relay: ineligible"),
     }
 }

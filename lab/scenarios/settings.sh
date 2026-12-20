@@ -134,6 +134,9 @@ stop_node node_a "$HOST_STATE"
 lab_exec node_a sh -c ': > /tmp/st-node.conf'
 lab_exec_detached node_a "$LATCHET" up --state-dir "$HOST_STATE" --config /tmp/st-node.conf
 wait_registered node_a "$HOST_STATE"
+step=relay-ineligible
+lab_exec node_a "$LATCHET" --state-dir "$HOST_STATE" status | grep -F 'Peer relay: ineligible'
+step=relay-reload
 lab_exec node_a sh -c 'echo "relay off" > /tmp/st-node.conf'
 for _ in {1..20}; do [ "$(setting relay)" = False ] && break; sleep 0.5; done
 [ "$(setting relay)" = False ]
