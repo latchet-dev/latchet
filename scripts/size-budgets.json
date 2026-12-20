@@ -19,8 +19,8 @@
         "max_default_increment_bytes": 6472000
       },
       "aarch64-apple-darwin": {
-        "max_increment_bytes": 3619000,
-        "max_default_increment_bytes": 6630000
+        "max_increment_bytes": 3540000,
+        "max_default_increment_bytes": 6480000
       }
     },
     "python": {
@@ -35,8 +35,8 @@
         "max_package_tgz_bytes": 2614000
       },
       "darwin-arm64": {
-        "max_native_addon_bytes": 4879000,
-        "max_package_tgz_bytes": 2483000
+        "max_native_addon_bytes": 4800000,
+        "max_package_tgz_bytes": 2440000
       }
     },
     "go": {
@@ -46,9 +46,9 @@
         "max_archive_bytes": 11683000
       },
       "darwin-arm64": {
-        "max_increment_bytes": 8633000,
-        "max_stripped_increment_bytes": 6013000,
-        "max_archive_bytes": 13688000
+        "max_increment_bytes": 8550000,
+        "max_stripped_increment_bytes": 5930000,
+        "max_archive_bytes": 13500000
       }
     },
     "android": {
