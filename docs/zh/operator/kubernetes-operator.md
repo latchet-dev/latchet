@@ -1,4 +1,4 @@
-<!-- source-sha256: 14d3760d6ac01c3f7b39137aaf3871ca3d350d98477b57f961db3af81bbac1c6 -->
+<!-- source-sha256: 8043323d518aab3498e0af16aeed50090a66578777f8eb1cd74469f7142c73a4 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -110,7 +110,7 @@ kubectl -n default get svc hello-lb -o jsonpath='{.status.loadBalancer.ingress}'
 
 ## 3. 让集群里的 Pod 访问私网节点
 
-创建一个不带 `spec.selector` 的 `Service`，把 `latchet.dev/target` 设为 `<节点>:<端口>`（多端口 1:1 转发时只写 `<节点>`）。去掉 `spec.selector` 后由 operator 维护该 `Service` 的 `Endpoints`。
+创建一个不带 `spec.selector` 的 `Service`，把 `latchet.dev/target` 设为 `<节点>:<端口>`（多端口 1:1 转发时只写 `<节点>`）。如果你在手动维护同名 `Endpoints`，等准备好切换时再删除它，operator 会接手。
 
 ```yaml
 apiVersion: v1

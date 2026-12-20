@@ -1015,6 +1015,7 @@ impl<A: K8sApi> Reconciler<A> {
         item_path: &str,
         body: &Value,
     ) -> Result<(), String> {
+        let endpoints = body["kind"] == "Endpoints";
         let mut stamped = body.clone();
         let desired_hash = hash_json(&stamped);
         stamp_spec_hash(&mut stamped, &desired_hash);
@@ -1031,7 +1032,7 @@ impl<A: K8sApi> Reconciler<A> {
                         Some(&stamped),
                     )
                     .await?;
-                if created.status == 409 {
+                if created.status == 409 && !endpoints {
                     let patched = self
                         .api
                         .request(
@@ -1048,6 +1049,13 @@ impl<A: K8sApi> Reconciler<A> {
                 Ok(())
             }
             200 => {
+                if endpoints
+                    && existing.body["metadata"]["labels"][LABEL_MANAGED_BY] != MANAGED_BY_VALUE
+                {
+                    return Err(format!(
+                        "Unmanaged Endpoints already exist at {item_path}. Remove them to hand the Service over to Latchet."
+                    ));
+                }
                 let current_hash = existing
                     .body
                     .pointer("/metadata/annotations/latchet.dev~1spec-hash")
