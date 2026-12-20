@@ -25,10 +25,9 @@ exit status 1 (including command-line argument and subcommand parse errors, whic
 `docs_url` is the troubleshooting section for that code. Without `--json` the
 same link is the last line, `docs: URL`. Branch on `code`, never on the message.
 
-`latchet up` exits with status 78 instead in two cases. One is a node with no
-identity and no join key. The other is saved state that cannot be used
-(`join_secret_required`, `state_old`, `state_corrupt`). Starting again cannot
-help in either case, so the systemd unit does not restart it.
+At startup, `latchet up` exits with status 78 for `join_secret_required`,
+`state_old`, `state_corrupt`, `node_removed` or `node_expired`. The systemd
+unit leaves the service stopped.
 
 ## Daemon
 

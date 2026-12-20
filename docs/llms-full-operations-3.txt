@@ -440,22 +440,25 @@ same code on the token check.
 **When it appears.** This node reached the lifetime its admission granted, for
 example an ephemeral node in CI.
 
-**How to confirm.** Run `latchet status --json` (`control.state` is `failed`
-with this code) and check the **Nodes** tab of the panel (or, on a self-hosted
-server, `latchet-server --data <dir> admin node list`).
+**How to confirm.** Look for `node_expired` in the service logs or the
+foreground daemon's output. A running daemon clears its saved identity and
+exits when it receives this notice. After exit, `latchet status --json` reports
+`not_running`.
 
-**What to do.** Join again with a fresh join key.
+**What to do.** On a hosted network, run `latchet login` to join again.
+On a self-hosted network, ask the administrator for a new join key.
 
 ### `node_removed`
 
 **When it appears.** An administrator removed this node from the network.
 
-**How to confirm.** `latchet status --json` shows this code in `control`, and
-the node no longer appears on the **Nodes** tab of the panel (or in
-`latchet-server --data <dir> admin node list` on a self-hosted server).
+**How to confirm.** Look for `node_removed` in the service logs or the
+foreground daemon's output. A running daemon clears its saved identity and
+exits when it receives this notice. After exit, `latchet status --json` reports
+`not_running`.
 
-**What to do.** Ask an administrator to add the node back, then join again with
-`latchet login` or a fresh join key.
+**What to do.** On a hosted network, run `latchet login` to join again.
+On a self-hosted network, ask the administrator for a new join key.
 
 ### `node_limit`
 
