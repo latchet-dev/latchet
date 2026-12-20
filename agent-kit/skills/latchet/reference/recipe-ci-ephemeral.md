@@ -7,16 +7,16 @@ join key, and a node that disappears when the job ends.
 
 Ask the network administrator for an ephemeral-only join key. The administrator creates it in the panel (https://app.latchet.dev): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
 
-The administrator can also create the key through the REST API with an API token that has the `keys:create` scope:
+The administrator can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
-  -d '{"name":"ci-tests","tags":["ci"],"ttl_seconds":3600,"max_uses":20,"ephemeral_only":true}'
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
+  -d '{"name":"ci-tests","tags":["ci"],"ttl_seconds":3600,"max_uses":20,"ephemeral_only":true}')
 ```
 
-The response contains the key once:
+The `response` variable contains the key once:
 
 ```json
 {

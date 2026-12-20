@@ -25,16 +25,16 @@ Any key request outside these limits fails with `token_limit`.
 
 The orchestrator requests one ephemeral join key per worker. Set `ttl_seconds` to bound how long
 the key can be used, and set `node_ttl_seconds` to bound how long the worker
-node stays active after registering:
+node stays active after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
-  -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"node_ttl_seconds":500,"max_uses":1,"ephemeral_only":true}'
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
+  -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"node_ttl_seconds":500,"max_uses":1,"ephemeral_only":true}')
 ```
 
-The `key` in the response is the worker's `LATCHET_JOIN` value. Requesting a tag outside
+The `key` in `response` is the worker's `LATCHET_JOIN` value. Requesting a tag outside
 `key_allowed_tags` (such as `db`) fails with `token_limit`. Pass each key to
 its worker through the environment or a secret store. On `token_limit`, adjust
 the request to stay inside the token limits.

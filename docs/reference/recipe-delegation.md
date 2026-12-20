@@ -28,16 +28,16 @@ sensitive scope. The administrator supplies the token to the orchestrator as `LA
 
 A request outside the token limits fails with `token_limit`. Pass `ttl_seconds`
 to bound how long the key can admit a node, and pass `node_ttl_seconds` (60 to
-31536000) to bound how long the worker node itself stays alive after registering:
+31536000) to bound how long the worker node itself stays alive after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
-  -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}'
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
+  -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}')
 ```
 
-The response contains the worker's key, shown only once:
+The `response` variable contains the worker's key, shown only once:
 
 ```json
 {

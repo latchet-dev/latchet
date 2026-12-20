@@ -1087,16 +1087,16 @@ join key, and a node that disappears when the job ends.
 
 Ask the network administrator for an ephemeral-only join key. The administrator creates it in the panel (https://app.latchet.dev): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
 
-The administrator can also create the key through the REST API with an API token that has the `keys:create` scope:
+The administrator can also create the key through the REST API with an API token carrying the `keys:create` scope. The token must allow the `ci` tag, a one-hour lifetime and 20 uses. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
-  -d '{"name":"ci-tests","tags":["ci"],"ttl_seconds":3600,"max_uses":20,"ephemeral_only":true}'
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
+  -d '{"name":"ci-tests","tags":["ci"],"ttl_seconds":3600,"max_uses":20,"ephemeral_only":true}')
 ```
 
-The response contains the key once:
+The `response` variable contains the key once:
 
 ```json
 {
@@ -1384,12 +1384,12 @@ select **Add name**. Enter `api.example.com` and list the target nodes (`web1`,
 or up to 8 nodes such as `web1, web2`) or target tags (`web`).
 
 To do the same through the REST API, use an API token with the `names:write`
-scope:
+scope. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/names \
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/names" \
   -d '{"name":"api.example.com","nodes":["web1"]}'
 ```
 
@@ -1913,11 +1913,11 @@ latchet expose add 8080 --target 127.0.0.1:8080 --json
 A policy proposal replaces the whole policy document, so start from the current
 policy to keep existing rules, routes and `endpoints`. In the panel, open the
 network and select **Access** → **Show the effective policy document**, or fetch
-it with an API token:
+it with an API token. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $LATCHET_API_TOKEN" \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/policy
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/policy"
 ```
 
 The policy is the `document` field of the response.
@@ -2354,16 +2354,16 @@ sensitive scope. The administrator supplies the token to the orchestrator as `LA
 
 A request outside the token limits fails with `token_limit`. Pass `ttl_seconds`
 to bound how long the key can admit a node, and pass `node_ttl_seconds` (60 to
-31536000) to bound how long the worker node itself stays alive after registering:
+31536000) to bound how long the worker node itself stays alive after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
-  -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}'
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
+  -d '{"name":"worker-17","tags":["agent"],"ttl_seconds":300,"node_ttl_seconds":300,"max_uses":1,"ephemeral_only":true}')
 ```
 
-The response contains the worker's key, shown only once:
+The `response` variable contains the worker's key, shown only once:
 
 ```json
 {
@@ -2526,16 +2526,16 @@ Any key request outside these limits fails with `token_limit`.
 
 The orchestrator requests one ephemeral join key per worker. Set `ttl_seconds` to bound how long
 the key can be used, and set `node_ttl_seconds` to bound how long the worker
-node stays active after registering:
+node stays active after registering. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
-curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
+response=$(curl -fsS -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/join-keys \
-  -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"node_ttl_seconds":500,"max_uses":1,"ephemeral_only":true}'
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/join-keys" \
+  -d '{"name":"worker-1","tags":["subagent"],"ttl_seconds":500,"node_ttl_seconds":500,"max_uses":1,"ephemeral_only":true}')
 ```
 
-The `key` in the response is the worker's `LATCHET_JOIN` value. Requesting a tag outside
+The `key` in `response` is the worker's `LATCHET_JOIN` value. Requesting a tag outside
 `key_allowed_tags` (such as `db`) fails with `token_limit`. Pass each key to
 its worker through the environment or a secret store. On `token_limit`, adjust
 the request to stay inside the token limits.

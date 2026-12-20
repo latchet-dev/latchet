@@ -15,12 +15,12 @@ select **Add name**. Enter `api.example.com` and list the target nodes (`web1`,
 or up to 8 nodes such as `web1, web2`) or target tags (`web`).
 
 To do the same through the REST API, use an API token with the `names:write`
-scope:
+scope. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
   -H 'content-type: application/json' \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/names \
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/names" \
   -d '{"name":"api.example.com","nodes":["web1"]}'
 ```
 

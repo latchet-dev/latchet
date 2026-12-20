@@ -43,11 +43,11 @@ latchet expose add 8080 --target 127.0.0.1:8080 --json
 A policy proposal replaces the whole policy document, so start from the current
 policy to keep existing rules, routes and `endpoints`. In the panel, open the
 network and select **Access** → **Show the effective policy document**, or fetch
-it with an API token:
+it with an API token. Set `ORG` and `NETWORK` to the organization and network IDs.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $LATCHET_API_TOKEN" \
-  https://app.latchet.dev/api/v1/orgs/<org>/networks/<network>/policy
+  "https://app.latchet.dev/api/v1/orgs/${ORG}/networks/${NETWORK}/policy"
 ```
 
 The policy is the `document` field of the response.
