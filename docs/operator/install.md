@@ -97,6 +97,7 @@ On a persistent server, the installer reads the join key from `LATCHET_JOIN`.
 
 ```sh
 curl -fsSL https://get.latchet.dev | sh
+unset LATCHET_JOIN
 ```
 
 For a temporary node, set `LATCHET_JOIN` to an ephemeral join key.
@@ -107,8 +108,7 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 
 ## Running the installer again
 
-Run the same command again to upgrade. The node keeps its identity and its
-settings.
+Run the installer again without `LATCHET_JOIN` to upgrade. The node keeps its identity and settings.
 
 `--tun`, `--local-proxy`, `--gateway` and `--router` turn on a node setting,
 the same as `latchet set tun on` and the others. Passing one to a re-run turns
@@ -165,7 +165,8 @@ For a manual install, run this in PowerShell, paste the key and press Enter.
 $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key' -AsSecureString)).Password
 ```
 
-For a persistent server, run the installation command above.
+On a persistent server, run the installation command above. Then run
+`Remove-Item Env:LATCHET_JOIN`. Omit the join key on upgrades.
 
 For a temporary node, set `LATCHET_JOIN` to an ephemeral join key.
 

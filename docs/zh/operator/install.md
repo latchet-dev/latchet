@@ -1,4 +1,4 @@
-<!-- source-sha256: 922de4217cd2b1a0c6a856f7350069a989ea44c532480699a680b482cb4018bc -->
+<!-- source-sha256: b531d50e58ef732c27ef67d3a0a17f79f5963df8c722c04c3c4bf7f3b5ec7dfa -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -67,6 +67,7 @@ read -rs LATCHET_JOIN && export LATCHET_JOIN
 
 ```sh
 curl -fsSL https://get.latchet.dev | sh
+unset LATCHET_JOIN
 ```
 
 安装临时节点时，用临时加入密钥设置 `LATCHET_JOIN`。
@@ -77,7 +78,7 @@ curl -fsSL https://get.latchet.dev | sh -s -- --user --ephemeral
 
 ## 再运行一次安装命令
 
-再运行一次同样的命令就是升级，节点的身份和设置都保持原样。
+升级时，去掉 `LATCHET_JOIN`，再运行安装命令。节点会保留原来的身份和设置。
 
 `--tun`、`--local-proxy`、`--gateway`、`--router` 会打开节点的一项设置，和 `latchet set tun on` 等命令效果一样。重跑时带上其中某一个，只会打开这一项，其他的不受影响。要关掉就用 `latchet set`，例如 `latchet set local-proxy off`；见[设置](../reference/cli.md#settings)。
 
@@ -115,7 +116,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key' -AsSecureString)).Password
 ```
 
-常驻服务器用上面的安装命令。
+常驻服务器用上面的安装命令。装好后运行 `Remove-Item Env:LATCHET_JOIN`。升级时不用再传加入密钥。
 
 安装临时节点时，用临时加入密钥设置 `LATCHET_JOIN`。
 
