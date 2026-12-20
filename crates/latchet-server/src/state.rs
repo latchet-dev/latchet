@@ -6103,6 +6103,16 @@ impl crate::control::Handler for Server {
                 .lock()
                 .unwrap()
                 .retain(|_, sender| sender.receiver_count() != 0);
+            let mut watchers = self
+                .access_request_watchers
+                .lock()
+                .expect("access request watchers");
+            if let Some(list) = watchers.get_mut(&key) {
+                list.retain(|sender| !sender.is_closed());
+                if list.is_empty() {
+                    watchers.remove(&key);
+                }
+            }
         }
         Server::connection_closed(self, key, counted);
         Server::cleanup_peer_relay_connection(

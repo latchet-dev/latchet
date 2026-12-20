@@ -1005,6 +1005,22 @@ mod tests {
             .expect("register");
     }
 
+    #[tokio::test]
+    async fn disconnect_releases_the_access_request_channel() {
+        use crate::control::Handler;
+
+        let (dir, server, secret) = test_server("disconnect");
+        let key = [0x11; 32];
+        register_node(&server, key, "job", &secret);
+        let mut updates = server
+            .subscribe_access_requests(&server.snapshot().network.id, key)
+            .unwrap();
+        updates.close();
+        server.disconnected(key, true).await;
+        assert_eq!(updates.sender_strong_count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn access_request_lifecycle_dedup_rate_limit_proposal_and_audit() {
         let (dir, server, secret) = test_server("lifecycle");
