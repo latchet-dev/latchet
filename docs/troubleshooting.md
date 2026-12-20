@@ -3,6 +3,9 @@
 Every failure returns a stable `code`, a one-line message, and a hint. The same
 codes apply across the CLI, SDKs, and server.
 
+The network administrator runs the `latchet-server admin` commands below.
+Agents can collect node diagnostics and submit policy drafts for review.
+
 ## Read an error
 
 Pass `--json` for a structured error:
@@ -196,8 +199,7 @@ Run `latchet doctor --connect <peer>:<port>` and check:
 Run `latchet doctor` and check **`token`**:
 
 * `join_secret_expired`, `join_secret_revoked`, or `join_secret_exhausted`:
-  create a new join key on the **Join keys** tab of the panel at
-  <https://app.latchet.dev> (or on your self-hosted control server).
+  ask the administrator for a new join key.
 * `join_secret_invalid` or `invalid_join_token`: re-copy the full key including
   its `latchet1.` or `latchet1_` prefix, without extra whitespace.
 * To rejoin an already registered host with a new key, run `latchet logout`
@@ -319,7 +321,7 @@ server, run `latchet-server --data <dir> admin node list`) and look for the name
 and its numbered variants. In a locked network, the join log shows the rejected
 registration.
 
-**What to do.** Start the node with another `--name`, or remove old offline
+**What to do.** Start the node with another `--name`, or ask the administrator to remove old offline
 nodes that still hold the name. In a locked network, ask the operator for a join
 key whose grant carries another name. In an unlocked network, read `node.name`
 (or `latchet status --json`) after startup to see the name the network actually
@@ -428,7 +430,7 @@ control plane, or reached its maximum number of admitted nodes.
 `latchet-server --data <dir> admin key list`); `latchet doctor --json` reports the
 same code on the token check.
 
-**What to do.** Create a new join key in the panel or ask an administrator for one.
+**What to do.** Ask the administrator for a new join key.
 
 ### `node_expired`
 
@@ -464,8 +466,7 @@ operator allows, so a new node cannot register.
 the **Nodes** tab in the panel (or, on a self-hosted server,
 `latchet-server --data <dir> admin node list`) to see the nodes that are counted.
 
-**What to do.** Remove nodes you no longer use, or upgrade your plan (on a
-self-hosted server, raise the configured limit).
+**What to do.** Ask the administrator to remove unused nodes or raise the node limit.
 
 ### `server_key_changed`
 
@@ -476,8 +477,8 @@ only the old key, so it cannot authenticate. Retrying does not help.
 check. On a self-hosted server, `latchet-server --data <dir> admin key list` marks
 keys issued before the rotation with this code and the switch time.
 
-**What to do.** Sign in again with `latchet login`, or create a new join key in
-the panel, put it in `LATCHET_JOIN`, and start the same node again. The join key
+**What to do.** Sign in again with `latchet login`, or ask the administrator for a
+new join key. Put the key in `LATCHET_JOIN` and start the same node again. The join key
 carries the current server key.
 
 ### `discovery_unreachable`
@@ -587,7 +588,7 @@ way.
 **How to confirm.** Run `latchet up --state-dir <dir>`; the message names the
 state file that this release cannot read.
 
-**What to do.** The old node cannot be carried over. Remove it on the **Nodes**
+**What to do.** The old node cannot be carried over. Ask the administrator to remove it on the **Nodes**
 tab of the panel (or, on a self-hosted server, with
 `latchet-server admin node remove <node-name>`), so its name is free. Move the state
 directory away (the default is `/var/lib/latchet` for a system install and
@@ -604,8 +605,7 @@ of the panel (or, on a self-hosted server, run
 `latchet-server --data <dir> admin key list`; `delegable` is `null` for a key that
 may not mint tokens).
 
-**What to do.** Create a delegable join key in the panel (or ask an
-administrator for one), or create the child join key directly in the panel.
+**What to do.** Ask the administrator for a join key for the child.
 
 ### `delegation_tag_denied`
 
@@ -616,7 +616,7 @@ or for no tags.
 tab of the panel (or, on a self-hosted server, run
 `latchet-server --data <dir> admin key list` and check `delegable.tags`).
 
-**What to do.** Mint a non-empty subset of the tags the parent key allows.
+**What to do.** Have the orchestrator request a non-empty subset of the tags the parent key allows.
 
 ### `delegation_ttl_denied`
 
@@ -900,7 +900,7 @@ panel (or, on a self-hosted server, run
 `latchet-server --data <dir> admin endpoint list`) and compare them with the
 proposed endpoints.
 
-**What to do.** Pick a different name, listen port or gateway, or remove the
+**What to do.** Pick a different name, listen port or gateway, or ask the administrator to remove the
 conflicting entry.
 
 ### `policy_modified`
@@ -909,22 +909,19 @@ conflicting entry.
 outside the proposal and approval flow. The server refuses to load it.
 
 **How to confirm.** Run `latchet-server --data <dir> admin policy show` and compare
-its version with the last proposal you approved. The server log names the file.
+its version with the last approved proposal. The server log names the file.
 
-**What to do.** Restore the policy file from a proposal and apply it again. Only
-the server writes the policy file.
+**What to do.** Ask the administrator to review and apply a verified proposal.
 
 ### `confirmation_required`
 
 **When it appears.** Applying a proposal needs a human confirmation and the
 request ran without one.
 
-**How to confirm.** Review the proposal's reachability difference in the panel
-(or in the self-hosted CLI diff) before applying it.
+**How to confirm.** Check whether the proposal is pending.
 
-**What to do.** Approve the proposal in the panel (or, on a self-hosted server,
-run the apply interactively or pass `--yes-i-reviewed <proposal-id>` with the same proposal
-id after reviewing the difference).
+**What to do.** Ask the administrator to review the access changes in the panel
+or the self-hosted CLI and decide whether to apply the proposal.
 
 ### `audit_log_invalid`
 
