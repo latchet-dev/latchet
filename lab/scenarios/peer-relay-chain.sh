@@ -264,6 +264,25 @@ else
     mark chained-mtu-transfer false "$meas"
 fi
 
+# C shares B's network restrictions and echo service, but has no session on R.
+STATE_C=/tmp/prchain-c
+if start_daemon node_d app-c "$STATE_C" /lab-secrets/join.token \
+    && cli node_d "$STATE_C" expose add 9001 --target 127.0.0.1:9001 >/dev/null \
+    && cli node_a "$STATE_A" forward add 19002 app-c:9001 >/dev/null \
+    && lab_exec node_a python3 -c '
+import socket
+with socket.create_connection(("127.0.0.1", 19002), timeout=10) as s:
+    s.sendall(b"shared")
+    assert s.recv(6, socket.MSG_WAITALL) == b"shared"
+' && cli node_a "$STATE_A" peers | python3 -c '
+import json, sys
+sys.exit(not any(p["name"] == "app-c" and p.get("path") == sys.argv[1] for p in json.load(sys.stdin)["peers"]))
+' "peer-relay:$r_pr_id"; then
+    mark shared-relay true
+else
+    mark shared-relay false
+fi
+
 # Unblock direct UDP between A and B -> must upgrade to `direct`.
 flush_fw
 direct_ok=false
