@@ -164,6 +164,28 @@ async def run_async():
             pass
         await ln_abort.close()
 
+        # A peer that stops reading while a write is blocked must fail that write.
+        stalled = await srv.listen(8306)
+        sender = await cli.dial("reg-py-srv", 8306)
+        receiver, _ = await stalled.accept()
+        chunk = b"x" * (1024 * 1024)
+        for _ in range(16):
+            pending = sender.write(chunk)
+            done, _ = await asyncio.wait([pending], timeout=0.2)
+            if not done:
+                break
+            await pending
+        else:
+            raise AssertionError("write did not reach flow control")
+        del receiver
+        try:
+            await asyncio.wait_for(pending, 5)
+        except latchet.LatchetError as error:
+            assert error.code == "io_error", error
+        else:
+            raise AssertionError("peer dropped a blocked write but write succeeded")
+        await stalled.close()
+
         # 2. Queued un-accepted connection dropped without Tokio context
         ln2 = await srv.listen(8302)
         c2 = await cli.dial("reg-py-srv", 8302)
