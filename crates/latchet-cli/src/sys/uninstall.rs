@@ -2268,6 +2268,17 @@ pub fn purge_state_dir(
             });
             continue;
         }
+        // Successful TUN cleanup removes its records. Keep any it left for the next run.
+        if matches!(
+            name_str.as_ref(),
+            crate::tun::RULE_RECORD_FILE | "resolver-settings"
+        ) {
+            skipped.push(SkippedItem {
+                path: path.display().to_string(),
+                reason: String::from("TUN cleanup is incomplete. Run uninstall again after fixing the reported error."),
+            });
+            continue;
+        }
         if preserve_proxy_backup && name_str == "system-proxy.json" {
             skipped.push(SkippedItem {
                 path: path.display().to_string(),
@@ -2493,6 +2504,11 @@ pub fn cleanup_tun_leftovers(
             crate::tun::remove_recorded_rules(state_dir, &crate::tun::SystemRunner);
             if !path_exists_no_follow(&rules_file) {
                 cleaned = true;
+            } else {
+                warnings.push(
+                    "Could not clear all TUN routing rules. Check ip rule and run uninstall again."
+                        .into(),
+                );
             }
         }
         VerifyStatus::Skipped(reason) => {
@@ -3056,6 +3072,26 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn purge_keeps_records_left_by_tun_cleanup() {
+        let dir = temp_dir("tun-purge");
+        let rules = dir.join(crate::tun::RULE_RECORD_FILE);
+        let resolver = dir.join("resolver-settings");
+        std::fs::write(&rules, "192.0.2.1/32\n").unwrap();
+        std::fs::write(&resolver, "dns").unwrap();
+        purge_state_dir(
+            &dir,
+            current_uid(),
+            false,
+            &mut vec![],
+            &mut vec![],
+            &mut vec![],
+        )
+        .unwrap();
+        assert!(rules.exists() && resolver.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
