@@ -56,7 +56,7 @@ pub fn render_node_conf(plan: &ServicePlan) -> String {
                 match port.proto {
                     Proto::Tcp => {
                         let target = format!(
-                            "{}.{}.svc.cluster.local:{}",
+                            "{}.{}.svc:{}",
                             plan.name, plan.namespace, port.service_port
                         );
                         if plan.proxy_protocol {
@@ -616,7 +616,7 @@ mod tests {
         };
         let cfg = test_cfg();
         let conf = render_node_conf(&plan);
-        assert!(conf.contains("expose 80 --target web.shop.svc.cluster.local:80\n"));
+        assert!(conf.contains("expose 80 --target web.shop.svc:80\n"));
 
         let dep = build_deployment(&cfg, &plan, "latchet-operator-join", "LATCHET_JOIN");
         assert_eq!(dep["spec"]["strategy"]["type"], "Recreate");
