@@ -160,7 +160,7 @@ impl DeclarativeConfig {
             exposes: Vec::with_capacity(static_cfg.exposes.len() + file_cfg.exposes.len()),
             forwards: Vec::with_capacity(static_cfg.forwards.len() + file_cfg.forwards.len()),
             router: file_cfg.router.or(static_cfg.router),
-            relay: file_cfg.relay.or(static_cfg.relay),
+            relay: static_cfg.relay.or(file_cfg.relay),
             local_proxy: file_cfg.local_proxy.or(static_cfg.local_proxy),
         };
         combined.exposes.extend(static_cfg.exposes.iter().cloned());

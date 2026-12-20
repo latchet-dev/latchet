@@ -127,7 +127,8 @@ In containers and Kubernetes, declare these at startup:
   the arguments of `latchet expose add` and `latchet forward add`.
 * `LATCHET_ROUTER`: `on`/`off` (`true`/`false`, `1`/`0`).
 * `--relay <on|off>` (`LATCHET_RELAY`): enable or disable peer-relay hosting at
-  start (default `on` for daemons).
+  start (default `on` for daemons). This option overrides `relay` in the config
+  file, including after a reload.
 * `--join-file <file>` (`LATCHET_JOIN_FILE`): on the first start, wait for a
   mounted Secret file to become non-empty.
 * `--state-secret <secret>` (`LATCHET_STATE_SECRET`, optional
