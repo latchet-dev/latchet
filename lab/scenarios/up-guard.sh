@@ -330,9 +330,14 @@ fi
 # --- 7. per-user installation (~/.latchet) guard on node_a -------------------
 lab_compose exec -T node_a sh -c "
     rm -rf /root/.latchet /root/.local/state/latchet
-    LATCHET_JOIN='$node_token' '$LATCHET' up --state-dir /root/.latchet --name user-inst > /tmp/upguard-user.log 2>&1 &
+    LATCHET_JOIN='$node_token' '$LATCHET' up --state-dir /root/.latchet --name user-inst --relay off > /tmp/upguard-user.log 2>&1 &
 "
 if wait_socket node_a /root/.latchet/daemon.sock; then
+    if lab_compose exec -T node_a "$LATCHET" --state-dir /root/.latchet status | grep -F 'Peer relay: off' | grep -Fq 'start command'; then
+        pass_step "user-install.declared-relay"
+    else
+        fail_step "user-install.declared-relay" "status should explain where to change relay"
+    fi
     user_run_rc=0
     user_run_out="$(lab_compose exec -T node_a sh -c "unset LATCHET_STATE_DIR LATCHET_JOIN && '$LATCHET' up" 2>&1)" || user_run_rc=$?
     if [ "$user_run_rc" -ne 0 ] \
