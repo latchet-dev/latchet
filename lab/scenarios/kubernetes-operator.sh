@@ -813,6 +813,17 @@ for _ in {1..6}; do probe_replica; after+=("$(selected_replica)"); done
 [[ $(printf '%s\n' "${after[@]}" | sort -u | wc -l) -eq 2 ]]
 
 # Clean deletion: remove annotation from hello-web and delete hello-lb & private-db.
+step='narrow-watch-namespace'
+watch_namespace() {
+    helm_k3s upgrade latchet-operator /chart --namespace latchet-system --reuse-values \
+        --set "watchNamespace=$1" >/dev/null
+    kc -n latchet-system rollout status deployment/latchet-operator --timeout=120s >/dev/null
+}
+watch_namespace latchet-system
+kc -n latchet-system get deployment -l "$web_proxy_selector" -o json |
+    python3 -c 'import json,sys; assert len(json.load(sys.stdin)["items"]) == 3'
+watch_namespace ''
+
 step='clean-deletion'
 kc -n default annotate svc hello-web latchet.dev/expose- >/dev/null
 kc -n default delete svc hello-lb private-db --wait=true --timeout=120s >/dev/null
