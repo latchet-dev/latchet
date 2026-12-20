@@ -242,29 +242,10 @@ pub fn load(location: &StateLocation) -> Result<Option<NodeState>, ErrorObject> 
         return Ok(None);
     };
     let path = directory.join(STATE_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error("read", &path, error)),
+    let Some(bytes) = read_state_file(&path, "state", MAX_STATE_BYTES)? else {
+        return Ok(None);
     };
-    if bytes.len() > MAX_STATE_BYTES {
-        return Err(ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The state file {} is larger than {MAX_STATE_BYTES} bytes.",
-                path.display()
-            ),
-        ));
-    }
-    let corrupt = |error: serde_json::Error| {
-        ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The state file {} could not be parsed: {error}.",
-                path.display()
-            ),
-        )
-    };
+    let corrupt = |error| parse_error(&path, "state", error);
     // The version is read first: a file from an older release is not damaged,
     // it has a layout this release no longer reads.
     let document: serde_json::Value = serde_json::from_slice(&bytes).map_err(corrupt)?;
@@ -381,31 +362,11 @@ pub fn load_preferences(location: &StateLocation) -> Result<NodePreferences, Err
         return Ok(NodePreferences::default());
     };
     let path = directory.join(NODE_CONFIG_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(NodePreferences::default())
-        }
-        Err(error) => return Err(io_error("read", &path, error)),
+    let Some(bytes) = read_state_file(&path, "node preferences", MAX_NODE_CONFIG_BYTES)? else {
+        return Ok(NodePreferences::default());
     };
-    if bytes.len() > MAX_NODE_CONFIG_BYTES {
-        return Err(ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The node preferences file {} is larger than {MAX_NODE_CONFIG_BYTES} bytes.",
-                path.display()
-            ),
-        ));
-    }
-    let preferences: NodePreferences = serde_json::from_slice(&bytes).map_err(|error| {
-        ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The node preferences file {} could not be parsed: {error}.",
-                path.display()
-            ),
-        )
-    })?;
+    let preferences: NodePreferences = serde_json::from_slice(&bytes)
+        .map_err(|error| parse_error(&path, "node preferences", error))?;
     // The local proxy takes no credential, so an address other machines can
     // reach would hand the network to them.
     if preferences
@@ -662,29 +623,12 @@ pub fn load_server_key_next(
         return Ok(None);
     };
     let path = directory.join(SERVER_KEY_NEXT_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error("read", &path, error)),
+    let Some(bytes) = read_state_file(&path, "announced server key", MAX_SERVER_KEY_NEXT_BYTES)?
+    else {
+        return Ok(None);
     };
-    if bytes.len() > MAX_SERVER_KEY_NEXT_BYTES {
-        return Err(ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The announced server key file {} is larger than {MAX_SERVER_KEY_NEXT_BYTES} bytes.",
-                path.display()
-            ),
-        ));
-    }
-    let record: ServerKeyNextRecord = serde_json::from_slice(&bytes).map_err(|error| {
-        ErrorObject::new(
-            ErrorCode::StateCorrupt,
-            format!(
-                "The announced server key file {} could not be parsed: {error}.",
-                path.display()
-            ),
-        )
-    })?;
+    let record: ServerKeyNextRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| parse_error(&path, "announced server key", error))?;
     if record.at == 0 {
         return Err(ErrorObject::new(
             ErrorCode::StateCorrupt,
@@ -960,6 +904,31 @@ fn check_private(path: &Path) -> Result<(), ErrorObject> {
         "Run chmod 600 {} and start the node again.",
         path.display()
     )))
+}
+
+fn read_state_file(path: &Path, name: &str, limit: usize) -> Result<Option<Vec<u8>>, ErrorObject> {
+    match fs::read(path) {
+        Ok(bytes) if bytes.len() <= limit => Ok(Some(bytes)),
+        Ok(_) => Err(ErrorObject::new(
+            ErrorCode::StateCorrupt,
+            format!(
+                "The {name} file {} is larger than {limit} bytes.",
+                path.display()
+            ),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error("read", path, error)),
+    }
+}
+
+fn parse_error(path: &Path, name: &str, error: serde_json::Error) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::StateCorrupt,
+        format!(
+            "The {name} file {} could not be parsed: {error}.",
+            path.display()
+        ),
+    )
 }
 
 fn create_state_directory(directory: &Path) -> Result<(), ErrorObject> {
