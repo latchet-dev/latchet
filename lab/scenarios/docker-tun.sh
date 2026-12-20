@@ -125,7 +125,7 @@ cleanup() {
     if [ -n "$host_lock_fd" ]; then
         eval "exec ${host_lock_fd}>&-" >/dev/null 2>&1 || true
     fi
-    docker image rm "$cli_image" "$server_image" "$relay_image" >/dev/null 2>&1 || true
+    docker image rm "$cli_image" "$server_image" "$relay_image" "latchet-operator:$image_tag" >/dev/null 2>&1 || true
     if [ -n "$work" ]; then
         rm -rf -- "$work" || true
     fi
@@ -242,7 +242,7 @@ cleanup_stale_resources
 
 step='images'
 mkdir -p "$work/dist/bin"
-for bin_name in latchet latchet-server latchet-relay; do
+for bin_name in latchet latchet-server latchet-relay latchet-k8s-operator; do
     src="$(resolve_host_binary "$bin_name")"
     cp "$src" "$work/dist/bin/$bin_name"
     chmod 0755 "$work/dist/bin/$bin_name"

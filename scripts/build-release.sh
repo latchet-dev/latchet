@@ -452,16 +452,16 @@ finalize_installer() (
 )
 
 package_helm() {
-    local out_dir="${1:-$ROOT/dist/helm}" version chart_dir helm_image
-    chart_dir="packaging/helm/latchet"
+    local out_dir="${1:-$ROOT/dist/helm}" version helm_image
+    local charts=(packaging/helm/latchet packaging/helm/latchet-operator)
     helm_image="${LATCHET_HELM_IMAGE:-alpine/helm:3.17.3}"
     version=$(python3 -c 'import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["workspace"]["package"]["version"])' "$ROOT/Cargo.toml")
     mkdir -p "$out_dir"
     if command -v helm >/dev/null 2>&1; then
-        helm package "$ROOT/$chart_dir" --version "$version" --app-version "$version" --destination "$out_dir"
+        helm package "${charts[@]/#/$ROOT/}" --version "$version" --app-version "$version" --destination "$out_dir"
     elif command -v docker >/dev/null 2>&1; then
         docker run --rm -v "$ROOT:/work:ro" -v "$out_dir:/out" -w /work "$helm_image" \
-            package "$chart_dir" --version "$version" --app-version "$version" --destination /out
+            package "${charts[@]}" --version "$version" --app-version "$version" --destination /out
     else
         echo 'neither helm nor docker is available to package the Helm chart' >&2
         return 1
@@ -509,7 +509,7 @@ mkdir -p "$DIST/bin" "$DIST/sbom" "$DIST/bindings" "$DIST/systemd" "$DIST/launch
 # is what small systems run. The server and relay run on ordinary servers.
 for target in $TARGETS; do
     case "$target" in
-        *-linux-gnu) packages=(-p latchet-cli -p latchet-server -p latchet-relay); names="latchet latchet-server latchet-relay" ;;
+        *-linux-gnu) packages=(-p latchet-cli -p latchet-server -p latchet-relay -p latchet-k8s-operator); names="latchet latchet-server latchet-relay latchet-k8s-operator" ;;
         *-linux-musl) packages=(-p latchet-cli); names="latchet" ;;
         *) echo "unsupported release target: $target" >&2; exit 2 ;;
     esac
