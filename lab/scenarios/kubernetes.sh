@@ -379,3 +379,14 @@ read -r sec_id_after sec_ip_after _ < <(peer_info k8s-sec)
 
 step='secret-mode-restore-settings'
 secret_cli "$sec_pod_after" status | python3 -c 'import json,sys; assert json.load(sys.stdin)["settings"]["relay"] is False'
+
+step='secret-mode-rejoin'
+kc -n latchet-secret scale deployment latchet-sec --replicas=0
+kc -n latchet-secret wait --for=delete "pod/$sec_pod_after" --timeout=90s
+lab_exec node_wan "$(lab_binary latchet-server)" --data "$LATCHET_LAB_DATA" admin node remove k8s-sec
+printf '%s' "$LATCHET_LAB_TOKEN" | kc -n latchet-secret create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin >/dev/null
+kc -n latchet-secret scale deployment latchet-sec --replicas=1
+wait_for 180 'k8s-sec to rejoin after offline removal' sec_pod_ready "$sec_pod_after"
+wait_for 60 'new k8s-sec registration' peer_has_port k8s-sec tcp:8080
+read -r new_id _ < <(peer_info k8s-sec)
+[ -n "$new_id" ] && [ "$new_id" != "$sec_id_after" ]
