@@ -695,7 +695,9 @@ lab_reset() {
         rm -rf "$LAB_WORK_DIR/fail-logs/$SCENARIO"
     fi
     bash "$LAB_DIR/down.sh" >/dev/null 2>&1 || true
-    bash "$LAB_DIR/up.sh" --no-check >/dev/null 2>&1
+    bash "$LAB_DIR/up.sh" --no-check >/dev/null || return 1
+    # Newly created containers have no helpers to stop.
+    if [[ ${LAB_PHASE:-} == scenario ]]; then return 0; fi
     local service
     for service in node_wan node_a node_a2 node_b node_b2 node_c node_c2 node_d node_e node_f \
         node_g node_h node_ll node_ds node_v6 proxy; do

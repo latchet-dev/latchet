@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # direct-upload-loss: a direct path that carries a one-way bulk upload over a
 # lossy, long link must stay direct for the whole transfer, even while the
 # receiver doubts its own path and sends its small packets through the relay

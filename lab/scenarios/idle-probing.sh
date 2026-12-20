@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # idle-probing: how many direct-path PINGs one idle node sends per second in a
 # network of 200 nodes.
 #

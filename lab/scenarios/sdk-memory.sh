@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # sdk-memory: resident memory of every SDK, in a small and in a large network.
 #
 # For each network size, one process per SDK (the Rust SDK, the CLI daemon, the
@@ -123,7 +123,9 @@ cleanup() {
         lab_compose exec -T "$service" sh -c "pkill -9 -f '[b]g-' >/dev/null 2>&1; pkill -9 -f '[n]ode_probe.py' >/dev/null 2>&1; pkill -9 -f '[l]atchet up' >/dev/null 2>&1; pkill -9 -f '[n]ode-memory' >/dev/null 2>&1; pkill -9 -f '[m]em-tcp_echo.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     done
 }
-trap cleanup EXIT
+if [[ ${SDK_MEMORY_STAGE:-} != build && ${SDK_MEMORY_STAGE:-} != merge ]]; then
+    trap cleanup EXIT
+fi
 
 # --- running things in a measured container -----------------------------------
 # WHERE is svc:<compose service> or ctr:<container>.
@@ -597,7 +599,7 @@ prepare_python() {
 # on the same LAN and behind the same NAT as the Rust and Python ones.
 prepare_node() {
     docker rm -f "$NODE_CTR" >/dev/null 2>&1 || true
-    timeout 120 docker run -e LATCHET_DATA_PLANE_THREAD -d --name "$NODE_CTR" --network "container:$MEASURED_HOST" \
+    timeout 120 docker run ${LAB_CPUSET:+--cpuset-cpus="$LAB_CPUSET"} -e LATCHET_DATA_PLANE_THREAD -d --name "$NODE_CTR" --network "container:$MEASURED_HOST" \
         -v "$(cd "$(dirname "$PACKAGE")" && pwd)":/dist:ro -v "$SOURCE/bindings/node/lab":/lab:ro -v "$SOURCE/lab/helpers":/helpers:ro -v "$SECRETS_DIR":/lab-secrets:ro \
         "$NODE_IMAGE" sh -c "set -e; mkdir -p /app; cd /app; npm install --no-audit --no-fund --offline /dist/$(basename "$PACKAGE") >/dev/null; cp -r /lab /app/lab; touch /app/installed; exec sleep infinity" >/dev/null || return 1
     local deadline=$((SECONDS + 180))
@@ -609,23 +611,23 @@ prepare_node() {
 
 prepare_go() {
     docker rm -f "$GO_CTR" >/dev/null 2>&1 || true
-    timeout 120 docker run -e LATCHET_DATA_PLANE_THREAD -d --name "$GO_CTR" --network "container:$MEASURED_HOST" \
+    timeout 120 docker run ${LAB_CPUSET:+--cpuset-cpus="$LAB_CPUSET"} -e LATCHET_DATA_PLANE_THREAD -d --name "$GO_CTR" --network "container:$MEASURED_HOST" \
         -v "$SOURCE/bindings/go":/app:ro -v "$SOURCE/lab/helpers":/helpers:ro -v "$SECRETS_DIR":/lab-secrets:ro -w /app \
-        -v "$WORK/go-bin":/probes:ro "$GO_IMAGE" sleep infinity >/dev/null
+        -v "${SDK_MEMORY_GO_BIN:-$WORK/go-bin}":/probes:ro "$GO_IMAGE" sleep infinity >/dev/null
 }
 
 # The JVM and Swift containers join node_a's network namespace too. The JVM
 # one mounts the checkout read-only; what runs was built by find_artifacts.
 prepare_kotlin() {
     docker rm -f "$KOTLIN_CTR" >/dev/null 2>&1 || true
-    timeout 120 docker run -e LATCHET_DATA_PLANE_THREAD -d --name "$KOTLIN_CTR" --network "container:$MEASURED_HOST" \
+    timeout 120 docker run ${LAB_CPUSET:+--cpuset-cpus="$LAB_CPUSET"} -e LATCHET_DATA_PLANE_THREAD -d --name "$KOTLIN_CTR" --network "container:$MEASURED_HOST" \
         -v "$SOURCE":/work:ro -v "$SECRETS_DIR":/lab-secrets:ro \
         "$KOTLIN_IMAGE" sleep infinity >/dev/null
 }
 
 prepare_swift() {
     docker rm -f "$SWIFT_CTR" >/dev/null 2>&1 || true
-    timeout 120 docker run -e LATCHET_DATA_PLANE_THREAD -d --name "$SWIFT_CTR" --network "container:$MEASURED_HOST" \
+    timeout 120 docker run ${LAB_CPUSET:+--cpuset-cpus="$LAB_CPUSET"} -e LATCHET_DATA_PLANE_THREAD -d --name "$SWIFT_CTR" --network "container:$MEASURED_HOST" \
         -v latchet-swift-memory-build:/swiftbuild:ro -v "$SECRETS_DIR":/lab-secrets:ro \
         "$SWIFT_IMAGE" sleep infinity >/dev/null
 }
@@ -1047,8 +1049,33 @@ PY
 # --- main ---------------------------------------------------------------------------------
 
 mkdir -p "$WORK"
-: >"$ROWS"
-find_artifacts
+stage="${SDK_MEMORY_STAGE:-}"
+if [[ $stage == merge ]]; then
+    FACTS=""
+    ROWS="$WORK/combined.tsv"
+    : >"$ROWS"
+    for slot in $SDK_MEMORY_PARTS; do
+        part="$ROOT_DIR/target/lab-work-$slot/sdk-memory"
+        cat "$part/rows.tsv" >>"$ROWS" || exit 1
+        FACTS+="$(cat "$part/facts")"$'\n'
+        detail+="$(cat "$part/detail")"
+    done
+    if [[ $SDK_MEMORY_FAILED == 1 ]]; then ok=false; fi
+else
+    : >"$ROWS"
+    if [[ $stage == measure ]]; then
+        read -r WHEEL <"$SOURCE/target/wheel"
+        read -r PACKAGE <"$SOURCE/target/package"
+    else
+        find_artifacts
+        if [[ $stage == build ]]; then
+            echo "$detail" >&2
+            [[ $ok == true ]] || exit 1
+            printf '%s\n' "$WHEEL" >"$SOURCE/target/wheel"
+            printf '%s\n' "$PACKAGE" >"$SOURCE/target/package"
+            exit 0
+        fi
+    fi
 
 for size in $SIZES; do
     measure_size "$size"
@@ -1073,6 +1100,15 @@ FACTS="$(
     fi
     if docker exec "$SWIFT_CTR" true >/dev/null 2>&1; then printf 'swift\t%s\n' "$(docker exec "$SWIFT_CTR" swift --version 2>&1 | head -1 | tr -d '\r"')"; fi
 )"
+
+    if [[ $stage == measure ]]; then
+        printf '%s\n' "$FACTS" >"$WORK/facts"
+        printf '%s\n' "$detail" >"$WORK/detail"
+        echo "$detail" >&2
+        [[ $ok == true ]]
+        exit $?
+    fi
+fi
 
 summary="$(evaluate_rows "$ROWS" "$OUT_JSON" "$SIZES" "$SDKS" normal)"
 echo "$summary" >&2

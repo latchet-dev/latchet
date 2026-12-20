@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the lab and write lab.json. Usage: lab/run-all.sh [-j N] [filter | --exact NAME...]
 set -uo pipefail
-if [[ ${1:-} == -j ]]; then
+if [[ -z ${LAB_PHASE:-} && ${LAB_LOCK_HELD:-0} != 1 ]]; then
     exec python3 "$(dirname "$0")/lib/parallel.py" "$@"
 fi
 source "$(dirname "$0")/lib.sh"
@@ -92,16 +92,16 @@ if [[ $phase == build ]]; then
     if selected profiles get-script get-upgrade; then
         build_programs musl x86_64-unknown-linux-musl/release || exit 1
     fi
-elif ! topology_running; then
+elif [[ $phase == serial ]] && ! topology_running; then
     if [[ $phase == serial ]]; then
         bash "$LAB_DIR/build-binaries.sh" || exit 1
     fi
     bash "$LAB_DIR/up.sh" --no-check >/dev/null || exit 1
 fi
-if [[ $phase == start ]]; then
-    # A previous run can leave its control plane on the WAN host.
-    lab_stop_helpers node_wan
-    exit 0
+if [[ $phase == scenario ]]; then
+    case "${names[0]}" in
+        access-requests|daemon-cli|node-sdk|topology) lab_reset || exit 1 ;;
+    esac
 fi
 
 prepare_examples() {
@@ -144,7 +144,7 @@ for name in "${names[@]}"; do
     start=$SECONDS
     output="$(bash "$script" 2>&1)"
     status=$?
-    duration=$(( (SECONDS - start) * 1000 ))
+    duration=$(( (SECONDS - start + ${LAB_ELAPSED:-0}) * 1000 ))
     # A scenario must write exactly one result line: none means it died before
     # its last step, more than one would let a later line hide an earlier one.
     count="$(printf '%s\n' "$output" | grep -cE '^\{"scenario"')"

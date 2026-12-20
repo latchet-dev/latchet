@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # power-modes: what an idle node sends in ten minutes without a power mode
 # (the desktop default), in the foreground mode, in the background mode and in
 # the silent mode, and whether each recovers as specified afterwards.

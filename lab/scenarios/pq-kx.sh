@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # Host scheduling delays can bunch retransmissions into the 1.5 ms capture window.
 # pq-kx: the post-quantum hybrid key exchange between nodes.
 #

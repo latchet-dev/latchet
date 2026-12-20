@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # peer-relay-evil: adversarial peer relay resistance tests.
 #
 # Sub-tests:

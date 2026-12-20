@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # sandbox: one-shot sandbox containers against a real control plane.
 #
 # The workload is examples/agent-sandbox/sandbox_service.py: a process joins as

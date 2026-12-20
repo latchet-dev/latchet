@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # tun: TUN mode end to end, both termination modes.
 #
 # node_b runs a daemon that publishes an HTTP service and a UDP echo to the

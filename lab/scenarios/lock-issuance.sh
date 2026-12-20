@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # Both the topology reset and the membership checks have fixed deadlines.
 # Exercise locked CLI issuance and session admission with no new control maps.
 # Usage: bash lab/lock.sh bash lab/scenarios/lock-issuance.sh

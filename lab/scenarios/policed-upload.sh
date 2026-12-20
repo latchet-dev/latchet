@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lab: exclusive
+# lab: dedicated
 # policed-upload: an upload through a token-bucket policer, or through our own
 # relay (which limits every session the same way), settles at the policed rate
 # instead of losing a third of what it sends; random loss and a shaper are not

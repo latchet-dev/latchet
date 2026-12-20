@@ -29,36 +29,111 @@ def estimates(path):
     return {r["scenario"]: r["duration_ms"] for r in json.loads(path.read_text()) if r["ok"]}
 
 
-def exclusive(name):
+def dedicated(name):
     with (LAB / "scenarios" / (name + ".sh")).open() as source:
         for line in source:
-            if line.strip() == "# lab: exclusive":
+            if line.strip() == "# lab: dedicated":
                 return True
             if line.strip() and not line.startswith("#"):
                 break
     return False
 
 
-def run(slot, phase, names, row=None):
+def cpu_sets():
+    cores = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+        cores.setdefault(siblings.read_text().strip(), []).append(cpu)
+    return list(cores.values())
+
+
+# Only start the LANs used by the scenario. Matrix and restricted-network
+# fixtures also exercise the IPv6, carrier NAT and proxy routers.
+def services(name):
+    if name in {"nat-matrix", "roam-matrix", "network-restricted", "ipv6",
+                "nat-asymmetric", "idle-probing", "sdk-memory", "restricted-network",
+                "single-port", "happy-eyeballs", "multiaddr", "power-modes"}:
+        return ""
+    lans = "ab"
+    extra = ["node_wan", "node_a2", "node_b2"]
+    if name in {"peer-relay-nat", "peer-relay-evil", "peer-relay-optout"}:
+        lans += "ejk"
+    elif name in {"hole-punch", "symmetric", "roaming", "udp-blocked", "direct-same-lan",
+                  "relay-failover", "cold-standby", "key-rotation", "cross-org",
+                  "cross-org-adversarial", "multi-replica", "shutdown-delivery"}:
+        lans += "cdef"
+        extra += ["node_c2", "node_standby"]
+    else:
+        lans += "cde"
+    if name in {"peer-relay-chain", "relay-multihop", "control-failover"}:
+        extra.append("node_standby")
+    if name in {"systemd", "settings", "up-guard", "get-script", "get-upgrade",
+                "reinstall", "uninstall", "tun-dns", "dns-split"}:
+        extra.append("systemd")
+    if name in {"proxy-protocol", "proxy-persist", "local-proxy", "local-proxy-pac",
+                "dns-split", "settings", "sdk-services", "expose-extras"}:
+        extra.append("proxy")
+    return " ".join(extra + [f"{kind}_{lan}" for lan in lans for kind in ("router", "node")])
+
+
+def run(slot, phase, names, row=None, **options):
     env = dict(os.environ, LAB_SLOT=str(slot), LAB_LOCK_HELD="1", LAB_PARALLEL="1",
-               LAB_PHASE=phase, LAB_ROW=str(row),
-               COMPOSE_PARALLEL_LIMIT="4")
+               LAB_PHASE=phase, LAB_ROW=str(row), COMPOSE_PARALLEL_LIMIT="1")
+    env.update(options)
     cmd = [LAB / "run-all.sh", "--exact", *names]
     if phase in {"preflight", "down"}:
         cmd = [LAB / f"{phase}.sh"]
+    elif phase in {"scenario", "probe"}:
+        env.update(LAB_CPUSET=CPUS[slot], LAB_SERVICES=services(names[0]))
+        if phase == "probe":
+            env["LAB_PHASE"] = "scenario"
+            env["SDK_MEMORY_SOURCE"] = str(ROOT / "target/memory-source")
+            env["SDK_MEMORY_GO_BIN"] = str(work(int(os.getenv("LAB_SLOT", "1"))) / "sdk-memory/go-bin")
+            cmd = ["bash", LAB / "scenarios/sdk-memory.sh"]
     result = subprocess.run(cmd, env=env, cwd=ROOT, stdin=subprocess.DEVNULL)
     if phase != "scenario" or not row.exists():
         result.check_returncode()
     return result.returncode
 
 
+CPUS = {}
+SHARDS = ["go", "kotlin", "rust cli", "python", "node swift"]
+
+
+def measure(slots, row):
+    start = time.monotonic()
+    paths = []
+    failed = False
+    with ThreadPoolExecutor(len(slots)) as pool:
+        tasks = []
+        for i, slot in enumerate(slots):
+            sdks = " ".join(SHARDS[i::len(slots)])
+            paths.append(str(slot))
+            tasks.append(pool.submit(run, slot, "probe", ["sdk-memory"],
+                                     SDK_MEMORY_SDKS=sdks, SDK_MEMORY_STAGE="measure"))
+        for task in tasks:
+            if task.exception():
+                print(task.exception(), file=sys.stderr)
+                failed = True
+    return run(slots[0], "scenario", ["sdk-memory"], row, SDK_MEMORY_STAGE="merge",
+               SDK_MEMORY_PARTS=" ".join(paths), SDK_MEMORY_FAILED=str(int(failed)),
+               LAB_ELAPSED=str(int(time.monotonic() - start)))
+
+
 def schedule(pool, slots, names, tmp):
     pending = names.copy()
     active = {}
     failed = False
+    reserved = []
+    if "sdk-memory" in pending and not os.getenv("SDK_MEMORY_SDKS"):
+        pending.remove("sdk-memory")
+        reserved = slots[:len(SHARDS)]
+        print(f"slots {list(reserved)}: sdk-memory", flush=True)
+        task = pool.submit(measure, reserved, tmp / "sdk-memory")
+        active["sdk-memory", task] = slots[0]
     while pending or active:
         for slot in slots:
-            if slot in active.values():
+            if slot in active.values() or slot in reserved:
                 continue
             busy = {name for name, _ in active}
             blocked = set().union(*(group for group in GROUPS if group & busy))
@@ -73,6 +148,8 @@ def schedule(pool, slots, names, tmp):
         for name, task in list(active):
             if task in done:
                 slot = active.pop((name, task))
+                if name == "sdk-memory":
+                    reserved = []
                 failed |= task.result() != 0
                 logs = f"fail-logs/{name}"
                 dest = work(slots[0]) / logs
@@ -91,7 +168,8 @@ def work(slot):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-j", type=int)
+    cores = cpu_sets()
+    parser.add_argument("-j", type=int, default=min(8, len(cores)))
     parser.add_argument("--update", type=Path)
     parser.add_argument("--exact", action="store_true")
     parser.add_argument("names", nargs="*")
@@ -124,7 +202,13 @@ def main():
         return 0
     output = work(first) / "lab.json"
     with ExitStack() as stack:
-        slots = range(first, first + min(args.j, len(names)))
+        count = len(names) + (len(SHARDS) - 1 if "sdk-memory" in names else 0)
+        slots = range(first, first + min(args.j, count))
+        if len(slots) > len(cores):
+            parser.error("each slot needs at least one CPU core")
+        for i, slot in enumerate(slots):
+            CPUS[slot] = ",".join(str(c) for group in cores[i::len(slots)] for c in group)
+            print(f"slot {slot}: CPUs {CPUS[slot]}", flush=True)
         # A second runner in this checkout could overwrite mounted executables.
         output.parent.mkdir(parents=True, exist_ok=True)
         build_lock = stack.enter_context((ROOT / "target/.lab-run.lock").open("a"))
@@ -137,30 +221,24 @@ def main():
         if output.exists():
             durations.update(estimates(output))
         ordered = sorted(names, key=lambda n: (-durations.get(n, float("inf")), n))
-        solo = [n for n in ordered if exclusive(n)]
-        shared = [n for n in ordered if n not in solo]
-        slots = slots[:max(1, len(shared))]
         started = time.monotonic()
-        run(first, "build", ordered)
+        with ThreadPoolExecutor(2) as builds:
+            if "sdk-memory" in names and not os.getenv("SDK_MEMORY_SDKS"):
+                source = ROOT / "target/memory-source"
+                if source.exists():
+                    shutil.rmtree(source)
+                shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(".git", "target", "node_modules", ".gradle", ".build"))
+                (source / "target").mkdir()
+                memory = builds.submit(run, first, "probe", ["sdk-memory"], SDK_MEMORY_STAGE="build")
+            run(first, "build", ordered)
+            if "sdk-memory" in names and not os.getenv("SDK_MEMORY_SDKS"):
+                memory.result()
         print(f"Build finished in {time.monotonic() - started:.1f}s", flush=True)
         started = time.monotonic()
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        # Each topology starts dozens of systemd scopes on the host.
-        with ThreadPoolExecutor(min(2, len(slots))) as pool:
-            starts = [pool.submit(run, s, "start", []) for s in slots]
-            for task in starts:
-                task.result()
         with ThreadPoolExecutor(len(slots)) as pool:
-            failed = schedule(pool, slots, shared, tmp)
-            if solo:
-                # A finished scenario can leave a running server. Release
-                # idle topologies before measuring CPU, RSS and packet timing.
-                for slot in slots[1:]:
-                    run(slot, "down", [])
-            print(f"Parallel phase finished in {time.monotonic() - started:.1f}s", flush=True)
-            started = time.monotonic()
-            failed |= schedule(pool, slots[:1], solo, tmp)
-            print(f"Exclusive phase finished in {time.monotonic() - started:.1f}s", flush=True)
+            failed = schedule(pool, slots, ordered, tmp)
+        print(f"Scenarios finished in {time.monotonic() - started:.1f}s", flush=True)
         rows = tmp / "rows.tsv"
         rows.write_bytes(b"".join((tmp / n).read_bytes() for n in sorted(names)))
         result = subprocess.run([sys.executable, LAB / "lib/summarize.py", rows, output])
