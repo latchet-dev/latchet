@@ -159,6 +159,15 @@ pub async fn run(options: UninstallOptions) -> Result<ExitCode, ErrorObject> {
         .unwrap_or_else(|| layout.default_state_dir.clone());
     let state_dir = validate_state_dir(&raw_state_dir, options.purge)?;
 
+    if options.purge {
+        if let Some(sdk) = latchet_core::state::active_sdk_process(&state_dir) {
+            return Err(protocol::sdk_process_running_error(
+                &state_dir,
+                &sdk,
+                protocol::SdkCliAction::Logout,
+            ));
+        }
+    }
     let plan = build_plan(layout, state_dir, options.purge);
     if plan.nothing_to_do() {
         let report = UninstallReport {
