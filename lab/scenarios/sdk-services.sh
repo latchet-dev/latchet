@@ -179,7 +179,7 @@ if lab_compose exec -T node_wan "$SERVER" --data "$DATA" admin name add "echo.$s
     lab_compose exec -T node_d grep -q '"bytes":8,.*"peer":"oneshot"' /tmp/node-sdk-node_d.out; then
     pass_step "udp-service"
 else
-    fail_step "udp-service" "missing one-shot datagram"
+    fail_step "udp-service" "missing one-shot datagram or drop count"
 fi
 
 # 6. A dial to a port the destination does not publish has its own code.
