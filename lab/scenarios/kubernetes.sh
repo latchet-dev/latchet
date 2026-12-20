@@ -337,6 +337,12 @@ helm_k3s install latchet-sec /chart \
     --set state.mode=secret \
     --set nodeName=k8s-sec \
     --set-string 'config.expose[0]=8080 --target web.default.svc:80' >/dev/null
+# Another container in the Pod owns the default proxy port across node restarts.
+kc -n latchet-secret patch deployment latchet-sec --type=json -p='[
+  {"op":"add","path":"/spec/template/spec/containers/-","value":{
+    "name":"listener","image":"'"$web_image"'","command":["nc","-l","-p","7378"]
+  }}
+]' >/dev/null
 # Verify least-privilege Role scoped to one Secret with get+patch only.
 kc -n latchet-secret get role latchet-sec-state -o json | python3 -c '
 import json, sys
@@ -356,7 +362,7 @@ read -r sec_id_before sec_ip_before _ < <(peer_info k8s-sec)
 [ -n "$sec_id_before" ] && [ -n "$sec_ip_before" ]
 
 secret_cli() {
-    kc -n latchet-secret exec "$1" -- /usr/local/bin/latchet --state-dir /var/lib/latchet/node --json "${@:2}"
+    kc -n latchet-secret exec "$1" -c latchet -- /usr/local/bin/latchet --state-dir /var/lib/latchet/node --json "${@:2}"
 }
 secret_has_optout() {
     kc -n latchet-secret get secret latchet-sec-state -o jsonpath='{.data.node-config\.json}' |
@@ -364,6 +370,14 @@ secret_has_optout() {
 }
 secret_cli "$sec_pod_before" set relay off >/dev/null
 wait_for 30 'saved relay opt-out' secret_has_optout
+
+step='secret-mode-failed-change'
+if secret_cli "$sec_pod_before" set local-proxy on; then exit 1; fi
+secret_cli "$sec_pod_before" status | python3 -c '
+import json,sys
+s = json.load(sys.stdin)
+assert s["ready"] and not s["settings"].get("local_proxy"), s["settings"]
+'
 
 step='secret-mode-restart-id'
 kc -n latchet-secret delete secret latchet-join >/dev/null

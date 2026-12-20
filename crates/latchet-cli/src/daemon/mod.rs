@@ -238,10 +238,11 @@ enum SessionEnd {
 /// why the change did not take.
 pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
     let location = StateLocation::directory(options.state_dir.clone());
+    let mut secret_sync = None;
     let mut fallback = None;
     let mut failed_change = None;
     loop {
-        match run_session(options, failed_change.take()).await {
+        match run_session(options, failed_change.take(), &mut secret_sync).await {
             Ok(SessionEnd::Stopped) => return Ok(()),
             Ok(SessionEnd::Restart(previous)) => fallback = Some(previous),
             Err(error) => {
@@ -277,9 +278,12 @@ fn permission_hint(
     error.with_hint(hint.trim_end().to_owned())
 }
 
+type SecretSync = (K8sSecretStore, Arc<tokio::sync::Mutex<StateDigest>>);
+
 async fn run_session(
     options: &UpOptions,
     failed_change: Option<ErrorObject>,
+    secret_sync: &mut Option<SecretSync>,
 ) -> Result<SessionEnd, ErrorObject> {
     if options.state_secret.is_some() && options.ephemeral {
         return Err(ErrorObject::new(
@@ -363,17 +367,15 @@ async fn run_session(
         Some(file)
     };
 
-    let secret_sync = match &options.state_secret {
-        Some(secret_name) => {
-            let store = K8sSecretStore::from_env(
-                secret_name.clone(),
-                options.state_secret_namespace.clone(),
-            )?;
-            let digest = store.pull(&state_dir).await?;
-            Some((store, Arc::new(tokio::sync::Mutex::new(digest))))
-        }
-        None => None,
-    };
+    // Restore once per process. A later pull would overwrite settings
+    // restored on disk after a failed restart.
+    if let (Some(secret_name), None) = (&options.state_secret, secret_sync.as_ref()) {
+        let store =
+            K8sSecretStore::from_env(secret_name.clone(), options.state_secret_namespace.clone())?;
+        let digest = store.pull(&state_dir).await?;
+        *secret_sync = Some((store, Arc::new(tokio::sync::Mutex::new(digest))));
+    }
+    let secret_sync = secret_sync.as_ref();
 
     let saved = if options.ephemeral {
         latchet_core::state::NodePreferences::default()
@@ -575,7 +577,7 @@ async fn run_session(
                         &StateLocation::directory(state_dir.clone()),
                         expected,
                     )? {
-                        if let Some((store, digest)) = &secret_sync {
+                        if let Some((store, digest)) = secret_sync {
                             let mut guard = digest.lock().await;
                             store.push_if_changed(&state_dir, &mut guard).await?;
                         }
@@ -598,7 +600,7 @@ async fn run_session(
     let peer_relay_host = peer_relay_host_slot.expect("daemon peer-relay host installed");
     node.set_peer_relay_offer_host(want_relay);
 
-    if let Some((store, digest)) = &secret_sync {
+    if let Some((store, digest)) = secret_sync {
         let mut guard = digest.lock().await;
         if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
             stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
@@ -692,7 +694,7 @@ async fn run_session(
             let _ = node.shutdown().await;
             return Err(error);
         }
-        if let Some((store, digest)) = &secret_sync {
+        if let Some((store, digest)) = secret_sync {
             let mut guard = digest.lock().await;
             if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
                 tracing::warn!(error = %error.message, "could not mirror updated node config to Kubernetes Secret");
@@ -734,7 +736,7 @@ async fn run_session(
         None
     };
 
-    let secret_watcher = secret_sync.as_ref().map(|(store, digest)| {
+    let secret_watcher = secret_sync.map(|(store, digest)| {
         spawn_secret_sync(
             store.clone(),
             state_dir.clone(),
@@ -780,7 +782,7 @@ async fn run_session(
         }
         print_removed(error, options.json);
     }
-    if let Some((store, digest)) = &secret_sync {
+    if let Some((store, digest)) = secret_sync {
         let mut guard = digest.lock().await;
         if let Err(error) = store.push_if_changed(&state_dir, &mut guard).await {
             tracing::warn!(error = %error.message, "final Kubernetes Secret state flush failed");
