@@ -684,6 +684,24 @@ fn io_error(error: io::Error) -> ErrorObject {
 mod tests {
     use super::*;
 
+    /// An ephemeral node can run from a directory that still holds an older
+    /// persistent registration; its logout reply must not be read as "the
+    /// daemon only stopped", or the CLI goes on to log out the saved node too.
+    #[test]
+    fn an_explicit_logout_reply_wins_over_a_saved_registration() {
+        let dir = std::env::temp_dir().join(format!("latchet-logout-reply-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join(latchet_proto::naming::STATE_FILE), b"{}").expect("state");
+        let explicit = logout_completed(
+            &dir,
+            &serde_json::json!({ "stopped": true, "logged_out": true }),
+        );
+        let stop_only = logout_completed(&dir, &serde_json::json!({ "stopped": true }));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+        assert!(explicit);
+        assert!(!stop_only);
+    }
+
     /// A daemon of another release answers in its own version. The command
     /// used to try to read that answer as its own shape and report a
     /// malformed response; it now says that the two are different releases

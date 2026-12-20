@@ -3002,7 +3002,9 @@ impl DaemonState {
             let _ = shutdown.send(true);
         });
         result?;
-        value(json!({ "stopped": true }))
+        // Say so explicitly: an ephemeral node logging out leaves an older
+        // persistent registration in the same directory, which must stay.
+        value(json!({ "stopped": true, "logged_out": params.logout }))
     }
 
     async fn request_access(
