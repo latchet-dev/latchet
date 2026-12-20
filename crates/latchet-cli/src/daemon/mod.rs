@@ -1509,23 +1509,23 @@ fn is_network_deleted_error(error: &ErrorObject) -> Option<&str> {
 }
 
 fn print_removed(error: &ErrorObject, json_output: bool) {
-    let (reason, message) = if is_replaced_error(error) {
+    let rejoin = "Run `latchet login` for a hosted network. For a self-hosted network, ask the administrator for a new join key.";
+    let (reason, message, hint) = if is_replaced_error(error) {
         (
             "replaced",
             "This machine rejoined with a new identity; exiting old daemon.",
+            "Use the new node on this machine.",
         )
     } else if error.code == ErrorCode::NodeExpired {
-        (
-            "expired",
-            "This node's membership expired; run `latchet login` to rejoin.",
-        )
+        ("expired", "This node's membership expired.", rejoin)
     } else if let Some(deleted_msg) = is_network_deleted_error(error) {
-        ("removed", deleted_msg)
-    } else {
         (
             "removed",
-            "This node was removed in the panel; run `latchet login` to rejoin.",
+            deleted_msg,
+            "Ask the administrator which network to join.",
         )
+    } else {
+        ("removed", "This node was removed.", rejoin)
     };
     if json_output {
         println!(
@@ -1533,13 +1533,14 @@ fn print_removed(error: &ErrorObject, json_output: bool) {
             json!({
                 "event": "removed",
                 "reason": reason,
+                "hint": hint,
                 "code": error.code.as_str(),
                 "message": message,
             })
         );
         return;
     }
-    eprintln!("{}: {message}", latchet_proto::naming::BINARY_NAME);
+    eprintln!("{}: {message} {hint}", latchet_proto::naming::BINARY_NAME);
 }
 
 fn unix_now() -> u64 {
