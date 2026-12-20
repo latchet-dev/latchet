@@ -269,6 +269,8 @@ async def run_async():
             await c3.write(b"ALIVE")
             await c3.close()
             await asyncio.wait_for(c3.wait_closed(), 5)
+            # Keep the reader alive until the client finishes its empty send side.
+            assert await asyncio.wait_for(c3.read(-1), 5) == b""
         t3 = asyncio.create_task(handle3())
         c3 = await cli.dial("reg-py-srv", 8303)
         assert await asyncio.wait_for(c3.read(-1), 5) == b"ALIVE"
