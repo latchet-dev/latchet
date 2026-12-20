@@ -109,7 +109,7 @@ impl PeerStatus {
         self.paused
     }
 
-    /// The selected path ("direct", "relay:<id>", "relay-tcp:<id>"), or None.
+    /// The selected path ("direct", "relay:<id>", "relay-tcp:<id>", "peer-relay:<id>", "peer-relay-chained:<id>"), or None.
     #[getter]
     pub fn path(&self) -> Option<&str> {
         self.path.as_deref()
