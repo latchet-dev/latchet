@@ -36,9 +36,8 @@ FORWARD_PORT=9413
 LISTENER_PORT=9414
 UDP_PORT=9400
 
-# Caches live in named volumes, never in the repository.
+# Gradle shares downloaded dependencies read-only. Each worktree owns its journal.
 SDK_VOLUME="latchet-kotlin-android-sdk"
-GRADLE_VOLUME="latchet-kotlin-gradle"
 CARGO_REGISTRY_VOLUME="latchet-cargo-registry"
 CARGO_GIT_VOLUME="latchet-cargo-git"
 TARGET_VOLUME="latchet-kotlin-cargo-target"
@@ -90,7 +89,9 @@ kotlin_run() { # [docker args...] -- COMMAND
         -v "$CARGO_REGISTRY_VOLUME":/usr/local/cargo/registry \
         -v "$CARGO_GIT_VOLUME":/usr/local/cargo/git \
         -v "$TARGET_VOLUME":/target -e CARGO_TARGET_DIR=/target \
-        -v "$SDK_VOLUME":/opt/android-sdk -v "$GRADLE_VOLUME":/gradle-home \
+        -v "$SDK_VOLUME":/opt/android-sdk \
+        -v latchet-kotlin-gradle:/gradle-home:ro -e GRADLE_RO_DEP_CACHE=/gradle-home/caches \
+        -e GRADLE_USER_HOME=/work/target/gradle-home \
         -e ANDROID_NDK_HOME="/opt/android-sdk/ndk/27.2.12479018" \
         "${args[@]}" "$IMAGE" bash -c "$1"
 }
@@ -230,7 +231,9 @@ docker rm -f "${PREFIX}tests" >/dev/null 2>&1 || true
 if timeout 1800 docker run --rm --name "${PREFIX}tests" --network "$NETWORK" --cap-add NET_ADMIN \
     -v "$ROOT":/work -w /work/bindings/kotlin \
     -v "$SECRETS":/lab-secrets:ro \
-    -v "$GRADLE_VOLUME":/gradle-home -v "$TARGET_VOLUME":/target \
+    -v "$TARGET_VOLUME":/target \
+    -v latchet-kotlin-gradle:/gradle-home:ro -e GRADLE_RO_DEP_CACHE=/gradle-home/caches \
+    -e GRADLE_USER_HOME=/work/target/gradle-home \
     -e LATCHET_LAB=1 -e LATCHET_DATA_PLANE_THREAD \
     -e LATCHET_ECHO_TARGET=rustecho -e LATCHET_ECHO_PORT="$ECHO_PORT" \
     -e LATCHET_HTTP_PORT="$HTTP_PORT" -e LATCHET_EXPOSE_PORT="$EXPOSE_PORT" \

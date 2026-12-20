@@ -519,7 +519,9 @@ build_kotlin() {
         return 1
     elif ! timeout 3000 docker run --rm -v "$SOURCE":/work -w /work/bindings/kotlin \
         -v latchet-cargo-registry:/usr/local/cargo/registry -v latchet-cargo-git:/usr/local/cargo/git \
-        -v latchet-kotlin-cargo-target:/target -e CARGO_TARGET_DIR=/target -v latchet-kotlin-gradle:/gradle-home \
+        -v latchet-kotlin-cargo-target:/target -e CARGO_TARGET_DIR=/target \
+        -v latchet-kotlin-gradle:/gradle-home:ro -e GRADLE_RO_DEP_CACHE=/gradle-home/caches \
+        -e GRADLE_USER_HOME=/work/target/gradle-home \
         "$KOTLIN_IMAGE" bash -c 'bash build.sh --jvm --track-alloc && gradle --no-daemon --console=plain :jvm:memoryDist' >"$WORK/kotlin-build.log" 2>&1; then
         return 1
     fi
@@ -670,7 +672,9 @@ prepare_android() {
     timeout 3000 docker run --rm -v "$SOURCE":/work -w /work/bindings/kotlin \
         -v latchet-cargo-registry:/usr/local/cargo/registry -v latchet-cargo-git:/usr/local/cargo/git \
         -v latchet-kotlin-cargo-target:/target -e CARGO_TARGET_DIR=/target \
-        -v latchet-kotlin-android-sdk:/opt/android-sdk -v latchet-kotlin-gradle:/gradle-home \
+        -v latchet-kotlin-android-sdk:/opt/android-sdk \
+        -v latchet-kotlin-gradle:/gradle-home:ro -e GRADLE_RO_DEP_CACHE=/gradle-home/caches \
+        -e GRADLE_USER_HOME=/work/target/gradle-home \
         -e ANDROID_NDK_HOME=/opt/android-sdk/ndk/27.2.12479018 \
         "$KOTLIN_IMAGE" bash -c 'bash build.sh --android' >"$WORK/android-build.log" 2>&1
 }

@@ -29,14 +29,15 @@ KOTLIN_DIR=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(cd "$KOTLIN_DIR/../.." && pwd)
 SECRETS="${LAB_SECRETS_DIR:-$ROOT/target/lab-work/lab}"
 SDK_VOLUME="latchet-kotlin-android-sdk"
-GRADLE_VOLUME="latchet-kotlin-gradle"
 NAME="${LATCHET_LAB_PROJECT:-latchet-lab}-kotlin-emulator"
 
 trap 'docker rm -f "$NAME" >/dev/null 2>&1' EXIT
 
 echo "emulator-test: building the instrumented test APK"
 docker run --rm -v "$ROOT":/work -w /work/bindings/kotlin \
-    -v "$SDK_VOLUME":/opt/android-sdk -v "$GRADLE_VOLUME":/gradle-home \
+    -v "$SDK_VOLUME":/opt/android-sdk \
+    -v latchet-kotlin-gradle:/gradle-home:ro -e GRADLE_RO_DEP_CACHE=/gradle-home/caches \
+    -e GRADLE_USER_HOME=/work/target/gradle-home \
     "$IMAGE" gradle --no-daemon --console=plain :android:assembleDebugAndroidTest || exit 1
 apk="$(ls "$KOTLIN_DIR"/android/build/outputs/apk/androidTest/debug/*.apk | head -1)"
 [ -f "$apk" ] || { echo "emulator-test: no instrumented APK was built" >&2; exit 1; }
