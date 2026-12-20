@@ -1751,7 +1751,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             };
             let result = protocol::call_once(&state_dir, Method::Down, params).await;
             let result = match result {
-                Ok(reply) if logout && reply["logged_out"] == false => {
+                Ok(reply) if logout && !protocol::logout_completed(&state_dir, &reply) => {
                     Err(ErrorObject::from_code(ErrorCode::NotRunning))
                 }
                 other => other,

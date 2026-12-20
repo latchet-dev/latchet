@@ -497,6 +497,14 @@ fn permission_denied_error(state_dir: &Path, system_dir: Option<&Path>) -> Error
     }
 }
 
+/// A connecting 0.2.0 daemon replies only `stopped`. A completed logout
+/// removes the saved registration before the reply.
+pub(crate) fn logout_completed(state_dir: &Path, reply: &Value) -> bool {
+    reply["logged_out"]
+        .as_bool()
+        .unwrap_or_else(|| !crate::sys::state_dir::has_registration(state_dir))
+}
+
 /// What CLI operation failed because an embedded SDK process owns the state directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SdkCliAction {
