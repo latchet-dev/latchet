@@ -45,13 +45,19 @@ if ! lab_compose exec -T node_a sh -c "ip link add tardl0 type dummy && ip link 
     fail_step "setup" "the stealing route could not be added"
     exit 1
 fi
+# Keep the 80-second observation window inside the node. Starting a new
+# container exec for every sample can consume the window on a busy host.
 started=$SECONDS
-new_block=""
-while [ $((SECONDS - started)) -lt 80 ]; do
-    new_block="$(tl_block node_a "$STATE_A")"
-    [ -n "$new_block" ] && [ "$new_block" != "$block" ] && break
-    sleep 2
-done
+new_block="$(lab_compose exec -T node_a timeout 80 sh -c '
+    while :; do
+        current=$("$1" --json --state-dir "$2" status | jq -r ".tun.local_block // empty")
+        if [ -n "$current" ] && [ "$current" != "$3" ]; then
+            echo "$current"
+            exit 0
+        fi
+        sleep 2
+    done
+' sh "$LATCHET" "$STATE_A" "$block")"
 if [ -n "$new_block" ] && [ "$new_block" != "$block" ]; then pass_step "moved"; else
     fail_step "moved" "after $((SECONDS - started))s block=$new_block"
 fi
