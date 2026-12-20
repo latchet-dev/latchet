@@ -32,10 +32,28 @@ rules on the control plane.
 
 ## Install with Helm
 
-Create the namespace and join-key `Secret` from standard input, then install
-the chart:
+### Hosted cloud
+
+Run the first line in Bash or zsh. Paste the owner's operator token and press
+Enter. Then run the remaining commands.
 
 ```sh
+read -rs LATCHET_OPERATOR_TOKEN
+kubectl create namespace latchet-system
+printf '%s' "$LATCHET_OPERATOR_TOKEN" | kubectl -n latchet-system create secret generic latchet-operator-cloud-token \
+  --from-file=LATCHET_OPERATOR_TOKEN=/dev/stdin
+helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
+  --namespace latchet-system --set clusterName=prod \
+  --set cloud.enabled=true --set cloud.apiUrl=https://app.latchet.dev/api
+```
+
+### Self-hosted server
+
+After the first line, paste the reusable join key from above and press Enter.
+Then run the remaining commands.
+
+```sh
+read -rs LATCHET_JOIN
 kubectl create namespace latchet-system
 printf '%s' "$LATCHET_JOIN" | kubectl -n latchet-system create secret generic latchet-operator-join \
   --from-file=LATCHET_JOIN=/dev/stdin

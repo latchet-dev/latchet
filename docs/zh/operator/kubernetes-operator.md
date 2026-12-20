@@ -1,4 +1,4 @@
-<!-- source-sha256: 70c5be5eeac9208402466593e4fc25e895222ede1de065339bdc3c08a6f21e0c -->
+<!-- source-sha256: 72d046780bef5dc41dbb9079af6d09f8dec0def3e4baedfd881350a5e2acdd2f -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -19,9 +19,26 @@
 
 ## 用 Helm 安装
 
-先创建命名空间并通过标准输入写入加入密钥 `Secret`，再安装 Helm chart：
+### 托管云
+
+在 Bash 或 zsh 里运行第一行，粘贴组织所有者签发的令牌，按回车。再运行剩下的命令。
 
 ```sh
+read -rs LATCHET_OPERATOR_TOKEN
+kubectl create namespace latchet-system
+printf '%s' "$LATCHET_OPERATOR_TOKEN" | kubectl -n latchet-system create secret generic latchet-operator-cloud-token \
+  --from-file=LATCHET_OPERATOR_TOKEN=/dev/stdin
+helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
+  --namespace latchet-system --set clusterName=prod \
+  --set cloud.enabled=true --set cloud.apiUrl=https://app.latchet.dev/api
+```
+
+### 自建服务器
+
+运行第一行后，粘贴上面创建的加入密钥，按回车。再运行剩下的命令。
+
+```sh
+read -rs LATCHET_JOIN
 kubectl create namespace latchet-system
 printf '%s' "$LATCHET_JOIN" | kubectl -n latchet-system create secret generic latchet-operator-join \
   --from-file=LATCHET_JOIN=/dev/stdin
