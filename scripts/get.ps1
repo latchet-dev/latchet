@@ -280,7 +280,7 @@ $effectiveKind = Resolve-LatchetNodeKind -ExplicitKind $Kind -ProductType (Get-L
 # -LocalProxy was chosen explicitly; a server defaults to basic access.
 $proxyHint = [bool]$LocalProxy
 $setTun = [bool]$Tun
-if (-not $registered -and -not $Ephemeral -and -not $User -and -not $Tun -and -not $NoTun -and -not $LocalProxy -and $effectiveKind -eq 'computer') {
+if (-not $registered -and -not (Test-Path -LiteralPath (Join-Path $state 'node-config.json')) -and -not $Ephemeral -and -not $User -and -not $Tun -and -not $NoTun -and -not $LocalProxy -and $effectiveKind -eq 'computer') {
     $setTun = $true
 }
 $tunOn = $setTun

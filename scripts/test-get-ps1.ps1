@@ -34,6 +34,7 @@ function Case($label, $saved, $arguments, $expected) {
 }
 # The proxy hint follows the setting in force after this run, not the options alone.
 Case 'server: no setting, no option' $null @{ effectiveKind = 'server' } 'False False False'
+Case 'removed proxy-only computer keeps TUN off' '{"local_proxy":"127.0.0.1:7378"}' @{ effectiveKind = 'computer' } 'True False False'
 Case 'computer fresh install defaults to TUN' $null @{ effectiveKind = 'computer'; registered = $false } 'False True True'
 Case 'computer with -NoTun skips default TUN' $null @{ effectiveKind = 'computer'; registered = $false; NoTun = $true } 'False False False'
 Case 'computer upgrade keeps non-TUN when not saved' $null @{ effectiveKind = 'computer'; registered = $true } 'False False False'

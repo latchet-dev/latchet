@@ -449,7 +449,7 @@ de=$(grep -n '^# The settings in force after this run' "$here/get.sh" | cut -d: 
 sed -n "${ds},$((de - 1))p" "$here/get.sh" > "$work/default_tun.sh"
 tun_default_check() { # LABEL WANT [ENV...]
     label=$1; want=$2; shift 2
-    got=$(env "$@" work="$work" sh -c 'set -eu; set_tun=$tun; . "$work/default_tun.sh"; printf "%s %s" "$tun" "$set_tun"' 2>&1) || true
+    got=$(env "$@" work="$work" sh -c 'set -eu; state_run() { "$@"; }; state_dir=$work/state; set_tun=$tun; . "$work/default_tun.sh"; printf "%s %s" "$tun" "$set_tun"' 2>&1) || true
     if [ "$got" = "$want" ]; then
         echo "PASS default_tun: $label -> $want"
     else
@@ -457,6 +457,10 @@ tun_default_check() { # LABEL WANT [ENV...]
         failures=$((failures + 1))
     fi
 }
+mkdir -p "$work/state"
+printf '%s\n' '{"local_proxy":"127.0.0.1:7378"}' > "$work/state/node-config.json"
+tun_default_check 'removed computer keeps proxy only' 'false false' registered=false ephemeral=false user_mode=false tun=false no_tun=false local_proxy=false effective_kind=computer
+rm "$work/state/node-config.json"
 tun_default_check 'fresh computer system install defaults to TUN' 'true true' registered=false ephemeral=false user_mode=false tun=false no_tun=false local_proxy=false effective_kind=computer
 tun_default_check 'fresh computer with --no-tun stays basic' 'false false' registered=false ephemeral=false user_mode=false tun=false no_tun=true local_proxy=false effective_kind=computer
 tun_default_check 'fresh server system install stays basic' 'false false' registered=false ephemeral=false user_mode=false tun=false no_tun=false local_proxy=false effective_kind=server
