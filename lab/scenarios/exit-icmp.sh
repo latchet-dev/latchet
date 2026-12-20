@@ -55,7 +55,9 @@ stop_client() {
     client "$LATCHET" --state-dir "$CLIENT_STATE" down >/dev/null 2>&1 || true
     local deadline=$((SECONDS + 10))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        client test -e "$CLIENT_STATE/daemon.sock" >/dev/null 2>&1 || break
+        if client sh -c 'test ! -e "$1/daemon.sock" && test ! -e /sys/class/net/latchet0' sh "$CLIENT_STATE"; then
+            return 0
+        fi
         sleep 0.25
     done
     client sh -c "pkill -9 -f '[l]atchet up --name exiclient' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
@@ -116,7 +118,7 @@ start_client() { # [extra flags]
         [ "$SECONDS" -lt "$deadline" ] || return 1
         sleep 0.25
     done
-    client ip route replace "$PUBLIC_IP/32" dev latchet0
+    return 0
 }
 
 public_echo_count() { # [ADDRESS]
@@ -273,6 +275,8 @@ for _ in $(seq 1 30); do
     sleep 0.25
 done
 
+client ip route replace "$PUBLIC_IP/32" dev latchet0 || { fail_step "client-start" "missing TUN route"; exit 1; }
+
 # Calls the client daemon's local policy_explain RPC over daemon.sock.
 client_policy_explain() {
     local src="$1" dst="$2" port="$3"
@@ -388,6 +392,14 @@ else
         client "$LATCHET" --json --state-dir "$CLIENT_STATE" routes 2>/dev/null | grep -q '"icmp"' && break
         sleep 0.25
     done
+    # The restart discarded the system-stack session. Establish a new
+    # session to the exit, as for the system baseline, then install the
+    # fixture route on the live device before counting public echoes.
+    if ! client "$LATCHET" --json --state-dir "$CLIENT_STATE" ping exiexit >/dev/null ||
+       ! client ip route replace "$PUBLIC_IP/32" dev latchet0; then
+        fail_step "userspace-ping-ok" "exit session or TUN route unavailable"
+        exit 1
+    fi
     before_usr="$(public_echo_count)"
     ping_usr="$(client ping -c 3 -W 2 "$PUBLIC_IP" 2>&1 || true)"
     recv_usr="$(parse_ping_received "$ping_usr")"
