@@ -134,13 +134,13 @@ if build_packet_program; then pass_step "build"; else
     lab_result "$SCENARIO" false "the packet ABI test did not build"
     exit 1
 fi
+lab_reset || exit 1
 if ! lab_compose exec -T node_a test -x /latchet-target/packet-abi; then
     lab_result "$SCENARIO" false "the packet ABI test is not visible in the lab containers"
     exit 1
 fi
 
 # --- 1. Topology and control plane -----------------------------------------
-lab_reset
 "${COMPOSE[@]}" up -d >/dev/null 2>&1 || { lab_result "$SCENARIO" false "the customer network did not start"; exit 1; }
 # A previous run of the router example may have left node_c attached; the
 # check below is what matters, not whether this call changed anything.

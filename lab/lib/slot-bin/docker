@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Keep sidecars and example projects on the same CPUs as the slot.
+# The runner prepends this directory only for scenario processes.
+set -euo pipefail
+case "${1:-}" in
+    run|create) exec "$LAB_DOCKER" "$1" --cpuset-cpus="$LAB_CPUSET" "${@:2}" ;;
+    compose)
+        # Lab fixtures pass their project and file before the subcommand.
+        args=(compose)
+        shift
+        while [[ ${1:-} == -p || ${1:-} == -f ]]; do
+            args+=("$1" "$2")
+            shift 2
+        done
+        case "${1:-}" in
+            up|run|create)
+                override="$(mktemp)"
+                trap 'rm -f "$override"' EXIT
+                echo services: >"$override"
+                "$LAB_DOCKER" "${args[@]}" config --services |
+                    while read -r service; do
+                        printf '  "%s": {cpuset: "%s"}\n' "$service" "$LAB_CPUSET"
+                    done >>"$override"
+                "$LAB_DOCKER" "${args[@]}" -f "$override" "$@"
+                exit ;;
+        esac
+        exec "$LAB_DOCKER" "${args[@]}" "$@" ;;
+esac
+exec "$LAB_DOCKER" "$@"

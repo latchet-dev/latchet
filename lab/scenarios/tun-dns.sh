@@ -99,6 +99,7 @@ sys.exit(0 if document.get("control", {}).get("state") == "registered" else 1)' 
     return 1
 }
 
+lab_reset || exit 1
 # --- 0. The binary has to know the flags -----------------------------------
 # The lab binaries are shared build artifacts; a tree that changed since they
 # were built would make this scenario test the previous behaviour, so build them
@@ -126,7 +127,6 @@ fi
 
 # --- 1. Topology, control plane, keys -------------------------------------
 mkdir -p "$SECRETS"
-lab_reset
 "${COMPOSE[@]}" up -d >/dev/null 2>&1 || { lab_result "$SCENARIO" false "the customer network did not start"; exit 1; }
 # A previous run of the router example may have left node_c attached; the check
 # below is what matters, not whether this call changed anything.

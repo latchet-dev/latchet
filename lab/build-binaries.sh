@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the binaries the lab scenarios run inside containers.
-# Usage: lab/build-binaries.sh [gnu|musl|all|memory-first|panic-test]   (default gnu)
+# Usage: lab/build-binaries.sh [gnu|musl|gnu-cli|musl-cli|all|memory-first|panic-test]   (default gnu)
 # gnu builds the glibc release binaries in the pinned Debian 11 build image, so
 # the lab runs what is shipped; musl builds the static ones that small systems
 # and the Alpine scenarios use. Binaries land under
@@ -32,16 +32,22 @@ if [ "${1:-}" = panic-test ]; then
     bash "$ROOT_DIR/scripts/build-release.sh" --build-linux x86_64-unknown-linux-gnu -p latchet-cli --features test-panic
     exit
 fi
+# The installer and profiles use only the static CLI.
+if [[ ${1:-} == musl-cli || ${1:-} == gnu-cli ]]; then
+    exec bash "$ROOT_DIR/scripts/build-release.sh" --build-linux "x86_64-unknown-linux-${1%-cli}" -p latchet-cli
+fi
 case "${1:-gnu}" in
     gnu) libcs=(gnu) ;;
     musl) libcs=(musl) ;;
     all) libcs=(gnu musl) ;;
-    *) echo "Usage: $0 [gnu|musl|all|memory-first|panic-test]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [gnu|musl|gnu-cli|musl-cli|all|memory-first|panic-test]" >&2; exit 2 ;;
 esac
 for libc in "${libcs[@]}"; do
     triple="x86_64-unknown-linux-$libc"
     release="$ROOT_DIR/scripts/build-release.sh"
-    bash "$release" --build-linux "$triple" -p latchet-cli -p latchet-k8s-operator -p latchet-server -p latchet-relay
+    packages=(-p latchet-cli)
+    if [[ ${LAB_PHASE:-} == programs ]]; then packages=(); fi
+    bash "$release" --build-linux "$triple" "${packages[@]}" -p latchet-k8s-operator -p latchet-server -p latchet-relay
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --features track-alloc
     bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml

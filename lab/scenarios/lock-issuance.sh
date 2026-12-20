@@ -24,8 +24,7 @@ cleanup() {
         lab_result lock-issuance false "$detail$step:FAIL(exit $status);"
     fi
     if [ "$step" != topology ]; then
-        # Tearing down all 40 lab containers and 21 bridge networks takes ~19s idle and >30s under load.
-        lab_compose_timeout 90 down --remove-orphans >/dev/null 2>&1 || true
+        timeout 90 bash "$LAB_DIR/down.sh" >/dev/null 2>&1 || true
         # The lab-secrets mount survives container removal.
         rm -f "$LAB_SECRETS_DIR/lock-issuance.key"{,.proof,.policy}
         rm -f "$LAB_SECRETS_DIR/lock-issuance-tokens/"{timed,anchor,fresh,tampered}
@@ -56,8 +55,7 @@ cli() {
 
 map_version() { cli "$1" "$2" status | python3 -c 'import json,sys; v=json.load(sys.stdin).get("map_version",0); sys.exit(0 if v>0 else 1); print(v)'; }
 
-# Tearing down a prior 40-container topology routinely exceeds 30s on a loaded host.
-lab_compose_timeout 90 down --remove-orphans >/dev/null 2>&1
+timeout 90 bash "$LAB_DIR/down.sh" >/dev/null 2>&1
 # The existing topology helpers set up the two nodes on the same LAN.
 timeout 180 bash "$LAB_DIR/up.sh" --no-check >/dev/null
 

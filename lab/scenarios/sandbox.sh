@@ -129,6 +129,7 @@ WHEEL="$(ls "$DIST"/*.whl 2>/dev/null | head -1)"
 [ -n "$WHEEL" ] || { fail_step "wheel" "no wheel in $DIST"; finish; exit 1; }
 
 progress "checking the lab binaries"
+lab_reset || exit 1
 if ! lab_check node_wan true 2>/dev/null || ! docker image inspect "$LATCHET_LAB_IMAGE" >/dev/null 2>&1; then
     fail_step "lab-image" "$LATCHET_LAB_IMAGE is missing; run lab/build-image.sh"
     finish
@@ -174,8 +175,7 @@ pass_step "sandbox-image"
 
 # --- The lab -----------------------------------------------------------------
 
-progress "recreating the lab topology"
-lab_reset
+progress "starting the control plane"
 if ! lab_network_init; then
     fail_step "control-plane" "server init failed"
     finish

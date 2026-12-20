@@ -240,6 +240,11 @@ measure_sdk() { # SIZE SDK WHERE START [PREFIX] [REPEAT] [LEAK_BYTES] [ROWS_FILE
     fi
     box "$where" sh -c 'rm -rf /tmp/mem; mkdir -p /tmp/mem' >/dev/null
     {
+        # Compare the same Tokio runtime in the Rust probe and its control.
+        # A cpuset otherwise changes the thread count and the RSS baseline.
+        if [[ $sdk == rust && -n ${LAB_CPUSET:-} ]]; then
+            printf 'export TOKIO_WORKER_THREADS=%s\n' "$(nproc)"
+        fi
         if [ "$track" = true ]; then
             printf 'export LATCHET_HEAP_STAT_FILE=/tmp/mem/heap\n'
         fi
@@ -599,7 +604,7 @@ prepare_python() {
 # on the same LAN and behind the same NAT as the Rust and Python ones.
 prepare_node() {
     docker rm -f "$NODE_CTR" >/dev/null 2>&1 || true
-    timeout 120 docker run ${LAB_CPUSET:+--cpuset-cpus="$LAB_CPUSET"} -e LATCHET_DATA_PLANE_THREAD -d --name "$NODE_CTR" --network "container:$MEASURED_HOST" \
+    timeout 120 docker run -e LATCHET_DATA_PLANE_THREAD -d --name "$NODE_CTR" --network "container:$MEASURED_HOST" \
         -v "$(cd "$(dirname "$PACKAGE")" && pwd)":/dist:ro -v "$SOURCE/bindings/node/lab":/lab:ro -v "$SOURCE/lab/helpers":/helpers:ro -v "$SECRETS_DIR":/lab-secrets:ro \
         "$NODE_IMAGE" sh -c "set -e; mkdir -p /app; cd /app; npm install --no-audit --no-fund --offline /dist/$(basename "$PACKAGE") >/dev/null; cp -r /lab /app/lab; touch /app/installed; exec sleep infinity" >/dev/null || return 1
     local deadline=$((SECONDS + 180))
@@ -611,7 +616,7 @@ prepare_node() {
 
 prepare_go() {
     docker rm -f "$GO_CTR" >/dev/null 2>&1 || true
-    timeout 120 docker run ${LAB_CPUSET:+--cpuset-cpus="$LAB_CPUSET"} -e LATCHET_DATA_PLANE_THREAD -d --name "$GO_CTR" --network "container:$MEASURED_HOST" \
+    timeout 120 docker run -e LATCHET_DATA_PLANE_THREAD -d --name "$GO_CTR" --network "container:$MEASURED_HOST" \
         -v "$SOURCE/bindings/go":/app:ro -v "$SOURCE/lab/helpers":/helpers:ro -v "$SECRETS_DIR":/lab-secrets:ro -w /app \
         -v "${SDK_MEMORY_GO_BIN:-$WORK/go-bin}":/probes:ro "$GO_IMAGE" sleep infinity >/dev/null
 }
@@ -620,14 +625,14 @@ prepare_go() {
 # one mounts the checkout read-only; what runs was built by find_artifacts.
 prepare_kotlin() {
     docker rm -f "$KOTLIN_CTR" >/dev/null 2>&1 || true
-    timeout 120 docker run ${LAB_CPUSET:+--cpuset-cpus="$LAB_CPUSET"} -e LATCHET_DATA_PLANE_THREAD -d --name "$KOTLIN_CTR" --network "container:$MEASURED_HOST" \
+    timeout 120 docker run -e LATCHET_DATA_PLANE_THREAD -d --name "$KOTLIN_CTR" --network "container:$MEASURED_HOST" \
         -v "$SOURCE":/work:ro -v "$SECRETS_DIR":/lab-secrets:ro \
         "$KOTLIN_IMAGE" sleep infinity >/dev/null
 }
 
 prepare_swift() {
     docker rm -f "$SWIFT_CTR" >/dev/null 2>&1 || true
-    timeout 120 docker run ${LAB_CPUSET:+--cpuset-cpus="$LAB_CPUSET"} -e LATCHET_DATA_PLANE_THREAD -d --name "$SWIFT_CTR" --network "container:$MEASURED_HOST" \
+    timeout 120 docker run -e LATCHET_DATA_PLANE_THREAD -d --name "$SWIFT_CTR" --network "container:$MEASURED_HOST" \
         -v latchet-swift-memory-build:/swiftbuild:ro -v "$SECRETS_DIR":/lab-secrets:ro \
         "$SWIFT_IMAGE" sleep infinity >/dev/null
 }
@@ -692,7 +697,14 @@ print(best)'
 build_network() { # SIZE
     local size="$1" background=$(($1 - 2)) per_host first=0 count service seen=0
     docker rm -f "$NODE_CTR" "$GO_CTR" "$KOTLIN_CTR" "$SWIFT_CTR" >/dev/null 2>&1 || true
-    lab_reset
+    local LAB_SERVICES="node_wan node_a2" lan lans="a b c d e f"
+    if (( size > 10 )); then
+        lans+=" j k l m p n o"
+        LAB_SERVICES+=" router_ni router_oi"
+    fi
+    for lan in $lans; do LAB_SERVICES+=" router_$lan node_$lan"; done
+    export LAB_SERVICES
+    lab_reset || return 1
     lab_network_init || return 1
     lab_server_start || return 1
     lab_node_start node_a2 node-listen echo --port "$ECHO_PORT"
@@ -1077,29 +1089,29 @@ else
         fi
     fi
 
-for size in $SIZES; do
-    measure_size "$size"
-done
+    for size in ${SDK_MEMORY_PART_SIZES:-$SIZES}; do
+        measure_size "$size"
+    done
 
-# Platform facts for the report header, read where the processes ran.
-FACTS="$(
-    printf 'kernel\t%s\n' "$(box svc:node_a uname -sr | tr -d '\r')"
-    printf 'arch\t%s\n' "$(box svc:node_a uname -m | tr -d '\r')"
-    printf 'cpus\t%s\n' "$(box svc:node_a nproc | tr -d '\r')"
-    printf 'version\t%s\n' "$(box svc:node_a "$LATCHET" --version | tr -d '\r')"
-    printf 'lab_image\t%s\n' "$LATCHET_LAB_IMAGE"
-    printf 'python\t%s\n' "$(box svc:node_a python3 --version 2>&1 | tr -d '\r')"
-    if docker exec "$NODE_CTR" true >/dev/null 2>&1; then printf 'node\t%s\n' "$(docker exec "$NODE_CTR" node --version | tr -d '\r')"; fi
-    if docker exec "$GO_CTR" true >/dev/null 2>&1; then printf 'go\t%s\n' "$(docker exec "$GO_CTR" go version | tr -d '\r')"; fi
-    if docker exec "$KOTLIN_CTR" true >/dev/null 2>&1; then
-        printf 'jvm\t%s\n' "$(docker exec "$KOTLIN_CTR" java -version 2>&1 | head -1 | tr -d '\r"')"
-        # No flags are given; the JVM picks a collector and a heap ceiling from the machine.
-        printf 'jvm_flags\t%s\n' "$(docker exec "$KOTLIN_CTR" java -XX:+PrintFlagsFinal -version 2>/dev/null |
-            awk '/ (UseG1GC|UseSerialGC|UseParallelGC) / && $4 == "true" {gc = $2} / MaxHeapSize / {heap = $4 / 1048576}
-                END {printf "none given; defaults chose %s with a maximum heap of %d MiB", gc, heap}')"
-    fi
-    if docker exec "$SWIFT_CTR" true >/dev/null 2>&1; then printf 'swift\t%s\n' "$(docker exec "$SWIFT_CTR" swift --version 2>&1 | head -1 | tr -d '\r"')"; fi
-)"
+    # Platform facts for the report header, read where the processes ran.
+    FACTS="$(
+        printf 'kernel\t%s\n' "$(box svc:node_a uname -sr | tr -d '\r')"
+        printf 'arch\t%s\n' "$(box svc:node_a uname -m | tr -d '\r')"
+        printf 'cpus\t%s\n' "$(box svc:node_a nproc | tr -d '\r')"
+        printf 'version\t%s\n' "$(box svc:node_a "$LATCHET" --version | tr -d '\r')"
+        printf 'lab_image\t%s\n' "$LATCHET_LAB_IMAGE"
+        printf 'python\t%s\n' "$(box svc:node_a python3 --version 2>&1 | tr -d '\r')"
+        if docker exec "$NODE_CTR" true >/dev/null 2>&1; then printf 'node\t%s\n' "$(docker exec "$NODE_CTR" node --version | tr -d '\r')"; fi
+        if docker exec "$GO_CTR" true >/dev/null 2>&1; then printf 'go\t%s\n' "$(docker exec "$GO_CTR" go version | tr -d '\r')"; fi
+        if docker exec "$KOTLIN_CTR" true >/dev/null 2>&1; then
+            printf 'jvm\t%s\n' "$(docker exec "$KOTLIN_CTR" java -version 2>&1 | head -1 | tr -d '\r"')"
+            # No flags are given; the JVM picks a collector and a heap ceiling from the machine.
+            printf 'jvm_flags\t%s\n' "$(docker exec "$KOTLIN_CTR" java -XX:+PrintFlagsFinal -version 2>/dev/null |
+                awk '/ (UseG1GC|UseSerialGC|UseParallelGC) / && $4 == "true" {gc = $2} / MaxHeapSize / {heap = $4 / 1048576}
+                    END {printf "none given; defaults chose %s with a maximum heap of %d MiB", gc, heap}')"
+        fi
+        if docker exec "$SWIFT_CTR" true >/dev/null 2>&1; then printf 'swift\t%s\n' "$(docker exec "$SWIFT_CTR" swift --version 2>&1 | head -1 | tr -d '\r"')"; fi
+    )"
 
     if [[ $stage == measure ]]; then
         printf '%s\n' "$FACTS" >"$WORK/facts"

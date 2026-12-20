@@ -93,6 +93,11 @@ in_build_image() {
     local flags=() commit
     [ -n "${RELEASE_RUSTFLAGS:-}" ] && flags=(-e "RELEASE_RUSTFLAGS=$RELEASE_RUSTFLAGS")
     [ -n "${CARGO_PROFILE_RELEASE_PANIC:-}" ] && flags+=(-e "CARGO_PROFILE_RELEASE_PANIC=$CARGO_PROFILE_RELEASE_PANIC")
+    # The lab invokes this image once per manifest. Select the pinned
+    # compiler directly so rustup does not fetch lint tools on every run.
+    if [[ ${LAB_PARALLEL:-0} == 1 ]]; then
+        flags+=(-e "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/rust-toolchain.toml")")
+    fi
     commit="${LATCHET_BUILD_COMMIT:-$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || true)}"
     if [ -n "$commit" ]; then
         flags+=(-e "LATCHET_BUILD_COMMIT=$commit")

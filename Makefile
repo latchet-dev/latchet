@@ -10,7 +10,7 @@
 #                   scripts/android-build.sh)
 #   make lab-image  build the lab container image
 #   make lab-up     start the lab topology
-#   make lab-all    run every lab scenario and write target/lab-work/lab.json
+#   make lab-all    run the lab and write target/lab-work-1/lab.json by default
 #   make bench      run the performance measurement
 #
 # scripts/check.Dockerfile is an image with every tool make check needs.

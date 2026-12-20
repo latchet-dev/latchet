@@ -151,6 +151,11 @@ pub async fn up_with(args: &Args, name: Option<&str>, gateway: bool) -> Result<N
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .try_init();
+    join(args, name, gateway).await
+}
+
+/// Join with the caller's subscriber and keep the event channel drained.
+pub async fn join(args: &Args, name: Option<&str>, gateway: bool) -> Result<Node, Error> {
     let mut builder = Node::builder().join_from_env().gateway(gateway);
     match args.values.get("state-dir") {
         Some(path) => builder = builder.state_dir(path),

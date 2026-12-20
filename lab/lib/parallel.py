@@ -60,15 +60,29 @@ def services(name):
         lans += "ejk"
     elif name in {"hole-punch", "symmetric", "roaming", "udp-blocked", "direct-same-lan",
                   "relay-failover", "cold-standby", "key-rotation", "cross-org",
-                  "cross-org-adversarial", "multi-replica", "shutdown-delivery"}:
+                  "cross-org-adversarial", "multi-replica", "shutdown-delivery", "sandbox"}:
         lans += "cdef"
         extra += ["node_c2", "node_standby"]
+    elif name in {"topology", "lock-issuance", "lock-members", "pq-kx", "interactive-under-load",
+                  "ambiguous-route", "proxy-protocol", "relay-limits", "relay-stats",
+                  "cross-org-audit", "subagent-delegation", "expose-extras"}:
+        lans += "e"
+    elif name.startswith(("tun-", "dns-")) or name in {
+            "tun", "daemon-cli", "access-requests", "up-guard", "systemd", "get-script",
+            "get-upgrade", "reinstall", "uninstall", "relay-e2e", "relay-pool",
+            "registration-rate", "token-brand", "approvals", "lock", "version-mismatch"}:
+        if name in {"tun-dns", "dns-split", "dns-conflict-hosts", "tun-fakeip-restart"}:
+            lans += "c"
+        if name in {"tun-fakeip", "tun-custom-names", "tun-routes", "tun-fakeip-churn",
+                    "tun-fakeip-ephemeral"}:
+            lans += "cd"
     else:
         lans += "cde"
     if name in {"peer-relay-chain", "relay-multihop", "control-failover"}:
         extra.append("node_standby")
     if name in {"systemd", "settings", "up-guard", "get-script", "get-upgrade",
-                "reinstall", "uninstall", "tun-dns", "dns-split"}:
+                "reinstall", "uninstall", "tun-dns", "dns-split", "dns-conflict-resolved",
+                "dns-conflict-readonly", "dns-resolved-stopped"}:
         extra.append("systemd")
     if name in {"proxy-protocol", "proxy-persist", "local-proxy", "local-proxy-pac",
                 "dns-split", "settings", "sdk-services", "expose-extras"}:
@@ -81,10 +95,13 @@ def run(slot, phase, names, row=None, **options):
                LAB_PHASE=phase, LAB_ROW=str(row), COMPOSE_PARALLEL_LIMIT="1")
     env.update(options)
     cmd = [LAB / "run-all.sh", "--exact", *names]
-    if phase in {"preflight", "down"}:
+    if phase == "preflight":
         cmd = [LAB / f"{phase}.sh"]
     elif phase in {"scenario", "probe"}:
         env.update(LAB_CPUSET=CPUS[slot], LAB_SERVICES=services(names[0]))
+        if env.get("SDK_MEMORY_STAGE") != "build":
+            env.update(LAB_DOCKER=shutil.which("docker"),
+                       PATH=f"{LAB}/lib/slot-bin:{env['PATH']}")
         if phase == "probe":
             env["LAB_PHASE"] = "scenario"
             env["SDK_MEMORY_SOURCE"] = str(ROOT / "target/memory-source")
@@ -97,43 +114,41 @@ def run(slot, phase, names, row=None, **options):
 
 
 CPUS = {}
-SHARDS = ["go", "kotlin", "rust cli", "python", "node swift"]
 
 
-def measure(slots, row):
-    start = time.monotonic()
-    paths = []
-    failed = False
-    with ThreadPoolExecutor(len(slots)) as pool:
-        tasks = []
-        for i, slot in enumerate(slots):
-            sdks = " ".join(SHARDS[i::len(slots)])
-            paths.append(str(slot))
-            tasks.append(pool.submit(run, slot, "probe", ["sdk-memory"],
-                                     SDK_MEMORY_SDKS=sdks, SDK_MEMORY_STAGE="measure"))
-        for task in tasks:
-            if task.exception():
-                print(task.exception(), file=sys.stderr)
-                failed = True
-    return run(slots[0], "scenario", ["sdk-memory"], row, SDK_MEMORY_STAGE="merge",
-               SDK_MEMORY_PARTS=" ".join(paths), SDK_MEMORY_FAILED=str(int(failed)),
-               LAB_ELAPSED=str(int(time.monotonic() - start)))
+def memory_jobs(limit):
+    # Go and Kotlin each do three cold starts per size. Give their large
+    # networks a head start when there are enough independent slots.
+    groups = ["node swift", "go", "kotlin", "rust cli", "python"]
+    count = min(limit, len(groups))
+    jobs = [(" ".join(groups[i::count]), "") for i in range(count)]
+    sizes = os.getenv("SDK_MEMORY_SIZES", "10 200").split()
+    if len(sizes) > 1:
+        for i in (1, 2):
+            if len(jobs) == limit:
+                break
+            jobs[i] = (groups[i], sizes[0])
+            jobs.append((groups[i], " ".join(sizes[1:])))
+    return jobs
 
 
-def schedule(pool, slots, names, tmp):
+def schedule(pool, slots, names, tmp, probes):
     pending = names.copy()
     active = {}
     failed = False
-    reserved = []
-    if "sdk-memory" in pending and not os.getenv("SDK_MEMORY_SDKS"):
+    remaining = len(probes)
+    if probes:
         pending.remove("sdk-memory")
-        reserved = slots[:len(SHARDS)]
-        print(f"slots {list(reserved)}: sdk-memory", flush=True)
-        task = pool.submit(measure, reserved, tmp / "sdk-memory")
-        active["sdk-memory", task] = slots[0]
+        started = time.monotonic()
+        probe_failed = False
+        for slot, (sdks, sizes) in zip(slots, probes):
+            print(f"slot {slot}: sdk-memory {sdks} {sizes}", flush=True)
+            task = pool.submit(run, slot, "probe", ["sdk-memory"], SDK_MEMORY_SDKS=sdks,
+                               SDK_MEMORY_STAGE="measure", SDK_MEMORY_PART_SIZES=sizes)
+            active[None, task] = slot
     while pending or active:
         for slot in slots:
-            if slot in active.values() or slot in reserved:
+            if slot in active.values() or (remaining and slot == slots[0]):
                 continue
             busy = {name for name, _ in active}
             blocked = set().union(*(group for group in GROUPS if group & busy))
@@ -141,15 +156,27 @@ def schedule(pool, slots, names, tmp):
             if name is None:
                 break
             pending.remove(name)
-            print(f"slot {slot}: {name}", flush=True)
+            label = " (dedicated)" if dedicated(name) else ""
+            print(f"slot {slot}: {name}{label}", flush=True)
             task = pool.submit(run, slot, "scenario", [name], tmp / name)
             active[name, task] = slot
         done, _ = wait([t for _, t in active], return_when=FIRST_COMPLETED)
         for name, task in list(active):
             if task in done:
                 slot = active.pop((name, task))
-                if name == "sdk-memory":
-                    reserved = []
+                if name is None:
+                    remaining -= 1
+                    if task.exception():
+                        print(task.exception(), file=sys.stderr)
+                        probe_failed = True
+                    if not remaining:
+                        parts = " ".join(map(str, slots[:len(probes)]))
+                        merge = pool.submit(run, slots[0], "scenario", ["sdk-memory"],
+                                            tmp / "sdk-memory", SDK_MEMORY_STAGE="merge",
+                                            SDK_MEMORY_PARTS=parts, SDK_MEMORY_FAILED=str(int(probe_failed)),
+                                            LAB_ELAPSED=str(int(time.monotonic() - started)))
+                        active["sdk-memory", merge] = slots[0]
+                    continue
                 failed |= task.result() != 0
                 logs = f"fail-logs/{name}"
                 dest = work(slots[0]) / logs
@@ -168,8 +195,7 @@ def work(slot):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    cores = cpu_sets()
-    parser.add_argument("-j", type=int, default=min(8, len(cores)))
+    parser.add_argument("-j", type=int)
     parser.add_argument("--update", type=Path)
     parser.add_argument("--exact", action="store_true")
     parser.add_argument("names", nargs="*")
@@ -179,8 +205,11 @@ def main():
         durations.update(estimates(args.update))
         TABLE.write_text(json.dumps(durations, sort_keys=True, indent=2) + "\n")
         return 0
+    cores = cpu_sets()
     first = int(os.getenv("LAB_SLOT", "1"))
-    if not args.j or args.j < 1 or first < 1 or first + args.j > 56:
+    if args.j is None:
+        args.j = min(8, len(cores), 56 - first)
+    if args.j < 1 or first < 1 or first + args.j > 56:
         parser.error("choose consecutive slots within 1..55")
     if any(k in os.environ for k in ("LAB_WORK_DIR", "LAB_WORK_SUBDIR", "LAB_LOCK",
                                      "LATCHET_LAB_PROJECT", "LAB_SUBNET_PREFIX",
@@ -202,7 +231,10 @@ def main():
         return 0
     output = work(first) / "lab.json"
     with ExitStack() as stack:
-        count = len(names) + (len(SHARDS) - 1 if "sdk-memory" in names else 0)
+        split_memory = ("sdk-memory" in names and not os.getenv("SDK_MEMORY_SDKS")
+                        and not os.getenv("SDK_MEMORY_SOURCE"))
+        probes = memory_jobs(args.j) if split_memory else []
+        count = len(names) + max(0, len(probes) - 1)
         slots = range(first, first + min(args.j, count))
         if len(slots) > len(cores):
             parser.error("each slot needs at least one CPU core")
@@ -222,22 +254,24 @@ def main():
             durations.update(estimates(output))
         ordered = sorted(names, key=lambda n: (-durations.get(n, float("inf")), n))
         started = time.monotonic()
-        with ThreadPoolExecutor(2) as builds:
-            if "sdk-memory" in names and not os.getenv("SDK_MEMORY_SDKS"):
+        with ThreadPoolExecutor(4) as builds:
+            if split_memory:
                 source = ROOT / "target/memory-source"
                 if source.exists():
                     shutil.rmtree(source)
                 shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(".git", "target", "node_modules", ".gradle", ".build"))
                 (source / "target").mkdir()
-                memory = builds.submit(run, first, "probe", ["sdk-memory"], SDK_MEMORY_STAGE="build")
-            run(first, "build", ordered)
-            if "sdk-memory" in names and not os.getenv("SDK_MEMORY_SDKS"):
-                memory.result()
+            # CLI and unwinding binaries have independent Cargo targets.
+            jobs = [builds.submit(run, first, phase, ordered) for phase in ("cli", "programs", "build")]
+            if split_memory:
+                jobs.append(builds.submit(run, first, "probe", ["sdk-memory"], SDK_MEMORY_STAGE="build"))
+            for job in jobs:
+                job.result()
         print(f"Build finished in {time.monotonic() - started:.1f}s", flush=True)
         started = time.monotonic()
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         with ThreadPoolExecutor(len(slots)) as pool:
-            failed = schedule(pool, slots, ordered, tmp)
+            failed = schedule(pool, slots, ordered, tmp, probes)
         print(f"Scenarios finished in {time.monotonic() - started:.1f}s", flush=True)
         rows = tmp / "rows.tsv"
         rows.write_bytes(b"".join((tmp / n).read_bytes() for n in sorted(names)))

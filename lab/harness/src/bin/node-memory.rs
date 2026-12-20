@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use latchet::{Error, Node, Target, TcpStream};
-use latchet_lab_harness::{emit, fail, io_error, misuse, up, Args, BUFFER};
+use latchet_lab_harness::{emit, fail, io_error, join, misuse, Args, BUFFER};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -75,7 +75,14 @@ async fn main() -> ExitCode {
     let name = args.value("name", "");
     let name = if name.is_empty() { None } else { Some(name) };
 
-    let node = match up(&args, name.as_deref()).await {
+    // Keep the harness's default error logging without linking its log
+    // directive parser into the measured process. The SDK has no subscriber.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+    let node = match join(&args, name.as_deref(), false).await {
         Ok(node) => node,
         Err(error) => return fail(&error),
     };

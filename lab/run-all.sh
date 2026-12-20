@@ -44,18 +44,6 @@ phase="${LAB_PHASE:-serial}"
 if [[ $phase == serial && ${LATCHET_SKIP_PREFLIGHT:-0} != 1 ]]; then
     bash "$LAB_DIR/preflight.sh" || exit 1
 fi
-topology_running() {
-    if [[ $phase == serial ]]; then
-        lab_compose ps --services --status running 2>/dev/null | grep -q .
-    else
-        # relay-dnat removes just its five containers on exit.
-        local running expected
-        running="$(lab_compose ps --services --status running | sort)" || return 1
-        expected="$(lab_compose config --services | sort)" || return 1
-        [[ -n $running && $running == "$expected" ]]
-    fi
-}
-
 # The last run may have left a daemon using an old inode. Publish whole
 # files by rename, including when fewer slots participate in this run.
 build_programs() (
@@ -67,8 +55,19 @@ build_programs() (
     mv "$staging"/* "$ROOT_DIR/target/$destination/"
 )
 
-if [[ $phase == build ]]; then
-    build_programs gnu x86_64-unknown-linux-gnu/release || exit 1
+if [[ $phase == programs ]]; then
+    build_programs gnu x86_64-unknown-linux-gnu/release
+    exit $?
+elif [[ $phase == cli ]]; then
+    build_programs gnu-cli x86_64-unknown-linux-gnu/release || exit 1
+    if selected profiles get-script get-upgrade; then
+        build_programs musl-cli x86_64-unknown-linux-musl/release || exit 1
+    fi
+    if selected systemd; then
+        build_programs panic-test panic-test/x86_64-unknown-linux-gnu/release || exit 1
+    fi
+    exit 0
+elif [[ $phase == build ]]; then
     if selected agent-kit node-sdk go-sdk shutdown-delivery sdk-regressions udp-languages python-sdk sandbox; then
         lab_dev_run /work bash bindings/python/build.sh || exit 1
     fi
@@ -89,13 +88,8 @@ if [[ $phase == build ]]; then
             -v "$ROOT_DIR/target/lab-go":/target -e CARGO_TARGET_DIR=/target \
             "$go_image" bash bindings/go/build.sh --targets "$targets" || exit 1
     fi
-    if selected profiles get-script get-upgrade; then
-        build_programs musl x86_64-unknown-linux-musl/release || exit 1
-    fi
-elif [[ $phase == serial ]] && ! topology_running; then
-    if [[ $phase == serial ]]; then
-        bash "$LAB_DIR/build-binaries.sh" || exit 1
-    fi
+elif [[ $phase == serial ]] && ! lab_compose ps --services --status running 2>/dev/null | grep -q .; then
+    bash "$LAB_DIR/build-binaries.sh" || exit 1
     bash "$LAB_DIR/up.sh" --no-check >/dev/null || exit 1
 fi
 if [[ $phase == scenario ]]; then
@@ -120,12 +114,8 @@ prepare_examples() {
             lab_dev_run /work bash examples/customer-connector/connector/build.sh --lab || exit 1
         fi
     fi
-    if selected systemd; then
-        if [[ $phase == build ]]; then
-            build_programs panic-test panic-test/x86_64-unknown-linux-gnu/release || exit 1
-        else
-            bash "$LAB_DIR/build-binaries.sh" panic-test || exit 1
-        fi
+    if [[ $phase == serial ]] && selected systemd; then
+        bash "$LAB_DIR/build-binaries.sh" panic-test || exit 1
     fi
     if selected subagent-delegation; then
         bash "$ROOT_DIR/examples/agent-subagents/build.sh" || exit 1

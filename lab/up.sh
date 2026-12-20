@@ -5,12 +5,20 @@
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 
+check="${1:-}"
 lab_build_image
 read -ra services <<<"${LAB_SERVICES:-}"
 enabled() {
     [[ ${#services[@]} == 0 || " ${services[*]} " == *" $1 "* ]]
 }
-lab_compose up -d --remove-orphans "${services[@]}"
+if [[ ${LAB_PHASE:-} == scenario ]]; then
+    # Compose starts independent services together even with a parallel
+    # limit. Bound the number of runc processes waiting on the system bus.
+    lab_compose up --no-start --remove-orphans "${services[@]}"
+    lab_compose ps -aq "${services[@]}" | xargs -r -n 1 -P 4 docker start >/dev/null
+else
+    lab_compose up -d --remove-orphans "${services[@]}"
+fi
 lab_wait_ready
 
 # Routers: default route out of the WAN side, then the NAT rules for their LAN.
@@ -115,6 +123,6 @@ enabled node_g && lab_set_default_route node_g "${LAB_NET_LAN_G}.10" || true
 enabled node_h && lab_set_default_route node_h "${LAB_NET_LAN_H}.10" || true
 # The IPv6-only node has no IPv4 address or route at all.
 enabled node_v6 && lab_set_default_route6 node_v6 "${LAB_NET6_LAN_V6}::10" || true
-if [ "${1:-}" != "--no-check" ]; then
+if [ "$check" != "--no-check" ]; then
     bash "$LAB_DIR/scenarios/topology.sh"
 fi

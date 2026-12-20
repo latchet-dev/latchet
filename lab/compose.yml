@@ -42,7 +42,6 @@ x-node-env: &node-env
 
 services:
   router_a:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-a
     init: true
@@ -56,7 +55,6 @@ services:
       lan_a:
         ipv4_address: ${LAB_NET_LAN_A:-172.31.0}.10
   router_b:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-b
     init: true
@@ -70,7 +68,6 @@ services:
       lan_b:
         ipv4_address: ${LAB_NET_LAN_B:-172.32.0}.10
   router_c:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-c
     init: true
@@ -84,7 +81,6 @@ services:
       lan_c:
         ipv4_address: ${LAB_NET_LAN_C:-172.33.0}.10
   router_d:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-d
     init: true
@@ -99,7 +95,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_D:-172.34.0}.10
 
   router_e:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-e
     init: true
@@ -114,7 +109,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_E:-172.35.0}.10
 
   router_f:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-f
     init: true
@@ -130,7 +124,6 @@ services:
 
   node_a:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-a
     init: true
@@ -146,7 +139,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_A:-172.31.0}.20
   node_a2:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-a2
     init: true
@@ -161,7 +153,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_A:-172.31.0}.21
   node_b:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-b
     init: true
@@ -177,7 +168,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_B:-172.32.0}.20
   node_b2:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-b2
     init: true
@@ -192,7 +182,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_B:-172.32.0}.21
   node_c:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-c
     init: true
@@ -207,7 +196,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_C:-172.33.0}.20
   node_c2:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-c2
     init: true
@@ -223,7 +211,6 @@ services:
 
   node_d:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-d
     init: true
@@ -239,7 +226,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_D:-172.34.0}.20
   node_wan:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-wan
     init: true
@@ -256,7 +242,6 @@ services:
 
   node_standby:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-standby
     init: true
@@ -270,7 +255,6 @@ services:
 
   node_e:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-e
     init: true
@@ -286,7 +270,6 @@ services:
 
   node_f:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-f
     init: true
@@ -302,7 +285,6 @@ services:
 
 
   proxy:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-proxy
     init: true
@@ -314,7 +296,6 @@ services:
         ipv4_address: ${LAB_NET_WAN:-172.30.0}.30
 
   router_g:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-g
     init: true
@@ -330,7 +311,6 @@ services:
 
   node_g:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-g
     init: true
@@ -345,7 +325,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_G:-172.37.0}.20
 
   router_h:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-h
     init: true
@@ -361,7 +340,6 @@ services:
 
   node_h:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-h
     init: true
@@ -376,7 +354,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_H:-172.38.0}.20
 
   router_v6:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-v6
     init: true
@@ -392,7 +369,6 @@ services:
 
   node_v6:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-v6
     init: true
@@ -407,7 +383,6 @@ services:
         ipv6_address: ${LAB_NET6_LAN_V6:-fd00:41}::20
 
   router_ds:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-ds
     init: true
@@ -425,7 +400,6 @@ services:
 
   node_ds:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-ds
     init: true
@@ -441,7 +415,6 @@ services:
         ipv6_address: ${LAB_NET6_LAN_DS:-fd00:42}::20
 
   router_i:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-i
     init: true
@@ -457,7 +430,6 @@ services:
 
   node_ll:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-ll
     init: true
@@ -472,7 +444,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_I:-172.42.0}.20
 
   router_j:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-j
     init: true
@@ -488,7 +459,6 @@ services:
 
   node_j:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-j
     init: true
@@ -503,7 +473,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_J:-172.43.0}.20
 
   router_k:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-k
     init: true
@@ -519,7 +488,6 @@ services:
 
   node_k:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-k
     init: true
@@ -534,7 +502,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_K:-172.44.0}.20
 
   router_l:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-l
     init: true
@@ -550,7 +517,6 @@ services:
 
   node_l:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-l
     init: true
@@ -565,7 +531,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_L:-172.45.0}.20
 
   router_m:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-m
     init: true
@@ -581,7 +546,6 @@ services:
 
   node_m:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-m
     init: true
@@ -596,7 +560,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_M:-172.46.0}.20
 
   router_p:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-p
     init: true
@@ -612,7 +575,6 @@ services:
 
   node_p:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-p
     init: true
@@ -628,7 +590,6 @@ services:
 
   node_p2:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-p2
     init: true
@@ -643,7 +604,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_P:-172.51.0}.21
 
   router_n:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-n
     init: true
@@ -658,7 +618,6 @@ services:
         ipv4_address: ${LAB_NET_MID_N:-172.48.0}.10
 
   router_ni:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-ni
     init: true
@@ -674,7 +633,6 @@ services:
 
   node_n:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-n
     init: true
@@ -689,7 +647,6 @@ services:
         ipv4_address: ${LAB_NET_LAN_N:-172.47.0}.20
 
   router_o:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-o
     init: true
@@ -704,7 +661,6 @@ services:
         ipv4_address: ${LAB_NET_MID_O:-172.50.0}.10
 
   router_oi:
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-router-oi
     init: true
@@ -720,7 +676,6 @@ services:
 
   node_o:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-o
     init: true
@@ -736,7 +691,6 @@ services:
 
   node_roam:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-node-roam
     init: true
@@ -759,7 +713,6 @@ services:
   # nothing else.
   systemd:
     environment: *node-env
-    cpuset: "${LAB_CPUSET:-}"
     image: ${LATCHET_LAB_IMAGE:-latchet-lab:local}
     container_name: ${LATCHET_LAB_PROJECT:-latchet-lab}-systemd
     # systemd has to be PID 1 here, so no init process in front of it.

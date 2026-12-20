@@ -31,8 +31,7 @@ cleanup() {
         exec_in 8 node_wan rm -f "$KEY" "$KEY.proof" "$KEY.policy" \
             "$SECRETS/limited" "$SECRETS/second" "$SECRETS/timed" "$SECRETS/observer" || true
     fi
-    # Tearing down all 40 lab containers and 21 bridge networks takes ~19s idle and >25s under load.
-    lab_compose_timeout 90 down --remove-orphans >/dev/null 2>&1 || true
+    timeout 90 bash "$LAB_DIR/down.sh" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 trap 'printf "lock-members: %s failed at line %s\n" "$step" "$LINENO" >&2' ERR
@@ -112,7 +111,7 @@ wait_until() {
     sleep "$((remaining + 1))"
 }
 
-lab_compose_timeout 90 down --remove-orphans >/dev/null
+timeout 90 bash "$LAB_DIR/down.sh" >/dev/null
 timeout 180 bash "$LAB_DIR/up.sh" --no-check >/dev/null
 
 step=locked-network
