@@ -784,16 +784,20 @@ def check_sdk_budget_guard_git(
         return [f"guard-base-ref: failed to read {base_spec}: {show.stderr.strip()}"]
     base_budgets = json.loads(show.stdout)
 
-    log = subprocess.run(
-        ["git", "-C", str(root), "log", "--format=%B%x1e", f"{base_ref}..HEAD", "--", rel_path],
-        capture_output=True,
-        text=True,
-        check=False,
+    revisions = subprocess.check_output(
+        ["git", "-C", str(root), "log", "--reverse", "--first-parent", "--format=%H",
+         f"{base_ref}..HEAD", "--", rel_path], text=True,
     )
-    if log.returncode != 0:
-        return [f"guard-base-ref: failed to read commit log for {base_ref}..HEAD: {log.stderr.strip()}"]
-    messages = [m for m in log.stdout.split("\x1e") if m.strip()]
-    return check_sdk_budget_increases(base_budgets, cur_budgets, messages)
+    problems = []
+    for revision in revisions.splitlines():
+        git = ["git", "-C", str(root), "show"]
+        message = subprocess.check_output([*git, "-s", "--format=%B", revision], text=True)
+        updated = json.loads(subprocess.check_output([*git, f"{revision}:{rel_path}"]))
+        for problem in check_sdk_budget_increases(base_budgets, updated, [message]):
+            problems.append(f"{revision[:12]}: {problem}")
+        base_budgets = updated
+    problems.extend(check_sdk_budget_increases(base_budgets, cur_budgets, []))
+    return problems
 
 
 def run_self_test() -> int:
@@ -1046,6 +1050,12 @@ def run_self_test() -> int:
         assert not check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo), (
             "git guard must allow SDK budget increase with SDK-BUDGET-APPROVED trailer"
         )
+
+        raised_sdk["sdk_size_increments"]["python"]["linux_x86_64"]["max_wheel_bytes"] += 100
+        bfile.write_text(json.dumps(raised_sdk), encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "commit", "-aq", "--no-gpg-sign", "-m", "raise wheel"], env=git_env, check=True)
+        problems = check_sdk_budget_guard_git(bfile, raised_sdk, base_sha, repo_root=repo)
+        assert len(problems) == 1 and "max_wheel_bytes" in problems[0], problems
 
     print(
         "check-size-budgets self-test: PASS (size, package, release, installer, idle memory, missing-entry, attribution, and SDK budget increase guard verified)"
