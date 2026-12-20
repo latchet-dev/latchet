@@ -45,11 +45,13 @@ with TUN by default for a fresh, persistent login as root or Administrator
 unless you request a local proxy. When a system or per-user service is
 installed and `--state-dir` is omitted, it saves the node identity in that
 service's state directory and starts the service if permitted (otherwise
-printing the start command). For an installed service, `--relay off` or
-`--relay on` saves the relay setting across restarts. The join key is used
+printing the start command). Login passes the name and saves `--tun` (with
+automatic DNS), `--local-proxy`, `--router`, `--gateway` and `--relay` across
+service restarts. Put other startup options in the service command or use
+a separate `--state-dir` to run in the foreground. The join key is used
 once and is never printed.
 
-It takes the options of `latchet up`, plus:
+Foreground login takes the options of `latchet up`. Both modes accept
 
 * `--server <url>` (`LATCHET_LOGIN_SERVER`, default `https://app.latchet.dev`).
 * `--no-browser`: print the link and code instead of opening the browser.

@@ -586,6 +586,26 @@ pub async fn login_command(
     }
     crate::cli::check_up_args(&args)?;
     if installed_service.is_some() {
+        if args.exit_node
+            || args.bypass_mark.is_some()
+            || args.tun_userspace
+            || args.dns == Some(crate::cli::DnsMode::ResolvConf)
+            || args.dns_listen.is_some()
+            || args.config.is_some()
+            || !args.expose.is_empty()
+            || !args.forward.is_empty()
+            || args.forward_bind.is_some()
+            || args.cross_org_dir.is_some()
+            || args.state_secret.is_some()
+            || args.status_configmap.is_some()
+            || args.hostname.is_some()
+        {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "The installed service can only take --name, --tun, --dns=auto, --local-proxy, --router, --gateway and --relay from login.",
+            )
+            .with_hint("Put other options in the service start command or use --state-dir with a separate directory."));
+        }
         ensure_state_dir_writable(&state_dir)?;
     }
 
@@ -749,14 +769,11 @@ async fn register_for_installed_service(
         state::save_preferences(&location, &preferences)?;
     }
 
-    let mut config = NodeConfig::new(location)
+    let config = NodeConfig::new(location)
         .with_daemon(true)
         .with_join(credential)
         .with_name(parsed_name)
         .with_router(args.router);
-    if let Some(cross_org_dir) = args.cross_org_dir {
-        config = config.with_cross_org_dir(cross_org_dir);
-    }
 
     let node = Node::start(config).await?;
     let assigned_name = node
