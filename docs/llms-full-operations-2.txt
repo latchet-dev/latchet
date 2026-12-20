@@ -61,7 +61,7 @@ daemon runs in the background.
 | --- | --- |
 | `--user` | Install without root, in `~/.local/bin`, with state in `~/.latchet`. |
 | `--tun` | Turn on TUN (see [Three ways to connect](operator/install.md#three-ways-to-connect)). Needs root, so it cannot be combined with `--user`. |
-| `--no-tun` | Use port forwarding without a virtual adapter. |
+| `--no-tun` | Skip TUN on first install. To turn it off on an existing system service, run `sudo latchet set tun off`. |
 | `--local-proxy` | Turn on the local HTTP proxy (see [Three ways to connect](operator/install.md#three-ways-to-connect)). Works with every other option. |
 | `--name <node-name>` | Set the node name. |
 | `--router` | Let this node forward traffic for the routes your policy allows. |
@@ -202,7 +202,7 @@ PowerShell.
 | `-Network <network>` | Preselect the network on the confirmation page. |
 | `-LocalProxy` | Turn on the local HTTP proxy. |
 | `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
-| `-NoTun` | Use port forwarding without a virtual adapter. |
+| `-NoTun` | Skip TUN on first install. To turn it off later, run `latchet set tun off` in PowerShell as an administrator. |
 
 With `-LocalProxy` and `-User` (without `-Ephemeral`), Latchet sets the current
 user's automatic proxy URL (PAC) when no other system proxy is active. Browsers

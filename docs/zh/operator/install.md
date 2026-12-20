@@ -1,4 +1,4 @@
-<!-- source-sha256: d2156e5be238ac238ecfde8bdd9e674473af9f359fd8a49bf6d6ba24826d83b2 -->
+<!-- source-sha256: 41b2536f539e3eadb6b0d9617e505b66efe4f456215c36b28a106b6493775da8 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -41,7 +41,7 @@ sudo latchet status
 | --- | --- |
 | `--user` | 不用 root，装到 `~/.local/bin`，状态放在 `~/.latchet`。 |
 | `--tun` | 开启 TUN（见[三种接入方式](#三种接入方式)）。需要 root，所以不能和 `--user` 一起用。 |
-| `--no-tun` | 使用端口转发，不装虚拟网卡。 |
+| `--no-tun` | 首次安装时不开启 TUN。已安装系统服务的机器用 `sudo latchet set tun off` 关闭 TUN。 |
 | `--local-proxy` | 开启本机 HTTP 代理（见[三种接入方式](#三种接入方式)）。可以和其他选项一起用。 |
 | `--name <node-name>` | 设置节点名。 |
 | `--router` | 允许这个节点按策略放行的路由替其他节点转发流量。 |
@@ -139,7 +139,7 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 | `-Network <network>` | 在确认页预先选中这个网络。 |
 | `-LocalProxy` | 开启本机 HTTP 代理。 |
 | `-Tun` | 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping <node-name>`。需要管理员权限，所以装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。 |
-| `-NoTun` | 使用端口转发，不装虚拟网卡。 |
+| `-NoTun` | 首次安装时不开启 TUN。要关闭 TUN，用管理员身份打开 PowerShell，运行 `latchet set tun off`。 |
 
 `-LocalProxy` 配合 `-User`（且不带 `-Ephemeral`）安装、本机又没有其他系统代理时，Latchet 会设置当前用户的自动代理 URL（PAC）。浏览器直接可用，不需要管理员权限。系统安装（SYSTEM 身份）和 `-Ephemeral` 节点不改代理设置，只打印 PAC 地址。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，运行 `latchet local-proxy --env | Invoke-Expression`。
 
