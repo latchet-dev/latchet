@@ -308,6 +308,7 @@ enum Socket {
 struct ServiceFlow {
     last: Arc<Mutex<(NodeId, u64)>>,
     node: crate::node::Node,
+    port: u16,
     outgoing: watch::Sender<Option<mpsc::Sender<Vec<u8>>>>,
     incoming: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
 }
@@ -353,7 +354,11 @@ impl UdpSocket {
                             if current.as_ref().unwrap().send(&packet).is_err(){current=None;}
                         }
                         data=async {current.as_ref().unwrap().recv().await},if current.is_some()=>match data {
-                            Some(data) if current.as_deref().is_some_and(eligible)=>{let _=tx.try_send(data);}
+                            Some(data) if current.as_deref().is_some_and(eligible) => {
+                                if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(data) {
+                                    node.record_udp_drop(UdpDropReason::ReceiveDropped, Some(lock(&updates).0), Some(port));
+                                }
+                            }
                             _=>current=None,
                         }
                     }
@@ -364,6 +369,7 @@ impl UdpSocket {
         let service = Socket::Service(Box::new(ServiceFlow {
             last,
             node: owner,
+            port,
             outgoing: watch::Sender::new(Some(outgoing)),
             incoming: tokio::sync::Mutex::new(incoming),
         }));
@@ -403,15 +409,23 @@ impl UdpSocket {
         let Some(tx) = outgoing.as_ref() else {
             return Err(ErrorObject::from_code(ErrorCode::Cancelled));
         };
-        if s.node.is_closed()
-            || s.node.is_closing()
-            || (data.len() <= MAX_PAYLOAD
-                && matches!(
-                    tx.try_send(data.to_vec()),
-                    Err(mpsc::error::TrySendError::Closed(_))
-                ))
-        {
+        if s.node.is_closed() || s.node.is_closing() {
             return Err(ErrorObject::from_code(ErrorCode::Cancelled));
+        }
+        if data.len() <= MAX_PAYLOAD {
+            match tx.try_send(data.to_vec()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Err(ErrorObject::from_code(ErrorCode::Cancelled));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    s.node.record_udp_drop(
+                        UdpDropReason::SendDropped,
+                        Some(self.peer()),
+                        Some(s.port),
+                    );
+                }
+            }
         }
         Ok(())
     }
