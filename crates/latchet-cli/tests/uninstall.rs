@@ -402,3 +402,24 @@ fn system_uninstall_without_root_reports_permission_denied_with_sudo_hint() {
         "hint should tell user to run with sudo: {err}"
     );
 }
+
+#[test]
+fn purge_refuses_a_live_sdk_identity() {
+    let dir = support::TempDir::new("uninstall-sdk");
+    let home = canonical_home(&dir);
+    let (_, _, state) = user_install_paths(&home);
+    std::fs::create_dir_all(&state).unwrap();
+    let key = state.join("node.key");
+    std::fs::write(&key, [1; 32]).unwrap();
+    let _owner = latchet_core::state::acquire_sdk_lock(
+        &latchet_core::state::StateLocation::directory(state),
+    )
+    .unwrap();
+    let (code, out, err) = run_in_home(
+        &home,
+        &["uninstall", "--user", "--purge", "--yes", "--json"],
+    );
+    assert!(key.exists());
+    assert_ne!(code, 0);
+    assert!(format!("{out}{err}").contains("SDK"));
+}
