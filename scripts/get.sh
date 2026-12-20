@@ -446,7 +446,11 @@ run_device_login() {
     # Sign in as the person running the installer, before anything is installed.
     # The key goes to a private file in the work directory, never to the output.
     rm -f "$work/login.env"
-    set -- "$login_bin" login --state-dir "$state_dir" --env-file "$work/login.env"
+    login_state=$state_dir
+    # The installer checked the system identity through sudo. The browser
+    # login only writes the grant and runs as the desktop user.
+    if [ "$user_mode" = false ] && [ "$root" = false ]; then login_state=$work; fi
+    set -- "$login_bin" login --state-dir "$login_state" --env-file "$work/login.env"
     if [ -n "$node_name" ]; then set -- "$@" --name "$node_name"; fi
     if [ -n "$node_kind" ] || [ "$effective_kind" = server ]; then set -- "$@" --kind "$effective_kind"; fi
     if [ -n "$network_id" ]; then set -- "$@" --network "$network_id"; fi
