@@ -89,7 +89,7 @@ class Node internal constructor(
     private val defaultTimeout: Duration,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
-    private val services: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+    private val services = ServiceHandles()
     private val listeners: MutableSet<Closeable> = ConcurrentHashMap.newKeySet()
 
     val isClosed: Boolean get() = closed.get()
@@ -127,8 +127,7 @@ class Node internal constructor(
                 record(error)
             }
         }
-        val held = services.toList()
-        services.clear()
+        val held = services.takeAll()
         for (service in held) {
             try {
                 Native.serviceFree(service)
@@ -400,8 +399,7 @@ class Node internal constructor(
     }
 
     private fun remember(service: Long) {
-        services.add(service)
-        if (closed.get() && services.remove(service)) Native.serviceFree(service)
+        if (!services.keep(service)) Native.serviceFree(service)
     }
 
     private fun requireTarget(target: String) {
@@ -507,4 +505,15 @@ class Listener internal constructor(
             node.forget(this)
         }
     }
+}
+
+// Close takes ownership of the list. Later registrations release their own handle.
+internal class ServiceHandles {
+    private var handles: MutableList<Long>? = mutableListOf()
+
+    @Synchronized
+    fun keep(service: Long): Boolean = handles?.add(service) ?: false
+
+    @Synchronized
+    fun takeAll(): List<Long> = handles.orEmpty().also { handles = null }
 }
