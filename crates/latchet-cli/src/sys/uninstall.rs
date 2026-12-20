@@ -2194,6 +2194,7 @@ pub fn purge_state_dir(
     state_dir: &Path,
     expected_uid: Option<u32>,
     preserve_proxy_backup: bool,
+    sdk_lock: Option<std::fs::File>,
     removed: &mut Vec<String>,
     skipped: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
@@ -2239,6 +2240,12 @@ pub fn purge_state_dir(
         .with_hint("Check directory permissions and try again.")
     })?;
 
+    let mut lock_path = None;
+    let mut remove = |path: &Path| match std::fs::remove_file(path) {
+        Ok(()) => removed.push(path.display().to_string()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => warnings.push(format!("Could not remove {}: {err}.", path.display())),
+    };
     for entry in entries {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
@@ -2286,19 +2293,25 @@ pub fn purge_state_dir(
             });
             continue;
         }
-        if !is_known_state_file(&name_str) {
+        // Keep the lock reachable until the identity is gone. Neither SDK
+        // file alone identifies a directory as Latchet state.
+        if name_str == naming::SDK_LOCK_FILE {
+            lock_path = Some(path);
+            continue;
+        }
+        if name_str != naming::SDK_PID_FILE && !is_known_state_file(&name_str) {
             skipped.push(SkippedItem {
                 path: path.display().to_string(),
                 reason: String::from("not a Latchet state file"),
             });
             continue;
         }
-        match std::fs::remove_file(&path) {
-            Ok(()) => removed.push(path.display().to_string()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => warnings.push(format!("Could not remove {}: {err}.", path.display())),
-        }
+        remove(&path);
     }
+    if let Some(path) = lock_path {
+        remove(&path);
+    }
+    drop(sdk_lock);
 
     if is_dir_empty(state_dir).unwrap_or(false) {
         match std::fs::remove_dir(state_dir) {
@@ -3085,6 +3098,7 @@ mod tests {
             &dir,
             current_uid(),
             false,
+            None,
             &mut vec![],
             &mut vec![],
             &mut vec![],
@@ -3111,6 +3125,7 @@ mod tests {
             &state_dir,
             current_uid(),
             false,
+            None,
             &mut removed,
             &mut skipped,
             &mut warnings,
@@ -3128,6 +3143,7 @@ mod tests {
             &state_dir,
             current_uid(),
             false,
+            None,
             &mut removed,
             &mut skipped,
             &mut warnings,

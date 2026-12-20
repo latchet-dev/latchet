@@ -46,6 +46,8 @@ fn uninstall_user_keeps_state_then_purge_removes_state() {
     }
     std::fs::create_dir_all(&state_dir).expect("mkdir state");
     std::fs::write(state_dir.join("node.key"), [0x11u8; 32]).expect("write key");
+    let location = latchet_core::state::StateLocation::directory(state_dir.clone());
+    drop(latchet_core::state::acquire_sdk_lock(&location).unwrap());
     std::fs::write(state_dir.join("node-config.json"), r#"{"router":false}"#).expect("write cfg");
 
     // 1. --json without --yes must refuse with confirmation_required.
