@@ -355,6 +355,16 @@ wait_for 60 'node_a to see k8s-sec' peer_has_port k8s-sec tcp:8080
 read -r sec_id_before sec_ip_before _ < <(peer_info k8s-sec)
 [ -n "$sec_id_before" ] && [ -n "$sec_ip_before" ]
 
+secret_cli() {
+    kc -n latchet-secret exec "$1" -- /usr/local/bin/latchet --state-dir /var/lib/latchet/node --json "${@:2}"
+}
+secret_has_optout() {
+    kc -n latchet-secret get secret latchet-sec-state -o jsonpath='{.data.node-config\.json}' |
+        base64 -d | grep -q '"relay":false'
+}
+secret_cli "$sec_pod_before" set relay off >/dev/null
+wait_for 30 'saved relay opt-out' secret_has_optout
+
 step='secret-mode-restart-id'
 kc -n latchet-secret delete secret latchet-join >/dev/null
 kc -n latchet-secret delete pod "$sec_pod_before" --wait=true >/dev/null
@@ -366,3 +376,6 @@ wait_for 60 'node_a to see recreated k8s-sec' peer_has_port k8s-sec tcp:8080
 read -r sec_id_after sec_ip_after _ < <(peer_info k8s-sec)
 [ "$sec_id_after" = "$sec_id_before" ]
 [ "$sec_ip_after" = "$sec_ip_before" ]
+
+step='secret-mode-restore-settings'
+secret_cli "$sec_pod_after" status | python3 -c 'import json,sys; assert json.load(sys.stdin)["settings"]["relay"] is False'
