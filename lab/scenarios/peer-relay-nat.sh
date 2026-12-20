@@ -187,8 +187,16 @@ sleep 0.5
 cli node_e "$STATE_B" expose add 9000 --target 127.0.0.1:9000 >/dev/null
 cli node_b "$STATE_A" forward add 19000 app-b:9000 >/dev/null
 
+peer_route() {
+    cli "$1" "$2" peers | python3 -c '
+import json, sys
+print(next((p.get("path") or "" for p in json.load(sys.stdin)["peers"] if p["name"] == sys.argv[1]), ""))
+' "$3"
+}
+
 # Trigger initial connection and wait for peer-relay path selection on R.
 peer_path=""
+reverse_path=""
 deadline=$((SECONDS + 45))
 while [ "$SECONDS" -lt "$deadline" ]; do
     lab_compose exec -T node_b python3 -c '
@@ -202,23 +210,18 @@ try:
 except Exception:
     pass
 ' >/dev/null 2>&1 || true
-    peer_path="$(cli node_b "$STATE_A" peers 2>/dev/null | python3 -c '
-import json, sys
-for p in json.load(sys.stdin).get("peers", []):
-    if p.get("name") == "app-b":
-        print(p.get("path") or "")
-        break
-' 2>/dev/null | tr -d '\r')"
-    if [ "$peer_path" = "peer-relay:${r_pr_id}" ]; then
+    peer_path="$(peer_route node_b "$STATE_A" app-b)"
+    reverse_path="$(peer_route node_e "$STATE_B" app-a)"
+    if [ "$peer_path" = "peer-relay:${r_pr_id}" ] && [ "$reverse_path" = "$peer_path" ]; then
         break
     fi
     sleep 1
 done
 
-if [ "$peer_path" = "peer-relay:${r_pr_id}" ]; then
+if [ "$peer_path" = "peer-relay:${r_pr_id}" ] && [ "$reverse_path" = "$peer_path" ]; then
     mark peer-relay-path true "$peer_path"
 else
-    mark peer-relay-path false "got=${peer_path:-none} expected=peer-relay:${r_pr_id}"
+    mark peer-relay-path false "A=${peer_path:-none},B=${reverse_path:-none} expected=peer-relay:${r_pr_id}"
 fi
 
 # Count embedded relay UDP RECV frames on egress, including IP and UDP headers.
@@ -339,6 +342,17 @@ done
 wait "$transfer" || ok=false
 sample_paths >>"$trace_dir/samples" || ok=false
 cat "$trace_dir/samples" >&2
+# A short echo can finish between samples. Require both copies of the payload
+# on R and bound platform traffic to a small allowance for control frames.
+if awk -v expected="peer-relay:${r_pr_id}" '
+    NR == 1 { peer = $4; platform = $5 }
+    $2 != expected || $3 != expected { wrong = 1 }
+    END { exit (wrong || $4 - peer < 2 * 8 * 1024 * 1024 || $5 - platform > 65536) }
+' "$trace_dir/samples"; then
+    mark transfer-path true
+else
+    mark transfer-path false "see path samples"
+fi
 meas="$(cat "$trace_dir/result")"
 if printf '%s' "$meas" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") else 1)' 2>/dev/null; then
     stats_str="$(printf '%s' "$meas" | python3 -c "import json,sys; d=json.load(sys.stdin); print(f'{d[\"mib_s\"]}MiB/s,p50={d[\"rtt_p50_ms\"]}ms,p95={d[\"rtt_p95_ms\"]}ms')")"

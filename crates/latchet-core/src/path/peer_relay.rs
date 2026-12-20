@@ -550,6 +550,7 @@ struct Cooldown {
 /// Outstanding end-to-end relayed `PING` awaiting a matching `PONG`.
 #[derive(Debug, Clone, Copy)]
 struct PendingRelayedPing {
+    send_nonce: Nonce,
     tx_id: [u8; TX_ID_LEN],
     relay_key: NodeId,
     peer: NodeId,
@@ -1256,6 +1257,15 @@ impl PeerRelayManager {
                     return actions;
                 }
                 let in_grace = entry.in_wake_grace(gone.dst, now);
+                if in_grace {
+                    // The relay answered this probe before the destination joined.
+                    // Do not count the same SEND again as loss after wake-up.
+                    if let Some(i) = self.pending_pings.iter().position(|p| {
+                        p.relay_key == relay_key && p.peer == gone.dst && p.send_nonce == gone.nonce
+                    }) {
+                        self.pending_pings.swap_remove(i);
+                    }
+                }
                 let active_for_relay = self
                     .peer_state(gone.dst)
                     .and_then(|p| p.active)
@@ -1288,7 +1298,7 @@ impl PeerRelayManager {
                     PATH_PING => {
                         if let Some(pong_bytes) = self.handle_relayed_ping(recv.src, &recv.payload)
                         {
-                            if let Some(send_action) =
+                            if let Some((send_action, _)) =
                                 self.encode_peer_relay_send(relay_key, recv.src, &pong_bytes, now)
                             {
                                 push_action(&mut actions, send_action);
@@ -1381,7 +1391,7 @@ impl PeerRelayManager {
             }
             return None;
         }
-        let action = self.encode_peer_relay_send(relay_key, peer_id, datagram, now)?;
+        let (action, _) = self.encode_peer_relay_send(relay_key, peer_id, datagram, now)?;
         let ps = self.peer_state_mut(peer_id);
         if let Some(active) = ps.active.as_mut() {
             if active.tx_without_rx_since.is_none() {
@@ -1970,11 +1980,13 @@ impl PeerRelayManager {
         let sig = self.signer.sign(&ping.signing_bytes());
         ping.sig.copy_from_slice(sig.as_ref());
         let ping_bytes = ping.encode();
-        let action = self.encode_peer_relay_send(relay_key, peer, &ping_bytes, now)?;
+        let (action, send_nonce) =
+            self.encode_peer_relay_send(relay_key, peer, &ping_bytes, now)?;
         if self.pending_pings.len() >= MAX_PENDING_PINGS {
             self.pending_pings.remove(0);
         }
         self.pending_pings.push(PendingRelayedPing {
+            send_nonce,
             tx_id,
             relay_key,
             peer,
@@ -2042,7 +2054,7 @@ impl PeerRelayManager {
         dst: NodeId,
         payload: &[u8],
         now: Instant,
-    ) -> Option<ClientAction> {
+    ) -> Option<(ClientAction, Nonce)> {
         if payload.is_empty() || payload.len() > MAX_PEER_RELAY_PAYLOAD {
             return None;
         }
@@ -2056,17 +2068,18 @@ impl PeerRelayManager {
             entry.record_send_nonce(nonce, dst);
             transport
         };
-        match transport {
-            LinkTransport::Direct(to) => Some(ClientAction::SendUdp { to, bytes }),
+        let action = match transport {
+            LinkTransport::Direct(to) => ClientAction::SendUdp { to, bytes },
             LinkTransport::Chained(idx) => {
                 let plat = self.known_platform_relays.get(usize::from(idx))?;
-                Some(ClientAction::SendViaPlatformRelay {
+                ClientAction::SendViaPlatformRelay {
                     platform_relay: plat.clone(),
                     peer_relay: relay_key,
                     bytes,
-                })
+                }
             }
-        }
+        };
+        Some((action, nonce))
     }
 
     #[inline(never)]
@@ -2501,8 +2514,28 @@ mod tests {
             });
         }
 
-        for i in 0..3u64 {
-            let t_send = t0 + Duration::from_secs(i * 3);
+        // The first probe reaches the relay before B has authenticated.
+        mgr_a
+            .relay_mut(&nid(&relay))
+            .unwrap()
+            .set_wake(nid(&node_b), t0);
+        let ClientAction::SendUdp { bytes, .. } = mgr_a
+            .send_relayed_ping(nid(&relay), nid(&node_b), t0)
+            .unwrap()
+        else {
+            panic!("expected UDP probe");
+        };
+        let (nonce, _, _) = RelaySend::decode_parts(&bytes).unwrap();
+        let gone = RelayMessage::PeerGone(latchet_proto::relay::PeerGone {
+            nonce,
+            dst: nid(&node_b),
+        })
+        .encode()
+        .unwrap();
+        mgr_a.on_udp_message(nid(&relay), addr, &gone, t0 + Duration::from_millis(1));
+
+        for i in 1..=3u64 {
+            let t_send = t0 + Duration::from_millis(i * 500);
             let ping_action = mgr_a
                 .send_relayed_ping(nid(&relay), nid(&node_b), t_send)
                 .expect("relayed ping");
@@ -2559,7 +2592,10 @@ mod tests {
             platform_loss_pct: Some(0.0),
             quic: None,
         }];
-        mgr_a.tick(t0 + Duration::from_secs(10), &inputs, &[]);
+        mgr_a.tick(t0 + Duration::from_millis(1600), &inputs, &[]);
+        assert!(mgr_a.has_active_peer_relay(*nid(&node_b).as_bytes()));
+        // A wake response must not turn into a probe timeout after selection.
+        mgr_a.tick(t0 + Duration::from_secs(3), &inputs, &[]);
         let active = mgr_a
             .active_path_info(*nid(&node_b).as_bytes())
             .expect("peer relay must be selected over 120ms platform relay");
