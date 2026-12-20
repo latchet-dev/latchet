@@ -385,6 +385,16 @@ final class LabTests: XCTestCase {
         XCTAssertLessThanOrEqual(after - before, 16, "descriptor leak: \(before) before, \(after) after")
     }
 
+    func testShutdownFromCancelledTaskClosesListeners() async throws {
+        let node = try await Latchet.up(name: "swiftcancel", ephemeral: true)
+        let listener = try await node.listen(port: 9431)
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await node.shutdown()
+        }.value
+        XCTAssertTrue(listener.isClosed)
+    }
+
     func testClosedNodeRefusesFurtherCalls() async throws {
         let (_, _) = try await LabNodes.shared.nodes()
         let extra = try await Latchet.up(name: "swiftextra", ephemeral: true, timeout: 90)
