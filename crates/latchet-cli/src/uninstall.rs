@@ -653,14 +653,26 @@ fn render_plan_text(plan: &UninstallPlan) -> String {
 }
 
 async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, ErrorObject> {
-    if plan.purge {
-        if let Some(sdk) = latchet_core::state::active_sdk_process(&plan.state_dir) {
-            return Err(protocol::sdk_process_running_error(
-                &plan.state_dir,
-                &sdk,
-                protocol::SdkCliAction::Logout,
-            ));
-        }
+    // Keep an existing SDK directory locked while offline logout waits and
+    // until purge has finished removing the identity.
+    let sdk_lock = if plan.purge && plan.state_dir_status == VerifyStatus::Ours {
+        std::fs::File::open(plan.state_dir.join(latchet_proto::naming::SDK_LOCK_FILE)).ok()
+    } else {
+        None
+    };
+    if let Some(file) = &sdk_lock {
+        file.try_lock_shared().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => ErrorObject::new(
+                ErrorCode::AlreadyRunning,
+                format!("An SDK process is using {}.", plan.state_dir.display()),
+            )
+            .with_hint("Stop the SDK node before uninstalling with --purge."),
+            std::fs::TryLockError::Error(error) => ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not lock the SDK state directory: {error}."),
+            )
+            .with_hint("Check the state directory permissions and try again."),
+        })?;
     }
     let mut removed = Vec::new();
     let mut skipped = Vec::new();

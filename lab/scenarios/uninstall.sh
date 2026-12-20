@@ -213,6 +213,25 @@ else
     fail_step system.legacy-offline-purge "could not copy the 0.2.0 daemon"
 fi
 
+# A supervised SDK reconnects while purge waits for an offline control server.
+if s sh -es -- "$(lab_binary node-wait)" "$LATCHET" <<'SH'
+dir=/tmp/sdk-restart
+systemd-run --unit=sdk-restart -p Restart=always -p RestartSec=2 \
+    sh -c 'export LATCHET_JOIN="$(cat /lab-secrets/uninstall-join.token)"; exec "$1" --state-dir "$2" --name sdk-restart --once' sh "$1" "$dir"
+trap 'systemctl stop sdk-restart' EXIT
+timeout 30 sh -c 'until test -s /tmp/sdk-restart/state.json && systemctl show sdk-restart -p SubState --value | grep -q auto-restart; do sleep 0.1; done'
+iptables -I OUTPUT -p tcp --dport 7300 -j DROP
+trap 'systemctl stop sdk-restart; iptables -D OUTPUT -p tcp --dport 7300 -j DROP' EXIT
+"$2" uninstall --user --state-dir "$dir" --purge --yes --json
+journalctl -u sdk-restart -o cat --no-pager | grep '"code":"already_running"'
+test ! -e "$dir/node.key"
+SH
+then
+    pass_step sdk.restart-during-purge
+else
+    fail_step sdk.restart-during-purge "SDK restart was not excluded during purge"
+fi
+
 # --- 2. Per-user install (--user) -> join -> proxy set -> uninstall -> purge -
 a sh -c '
 if [ -e /usr/bin/gsettings ] && ! grep -q uninstall-standin /usr/bin/gsettings 2>/dev/null; then
