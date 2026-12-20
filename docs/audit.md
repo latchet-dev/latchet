@@ -12,8 +12,8 @@ not the document or any traffic.
 ## Check one export
 
 Ask the operator for an export directory
-(`latchet-server admin audit export --out export`) and the log public key
-(`latchet-server admin audit key`). Get the key over a trusted channel and set
+(`latchet-server --data /var/lib/latchet admin audit export --out export`) and the log public key
+(`latchet-server --data /var/lib/latchet admin audit key`). Get the key over a trusted channel and set
 `LOG_KEY` to its 64 hexadecimal characters.
 
 ```sh

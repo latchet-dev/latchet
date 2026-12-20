@@ -233,24 +233,24 @@ On a self-hosted `latchet-server`, the operator runs these commands on the admin
 machine (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 
 - **Join key**: ask the operator to run
-  `latchet-server admin key create --tags <tags>` and pass the key in
+  `latchet-server --data /var/lib/latchet admin key create --tags <tags>` and pass the key in
   `LATCHET_JOIN` (the join key printed by `latchet-server init` also works for a
   first test on one machine).
 - **Check, propose and apply policy**:
 
   ```sh
-  latchet-server admin policy check latchet-policy.json
-  latchet-server admin policy propose latchet-policy.json
-  latchet-server admin policy apply '<proposal-id>' --yes-i-reviewed '<proposal-id>'
+  latchet-server --data /var/lib/latchet admin policy check latchet-policy.json
+  latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+  latchet-server --data /var/lib/latchet admin policy apply '<proposal-id>' --yes-i-reviewed '<proposal-id>'
   ```
 
   `policy check` prints one line per test with the number of node pairs it
   checked, the reachability changes and the `widening` flag; a test
   that matched no node passed without checking anything.
 - **Explain a denial**: the operator can run
-  `latchet-server admin policy explain <src> <dst> tcp:<port>`.
+  `latchet-server --data /var/lib/latchet admin policy explain <src> <dst> tcp:<port>`.
 - **Review node access requests**: after a node runs `latchet request`, the
-  operator runs `latchet-server admin requests list`, then
-  `latchet-server admin requests approve <id>` (which creates a pending policy
+  operator runs `latchet-server --data /var/lib/latchet admin requests list`, then
+  `latchet-server --data /var/lib/latchet admin requests approve <id>` (which creates a pending policy
   proposal to review and apply with `admin policy apply`) or
-  `latchet-server admin requests deny <id> --note "..."`.
+  `latchet-server --data /var/lib/latchet admin requests deny <id> --note "..."`.

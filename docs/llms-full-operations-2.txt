@@ -481,7 +481,7 @@ latchet uninstall --purge --yes --json
 * **Always kept:** application code and data, other services, any non-Latchet
   files, and the node's entry on the server (remove it on the **Nodes** tab of
   the panel at <https://app.latchet.dev>, or on a self-hosted server with
-  `latchet-server admin node remove <node-name>`).
+  `latchet-server --data /var/lib/latchet admin node remove <node-name>`).
 
 ### Manual uninstall (fallback)
 

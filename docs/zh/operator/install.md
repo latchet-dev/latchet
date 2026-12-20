@@ -1,4 +1,4 @@
-<!-- source-sha256: 41b2536f539e3eadb6b0d9617e505b66efe4f456215c36b28a106b6493775da8 -->
+<!-- source-sha256: 8ca187311f8386d72981db94a03b66df680779191cf638302d86023ce1b52da6 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -350,7 +350,7 @@ latchet uninstall --purge --yes --json
 
 * **默认会删**：`latchet` 二进制和后台自启服务（systemd unit 及 drop-in、launchd plist、或 Windows 计划任务和启动脚本）。同时恢复被改过的系统代理并清理 TUN 残留的 DNS/路由改动。符号链接和非 Latchet 安装的文件一律不动。
 * **默认保留（仅 `--purge` 删除）**：状态目录（`/var/lib/latchet`、`~/.latchet`、`%ProgramFiles%\Latchet\state` 或 `%LOCALAPPDATA%\Latchet\state`）和 `/etc/latchet`。
-* **始终不动**：应用代码和数据、其他服务、非 Latchet 文件，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server admin node remove <node-name>` 删除）。
+* **始终不动**：应用代码和数据、其他服务、非 Latchet 文件，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server --data /var/lib/latchet admin node remove <node-name>` 删除）。
 
 ### 手动卸载（兜底）
 
