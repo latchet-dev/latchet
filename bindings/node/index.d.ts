@@ -41,7 +41,7 @@ export interface PeerStatus {
   readonly peer: PeerInfo
   readonly online: boolean
   readonly paused: boolean
-  /** "direct", "relay:<id>", "relay-tcp:<id>", or null while no path exists. */
+  /** "direct", "relay:<id>", "relay-tcp:<id>", "peer-relay:<id>", "peer-relay-chained:<id>", or null while no path exists. */
   readonly path: string | null
   /** Smoothed round trip time of the path in milliseconds, when measured. */
   readonly rttMs: number | null
@@ -129,6 +129,7 @@ export type NodeEvent =
       /** The path to a peer was selected or changed. */
       readonly type: 'path_changed'
       readonly peer: string
+      /** Same values as PeerStatus.path, including "peer-relay:r1" and "peer-relay-chained:r1". */
       readonly path: string | null
       readonly rttMs: number | null
     }

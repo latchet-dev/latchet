@@ -146,7 +146,7 @@ pub struct PeerStatusObject {
     pub peer: PeerObject,
     pub online: bool,
     pub paused: bool,
-    /// "direct", "relay:<id>", "relay-tcp:<id>", or absent without a path.
+    /// "direct", "relay:<id>", "relay-tcp:<id>", "peer-relay:<id>", "peer-relay-chained:<id>", or absent without a path.
     pub path: Option<String>,
     pub rtt_ms: Option<u32>,
 }
@@ -198,7 +198,8 @@ pub struct EventObject {
     pub hint: Option<String>,
     /// Peer key, for path_changed and connection.
     pub peer: Option<String>,
-    /// Path text for path_changed: "direct", "relay:<id>" or "relay-tcp:<id>".
+    /// Path text for path_changed: "direct", "relay:<id>", "relay-tcp:<id>",
+    /// "peer-relay:<id>" or "peer-relay-chained:<id>".
     pub path: Option<String>,
     pub rtt_ms: Option<u32>,
     /// "tcp" or "udp", for connection.

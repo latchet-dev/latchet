@@ -17,6 +17,9 @@ use latchet::NodeEvent;
 use crate::types::state_text;
 
 /// What happened, as an async iterator.
+///
+/// A "path" event uses the same path strings as PeerStatus.path, including
+/// "peer-relay:r1" and "peer-relay-chained:r1".
 #[pyclass(module = "latchet._latchet")]
 pub struct EventStream {
     inner: Arc<tokio::sync::Mutex<Option<latchet::EventStream>>>,
