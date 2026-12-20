@@ -13,7 +13,7 @@ to the other. You need Python 3.9 or newer and an email address.
 
 ## 2. Create two join keys
 
-A join key lets one process join the network. Create one for each process.
+A join key lets one process join the network. Ask the network administrator to create one for each process. The administrator follows these steps:
 
 1. Open the network and select **Join keys**, then **New key**.
 2. Enter a name, leave **Uses** at **One node (single use)**, and select

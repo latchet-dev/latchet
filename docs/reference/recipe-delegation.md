@@ -7,9 +7,12 @@ join key per worker through the REST API, with an API token whose limits a
 person set first. Treat every join key as a credential (see the handling rules
 below). For self-hosted servers, see [Self-hosted](#self-hosted).
 
+The administrator provisions the orchestrator. Only the orchestrator requests
+worker keys. An agent receives its own key through `LATCHET_JOIN`.
+
 ## 1. Set the token limits
 
-In the panel (https://app.latchet.dev), open **API tokens** and create a token
+The network administrator opens **API tokens** in the panel and creates a token
 for the orchestrator with the `keys:create` scope, limited to the network. The
 token carries the limits every worker key must stay inside:
 
@@ -19,9 +22,9 @@ token carries the limits every worker key must stay inside:
 - `key_ephemeral_only`: when true, keys admit only ephemeral nodes.
 
 The panel asks the person to confirm their identity, because `keys:create` is a
-sensitive scope. Give the token to the orchestrator as `LATCHET_API_TOKEN`.
+sensitive scope. The administrator supplies the token to the orchestrator as `LATCHET_API_TOKEN`.
 
-## 2. Create one key per worker
+## 2. How the orchestrator requests a worker key
 
 A request outside the token limits fails with `token_limit`. Pass `ttl_seconds`
 to bound how long the key can admit a node, and pass `node_ttl_seconds` (60 to
@@ -44,7 +47,7 @@ The response contains the worker's key, shown only once:
 
 Set `LATCHET_JOIN` to the `key` value for the worker, as described in
 [Hand the key to the child without leaking
-it](#hand-the-key-to-the-child-without-leaking-it). Revoke an unused key under
+it](#hand-the-key-to-the-child-without-leaking-it). Ask the administrator to revoke unused keys under
 **Join keys** in the panel.
 
 To give a worker more access than its tags have, submit a policy proposal with a
@@ -97,7 +100,7 @@ above `key_max_ttl_seconds` and a request that omits `ephemeral_only` under
 | `delegation_ttl_denied` (self-hosted) | the lifetime exceeds the scope | ask for a shorter lifetime |
 | `delegation_limit` (self-hosted) | the orchestrator holds the maximum number of live children | wait for children to expire, or ask the human to raise the scope |
 | the child disappears while the task is still running | `node_ttl_seconds` expired, or a self-hosted orchestrator stopped | set `node_ttl_seconds` long enough for the task, and keep a self-hosted orchestrator alive |
-| the key appeared in a log or a commit | it was passed as an argument or printed | revoke the key under **Join keys** and issue a new one (on a self-hosted server, remove the orchestrator to drop its children, recreate the key and mint again) |
+| the key appeared in a log or a commit | it was passed as an argument or printed | ask the administrator to revoke and replace the key. On a self-hosted server, the administrator removes the orchestrator to drop its children before replacing the key |
 
 ## Self-hosted
 
@@ -115,7 +118,7 @@ orchestrator (tags: orchestrator, holds a delegable key)
 sandbox-1 (tags: agent, ephemeral, cannot delegate)
 ```
 
-Create the delegable key on the administration machine:
+The administrator creates the delegable key on the administration machine:
 
 ```sh
 latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
@@ -123,7 +126,7 @@ latchet-server admin key create --tags orchestrator --reusable --ttl 1h \
     --yes-delegable
 ```
 
-Review the scope before passing `--yes-delegable`. Without that flag the command
+The administrator reviews the scope before passing `--yes-delegable`. Without that flag the command
 prompts on a terminal and rejects non-interactive runs. The holder can only
 narrow three limits: tags (`delegation_tag_denied`), child lifetime
 (`delegation_ttl_denied`) and live children (`delegation_limit`). State the
@@ -163,5 +166,5 @@ Arguments: non-empty tags within the key's scope, lifetime (whole seconds in
 Python and Node.js, a `Duration` in Rust and Go) and maximum joins (default 1 in
 Python and Node.js). A minted child keeps its key in memory (ephemeral), cannot
 mint further tokens, never outlives the orchestrator and is removed with any
-unused tokens when the orchestrator is removed or expires. Inspect parent-child
+unused tokens when the orchestrator is removed or expires. The administrator can inspect parent-child
 nodes on the server with `latchet-server admin node list`.

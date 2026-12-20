@@ -66,8 +66,8 @@ production so the reloader does not create a second node.
 
 ## 3. Run it
 
-Create a join key under **Join keys** in the panel (https://app.latchet.dev),
-set it as `LATCHET_JOIN` for the service process, and start uvicorn from the
+Ask the administrator to supply a join key as `LATCHET_JOIN` for the service.
+Then start uvicorn from the
 project root:
 
 ```sh
@@ -78,8 +78,8 @@ Run one worker per node. For several workers, give each its own node name.
 
 ## 4. Prove it without a browser
 
-From a peer node that the policy allows to reach `api:8000` (approve the rule
-under **Access** in the panel):
+Ask the administrator to allow a peer to reach `api:8000`. Once approved,
+test from that peer:
 
 ```sh
 latchet doctor --json --connect api:8000     # real dial through the network

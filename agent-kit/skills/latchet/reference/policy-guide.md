@@ -252,8 +252,8 @@ See [Guardrails](guardrails.md) for denial handling rules.
 
 ## Self-hosted
 
-On a self-hosted `latchet-server`, set `SERVER_DATA_DIR` to the running
-server's data directory and run policy commands on the administration machine
+On a self-hosted `latchet-server`, the administrator sets `SERVER_DATA_DIR` to the running
+server's data directory and runs policy commands on the administration machine
 (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 
 ```sh

@@ -62,7 +62,7 @@ func main() {
 }
 ```
 
-The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Create the key under **Join keys** in the panel (https://app.latchet.dev), and keep it in the environment or a secret store. Never put it in `main.go`, a test fixture or a committed `.env`.
+The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Ask the administrator to supply it through the environment or a secret store. Never put it in `main.go`, a test fixture or a committed `.env`.
 
 `node.Listen` publishes the same port number the HTTP server would use, so peers
 address `api:8000`. The process opens no host port.

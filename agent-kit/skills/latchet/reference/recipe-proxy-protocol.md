@@ -75,8 +75,8 @@ docker run -d --name latchet-haproxy \
 
 ## Verify
 
-Approve a policy rule under **Access** in the panel that lets `client` reach
-`service` on `tcp:18081`. Start a second node with its own join key and wait
+Ask the administrator to let `client` reach
+`service` on `tcp:18081`. Once approved, start a second node with its own join key and wait
 until it is ready before starting the forward. Then send identity headers that
 the proxy must replace:
 

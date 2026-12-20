@@ -6,11 +6,14 @@ outside the limits are refused, and workers expire when their lifetime ends. See
 [Recipe: mint an identity for a sub-agent](recipe-delegation.md) for the full
 setup and the rules for handling keys.
 
+The administrator provisions the orchestrator. Only the orchestrator requests
+worker keys. An agent receives its own key through `LATCHET_JOIN`.
+
 ## 1. Set the limits
 
-In the panel (https://app.latchet.dev), open **API tokens** and create a token
+The network administrator opens **API tokens** in the panel and creates a token
 for the orchestrator with the `keys:create` scope, restricted to the network,
-and set these limits:
+and sets these limits:
 
 - `key_allowed_tags`: `["subagent"]`
 - `key_max_ttl_seconds`: `600`
@@ -21,7 +24,7 @@ Any key request outside these limits fails with `token_limit`.
 
 ## 2. Create scoped keys from the orchestrator
 
-Create one ephemeral join key per worker. Set `ttl_seconds` to bound how long
+The orchestrator requests one ephemeral join key per worker. Set `ttl_seconds` to bound how long
 the key can be used, and set `node_ttl_seconds` to bound how long the worker
 node stays active after registering:
 
@@ -46,7 +49,7 @@ Check active workers under **Nodes** in the panel.
 
 ## Self-hosted
 
-On a self-hosted server, restrict the orchestrator's join key with a delegation
+On a self-hosted server, the administrator restricts the orchestrator's join key with a delegation
 scope on the administration machine (see
 [Operate a Latchet server](../operator/server.md)):
 
@@ -70,5 +73,5 @@ let worker_token = node.mint_join_token(&["subagent"], Duration::from_secs(500),
 
 Requests outside the scope are rejected with `delegation_tag_denied`,
 `delegation_ttl_denied` or `delegation_limit`. Removing the orchestrator stops
-it and removes all of its children. Inspect active workers on the server with
+it and removes all of its children. The administrator can inspect active workers on the server with
 `latchet-server admin node list`.

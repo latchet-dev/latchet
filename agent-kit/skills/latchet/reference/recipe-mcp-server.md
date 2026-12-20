@@ -15,9 +15,8 @@ Keep the MCP server bound to `127.0.0.1`; the node makes it reachable.
 ## 2. Add the node
 
 Install the SDK (`pip install latchet` for Python or `npm install latchet` for
-Node.js; see [Installing an SDK](install-sdk.md)). Create a join key under
-**Join keys** in the panel (https://app.latchet.dev), pass it as
-`LATCHET_JOIN`, and add `latchet-state/` to `.gitignore`.
+Node.js; see [Installing an SDK](install-sdk.md)). Ask the administrator to supply a join key as
+`LATCHET_JOIN`. Add `latchet-state/` to `.gitignore`.
 
 Python, with the official `mcp` package:
 
@@ -55,8 +54,8 @@ actions through a tool wrapper; see [Guardrails](guardrails.md).
 
 ## 4. Prove it from a client node
 
-Approve a policy rule under **Access** in the panel allowing the client node to
-reach `db-tools` on `tcp:8080`. Then on the client node (see
+Ask the administrator to allow the client node to
+reach `db-tools` on `tcp:8080`. Once approved, test on the client node (see
 [Recipe: reach an in-network MCP server from an MCP client](recipe-mcp-client.md)):
 
 ```sh

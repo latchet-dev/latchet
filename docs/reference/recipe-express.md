@@ -59,8 +59,8 @@ open; for any other request it throws, and `caller()` returns `null`.
 
 ## 3. Run it
 
-Create a join key under **Join keys** in the panel (https://app.latchet.dev),
-set it as `LATCHET_JOIN` for the service process, then start the server:
+Ask the administrator to supply a join key as `LATCHET_JOIN` for the service.
+Then start the server:
 
 ```sh
 node server.js
@@ -71,8 +71,8 @@ process joins as a separate node.
 
 ## 4. Prove it
 
-Approve a policy rule under **Access** in the panel allowing the calling peer to
-reach `api` on `tcp:8000`, then test from that peer:
+Ask the administrator to allow the calling peer to reach `api` on `tcp:8000`.
+Once approved, test from that peer:
 
 ```sh
 latchet doctor --json --connect api:8000

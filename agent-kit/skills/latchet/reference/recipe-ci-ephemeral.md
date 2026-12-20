@@ -5,9 +5,9 @@ join key, and a node that disappears when the job ends.
 
 ## The join key
 
-Create an ephemeral-only join key in the panel (https://app.latchet.dev): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
+Ask the network administrator for an ephemeral-only join key. The administrator creates it in the panel (https://app.latchet.dev): open the network, select **Join keys**, then **New key**, choose the ephemeral/CI option, attach the job's tag (for example `ci`), and set the key lifetime and use limit.
 
-You can also create the key through the REST API with an API token that has the `keys:create` scope:
+The administrator can also create the key through the REST API with an API token that has the `keys:create` scope:
 
 ```sh
 curl -X POST -H "Authorization: Bearer $LATCHET_API_TOKEN" \
@@ -25,7 +25,7 @@ The response contains the key once:
 }
 ```
 
-Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it.
+Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Ask the administrator to put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it.
 
 ## The job
 
@@ -49,7 +49,7 @@ async def node():
 Rust: `Node::builder().join_from_env().ephemeral().build()`. Node.js:
 `up({ ephemeral: true })`.
 
-Set `ephemeral_only` on the join key as well as `ephemeral` in the SDK. A node
+Ask for an `ephemeral_only` key and set `ephemeral` in the SDK. A node
 that joined with an ordinary key stays in the network after the job until it is
 removed, even if it keeps its key in memory.
 
@@ -87,7 +87,7 @@ latchet doctor --json --connect db:5432
 
 ## Self-hosted
 
-On a self-hosted server, create the ephemeral join key on the administration
+On a self-hosted server, the administrator creates the ephemeral join key on the administration
 machine (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 
 ```sh

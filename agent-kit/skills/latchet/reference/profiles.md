@@ -108,7 +108,7 @@ Self-hosted Git service with an HTTP web UI and API, plus an optional SSH server
 
 | Port | Protocol | Why |
 | --- | --- | --- |
-| 22 | tcp | The SSH side of Gitea is a second authentication surface with its own keys. Publish HTTP on 3000 by default; if SSH is needed, put it on its own tagged node and approve that tag separately. |
+| 22 | tcp | The SSH side of Gitea is a second authentication surface with its own keys. Publish HTTP on 3000 by default; if SSH is needed, put it on its own tagged node and ask the administrator to approve that tag separately. |
 
 **Policy fragment:** generate with `scripts/profile render gitea --client node:app --server node:gitea`.
 

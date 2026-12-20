@@ -173,7 +173,7 @@ are refused.
 
 ## Self-hosted
 
-On a self-hosted server, manage node tags and policy proposals on the
+On a self-hosted server, the administrator manages node tags and policy proposals on the
 administration machine (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 
 ```sh

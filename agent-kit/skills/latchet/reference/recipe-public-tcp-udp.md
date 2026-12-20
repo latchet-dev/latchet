@@ -5,6 +5,9 @@ server, reachable from the public internet. Public ingress on the hosted service
 (https://app.latchet.dev) is HTTPS-only, so raw TCP and UDP go through your own
 nginx and firewall on a machine that joins the network.
 
+The network administrator reviews and applies each proposal. The operator
+configures nginx and the firewall. Agents can draft changes for review.
+
 ## Architecture
 
 Run a Latchet node on a machine you control that has a public IP (`edge`). Use
@@ -62,7 +65,7 @@ entries in `rules`, `tests`, `routes` and `endpoints`):
 
 Submit the updated document as a proposal in the panel (**Access**) or through
 the REST API (`POST /api/v1/orgs/<org>/networks/<network>/proposals` with
-`{"document": <policy>}`), review the diff, and select **Approve and apply**.
+`{"document": <policy>}`). Ask the administrator to review the diff and select **Approve and apply**.
 
 ### 3. Forward the port onto loopback on the public node
 
@@ -145,7 +148,7 @@ and add this rule and tests without removing existing `rules`, `routes` or
 ```
 
 Submit the updated document as a proposal in the panel (**Access**) or through
-`POST .../proposals`, review the diff, and select **Approve and apply**.
+`POST .../proposals`. Ask the administrator to review the diff and select **Approve and apply**.
 
 ### 3. Forward UDP onto a distinct loopback port on the public node
 
@@ -196,7 +199,7 @@ address. To pass the external client's real IP to a PROXY-aware TCP backend on
 
 2. Start from the active policy under **Access** in the panel (or `GET .../policy`),
    add `{"src": ["node:edge"], "dst": ["node:app"], "ports": ["tcp:8081"]}` and
-   allow/deny tests, submit the proposal, and select **Approve and apply**.
+   allow/deny tests, submit the proposal, and wait for administrator approval.
 
 3. Forward `127.0.0.1:18081` on `edge` to `app:8081`:
 
@@ -272,7 +275,7 @@ public ports:
 
 ## Self-hosted
 
-On a self-hosted server, export, check, propose and apply policy changes on the
+On a self-hosted server, the administrator exports, checks, proposes and applies policy changes on the
 administration machine (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 
 ```sh

@@ -81,9 +81,9 @@ Explain each part to the human before they propose it:
 - **src**: the vendor nodes or tags, not `*`. A tag is for "every node of this
   kind", which is a decision the customer makes.
 
-A new route always widens access. Submit the full policy document as a proposal
+A new route always widens access. Ask the customer’s administrator to submit the full policy document as a proposal
 in the panel (**Access**) or through `POST /api/v1/orgs/<org>/networks/<network>/proposals`,
-review the widening report with the human, and wait for them to select
+review the widening report and select
 **Approve and apply**.
 
 Never add an exit route (`0.0.0.0/0`) as part of this: that would let the vendor
@@ -150,7 +150,7 @@ SSLRequest or fetch a known response from an internal HTTP service.
 
 ## Self-hosted
 
-On a self-hosted server, check, propose and apply the policy draft on the
+On a self-hosted server, the customer’s administrator checks, proposes and applies the policy draft on the
 administration machine (see [Operate a Latchet server](../operator/server.md)):
 
 ```sh

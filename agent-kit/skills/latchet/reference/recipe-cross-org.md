@@ -18,6 +18,9 @@ authorization covers. The wire format is in
 | route to the connector | vendor network's policy | vendor approves |
 | vendor code (`dial_via`) | vendor application | you |
 
+The customer and vendor administrators perform the setup, signing and
+revocation steps below. Agents work on the vendor application.
+
 Only the two offline keys, the CAK and the VAK, can sign an authorization.
 
 ## 1. Exchange the public halves and the connector key
@@ -127,7 +130,7 @@ refused, and narrowing means signing a new authorization.
 
 ## Self-hosted
 
-Self-hosted control servers can also inspect node keys and record signed
+Self-hosted administrators can also inspect node keys and record signed
 authorizations in their approval logs (see
 [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 

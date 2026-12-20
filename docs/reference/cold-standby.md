@@ -1,7 +1,7 @@
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Running a standby control plane
 
-This page applies to **self-hosted** `latchet-server` deployments (hosted
+These steps are for the server administrator. This page applies to **self-hosted** `latchet-server` deployments (hosted
 networks at `https://app.latchet.dev` manage control-plane availability for
 you). It describes **cold standby**: one primary `latchet-server` runs, a
 second machine holds a restored copy, and an operator switches them manually.

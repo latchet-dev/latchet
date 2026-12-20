@@ -225,7 +225,7 @@ Give the human:
 
 ## Self-hosted
 
-On a self-hosted `latchet-server`, run these commands on the administration
+On a self-hosted `latchet-server`, the operator runs these commands on the administration
 machine (see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 
 - **Join key**: ask the operator to run
