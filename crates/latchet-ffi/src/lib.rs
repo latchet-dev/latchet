@@ -57,6 +57,7 @@ static TRACK_ALLOC: track_alloc::TrackAlloc = track_alloc::TrackAlloc;
 use std::ffi::c_char;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -565,7 +566,7 @@ struct Bridged {
 /// `wanted` says whether the caller asked for a stream handle; without one
 /// nothing is registered and there is nothing to release.
 fn spawn_bridge<S>(
-    stream: S,
+    mut stream: S,
     ack: Option<latchet::SendAck>,
     wanted: bool,
 ) -> Result<Bridged, FfiError>
@@ -586,12 +587,23 @@ where
             "A local socket pair could not be created: {error}."
         )),
     })?;
-    let handle = if wanted {
-        registry().insert(Entry::Stream(Arc::new(StreamState { ack })))
-    } else {
-        0
-    };
-    runtime.spawn(bridge::run(stream, local));
+    let state = wanted.then(|| {
+        Arc::new(StreamState {
+            ack,
+            ..Default::default()
+        })
+    });
+    let handle = state
+        .as_ref()
+        .map_or(0, |s| registry().insert(Entry::Stream(s.clone())));
+    runtime.spawn(async move {
+        // Record failure before dropping the stream can finish a short send.
+        if bridge::run(&mut stream, local).await.is_err() {
+            if let Some(state) = state {
+                state.copy_failed.store(true, Ordering::Release);
+            }
+        }
+    });
     Ok(Bridged { handle, descriptor })
 }
 
@@ -1821,6 +1833,12 @@ pub unsafe extern "C" fn latchet_stream_wait_closed(
             "Waiting for the peer to acknowledge the stream",
             async move { ack.wait().await },
         )?;
+        if state.copy_failed.load(Ordering::Acquire) {
+            return Err(FfiError::protocol(
+                latchet::Error::new(latchet::ErrorCode::IoError, "The local socket copy failed.")
+                    .with_hint("Keep the descriptor open until the send is acknowledged."),
+            ));
+        }
         Ok(())
     })
 }
