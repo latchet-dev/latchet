@@ -1588,10 +1588,7 @@ impl PeerRelayManager {
             let active_degraded = eff_input
                 .direct_loss_pct
                 .is_some_and(|l| l >= DEGRADED_LOSS_PCT)
-                || eff_input
-                    .platform_loss_pct
-                    .is_some_and(|l| l >= DEGRADED_LOSS_PCT)
-                || eff_input.platform_rtt_ms.is_some_and(|r| r >= 150.0);
+                || eff_input.direct_rtt_ms.is_some_and(|r| r >= 150.0);
             if !eff_input.direct_ready || active_degraded {
                 for &r in eligible_relays {
                     if self.relay(&r).is_some_and(RelayEntry::is_idle) {
@@ -2763,9 +2760,9 @@ mod tests {
             direct_ready: true,
             direct_rtt_ms: Some(15.0),
             direct_loss_pct: None,
-            platform_ready: false,
+            platform_ready: true,
             platform_tcp: false,
-            platform_rtt_ms: None,
+            platform_rtt_ms: Some(200.0),
             platform_loss_pct: None,
             quic: Some(PeerQuicStats {
                 rtt_us: 15_000,
