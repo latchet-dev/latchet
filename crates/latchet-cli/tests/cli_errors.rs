@@ -504,32 +504,36 @@ fn json_parse_errors_output_stable_json_and_exit_one() {
     assert!(sep_err.contains("unexpected argument"), "{sep_err}");
 }
 
-#[cfg(unix)]
-#[test]
-fn doctor_report_file_is_owner_only_0600() {
-    use std::os::unix::fs::PermissionsExt;
+mod sys {
+    #[cfg(unix)]
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn doctor_report_file_is_owner_only_0600() {
+        use std::os::unix::fs::PermissionsExt;
 
-    let directory = support::TempDir::new("doctor-report-mode");
-    let dir = directory.path().to_str().expect("path");
-    let report_file = directory.path().join("diag-mode.json");
-    let (_code, _stdout, _stderr) = run(&[
-        "doctor",
-        "--json",
-        "--state-dir",
-        dir,
-        "--report",
-        report_file.to_str().expect("report path"),
-    ]);
-    let mode = std::fs::metadata(&report_file)
-        .expect("report metadata")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(
-        mode, 0o600,
-        "diagnostic report must be mode 0600, got {:o}",
-        mode
-    );
+        let directory = support::TempDir::new("doctor-report-mode");
+        let dir = directory.path().to_str().expect("path");
+        let report_file = directory.path().join("diag-mode.json");
+        let (_code, _stdout, _stderr) = run(&[
+            "doctor",
+            "--json",
+            "--state-dir",
+            dir,
+            "--report",
+            report_file.to_str().expect("report path"),
+        ]);
+        let mode = std::fs::metadata(&report_file)
+            .expect("report metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "diagnostic report must be mode 0600, got {:o}",
+            mode
+        );
+    }
 }
 
 #[test]
