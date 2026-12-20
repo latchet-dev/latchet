@@ -357,7 +357,14 @@ bootstrap=false
 bootstrap_file=/etc/latchet/join.env
 if [ "$user_mode" = true ]; then bootstrap_file=$state_dir/join.env; fi
 new_binary=
+resume_user=
 cleanup() {
+    case "$resume_user" in
+        systemd) prev_systemctl start latchet.service ;;
+        launchd) launchctl bootstrap "gui/$prev_uid" "$prev_service" ;;
+        background)
+            as_prev_user sh -c 'umask 022; exec nohup "$1" up --state-dir "$2" --json >>"$2/latchet.log" 2>&1' sh "$prev_bin" "$prev_state" </dev/null >/dev/null 2>&1 & ;;
+    esac
     if [ "$bootstrap" = true ]; then state_run rm -f "$bootstrap_file"; fi
     if [ -n "$new_binary" ]; then run_install rm -f "$new_binary"; fi
     rm -rf "$work"
@@ -726,7 +733,9 @@ prev_systemctl() {
         systemctl --user "$@"
     fi
 }
-retire_user_install() {
+prepare_user_install() {
+    bin_ours=false
+    service_ours=false
     prev_user=$(id -un)
     prev_home=${HOME:-}
     caller_user=${SUDO_USER:-${DOAS_USER:-}}
@@ -754,8 +763,6 @@ retire_user_install() {
     else
         prev_service=$prev_home/.config/systemd/user/latchet.service
     fi
-    bin_ours=false
-    service_ours=false
     if { [ -e "$prev_bin" ] || [ -L "$prev_bin" ]; } && ! same_path "$prev_bin" "$binary"; then
         if owned_dir_chain "$prev_home" .local bin &&
             [ -f "$prev_bin" ] && [ ! -L "$prev_bin" ] && [ "$(path_uid "$prev_bin")" = "$prev_uid" ]; then
@@ -793,10 +800,33 @@ retire_user_install() {
         fi
     fi
     [ "$bin_ours" = true ] || [ "$service_ours" = true ] || return 0
+    # An online node loses its saved identity when replaced under the same name.
+    if [ "$service_ours" = true ]; then
+        if [ "$platform" = darwin ]; then
+            if launchctl bootout "gui/$prev_uid/$agent_label" 2>/dev/null; then resume_user=launchd; fi
+        elif prev_systemctl is-active --quiet latchet.service 2>/dev/null; then
+            prev_systemctl stop latchet.service
+            resume_user=systemd
+        fi
+    fi
+    prev_pids=$(daemon_pids "$prev_state")
+    if [ -n "$prev_pids" ]; then
+        if [ -z "$resume_user" ] && [ "$bin_ours" = true ]; then resume_user=background; fi
+        # shellcheck disable=SC2086
+        as_prev_user kill -TERM $prev_pids 2>/dev/null || true
+        waited=0
+        while [ "$waited" -lt 30 ] && [ -n "$(daemon_pids "$prev_state")" ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
+}
+
+retire_user_install() {
+    resume_user=
     service_removed=false
     if [ "$service_ours" = true ]; then
         if [ "$platform" = darwin ]; then
-            launchctl bootout "gui/$prev_uid/$agent_label" >/dev/null 2>&1 || true
             if owned_dir_chain "$prev_home" Library LaunchAgents &&
                 [ -f "$prev_service" ] && [ ! -L "$prev_service" ] && [ "$(path_uid "$prev_service")" = "$prev_uid" ] &&
                 as_prev_user rm -f -- "$prev_service"; then
@@ -828,18 +858,6 @@ retire_user_install() {
             fi
             prev_systemctl daemon-reload >/dev/null 2>&1 || true
         fi
-    fi
-    # A node of that state directory still running (no service manager, or one
-    # started by hand) would keep the old binary alive.
-    prev_pids=$(daemon_pids "$prev_state")
-    if [ -n "$prev_pids" ]; then
-        # shellcheck disable=SC2086
-        as_prev_user kill -TERM $prev_pids 2>/dev/null || true
-        waited=0
-        while [ "$waited" -lt 30 ] && [ -n "$(daemon_pids "$prev_state")" ]; do
-            sleep 1
-            waited=$((waited + 1))
-        done
     fi
     removed=
     if [ "$bin_ours" = true ]; then
@@ -1097,6 +1115,9 @@ case "$mode" in
         fi ;;
 esac
 }
+if [ "$configured" = true ] && [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then
+    prepare_user_install
+fi
 start_service
 
 if [ "$configured" = false ]; then
@@ -1267,7 +1288,7 @@ if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_k
     fi
 fi
 [ -s "$work/status" ] || report_connect_failure
-# Keep the user service available until its replacement has connected.
+# Remove the old files only once the replacement has connected.
 if [ "$user_mode" = false ] && [ "$ephemeral" = false ]; then retire_user_install; fi
 if [ "$bootstrap" = true ]; then
     state_run rm -f "$bootstrap_file"
