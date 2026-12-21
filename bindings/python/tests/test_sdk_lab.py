@@ -536,6 +536,7 @@ def test_python_dials_a_cli_daemon_node(lab, tmp_path):
             published = json.loads(expose.output.read_text(encoding="utf-8"))
             assert published.get("overlay_port") == PORT_CLI, published
             async with joined(unique("pycli")) as node:
+                await wait_for_peer(node, name)
                 conn = await asyncio.wait_for(node.dial(name, PORT_CLI), TIMEOUT)
                 payload = pattern(b"latchet-cli", 32 * 1024)
                 try:
