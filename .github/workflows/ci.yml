@@ -209,6 +209,8 @@ jobs:
           }
 
           $oldBase = $env:LATCHET_DOWNLOAD_BASE
+          $oldUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $oldPath = $env:Path
           try {
             $deadline = [DateTime]::UtcNow.AddSeconds(15)
             while (-not (Test-Path -LiteralPath $portFile -PathType Leaf)) {
@@ -284,7 +286,23 @@ jobs:
               throw "Installed version '$reported' does not match this build '$built' (workspace $workspaceVersion)"
             }
             Write-Output "Verified installed binary: $reported"
+
+            # The installer ran in a child process. Give the new shell the persisted user PATH.
+            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            $env:Path = "$oldPath;$userPath"
+            $resolved = powershell -NoProfile -Command "(Get-Command latchet).Source"
+            if ($LASTEXITCODE -ne 0 -or $resolved -ne $installedExe) { throw "PowerShell found '$resolved' instead of '$installedExe'." }
+            $again = Invoke-Installer
+            if ($again.ExitCode -eq 0 -or -not $again.Text.Contains($allowed[0])) { throw "Reinstall failed before discovery: $($again.Text)" }
+            $entries = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+            if (@($entries | Where-Object { $_.TrimEnd('\') -ieq $installDir }).Count -ne 1) { throw 'Expected one Latchet entry on the user PATH.' }
+
+            & $installedExe uninstall --user --yes
+            if ($LASTEXITCODE -ne 0) { throw 'Per-user uninstall failed.' }
+            if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $oldUserPath) { throw 'Uninstall did not restore the user PATH.' }
           } finally {
+            $env:Path = $oldPath
+            [Environment]::SetEnvironmentVariable('Path', $oldUserPath, 'User')
             $env:LATCHET_DOWNLOAD_BASE = $oldBase
             if ($job) {
               Stop-Job -Job $job -ErrorAction SilentlyContinue

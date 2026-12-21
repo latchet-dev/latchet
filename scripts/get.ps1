@@ -72,6 +72,27 @@ if ($Ephemeral) {
     $User = $true
 }
 
+$installRoot = if ($User) { [Environment]::GetFolderPath('LocalApplicationData') } else { [Environment]::GetFolderPath('ProgramFiles') }
+$installDir = Join-Path $installRoot 'Latchet'
+if ($Ephemeral) { $installDir = Join-Path $installDir 'temporary' }
+
+function Update-LatchetPath {
+    param([string]$Directory, [string[]]$Scopes, [switch]$Remove)
+    foreach ($scope in $Scopes) {
+        $current = [Environment]::GetEnvironmentVariable('Path', $scope)
+        $entries = $current -split ';'
+        $others = @($entries | Where-Object { $_.TrimEnd('\') -ine $Directory })
+        if ($Remove) {
+            if ($others.Count -eq $entries.Count) { continue }
+            $next = $others -join ';'
+        } else {
+            if ($others.Count -ne $entries.Count) { continue }
+            $next = if ($current) { "$current;$Directory" } else { $Directory }
+        }
+        [Environment]::SetEnvironmentVariable('Path', $next, $scope)
+    }
+}
+
 # Starts the administrator copy of the installer. This is the one place that
 # shows the Windows permission prompt.
 function Start-LatchetElevated {
@@ -213,8 +234,16 @@ if (-not $User) {
         if ($global:LatchetElevated) { throw 'The window did not get administrator rights. Run the installer with -User, or sign in as an administrator.' }
         $selfText = Get-LatchetSelfText
         Write-Output 'Latchet needs administrator rights. Windows will ask once; choose Yes.'
+        # UAC can use a different account, so only the caller can update its user PATH.
+        $userDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Latchet'
+        $userExe = Join-Path $userDir 'latchet.exe'
+        $hadUserCopy = Test-Path -LiteralPath $userExe -PathType Leaf
         $code = Invoke-LatchetElevated -ScriptText $selfText -Bound $PSBoundParameters -JoinKey $Key
         if ($code -eq 0) {
+            if ($hadUserCopy -and -not (Test-Path -LiteralPath $userExe)) {
+                Update-LatchetPath $userDir User,Process -Remove
+            }
+            Update-LatchetPath $installDir Process
             Write-Output 'The installer finished in the administrator window.'
         } else {
             $Host.UI.WriteErrorLine(('The installer failed in the administrator window (exit code {0}). Its messages were shown there.' -f $code))
@@ -225,9 +254,6 @@ if (-not $User) {
     }
 }
 
-$installRoot = if ($User) { [Environment]::GetFolderPath('LocalApplicationData') } else { [Environment]::GetFolderPath('ProgramFiles') }
-$installDir = Join-Path $installRoot 'Latchet'
-if ($Ephemeral) { $installDir = Join-Path $installDir 'temporary' }
 $state = Join-Path $installDir 'state'
 $exe = Join-Path $installDir 'latchet.exe'
 $stateFile = Join-Path $state 'state.json'
@@ -691,6 +717,7 @@ function Remove-LatchetUserInstall {
         Write-LatchetParagraph "Could not remove the earlier per-user copy at $prevExe ($($_.Exception.Message)). Stop it and remove it yourself, or put $SystemDir first on PATH."
         return
     }
+    if (-not $global:LatchetElevated) { Update-LatchetPath $prevDir User,Process -Remove }
     if (Test-Path -LiteralPath $prevState -PathType Container) {
         Write-LatchetParagraph "Removed the earlier per-user install of Latchet ($prevExe), so this machine runs one node. Its settings are still in $prevState."
     } else {
@@ -735,7 +762,7 @@ function Write-LatchetPathNote {
         } elseif ($found) {
             Write-LatchetParagraph "$sysWhere and was left as it is; typing latchet finds $found first on PATH instead of $InstalledExe. Use $InstalledExe directly, put $InstalledDir first on PATH, or run the installer again without -User to keep only the system install."
         } else {
-            Write-LatchetParagraph "$sysWhere and was left as it is; neither copy is on PATH. To keep only the system install, run the installer again without -User."
+            Write-LatchetParagraph "$sysWhere and was left as it is. PowerShell could not find latchet. Run $InstalledExe directly. To keep only the system install, run the installer again without -User."
         }
     } elseif ($found -and -not $same) {
         Write-LatchetParagraph "Typing latchet runs $found, not the one just installed at $InstalledExe. Remove $found, or put $InstalledDir first on PATH and open a new terminal."
@@ -1134,6 +1161,7 @@ try {
             $running | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
         }
         Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
+        if (-not $Ephemeral) { Update-LatchetPath $installDir User,Process }
         Set-LatchetSettings
         $daemonLog = Join-Path $installDir 'daemon.log'
         $status = $null
@@ -1200,6 +1228,15 @@ try {
         }
     }
     Copy-Item -LiteralPath $verifiedExe -Destination $exe -Force
+    # PowerShell needs to search the folder and run the CLI without granting access to state or join keys.
+    $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+    foreach ($path in $installDir, $exe) {
+        $acl = Get-Acl -LiteralPath $path
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($users, 'ReadAndExecute', 'Allow'))
+        Set-Acl -LiteralPath $path -AclObject $acl
+    }
+    Update-LatchetPath $installDir Machine
+    if (-not $global:LatchetElevated) { Update-LatchetPath $installDir Process }
     if ($tunOn) { Copy-Item -LiteralPath $verifiedWintun -Destination (Join-Path $installDir 'wintun.dll') -Force }
     $userRoot = if ($global:LatchetCallerLocalAppData) { $global:LatchetCallerLocalAppData } else { [Environment]::GetFolderPath('LocalApplicationData') }
     $migrating = -not $Ephemeral -and -not $previous -and $userRoot -and

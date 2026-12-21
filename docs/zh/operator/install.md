@@ -1,4 +1,4 @@
-<!-- source-sha256: 8ca187311f8386d72981db94a03b66df680779191cf638302d86023ce1b52da6 -->
+<!-- source-sha256: 076b6ae2b7b2defff60b6f31e87fa31fe4329946a966c4c6387f3c780b6de652 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -127,6 +127,8 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 安装脚本会把加入密钥写进新建文件夹 `%TEMP%\latchet-<随机串>` 里名为 `key` 的文件，交给管理员窗口。只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时删除整个文件夹。如果安装脚本中途被强行结束，文件夹可能残留，里面还有密钥。请手动删除；账户有其他人共用的话，再撤销这把密钥。
 
 安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。`latchet status`、`latchet expose`、`latchet ping`、`latchet logout` 都要在管理员 PowerShell 里运行。
+
+除非指定 `-Ephemeral`，安装脚本会把安装目录加入 `PATH`。
 
 ### Windows 选项
 
