@@ -8,6 +8,14 @@ Documentation: [docs.latchet.dev](https://docs.latchet.dev)
 
 ## Quick start
 
+```sh
+cargo add latchet
+cargo add tokio --features macros,rt-multi-thread,io-util
+```
+
+This program joins as `api`, publishes port 8000 and sends `ping` to port 5432
+of the node `db`:
+
 ```rust,no_run
 use latchet::Node;
 use tokio::io::AsyncWriteExt;
@@ -30,6 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stream = node.dial("db", 5432).await?;
     stream.write_all(b"ping").await?;
     stream.shutdown().await?;
+    println!("sent ping to db:5432");
 
     drop(listener);
     node.shutdown().await?;
