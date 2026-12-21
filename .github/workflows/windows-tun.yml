@@ -151,7 +151,8 @@ jobs:
             return $process
           }
           $work = 'C:\latchet-accounts'
-          $password = 'Lt-' + [Guid]::NewGuid().ToString('N') + '-a1!'
+          # net user asks before it sets a password longer than 14 characters.
+          $password = 'Lt1!' + [Guid]::NewGuid().ToString('N').Substring(0, 10)
           # Runs a command as a local account through a one-off scheduled task
           # and returns its exit code, its output and whether it was elevated.
           function Invoke-AsAccount([string]$Account, [string]$Command) {
