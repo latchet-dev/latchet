@@ -687,11 +687,11 @@ Output of `latchet uninstall --yes --json`:
   "tun_cleaned": false,
   "binary_removed": true,
   "binary_deferred": false,
-  "state_dir": "/home/alice/.latchet",
+  "state_dir": "/home/me/.latchet",
   "state_dir_kept": true,
   "state_dir_removed": false,
   "config_dir_removed": false,
-  "removed": ["/home/alice/.config/systemd/user/latchet.service", "/home/alice/.local/bin/latchet"],
+  "removed": ["/home/me/.config/systemd/user/latchet.service", "/home/me/.local/bin/latchet"],
   "skipped": [],
   "warnings": []
 }
