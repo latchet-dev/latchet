@@ -240,8 +240,11 @@ impl From<ProtoPolicyError> for PolicyError {
             P::DuplicateRouteName { first, second } => Self::invalid(format!(
                 "routes {first} and {second} use the same name"
             )),
-            P::RouteVia { index } => {
-                Self::invalid(format!("route {index} via must be a node:<name> selector"))
+            P::RouteVia { index } => Self::invalid(format!(
+                "route {index} via must be a node:<name> selector or a list of 1 to 8 of them"
+            )),
+            P::RouteRouterDuplicate { index } => {
+                Self::invalid(format!("route {index} names the same router twice in via"))
             }
             P::RouteNoTargets { index } => {
                 Self::invalid(format!("route {index} must name at least one target"))

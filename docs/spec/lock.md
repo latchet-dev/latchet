@@ -191,6 +191,9 @@ The control plane in a locked network:
 * rejects name collisions with `name_taken` (no suffix numbering) and rejects
   `register` refreshes whose stored declaration name differs;
 * refuses `mint_child_key` with `unsupported` and rejects unsigned policy updates;
+* refuses a policy whose route names more than one router in `via` ([Policy](policy.md)
+  section 7.1): every node evaluates the signed policy itself, and a node of a
+  release without standby routers cannot read such a route;
 * includes `peers[].lock` and `lock_policy` in every node's map.
 
 See [threat model section 10](../threat-model.md#10-when-the-network-lock-is-enabled)

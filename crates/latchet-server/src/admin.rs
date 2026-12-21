@@ -821,21 +821,37 @@ fn route_list(server: &Server) -> Result<Value, ErrorObject> {
         .routes
         .iter()
         .map(|route| {
-            let via = match &route.via {
-                latchet_proto::policy::Selector::Node(name) => Some(name.clone()),
-                _ => None,
-            };
-            let node = via.as_ref().and_then(|via| {
-                state
-                    .nodes
-                    .iter()
-                    .find(|node| node.name.as_str() == via.as_str())
-            });
+            // Each router in order of preference, with whether it can serve
+            // now; `via` and the two flags beside it describe the preferred one.
+            let routers: Vec<Value> = route
+                .via
+                .as_slice()
+                .iter()
+                .map(|selector| {
+                    let name = match selector {
+                        latchet_proto::policy::Selector::Node(name) => Some(name),
+                        _ => None,
+                    };
+                    let node = name.and_then(|name| {
+                        state
+                            .nodes
+                            .iter()
+                            .find(|node| node.name.as_str() == name.as_str())
+                    });
+                    serde_json::json!({
+                        "name": name.map(ToString::to_string),
+                        "registered": node.is_some(),
+                        "router_enabled": node.is_some_and(|node| node.offers.router()),
+                    })
+                })
+                .collect();
+            let first = routers.first().cloned().unwrap_or(Value::Null);
             serde_json::json!({
                 "name": route.name,
-                "via": via.as_ref().map(ToString::to_string),
-                "registered": node.is_some(),
-                "router_enabled": node.is_some_and(|node| node.offers.router()),
+                "via": first["name"],
+                "registered": first["registered"],
+                "router_enabled": first["router_enabled"],
+                "routers": routers,
                 "targets": route.targets.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "ports": route.ports.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "src": route.src.iter().map(ToString::to_string).collect::<Vec<_>>(),

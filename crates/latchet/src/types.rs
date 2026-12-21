@@ -791,6 +791,9 @@ pub struct RouteInfo {
     pub targets: Vec<String>,
     /// The ports the route allows, in their text form (`443`, `8000-8100`).
     pub ports: Vec<String>,
+    /// The route's other routers, in order of preference. A request moves to
+    /// them when `via` cannot serve it.
+    pub standby: Vec<NodeId>,
 }
 
 impl RouteInfo {
@@ -805,6 +808,7 @@ impl RouteInfo {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            standby: route.standby.into_iter().map(NodeId::from_core).collect(),
         }
     }
 }

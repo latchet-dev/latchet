@@ -840,7 +840,7 @@ impl NetworkLock {
         // port: a source must be able to open a session to its router.
         let route_related: std::collections::BTreeSet<NodeId> = routes_out
             .iter()
-            .map(|route| route.via)
+            .flat_map(RouteOut::routers)
             .chain(routes_in.iter().flat_map(|route| route.src.iter().copied()))
             .collect();
         map.peers.retain(|peer| {
@@ -1133,9 +1133,16 @@ fn local_routes(
     let mut out = Vec::new();
     let mut incoming = Vec::new();
     for route in &document.routes {
-        let Selector::Node(via_name) = &route.via else {
+        let mut router_names = Vec::with_capacity(route.via.as_slice().len());
+        for selector in route.via.as_slice() {
+            if let Selector::Node(name) = selector {
+                router_names.push(name);
+            }
+        }
+        if router_names.len() != route.via.as_slice().len() {
             continue;
-        };
+        }
+        let serves = router_names.contains(&self_name);
         let ports = AllowList::canonicalise(route.ports.clone());
         if ports.is_empty() {
             continue;
@@ -1147,18 +1154,22 @@ fn local_routes(
             .src
             .iter()
             .any(|selector| selector.matches(self_ident))
-            && via_name != self_name
+            && !serves
         {
-            if let Some(via) = verified_key_by_name(verified, via_name, poisoned) {
+            let mut routers = router_names
+                .iter()
+                .filter_map(|name| verified_key_by_name(verified, name, poisoned));
+            if let Some(via) = routers.next() {
                 out.push(RouteOut {
                     name: route.name.clone(),
                     via,
                     targets: targets.clone(),
                     ports: ports.clone(),
+                    standby: routers.collect(),
                 });
             }
         }
-        if via_name == self_name {
+        if serves {
             let mut src: Vec<NodeId> = verified
                 .iter()
                 .filter(|(_, peer)| {

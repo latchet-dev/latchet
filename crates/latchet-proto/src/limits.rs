@@ -340,6 +340,9 @@ pub const MAX_ROUTE_SOURCE_NODES: usize = MAX_NETMAP_PEERS;
 /// Largest route name, in bytes.
 pub const MAX_ROUTE_NAME_LEN: usize = 63;
 
+/// Largest number of router nodes one route may name, the first included.
+pub const MAX_ROUTE_ROUTERS: usize = 8;
+
 /// Largest target a VIA stream header may carry, in bytes.
 pub const MAX_VIA_TARGET_LEN: usize = 255;
 

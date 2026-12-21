@@ -183,6 +183,8 @@ pub enum Method {
     ReportPaths,
     /// Request NAT hole punching on a peer relay and/or wake a peer to authenticate on it.
     PeerRelayWake,
+    /// Ask for the standby routers of each route in the maps of this connection.
+    AcceptRouteStandby,
 }
 
 impl Method {
@@ -203,6 +205,7 @@ impl Method {
         Method::SetPeerRelay,
         Method::ReportPaths,
         Method::PeerRelayWake,
+        Method::AcceptRouteStandby,
     ];
 
     /// The wire name.
@@ -223,6 +226,7 @@ impl Method {
             Method::SetPeerRelay => "set_peer_relay",
             Method::ReportPaths => "report_paths",
             Method::PeerRelayWake => "peer_relay_wake",
+            Method::AcceptRouteStandby => "accept_route_standby",
         }
     }
 
@@ -244,6 +248,7 @@ impl Method {
             "set_peer_relay" => Some(Method::SetPeerRelay),
             "report_paths" => Some(Method::ReportPaths),
             "peer_relay_wake" => Some(Method::PeerRelayWake),
+            "accept_route_standby" => Some(Method::AcceptRouteStandby),
             _ => None,
         }
     }

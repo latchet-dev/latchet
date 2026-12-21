@@ -268,6 +268,7 @@ fn multihop_offers_require_capability_and_ticket_claim() {
             MapCredentials {
                 relay_ticket: make_ticket(key_a, true),
                 server_key_next: None,
+                route_standby: false,
             },
         )
         .unwrap();
@@ -280,6 +281,7 @@ fn multihop_offers_require_capability_and_ticket_claim() {
             MapCredentials {
                 relay_ticket: make_ticket(key_a, false),
                 server_key_next: None,
+                route_standby: false,
             },
         )
         .unwrap();
@@ -390,6 +392,7 @@ fn peer_paused_reaches_every_receiver_of_a_shared_class() {
             MapCredentials {
                 relay_ticket: ticket_for(key_cap),
                 server_key_next: None,
+                route_standby: false,
             },
         )
         .unwrap(),
@@ -410,6 +413,7 @@ fn peer_paused_reaches_every_receiver_of_a_shared_class() {
             MapCredentials {
                 relay_ticket: ticket_for(key_other),
                 server_key_next: None,
+                route_standby: false,
             },
         )
         .unwrap(),

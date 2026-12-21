@@ -3082,6 +3082,7 @@ mod tests {
             ],
             ports: vec![String::from("tcp:8080")],
             router_enabled: true,
+            routers: Vec::new(),
         }];
         let mut view = tun_view(TunChecks::default());
         view.dns = String::from("hosts");

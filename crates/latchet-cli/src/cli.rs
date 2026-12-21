@@ -3796,6 +3796,23 @@ fn print_routes(json: bool, routes: &[RouteView]) {
                 "  (router not enabled on the node)"
             }
         );
+        // A route with standby routers lists each one, so a router that is
+        // down shows here before a request runs into it.
+        if route.routers.len() > 1 {
+            let states: Vec<String> = route
+                .routers
+                .iter()
+                .map(|router| {
+                    let state = match router.state.as_str() {
+                        "in_use" => "in use",
+                        "router_off" => "router not enabled",
+                        other => other,
+                    };
+                    format!("{} {state}", router.name)
+                })
+                .collect();
+            println!("{:<name_width$}  routers {}", "", states.join(", "));
+        }
     }
 }
 

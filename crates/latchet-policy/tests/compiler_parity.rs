@@ -150,20 +150,24 @@ fn compile_pairs(
     let mut routes_in: BTreeMap<NodeId, Vec<RouteIn>> = BTreeMap::new();
     let mut route_pairs: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
     for route in &routes {
-        routes_in
-            .entry(route.via)
-            .or_default()
-            .push(route.to_route_in());
+        for router in route.routers() {
+            routes_in
+                .entry(router)
+                .or_default()
+                .push(route.to_route_in());
+        }
         for source in &route.sources {
-            if *source == route.via {
+            if route.routers().any(|router| router == *source) {
                 continue;
             }
             routes_out
                 .entry(*source)
                 .or_default()
                 .push(route.to_route_out());
-            route_pairs.entry(*source).or_default().insert(route.via);
-            route_pairs.entry(route.via).or_default().insert(*source);
+            for router in route.routers() {
+                route_pairs.entry(*source).or_default().insert(router);
+                route_pairs.entry(router).or_default().insert(*source);
+            }
         }
     }
     let mut visible = peers;
@@ -256,7 +260,7 @@ fn route_spec(
 ) -> latchet_proto::policy::RouteSpec {
     latchet_proto::policy::RouteSpec {
         name: route_name.to_owned(),
-        via: selector(&format!("node:{via}")),
+        via: selector(&format!("node:{via}")).into(),
         targets: targets
             .iter()
             .map(|text| latchet_proto::routes::RouteTarget::parse(text).expect("test target"))

@@ -150,6 +150,17 @@ const DIAL_PUBLISH_GRACE: Duration = Duration::from_millis(250);
 /// so the removed peer still loses access in time. The active connection is
 /// marked closed immediately, so no new stream or datagram is accepted.
 const DEPARTED_PEER_GRACE: Duration = Duration::from_millis(1500);
+/// How long a routed request waits on one router while another router of the
+/// route is left to try. It covers reaching the router and the router's own
+/// connection to the target, so it is longer than a session round trip; the
+/// last router of the list keeps the full dial deadlines.
+const VIA_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a router that failed is checked again while it stays failed.
+/// The check is a ping started by a routed request, so an idle node sends
+/// nothing.
+const ROUTER_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+/// Most routers remembered as failed at once.
+const MAX_FAILED_ROUTERS: usize = 64;
 
 /// Bytes of a PING header: type byte plus the nonce.
 const PING_HEADER_LEN: usize = 1 + PING_NONCE_LEN;
@@ -275,6 +286,61 @@ fn router_for_ip(
         selected = Some(route.via);
     }
     Ok(selected)
+}
+
+/// The named router, then the other routers of each route it serves that
+/// covers the request, in each route's order. `None` for the port means ICMP
+/// echo.
+fn route_candidates(
+    routes: &[RouteOut],
+    named: NodeId,
+    target: &ViaTarget,
+    port: Option<(Proto, u16)>,
+) -> Vec<NodeId> {
+    use latchet_proto::routes::{
+        check_host_dial, check_host_icmp_dial, check_ip_dial, check_ip_icmp_dial,
+    };
+    let mut order = vec![named];
+    for route in routes {
+        if route.standby.is_empty() || !route.served_by(named) {
+            continue;
+        }
+        let one = std::slice::from_ref(route);
+        let covered = match (target, port) {
+            (ViaTarget::Ip(ip), Some((proto, port))) => {
+                check_ip_dial(one, named, *ip, proto, port).is_ok()
+            }
+            (ViaTarget::Host(host), Some((proto, port))) => {
+                check_host_dial(one, named, host, proto, port).is_ok()
+            }
+            (ViaTarget::Ip(ip), None) => check_ip_icmp_dial(one, named, *ip).is_ok(),
+            (ViaTarget::Host(host), None) => check_host_icmp_dial(one, named, host).is_ok(),
+        };
+        if covered {
+            for router in route.routers() {
+                if !order.contains(&router) {
+                    order.push(router);
+                }
+            }
+        }
+    }
+    order
+}
+
+/// True when a routed request failed because of the router rather than the
+/// request, so another router of the route may still serve it.
+fn router_failure(error: &SessionError) -> bool {
+    matches!(
+        error,
+        SessionError::Unreachable
+            | SessionError::Timeout
+            | SessionError::NotPublished
+            | SessionError::PeerPaused(_)
+            | SessionError::PeerUnknown(_)
+            | SessionError::Unsupported
+            | SessionError::Transport(_)
+            | SessionError::Io(_)
+    )
 }
 
 /// Errors from the session layer.
@@ -1540,6 +1606,10 @@ struct Inner {
     /// True when this node serves VIA requests as a router; the second gate next
     /// to the policy that compiles the routes.
     router_enabled: AtomicBool,
+    /// Routers of a route with standby routers whose last request failed, with
+    /// when each was last probed. They go to the end of the order until a
+    /// request or a probe through them succeeds.
+    failed_routers: Mutex<Vec<(NodeId, Instant)>>,
     /// Installed lazily when `set_router(true)` is called so binaries that never
     /// enable the router role dead-strip the router-serving implementation under LTO.
     #[cfg(feature = "router")]
@@ -1784,6 +1854,7 @@ impl SessionLayer {
                 #[cfg(feature = "daemon")]
                 router_ranges: OnceLock::new(),
                 router_enabled: AtomicBool::new(false),
+                failed_routers: Mutex::new(Vec::new()),
                 #[cfg(feature = "router")]
                 router_handler: RwLock::new(None),
                 close_idle: AtomicBool::new(false),
@@ -1884,6 +1955,12 @@ impl SessionLayer {
     /// True when this node serves routed requests.
     pub fn is_router(&self) -> bool {
         self.inner.router_enabled.load(Ordering::Acquire)
+    }
+
+    /// True while a router of a route with standby routers is remembered as
+    /// failed: requests try the route's other routers first.
+    pub fn router_failed(&self, router: NodeId) -> bool {
+        self.inner.router_is_failed(router)
     }
 
     #[cfg(feature = "daemon")]
@@ -3336,6 +3413,136 @@ impl Inner {
             .unwrap_or_default()
     }
 
+    /// The routers to try for one routed request, in order.
+    ///
+    /// The named router comes first, then the other routers of each route it
+    /// serves that covers the request, in the route's order. Only routers the
+    /// policy named for such a route are added, and a route is never left for
+    /// a direct connection. Routers that cannot serve now (offline, paused,
+    /// router role off, or failed recently) move behind the others but stay in
+    /// the list: when every router looks down, trying them is still the only
+    /// way to reach the target. `None` for the port means ICMP echo.
+    fn router_order(
+        self: &Arc<Self>,
+        named: NodeId,
+        target: &ViaTarget,
+        port: Option<(Proto, u16)>,
+    ) -> Vec<NodeId> {
+        let map = self.netmap.current();
+        let routes = map
+            .as_ref()
+            .and_then(|map| map.self_node.routes_out.as_deref())
+            .unwrap_or_default();
+        let mut order = route_candidates(routes, named, target, port);
+        if order.len() > 1 {
+            let (mut ready, waiting): (Vec<NodeId>, Vec<NodeId>) = order
+                .into_iter()
+                .partition(|router| self.router_ready(map.as_deref(), *router));
+            ready.extend(waiting);
+            order = ready;
+        }
+        order
+    }
+
+    /// True when the router can take a request now. A router that failed is
+    /// probed in the background at most every few seconds, so it returns to
+    /// the front of the order once it answers again.
+    fn router_ready(self: &Arc<Self>, map: Option<&Netmap>, router: NodeId) -> bool {
+        let serving = map
+            .and_then(|map| map.peers.iter().find(|peer| peer.key == router))
+            .is_some_and(|peer| peer.online && !peer.paused && peer.offers.router());
+        let probe = {
+            let mut failed = lock(&self.failed_routers);
+            match failed.iter_mut().find(|(key, _)| *key == router) {
+                None => return serving,
+                Some((_, probed)) if serving && probed.elapsed() >= ROUTER_PROBE_INTERVAL => {
+                    *probed = Instant::now();
+                    true
+                }
+                Some(_) => false,
+            }
+        };
+        if probe {
+            let inner = Arc::clone(self);
+            (self.spawner())(Box::pin(async move {
+                let answered =
+                    tokio::time::timeout(ROUTER_PROBE_INTERVAL, inner.ping(router)).await;
+                if matches!(answered, Ok(Ok(()))) {
+                    inner.router_answered(router);
+                }
+            }));
+        }
+        false
+    }
+
+    /// Remembers that a request through the router failed.
+    fn router_failed(&self, router: NodeId) {
+        let mut failed = lock(&self.failed_routers);
+        if failed.iter().any(|(key, _)| *key == router) {
+            return;
+        }
+        if failed.len() == MAX_FAILED_ROUTERS {
+            failed.remove(0);
+        }
+        failed.push((router, Instant::now()));
+    }
+
+    /// Forgets a failure once the router served a request or answered a probe.
+    fn router_answered(&self, router: NodeId) {
+        lock(&self.failed_routers).retain(|(key, _)| *key != router);
+    }
+
+    /// True while the router is remembered as failed.
+    fn router_is_failed(&self, router: NodeId) -> bool {
+        lock(&self.failed_routers)
+            .iter()
+            .any(|(key, _)| *key == router)
+    }
+
+    /// Runs one routed request through the routers in order.
+    ///
+    /// Every router but the last gets a short deadline, so a router that went
+    /// away costs a new request a couple of seconds instead of the full dial
+    /// deadlines. A refusal by policy is final: another router of the same
+    /// route would refuse it as well. A route with one router keeps the
+    /// behaviour of a single attempt.
+    async fn via_failover<T, F, Fut>(
+        &self,
+        order: Vec<NodeId>,
+        attempt: F,
+    ) -> Result<T, SessionError>
+    where
+        F: Fn(NodeId) -> Fut,
+        Fut: std::future::Future<Output = Result<T, SessionError>>,
+    {
+        let last_index = order.len().saturating_sub(1);
+        let mut last = SessionError::Unreachable;
+        for (index, router) in order.into_iter().enumerate() {
+            let result = if index == last_index {
+                attempt(router).await
+            } else {
+                tokio::time::timeout(VIA_ATTEMPT_TIMEOUT, attempt(router))
+                    .await
+                    .unwrap_or(Err(SessionError::Timeout))
+            };
+            match result {
+                Ok(value) => {
+                    if last_index > 0 {
+                        self.router_answered(router);
+                    }
+                    return Ok(value);
+                }
+                Err(error) if last_index > 0 && router_failure(&error) => {
+                    debug!(router = %router.short(), %error, "a routed request moves to the next router");
+                    self.router_failed(router);
+                    last = error;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last)
+    }
+
     /// The local fast-fail check before a routed stream is opened.
     fn check_dial_route(
         &self,
@@ -3394,7 +3601,22 @@ impl Inner {
         }
     }
 
+    /// Opens a routed TCP stream through the named router, or through another
+    /// router of a route the named one serves when it fails.
     async fn dial_tcp_via(
+        self: &Arc<Self>,
+        router_node: NodeId,
+        target: ViaTarget,
+        port: u16,
+    ) -> Result<TcpStream, SessionError> {
+        let order = self.router_order(router_node, &target, Some((Proto::Tcp, port)));
+        self.via_failover(order, |router| {
+            self.dial_tcp_via_one(router, target.clone(), port)
+        })
+        .await
+    }
+
+    async fn dial_tcp_via_one(
         self: &Arc<Self>,
         router_node: NodeId,
         target: ViaTarget,
@@ -3471,6 +3693,19 @@ impl Inner {
     }
 
     async fn associate_udp_via(
+        self: &Arc<Self>,
+        router_node: NodeId,
+        target: ViaTarget,
+        port: u16,
+    ) -> Result<UdpAssociation, SessionError> {
+        let order = self.router_order(router_node, &target, Some((Proto::Udp, port)));
+        self.via_failover(order, |router| {
+            self.associate_udp_via_one(router, target.clone(), port)
+        })
+        .await
+    }
+
+    async fn associate_udp_via_one(
         self: &Arc<Self>,
         router_node: NodeId,
         target: ViaTarget,
@@ -3662,6 +3897,23 @@ impl Inner {
 
     #[cfg(feature = "daemon")]
     async fn icmp_probe_via(
+        self: &Arc<Self>,
+        router_node: NodeId,
+        target: ViaTarget,
+        id: u16,
+        seq: u16,
+        ttl: Option<u8>,
+        payload: Vec<u8>,
+    ) -> Result<crate::sys::IcmpProbeOutcome, SessionError> {
+        let order = self.router_order(router_node, &target, None);
+        self.via_failover(order, |router| {
+            self.icmp_probe_via_one(router, target.clone(), id, seq, ttl, payload.clone())
+        })
+        .await
+    }
+
+    #[cfg(feature = "daemon")]
+    async fn icmp_probe_via_one(
         self: &Arc<Self>,
         router_node: NodeId,
         target: ViaTarget,
@@ -5552,6 +5804,75 @@ mod tests {
                 .code(),
             ErrorCode::NotFound
         );
+    }
+
+    #[test]
+    fn standby_routers_follow_the_named_router_and_never_cross_routes() {
+        let ip = Ipv4Addr::new(10, 20, 0, 5);
+        let (first, second, other) = (
+            NodeId::from_bytes([2; 32]),
+            NodeId::from_bytes([3; 32]),
+            NodeId::from_bytes([4; 32]),
+        );
+        let mut crm = test_route("crm", first, "10.20.0.0/24");
+        crm.standby = vec![second];
+        // Another customer's connector reaches the same addresses.
+        let customer = test_route("customer", other, "10.20.0.0/24");
+        let routes = [crm.clone(), customer.clone()];
+        let target = ViaTarget::Ip(ip);
+        let tcp = Some((Proto::Tcp, 8080));
+        assert_eq!(
+            route_candidates(&routes, first, &target, tcp),
+            vec![first, second]
+        );
+        // Naming the standby prefers it, then falls back to the first router.
+        assert_eq!(
+            route_candidates(&routes, second, &target, tcp),
+            vec![second, first]
+        );
+        // A router outside every route with standbys has no alternative.
+        assert_eq!(route_candidates(&routes, other, &target, tcp), vec![other]);
+        // A port or target the route does not cover adds no router.
+        assert_eq!(
+            route_candidates(&routes, first, &target, Some((Proto::Tcp, 22))),
+            vec![first]
+        );
+        assert_eq!(
+            route_candidates(
+                &routes,
+                first,
+                &ViaTarget::Ip(Ipv4Addr::new(10, 30, 0, 1)),
+                tcp
+            ),
+            vec![first]
+        );
+        assert_eq!(route_candidates(&routes, first, &target, None), vec![first]);
+
+        // An implicit dial picks the preferred router as before; the standby
+        // routers come from the routes that router serves.
+        let plain = test_route("plain", first, "10.20.0.5");
+        assert_eq!(
+            select_ip_destination(&[crm.clone(), plain], ip, Proto::Tcp, 8080).unwrap(),
+            IpDestination::Router(first)
+        );
+        let mut swapped = test_route("swapped", second, "10.20.0.5");
+        swapped.standby = vec![first];
+        assert_eq!(
+            select_ip_destination(&[crm, swapped], ip, Proto::Tcp, 8080)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AmbiguousRoute
+        );
+    }
+
+    #[test]
+    fn only_router_failures_move_a_request_to_the_next_router() {
+        assert!(router_failure(&SessionError::Unreachable));
+        assert!(router_failure(&SessionError::Timeout));
+        assert!(router_failure(&SessionError::NotPublished));
+        assert!(!router_failure(&SessionError::Denied));
+        assert!(!router_failure(&SessionError::Closed));
+        assert!(!router_failure(&SessionError::InvalidPort));
     }
 
     fn event(port: u16) -> ConnectionEvent {

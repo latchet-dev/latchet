@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use latchet_proto::identity::Tag;
 use latchet_proto::limits::{
     MAX_INGRESS_PER_GATEWAY, MAX_POLICY_RULES, MAX_POLICY_TESTS, MAX_PORTS_PER_RULE, MAX_ROUTES,
-    MAX_ROUTE_SOURCES, MAX_SELECTORS_PER_RULE,
+    MAX_ROUTE_ROUTERS, MAX_ROUTE_SOURCES, MAX_SELECTORS_PER_RULE,
 };
 use latchet_proto::policy::{PolicyDocument, PortSpec, Selector};
 
@@ -178,20 +178,39 @@ fn validate_routes(
                 route.name
             )));
         }
-        let via = match &route.via {
-            Selector::Node(name) => index.by_name(name).ok_or_else(|| {
-                PolicyError::invalid(format!(
-                    "route {} names a via node {name} that is not registered",
-                    route.name
-                ))
-            })?,
-            _ => {
+        if route.via.as_slice().is_empty() || route.via.as_slice().len() > MAX_ROUTE_ROUTERS {
+            return Err(PolicyError::invalid(format!(
+                "route {} via must name 1 to {MAX_ROUTE_ROUTERS} routers",
+                route.name
+            )));
+        }
+        let mut routers = Vec::with_capacity(route.via.as_slice().len());
+        for selector in route.via.as_slice() {
+            let router = match selector {
+                Selector::Node(name) => index.by_name(name).ok_or_else(|| {
+                    PolicyError::invalid(format!(
+                        "route {} names a via node {name} that is not registered",
+                        route.name
+                    ))
+                })?,
+                _ => {
+                    return Err(PolicyError::invalid(format!(
+                        "route {} via must be a node:<name> selector",
+                        route.name
+                    )))
+                }
+            };
+            if routers
+                .iter()
+                .any(|known: &&NodeInfo| known.id == router.id)
+            {
                 return Err(PolicyError::invalid(format!(
-                    "route {} via must be a node:<name> selector",
-                    route.name
-                )))
+                    "route {} names router {} twice in via",
+                    route.name, router.name
+                )));
             }
-        };
+            routers.push(router);
+        }
         if route.src.len() > MAX_ROUTE_SOURCES || route.ports.len() > MAX_PORTS_PER_RULE {
             return Err(PolicyError::invalid(format!(
                 "route {} exceeds the per-route entry limits",
@@ -224,10 +243,13 @@ fn validate_routes(
             }
         }
         let sources = index.resolve_rule(&route.src)?;
-        if sources.iter().any(|node| node.id == via.id) {
+        if let Some(router) = routers
+            .iter()
+            .find(|router| sources.iter().any(|node| node.id == router.id))
+        {
             return Err(PolicyError::invalid(format!(
                 "route {} would route node {} through itself",
-                route.name, via.name
+                route.name, router.name
             )));
         }
     }

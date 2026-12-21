@@ -225,7 +225,7 @@ through a node that has agreed to forward:
 | Member | Meaning |
 |---|---|
 | `name` | unique route name, same grammar as a node name |
-| `via` | `node:<name>` of a registered node; it needs no tag |
+| `via` | `node:<name>` of a registered node; it needs no tag. An array of up to 8 names adds standby routers, most preferred first |
 | `targets` | IPv4 addresses, IPv4 CIDRs and host names; the only wildcard is a leading `*.` |
 | `ports` | same grammar as a rule's ports |
 | `src` | the nodes that may use the route; same grammar as a rule's `src` |
@@ -246,7 +246,9 @@ Drafting a route:
    subnet "for later";
 4. never add a catch-all exit route on your own initiative (next section);
 5. explain the route in the report: what becomes reachable, from which nodes,
-   through which router.
+   through which router;
+6. add a standby router only when the human deployed a second router for the
+   same network; it is a widening change like the route itself.
 
 ## Exit routes
 

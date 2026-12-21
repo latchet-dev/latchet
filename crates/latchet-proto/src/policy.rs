@@ -19,8 +19,8 @@ use crate::identity::{NodeName, Tag};
 use crate::ip::Ipv4Cidr;
 use crate::limits::{
     MAX_INGRESS_CIDRS, MAX_INGRESS_ENDPOINTS, MAX_INGRESS_PER_GATEWAY, MAX_POLICY_FILE_BYTES,
-    MAX_POLICY_RULES, MAX_POLICY_TESTS, MAX_PORTS_PER_RULE, MAX_ROUTES, MAX_ROUTE_SOURCES,
-    MAX_ROUTE_TARGETS, MAX_SELECTORS_PER_RULE,
+    MAX_POLICY_RULES, MAX_POLICY_TESTS, MAX_PORTS_PER_RULE, MAX_ROUTES, MAX_ROUTE_ROUTERS,
+    MAX_ROUTE_SOURCES, MAX_ROUTE_TARGETS, MAX_SELECTORS_PER_RULE,
 };
 use crate::routes::RouteTarget;
 
@@ -660,14 +660,106 @@ pub struct IngressEndpointSpec {
 pub struct RouteSpec {
     /// Route name, unique in the network.
     pub name: String,
-    /// The router node; must be a node selector.
-    pub via: Selector,
+    /// The router nodes, most preferred first; each must be a node selector.
+    pub via: RouteVia,
     /// Targets: IPv4 addresses, IPv4 CIDRs or host name patterns.
     pub targets: Vec<RouteTarget>,
     /// Ports the route allows, same syntax as a rule.
     pub ports: Vec<PortSpec>,
     /// Source nodes allowed to use the route, same syntax as a rule.
     pub src: Vec<Selector>,
+}
+
+/// The router nodes of one route, most preferred first.
+///
+/// Written as one selector, or as an array when the route has standby routers.
+/// A route with one router is written back as a plain string, so a document
+/// that names no standby keeps the form every earlier release reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteVia(Vec<Selector>);
+
+impl RouteVia {
+    /// A route through one router.
+    pub fn one(router: Selector) -> Self {
+        Self(vec![router])
+    }
+
+    /// The routers in order of preference; empty only for a list that failed
+    /// to parse, which document validation rejects.
+    pub fn new(routers: Vec<Selector>) -> Self {
+        Self(routers)
+    }
+
+    /// The routers in order of preference.
+    pub fn as_slice(&self) -> &[Selector] {
+        &self.0
+    }
+
+    /// The preferred router.
+    pub fn first(&self) -> Option<&Selector> {
+        self.0.first()
+    }
+}
+
+impl From<Selector> for RouteVia {
+    fn from(router: Selector) -> Self {
+        Self::one(router)
+    }
+}
+
+impl fmt::Display for RouteVia {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (position, router) in self.0.iter().enumerate() {
+            if position > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{router}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for RouteVia {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.as_slice() {
+            [one] => one.serialize(serializer),
+            all => all.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RouteVia {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ViaVisitor;
+
+        impl<'de> Visitor<'de> for ViaVisitor {
+            type Value = RouteVia;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("node:name or an array of up to 8 node:name selectors")
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<RouteVia, E> {
+                Selector::parse(value).map(RouteVia::one).map_err(E::custom)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<RouteVia, A::Error> {
+                let mut routers = Vec::new();
+                while let Some(router) = seq.next_element::<Selector>()? {
+                    if routers.len() == MAX_ROUTE_ROUTERS {
+                        return Err(de::Error::custom("a route names at most 8 routers"));
+                    }
+                    routers.push(router);
+                }
+                if routers.is_empty() {
+                    return Err(de::Error::custom("a route names at least one router"));
+                }
+                Ok(RouteVia(routers))
+            }
+        }
+
+        deserializer.deserialize_any(ViaVisitor)
+    }
 }
 
 /// A compiled allow list for one node and one direction.
@@ -1061,8 +1153,21 @@ impl PolicyDocument {
                     second: index,
                 });
             }
-            if !matches!(route.via, Selector::Node(_)) {
+            let routers = route.via.as_slice();
+            if routers.is_empty()
+                || routers.len() > MAX_ROUTE_ROUTERS
+                || routers
+                    .iter()
+                    .any(|router| !matches!(router, Selector::Node(_)))
+            {
                 return Err(PolicyError::RouteVia { index });
+            }
+            if routers
+                .iter()
+                .enumerate()
+                .any(|(position, router)| routers[..position].contains(router))
+            {
+                return Err(PolicyError::RouteRouterDuplicate { index });
             }
             if route.targets.is_empty() {
                 return Err(PolicyError::RouteNoTargets { index });
@@ -1496,9 +1601,15 @@ pub enum PolicyError {
         /// Second index.
         second: usize,
     },
-    /// The via field is not a node selector.
-    #[error("route {index} via must be a node:<name> selector")]
+    /// The via field is not a node selector or a list of 1 to 8 of them.
+    #[error("route {index} via must be a node:<name> selector or a list of 1 to 8 of them")]
     RouteVia {
+        /// Route index.
+        index: usize,
+    },
+    /// A route names the same router twice.
+    #[error("route {index} names the same router twice in via")]
+    RouteRouterDuplicate {
         /// Route index.
         index: usize,
     },
@@ -1936,6 +2047,49 @@ mod tests {
                 serde_json::json!({"name": "r", "via": "tag:r", "targets": ["10.0.0.1"], "ports": ["tcp:1"], "src": ["*"]})
             )),
             PolicyError::RouteVia { .. }
+        ));
+        // Standby routers: an ordered array of distinct node selectors, one to
+        // eight of them. One router written as an array reads the same as the
+        // string and is written back as the string.
+        let routed = |via: serde_json::Value| {
+            base(
+                serde_json::json!({"name": "r", "via": via, "targets": ["10.0.0.1"], "ports": ["tcp:1"], "src": ["*"]}),
+            )
+        };
+        let doc = PolicyDocument::parse_json(
+            &serde_json::to_vec(&routed(serde_json::json!(["node:r1", "node:r2"]))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doc.routes[0].via.as_slice().len(), 2);
+        assert_eq!(doc.routes[0].via.to_string(), "node:r1, node:r2");
+        assert_eq!(
+            serde_json::to_value(&doc).unwrap(),
+            routed(serde_json::json!(["node:r1", "node:r2"]))
+        );
+        let doc = PolicyDocument::parse_json(
+            &serde_json::to_vec(&routed(serde_json::json!(["node:r1"]))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&doc).unwrap(),
+            routed(serde_json::json!("node:r1"))
+        );
+        assert!(matches!(
+            bad(routed(serde_json::json!([]))),
+            PolicyError::InvalidJson
+        ));
+        let nine: Vec<String> = (1..=9).map(|n| format!("node:r{n}")).collect();
+        assert!(matches!(
+            bad(routed(serde_json::json!(nine))),
+            PolicyError::InvalidJson
+        ));
+        assert!(matches!(
+            bad(routed(serde_json::json!(["node:r1", "tag:r"]))),
+            PolicyError::RouteVia { .. }
+        ));
+        assert!(matches!(
+            bad(routed(serde_json::json!(["node:r1", "node:r1"]))),
+            PolicyError::RouteRouterDuplicate { .. }
         ));
         assert!(matches!(
             bad(base(

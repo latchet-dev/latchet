@@ -227,8 +227,11 @@ impl CompiledIngress {
 pub struct CompiledRoute {
     /// Route name, unique in the network.
     pub name: String,
-    /// Node that routes the connection.
+    /// Node that routes the connection: the first router of the route that is
+    /// registered.
     pub via: NodeId,
+    /// The other registered routers of the route, in order of preference.
+    pub standby: Vec<NodeId>,
     /// Source nodes admitted by the route, sorted by id.
     pub sources: Vec<NodeId>,
     /// Targets the route covers, sorted.
@@ -245,7 +248,13 @@ impl CompiledRoute {
             via: self.via,
             targets: self.targets.clone(),
             ports: self.ports.clone(),
+            standby: self.standby.clone(),
         }
+    }
+
+    /// The routers of the route, the preferred one first.
+    pub fn routers(&self) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::once(self.via).chain(self.standby.iter().copied())
     }
 
     /// The form the router node receives.
@@ -331,20 +340,26 @@ impl CompiledPolicy {
         let mut routes_in: BTreeMap<NodeId, Vec<RouteIn>> = BTreeMap::new();
         let mut route_pairs: BTreeMap<NodeId, BTreeSet<NodeId>> = BTreeMap::new();
         for route in &routes {
-            routes_in
-                .entry(route.via)
-                .or_default()
-                .push(route.to_route_in());
+            // Every router of the route serves it, so a standby can take a
+            // source's connection the moment the preferred router fails.
+            for router in route.routers() {
+                routes_in
+                    .entry(router)
+                    .or_default()
+                    .push(route.to_route_in());
+            }
             for source in &route.sources {
-                if *source == route.via {
+                if route.routers().any(|router| router == *source) {
                     continue;
                 }
                 routes_out
                     .entry(*source)
                     .or_default()
                     .push(route.to_route_out());
-                route_pairs.entry(*source).or_default().insert(route.via);
-                route_pairs.entry(route.via).or_default().insert(*source);
+                for router in route.routers() {
+                    route_pairs.entry(*source).or_default().insert(router);
+                    route_pairs.entry(router).or_default().insert(*source);
+                }
             }
         }
         Self {
@@ -930,8 +945,11 @@ impl fmt::Display for IngressSummary {
 pub struct RouteSummary {
     /// Route name, unique in the network.
     pub name: String,
-    /// Router node name.
+    /// Router node name, the preferred router.
     pub via: NodeName,
+    /// The other router node names, in order of preference.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standby: Vec<NodeName>,
     /// Source node names, sorted.
     pub sources: Vec<NodeName>,
     /// Targets the route covers, sorted.
@@ -961,11 +979,11 @@ impl fmt::Display for RouteSummary {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        write!(
-            f,
-            "{}: {} -> {}, src {}, ports {}",
-            self.name, self.via, targets, sources, ports
-        )
+        write!(f, "{}: {}", self.name, self.via)?;
+        for standby in &self.standby {
+            write!(f, ", {standby}")?;
+        }
+        write!(f, " -> {targets}, src {sources}, ports {ports}")
     }
 }
 
@@ -1127,8 +1145,11 @@ impl PolicyDiff {
 pub struct RouteExplain {
     /// Route name.
     pub name: String,
-    /// Router node name.
+    /// Router node name, the preferred router.
     pub via: NodeName,
+    /// The other router node names, in order of preference.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standby: Vec<NodeName>,
     /// Targets the route covers, as authored.
     pub targets: Vec<RouteTarget>,
     /// Ports the route allows, as authored.
@@ -1156,11 +1177,11 @@ impl fmt::Display for RouteExplain {
         } else {
             "does not allow"
         };
-        write!(
-            f,
-            "{} via {} -> {} ports {} ({} this port)",
-            self.name, self.via, targets, ports, state
-        )
+        write!(f, "{} via {}", self.name, self.via)?;
+        for standby in &self.standby {
+            write!(f, ", {standby}")?;
+        }
+        write!(f, " -> {targets} ports {ports} ({state} this port)")
     }
 }
 

@@ -6,7 +6,7 @@
 //! published when the caller can supply that fact from its own state.
 
 use latchet_proto::identity::{NodeId, NodeName};
-use latchet_proto::policy::{PolicyDocument, PortSpec, Proto, Selector};
+use latchet_proto::policy::{PolicyDocument, PortSpec, Proto, RouteSpec, Selector};
 use latchet_proto::routes::ViaTarget;
 
 use crate::model::{Explanation, NodeIndex, NodeInfo, RouteExplain};
@@ -167,7 +167,7 @@ fn explain_routed_target(
     let target = ViaTarget::parse_text(trimmed).ok()?;
     let mut matching_routes = Vec::new();
     for route in &document.routes {
-        let Selector::Node(via) = &route.via else {
+        let Some((via, standby)) = route_routers(route) else {
             continue;
         };
         let src_matched = sources.iter().any(|source| {
@@ -198,7 +198,8 @@ fn explain_routed_target(
         };
         matching_routes.push(RouteExplain {
             name: route.name.clone(),
-            via: via.clone(),
+            via,
+            standby,
             targets: route.targets.clone(),
             ports: route.ports.clone(),
             port_allowed,
@@ -257,6 +258,21 @@ enum QueryPort {
     Icmp,
 }
 
+/// The preferred router and the standby routers of an authored route, or None
+/// when a router is not a node selector.
+fn route_routers(route: &RouteSpec) -> Option<(NodeName, Vec<NodeName>)> {
+    let mut names = Vec::with_capacity(route.via.as_slice().len());
+    for selector in route.via.as_slice() {
+        let Selector::Node(name) = selector else {
+            return None;
+        };
+        names.push(name.clone());
+    }
+    let via = names.first()?.clone();
+    names.remove(0);
+    Some((via, names))
+}
+
 /// The routes whose src selectors match one of the queried sources.
 fn routes_for(
     document: &PolicyDocument,
@@ -265,7 +281,7 @@ fn routes_for(
 ) -> Vec<RouteExplain> {
     let mut routes = Vec::new();
     for route in &document.routes {
-        let Selector::Node(via) = &route.via else {
+        let Some((via, standby)) = route_routers(route) else {
             continue;
         };
         let matched = sources.iter().any(|source| {
@@ -283,7 +299,8 @@ fn routes_for(
         };
         routes.push(RouteExplain {
             name: route.name.clone(),
-            via: via.clone(),
+            via,
+            standby,
             targets: route.targets.clone(),
             ports: route.ports.clone(),
             port_allowed,

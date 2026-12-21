@@ -38,6 +38,7 @@ fn route(name: &str, targets: &[&str]) -> RouteOut {
             .map(|target| RouteTarget::parse(target).expect("target"))
             .collect(),
         ports: AllowList::default(),
+        standby: Vec::new(),
     }
 }
 

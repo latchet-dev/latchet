@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::identity::NodeId;
 use crate::ip::Ipv4Cidr;
 use crate::limits::{
-    MAX_ALLOW_ENTRIES, MAX_HOST_PATTERN_LEN, MAX_ROUTE_NAME_LEN, MAX_ROUTE_SOURCE_NODES,
-    MAX_ROUTE_TARGETS, MAX_VIA_TARGET_LEN,
+    MAX_ALLOW_ENTRIES, MAX_HOST_PATTERN_LEN, MAX_ROUTE_NAME_LEN, MAX_ROUTE_ROUTERS,
+    MAX_ROUTE_SOURCE_NODES, MAX_ROUTE_TARGETS, MAX_VIA_TARGET_LEN,
 };
 use crate::policy::{AllowList, Proto};
 
@@ -462,29 +462,43 @@ impl fmt::Display for ViaTarget {
 pub struct RouteOut {
     /// Route name, unique in the network.
     pub name: String,
-    /// Node that routes the connection.
+    /// Node that routes the connection, the most preferred router.
     pub via: NodeId,
     /// Targets this route covers, sorted and unique.
     pub targets: Vec<RouteTarget>,
     /// Ports this route allows, canonical and merged.
     pub ports: AllowList,
+    /// The other routers of the route, in order of preference.
+    ///
+    /// Only a node that asked for them receives them: a release that does not
+    /// know the member rejects a map carrying it, and keeps using `via` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub standby: Vec<NodeId>,
 }
 
 impl RouteOut {
     /// Validates a compiled route from a network map.
     ///
-    /// The via node must be one of the peers in the same map: a source cannot
+    /// Every router must be one of the peers in the same map: a source cannot
     /// dial a router it does not see, so such a route would be unusable.
     pub fn validate_against(&self, peers: &[NodeId]) -> Result<(), RouteError> {
-        validate_route_name(&self.name)?;
-        validate_targets(&self.name, &self.targets)?;
-        validate_ports(&self.name, &self.ports)?;
-        if !peers.contains(&self.via) {
+        self.validate_entry()?;
+        if self.routers().any(|router| !peers.contains(&router)) {
             return Err(RouteError::UnknownVia {
                 name: self.name.clone(),
             });
         }
         Ok(())
+    }
+
+    /// The routers of the route, the preferred one first.
+    pub fn routers(&self) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::once(self.via).chain(self.standby.iter().copied())
+    }
+
+    /// True when the router is one of the routers of this route.
+    pub fn served_by(&self, router: NodeId) -> bool {
+        self.via == router || self.standby.contains(&router)
     }
 
     /// True when the route allows this protocol and port.
@@ -635,7 +649,18 @@ impl RouteListEntry for RouteOut {
         // itself is validated.
         validate_route_name(&self.name)?;
         validate_targets(&self.name, &self.targets)?;
-        validate_ports(&self.name, &self.ports)
+        validate_ports(&self.name, &self.ports)?;
+        if self.standby.len() >= MAX_ROUTE_ROUTERS
+            || self
+                .routers()
+                .enumerate()
+                .any(|(position, router)| self.routers().take(position).any(|seen| seen == router))
+        {
+            return Err(RouteError::Standby {
+                name: self.name.clone(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -693,6 +718,12 @@ pub enum RouteError {
     /// The via node is not a visible peer.
     #[error("route {name} names a via node that is not a visible peer")]
     UnknownVia {
+        /// Route name.
+        name: String,
+    },
+    /// The standby routers repeat a router or are too many.
+    #[error("route {name} lists a router twice or more than 8 routers")]
+    Standby {
         /// Route name.
         name: String,
     },
@@ -792,7 +823,7 @@ fn collect_out<'a>(
 ) -> MatchedTargets<'a> {
     routes
         .iter()
-        .filter(|route| route.via == via && route.admits(proto, port))
+        .filter(|route| route.served_by(via) && route.admits(proto, port))
         .map(|route| route.targets.as_slice())
         .collect()
 }
@@ -994,7 +1025,7 @@ fn collect_in_icmp<'a>(routes: &'a [RouteIn], src: NodeId) -> MatchedTargets<'a>
 fn collect_out_icmp<'a>(routes: &'a [RouteOut], via: NodeId) -> MatchedTargets<'a> {
     routes
         .iter()
-        .filter(|route| route.via == via && route.admits_icmp())
+        .filter(|route| route.served_by(via) && route.admits_icmp())
         .map(|route| route.targets.as_slice())
         .collect()
 }
@@ -1342,8 +1373,44 @@ mod tests {
             via: peer,
             targets: parse_targets(&["10.20.0.0/24", "*.corp.internal"]),
             ports: AllowList::canonicalise(vec![PortSpec::tcp(5432)]),
+            standby: Vec::new(),
         };
         route.validate_against(&[peer]).unwrap();
+        // Standby routers must be visible, distinct and few.
+        let standby = key(3);
+        let mut backed = route.clone();
+        backed.standby = vec![standby];
+        backed.validate_against(&[peer, standby]).unwrap();
+        assert_eq!(
+            backed.routers().collect::<Vec<_>>(),
+            vec![peer, standby],
+            "the preferred router comes first"
+        );
+        assert!(backed.served_by(standby) && !route.served_by(standby));
+        assert!(matches!(
+            backed.validate_against(&[peer]),
+            Err(RouteError::UnknownVia { .. })
+        ));
+        backed.standby = vec![peer];
+        assert!(matches!(
+            backed.validate_against(&[peer]),
+            Err(RouteError::Standby { .. })
+        ));
+        backed.standby = (10..18).map(key).collect();
+        let mut visible: Vec<NodeId> = backed.standby.clone();
+        visible.push(peer);
+        assert!(matches!(
+            backed.validate_against(&visible),
+            Err(RouteError::Standby { .. })
+        ));
+        // A map without the member parses as before, and the member is left
+        // out again when it is empty.
+        let text = serde_json::to_string(&route).unwrap();
+        assert!(!text.contains("standby"));
+        let mut one = route.clone();
+        one.standby = vec![standby];
+        let text = serde_json::to_string(&one).unwrap();
+        assert_eq!(serde_json::from_str::<RouteOut>(&text).unwrap(), one);
         let mut bad = route.clone();
         bad.name = "Bad".to_owned();
         assert_eq!(bad.validate_against(&[peer]), Err(RouteError::Name));

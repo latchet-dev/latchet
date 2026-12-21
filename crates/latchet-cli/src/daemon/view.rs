@@ -442,53 +442,91 @@ pub struct ForwardView {
 pub struct RouteView {
     /// Route name.
     pub name: String,
-    /// Router node name.
+    /// Name of the router the next request goes to first.
     pub via: String,
     /// Targets, as written in the route.
     pub targets: Vec<String>,
     /// Ports the route allows, canonical.
     pub ports: Vec<String>,
-    /// False while the router node has not turned the router role on, so the
-    /// route carries nothing yet.
+    /// False while the router in `via` has not turned the router role on, so
+    /// the route carries nothing through it yet.
     #[serde(default)]
     pub router_enabled: bool,
+    /// Every router of the route in the policy's order of preference, with
+    /// what each can do now.
+    #[serde(default)]
+    pub routers: Vec<RouterView>,
+}
+
+/// One router of a route and whether it can take requests now.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouterView {
+    /// Router node name.
+    pub name: String,
+    /// `in_use` for the router requests go to first, `standby` for a router
+    /// that is ready behind it, `down` for one that is offline, paused or
+    /// failed a recent request, and `router_off` for one whose router role is
+    /// off.
+    pub state: String,
 }
 
 /// The routes of a node in the authored terms the command shows.
 pub fn route_views(node: &Node) -> Vec<RouteView> {
-    let names: Vec<(latchet_proto::identity::NodeId, String)> = node
-        .peers()
-        .into_iter()
-        .map(|peer| (peer.key, peer.name.to_string()))
-        .collect();
-    // The router's own statement of consent, as the network map carries it.
-    let enabled: Vec<latchet_proto::identity::NodeId> = node
+    let peers = node
         .netmap()
-        .map(|map| {
-            map.peers
-                .iter()
-                .filter(|peer| peer.offers.router())
-                .map(|peer| peer.key)
-                .collect()
-        })
+        .map(|map| map.peers.clone())
         .unwrap_or_default();
+    let name_of = |key: latchet_proto::identity::NodeId| {
+        peers
+            .iter()
+            .find(|peer| peer.key == key)
+            .map(|peer| peer.name.to_string())
+            .unwrap_or_else(|| key.short())
+    };
     node.routes()
         .into_iter()
-        .map(|route| RouteView {
-            name: route.name,
-            via: names
+        .map(|route| {
+            // The same order a request takes: ready routers first.
+            let mut in_use = None;
+            let mut routers: Vec<RouterView> = route
+                .routers()
+                .map(|key| {
+                    let peer = peers.iter().find(|peer| peer.key == key);
+                    let state = match peer {
+                        Some(peer) if !peer.offers.router() => "router_off",
+                        Some(peer) if peer.online && !peer.paused && !node.router_failed(key) => {
+                            "standby"
+                        }
+                        _ => "down",
+                    };
+                    RouterView {
+                        name: name_of(key),
+                        state: state.to_owned(),
+                    }
+                })
+                .collect();
+            if let Some(first) = routers.iter_mut().find(|router| router.state == "standby") {
+                first.state = "in_use".to_owned();
+                in_use = Some(first.name.clone());
+            }
+            let via = in_use.unwrap_or_else(|| name_of(route.via));
+            let router_enabled = routers
                 .iter()
-                .find(|(key, _)| *key == route.via)
-                .map(|(_, name)| name.clone())
-                .unwrap_or_else(|| route.via.short()),
-            targets: route.targets.iter().map(ToString::to_string).collect(),
-            ports: route
-                .ports
-                .as_slice()
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            router_enabled: enabled.contains(&route.via),
+                .find(|router| router.name == via)
+                .is_some_and(|router| router.state != "router_off");
+            RouteView {
+                name: route.name,
+                via,
+                targets: route.targets.iter().map(ToString::to_string).collect(),
+                ports: route
+                    .ports
+                    .as_slice()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                router_enabled,
+                routers,
+            }
         })
         .collect()
 }

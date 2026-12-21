@@ -1077,6 +1077,23 @@ Behaviour:
 Errors: `invalid_params`, `rate_limited`, `unsupported`, `unknown_method` (from
 older servers), `internal`.
 
+### 6.14 `accept_route_standby`
+
+Asks for the standby routers of each route ([Policy](spec/policy.md) section 7.1) in
+the maps of this connection. Parameters: `{}`. Result: `{}`.
+
+* From the response on, every `routes_out` entry of a map sent on this
+  connection carries its `standby` routers ([Network map](spec/netmap.md) section
+  1.1). A connection that never calls it receives no `standby` member, so a
+  node that does not know the member keeps decoding its maps.
+* A node calls it once per connection, before `watch_netmap`, so the first map
+  already carries the standby routers. It does not wait for the answer: the
+  answer to `watch_netmap` follows it.
+* An older server answers `unknown_method` and keeps the connection open; the
+  node then uses `via` alone.
+
+Errors: `invalid_params`, `unknown_method` (from older servers).
+
 There are no other control methods. Unknown methods return `unknown_method` and
 keep the connection open; control channels never mutate policy, remove nodes, or
 create public ingress.
@@ -1342,7 +1359,7 @@ MUST NOT be applied (section 6).
 #### Route objects
 
 ```json
-{"name": "crm-db", "via": "<64 hex>",
+{"name": "crm-db", "via": "<64 hex>", "standby": ["<64 hex>"],
  "targets": ["10.20.0.5", "10.20.0.0/24", "*.corp.internal"],
  "ports": ["tcp:5432"]}
 ```
@@ -1356,7 +1373,8 @@ MUST NOT be applied (section 6).
 | Member | Meaning |
 |---|---|
 | `name` | Unique route name (`1..63` chars) |
-| `via` | Router NodeId (MUST appear in `peers[]`) |
+| `via` | Preferred router NodeId (MUST appear in `peers[]`) |
+| `standby` | Optional, `routes_out` only: the route's other router NodeIds in order of preference, `1..7` entries, each in `peers[]`, distinct and different from `via`; absent when the route has one router or the connection did not call `accept_route_standby` ([Control channel](spec/control.md) section 6.14). See [Policy](spec/policy.md) section 7.1 |
 | `src` | Authorized source NodeIds (sorted ascending, unique) |
 | `targets` | Canonical sorted unique targets: IPv4 addresses (byte order), then IPv4 CIDRs `(network, prefix)`, then host names or `*.` patterns (lowercase byte order) |
 | `ports` | Canonical port specifications (section 3, plus optional `icmp`) |
@@ -1540,8 +1558,10 @@ higher-version map is applied ([Network lock (experimental)](spec/lock.md) secti
 5. No duplicate peer keys or relay IDs; every `home_relay` names a relay in
    `relays[]`.
 6. Present `routes_out` and `routes_in` lists are sorted by `name`, unique,
-   <= 256 entries, reference peers in `peers[]`, and use canonical sorted
-   `targets` and `ports` (with sorted unique `src`).
+   <= 256 entries, reference peers in `peers[]` (every `via` and `standby`
+   router), and use canonical sorted `targets` and `ports` (with sorted unique
+   `src`); a present `standby` list has `1..7` distinct entries other than
+   `via`.
 7. Present `peers[].offers` lists are sorted, unique, and name only defined
    roles.
 8. Present `names` lists are sorted by `name`, unique, <= 1024 entries, valid
@@ -1723,302 +1743,70 @@ the gateway without rewriting the stored policy document.
 | Member | Type | Meaning |
 |---|---|---|
 | `name` | string (`1..63` chars) | Unique route name (node-name grammar) |
-| `via` | selector | `node:<name>` of the registered router node |
+| `via` | selector, or array of selectors (`1..8`) | `node:<name>` of each registered router node, most preferred first |
 | `targets` | array (`1..64`) | Unique canonical IPv4 addresses, IPv4 CIDRs (`host bits == 0`), or lowercase host names (optional leading `*.`) |
 | `ports` | array (`1..64`) | Unique port specs as in section 2.2, plus `icmp` |
 | `src` | array (`1..64`) | Unique selectors identifying source nodes |
 
-At most 256 routes per document (`invalid_policy` if `src` resolves to `via`).
-Traffic through a route requires both an approved route entry in the map and the
-router node's own `router` offer ([Control channel](spec/control.md) section 6.4); see
-[Peer sessions (QUIC)](spec/session.md) section 5.1 for router enforcement order.
-
-
-<!-- source: https://docs.latchet.dev/spec/session.md -->
-
-# Peer sessions (QUIC)
-
-Two nodes communicate over a single mutually authenticated QUIC version 1 (TLS
-1.3) connection per peer pair. Application TCP connections use QUIC
-bidirectional streams; application UDP associations use QUIC `DATAGRAM` frames
-multiplexed by flow ID.
-
-## 1. Transport and handshake
-
-* QUIC version 1 (RFC 9000) with TLS 1.3 (RFC 8446); TLS 1.2 and earlier,
-  0-RTT, early data, and session resumption MUST be disabled.
-* Key exchange: implementations SHOULD offer the hybrid group
-  `X25519MLKEM768` (TLS named group `0x11EC`, ML-KEM-768 plus X25519) ahead of
-  `X25519` and MUST support `X25519`. The two ends use the first group both
-  offer; no group is required beyond `X25519`, so a peer without the hybrid
-  group still connects. The same offer applies to the control channel and the
-  TCP relay fallback.
-* ALPN MUST be `latchet/1` (`8` bytes); other ALPNs or missing ALPN MUST be
-  refused.
-* Mutual TLS using each node's self-signed DER Ed25519 certificate (`<= 2048`
-  bytes, [Identity and credentials](spec/identity.md) section 7).
-* Diallers MUST verify the peer certificate's Ed25519 key equals target NodeId
-  before sending application data. Accepters MUST verify client NodeId is in
-  their currently applied `netmap.peers[]` (and `!= self.key`), closing
-  unlisted peers with `0x01` `peer_unknown`.
-* QUIC bit greasing MUST be disabled so every QUIC packet starts with byte
-  `>= 0x40` ([Path layer](spec/path.md)).
-* `DATAGRAM` extension: peers MUST support `max_datagram_frame_size >= 1200`
-  for UDP associations; peers without `DATAGRAM` MAY still open TCP streams,
-  while `UDP_ASSOC` / `UDP_ASSOC_VIA` attempts return status `0x04`
-  `unsupported`.
-
-## 2. Stream headers
-
-Each bidirectional stream opens with a header up to `259` bytes (`1 + 2 + 1 +
-255` maximum):
-
-| Type byte | Name | Header after type byte | Response |
-|---|---|---|---|
-| `0x01` | `TCP_CONNECT` | `port` u16 big-endian (`3` bytes total) | status byte (`0x00` -> raw bytes) |
-| `0x02` | `PING` | `nonce` 8 bytes (`9` bytes total) | exact 8 bytes echoed, no status byte |
-| `0x03` | `UDP_ASSOC` | `port` u16 big-endian (`3` bytes total) | status byte (`0x00` -> varint `flow_id`) |
-| `0x04` | `TCP_CONNECT_VIA` | `port` u16 big-endian, `len` u8, target `len` bytes | status byte (`0x00` -> raw bytes) |
-| `0x05` | `UDP_ASSOC_VIA` | `port` u16 big-endian, `len` u8, target `len` bytes | status byte (`0x00` -> varint `flow_id`) |
-| `0x06` | `ICMP_ECHO_VIA` | `len` u8, target `len` bytes, `id` u16, `seq` u16, `ttl` u8, `payload_len` u16 (`<= 1024`), `payload` | status/tag byte (`0x00`: `rtt_us` u32, `payload_len` u16, `payload`; `0x05`: `hop` IPv4[4], `rtt_us` u32) |
-| `0x10` | reserved | none (`1` byte total) | status `0x04` `unsupported`, close |
-| any other | unknown | — | reset stream with `0x01` `unknown_stream_type` |
-
-Malformed headers MUST reset the stream with application error `0x02`
-`malformed_header`.
-
-## 3. Status byte
-
-Stream setup replies begin with one status byte (`ICMP_ECHO_VIA` uses the
-additional `0x05` TimeExceeded tag defined in section 4.6):
-
-| Value | Name | Meaning |
-|---|---|---|
-| `0x00` | success | stream or association accepted |
-| `0x01` | policy denied | policy refuses source -> destination/target port |
-| `0x02` | port not published | destination does not publish port (or router role off) |
-| `0x03` | target unreachable | local delivery failed or router limit/timeout hit |
-| `0x04` | unsupported | stream type not supported |
-
-Non-`0x00` replies close the stream immediately (except `0x00`/`0x05` payloads
-in `ICMP_ECHO_VIA`); on standard stream types (`0x01`, `0x03`, `0x04`, `0x05`,
-`0x10`), values `5..255` are treated as `unsupported`.
-
-## 4. Type behaviour
-
-### 4.1 `TCP_CONNECT` (`0x01`)
-
-Status `0x00` is followed by unframed raw application bytes in both directions,
-propagating FIN/half-close and stream resets faithfully. QUIC stream reset/close
-codes map to string error codes as listed in section 7 and [Error codes](spec/errors.md).
-
-### 4.2 `PING` (`0x02`)
-
-Echoes the 8 nonce bytes verbatim and closes both sides.
-
-### 4.3 `UDP_ASSOC` (`0x03`)
-
-Status `0x00` is followed by a QUIC varint `flow_id` (unique and never reused on
-the connection). After status `0x00`, the stream carries no application bytes and
-acts as the association lifetime handle: closing either side releases the flow.
-
-Each QUIC `DATAGRAM` carries one frame:
-
-~~~
-type u8 || flow_id varint || [packet u64 || offset u16 || total u16] || payload
-~~~
-
-* Types `0xD0`/`0xD1` carry unfragmented UDP payloads (`low bit = 1` when
-  opened by connection acceptor). Types `0xD2`/`0xD3` carry fragments with
-  big-endian `packet u64`, `offset u16`, `total u16`.
-* Maximum original UDP payload: `65,507` bytes.
-* Accepters allocate sequential `flow_id`s starting at 0. Exhausting `2^62 - 1`
-  closes the connection with `0x04` `too_many_streams`.
-* At most 256 concurrent UDP associations are allowed per connection. Excess
-  opens fail with status `0x03`.
-* Fragments exceeding `total`, overlapping/conflicting lengths, or >64
-  fragments / >1 s partial lifetime are discarded silently without retransmission.
-
-### 4.4 `TCP_CONNECT_VIA` (`0x04`)
-
-Routed TCP via a router peer. Target is a 1..255-byte dotted
-IPv4 address or DNS hostname (`[A-Za-z0-9.-]`), never a CIDR, wildcard, or URL.
-The router resolves hostnames once after routing validation (section 5.1) and
-opens a single TCP stream (`0x02` if router role is off, `0x01` if refused by
-route rules, `0x03` on dial/limit failure).
-
-### 4.5 `UDP_ASSOC_VIA` (`0x05`)
-
-Routed UDP via a router peer, following `TCP_CONNECT_VIA`
-header/route checks and `UDP_ASSOC` flow/datagram framing. Hostnames resolve to
-the first valid permitted address for the association's lifetime.
-
-### 4.6 `ICMP_ECHO_VIA` (`0x06`)
-
-Requests include target,
-`id`, `seq`, `ttl` (`0` for default, `1..=255` hop limit), and bounded payload
-(`<= 1024` bytes). Router enforces section 5.1 requiring explicit `icmp` in the
-route's `ports` (`*` does not grant `icmp`) and at most 20 requests/s per
-source, sending an unprivileged ICMP echo (1 s timeout):
-
-* **Reply `0x00`:** `rtt_us` (`u32`), `payload_len` (`u16 <= 1024`), echoed
-  `payload`.
-* **TimeExceeded tag `0x05`:** router `hop` IPv4 (`4` bytes), `rtt_us` (`u32`)
-  (stream-specific outcome tag, distinct from section 3 status codes).
-* **`0x03` / `0x01` / `0x02` / `0x04`:** timeout/unreachable, denied, router
-  off, or OS refuses unprivileged ICMP / TTL error delivery.
-
-### 4.7 Reserved (`0x10`)
-
-One-byte header answered with status `0x04` `unsupported` and immediate close.
-
-## 5. Access check
-
-Accepters check in exact order against the latest applied netmap before writing
-a status byte:
-
-1. `peer` MUST remain in `netmap.peers[]`. New streams arriving while a departed
-   peer's connection drains are reset immediately with `0x05` `not_allowed`.
-2. Port MUST be covered by `peer.allow_in`. Otherwise reply status `0x01`
-   `policy denied`.
-3. Node MUST publish `(proto, port)` in its local service table. Otherwise reply
-   status `0x02` `port not published`.
-4. Local delivery MUST succeed. Otherwise reply status `0x03`
-   `target unreachable`.
-
-### 5.1 Routed streams
-
-Accepters validate `TCP_CONNECT_VIA`, `UDP_ASSOC_VIA`, and `ICMP_ECHO_VIA`
-against `self.routes_in` (after confirming router role is active, else `0x02`):
-
-1. Source peer is in `route.src` and port matches `route.ports` (`icmp` explicit
-   for `0x06`).
-2. IPv4 literal matches `route.targets`, or hostname matches pattern and resolves
-   once into a valid target range.
-3. Special-use IPv4 addresses (loopback, link-local including `169.254.169.254`,
-   multicast, unspecified, `100.64.0.0/10`, reserved space) are refused unless
-   explicitly covered by a matching non-catch-all route entry.
-4. Exit routes (`>= 50%` of IPv4 space, such as `0.0.0.0/0` or `0.0.0.0/1`)
-   additionally refuse private ranges (RFC 1918, CGNAT, ULA) unless another
-   route explicitly names them.
-5. Per-source router limits (`<= 64` concurrent routed streams, `<= 16` new
-   routed connections/s) are satisfied (else status `0x03`).
-
-## 6. Connection reuse and tie-break
-
-One QUIC connection exists per peer pair for both directions. When both nodes
-initiate simultaneously, the connection initiated by the lexicographically
-smaller NodeId (32-byte comparison) is kept, and the other MUST be closed with
-`0x02` `duplicate_connection`. Dial attempts share one setup per peer with
-`1, 2, 4, 8, 10 s` backoff; normal shutdown sends `0x00` `no_error`.
-
-### 6.1 Keepalive and idle close
-
-QUIC-level keepalive is disabled; liveness is checked by the session layer with
-`PING` streams ([`PING`](spec/session.md#42-ping-0x02)).
-
-* A connection is *active* while any stream is open, a dial is in progress, or a
-  `DATAGRAM` was sent or received in the last 60 seconds.
-* Every 15 seconds (the first check one interval after the connection starts) an
-  active connection sends a `PING` and waits at most 10 seconds for the echo.
-  Inactive connections send nothing.
-* A missed echo counts as a failed attempt only if the peer also sent no QUIC
-  packet while the `PING` was outstanding; a slow echo on a path that still
-  delivers packets resets the failure count.
-* Two consecutive failed attempts close the connection with `0x00` `no_error`
-  (about 40 seconds after the peer stopped answering).
-* A connection with no traffic at all is closed by the QUIC idle timeout of 300
-  seconds.
-* A node that wants to stay quiet (for example while running in the background)
-  MAY close connections without an active flow at the next check instead.
-
-## 7. Application close and reset codes
-
-String mappings are defined in [Error codes](spec/errors.md).
-
-| Connection close code | Name | Meaning |
-|---|---|---|
-| `0x00` | `no_error` | normal shutdown |
-| `0x01` | `peer_unknown` | peer NodeId absent from netmap |
-| `0x02` | `duplicate_connection` | closed in favour of smaller NodeId initiator |
-| `0x03` | `protocol_violation` | peer violated this specification |
-| `0x04` | `too_many_streams` | peer exhausted stream/flow capacity (`> 2^62 - 1` flows) |
-| `0x05` | `identity_mismatch` | certificate public key mismatches expected NodeId |
-
-| Stream error code | Name | Meaning |
-|---|---|---|
-| `0x01` | `unknown_stream_type` | unknown stream type byte |
-| `0x02` | `malformed_header` | invalid header length or target syntax |
-| `0x03` | `flow_id_exhausted` | reserved stream code (connection closes with `0x04` `too_many_streams`) |
-| `0x04` | `udp_payload_too_large` | datagram payload exceeded 65,507 bytes |
-| `0x05` | `not_allowed` | access check no longer permits stream |
-
-## 8. Network map enforcement deadlines
-
-Applied map updates MUST be enforced within 5 seconds:
-
-* streams or UDP associations whose port is no longer permitted by `allow_in`,
-  or whose route no longer permits them, are reset immediately with `0x05`
-  `not_allowed`;
-* unpublished ports stop accepting new streams (`0x02`), leaving established
-  streams open;
-* removed peers stop accepting new streams/datagrams immediately (`0x05`) and
-  established streams drain for up to `1500 ms` before closing with `0x01`
-  `peer_unknown`.
-
-
-<!-- source: https://docs.latchet.dev/spec/local-services.md -->
-
-# PROXY protocol version 2 header
-
-Forwarded connections from a node to a local TCP service may optionally prepend
-one PROXY protocol version 2 header (`--proxy-protocol`, TCP only) carrying the
-authenticated peer's identity metadata. UDP associations and normal TCP streams
-write raw payload only.
-
-The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
-to be interpreted as described in RFC 2119.
-
-## 1. Layout
-
-When enabled on a published TCP port, the header is written once per stream
-after the local TCP connection to the target service is established and before
-any forwarded application byte. All fixed-width integers are unsigned and
-big-endian:
-
-| Offset | Size | Field | Value |
-|---|---|---|---|
-| 0 | 12 | signature | `0d 0a 0d 0a 00 0d 0a 51 55 49 54 0a` (`\r\n\r\n\0\r\nQUIT\n`) |
-| 12 | 1 | version and command | `0x21`: version 2, command `PROXY` |
-| 13 | 1 | address family and transport | `0x21`: TCP over IPv6 (address family IPv6, stream) |
-| 14 | 2 | length | number of bytes after this field: the 36-byte address block plus TLVs |
-| 16 | 16 | source address | peer's overlay IPv6 address |
-| 32 | 16 | destination address | receiving node's overlay IPv6 address (`::` if the node has no network map yet) |
-| 48 | 2 | source port | `0` |
-| 50 | 2 | destination port | overlay port the peer dialled |
-| 52 | `length - 36` | TLVs | see section 2 |
-
-`source port` is `0` because a QUIC stream carries no TCP source port. Readers
-MUST reject headers whose declared `length` mismatches the received bytes.
-
-## 2. TLV block
-
-Each TLV consists of `type u8`, `length u16` (big-endian), and `value` bytes:
-
-| Type | Name | Value | Count |
-|---|---|---|---|
-| `0xE0` | peer node name | peer's assigned node name as UTF-8 (`1..=63` bytes) | 1 |
-| `0xE1` | peer tag | one peer tag as UTF-8 (`1..=63` bytes) | `0..=16` (one per tag, in netmap order) |
-
-A reader MUST accept `0xE1` TLVs in any position among TLVs and ignore unknown
-TLV types as required by PROXY protocol version 2. Maximum `length` is
-`36 + (3 + 63) + 16 * (3 + 63) = 1,158` bytes, bounding total header size to
-1,174 bytes.
-
-## 3. Trust
-
-The source address, node name, and tags in the header reflect the peer identity
-authenticated at the QUIC session layer and validated in the network map; peers
-cannot spoof TLV fields on the wire. Local services MUST still enforce whatever
-application authentication or loopback isolation they require, because the header
-is unauthenticated once written onto a local loopback socket.
+At most 256 routes per document (`invalid_policy` if `src` resolves to any
+router in `via`, or `via` names a router twice). Traffic through a route
+requires both an approved route entry in the map and the router node's own
+`router` offer ([Control channel](spec/control.md) section 6.4); see [Peer sessions
+(QUIC)](spec/session.md) section 5.1 for router enforcement order.
+
+### 7.1 Standby routers
+
+A `via` array names the routers of one route in order of preference, for
+example `"via": ["node:connector1", "node:connector2"]`. The routers after the
+first are **standby routers**. A `via` written as one string, or as an array of
+one, means one router; servers write it back as the string.
+
+Compilation:
+
+* The route's preferred router is the first router in `via` that is
+  registered; the other registered routers follow it in `via` order. A route
+  with no registered router carries nothing.
+* Every router of the route receives it in `routes_in` with the same `src`, and
+  each source sees every router as a peer ([Network map](spec/netmap.md) section 2).
+* A source receives the preferred router as `via` and the others as `standby`
+  ([Network map](spec/netmap.md) section 1.1), the latter only on a control
+  connection that called `accept_route_standby` ([Control
+  channel](spec/control.md) section 6.14).
+* Each router still needs its own `router` offer; a policy never switches it on.
+
+Review: adding a router to `via`, or replacing one, is a widening change
+(`widening: true`) like a new route, because the new router sees the traffic.
+Reordering the same routers or removing one is a change but not a widening.
+
+A source node sends each routed request (`TCP_CONNECT_VIA`, `UDP_ASSOC_VIA`,
+`ICMP_ECHO_VIA`) to one router at a time:
+
+1. The candidates are the router the request names (for an implicit address
+   dial, the preferred router of the matching route), followed by the other
+   routers of each route that names that router and covers the request, in
+   `via` order. A node MUST NOT add any other router, and MUST NOT fall back to
+   a connection outside the network.
+2. Routers that are offline, paused, have no `router` offer, or failed a
+   request and have not answered since (step 4) move behind the others,
+   keeping their order. They are still tried when no other router is left.
+3. Every candidate but the last gets 2 seconds to answer; the last keeps the
+   normal dial deadlines. A refusal by policy (`0x01`) ends the request at
+   once. Any other failure (no answer, `0x02`, `0x03`, a lost session) tries
+   the next candidate and marks the router failed.
+4. A failed router stays behind the others until a request through it
+   succeeds or a ping to it answers. A node sends that ping at most every 5
+   seconds per router, and only while routed requests are being made.
+
+An established TCP stream or UDP association stays on the router that accepted
+it; it ends when that router goes away, and the application's next connection
+takes the next router. A route with one router behaves as a single attempt.
+
+Ordered preference, not load sharing, is deliberate: a node that does not know
+standby routers uses `via` alone, so preferring the first router keeps old and
+new nodes on the same router; one router per route also keeps the site's
+firewall and connection logs on one path. Spreading load across routers is
+done by splitting targets into separate routes with different preferred
+routers.
+
+A locked network refuses a policy with more than one router in a route
+([Network lock (experimental)](spec/lock.md) section 6).

@@ -125,7 +125,7 @@ The SDK's structs and enums are `#[non_exhaustive]`: match with a wildcard arm.
 let db = node.dial_via("connector1", "10.20.0.5", 5432).await?;
 let dns = node.dial_udp_via("connector1", "10.20.0.7", 9300).await?;
 for route in node.routes() {
-    // name, via, targets, ports of one route this node may use
+    // name, via, standby, targets, ports of one route this node may use
 }
 node.is_router();         // true when this node has its router role on
 node.set_router(true)?;   // switch the role on or off while the node runs

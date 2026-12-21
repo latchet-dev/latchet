@@ -173,19 +173,23 @@ pub fn compile_routes(
 ) -> Result<Vec<CompiledRoute>, PolicyError> {
     let mut routes = Vec::with_capacity(document.routes.len());
     for spec in &document.routes {
-        let via = match &spec.via {
-            // The router was removed or expired after the policy was applied:
-            // the route carries no traffic until a new policy names a router.
-            Selector::Node(name) => match index.by_name(name) {
-                Some(via) => via,
-                None => continue,
-            },
-            _ => {
+        // A router that was removed or expired after the policy was applied is
+        // skipped: the next registered router takes its place, and a route
+        // with none left carries no traffic until a new policy names a router.
+        let mut routers = Vec::with_capacity(spec.via.as_slice().len());
+        for selector in spec.via.as_slice() {
+            let Selector::Node(name) = selector else {
                 return Err(PolicyError::invalid(format!(
                     "route {} via must be a node:<name> selector",
                     spec.name
-                )))
+                )));
+            };
+            if let Some(router) = index.by_name(name) {
+                routers.push(router);
             }
+        }
+        let Some(via) = routers.first().copied() else {
+            continue;
         };
         let sources: Vec<NodeId> = index
             .resolve_rule(&spec.src)?
@@ -195,10 +199,10 @@ pub fn compile_routes(
         if sources.is_empty() {
             continue;
         }
-        if sources.contains(&via.id) {
+        if let Some(router) = routers.iter().find(|router| sources.contains(&router.id)) {
             return Err(PolicyError::invalid(format!(
                 "route {} would route node {} through itself",
-                spec.name, via.name
+                spec.name, router.name
             )));
         }
         let mut targets: Vec<RouteTarget> = spec.targets.clone();
@@ -211,6 +215,7 @@ pub fn compile_routes(
         routes.push(CompiledRoute {
             name: spec.name.clone(),
             via: via.id,
+            standby: routers[1..].iter().map(|router| router.id).collect(),
             sources,
             targets,
             ports,
@@ -566,11 +571,16 @@ fn merged_sources(before: &CompiledPolicy, after: &CompiledPolicy) -> Vec<NodeId
 /// still sees, but it is not a widening: it does not make anything newly
 /// reachable.
 fn route_widens(old: &CompiledRoute, new: &CompiledRoute) -> bool {
-    // A different router is a different node that sees the customer's traffic
-    // and a different member of the network serving it. The route reaches the
-    // same targets through a node a reviewer did not approve, so it is a
-    // widening even when every target, port and source is unchanged.
-    if old.via != new.via {
+    // A new router, preferred or standby, is a different node that sees the
+    // customer's traffic and a different member of the network serving it. The
+    // route reaches the same targets through a node a reviewer did not approve,
+    // so it is a widening even when every target, port and source is
+    // unchanged. Reordering the same routers is a change but not a widening:
+    // every one of them was already approved to carry the traffic.
+    if new
+        .routers()
+        .any(|router| !old.routers().any(|known| known == router))
+    {
         return true;
     }
     if !targets_cover(&old.targets, &new.targets) {
@@ -592,6 +602,11 @@ fn route_summaries(
     let mut summaries = BTreeMap::new();
     for route in compiled.routes() {
         let via = name_of(index, route.via)?.clone();
+        let standby = route
+            .standby
+            .iter()
+            .map(|router| name_of(index, *router).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
         let sources = route
             .sources
             .iter()
@@ -602,6 +617,7 @@ fn route_summaries(
             RouteSummary {
                 name: route.name.clone(),
                 via,
+                standby,
                 sources,
                 targets: route.targets.clone(),
                 ports: route.ports.clone(),

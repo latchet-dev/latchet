@@ -1492,13 +1492,24 @@ impl ControlClient {
             return Ok(Attempt::Stopped);
         }
 
+        // Ask for standby routers before the first map, so it carries them. The
+        // answer is not awaited on its own: a server without standby routers
+        // answers unknown_method, and either way the next request's answer
+        // follows it, so this costs no round trip.
+        write_request(
+            &mut write_half,
+            2,
+            Method::AcceptRouteStandby,
+            &EmptyParams {},
+        )
+        .await?;
         // Subscribe before anything else can change, so no map update is
         // missed between registration and the first push.
         match self
             .request_once(
                 &mut write_half,
                 &mut reader,
-                2,
+                3,
                 Method::WatchNetmap,
                 &EmptyParams {},
             )
@@ -1519,7 +1530,7 @@ impl ControlClient {
         let server_keys = Arc::clone(&self.config.server_keys);
 
         let mut pending: HashMap<u64, Pending> = HashMap::new();
-        let mut next_id: u64 = 3;
+        let mut next_id: u64 = 4;
         let mut ping = tokio::time::interval(PING_INTERVAL);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first tick of an interval completes immediately; the connection
@@ -1898,18 +1909,28 @@ impl ControlClient {
         params: &impl Serialize,
     ) -> Result<Result<Box<RawValue>, ErrorObject>, ConnectionError> {
         write_request(writer, id, method, params).await?;
-        let message = tokio::time::timeout(REQUEST_TIMEOUT, reader.next_message())
-            .await
-            .map_err(|_| ConnectionError::RequestTimeout)??;
-        match message {
-            ServerFrame::ResponseOk { id: got, result } if got == id => Ok(Ok(result)),
-            ServerFrame::ResponseErr { id: got, error } if got == id => Ok(Err(error)),
-            ServerFrame::Event(PushEvent::MapError { error })
-                if method == Method::WatchNetmap && is_permanent(error.code) =>
-            {
-                Ok(Err(error))
-            }
-            _ => Err(ConnectionError::Protocol),
+        let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        loop {
+            let message = tokio::time::timeout_at(deadline, reader.next_message())
+                .await
+                .map_err(|_| ConnectionError::RequestTimeout)??;
+            return match message {
+                ServerFrame::ResponseOk { id: got, result } if got == id => Ok(Ok(result)),
+                ServerFrame::ResponseErr { id: got, error } if got == id => Ok(Err(error)),
+                // The answer to a request written without waiting for it.
+                ServerFrame::ResponseOk { id: got, .. }
+                | ServerFrame::ResponseErr { id: got, .. }
+                    if got < id && got > 1 =>
+                {
+                    continue
+                }
+                ServerFrame::Event(PushEvent::MapError { error })
+                    if method == Method::WatchNetmap && is_permanent(error.code) =>
+                {
+                    Ok(Err(error))
+                }
+                _ => Err(ConnectionError::Protocol),
+            };
         }
     }
 }
