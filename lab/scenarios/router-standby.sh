@@ -130,8 +130,8 @@ wait_router_states() { # EXPECTED [SECONDS]
 }
 
 # Opens new connections through a local forward until one is answered from
-# WANT, and prints the milliseconds from T0 to that answer (or nothing).
-# Usage: probe_until SERVICE PORT WANT T0 LIMIT_SECONDS
+# WANT, and prints the milliseconds from START to that answer (or nothing).
+# Usage: probe_until SERVICE PORT WANT START LIMIT_SECONDS
 probe_until() {
     lab_compose exec -T "$1" python3 - "$2" "$3" "$4" "$5" <<'PY'
 import socket, sys, time
