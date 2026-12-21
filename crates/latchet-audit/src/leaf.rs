@@ -3,10 +3,10 @@
 
 //! One approval log entry.
 //!
-//! An entry is a small type-prefixed binary record. Four kinds share one log:
+//! An entry is a small type-prefixed binary record. Five kinds share one log:
 //! the policy apply record, the cross-organization approval record, the
-//! cross-organization revocation record and the node tags record. Each kind
-//! carries its own type prefix,
+//! cross-organization revocation record, the node tags record and the
+//! persistent child record. Each kind carries its own type prefix,
 //! so a decoder tells them apart before it reads a field and a hash over one
 //! kind can never be replayed as another. Entries never record key material,
 //! join keys, or tickets. The binary form is used instead of JSON
@@ -23,6 +23,11 @@ pub const CROSS_ORG_APPROVAL_TYPE_PREFIX: &[u8] = b"latchet-cross-org-approval-l
 pub const CROSS_ORG_REVOCATION_TYPE_PREFIX: &[u8] = b"latchet-cross-org-revocation-leaf-1";
 /// Type prefix of a node tags entry.
 pub const NODE_TAGS_TYPE_PREFIX: &[u8] = b"latchet-node-tags-leaf-1";
+/// Type prefix of a persistent child entry.
+pub const PERSISTENT_CHILD_TYPE_PREFIX: &[u8] = b"latchet-persistent-child-leaf-1";
+/// The operator uid of an entry that a node caused over its control channel,
+/// where no local administrator ran a command.
+pub const NODE_OPERATOR_UID: u32 = u32::MAX;
 /// Largest accepted entry.
 pub const MAX_LEAF_BYTES: usize = 256;
 /// Length of the SHA-256 policy digest.
@@ -138,7 +143,59 @@ pub struct NodeTagsLeaf {
     pub recorded_at: u64,
 }
 
-/// Any of the four entry kinds one log may hold.
+/// What happened to a persistent child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildEvent {
+    /// The parent minted a join key that admits one persistent child.
+    KeyMinted,
+    /// An administrator removed a persistent child, directly or with its parent.
+    Removed,
+}
+
+impl ChildEvent {
+    /// The wire byte of the event.
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::KeyMinted => 1,
+            Self::Removed => 2,
+        }
+    }
+
+    /// The event for a wire byte, if it is one.
+    pub fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::KeyMinted),
+            2 => Some(Self::Removed),
+            _ => None,
+        }
+    }
+}
+
+/// A persistent child entry.
+///
+/// A persistent child is a member that a delegating node admitted without a
+/// further administrator decision and that stays until it is removed, so its
+/// admission and its removal are recorded like an administrative change. The
+/// entry carries a digest of the tags, not the tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistentChildLeaf {
+    /// What happened.
+    pub event: ChildEvent,
+    /// The node that minted the child's join key.
+    pub parent: [u8; 32],
+    /// The child node; all zero for a minted key that admitted nobody yet.
+    pub child: [u8; 32],
+    /// Numeric id of the child's join key.
+    pub key_id: u64,
+    /// SHA-256 of the sorted tags the key grants, joined by newlines.
+    pub tags_sha256: [u8; POLICY_DIGEST_LEN],
+    /// UID of the local admin socket peer, or [`NODE_OPERATOR_UID`].
+    pub operator_uid: u32,
+    /// UNIX seconds when the entry was recorded.
+    pub recorded_at: u64,
+}
+
+/// Any of the five entry kinds one log may hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeafKind {
     /// A policy apply.
@@ -149,6 +206,8 @@ pub enum LeafKind {
     CrossOrgRevocation(CrossOrgRevocationLeaf),
     /// A change of a node's tags.
     NodeTags(NodeTagsLeaf),
+    /// A persistent child admitted or removed.
+    PersistentChild(PersistentChildLeaf),
 }
 
 /// Reads one big-endian u64 and advances the offset.
@@ -260,6 +319,9 @@ impl Leaf {
         if bytes.starts_with(NODE_TAGS_TYPE_PREFIX) {
             return NodeTagsLeaf::decode(bytes).map(LeafKind::NodeTags);
         }
+        if bytes.starts_with(PERSISTENT_CHILD_TYPE_PREFIX) {
+            return PersistentChildLeaf::decode(bytes).map(LeafKind::PersistentChild);
+        }
         Err(LogError::LeavesHeader)
     }
 }
@@ -299,6 +361,55 @@ impl NodeTagsLeaf {
             node,
             before_sha256,
             after_sha256,
+            operator_uid,
+            recorded_at,
+        })
+    }
+}
+
+/// The exact length of one persistent child entry.
+const PERSISTENT_CHILD_LEN: usize =
+    PERSISTENT_CHILD_TYPE_PREFIX.len() + 1 + 32 + 32 + 8 + POLICY_DIGEST_LEN + 4 + 8;
+
+impl PersistentChildLeaf {
+    /// Encodes the record in its canonical form.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(PERSISTENT_CHILD_LEN);
+        bytes.extend_from_slice(PERSISTENT_CHILD_TYPE_PREFIX);
+        bytes.push(self.event.byte());
+        bytes.extend_from_slice(&self.parent);
+        bytes.extend_from_slice(&self.child);
+        bytes.extend_from_slice(&self.key_id.to_be_bytes());
+        bytes.extend_from_slice(&self.tags_sha256);
+        bytes.extend_from_slice(&self.operator_uid.to_be_bytes());
+        bytes.extend_from_slice(&self.recorded_at.to_be_bytes());
+        bytes
+    }
+
+    /// Decodes one persistent child record, rejecting a wrong prefix,
+    /// truncation, trailing bytes or an unknown event byte.
+    pub fn decode(bytes: &[u8]) -> Result<Self, LogError> {
+        if bytes.len() != PERSISTENT_CHILD_LEN || bytes.len() > MAX_LEAF_BYTES {
+            return Err(LogError::LeavesMalformed);
+        }
+        if !bytes.starts_with(PERSISTENT_CHILD_TYPE_PREFIX) {
+            return Err(LogError::LeavesHeader);
+        }
+        let mut offset = PERSISTENT_CHILD_TYPE_PREFIX.len();
+        let event = ChildEvent::from_byte(bytes[offset]).ok_or(LogError::LeavesMalformed)?;
+        offset += 1;
+        let parent = read_key(bytes, &mut offset);
+        let child = read_key(bytes, &mut offset);
+        let key_id = read_u64(bytes, &mut offset);
+        let tags_sha256 = read_digest(bytes, &mut offset);
+        let operator_uid = read_uid(bytes, &mut offset);
+        let recorded_at = read_u64(bytes, &mut offset);
+        Ok(Self {
+            event,
+            parent,
+            child,
+            key_id,
+            tags_sha256,
             operator_uid,
             recorded_at,
         })
@@ -519,6 +630,38 @@ mod tests {
         let mut other_prefix = bytes;
         other_prefix[..NODE_TAGS_TYPE_PREFIX.len()].fill(b'x');
         assert!(NodeTagsLeaf::decode(&other_prefix).is_err());
+    }
+
+    #[test]
+    fn a_persistent_child_leaf_round_trips_and_rejects_bad_records() {
+        let leaf = PersistentChildLeaf {
+            event: ChildEvent::Removed,
+            parent: [3; 32],
+            child: [4; 32],
+            key_id: 7,
+            tags_sha256: [5; POLICY_DIGEST_LEN],
+            operator_uid: 1000,
+            recorded_at: 1_800_000_000,
+        };
+        let bytes = leaf.encode();
+        assert_eq!(bytes.len(), 148);
+        assert!(bytes.len() <= MAX_LEAF_BYTES);
+        assert_eq!(PersistentChildLeaf::decode(&bytes).unwrap(), leaf);
+        assert_eq!(
+            Leaf::decode_kind(&bytes).unwrap(),
+            LeafKind::PersistentChild(leaf)
+        );
+        assert!(PersistentChildLeaf::decode(&bytes[..bytes.len() - 1]).is_err());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(PersistentChildLeaf::decode(&trailing).is_err());
+        // An event byte this version does not define is not a guess.
+        let mut unknown = bytes.clone();
+        unknown[PERSISTENT_CHILD_TYPE_PREFIX.len()] = 3;
+        assert!(PersistentChildLeaf::decode(&unknown).is_err());
+        let mut other_prefix = bytes;
+        other_prefix[..PERSISTENT_CHILD_TYPE_PREFIX.len()].fill(b'x');
+        assert!(Leaf::decode_kind(&other_prefix).is_err());
     }
 
     #[test]

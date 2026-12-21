@@ -384,6 +384,13 @@ enum KeyCommand {
         /// Largest number of live child nodes one holder may have.
         #[arg(long)]
         delegable_max_children: Option<u32>,
+        /// Also let the holder mint persistent children.
+        ///
+        /// A persistent child stays in the network until you remove it or its
+        /// parent, the way a gateway stands in for devices. Without this every
+        /// child is ephemeral. Needs the three delegable limits.
+        #[arg(long)]
+        delegable_persistent: bool,
         /// Confirm a delegable scope without an interactive terminal.
         #[arg(long)]
         yes_delegable: bool,
@@ -1944,10 +1951,20 @@ fn delegable_scope(
     tags: Option<String>,
     max_ttl: Option<String>,
     max_children: Option<u32>,
+    persistent: bool,
     json_output: bool,
     yes_delegable: bool,
 ) -> Result<Option<Value>, ErrorObject> {
     if tags.is_none() && max_ttl.is_none() && max_children.is_none() {
+        if persistent {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "--delegable-persistent needs a delegable scope.",
+            )
+            .with_hint(
+                "Also pass --delegable-tags, --delegable-max-ttl and --delegable-max-children.",
+            ));
+        }
         return Ok(None);
     }
     let (Some(tags), Some(max_ttl), Some(max_children)) = (tags, max_ttl, max_children) else {
@@ -1973,11 +1990,19 @@ fn delegable_scope(
         ));
     }
     let max_ttl = parse_duration(&max_ttl)?;
-    confirm_delegable(json_output, yes_delegable, &tags, max_ttl, max_children)?;
+    confirm_delegable(
+        json_output,
+        yes_delegable,
+        &tags,
+        max_ttl,
+        max_children,
+        persistent,
+    )?;
     Ok(Some(json!({
         "tags": tags,
         "max_ttl": max_ttl,
         "max_children": max_children,
+        "persistent": persistent,
     })))
 }
 
@@ -1988,11 +2013,15 @@ fn confirm_delegable(
     tags: &[String],
     max_ttl: u64,
     max_children: u32,
+    persistent: bool,
 ) -> Result<(), ErrorObject> {
-    let warning = format!(
+    let mut warning = format!(
         "This key makes the node that joins with it a delegating node: it can mint child join keys with tags {:?}, a lifetime up to {} seconds and at most {} live children, without the admin socket. A compromised node can mint and leak join keys inside that scope; revoking the key does not stop an already joined node, only removing the node does, together with its children.",
         tags, max_ttl, max_children
     );
+    if persistent {
+        warning.push_str(" Its children may also be persistent: they stay in the network until you remove them or this node, and each one is recorded in the approval log.");
+    }
     if yes_delegable {
         return Ok(());
     }
@@ -2053,6 +2082,7 @@ async fn key_command(
             delegable_tags,
             delegable_max_ttl,
             delegable_max_children,
+            delegable_persistent,
             yes_delegable,
             network_key,
             name,
@@ -2076,6 +2106,7 @@ async fn key_command(
                 delegable_tags,
                 delegable_max_ttl,
                 delegable_max_children,
+                delegable_persistent,
                 json_output,
                 yes_delegable,
             )?;
@@ -2197,10 +2228,11 @@ async fn key_command(
                 println!("tags: {}", result["tags"]);
                 if !result["delegable"].is_null() {
                     println!(
-                        "delegable: tags={} max ttl={}s max children={}",
+                        "delegable: tags={} max ttl={}s max children={} persistent children={}",
                         result["delegable"]["tags"],
                         result["delegable"]["max_ttl"],
                         result["delegable"]["max_children"],
+                        result["delegable"]["persistent"].as_bool().unwrap_or(false),
                     );
                 }
                 println!("ephemeral: {}", result["ephemeral"]);

@@ -3171,7 +3171,14 @@ impl Server {
     ///
     /// Returns the id of the join key that admitted the node when that key can
     /// still admit nodes, because whoever holds it can join again.
-    pub fn remove_node(&self, name: &NodeName) -> Result<Option<String>, ErrorObject> {
+    ///
+    /// Removing a persistent child, or a parent that holds some, is recorded
+    /// in the approval log before the change is written.
+    pub fn remove_node(
+        &self,
+        name: &NodeName,
+        operator_uid: u32,
+    ) -> Result<Option<String>, ErrorObject> {
         let now = unix_now();
         let name = name.clone();
         self.update(true, true, |state| {
@@ -3182,6 +3189,7 @@ impl Server {
                 .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
             let removed = node.id;
             let join_key_id = node.join_key_id;
+            self.record_persistent_child_removals(state, removed, operator_uid, now)?;
             remove_node_and_children(state, removed, TombstoneReason::Removed, now);
             // A locked network revokes the member's chain: the next signed
             // policy carries it, and until then the server refuses to admit it.
@@ -3294,7 +3302,7 @@ impl Server {
     }
 
     /// Makes a node expire now.
-    pub fn expire_node(&self, name: &NodeName) -> Result<(), ErrorObject> {
+    pub fn expire_node(&self, name: &NodeName, operator_uid: u32) -> Result<(), ErrorObject> {
         let now = unix_now();
         let name = name.clone();
         self.update(true, true, |state| {
@@ -3303,9 +3311,55 @@ impl Server {
                 .iter()
                 .find(|node| node.name == name)
                 .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
-            remove_node_and_children(state, node.id, TombstoneReason::Expired, now);
+            let target = node.id;
+            self.record_persistent_child_removals(state, target, operator_uid, now)?;
+            remove_node_and_children(state, target, TombstoneReason::Expired, now);
             Ok(())
         })
+    }
+
+    /// Logs one entry per persistent child an administrator's removal of
+    /// `target` takes away: the target itself or the children it holds.
+    ///
+    /// The caller holds the state lock, which comes before the log lock
+    /// everywhere, and writes the state only after this returns, so a crash in
+    /// between leaves an entry for a removal that did not happen rather than a
+    /// removal without an entry.
+    fn record_persistent_child_removals(
+        &self,
+        state: &ServerState,
+        target: NodeId,
+        operator_uid: u32,
+        now: u64,
+    ) -> Result<(), ErrorObject> {
+        let leaves: Vec<latchet_audit::PersistentChildLeaf> = state
+            .nodes
+            .iter()
+            .filter(|node| node.id == target || node.parent == Some(target))
+            .filter_map(|node| {
+                // Only a persistent child key admits a child that is not
+                // ephemeral; the key itself may be reaped long before.
+                let parent = node.parent.filter(|_| !node.ephemeral)?;
+                Some(latchet_audit::PersistentChildLeaf {
+                    event: latchet_audit::ChildEvent::Removed,
+                    parent: *parent.as_bytes(),
+                    child: *node.id.as_bytes(),
+                    key_id: node.join_key_id.unwrap_or(0),
+                    tags_sha256: tags_digest(&node.tags),
+                    operator_uid,
+                    recorded_at: now,
+                })
+            })
+            .collect();
+        if leaves.is_empty() {
+            return Ok(());
+        }
+        let mut audit = self.audit.lock().expect("audit log");
+        Self::reconcile_approval(state, &mut audit)?;
+        for leaf in &leaves {
+            audit.append_persistent_child(leaf)?;
+        }
+        Ok(())
     }
 
     /// Removes expired nodes and ephemeral nodes that stayed offline too long.
@@ -3619,10 +3673,28 @@ impl Server {
                     tags: params.tags.clone(),
                     ttl_secs: params.ttl,
                     max_uses: params.max_uses,
+                    persistent: params.persistent,
                 },
                 now,
                 parent_expires_at,
             )?;
+            // A persistent child is a lasting member admitted without an
+            // administrator, so the key is logged before it exists. State comes
+            // before the log in lock order, as in every other writer.
+            if params.persistent {
+                let leaf = latchet_audit::PersistentChildLeaf {
+                    event: latchet_audit::ChildEvent::KeyMinted,
+                    parent: *parent_id.as_bytes(),
+                    child: [0; 32],
+                    key_id: id,
+                    tags_sha256: tags_digest(&params.tags),
+                    operator_uid: latchet_audit::NODE_OPERATOR_UID,
+                    recorded_at: now,
+                };
+                let mut audit = self.audit.lock().expect("audit log");
+                Self::reconcile_approval(state, &mut audit)?;
+                audit.append_persistent_child(&leaf)?;
+            }
             state.next_join_key_id = id.saturating_add(1);
             state.join_keys.push(record.clone());
             Ok((record, secret))
@@ -6656,6 +6728,15 @@ fn check_delegation(
             "This node did not join with a key that may delegate.",
         )
     })?;
+    if params.persistent && !scope.persistent {
+        return Err(ErrorObject::new(
+            ErrorCode::DelegationDenied,
+            "This node's delegation allows only ephemeral children.",
+        )
+        .with_hint(
+            "Ask the administrator for a join key whose delegation allows persistent children.",
+        ));
+    }
     if !scope.allows(&params.tags) {
         return Err(ErrorObject::new(
             ErrorCode::DelegationTagDenied,
@@ -7010,7 +7091,7 @@ mod tests {
             .expect("apply");
 
         server
-            .remove_node(&NodeName::parse("b").expect("name"))
+            .remove_node(&NodeName::parse("b").expect("name"), 0)
             .expect("remove");
         // The other nodes still get maps, and the removed node is gone from them.
         let map = server.netmap_for(key(1)).expect("map after the removal");
@@ -7243,7 +7324,7 @@ mod tests {
         register_node(&server, 23, "expired", secret.as_str());
         assert!(server.is_current_node(key(21)).await);
         server
-            .remove_node(&NodeName::parse("removed").expect("name"))
+            .remove_node(&NodeName::parse("removed").expect("name"), 0)
             .expect("remove");
         server
             .lock()
@@ -7265,7 +7346,7 @@ mod tests {
         let server = Server::open(&directory).expect("open");
         register_node(&server, 31, "first", secret.as_str());
         register_node(&server, 32, "second", secret.as_str());
-        let remove = |name: &str| server.remove_node(&NodeName::parse(name).expect("name"));
+        let remove = |name: &str| server.remove_node(&NodeName::parse(name).expect("name"), 0);
         assert_eq!(remove("first").expect("remove").as_deref(), Some("k1"));
         server.revoke_join_key(1).expect("revoke");
         assert_eq!(remove("second").expect("remove"), None);
@@ -7295,7 +7376,7 @@ mod tests {
                 "127.0.0.1:1000".parse().expect("address"),
             )
             .expect("join");
-        server.remove_node(&joined.name).expect("remove");
+        server.remove_node(&joined.name, 0).expect("remove");
         assert_eq!(
             server
                 .register(
@@ -7883,6 +7964,7 @@ mod tests {
             tags: vec![tag("agent"), tag("sandbox")],
             max_ttl,
             max_children,
+            persistent: false,
         }
     }
 
@@ -7891,6 +7973,7 @@ mod tests {
             tags: tags.iter().map(|text| tag(text)).collect(),
             ttl,
             max_uses,
+            persistent: false,
         }
     }
 
@@ -7960,6 +8043,189 @@ mod tests {
             .mint_child_key(key(2), mint_params(&["agent"], 60, 1))
             .expect_err("a child may not delegate");
         assert_eq!(error.code, ErrorCode::DelegationDenied);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    fn persistent_child_leaves(server: &Server) -> Vec<latchet_audit::PersistentChildLeaf> {
+        server
+            .audit
+            .lock()
+            .unwrap()
+            .encoded_leaves()
+            .iter()
+            .filter_map(|bytes| match latchet_audit::Leaf::decode_kind(bytes) {
+                Ok(latchet_audit::LeafKind::PersistentChild(leaf)) => Some(leaf),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn persistent_scope() -> DelegableScope {
+        DelegableScope {
+            tags: vec![tag("device")],
+            max_ttl: 600,
+            max_children: 4,
+            persistent: true,
+        }
+    }
+
+    fn persistent_params() -> MintChildKeyParams {
+        MintChildKeyParams {
+            tags: vec![tag("device")],
+            ttl: 600,
+            max_uses: 1,
+            persistent: true,
+        }
+    }
+
+    #[test]
+    fn a_persistent_child_outlives_its_key_and_reconnects_after_being_offline() {
+        let (directory, _report) = initialized("persistent-child");
+        let server = Server::open(&directory).expect("open");
+        let secret = delegable_key(&server, persistent_scope(), None);
+        register_node(&server, 1, "edge", secret.as_str());
+
+        let minted = server
+            .mint_child_key(key(1), persistent_params())
+            .expect("mint");
+        // Neither the child nor its parent has a lifetime of its own.
+        assert_eq!(minted.expires_at, None);
+        let child_secret = secret_from_token(&minted.token);
+        let child = register_node(&server, 2, "sensor", child_secret.as_str());
+        assert_eq!(child.tags, vec![tag("device")]);
+        assert_eq!(child.expires_at, None);
+        let record = server
+            .snapshot()
+            .nodes
+            .into_iter()
+            .find(|node| node.name.as_str() == "sensor")
+            .expect("child record");
+        assert!(!record.ephemeral);
+        assert_eq!(record.parent, Some(NodeId::from_bytes(key(1))));
+        assert!(record.delegation.is_none());
+
+        // The mint was logged before the key existed, as the parent's act.
+        let leaves = persistent_child_leaves(&server);
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].event, latchet_audit::ChildEvent::KeyMinted);
+        assert_eq!(leaves[0].parent, key(1));
+        assert_eq!(leaves[0].operator_uid, latchet_audit::NODE_OPERATOR_UID);
+
+        // Offline far past the ephemeral grace and the key's admission window,
+        // the child stays, and its key alone brings it back under its name.
+        server.offline(key(2));
+        let future = unix_now() + latchet_proto::limits::MAX_MINT_TTL_SECS + EPHEMERAL_GRACE_SECS;
+        server
+            .reap_locked(&mut server.lock(), future)
+            .expect("reap");
+        let back = server
+            .register(
+                key(2),
+                registration(None, None, "host"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("reconnect");
+        assert_eq!(back.name.as_str(), "sensor");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn persistent_children_need_a_persistent_scope_and_one_use_per_key() {
+        let (directory, _report) = initialized("persistent-scope");
+        let server = Server::open(&directory).expect("open");
+        let secret = delegable_key(&server, agent_scope(900, 4), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
+        let error = server
+            .mint_child_key(
+                key(1),
+                MintChildKeyParams {
+                    tags: vec![tag("agent")],
+                    ..persistent_params()
+                },
+            )
+            .expect_err("an ephemeral scope");
+        assert_eq!(error.code, ErrorCode::DelegationDenied);
+        let error = server
+            .mint_child_key(
+                key(1),
+                MintChildKeyParams {
+                    tags: vec![tag("agent")],
+                    max_uses: 2,
+                    ..persistent_params()
+                },
+            )
+            .expect_err("a shared persistent key");
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        assert!(persistent_child_leaves(&server).is_empty());
+
+        // The child limit counts persistent children like any other.
+        let secret = delegable_key(&server, persistent_scope(), None);
+        register_node(&server, 3, "edge", secret.as_str());
+        for pair in 10..14u8 {
+            let minted = server
+                .mint_child_key(key(3), persistent_params())
+                .expect("mint");
+            let child_secret = secret_from_token(&minted.token);
+            register_node(
+                &server,
+                pair,
+                &format!("sensor{pair}"),
+                child_secret.as_str(),
+            );
+        }
+        let error = server
+            .mint_child_key(key(3), persistent_params())
+            .expect_err("above the child limit");
+        assert_eq!(error.code, ErrorCode::DelegationLimit);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn removing_a_persistent_child_is_logged_and_keeps_it_out() {
+        let (directory, _report) = initialized("persistent-remove");
+        let server = Server::open(&directory).expect("open");
+        let secret = delegable_key(&server, persistent_scope(), None);
+        register_node(&server, 1, "edge", secret.as_str());
+        for (pair, name) in [(2u8, "sensor-a"), (3, "sensor-b"), (4, "sensor-c")] {
+            let minted = server
+                .mint_child_key(key(1), persistent_params())
+                .expect("mint");
+            let child_secret = secret_from_token(&minted.token);
+            register_node(&server, pair, name, child_secret.as_str());
+        }
+
+        // One child goes; the parent and its siblings stay.
+        server
+            .remove_node(&NodeName::parse("sensor-a").expect("name"), 1000)
+            .expect("remove");
+        let removed: Vec<_> = persistent_child_leaves(&server)
+            .into_iter()
+            .filter(|leaf| leaf.event == latchet_audit::ChildEvent::Removed)
+            .collect();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].child, key(2));
+        assert_eq!(removed[0].parent, key(1));
+        assert_eq!(removed[0].operator_uid, 1000);
+        assert_eq!(server.snapshot().nodes.len(), 3);
+        let error = server
+            .register(
+                key(2),
+                registration(None, None, "host"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect_err("a removed child stays out");
+        assert_eq!(error.code, ErrorCode::NodeRemoved);
+
+        // Removing the parent takes the remaining children, each logged.
+        server
+            .remove_node(&NodeName::parse("edge").expect("name"), 1000)
+            .expect("remove parent");
+        assert!(server.snapshot().nodes.is_empty());
+        let removed = persistent_child_leaves(&server)
+            .into_iter()
+            .filter(|leaf| leaf.event == latchet_audit::ChildEvent::Removed)
+            .count();
+        assert_eq!(removed, 3);
         let _ = fs::remove_dir_all(&directory);
     }
 
@@ -8136,7 +8402,7 @@ mod tests {
         }
         assert_eq!(server.snapshot().nodes.len(), 3);
         server
-            .remove_node(&NodeName::parse("orchestrator").expect("name"))
+            .remove_node(&NodeName::parse("orchestrator").expect("name"), 0)
             .expect("remove");
         let state = server.snapshot();
         assert!(
@@ -8581,7 +8847,7 @@ mod tests {
         // Removing the node revokes its chain for the next admission, even with
         // a fresh join key for the same grant.
         server
-            .remove_node(&NodeName::parse("api").expect("name"))
+            .remove_node(&NodeName::parse("api").expect("name"), 0)
             .expect("remove");
         let (_, second_secret) = server
             .create_locked_join_key(
@@ -8674,6 +8940,17 @@ mod tests {
                 tags: vec![Tag::parse("svc").expect("tag")],
                 ttl: 60,
                 max_uses: 1,
+                persistent: false,
+            },
+        );
+        assert_eq!(minted.expect_err("mint").code, ErrorCode::Unsupported);
+        let minted = server.mint_child_key(
+            key(1),
+            latchet_proto::control::MintChildKeyParams {
+                tags: vec![Tag::parse("svc").expect("tag")],
+                ttl: 60,
+                max_uses: 1,
+                persistent: true,
             },
         );
         assert_eq!(minted.expect_err("mint").code, ErrorCode::Unsupported);
@@ -9936,7 +10213,7 @@ mod tests {
         // The source leaves and the router must stop admitting it at once: its
         // routes_in shrinks, so its next push is a whole map too.
         server
-            .remove_node(&NodeName::parse("vendor1").expect("name"))
+            .remove_node(&NodeName::parse("vendor1").expect("name"), 0)
             .expect("remove");
         rebuild_snapshot(&server);
         let after_leave = server
@@ -11734,7 +12011,7 @@ mod tests {
         // Security boundary 5: after an explicit admin removal, even the same
         // workload MUST NOT reclaim the policy-referenced name.
         server
-            .remove_node(&same_svc_after_logout.name)
+            .remove_node(&same_svc_after_logout.name, 0)
             .expect("admin remove");
         let after_admin_remove = server
             .register(
