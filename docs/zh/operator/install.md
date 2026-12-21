@@ -1,4 +1,4 @@
-<!-- source-sha256: 59bf64c5ca23f1e0b0f63dfa9083781c4ffd12ec975b784e83f29b1266eb88cc -->
+<!-- source-sha256: 5363de7928e7aba2c5544f17cfbc80ae644bf2b40fe1296ace1014ca31862cc2 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -128,7 +128,7 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 
 安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。
 
-运行安装脚本的那个 Windows 账户，在普通 PowerShell 里就能用所有 `latchet` 命令，例如 `latchet status`、`latchet expose`、`latchet logout`。这台电脑上的其他账户要用管理员身份打开 PowerShell。有几件事总要管理员 PowerShell：`latchet login`、`latchet uninstall`，以及在节点停止时改设置。
+运行安装脚本的那个 Windows 账户，在普通 PowerShell 里就能用所有 `latchet` 命令，例如 `latchet status`、`latchet expose`、`latchet logout`。这台电脑上的其他账户要用管理员身份打开 PowerShell。有几件事总要管理员 PowerShell：`latchet login`、`latchet uninstall`、在节点停止时改设置，以及 `latchet down` 之后重新启动节点（或者重启电脑）。
 
 安装脚本把这个账户记在 `%ProgramFiles%\Latchet\state\operator.sid`，这个文件夹只有管理员能改。要换成另一个账户，用那个账户再运行一次安装脚本。`latchet uninstall` 会删掉这条记录。
 
