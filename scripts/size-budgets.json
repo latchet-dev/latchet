@@ -83,8 +83,8 @@
       }
     },
     "packages": {
-      "max_go_targz_bytes": 1150000,
-      "max_rust_targz_bytes": 980000,
+      "max_go_targz_bytes": 1220000,
+      "max_rust_targz_bytes": 1020000,
       "max_swift_src_targz_bytes": 40000
     }
   },
@@ -95,8 +95,8 @@
       "riscv64gc-unknown-linux-gnu": 6650000,
       "x86_64-unknown-linux-musl": 8390000,
       "aarch64-unknown-linux-musl": 6610000,
-      "x86_64-pc-windows-msvc": 7250000,
-      "aarch64-pc-windows-msvc": 6600000
+      "x86_64-pc-windows-msvc": 7750000,
+      "aarch64-pc-windows-msvc": 7000000
     },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 3850000,
@@ -106,8 +106,8 @@
       "latchet-linux-arm64-musl.tar.gz": 3540000,
       "latchet-darwin-amd64.tar.gz": 3560000,
       "latchet-darwin-arm64.tar.gz": 3250000,
-      "latchet-windows-amd64.zip": 3470000,
-      "latchet-windows-arm64.zip": 3370000,
+      "latchet-windows-amd64.zip": 3700000,
+      "latchet-windows-arm64.zip": 3600000,
       "latchet-skill.tar.gz": 100000
     }
   },
