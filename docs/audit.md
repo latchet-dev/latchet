@@ -5,8 +5,9 @@ or CSV from the **Audit log** page or the REST API. This page is for a
 self-hosted `latchet-server`.
 
 `latchet audit verify` checks a self-hosted approval log export offline. It does
-not contact the server. The log records policy applies, node tag changes, and
-cross-organization approvals and revocations. It holds each document's digest,
+not contact the server. The log records policy applies, node tag changes,
+cross-organization approvals and revocations, and the keys and removals of
+persistent child nodes. It holds each document's digest,
 not the document or any traffic.
 
 ## Check one export

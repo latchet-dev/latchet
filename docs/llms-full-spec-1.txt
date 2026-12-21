@@ -28,6 +28,7 @@ to be interpreted as described in RFC 2119.
 | [Network lock (experimental)](spec/lock.md) | Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations |
 | [Approval log](spec/approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
 | [Cross-organization authorization](spec/cross-org.md) | Cross-organization authorization: doubly signed grants, revocations, connector validation |
+| [IoT edge](spec/iot-edge.md) | IoT edge: device link over TLS 1.3 with pinned ECDSA P-256 keys, enrollment, revocation, limits, default deny at the edge |
 | [Multi-replica services](spec/multi-replica-services.md) | One service name backed by up to 8 independent nodes, health-aware selection and failover |
 | [Error codes](spec/errors.md) | Complete wire error code table and numeric code mappings |
 
@@ -444,14 +445,18 @@ encodes to the 213-character token shown at the top of section 6.1. Nodes dial
 * Servers store only `SHA-256(decoded secret)` and verify in constant time.
 * A join key fixes `tags`, `ephemeral`, `ttl`, `max_uses` (`1` when
   non-reusable), and an optional `delegable` scope (`tags`, `max_ttl`,
-  `max_children`).
+  `max_children`, and `persistent`, which also allows persistent children).
 * `ttl` is the key's lifetime from creation. A node the key admits expires at
   `first_registration + ttl`.
 * Only new NodeId registrations consume a use (`ephemeral: true` in `register` is
   advisory; server policy determines ephemerality).
 * Delegated tokens minted via `mint_child_key` ([Control channel](spec/control.md) section
-  6.8) are one level deep, always `ephemeral`, never delegable, and revoked when
-  the parent expires or is removed.
+  6.8) are one level deep, never delegable, and revoked when the parent expires
+  or is removed. They are `ephemeral` unless the parent's scope allows
+  persistent children and the request asks for one: a persistent child token
+  admits exactly one node, which is not ephemeral and has no expiry of its own,
+  and which an administrator can remove on its own without touching the parent
+  or its other children. A locked network supports neither kind.
 
 Errors: `join_secret_invalid`, `join_secret_expired`, `join_secret_revoked`,
 `join_secret_exhausted`, `delegation_denied`, `delegation_tag_denied`,
@@ -917,17 +922,28 @@ Parameters:
 |---|---|---|---|
 | `tags` | array of string | required | 1..16 unique tags inside caller's delegation scope |
 | `ttl` | integer | required | `1..2592000` seconds, within caller scope's `max_ttl` |
-| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children` |
+| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children`; exactly `1` when `persistent` is true |
+| `persistent` | bool | optional | Default `false`. When true the token admits one persistent child; the caller's scope must allow persistent children. A client omits the member when it is false |
 
 Result:
 
 | Member | Type | Meaning |
 |---|---|---|
 | `token` | string | Complete join key ([Identity and credentials](spec/identity.md) section 6.1) |
-| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at` |
+| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at`; for a persistent child, the parent's `expires_at` |
 
-Minted tokens admit `ephemeral`, non-delegable nodes whose membership ends when
-the parent is removed or expires.
+Minted tokens admit non-delegable nodes whose membership ends when the parent is
+removed or expires. Without `persistent` the node is `ephemeral` and expires
+`ttl` seconds after the mint, capped at the parent's expiry. With `persistent`
+the node is not ephemeral and has no expiry of its own: it stays a member
+across disconnects and restarts until an administrator removes it or its
+parent, or the parent expires. `ttl` then bounds only how long the token admits
+a node. A persistent request without a persistent scope fails with
+`delegation_denied`. The server records every persistent child token, and every
+administrative removal of a persistent child, in the approval log
+([Approval log](spec/approvals.md) section 2) before the change takes effect.
+Persistent and ephemeral children count toward the same `max_children` limit,
+at most 256.
 
 Errors: `delegation_denied`, `delegation_tag_denied`, `delegation_ttl_denied`,
 `delegation_limit`, `unauthorized`, `node_expired`, `invalid_params`,
@@ -1965,60 +1981,3 @@ Applied map updates MUST be enforced within 5 seconds:
 * removed peers stop accepting new streams/datagrams immediately (`0x05`) and
   established streams drain for up to `1500 ms` before closing with `0x01`
   `peer_unknown`.
-
-
-<!-- source: https://docs.latchet.dev/spec/local-services.md -->
-
-# PROXY protocol version 2 header
-
-Forwarded connections from a node to a local TCP service may optionally prepend
-one PROXY protocol version 2 header (`--proxy-protocol`, TCP only) carrying the
-authenticated peer's identity metadata. UDP associations and normal TCP streams
-write raw payload only.
-
-The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
-to be interpreted as described in RFC 2119.
-
-## 1. Layout
-
-When enabled on a published TCP port, the header is written once per stream
-after the local TCP connection to the target service is established and before
-any forwarded application byte. All fixed-width integers are unsigned and
-big-endian:
-
-| Offset | Size | Field | Value |
-|---|---|---|---|
-| 0 | 12 | signature | `0d 0a 0d 0a 00 0d 0a 51 55 49 54 0a` (`\r\n\r\n\0\r\nQUIT\n`) |
-| 12 | 1 | version and command | `0x21`: version 2, command `PROXY` |
-| 13 | 1 | address family and transport | `0x21`: TCP over IPv6 (address family IPv6, stream) |
-| 14 | 2 | length | number of bytes after this field: the 36-byte address block plus TLVs |
-| 16 | 16 | source address | peer's overlay IPv6 address |
-| 32 | 16 | destination address | receiving node's overlay IPv6 address (`::` if the node has no network map yet) |
-| 48 | 2 | source port | `0` |
-| 50 | 2 | destination port | overlay port the peer dialled |
-| 52 | `length - 36` | TLVs | see section 2 |
-
-`source port` is `0` because a QUIC stream carries no TCP source port. Readers
-MUST reject headers whose declared `length` mismatches the received bytes.
-
-## 2. TLV block
-
-Each TLV consists of `type u8`, `length u16` (big-endian), and `value` bytes:
-
-| Type | Name | Value | Count |
-|---|---|---|---|
-| `0xE0` | peer node name | peer's assigned node name as UTF-8 (`1..=63` bytes) | 1 |
-| `0xE1` | peer tag | one peer tag as UTF-8 (`1..=63` bytes) | `0..=16` (one per tag, in netmap order) |
-
-A reader MUST accept `0xE1` TLVs in any position among TLVs and ignore unknown
-TLV types as required by PROXY protocol version 2. Maximum `length` is
-`36 + (3 + 63) + 16 * (3 + 63) = 1,158` bytes, bounding total header size to
-1,174 bytes.
-
-## 3. Trust
-
-The source address, node name, and tags in the header reflect the peer identity
-authenticated at the QUIC session layer and validated in the network map; peers
-cannot spoof TLV fields on the wire. Local services MUST still enforce whatever
-application authentication or loopback isolation they require, because the header
-is unauthenticated once written onto a local loopback socket.

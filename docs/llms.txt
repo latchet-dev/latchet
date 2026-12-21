@@ -79,6 +79,7 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6
 - [Network lock (experimental)](spec/lock.md): Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations
 - [Approval log](spec/approvals.md): Approval log: append-only leaves, checkpoints, Merkle tree and verification
 - [Cross-organization authorization](spec/cross-org.md): Cross-organization authorization: doubly signed grants, revocations, connector validation
+- [IoT edge](spec/iot-edge.md): IoT edge: device link over TLS 1.3 with pinned ECDSA P-256 keys, enrollment, revocation, limits, default deny at the edge
 - [Multi-replica services](spec/multi-replica-services.md): One service name backed by up to 8 independent nodes, health-aware selection and failover
 - [Error codes](spec/errors.md): Complete wire error code table and numeric code mappings
 
@@ -101,6 +102,6 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to threat-model.md
 - [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to resource-usage.md
 - [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): troubleshooting.md
-- [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/local-services.md
-- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/path.md to spec/lock.md
+- [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/session.md
+- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/local-services.md to spec/lock.md
 - [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/approvals.md to spec/errors.md

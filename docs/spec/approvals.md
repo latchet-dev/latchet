@@ -1,7 +1,8 @@
 # Approval log
 
 The approval log is an append-only record of policy applications,
-cross-organization approvals and revocations, and node tag changes. Verified log
+cross-organization approvals and revocations, node tag changes, and persistent
+child keys and removals. Verified log
 snapshots allow offline confirmation that recorded entries match signed
 checkpoints in order without gaps.
 
@@ -16,7 +17,7 @@ consistency against checkpoints signed by an earlier key.
 
 ## 2. Leaves
 
-Four entry kinds share one log, each starting with a distinct ASCII type prefix:
+Five entry kinds share one log, each starting with a distinct ASCII type prefix:
 
 | Kind | Prefix | Recorded event |
 |---|---|---|
@@ -24,6 +25,7 @@ Four entry kinds share one log, each starting with a distinct ASCII type prefix:
 | cross-org approval | `latchet-cross-org-approval-leaf-1` | cross-org authorization record |
 | cross-org revocation | `latchet-cross-org-revocation-leaf-1` | cross-org revocation record |
 | node tags | `latchet-node-tags-leaf-1` | node tag change |
+| persistent child | `latchet-persistent-child-leaf-1` | persistent child key minted or persistent child removed |
 
 A policy leaf records one applied policy update as a binary record:
 
@@ -52,6 +54,21 @@ node                           32 bytes, NodeId
 before_sha256                  32 bytes, SHA-256 of sorted tag list before change
 after_sha256                   32 bytes, SHA-256 of sorted tag list after change
 operator_uid                   u32, big endian
+recorded_at                    u64, big endian, UNIX seconds
+~~~
+
+A persistent child leaf records one persistent child key a delegating node
+minted, or one persistent child an administrator removed directly or together
+with its parent ([Control channel](control.md) section 6.8):
+
+~~~
+"latchet-persistent-child-leaf-1"  31 bytes, ASCII
+event                          u8, 1 = key minted, 2 = child removed
+parent                         32 bytes, NodeId of the delegating node
+child                          32 bytes, NodeId of the child; all zero for event 1
+key_id                         u64, big endian, the child's join key id
+tags_sha256                    32 bytes, SHA-256 of the sorted tags the key grants or the child carried
+operator_uid                   u32, big endian; 4294967295 for event 1, which a node caused
 recorded_at                    u64, big endian, UNIX seconds
 ~~~
 
@@ -84,8 +101,9 @@ recorded_at                    u64, big endian, UNIX seconds
 
 Every leaf payload MUST match the exact fixed length of its kind (87 bytes for
 policy apply, 132 for node tags, 134 for cross-org approval, 136 for cross-org
-revocation). A decoder MUST reject a truncated record, trailing bytes, a wrong
-prefix, a role byte other than 1 or 2, or any other length. An unrecognized
+revocation, 148 for persistent child). A decoder MUST reject a truncated record,
+trailing bytes, a wrong prefix, a role byte other than 1 or 2, an event byte
+other than 1 or 2, or any other length. An unrecognized
 prefix makes the whole export invalid. No private key material, join key,
 relay ticket, authorization body, or application payload appears in a leaf.
 
@@ -187,7 +205,7 @@ Failures map to `audit_log_invalid` (invalid export, entry, or checkpoint) or
 
 | Limit | Value |
 |---|---|
-| leaf payload max | 256 bytes (87 policy apply, 132 node tags, 134 cross-org approval, 136 cross-org revocation) |
+| leaf payload max | 256 bytes (87 policy apply, 132 node tags, 134 cross-org approval, 136 cross-org revocation, 148 persistent child) |
 | leaves per log | 1,000,000 |
 | leaves stream size | 64 MiB |
 | checkpoint note | 4096 bytes |

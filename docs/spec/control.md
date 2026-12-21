@@ -338,17 +338,28 @@ Parameters:
 |---|---|---|---|
 | `tags` | array of string | required | 1..16 unique tags inside caller's delegation scope |
 | `ttl` | integer | required | `1..2592000` seconds, within caller scope's `max_ttl` |
-| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children` |
+| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children`; exactly `1` when `persistent` is true |
+| `persistent` | bool | optional | Default `false`. When true the token admits one persistent child; the caller's scope must allow persistent children. A client omits the member when it is false |
 
 Result:
 
 | Member | Type | Meaning |
 |---|---|---|
 | `token` | string | Complete join key ([Identity and credentials](identity.md) section 6.1) |
-| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at` |
+| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at`; for a persistent child, the parent's `expires_at` |
 
-Minted tokens admit `ephemeral`, non-delegable nodes whose membership ends when
-the parent is removed or expires.
+Minted tokens admit non-delegable nodes whose membership ends when the parent is
+removed or expires. Without `persistent` the node is `ephemeral` and expires
+`ttl` seconds after the mint, capped at the parent's expiry. With `persistent`
+the node is not ephemeral and has no expiry of its own: it stays a member
+across disconnects and restarts until an administrator removes it or its
+parent, or the parent expires. `ttl` then bounds only how long the token admits
+a node. A persistent request without a persistent scope fails with
+`delegation_denied`. The server records every persistent child token, and every
+administrative removal of a persistent child, in the approval log
+([Approval log](approvals.md) section 2) before the change takes effect.
+Persistent and ephemeral children count toward the same `max_children` limit,
+at most 256.
 
 Errors: `delegation_denied`, `delegation_tag_denied`, `delegation_ttl_denied`,
 `delegation_limit`, `unauthorized`, `node_expired`, `invalid_params`,

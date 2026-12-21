@@ -33,9 +33,11 @@ commit message line `SDK-BUDGET-APPROVED: <reason>`; CI enforces this via
   `rustls`), the control channel and the TCP relay channel TLS 1.3
   (`tokio-rustls`), identities and signatures Ed25519, relay cookies
   HMAC-SHA256, all through `ring`; the post-quantum hybrid key exchange comes
-  from its TLS provider. Random numbers come from the operating system. TLS
-  peers are pinned to their expected public key: no WebPKI, no TLS 1.2 and no
-  0-RTT.
+  from its TLS provider. The one exception is the IoT edge's device link
+  ([docs/spec/iot-edge.md](docs/spec/iot-edge.md)), which uses ECDSA P-256
+  through `rustls` and `ring` because microcontrollers support it; nothing else
+  uses it. Random numbers come from the operating system. TLS peers are pinned
+  to their expected public key: no WebPKI, no TLS 1.2 and no 0-RTT.
 - Applying policy, creating ingress endpoints and join keys, and removing
   nodes exist only on the server's local admin socket. Do not add an
   equivalent to the SDKs, the node side of the CLI or the control channel.
