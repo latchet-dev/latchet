@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -392,6 +393,8 @@ func (c *relayClient) reauthDue(expires uint64) bool {
 	return ok && ticket.Expires > expires && expires <= unixNow()+relayReauthWindow
 }
 
+var errRelayMessage = errors.New("the relay sent a message of a forbidden size")
+
 // tcpLink frames relay messages over TLS.
 type tcpLink struct {
 	conn net.Conn
@@ -454,20 +457,8 @@ func (t *tcpLink) write() {
 
 func (t *tcpLink) read(c *relayClient) {
 	in := bufio.NewReaderSize(t.conn, 16<<10)
-	var size [2]byte
 	for {
-		if _, err := io.ReadFull(in, size[:]); err != nil {
-			return
-		}
-		length := int(binary.BigEndian.Uint16(size[:]))
-		if length == 0 || length > wire.MaxRelayTCPMessage {
-			return
-		}
-		data := make([]byte, length)
-		if _, err := io.ReadFull(in, data); err != nil {
-			return
-		}
-		message, err := wire.DecodeRelay(data)
+		message, err := readRelayMessage(in)
 		if err != nil {
 			return
 		}
@@ -481,6 +472,23 @@ func (t *tcpLink) read(c *relayClient) {
 		default:
 		}
 	}
+}
+
+// readRelayMessage reads one message behind its two length bytes.
+func readRelayMessage(in io.Reader) (any, error) {
+	var size [2]byte
+	if _, err := io.ReadFull(in, size[:]); err != nil {
+		return nil, err
+	}
+	length := int(binary.BigEndian.Uint16(size[:]))
+	if length == 0 || length > wire.MaxRelayTCPMessage {
+		return nil, errRelayMessage
+	}
+	data := make([]byte, length)
+	if _, err := io.ReadFull(in, data); err != nil {
+		return nil, err
+	}
+	return wire.DecodeRelay(data)
 }
 
 func nonce() (n wire.Nonce) {
