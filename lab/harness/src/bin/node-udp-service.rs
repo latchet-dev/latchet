@@ -23,6 +23,11 @@ async fn main() -> Result<(), latchet::Error> {
         burst.send(b"x")?;
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // Replies can still be in flight when the last send completes.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while node.stats().udp_receive_dropped == before && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let received = node.stats().udp_receive_dropped - before;
 
     let socket = node.dial_udp("echo", 9000).await?;
@@ -33,9 +38,7 @@ async fn main() -> Result<(), latchet::Error> {
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     burst.close();
-    assert!(
-        sent > 0 && received > 0,
-        "UDP drops: send={sent} receive={received}"
-    );
+    println!("UDP drops: send={sent} receive={received}");
+    assert!(sent > 0 && received > 0);
     node.shutdown().await
 }

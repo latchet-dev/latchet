@@ -174,12 +174,14 @@ fi
 
 # A service socket can close in the same poll that sent its only datagram.
 suffix="$(sed -n 's/^pub const DOMAIN_SUFFIX: &str = "\(.*\)";/\1/p' "$ROOT_DIR/crates/latchet-proto/src/naming.rs")"
-if lab_compose exec -T node_wan "$SERVER" --data "$DATA" admin name add "echo.$suffix" --node udp >/dev/null &&
-    lab_compose exec -T node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $(lab_binary node-udp-service)" &&
-    lab_compose exec -T node_d grep -q '"bytes":8,.*"peer":"oneshot"' /tmp/node-sdk-node_d.out; then
-    pass_step "udp-service"
+if ! lab_compose exec -T node_wan "$SERVER" --data "$DATA" admin name add "echo.$suffix" --node udp >/dev/null; then
+    fail_step "udp-service" "could not publish echo"
+elif ! drops="$(lab_compose exec -T node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $(lab_binary node-udp-service)" 2>&1)"; then
+    fail_step "udp-service" "$(printf '%s' "$drops" | tail -6 | tr '\n' ' ')"
+elif ! lab_compose exec -T node_d grep -q '"bytes":8,.*"peer":"oneshot"' /tmp/node-sdk-node_d.out; then
+    fail_step "udp-service" "missing one-shot datagram, $drops"
 else
-    fail_step "udp-service" "missing one-shot datagram or drop count"
+    pass_step "udp-service"
 fi
 
 # 6. A dial to a port the destination does not publish has its own code.
