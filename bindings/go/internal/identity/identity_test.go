@@ -1,10 +1,9 @@
 package identity
 
 import (
-	"crypto/ecdsa"
 	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -85,7 +84,7 @@ func TestPeerKey(t *testing.T) {
 	if key, err := PeerKey(der); err != nil || key != alice.ID {
 		t.Fatal(key, err)
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
