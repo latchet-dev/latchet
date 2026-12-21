@@ -1,4 +1,4 @@
-<!-- source-sha256: cb5d61956e890eb1e3d2fee9e1a8d85fa5f314f72417670895bb3376cb75f6ed -->
+<!-- source-sha256: 50981a4510e87981d2581cc97e429722a75b8c637b494237ad6ff293bcd2adfb -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
@@ -63,7 +63,7 @@ opt-level = 3
 ## Go
 
 ```sh
-go get latchet.dev/latchet@v0.2.2
+go get latchet.dev/latchet@v0.2.3
 ```
 
 需要 Go 1.21 或更新版本。模块里自带 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64）的预编译静态库，`go build` 有 cgo（`CGO_ENABLED=1` 和 C 编译器）就能编译，不需要 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写明编译来源提交。不支持 Windows。`latchet_packet` 构建标签需要 packet 版的库，模块里不包含，需要在源码检出里运行 `bindings/go/build.sh --packet` 构建。

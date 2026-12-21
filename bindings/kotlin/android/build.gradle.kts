@@ -6,7 +6,7 @@ plugins {
 }
 
 group = "dev.latchet"
-version = "0.2.2"
+version = "0.2.3"
 
 android {
     namespace = "dev.latchet"

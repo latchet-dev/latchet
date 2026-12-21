@@ -1,7 +1,7 @@
 # Go SDK quick reference
 
 Module: `latchet.dev/latchet` (Apache-2.0), Go 1.21 or newer, cgo enabled.
-Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.2`.
+Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.3`.
 
 ## Join
 
@@ -176,7 +176,7 @@ if errors.As(err, &e) && e.CodeIs("policy_denied") {
 ## Platforms
 
 Linux (`amd64`, `arm64` and `riscv64`) and macOS (`amd64` and `arm64`) are supported;
-the `v0.2.2` module carries the prebuilt library for each. Windows is not supported.
+the `v0.2.3` module carries the prebuilt library for each. Windows is not supported.
 
 ## Size and memory
 
