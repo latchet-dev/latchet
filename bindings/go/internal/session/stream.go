@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -323,3 +324,15 @@ func (s *Stream) SetWriteDeadline(t time.Time) error { return s.qs.SetWriteDeadl
 // Peer returns the node at the other end. For a routed connection that is the
 // router.
 func (s *Stream) Peer() wire.NodeID { return s.conn.peer }
+
+// OnBroken calls f once nothing written to the stream can reach the peer any
+// more: it was reset, or its connection ended. Closing the write side is not
+// such an end.
+func (s *Stream) OnBroken(f func()) {
+	ctx := s.qs.Context()
+	context.AfterFunc(ctx, func() {
+		if context.Cause(ctx) != context.Canceled {
+			f()
+		}
+	})
+}

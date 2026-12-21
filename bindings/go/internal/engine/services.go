@@ -81,6 +81,12 @@ type onlyWriter struct{ io.Writer }
 // that breaks ends the other one too.
 func splice(a, b halfCloser) {
 	var broken sync.Once
+	end := func() {
+		broken.Do(func() {
+			a.Close()
+			b.Close()
+		})
+	}
 	pump := func(to, from halfCloser) {
 		buffer := copyBuffers.Get().(*[copyBuffer]byte)
 		defer copyBuffers.Put(buffer)
@@ -90,10 +96,11 @@ func splice(a, b halfCloser) {
 			err = to.CloseWrite()
 		}
 		if err != nil {
-			broken.Do(func() {
-				a.Close()
-				b.Close()
-			})
+			end()
+		} else if peer, ok := from.(interface{ OnBroken(func()) }); ok {
+			// The peer finished sending, so no read notices when it goes away.
+			// Without this a silent service would keep its connection for good.
+			peer.OnBroken(end)
 		}
 	}
 	done := make(chan struct{})
@@ -256,10 +263,14 @@ func (n *Node) serveExposed(listener *Listener) {
 		}
 		backend := in.Backend.(*backendConn)
 		if !n.run(func() {
-			source := addressKey(backend.LocalAddr())
+			// The entry has to go before the address can be used again.
+			source, release := addressKey(backend.LocalAddr()), backend.release
+			backend.release = sync.OnceFunc(func() {
+				n.forget(source)
+				release()
+			})
 			n.remember(source, in.Peer)
 			splice(in.Stream, backend)
-			n.forget(source)
 		}) {
 			in.Stream.Close()
 			backend.Close()

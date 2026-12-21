@@ -337,6 +337,50 @@ func TestRevocationEndsOpenFlows(t *testing.T) {
 	expect(t, err, wire.CodePolicyDenied)
 }
 
+// A peer that is done sending is no longer read from, so a reset has to be
+// noticed another way.
+func TestHalfClosedStreamReportsItsEnd(t *testing.T) {
+	service, client := pair(t)
+	listener, err := service.ListenTCP(80, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, revoked := range []bool{false, true} {
+		stream, err := client.DialTCP(context.Background(), service.id.ID, 80, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := listener.Accept(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = stream.CloseWrite()
+		if _, err := io.ReadAll(in.Stream); err != nil {
+			t.Fatal(err)
+		}
+		broken := make(chan struct{})
+		in.Stream.OnBroken(func() { close(broken) })
+		wait := 300 * time.Millisecond
+		if revoked {
+			service.allow(client, access{})
+			wait = 5 * time.Second
+		} else {
+			_ = in.Stream.CloseWrite()
+			_, _ = io.ReadAll(stream)
+		}
+		select {
+		case <-broken:
+			if !revoked {
+				t.Fatal("a stream that ended well counts as broken")
+			}
+		case <-time.After(wait):
+			if revoked {
+				t.Fatal("the revocation was not noticed")
+			}
+		}
+	}
+}
+
 func TestPeerThatLeftTheMap(t *testing.T) {
 	service, client := pair(t)
 	service.echo(80)
