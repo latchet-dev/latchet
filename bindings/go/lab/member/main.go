@@ -4,7 +4,7 @@
 //
 // It reads the join key from LATCHET_JOIN.
 //
-// Usage: member serve|dial|hold|udp|via [flags]
+// Usage: member serve|dial|hold|udp|via|status [flags]
 package main
 
 import (
@@ -108,6 +108,11 @@ func run(mode string) error {
 		err = datagrams(ctx, node)
 	case "via":
 		err = via(ctx, node)
+	case "status":
+		var status *latchet.Status
+		if status, err = node.Status(); err == nil {
+			emit("status", row{"node_id": status.NodeID, "name": status.Name})
+		}
 	default:
 		err = fmt.Errorf("unknown mode %q", mode)
 	}
