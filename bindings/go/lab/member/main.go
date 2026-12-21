@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,8 +40,8 @@ var (
 	wantPath = flag.String("path", "", "wait for this path to the target before the transfer")
 	upload   = flag.Bool("upload", false, "send only; the other side has to discard")
 	sink     = flag.Bool("sink", false, "in serve mode, count what arrives instead of echoing it")
-	count    = flag.Int("count", 20, "datagrams or connections")
-	size     = flag.Int("size", 64, "datagram payload size")
+	count    = flag.Int("count", 20, "datagrams of each size")
+	sizes    = flag.String("sizes", "64", "datagram payload sizes, separated by commas")
 	timeout  = flag.Duration("timeout", 60*time.Second, "limit for one operation")
 	seconds  = flag.Int("seconds", 1200, "how long to run in serve, hold and via mode")
 	every    = flag.Duration("every", 200*time.Millisecond, "pause between rounds in hold and via mode")
@@ -334,28 +335,31 @@ func datagrams(ctx context.Context, node *latchet.Node) error {
 		return err
 	}
 	defer socket.Close()
-	payload := make([]byte, *size)
-	answered := 0
-	for round := 0; round < *count; round++ {
-		_, _ = rand.Read(payload)
-		if err := socket.Send(payload); err != nil {
-			return err
-		}
-		_ = socket.SetReadDeadline(time.Now().Add(2 * time.Second))
-		reply, err := socket.Recv()
+	sent, answered := 0, 0
+	for _, text := range strings.Split(*sizes, ",") {
+		size, err := strconv.Atoi(text)
 		if err != nil {
-			var failure net.Error
-			if errors.As(err, &failure) && failure.Timeout() {
-				continue
-			}
-			emit("udp", row{"sent": round + 1, "answered": answered, "error": err.Error()})
 			return err
 		}
-		if string(reply) == string(payload) {
-			answered++
+		payload := make([]byte, size)
+		for round := 0; round < *count; round++ {
+			_, _ = rand.Read(payload)
+			if err := socket.Send(payload); err != nil {
+				return err
+			}
+			sent++
+			_ = socket.SetReadDeadline(time.Now().Add(2 * time.Second))
+			reply, err := socket.Recv()
+			var failure net.Error
+			if err != nil && !(errors.As(err, &failure) && failure.Timeout()) {
+				return err
+			}
+			if err == nil && string(reply) == string(payload) {
+				answered++
+			}
 		}
 	}
-	emit("udp", row{"sent": *count, "answered": answered})
+	emit("udp", row{"sent": sent, "answered": answered})
 	return nil
 }
 

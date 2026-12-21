@@ -563,7 +563,8 @@ Measured footprint on Linux x64 (`v0.2.0`): **5.1 MiB** native `.node` addon (**
 <!-- Generated from the agent kit and the protocol specification. Do not edit this copy; edit the source. -->
 # Go SDK quick reference
 
-Module: `latchet.dev/latchet` (Apache-2.0), Go 1.21 or newer, cgo enabled.
+Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
+cgo; later releases need Go 1.24 and build [with or without cgo](reference/api-go.md#builds).
 Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.3`.
 
 ## Join
@@ -736,10 +737,27 @@ if errors.As(err, &e) && e.CodeIs("policy_denied") {
 
 `e.Timeout()` is true for `timeout`. See [Handling errors](reference/error-codes.md).
 
-## Platforms
+## Builds
 
-Linux (`amd64`, `arm64` and `riscv64`) and macOS (`amd64` and `arm64`) are supported;
-the `v0.2.3` module carries the prebuilt library for each. Windows is not supported.
+The build constraint picks one of two implementations of the same API:
+
+| Build | Platforms | Needs |
+|---|---|---|
+| `CGO_ENABLED=1` | Linux (`amd64`, `arm64`, `riscv64`), macOS (`amd64`, `arm64`) | a C compiler; links the prebuilt native library in the module |
+| `CGO_ENABLED=0`, after `v0.2.3` | Linux, macOS, Windows, FreeBSD | Go only |
+
+`v0.2.3` and older support only the first row. The build tag `latchet_purego`
+selects the second one while cgo is enabled, for example for `go test -race`.
+Both builds read the same state directory, so a service can change from one to the
+other and keep its identity.
+
+A build without cgo has these differences:
+
+- It refuses a [locked network](spec/lock.md): `Up` fails with `unsupported`,
+  for a join key of a locked network and for a state directory that was used in one.
+- Packet mode (`-tags latchet_packet`) fails with `unsupported`.
+- `Version()` ends in `(go)`, and `Commit()` is the module's own commit, or
+  `unknown` when the build did not record one.
 
 ## Size and memory
 

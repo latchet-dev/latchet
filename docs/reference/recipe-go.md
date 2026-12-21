@@ -11,7 +11,7 @@ Add the published Go module (`v0.2.1` or newer; `v0.2.0` is retracted):
 go get latchet.dev/latchet@v0.2.3
 ```
 
-The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`). `go build` needs only `CGO_ENABLED=1` and a C compiler, not a Rust toolchain. See [Installing an SDK](install-sdk.md) for offline archives or building from source.
+The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`). `go build` needs only `CGO_ENABLED=1` and a C compiler, not a Rust toolchain. Releases after `v0.2.3` also build with `CGO_ENABLED=0`, without the library and without a C compiler. See [Installing an SDK](install-sdk.md) for offline archives or building from source.
 
 ## 2. Join and serve
 
@@ -94,7 +94,7 @@ opens `127.0.0.1:15432` and the client connects to `127.0.0.1`.
 
 ## 4. Build the image
 
-Build the service with `CGO_ENABLED=1` in a stage that has Go and a C compiler (`gcc` or `clang`). Copy the compiled binary into the runtime image. Pass `LATCHET_JOIN` at runtime, and mount the state directory if the node must keep its identity across restarts.
+Build the service with `CGO_ENABLED=1` in a stage that has Go and a C compiler (`gcc` or `clang`), or, after `v0.2.3`, with `CGO_ENABLED=0` in any Go image; the second gives a static binary that runs in an image built `FROM scratch`. Copy the compiled binary into the runtime image. Pass `LATCHET_JOIN` at runtime, and mount the state directory if the node must keep its identity across restarts.
 
 ## 5. Draft the policy
 
@@ -138,9 +138,10 @@ no join key or node state.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `undefined: C.latchet_...` or a missing archive | unsupported platform (Windows) or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.3` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](install-sdk.md) |
+| `undefined: C.latchet_...` or a missing archive | a platform without a prebuilt library or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.3` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](install-sdk.md) |
 | a link error after an SDK update | the Go build cache kept the old archive | run `go clean -cache` and rebuild |
-| the build fails with `CGO_ENABLED=0` | the module needs cgo and a C toolchain | keep `CGO_ENABLED=1` and install gcc in the build stage |
+| the build fails with `CGO_ENABLED=0` | `v0.2.3` and older need cgo and a C toolchain | use a newer release, or keep `CGO_ENABLED=1` and install gcc in the build stage |
+| `unsupported` from `Up` in a build without cgo | the network is locked, which that build cannot check | build with `CGO_ENABLED=1`; see [Builds](api-go.md#builds) |
 | the process exits right after joining | the only work was the node; nothing kept the process alive | `http.Serve` or another blocking call keeps it running |
 | `policy_denied` on a dial | no rule for this source, destination and port | ask the human for a rule; do not widen the bind or add a tunnel |
 | `port_not_published` | the destination does not publish the port | publish it on the destination, or dial the port it does serve |

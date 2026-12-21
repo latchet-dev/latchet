@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -68,6 +69,10 @@ func startRelay(l *Layer, relay wire.Relay) *relayClient {
 		c.run(ctx)
 	}()
 	return c
+}
+
+func (c *relayClient) serves(relay *wire.Relay) bool {
+	return c.relay.Key == relay.Key && slices.Equal(c.relay.UDP, relay.UDP) && slices.Equal(c.relay.TCP, relay.TCP)
 }
 
 func (c *relayClient) ready() *relaySession {

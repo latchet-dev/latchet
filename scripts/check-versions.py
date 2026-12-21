@@ -37,6 +37,12 @@ def gradle_version(path):
     return match[1] if match else None
 
 
+def go_version(path):
+    text = (ROOT / path).read_text(encoding="utf-8")
+    match = re.search(r'(?m)^const nodeVersion = "([^"]+)"$', text)
+    return match[1] if match else None
+
+
 def naming_constant(name):
     text = (ROOT / "NAMING.md").read_text(encoding="utf-8")
     match = re.search(rf'(?m)^\|\s*`{re.escape(name)}`\s*\|\s*([^|\s]+)\s*\|', text)
@@ -136,6 +142,7 @@ def main():
         "bindings/node/package.json": json.loads(
             (ROOT / "bindings/node/package.json").read_text(encoding="utf-8")
         )["version"],
+        "bindings/go/version.go": go_version("bindings/go/version.go"),
         "bindings/kotlin/jvm/build.gradle.kts": gradle_version(
             "bindings/kotlin/jvm/build.gradle.kts"
         ),

@@ -243,7 +243,9 @@ func (l *Layer) ensureRelays() {
 		return
 	}
 	for id, client := range l.relays {
-		if l.netmap.Relay(id) == nil {
+		// A relay that restarted may keep its name and come back with another
+		// key or address.
+		if relay := l.netmap.Relay(id); relay == nil || !client.serves(relay) {
 			client.cancel()
 			delete(l.relays, id)
 		}

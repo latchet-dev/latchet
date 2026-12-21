@@ -54,6 +54,8 @@ latchet-go	crates/latchet-policy/	native/crates/latchet-policy/
 latchet-go	crates/latchet-proto/	native/crates/latchet-proto/
 latchet-go	crates/latchet-sys/	native/crates/latchet-sys/
 latchet-go	crates/latchet-tun/	native/crates/latchet-tun/
+latchet-go	-crates/latchet-proto/tests/wire_vectors.rs
+latchet-go	-crates/latchet-proto/tests/wire_describe/mod.rs
 latchet-go	-crates/latchet-control/src/netmap/buffers.rs
 latchet-go	-crates/latchet-control/src/netmap/shared.rs
 latchet-go	third_party/	native/third_party/

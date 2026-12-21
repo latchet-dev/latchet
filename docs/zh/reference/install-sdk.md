@@ -66,7 +66,12 @@ opt-level = 3
 go get latchet.dev/latchet@v0.2.3
 ```
 
-需要 Go 1.21 或更新版本。模块里自带 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64）的预编译静态库，`go build` 有 cgo（`CGO_ENABLED=1` 和 C 编译器）就能编译，不需要 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写明编译来源提交。不支持 Windows。`latchet_packet` 构建标签需要 packet 版的库，模块里不包含，需要在源码检出里运行 `bindings/go/build.sh --packet` 构建。
+`v0.2.3` 及更早版本需要 Go 1.21 和 cgo。之后的版本需要 Go 1.24，有两种构建方式，API 相同：
+
+- 用 cgo（`CGO_ENABLED=1` 和 C 编译器）：支持 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64），链接模块自带的预编译静态库，不需要 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写明编译来源提交。
+- 用 `CGO_ENABLED=0`：支持 Linux、macOS、Windows 和 FreeBSD，编译的是用 Go 写的节点，不需要 C 编译器，也不需要库，可以像普通 Go 程序一样交叉编译。Windows 和 FreeBSD 只有这一种方式。
+
+不用 cgo 的构建[缺少的功能](api-go.md#builds)很少。`latchet_packet` 构建标签需要 cgo 和 packet 版的库，模块里不包含，需要在源码检出里运行 `bindings/go/build.sh --packet` 构建。
 
 ## Kotlin
 

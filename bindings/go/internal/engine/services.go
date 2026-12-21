@@ -116,7 +116,7 @@ func parseLocal(text string) (string, *wire.Error) {
 		}
 	}
 	host, port, err := net.SplitHostPort(text)
-	if number, bad := strconv.ParseUint(port, 10, 16); err == nil && bad == nil && number != 0 && validHost(host) {
+	if number, bad := strconv.ParseUint(port, 10, 16); err == nil && bad == nil && number != 0 && len(port) <= 5 && validHost(host) {
 		return text, nil
 	}
 	return "", wire.Errorf(wire.CodeInvalidArgument, "The local address is not a usable address.").
