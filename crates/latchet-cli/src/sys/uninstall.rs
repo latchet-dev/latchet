@@ -126,6 +126,7 @@ const KNOWN_STATE_FILES: &[&str] = &[
     "daemon.log.1",
     "join.env",
     "join.env.new",
+    crate::sys::socket::OPERATOR_SID_FILE,
 ];
 
 /// Returns true when the current process has root (Unix) or Administrator
@@ -440,6 +441,11 @@ pub fn layout_for(scope: InstallScope) -> Result<InstallLayout, ErrorObject> {
                 companion_files: vec![
                     install_dir.join("wintun.dll"),
                     install_dir.join("join.env"),
+                    // The account that may control the service goes with it,
+                    // even when the state is kept.
+                    install_dir
+                        .join("state")
+                        .join(crate::sys::socket::OPERATOR_SID_FILE),
                     install_dir.join("first-start"),
                     install_dir.join("daemon.log"),
                     install_dir.join("daemon.log.1"),

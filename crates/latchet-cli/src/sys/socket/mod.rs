@@ -5,6 +5,11 @@
 //! listens on a network address. Everything that differs between the platforms
 //! lives in the platform modules next to this file.
 
+/// File in a state directory that names the one account, besides
+/// administrators, that may control a daemon running as SYSTEM. The Windows
+/// installer writes it; the daemon reads it when it creates its pipe.
+pub const OPERATOR_SID_FILE: &str = "operator.sid";
+
 /// Result of probing whether a daemon listens for a state directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonProbe {

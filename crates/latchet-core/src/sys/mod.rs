@@ -112,14 +112,16 @@ impl<T: std::os::windows::io::AsSocket> Markable for T {}
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(all(windows, feature = "daemon"))]
-pub use windows::create_private_pipe;
-#[cfg(all(windows, feature = "daemon"))]
 pub(crate) use windows::set_socket_mark;
+#[cfg(all(windows, feature = "daemon"))]
+pub use windows::{create_private_pipe, open_daemon_pipe, probe_daemon_pipe};
 #[cfg(windows)]
 pub(crate) use windows::{
     forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,
     NetworkMonitor,
 };
+#[cfg(windows)]
+pub use windows::{is_account_sid, OperatorSid};
 
 #[cfg(unix)]
 pub(crate) use unix::secure_existing_node_key;
