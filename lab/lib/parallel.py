@@ -39,6 +39,10 @@ def dedicated(name):
     return False
 
 
+def cpu_list(groups):
+    return ",".join(str(cpu) for group in groups for cpu in group)
+
+
 def cpu_sets():
     cores = {}
     for cpu in sorted(os.sched_getaffinity(0)):
@@ -132,7 +136,14 @@ def run(slot, phase, names, row=None, **options):
     if phase == "preflight":
         cmd = [LAB / f"{phase}.sh"]
     elif phase in {"scenario", "probe"}:
-        env.update(LAB_CPUSET=CPUS[slot], LAB_SERVICES=services(names[0]))
+        groups = CPUS[slot]
+        env.update(LAB_CPUSET=cpu_list(groups), LAB_SERVICES=services(names[0]))
+        # Keep the competing traffic generator off the measured pair and
+        # relay for both windows, so it cannot steal their CPU time.
+        if names[0] == "relay-limits" and len(groups) >= 2:
+            split = len(groups) // 2
+            env.update(LAB_CPUSET_E=cpu_list(groups[:split]),
+                       LAB_CPUSET_WAN=cpu_list(groups[split:]))
         if env.get("SDK_MEMORY_STAGE") != "build":
             env.update(LAB_DOCKER=shutil.which("docker"),
                        PATH=f"{LAB}/lib/slot-bin:{env['PATH']}")
@@ -293,8 +304,8 @@ def main():
         if len(slots) > len(cores):
             parser.error("each slot needs at least one CPU core")
         for i, slot in enumerate(slots):
-            CPUS[slot] = ",".join(str(c) for group in cores[i::len(slots)] for c in group)
-            print(f"slot {slot}: CPUs {CPUS[slot]}", flush=True)
+            CPUS[slot] = cores[i::len(slots)]
+            print(f"slot {slot}: CPUs {cpu_list(CPUS[slot])}", flush=True)
         # A second runner in this checkout could overwrite mounted executables.
         output.parent.mkdir(parents=True, exist_ok=True)
         build_lock = stack.enter_context((ROOT / "target/.lab-run.lock").open("a"))

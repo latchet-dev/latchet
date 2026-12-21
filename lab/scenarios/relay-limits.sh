@@ -170,7 +170,10 @@ fi
 # The 80% gate the plan defines, computed in thousandths to avoid float comparison.
 floor="$(python3 -c "print(int($baseline * 800))")"
 actual="$(python3 -c "print(int($shared * 1000))")"
-if [ "$actual" -ge "$floor" ]; then pass_step "b-throughput-preserved"; else
+if [ "$actual" -ge "$floor" ]; then
+    pass_step "b-throughput-preserved"
+    detail+="baseline=${baseline}Mbps shared=${shared}Mbps;"
+else
     fail_step "b-throughput-preserved" "baseline=$baseline shared=$shared floor=$floor"
 fi
 

@@ -19,7 +19,12 @@ case "${1:-}" in
                 echo services: >"$override"
                 "$LAB_DOCKER" "${args[@]}" config --services |
                     while read -r service; do
-                        printf '  "%s": {cpuset: "%s"}\n' "$service" "$LAB_CPUSET"
+                        case "$service" in
+                            node_e) cpus=${LAB_CPUSET_E:-$LAB_CPUSET} ;;
+                            node_wan) cpus=${LAB_CPUSET_WAN:-$LAB_CPUSET} ;;
+                            *) cpus=$LAB_CPUSET ;;
+                        esac
+                        printf '  "%s": {cpuset: "%s"}\n' "$service" "$cpus"
                     done >>"$override"
                 "$LAB_DOCKER" "${args[@]}" -f "$override" "$@"
                 exit ;;
