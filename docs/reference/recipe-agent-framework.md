@@ -58,7 +58,8 @@ from langchain_openai import ChatOpenAI
 
 llm = ChatOpenAI(base_url="http://llm.latchet.internal:8080/v1",
                  api_key="in-network",
-                 http_async_client=http_client)
+                 http_client=httpx.Client(proxy=socks, timeout=60),   # invoke()
+                 http_async_client=http_client)                      # ainvoke()
 ```
 
 Set `HTTPS_PROXY` only on a child process you launch for this purpose; the URL
@@ -92,7 +93,8 @@ through it; the base URL stays the in-network name:
 import { ProxyAgent, setGlobalDispatcher } from 'undici'
 
 const proxyUrl = await node.proxy()
-setGlobalDispatcher(new ProxyAgent(proxyUrl))
+// proxyTunnel: the proxy takes CONNECT, not a forwarded plain request.
+setGlobalDispatcher(new ProxyAgent({ uri: proxyUrl, proxyTunnel: true }))
 const openai = createOpenAI({
   baseURL: 'http://llm.latchet.internal:8080/v1',
   apiKey: 'in-network',
@@ -169,7 +171,7 @@ an off-network endpoint, the access is a route instead of a rule; see
 | Symptom | Cause | Fix |
 |---|---|---|
 | `connect error` from the framework | the framework did not receive the proxy or the forward stopped | pass the proxy object or keep the forward handle alive for the client's lifetime |
-| a 403 or `policy_denied` in the node's events | no rule for caller → endpoint on the port | ask the human for a rule |
+| a 403, `policy_denied` or `not_found` | no rule for caller → endpoint on the port | ask the human for a rule |
 | `not_found` or a refused request through the proxy | the target is neither a member nor covered by a route | use a member name, or ask for a route; do not point the framework at the host network |
 | TLS errors on a plain in-network endpoint | the client forces `https://` | the endpoint is plain HTTP inside the network; use `http://` |
 | proxy 407 | the proxy token was dropped from the URL | pass the URL exactly as the SDK printed it |

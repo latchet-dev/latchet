@@ -1178,6 +1178,24 @@ latchet-server --data /var/lib/latchet init --advertise net.example.com
 latchet-server --data /var/lib/latchet run
 ```
 
+`run` needs an initialized data directory: on an empty one it stops with
+`The server key could not be loaded`.
+
+With the container image, keep the data directory in a volume, run `init` once,
+then start the server:
+
+```sh
+docker run --rm -v latchet-server-data:/data \
+    ghcr.io/latchet-dev/latchet-server:0.2.3 --data /data init --advertise net.example.com
+docker run -d --name latchet-server --restart unless-stopped --network host \
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.3
+```
+
+The image runs as uid `10001`. To bind-mount a host directory instead of a named
+volume, first `chown 10001:10001` it. Run the administration commands inside the
+container, for example
+`docker exec latchet-server latchet-server --data /data admin key create --tags web`.
+
 `init` prints the server key, the first join key ID (`k1`), and the first join
 key (`--json` prints them as `server_key`, `join_key_id`, and `join_key`).
 `--advertise` is the hostname, IP address, or `host:port` written into join
@@ -1226,18 +1244,27 @@ seconds without restarting them. Administrator `on` never overrides a daemon's
 local `latchet set relay off` opt-out.
 
 With Docker Compose, `packaging/docker/compose.yml` runs the server and a
-standalone relay (on the host network). Create the network without the
-built-in relay, start the server, start the relay with the server key printed
-by `init` and the reachable relay `HOST:PORT`, then register the relay with the
-`relay-key` line it prints:
+standalone relay (on the host network). From a clone of the repository, create
+the network without the built-in relay and start the server:
 
 ```sh
 docker compose -f packaging/docker/compose.yml run --rm server \
     --data /data init --no-relay --advertise net.example.com
 docker compose -f packaging/docker/compose.yml up -d server
-LATCHET_SERVER_KEY='<server-key>' \
-    LATCHET_RELAY_ADVERTISE='net.example.com:7301' \
-    docker compose -f packaging/docker/compose.yml up -d relay
+```
+
+Put the server key printed by `init` and the reachable relay `HOST:PORT` in
+`packaging/docker/.env`, which Compose reads on every later command:
+
+```sh
+LATCHET_SERVER_KEY=<server-key>
+LATCHET_RELAY_ADVERTISE=net.example.com:7301
+```
+
+Start the relay, then register it with the `relay-key` line it prints:
+
+```sh
+docker compose -f packaging/docker/compose.yml up -d relay
 docker compose -f packaging/docker/compose.yml logs relay
 docker compose -f packaging/docker/compose.yml exec server latchet-server \
     --data /data admin relay add main '<relay-key>' \

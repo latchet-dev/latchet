@@ -60,8 +60,9 @@ removed, even if it keeps its key in memory.
 
 - the node joins and `latchet doctor --json` reports `ok`;
 - the test dials a service the job is allowed to reach, and the dial succeeds;
-- an access the policy does not allow fails with `policy_denied`, not with a
-  timeout;
+- an access the policy does not allow fails at once, not with a timeout: with
+  `policy_denied` when a rule lets the job reach another port of that node, and
+  with `not_found` when no rule connects the two nodes at all;
 - the job exits non-zero if the node cannot join, so a silent skip does not pass
   CI.
 

@@ -18,13 +18,13 @@ Install the SDK (`pip install latchet` for Python or `npm install latchet` for
 Node.js; see [Installing an SDK](install-sdk.md)). Ask the administrator to supply a join key as
 `LATCHET_JOIN`. Add `latchet-state/` to `.gitignore`.
 
-Python, with the official `mcp` package:
+Python, with the official `mcp` package, version 2 (`pip install "mcp>=2"`):
 
 ```python
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 from latchet import sync
 
-mcp = FastMCP("db-tools", host="127.0.0.1", port=8080)
+mcp = MCPServer("db-tools")
 
 @mcp.tool()
 def schema(table: str) -> str:
@@ -33,7 +33,7 @@ def schema(table: str) -> str:
 
 node = sync.up(name="db-tools", state_dir="./latchet-state")
 handle = node.expose(8080, "127.0.0.1:8080")   # tcp:8080 inside the network
-mcp.run(transport="streamable-http")
+mcp.run(transport="streamable-http", host="127.0.0.1", port=8080)
 ```
 
 `mcp.run()` blocks, so join and `expose()` first, as shown.
@@ -72,4 +72,4 @@ latchet doctor --json --connect db-tools:8080
 |---|---|---|
 | the client gets a connection reset | the MCP server binds only stdio | add the HTTP transport and publish that port |
 | `port_not_published` | the MCP HTTP server bound another port than the exposed one | expose the port the transport uses |
-| `policy_denied` | no rule for client → server on `tcp:8080` | ask for a rule; do not publish a second copy elsewhere |
+| `policy_denied` or `not_found` | no rule for client → server on `tcp:8080` | ask for a rule; do not publish a second copy elsewhere |
