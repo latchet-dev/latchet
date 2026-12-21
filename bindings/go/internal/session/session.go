@@ -15,7 +15,6 @@ import (
 	"github.com/quic-go/quic-go"
 
 	"latchet.dev/latchet/internal/identity"
-	"latchet.dev/latchet/internal/path"
 	"latchet.dev/latchet/internal/wire"
 )
 
@@ -79,10 +78,22 @@ const (
 	dropReasons
 )
 
+// Path carries the packets of the session layer. It names a peer by an address
+// that stays the same whichever way the packets take.
+type Path interface {
+	PacketConn() net.PacketConn
+	Addr(peer wire.NodeID) net.Addr
+	PeerOf(addr net.Addr) (wire.NodeID, bool)
+	// Update hands over a new map before the session enforces it.
+	Update(netmap *wire.Netmap)
+	// Opened notes that a peer has a connection until closed is called.
+	Opened(peer wire.NodeID) (closed func())
+}
+
 // Session is the session layer of one node.
 type Session struct {
 	identity  *identity.Identity
-	path      *path.Layer
+	path      Path
 	event     func(Event)
 	transport *quic.Transport
 	listener  *quic.Listener
@@ -158,7 +169,7 @@ func New(id *identity.Identity, event func(Event)) *Session {
 }
 
 // Start accepts connections from the peers of the map.
-func (s *Session) Start(layer *path.Layer, netmap *wire.Netmap) error {
+func (s *Session) Start(layer Path, netmap *wire.Netmap) error {
 	s.path = layer
 	s.started = time.Now()
 	s.firstMap = netmap.Version
@@ -465,10 +476,10 @@ func (s *Session) close() {
 	for _, l := range listeners {
 		l.Close()
 	}
+	s.stop()
 	for _, c := range all {
 		c.close(wire.CloseNoError)
 	}
-	s.stop()
 	if s.transport != nil {
 		if s.listener != nil {
 			s.listener.Close()
@@ -480,9 +491,14 @@ func (s *Session) close() {
 
 func failure(err error, fallback string) *wire.Error {
 	var known *wire.Error
+	var ended *quic.ApplicationError
 	switch {
 	case errors.As(err, &known):
 		return known
+	case errors.As(err, &ended):
+		// The engine reports this as closed too, but a lost connection is not
+		// an operation that this node gave up.
+		return wire.NewError(fallback)
 	case errors.Is(err, context.DeadlineExceeded):
 		return wire.NewError(wire.CodeTimeout)
 	case errors.Is(err, context.Canceled), errors.Is(err, net.ErrClosed):

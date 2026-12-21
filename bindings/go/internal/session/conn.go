@@ -25,6 +25,7 @@ type conn struct {
 	gone bool
 	// flows and dials keep the connection from being taken for idle.
 	flows, dials int
+	streams      map[*Stream]bool
 	lastDatagram atomic.Int64
 	idleSince    time.Time
 	missed       int
@@ -79,7 +80,10 @@ func (s *Session) adopt(qc *quic.Conn, peer wire.NodeID, dialed bool) *wire.Erro
 		dialed:    dialed,
 		tracker:   trackerOf(qc.Context()),
 		idleSince: time.Now(),
+		streams:   map[*Stream]bool{},
 	}
+	salvage := c.salvage
+	c.tracker.closing.Store(&salvage)
 	s.mu.Lock()
 	entry := s.netmap.Load().Peer(peer)
 	switch {

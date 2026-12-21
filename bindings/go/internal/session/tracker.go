@@ -18,10 +18,15 @@ import (
 type tracker struct {
 	// received counts the packets the engine decrypted.
 	received atomic.Uint64
+	// closing runs when the peer closed the connection, before the engine
+	// acts on it.
+	closing atomic.Pointer[func()]
 
 	mu      sync.Mutex
 	streams map[int64]*progress
+	// sent[head:] is in the order of the packet numbers.
 	sent    []sentFrame
+	head    int
 	largest int64
 }
 
@@ -95,6 +100,10 @@ func (t *tracker) RecordEvent(event qlogwriter.Event) {
 				t.acknowledged(f)
 			case *qlog.StopSendingFrame:
 				t.stopped(int64(f.StreamID))
+			case *qlog.ConnectionCloseFrame:
+				if closing := t.closing.Load(); closing != nil {
+					(*closing)()
+				}
 			}
 		}
 	case qlog.PacketSent:
@@ -140,15 +149,13 @@ func (t *tracker) acknowledged(ack *qlog.AckFrame) {
 			p.over()
 		}
 	}()
-	if len(t.sent) == 0 {
-		return
-	}
 	for _, r := range ack.AckRanges {
 		t.largest = max(t.largest, int64(r.Largest))
 		from, to := int64(r.Smallest), int64(r.Largest)
-		at := sort.Search(len(t.sent), func(i int) bool { return t.sent[i].packet >= from })
-		for ; at < len(t.sent) && t.sent[at].packet <= to; at++ {
-			if f := &t.sent[at]; f.stream >= 0 {
+		sent := t.sent[t.head:]
+		at := sort.Search(len(sent), func(i int) bool { return sent[i].packet >= from })
+		for ; at < len(sent) && sent[at].packet <= to; at++ {
+			if f := &sent[at]; f.stream >= 0 {
 				if p := t.credit(*f); p != nil {
 					finished = append(finished, p)
 				}
@@ -156,16 +163,17 @@ func (t *tracker) acknowledged(ack *qlog.AckFrame) {
 			}
 		}
 	}
-	// Frames are dropped from the front only, which keeps the list sorted.
-	drop := 0
-	for drop < len(t.sent) && (t.sent[drop].stream < 0 || t.sent[drop].packet < t.largest-keepSent) {
-		drop++
+	for t.head < len(t.sent) && (t.sent[t.head].stream < 0 || t.sent[t.head].packet < t.largest-keepSent) {
+		t.head++
 	}
-	if drop == len(t.sent) && cap(t.sent) > keepSent {
-		t.sent = nil
-		return
+	switch rest := t.sent[t.head:]; {
+	case len(rest) == 0 && cap(t.sent) > keepSent:
+		t.sent, t.head = nil, 0
+	case t.head > len(rest):
+		// Moving the rest only once it is the smaller part keeps the cost of
+		// an acknowledgement constant.
+		t.sent, t.head = append(t.sent[:0], rest...), 0
 	}
-	t.sent = append(t.sent[:0], t.sent[drop:]...)
 }
 
 // credit counts one acknowledged frame and returns the stream it completed.
@@ -193,8 +201,8 @@ func (t *tracker) credit(f sentFrame) *progress {
 	return nil
 }
 
-// follow starts to track what this node sends on a stream from an offset. over is called when
-// that ended.
+// follow starts to track what this node sends on a stream from an offset. over
+// is called when the peer has all of it.
 func (t *tracker) follow(stream quic.StreamID, base int, over func()) *progress {
 	p := &progress{base: int64(base), final: -1, done: make(chan struct{}), over: over}
 	t.mu.Lock()

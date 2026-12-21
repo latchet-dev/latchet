@@ -25,6 +25,14 @@ type Stream struct {
 	writing sync.Mutex
 	ended   bool
 
+	// reading keeps salvage apart from reads.
+	reading sync.Mutex
+	// left is what salvage saved, and leftErr what follows it.
+	left      []byte
+	leftErr   error
+	limits    sync.Mutex
+	salvaging bool
+
 	closing atomic.Bool
 	failed  atomic.Pointer[wire.Error]
 	// The flow is released when both directions are over.
@@ -42,16 +50,22 @@ func (c *conn) newStream(qs *quic.Stream, f *flow, sent int) *Stream {
 	s := &Stream{conn: c, qs: qs, flow: f}
 	f.revoke = s.revoke
 	s.progress = c.tracker.follow(qs.StreamID(), sent, func() { s.end(writeOver) })
+	c.session.mu.Lock()
+	c.streams[s] = true
+	c.session.mu.Unlock()
 	return s
 }
 
 func (s *Stream) end(side uint32) {
 	session := s.conn.session
+	session.mu.Lock()
 	if side&writeOver != 0 {
-		session.mu.Lock()
 		delete(session.finishing, s)
-		session.mu.Unlock()
 	}
+	if side&readOver != 0 {
+		delete(s.conn.streams, s)
+	}
+	session.mu.Unlock()
 	if before := s.over.Or(side); before|side == readOver|writeOver {
 		session.release(s.flow)
 	}
@@ -78,7 +92,7 @@ func (s *Stream) explain(err error) error {
 	if reason := s.failed.Load(); reason != nil {
 		return reason
 	}
-	if s.closing.Load() {
+	if s.closing.Load() || s.conn.session.ctx.Err() != nil {
 		return net.ErrClosed
 	}
 	if timeout, ok := err.(net.Error); ok && timeout.Timeout() && s.conn.qc.Context().Err() == nil {
@@ -102,13 +116,91 @@ func isTimeout(err error) bool {
 
 // Read implements net.Conn.
 func (s *Stream) Read(p []byte) (int, error) {
-	n, err := s.qs.Read(p)
+	n, err := s.read(p)
 	if err != nil {
 		if err = s.explain(err); !isTimeout(err) {
 			s.end(readOver)
 		}
 	}
 	return n, err
+}
+
+func (s *Stream) read(p []byte) (int, error) {
+	for {
+		s.reading.Lock()
+		if s.leftErr != nil {
+			defer s.reading.Unlock()
+			if s.failed.Load() != nil {
+				s.left = nil
+			}
+			n := copy(p, s.left)
+			if s.left = s.left[n:]; n > 0 || len(p) == 0 {
+				return n, nil
+			}
+			return 0, s.leftErr
+		}
+		n, err := s.qs.Read(p)
+		s.reading.Unlock()
+		if n > 0 || !isTimeout(err) || !s.interrupted() {
+			return n, err
+		}
+	}
+}
+
+// interrupted reports whether a read was cut short for salvage, which has the
+// lock or is about to take it.
+func (s *Stream) interrupted() bool {
+	s.limits.Lock()
+	defer s.limits.Unlock()
+	return s.salvaging
+}
+
+// salvageWait is how long the last read of a stream that has no end waits for
+// data that is not there.
+const salvageWait = 5 * time.Millisecond
+
+// salvage saves what has arrived on a stream. The engine throws it away when
+// the peer closes the connection, although the peer may have been told that it
+// was received.
+func (s *Stream) salvage() {
+	s.limits.Lock()
+	s.salvaging = true
+	_ = s.qs.SetReadDeadline(time.Unix(1, 0))
+	s.limits.Unlock()
+	s.reading.Lock()
+	defer s.reading.Unlock()
+	_ = s.qs.SetReadDeadline(time.Now().Add(salvageWait))
+	block := make([]byte, 32<<10)
+	for s.leftErr == nil {
+		n, err := s.qs.Read(block)
+		s.left = append(s.left, block[:n]...)
+		if n > 0 && err == nil {
+			_ = s.qs.SetReadDeadline(time.Now().Add(salvageWait))
+		}
+		if isTimeout(err) {
+			err = wire.NewError(wire.CodePeerUnreachable)
+		}
+		s.leftErr = err
+	}
+}
+
+// salvage runs before the engine learns that the peer closed the connection.
+func (c *conn) salvage() {
+	c.session.mu.Lock()
+	var all []*Stream
+	for s := range c.streams {
+		all = append(all, s)
+	}
+	c.session.mu.Unlock()
+	var done sync.WaitGroup
+	for _, s := range all {
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			s.salvage()
+		}()
+	}
+	done.Wait()
 }
 
 // Write implements net.Conn.
@@ -209,10 +301,21 @@ func (s *Stream) WaitClosed(limit time.Duration) *wire.Error {
 }
 
 // SetDeadline implements net.Conn.
-func (s *Stream) SetDeadline(t time.Time) error { return s.qs.SetDeadline(t) }
+func (s *Stream) SetDeadline(t time.Time) error {
+	_ = s.SetReadDeadline(t)
+	return s.qs.SetWriteDeadline(t)
+}
 
 // SetReadDeadline implements net.Conn.
-func (s *Stream) SetReadDeadline(t time.Time) error { return s.qs.SetReadDeadline(t) }
+func (s *Stream) SetReadDeadline(t time.Time) error {
+	s.limits.Lock()
+	defer s.limits.Unlock()
+	if s.salvaging {
+		// Everything there is to read is on its way out of the engine.
+		return nil
+	}
+	return s.qs.SetReadDeadline(t)
+}
 
 // SetWriteDeadline implements net.Conn.
 func (s *Stream) SetWriteDeadline(t time.Time) error { return s.qs.SetWriteDeadline(t) }
