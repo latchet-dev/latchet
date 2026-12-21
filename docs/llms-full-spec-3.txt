@@ -721,7 +721,7 @@ to be interpreted as described in RFC 2119.
 
 | Role | Meaning |
 |---|---|
-| device | A microcontroller with a TCP/IP stack and TLS 1.3, such as an ESP32 running ESP-IDF |
+| device | A microcontroller from any vendor that meets section 2.4 |
 | edge | A node on the device's local network that runs the device listener |
 | child | The persistent child node that represents one device ([Control channel](spec/control.md) section 6.8) |
 | person | Someone with a shell on the edge host who approves devices |
@@ -770,9 +770,8 @@ authorization. A receiver requires byte-for-byte equality of the
 SubjectPublicKeyInfo with the pinned key and verifies `CertificateVerify`.
 
 * The device generates its P-256 key on first boot from its hardware random
-  number generator and keeps it in encrypted non-volatile storage (on ESP32,
-  NVS with flash encryption). A device without flash encryption SHOULD refuse
-  to enroll.
+  number generator and keeps it in protected storage (section 2.4). A device
+  without protected storage SHOULD refuse to enroll.
 * The edge generates its P-256 device-link key once and keeps it in its state
   directory with owner-only permissions.
 * The device pins the edge key. It SHOULD be provisioned with it when the
@@ -828,6 +827,31 @@ TLS records the edge sends carry at most 4096 bytes of plaintext, so the
 device's receive buffer can stay small. Devices SHOULD send records of the
 same size. The edge accepts records up to the TLS 1.3 maximum.
 
+### 2.4 Device requirements
+
+The device link is plain TLS 1.3 over TCP, so any conforming TLS stack (for
+example mbedTLS or wolfSSL) on any TCP/IP stack (for example lwIP, Zephyr's
+or a vendor SDK's) can implement it. Nothing in it depends on one vendor's
+chips, SDK or storage format. A device needs:
+
+* a TLS 1.3 client with `TLS_AES_128_GCM_SHA256`, `x25519`, ECDSA P-256
+  signatures, client certificates, and a hook that checks the peer's public key
+  instead of a certificate chain;
+* RAM for up to two TLS 1.3 sessions whose receive buffer holds one 4096-byte
+  record plus TLS overhead, and flash for the TLS stack and this protocol;
+* a hardware random number generator, or a cryptographically secure generator
+  seeded from one, for the device key and the TLS handshakes;
+* protected storage for the private key and the pinned edge key: storage that
+  keeps the key from being read or replaced without physical tampering, such
+  as encrypted flash, a secure element, or a TrustZone-protected key store;
+* a way to show the claim code to a person, such as a serial console or a
+  display. A device without one MUST be provisioned with the edge key
+  (section 2.2); the person then matches it by the fingerprint of its own
+  public key (section 3), for example from a label.
+
+The ESP32 family with ESP-IDF is the first reference
+platform; there, NVS with flash encryption is one form of protected storage.
+
 ## 3. Enrollment
 
 1. The device boots without an approval and repeatedly opens a session and
@@ -843,6 +867,10 @@ same size. The edge accepts records up to the TLS 1.3 maximum.
    `SHA-256(device SPKI DER || edge SPKI DER)` in RFC 4648 base32 without
    padding, shown as two groups of four characters. The device shows it on its
    console or display, the edge lists it with the pending entry.
+   The edge also lists the device fingerprint, the first 40 bits of
+   `SHA-256(device SPKI DER)` in the same form. A person may compare it, for
+   example with a label, instead of the claim code only for a device that was
+   provisioned with the edge key and so cannot have pinned another edge.
 5. The person compares the codes and approves the entry on the edge host,
    choosing the device's name, tags (inside the edge's scope) and up to 4
    published ports. A code that differs means the device saw another edge key;
