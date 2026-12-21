@@ -191,6 +191,8 @@ The installer places files under `%ProgramFiles%\Latchet` and registers a
 `latchet expose`, `latchet ping`, or `latchet logout` from an elevated
 PowerShell.
 
+Unless you use `-Ephemeral`, the installer adds the installation folder to `PATH`.
+
 ### Windows options
 
 | Option | What it does |
