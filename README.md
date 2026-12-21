@@ -83,7 +83,7 @@ and [Operating a relay](docs/operator/relay.md).
 | `lab/` | Container network lab with real nodes, relays and servers, plus benchmarks | Apache-2.0; `lab/evil-server/` AGPL-3.0-only |
 | `fuzz/` | Fuzz targets for every parser of network input | Apache-2.0 |
 | `examples/` | Small programs that use the SDK | Apache-2.0 |
-| `packaging/` | Docker, Helm, Kubernetes, systemd and launchd files | Apache-2.0 |
+| `packaging/` | Docker, Helm, Kubernetes, Terraform, systemd and launchd files | Apache-2.0 |
 | `scripts/` | Build, release, check and mirror scripts | Apache-2.0 |
 | `third_party/` | `quinn-proto` from crates.io with our patches | MIT or Apache-2.0 |
 

@@ -14,6 +14,7 @@ A private network for your programs and machines, with no ports open to the inte
 - [Give a service a name](reference/recipe-split-domain.md)
 - [Put a private TCP or UDP service behind your own public reverse proxy](reference/recipe-public-tcp-udp.md)
 - [Run in Kubernetes](operator/kubernetes.md)
+- [Connect an AWS VPC](operator/aws-vpc.md)
 - [Fix a problem](troubleshooting.md)
 - [Run your own server](operator/server.md#run-a-server) instead of the hosted one
 

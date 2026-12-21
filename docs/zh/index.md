@@ -1,4 +1,4 @@
-<!-- source-sha256: 816b318eeeb4684dfde57ab2c0dcd3e5c2872879c920989b45d6cd4f0ea49c2e -->
+<!-- source-sha256: 516675d1c1c9e150799e5296310bf494727e31e48a5ee4b9618ee37ac2effb02 -->
 # Latchet
 
 给程序和机器用的私有网络，不在公网开任何端口。
@@ -15,6 +15,7 @@
 - [给私网服务起名字](reference/recipe-split-domain.md)
 - [用自己的反向代理把私网里的 TCP/UDP 服务开放到公网](reference/recipe-public-tcp-udp.md)
 - [在 Kubernetes 里运行](operator/kubernetes.md)
+- [接入 AWS VPC](operator/aws-vpc.md)
 - [排查问题](troubleshooting.md)
 - [不用托管服务，自己运行服务端](operator/server.md#run-a-server)
 
