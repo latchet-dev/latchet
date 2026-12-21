@@ -731,11 +731,13 @@ impl ControlHandle {
         tags: Vec<Tag>,
         ttl_secs: u64,
         max_uses: u32,
+        persistent: bool,
     ) -> Result<MintChildKeyResult, ErrorObject> {
         let params = MintChildKeyParams {
             tags,
             ttl: ttl_secs,
             max_uses,
+            persistent,
         };
         let result = self.request(Method::MintChildKey, &params).await?;
         serde_json::from_str(result.get()).map_err(|_| {

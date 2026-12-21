@@ -336,6 +336,14 @@ impl AuditLog {
         self.append_raw(leaf.encode())
     }
 
+    /// Appends one persistent child entry.
+    pub fn append_persistent_child(
+        &mut self,
+        leaf: &latchet_audit::PersistentChildLeaf,
+    ) -> Result<(), ErrorObject> {
+        self.append_raw(leaf.encode())
+    }
+
     /// The encoded entries in log order, for read-only listing.
     pub fn encoded_leaves(&self) -> &[Vec<u8>] {
         &self.leaves

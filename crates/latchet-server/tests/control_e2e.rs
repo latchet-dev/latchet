@@ -348,7 +348,7 @@ async fn a_delegating_node_mints_a_child_that_disappears_with_it() {
     // Mint a child token through the real control channel.
     let minted = parent
         .handle
-        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1)
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1, false)
         .await
         .expect("mint a child token");
     assert!(minted.token.starts_with("latchet1."));
@@ -362,7 +362,7 @@ async fn a_delegating_node_mints_a_child_that_disappears_with_it() {
     // A node without a delegable key cannot mint, and a child cannot delegate.
     let error = child
         .handle
-        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 60, 1)
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 60, 1, false)
         .await
         .expect_err("a child may not delegate");
     assert_eq!(

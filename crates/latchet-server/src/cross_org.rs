@@ -299,7 +299,7 @@ pub fn recorded_entries(encoded: &[Vec<u8>]) -> Vec<RecordedEntry> {
             Ok(LeafKind::CrossOrgApproval(leaf)) => Some(RecordedEntry::Approval(leaf)),
             Ok(LeafKind::CrossOrgRevocation(leaf)) => Some(RecordedEntry::Revocation(leaf)),
             Ok(LeafKind::Policy(leaf)) => Some(RecordedEntry::Policy(leaf)),
-            Ok(LeafKind::NodeTags(_)) | Err(_) => None,
+            Ok(LeafKind::NodeTags(_) | LeafKind::PersistentChild(_)) | Err(_) => None,
         })
         .collect()
 }
