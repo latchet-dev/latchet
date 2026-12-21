@@ -104,8 +104,8 @@
       "latchet-linux-riscv64.tar.gz": 3600000,
       "latchet-linux-amd64-musl.tar.gz": 3820000,
       "latchet-linux-arm64-musl.tar.gz": 3540000,
-      "latchet-darwin-amd64.tar.gz": 3560000,
-      "latchet-darwin-arm64.tar.gz": 3250000,
+      "latchet-darwin-amd64.tar.gz": 3800000,
+      "latchet-darwin-arm64.tar.gz": 3450000,
       "latchet-windows-amd64.zip": 3700000,
       "latchet-windows-arm64.zip": 3600000,
       "latchet-skill.tar.gz": 100000
