@@ -1,0 +1,263 @@
+package path
+
+import (
+	"encoding/hex"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"latchet.dev/latchet/internal/wire"
+)
+
+const (
+	maxCandidates     = wire.MaxPathCandidates
+	reservedPerFamily = 4
+	maxRouteChecks    = 64
+)
+
+// The addresses a daemon on the same host gives its network interface. Packets
+// sent from them would travel through the overlay they are meant to carry.
+var (
+	overlaySelf = []netip.Addr{
+		netip.MustParseAddr("100.127.1.1"),
+		netip.MustParseAddr("198.19.1.1"),
+		netip.MustParseAddr("198.18.1.1"),
+		netip.MustParseAddr("10.213.1.1"),
+	}
+	overlayReserved = netip.MustParsePrefix("fd81:a0f3:8d5a::/48")
+	cgnat           = netip.MustParsePrefix("100.64.0.0/10")
+	uniqueLocal     = netip.MustParsePrefix("fc00::/7")
+	thisNetwork     = netip.MustParsePrefix("0.0.0.0/8")
+	broadcast       = netip.MustParseAddr("255.255.255.255")
+)
+
+// usable reports whether an address may name a peer at all. Whatever a peer or
+// the server claims, this node never sends probes to loopback, link-local,
+// multicast or broadcast addresses.
+func usable(addr netip.AddrPort) bool {
+	ip := addr.Addr()
+	return ip.IsValid() && addr.Port() != 0 && !ip.IsUnspecified() && !ip.IsLoopback() &&
+		!ip.IsMulticast() && !ip.IsLinkLocalUnicast() && !thisNetwork.Contains(ip) &&
+		ip != broadcast && !ip.Is4In6()
+}
+
+func publishRank(kind wire.EndpointKind) int {
+	switch kind {
+	case wire.KindReflexive:
+		return 0
+	case wire.KindManual:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// scopeRank orders addresses by how far they reach, the widest first.
+func scopeRank(ip netip.Addr, temporary map[netip.Addr]bool) int {
+	switch {
+	case ip.Is4() && cgnat.Contains(ip):
+		return 2
+	case ip.Is4() && ip.IsPrivate():
+		return 1
+	case ip.Is6() && uniqueLocal.Contains(ip):
+		return 3
+	case temporary[ip]:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// boundCandidates drops unusable and duplicate addresses and keeps the best
+// ones, with a few places reserved for each address family.
+func boundCandidates(endpoints []wire.Candidate, temporary map[netip.Addr]bool) []wire.Candidate {
+	var unique []wire.Candidate
+	for _, endpoint := range endpoints {
+		if !usable(endpoint.Addr) {
+			continue
+		}
+		at := slices.IndexFunc(unique, func(c wire.Candidate) bool { return c.Addr == endpoint.Addr })
+		if at < 0 {
+			unique = append(unique, endpoint)
+		} else if publishRank(endpoint.Kind) < publishRank(unique[at].Kind) {
+			unique[at].Kind = endpoint.Kind
+		}
+	}
+	slices.SortFunc(unique, func(a, b wire.Candidate) int {
+		if d := publishRank(a.Kind) - publishRank(b.Kind); d != 0 {
+			return d
+		}
+		if d := scopeRank(a.Addr.Addr(), temporary) - scopeRank(b.Addr.Addr(), temporary); d != 0 {
+			return d
+		}
+		return a.Addr.Compare(b.Addr)
+	})
+	if len(unique) <= maxCandidates {
+		return unique
+	}
+	keep := make([]bool, len(unique))
+	kept := 0
+	reserved := map[bool]int{}
+	for i, endpoint := range unique {
+		family := endpoint.Addr.Addr().Is4()
+		if reserved[family] < reservedPerFamily {
+			reserved[family]++
+			keep[i] = true
+			kept++
+		}
+	}
+	for i := range unique {
+		if kept >= maxCandidates {
+			break
+		}
+		if !keep[i] {
+			keep[i] = true
+			kept++
+		}
+	}
+	out := unique[:0]
+	for i, endpoint := range unique {
+		if keep[i] {
+			out = append(out, endpoint)
+		}
+	}
+	return out
+}
+
+// host is what the machine looks like from the network's side.
+type host struct {
+	addrs     []netip.Addr
+	temporary map[netip.Addr]bool
+	// routes names the source address used towards each relay.
+	routes map[netip.AddrPort]netip.Addr
+}
+
+func (h *host) differs(next *host) bool {
+	if !slices.Equal(h.addrs, next.addrs) {
+		return true
+	}
+	for relay, source := range h.routes {
+		if other, ok := next.routes[relay]; ok && other != source {
+			return true
+		}
+	}
+	return false
+}
+
+func readHost(relays []netip.AddrPort, own netip.Addr) (*host, bool) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, false
+	}
+	unusable, temporary := ipv6Flags()
+	h := &host{temporary: temporary, routes: map[netip.AddrPort]netip.Addr{}}
+	for _, addr := range addrs {
+		network, ok := addr.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(network.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		bits, _ := network.Mask.Size()
+		if !usable(netip.AddrPortFrom(ip, 1)) || unusable[ip] || ip == own ||
+			overlayReserved.Contains(ip) ||
+			bits == 32 && slices.Contains(overlaySelf, ip) ||
+			bits == 48 && ip.Is6() && uniqueLocal.Contains(ip) {
+			continue
+		}
+		h.addrs = append(h.addrs, ip)
+	}
+	slices.SortFunc(h.addrs, netip.Addr.Compare)
+	for _, relay := range relays[:min(len(relays), maxRouteChecks)] {
+		h.routes[relay] = routeSource(relay)
+	}
+	return h, true
+}
+
+// routeSource asks the kernel which local address it would use to reach a
+// destination. Connecting a UDP socket sends nothing.
+func routeSource(destination netip.AddrPort) netip.Addr {
+	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(destination))
+	if err != nil {
+		return netip.Addr{}
+	}
+	defer conn.Close()
+	return conn.LocalAddr().(*net.UDPAddr).AddrPort().Addr().Unmap()
+}
+
+// ipv6Flags reads which addresses the kernel is retiring or still checking, and
+// which are temporary. Only Linux tells; elsewhere every address counts.
+func ipv6Flags() (unusable, temporary map[netip.Addr]bool) {
+	unusable, temporary = map[netip.Addr]bool{}, map[netip.Addr]bool{}
+	text, err := os.ReadFile("/proc/net/if_inet6")
+	if err != nil {
+		return unusable, temporary
+	}
+	const (
+		flagTemporary  = 0x01
+		flagDADFailed  = 0x08
+		flagDeprecated = 0x20
+		flagTentative  = 0x40
+	)
+	for _, line := range strings.Split(string(text), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 6 {
+			continue
+		}
+		raw, err := hex.DecodeString(fields[0])
+		if err != nil {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(raw)
+		flags, err := strconv.ParseUint(fields[4], 16, 32)
+		if !ok || err != nil {
+			continue
+		}
+		if flags&(flagDADFailed|flagDeprecated|flagTentative) != 0 {
+			unusable[ip] = true
+		}
+		if flags&flagTemporary != 0 {
+			temporary[ip] = true
+		}
+	}
+	return unusable, temporary
+}
+
+// bucket is a token bucket.
+type bucket struct {
+	burst, rate, tokens float64
+	last                time.Time
+}
+
+func newBucket(burst, rate float64, now time.Time) bucket {
+	return bucket{burst: burst, rate: rate, tokens: burst, last: now}
+}
+
+func (b *bucket) refill(now time.Time) {
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens = min(b.tokens+elapsed*b.rate, b.burst)
+		b.last = now
+	}
+}
+
+func (b *bucket) allow(now time.Time) bool {
+	b.refill(now)
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// charge takes a token without asking whether there is one.
+func (b *bucket) charge(now time.Time) {
+	b.refill(now)
+	b.tokens = max(b.tokens-1, 0)
+}

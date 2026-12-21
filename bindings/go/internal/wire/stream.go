@@ -1,6 +1,9 @@
 package wire
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"errors"
+)
 
 // StreamType is the first byte of every stream between two nodes.
 type StreamType uint8
@@ -68,7 +71,7 @@ func (h StreamHeader) Encode() []byte {
 }
 
 // ErrUnknownStream reports a type byte this protocol does not define.
-var ErrUnknownStream = errValue
+var ErrUnknownStream = errors.New("the stream type is not known")
 
 // HeaderSize says how many bytes a header needs, judged by the bytes read so
 // far. It returns 0 for an unknown type byte. A result above len(data) means
