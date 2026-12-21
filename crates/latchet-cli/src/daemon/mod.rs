@@ -2872,10 +2872,8 @@ impl DaemonState {
         let peer = resolve_for_ping(|| self.inner.node.resolve(&target))
             .await
             .map_err(|error| {
-                if error.code == ErrorCode::NotFound
-                    && (error.hint.is_empty() || error.hint == ErrorCode::NotFound.hint())
-                {
-                    error.with_hint("Run latchet peers to list the peers visible to this node.")
+                if error.code == ErrorCode::NotFound {
+                    error.with_hint("Run latchet peers to list the peers visible to this node. A node it has no access to is not listed: ask an administrator to allow it.")
                 } else {
                     error
                 }

@@ -424,6 +424,7 @@ fn not_visible(what: &str) -> ErrorObject {
         ErrorCode::NotFound,
         format!("No peer matching {what} is visible in the current network map."),
     )
+    .with_hint("Check the name. A node this one has no access to is not visible either: ask an administrator to allow it.")
 }
 
 fn invalid_name(text: &str) -> ErrorObject {
