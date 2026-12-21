@@ -1,4 +1,4 @@
-<!-- source-sha256: f5629216c2f8e519ee1dd3e91273c90efb17d0a3914021471c38e718e57cadc4 -->
+<!-- source-sha256: 4509d287e74cbbbab19d2537e09a0cc6a938fc58069939df16c05ef9510c11c7 -->
 # Latchet
 
 > Latchet 给应用和 AI Agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
@@ -17,6 +17,7 @@
 - [Android 版 Latchet](operator/android.md)：安装 APK，加入网络，通过手机的 VPN 访问私网服务。
 - [在 Kubernetes 里运行节点](operator/kubernetes.md)：用 Helm 或一份清单在集群里跑一个节点。
 - [Kubernetes operator](operator/kubernetes-operator.md)：发布 Service，注入 sidecar，从集群访问私网节点，用 Connector 提供路由。
+- [接入 AWS VPC](operator/aws-vpc.md)：用 Terraform 在 VPC 里放一个小路由节点，让其他节点按策略访问那里的私有地址。
 - [运维 Latchet 控制服务器](operator/server.md)：运行服务端，数据目录、备份、文件描述符上限和事件导出。
 - [运维 Latchet 中继](operator/relay.md)：部署中继、轮换中继密钥、Docker 的 host 网络模式、限流和统计。
 - [在浏览器、curl 和 git 里使用私有域名](operator/local-proxy.md)：浏览器和命令行程序经本机 HTTP 代理用私有域名访问私网服务，不开 TUN，不改系统 DNS。

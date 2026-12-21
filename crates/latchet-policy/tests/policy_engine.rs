@@ -1521,7 +1521,12 @@ fn route_spec(
 ) -> latchet_proto::policy::RouteSpec {
     latchet_proto::policy::RouteSpec {
         name: route_name.to_owned(),
-        via: selector(&format!("node:{via}")),
+        // A comma separates standby routers, the preferred one first.
+        via: latchet_proto::policy::RouteVia::new(
+            via.split(',')
+                .map(|name| selector(&format!("node:{name}")))
+                .collect(),
+        ),
         targets: targets
             .iter()
             .map(|text| latchet_proto::routes::RouteTarget::parse(text).expect("test target"))
@@ -1689,6 +1694,146 @@ fn a_new_or_widened_route_is_widening_and_a_narrowed_one_is_not() {
     let removed = diff(&after, &before, &nodes, NOW).unwrap();
     assert_eq!(removed.routes_removed.len(), 1);
     assert!(!removed.widening);
+}
+
+/// Two routers in front of one network, a source and an unrelated node.
+fn standby_nodes() -> Vec<NodeInfo> {
+    vec![
+        node(10, "connector1", &[]),
+        node(13, "connector2", &[]),
+        node(11, "vendor1", &["saas"]),
+        node(12, "other", &[]),
+    ]
+}
+
+fn standby_route(via: &str) -> PolicyDocument {
+    route_document(vec![route_spec(
+        "crm-db",
+        via,
+        &["10.20.0.5"],
+        &["tcp:5432"],
+        &["tag:saas"],
+    )])
+}
+
+#[test]
+fn standby_routers_serve_the_route_and_follow_the_preference_order() {
+    let nodes = standby_nodes();
+    let compiled = compile(&standby_route("connector1,connector2"), &nodes, NOW).unwrap();
+    let out = compiled.routes_out_for(node_id(11));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].via, node_id(10), "the first router is preferred");
+    assert_eq!(out[0].standby, vec![node_id(13)]);
+    // Both routers serve the route and see the source; nobody else does.
+    for router in [10, 13] {
+        let inbound = compiled.routes_in_for(node_id(router));
+        assert_eq!(inbound.len(), 1, "router {router}");
+        assert_eq!(inbound[0].src, vec![node_id(11)]);
+        assert!(compiled.is_route_related(node_id(11), node_id(router)));
+    }
+    assert!(!compiled.is_route_related(node_id(12), node_id(13)));
+    assert!(compiled.routes_out_for(node_id(12)).is_empty());
+
+    // The order is the policy's: naming the routers the other way round
+    // prefers the other router.
+    let swapped = compile(&standby_route("connector2,connector1"), &nodes, NOW).unwrap();
+    let out = swapped.routes_out_for(node_id(11));
+    assert_eq!(
+        (out[0].via, out[0].standby.clone()),
+        (node_id(13), vec![node_id(10)])
+    );
+
+    // A preferred router that left the network hands the route to the next one.
+    let without_first: Vec<NodeInfo> = nodes
+        .iter()
+        .filter(|node| node.name.as_str() != "connector1")
+        .cloned()
+        .collect();
+    let compiled = compile(&standby_route("connector1,connector2"), &without_first, NOW).unwrap();
+    let out = compiled.routes_out_for(node_id(11));
+    assert_eq!((out[0].via, out[0].standby.len()), (node_id(13), 0));
+}
+
+#[test]
+fn a_standby_router_must_be_registered_distinct_and_not_a_source() {
+    let nodes = standby_nodes();
+    let limits = PolicyLimits::default();
+    let unknown = standby_route("connector1,connector9");
+    let error = validate_draft(&unknown, &nodes, &limits, NOW).unwrap_err();
+    assert!(
+        error.message().contains("not registered"),
+        "{}",
+        error.message()
+    );
+
+    let looping = vec![
+        node(10, "connector1", &[]),
+        node(13, "connector2", &["saas"]),
+        node(11, "vendor1", &["saas"]),
+    ];
+    let error = validate_draft(
+        &standby_route("connector1,connector2"),
+        &looping,
+        &limits,
+        NOW,
+    )
+    .unwrap_err();
+    assert!(
+        error.message().contains("through itself"),
+        "{}",
+        error.message()
+    );
+    let error = compile(&standby_route("connector1,connector2"), &looping, NOW).unwrap_err();
+    assert!(
+        error.message().contains("through itself"),
+        "{}",
+        error.message()
+    );
+
+    let twice = standby_route("connector1,connector1");
+    assert!(validate_draft(&twice, &nodes, &limits, NOW).is_err());
+}
+
+#[test]
+fn adding_a_standby_router_is_widening_and_reordering_is_not() {
+    let nodes = standby_nodes();
+    let one = standby_route("connector1");
+    let two = standby_route("connector1,connector2");
+    let added = diff(&one, &two, &nodes, NOW).unwrap();
+    assert_eq!(added.routes_changed.len(), 1);
+    assert!(added.widening, "a new router sees the traffic");
+    assert_eq!(
+        added.routes_changed[0].after.standby,
+        vec![NodeName::parse("connector2").unwrap()]
+    );
+    assert!(
+        added.to_text().contains("connector1, connector2"),
+        "{}",
+        added.to_text()
+    );
+
+    // Swapping the preference moves traffic between two approved routers.
+    let reordered = diff(&two, &standby_route("connector2,connector1"), &nodes, NOW).unwrap();
+    assert_eq!(reordered.routes_changed.len(), 1);
+    assert!(!reordered.widening);
+
+    // Dropping a standby router narrows the route.
+    let removed = diff(&two, &one, &nodes, NOW).unwrap();
+    assert_eq!(removed.routes_changed.len(), 1);
+    assert!(!removed.widening);
+
+    // Replacing the standby router with another node is a widening.
+    let other = standby_nodes()
+        .into_iter()
+        .chain([node(14, "connector3", &[])])
+        .collect::<Vec<_>>();
+    let replaced = diff(&two, &standby_route("connector1,connector3"), &other, NOW).unwrap();
+    assert!(replaced.widening);
+
+    // A new route with standby routers is widening like any new route.
+    let fresh = diff(&route_document(vec![]), &two, &nodes, NOW).unwrap();
+    assert_eq!(fresh.routes_added.len(), 1);
+    assert!(fresh.widening);
 }
 
 #[test]

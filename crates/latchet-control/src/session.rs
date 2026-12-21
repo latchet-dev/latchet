@@ -64,6 +64,9 @@ pub(super) struct Session {
     pub(super) wake_limit: crate::peer_relay::WakeRateLimiter,
     /// True once this connection announced `set_peer_relay { capable: true }`.
     pub(super) peer_relay_capable: bool,
+    /// True once the node asked for standby routers: only such a node accepts
+    /// the `standby` member in its route list.
+    pub(super) route_standby: bool,
     /// True while the node needs a whole map whatever the versions say.
     ///
     /// Set by `netmap_resync` and cleared once a map has been sent: the resync is
@@ -147,6 +150,7 @@ impl Session {
             report_paths_limit: RateLimiter::new(1, super::limits::REPORT_PATHS_INTERVAL),
             wake_limit: crate::peer_relay::WakeRateLimiter::default(),
             peer_relay_capable: false,
+            route_standby: false,
             force_full: false,
             stages: Stages::new(),
         }
@@ -260,6 +264,7 @@ impl<H: Handler> ControlServer<H> {
                 let request = NetmapRequest {
                     first_map: wants_map && session.first_map,
                     force_full: session.force_full,
+                    route_standby: session.route_standby,
                     // Until the node watches, check membership without sending a map.
                     last_version: if wants_map {
                         session.last_sent_netmap
@@ -709,6 +714,17 @@ impl<H: Handler> ControlServer<H> {
                 }
                 session.respond(Response::ok(id)).await?;
                 self.handler.on_ping(session.key);
+                Ok(())
+            }
+            Method::AcceptRouteStandby => {
+                if request.decode_params::<EmptyParams>().is_err() {
+                    session
+                        .respond_error(id, ErrorObject::from_code(ErrorCode::InvalidParams))
+                        .await?;
+                    return Ok(());
+                }
+                session.route_standby = true;
+                session.respond(Response::ok(id)).await?;
                 Ok(())
             }
             Method::WatchNetmap => {

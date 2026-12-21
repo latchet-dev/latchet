@@ -228,18 +228,21 @@ lab_apply_nft() {
         "$LAB_DIR/nft/${file}" | lab_compose exec -T "$service" nft -f -
 }
 
-# Host path of the 0.1.1 release CLI, for scenarios that check how this build
-# treats what that release wrote or how it is treated by this control plane.
-# OLD_NODE_BINARY names a binary to use instead; otherwise the published linux
-# archive is downloaded once into target/old-release and checked against the
-# release's SHA256SUMS. Nothing is published or installed.
+# Host path of a published release CLI (0.1.1 unless a release is named), for
+# scenarios that check how this build treats what that release wrote or how it
+# is treated by this control plane. OLD_NODE_BINARY names a binary to use
+# instead of 0.1.1; otherwise the published linux archive is downloaded once
+# into target/old-release and checked against the release's SHA256SUMS.
+# Nothing is published or installed.
+# Usage: lab_old_node_binary [RELEASE]
 lab_old_node_binary() {
-    if [ -n "${OLD_NODE_BINARY:-}" ]; then
+    local release="${1:-0.1.1}"
+    if [ -z "${1:-}" ] && [ -n "${OLD_NODE_BINARY:-}" ]; then
         printf '%s' "$OLD_NODE_BINARY"
         return 0
     fi
-    local dir="$ROOT_DIR/target/old-release/0.1.1"
-    local base="${LATCHET_DOWNLOAD_BASE:-https://get.latchet.dev}/0.1.1"
+    local dir="$ROOT_DIR/target/old-release/$release"
+    local base="${LATCHET_DOWNLOAD_BASE:-https://get.latchet.dev}/$release"
     local archive=latchet-linux-amd64.tar.gz
     if [ ! -x "$dir/latchet" ]; then
         mkdir -p "$dir" || return 1
@@ -248,7 +251,7 @@ lab_old_node_binary() {
         local expected actual
         expected="$(awk -v name="$archive" '$2 == name {print $1}' "$dir/SHA256SUMS")"
         actual="$(sha256sum "$dir/$archive" | awk '{print $1}')"
-        [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "the 0.1.1 archive did not match its checksum" >&2; return 1; }
+        [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo "the $release archive did not match its checksum" >&2; return 1; }
         tar -xzf "$dir/$archive" -C "$dir" latchet || return 1
     fi
     printf '%s' "$dir/latchet"

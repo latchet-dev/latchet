@@ -989,6 +989,7 @@ mod tests {
                     via: router_key,
                     targets: vec![latchet_proto::routes::RouteTarget::parse("0.0.0.0/0").unwrap()],
                     ports: AllowList::canonicalise(ports),
+                    standby: Vec::new(),
                 }]),
                 routes_in: None,
             },

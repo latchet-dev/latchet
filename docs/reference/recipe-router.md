@@ -80,7 +80,8 @@ is proposed as usual:
 ```
 
 - `via` must be `node:<name>` and name a node that has joined. The node needs
-  no tag; it still has to switch its router role on.
+  no tag; it still has to switch its router role on. To add standby routers,
+  see [Two routers for one network](#two-routers-for-one-network).
 - `targets` holds IPv4 addresses, IPv4 CIDRs and host names; the only wildcard
   is a leading `*.` on a host name.
 - `ports` and `src` use the same grammar as a rule. Name the real sources. A
@@ -95,6 +96,41 @@ Submit the full policy document as a proposal under **Access** in the panel or
 through `POST /api/v1/orgs/<org>/networks/<network>/proposals`. The review shows
 added, removed and changed routes and sets `widening: true` for any new or
 widened route. Review that diff with the human and wait for **Approve and apply**.
+
+## Two routers for one network
+
+One router is a single point of failure: when it stops, the targets behind it
+are unreachable. Deploy a second router node that reaches the same targets
+(for example a second VM in the same VPC), switch its router role on, and name
+both in `via`, the preferred one first:
+
+```json
+{"name": "crm-db", "via": ["node:connector1", "node:connector2"],
+ "targets": ["10.20.0.5"], "ports": ["tcp:5432"], "src": ["tag:saas"]}
+```
+
+- Nodes send every new connection to `connector1` while it works. When it is
+  down or does not answer, the next new connection goes to `connector2`,
+  without a policy change. A connection that was open through `connector1`
+  ends when it goes away; the client reconnects.
+- A new connection that runs into a router that just went away waits up to
+  2 seconds before it moves on; later ones go straight to `connector2` until
+  `connector1` answers again, and then return to it.
+- Adding a router to `via` is a widening change: the review shows it with
+  `widening: true`. Reordering or removing routers is not.
+- Each router still needs its own router role (`latchet set router on`).
+- A node never uses a router the route does not name, and never connects to
+  the target outside the network when every router is down.
+- Nodes that run a release without standby routers use the first router only.
+- A locked network accepts one router per route.
+
+`latchet routes` shows which router is in use and which are down:
+
+```sh
+latchet routes
+# crm-db  via connector2      10.20.0.5  ports tcp:5432
+#         routers connector1 down, connector2 in use
+```
 
 ## Exit routes
 
@@ -152,7 +188,7 @@ host name targets through `--local-proxy` or `latchet proxy`.
 ## Verify
 
 ```sh
-latchet routes --json                       # the route, with its router name and router_enabled
+latchet routes --json                       # the route, its routers and which one is in use
 latchet doctor --json                       # sign-in, service, relay, path, policy
 latchet events --json --count 50            # inspect access outcomes
 ```
@@ -171,6 +207,7 @@ are refused.
 | `not_found` from the proxy | target is neither a member nor covered by a route | add a route or fix the target name |
 | the route is missing on the node | proposal not applied, or source outside `src` | check `latchet routes --json` |
 | a host name resolves to an unexpected address | the router's resolver returned it | check the router's DNS configuration |
+| `latchet routes` shows a router `down` | that router is offline, paused, or did not answer the last request | check the router node with `latchet status`; requests use the next router meanwhile |
 
 ## Self-hosted
 

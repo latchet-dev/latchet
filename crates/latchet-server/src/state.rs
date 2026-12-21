@@ -807,9 +807,11 @@ impl NetmapSnapshot {
             .build_checked(node_id, self.credentials(node_id)?)
     }
 
-    fn push_full(&self, node_id: NodeId) -> Result<NetmapPush, ErrorObject> {
+    fn push_full(&self, node_id: NodeId, route_standby: bool) -> Result<NetmapPush, ErrorObject> {
+        let mut credentials = self.credentials(node_id)?;
+        credentials.route_standby = route_standby;
         self.context()
-            .push_full_shared(&self.shared, node_id, self.credentials(node_id)?)
+            .push_full_shared(&self.shared, node_id, credentials)
     }
 }
 
@@ -4668,6 +4670,21 @@ impl Server {
             state.config.ingress_port_max,
         )
         .map_err(|error| policy::PolicyError::from(error).to_error_object())?;
+        // In a locked network every node reads the signed policy itself, and a
+        // release without standby routers cannot read a route that names more
+        // than one router: it would refuse every new session.
+        if state.lock.is_some()
+            && document
+                .routes
+                .iter()
+                .any(|route| route.via.as_slice().len() > 1)
+        {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidPolicy,
+                "A locked network does not support routes with more than one router.",
+            )
+            .with_hint("Name one router in via for each route."));
+        }
         let nodes = node_infos(state);
         let limits = policy_limits(&state.config)?;
         let validation = policy::validate_apply(&document, &nodes, &limits, now)
@@ -5129,7 +5146,7 @@ impl Server {
         };
         let (push, delta_used) = match delta_push {
             Some(push) => (push, true),
-            None => (snapshot.push_full(node_id)?, false),
+            None => (snapshot.push_full(node_id, request.route_standby)?, false),
         };
         tracing::debug!(
             node = %node_id,
@@ -6475,7 +6492,7 @@ fn policy_node_names(document: &PolicyDocument) -> BTreeSet<String> {
     let routes = document
         .routes
         .iter()
-        .flat_map(|route| route.src.iter().chain(std::iter::once(&route.via)));
+        .flat_map(|route| route.src.iter().chain(route.via.as_slice()));
     let endpoints = document
         .endpoints
         .iter()
@@ -6737,9 +6754,12 @@ fn map_credentials(
             )
         })?;
     let server_key_next = keys.announcement(now);
+    // The largest form: the size checks and the admin view see every standby
+    // router, and a connection that did not ask for them clears the flag.
     Ok(MapCredentials {
         relay_ticket,
         server_key_next,
+        route_standby: true,
     })
 }
 
@@ -9127,6 +9147,7 @@ mod tests {
             first_map,
             force_full,
             last_version,
+            route_standby: true,
         }
     }
 
@@ -9575,6 +9596,97 @@ mod tests {
             .expect("register");
     }
 
+    /// A route with a standby router compiles to both routers, and only a
+    /// connection that asked for standby routers receives the member: an older
+    /// node rejects a map that carries it and must keep the preferred router.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standby_routers_reach_only_a_connection_that_asked_for_them() {
+        let (directory, _report) = initialized("route-standby");
+        let server = Server::open(&directory).expect("open");
+        let mut secrets = Vec::new();
+        for tag in ["router", "saas"] {
+            let (_, secret) = server
+                .create_join_key(JoinKeyRequest {
+                    tags: vec![Tag::parse(tag).expect("tag")],
+                    ephemeral: false,
+                    reusable: true,
+                    ttl_secs: None,
+                    max_uses: None,
+                    delegable: None,
+                })
+                .expect("key");
+            secrets.push(secret);
+        }
+        register_with_secret(&server, node_key(1), "connector1", secrets[0].as_str());
+        register_with_secret(&server, node_key(3), "connector2", secrets[0].as_str());
+        register_with_secret(&server, node_key(2), "vendor1", secrets[1].as_str());
+        apply_test_policy(
+            &server,
+            r#"{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"crm-db","via":["node:connector1","node:connector2"],"targets":["10.20.0.5"],"ports":["tcp:5432"],"src":["tag:saas"]}]}"#,
+        );
+        rebuild_snapshot(&server);
+        let map_of = |push: NetmapPush| match decode_event_frame(&push.frames[0]) {
+            PushEvent::Netmap(map) => *map,
+            other => panic!("expected a whole map, got {other:?}"),
+        };
+        let mut asked = delta_request(true, false, 0);
+        asked.route_standby = true;
+        let with = map_of(
+            server
+                .netmap_push(node_key(2), asked)
+                .await
+                .expect("push")
+                .expect("map"),
+        );
+        let route = &with.self_node.routes_out.as_ref().expect("routes")[0];
+        assert_eq!(route.via, NodeId::from_bytes(node_key(1)));
+        assert_eq!(route.standby, vec![NodeId::from_bytes(node_key(3))]);
+        assert!(with
+            .peers
+            .iter()
+            .any(|peer| peer.key == NodeId::from_bytes(node_key(3))));
+
+        let mut older = delta_request(true, false, 0);
+        older.route_standby = false;
+        let push = server
+            .netmap_push(node_key(2), older)
+            .await
+            .expect("push")
+            .expect("map");
+        assert!(
+            !String::from_utf8_lossy(&push.frames[0]).contains("standby"),
+            "a node that did not ask must not see the member"
+        );
+        let without = map_of(push);
+        let route = &without.self_node.routes_out.as_ref().expect("routes")[0];
+        assert_eq!(route.via, NodeId::from_bytes(node_key(1)));
+        assert!(route.standby.is_empty());
+
+        // Both routers serve the route for the source.
+        for router in [1, 3] {
+            let map = server.netmap_for(node_key(router)).expect("map");
+            let inbound = map.self_node.routes_in.expect("routes_in");
+            assert_eq!(inbound[0].src, vec![NodeId::from_bytes(node_key(2))]);
+        }
+    }
+
+    /// Nodes in a locked network read the signed policy themselves, and an
+    /// older one cannot read a route with standby routers.
+    #[test]
+    fn a_locked_network_refuses_a_route_with_standby_routers() {
+        let (directory, _report, _key) = locked_initialized("route-standby-locked");
+        let server = Server::open(&directory).expect("open");
+        let error = server
+            .propose(br#"{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"crm-db","via":["node:connector1","node:connector2"],"targets":["10.20.0.5"],"ports":["tcp:5432"],"src":["tag:saas"]}]}"#)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidPolicy);
+        assert!(
+            error.message.contains("more than one router"),
+            "{}",
+            error.message
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_route_source_change_reaches_the_router_as_a_whole_map() {
         let (directory, _report) = initialized("x1-route-self");
@@ -9848,7 +9960,7 @@ mod tests {
                     let whole = context
                         .push_full(node.id, snapshot.credentials(node.id).unwrap())
                         .expect("per-receiver map");
-                    let shared = snapshot.push_full(node.id).expect("shared map");
+                    let shared = snapshot.push_full(node.id, true).expect("shared map");
                     assert_eq!(
                         whole.frames, shared.frames,
                         "pass {pass}, {} under {policy}",
@@ -9879,7 +9991,7 @@ mod tests {
             let whole = context
                 .push_full(node.id, snapshot.credentials(node.id).unwrap())
                 .expect("per-receiver map");
-            let shared = snapshot.push_full(node.id).expect("shared map");
+            let shared = snapshot.push_full(node.id, true).expect("shared map");
             assert_eq!(whole.frames, shared.frames, "carried, {}", node.name);
         }
         let _ = fs::remove_dir_all(&directory);

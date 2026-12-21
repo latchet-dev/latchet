@@ -58,6 +58,7 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6
 - [Latchet for Android](operator/android.md): Install the APK, join a network and reach private services through the phone's VPN.
 - [Run a Latchet node in Kubernetes](operator/kubernetes.md): One manifest runs one node in a cluster.
 - [Kubernetes operator](operator/kubernetes-operator.md): Publish Kubernetes Services, inject sidecars, reach private nodes and offer routes through Connectors.
+- [Connect an AWS VPC](operator/aws-vpc.md): Run a small router node in a VPC with Terraform, so other nodes reach private addresses there under policy.
 - [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
 - [Operate a Latchet relay](operator/relay.md): Deploying relays, rotating relay keys, Docker host networking, limits and statistics.
 - [Open private DNS names from a browser, curl and git](operator/local-proxy.md): Reach private services by their own names from a browser, curl, git, Clash, Mihomo, sing-box or Surge, without TUN and without changing the system DNS.
@@ -97,10 +98,11 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-onboarding.txt](llms-full-onboarding.txt): Add Latchet to a project: AGENT.md to quickstart.md
 - [llms-full-sdk-cli-1.txt](llms-full-sdk-cli-1.txt): SDK, CLI and C library reference (part 1): reference/api-rust.md to stability.md
 - [llms-full-sdk-cli-2.txt](llms-full-sdk-cli-2.txt): SDK, CLI and C library reference (part 2): c-abi.md
-- [llms-full-recipes.txt](llms-full-recipes.txt): Recipes: reference/recipe-fastapi.md to reference/recipe-sub-agents.md
+- [llms-full-recipes-1.txt](llms-full-recipes-1.txt): Recipes (part 1): reference/recipe-fastapi.md to reference/recipe-delegation.md
+- [llms-full-recipes-2.txt](llms-full-recipes-2.txt): Recipes (part 2): reference/recipe-sub-agents.md
 - [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to threat-model.md
-- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to resource-usage.md
-- [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): troubleshooting.md
-- [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/local-services.md
-- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/path.md to spec/lock.md
-- [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/approvals.md to spec/errors.md
+- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to operator/node-networking.md
+- [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): resource-usage.md to troubleshooting.md
+- [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/policy.md
+- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/session.md to spec/compat.md
+- [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/lock.md to spec/errors.md

@@ -1,0 +1,26 @@
+#!/bin/bash
+# Installs a Latchet router. The join key is read from Secrets Manager with the
+# instance role; it is not part of this script.
+set -eu
+umask 077
+
+key=
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  if key=$(aws secretsmanager get-secret-value --region '${region}' \
+      --secret-id '${secret_arn}' --query SecretString --output text); then
+    break
+  fi
+  key=
+  sleep 15
+done
+if [ -z "$key" ]; then
+  echo "Could not read the join key from Secrets Manager." >&2
+  exit 1
+fi
+
+export LATCHET_JOIN="$key"
+%{ if version != "" ~}
+export LATCHET_VERSION='${version}'
+%{ endif ~}
+curl -fsSL https://get.latchet.dev | sh -s -- --no-tun --router --name '${node_name}'
+unset LATCHET_JOIN key

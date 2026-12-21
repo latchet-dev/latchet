@@ -2503,6 +2503,14 @@ impl Node {
             .unwrap_or_default()
     }
 
+    /// True while a request through this router of a route with standby
+    /// routers failed recently and the router has not answered since.
+    pub fn router_failed(&self, router: NodeId) -> bool {
+        read(&self.inner.network)
+            .as_ref()
+            .is_some_and(|session| session.router_failed(router))
+    }
+
     /// The directory this node keeps its state in, or `None` for a node that
     /// only lives in memory.
     pub fn state_dir(&self) -> Option<&std::path::Path> {

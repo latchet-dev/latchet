@@ -136,6 +136,8 @@ pub struct NetmapRequest {
     /// The newest map version the connection has written. A delta is the change
     /// since exactly this version.
     pub last_version: u64,
+    /// True when the node asked for the standby routers of its routes.
+    pub route_standby: bool,
 }
 
 /// The state the control listener needs from the server.

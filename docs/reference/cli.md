@@ -437,11 +437,20 @@ adds `"via"` and `"target"`:
       "via": "connector1",
       "targets": ["10.20.0.5", "10.20.0.0/24", "*.corp.internal"],
       "ports": ["tcp:5432"],
-      "router_enabled": true
+      "router_enabled": true,
+      "routers": [
+        {"name": "connector1", "state": "in_use"},
+        {"name": "connector2", "state": "standby"}
+      ]
     }
   ]
 }
 ```
+
+`via` is the router the next request goes to first. `routers` lists every
+router of the route in the policy's order; `state` is `in_use`, `standby`,
+`down` (offline, paused, or a recent request through it failed) or
+`router_off` (its router role is off).
 
 `latchet proxy --json`:
 

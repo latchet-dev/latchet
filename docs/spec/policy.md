@@ -154,12 +154,70 @@ the gateway without rewriting the stored policy document.
 | Member | Type | Meaning |
 |---|---|---|
 | `name` | string (`1..63` chars) | Unique route name (node-name grammar) |
-| `via` | selector | `node:<name>` of the registered router node |
+| `via` | selector, or array of selectors (`1..8`) | `node:<name>` of each registered router node, most preferred first |
 | `targets` | array (`1..64`) | Unique canonical IPv4 addresses, IPv4 CIDRs (`host bits == 0`), or lowercase host names (optional leading `*.`) |
 | `ports` | array (`1..64`) | Unique port specs as in section 2.2, plus `icmp` |
 | `src` | array (`1..64`) | Unique selectors identifying source nodes |
 
-At most 256 routes per document (`invalid_policy` if `src` resolves to `via`).
-Traffic through a route requires both an approved route entry in the map and the
-router node's own `router` offer ([Control channel](control.md) section 6.4); see
-[Peer sessions (QUIC)](session.md) section 5.1 for router enforcement order.
+At most 256 routes per document (`invalid_policy` if `src` resolves to any
+router in `via`, or `via` names a router twice). Traffic through a route
+requires both an approved route entry in the map and the router node's own
+`router` offer ([Control channel](control.md) section 6.4); see [Peer sessions
+(QUIC)](session.md) section 5.1 for router enforcement order.
+
+### 7.1 Standby routers
+
+A `via` array names the routers of one route in order of preference, for
+example `"via": ["node:connector1", "node:connector2"]`. The routers after the
+first are **standby routers**. A `via` written as one string, or as an array of
+one, means one router; servers write it back as the string.
+
+Compilation:
+
+* The route's preferred router is the first router in `via` that is
+  registered; the other registered routers follow it in `via` order. A route
+  with no registered router carries nothing.
+* Every router of the route receives it in `routes_in` with the same `src`, and
+  each source sees every router as a peer ([Network map](netmap.md) section 2).
+* A source receives the preferred router as `via` and the others as `standby`
+  ([Network map](netmap.md) section 1.1), the latter only on a control
+  connection that called `accept_route_standby` ([Control
+  channel](control.md) section 6.14).
+* Each router still needs its own `router` offer; a policy never switches it on.
+
+Review: adding a router to `via`, or replacing one, is a widening change
+(`widening: true`) like a new route, because the new router sees the traffic.
+Reordering the same routers or removing one is a change but not a widening.
+
+A source node sends each routed request (`TCP_CONNECT_VIA`, `UDP_ASSOC_VIA`,
+`ICMP_ECHO_VIA`) to one router at a time:
+
+1. The candidates are the router the request names (for an implicit address
+   dial, the preferred router of the matching route), followed by the other
+   routers of each route that names that router and covers the request, in
+   `via` order. A node MUST NOT add any other router, and MUST NOT fall back to
+   a connection outside the network.
+2. Routers that are offline, paused, have no `router` offer, or failed a
+   request and have not answered since (step 4) move behind the others,
+   keeping their order. They are still tried when no other router is left.
+3. Every candidate but the last gets 2 seconds to answer; the last keeps the
+   normal dial deadlines. A refusal by policy (`0x01`) ends the request at
+   once. Any other failure (no answer, `0x02`, `0x03`, a lost session) tries
+   the next candidate and marks the router failed.
+4. A failed router stays behind the others until a request through it
+   succeeds or a ping to it answers. A node sends that ping at most every 5
+   seconds per router, and only while routed requests are being made.
+
+An established TCP stream or UDP association stays on the router that accepted
+it; it ends when that router goes away, and the application's next connection
+takes the next router. A route with one router behaves as a single attempt.
+
+Ordered preference, not load sharing, is deliberate: a node that does not know
+standby routers uses `via` alone, so preferring the first router keeps old and
+new nodes on the same router; one router per route also keeps the site's
+firewall and connection logs on one path. Spreading load across routers is
+done by splitting targets into separate routes with different preferred
+routers.
+
+A locked network refuses a policy with more than one router in a route
+([Network lock (experimental)](lock.md) section 6).

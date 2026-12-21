@@ -70,7 +70,7 @@ MUST NOT be applied (section 6).
 #### Route objects
 
 ```json
-{"name": "crm-db", "via": "<64 hex>",
+{"name": "crm-db", "via": "<64 hex>", "standby": ["<64 hex>"],
  "targets": ["10.20.0.5", "10.20.0.0/24", "*.corp.internal"],
  "ports": ["tcp:5432"]}
 ```
@@ -84,7 +84,8 @@ MUST NOT be applied (section 6).
 | Member | Meaning |
 |---|---|
 | `name` | Unique route name (`1..63` chars) |
-| `via` | Router NodeId (MUST appear in `peers[]`) |
+| `via` | Preferred router NodeId (MUST appear in `peers[]`) |
+| `standby` | Optional, `routes_out` only: the route's other router NodeIds in order of preference, `1..7` entries, each in `peers[]`, distinct and different from `via`; absent when the route has one router or the connection did not call `accept_route_standby` ([Control channel](control.md) section 6.14). See [Policy](policy.md) section 7.1 |
 | `src` | Authorized source NodeIds (sorted ascending, unique) |
 | `targets` | Canonical sorted unique targets: IPv4 addresses (byte order), then IPv4 CIDRs `(network, prefix)`, then host names or `*.` patterns (lowercase byte order) |
 | `ports` | Canonical port specifications (section 3, plus optional `icmp`) |
@@ -268,8 +269,10 @@ higher-version map is applied ([Network lock (experimental)](lock.md) section 5)
 5. No duplicate peer keys or relay IDs; every `home_relay` names a relay in
    `relays[]`.
 6. Present `routes_out` and `routes_in` lists are sorted by `name`, unique,
-   <= 256 entries, reference peers in `peers[]`, and use canonical sorted
-   `targets` and `ports` (with sorted unique `src`).
+   <= 256 entries, reference peers in `peers[]` (every `via` and `standby`
+   router), and use canonical sorted `targets` and `ports` (with sorted unique
+   `src`); a present `standby` list has `1..7` distinct entries other than
+   `via`.
 7. Present `peers[].offers` lists are sorted, unique, and name only defined
    roles.
 8. Present `names` lists are sorted by `name`, unique, <= 1024 entries, valid

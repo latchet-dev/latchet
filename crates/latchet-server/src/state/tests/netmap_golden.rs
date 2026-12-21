@@ -157,7 +157,7 @@ fn full_and_delta_wire_bytes_for_each_node() {
                 now: NOW,
             });
         }
-        let full = snapshot.push_full(node.id).expect("full map");
+        let full = snapshot.push_full(node.id, true).expect("full map");
         bytes.extend_from_slice(&full.frames[0]);
         let delta = snapshot
             .context()

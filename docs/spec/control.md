@@ -498,6 +498,23 @@ Behaviour:
 Errors: `invalid_params`, `rate_limited`, `unsupported`, `unknown_method` (from
 older servers), `internal`.
 
+### 6.14 `accept_route_standby`
+
+Asks for the standby routers of each route ([Policy](policy.md) section 7.1) in
+the maps of this connection. Parameters: `{}`. Result: `{}`.
+
+* From the response on, every `routes_out` entry of a map sent on this
+  connection carries its `standby` routers ([Network map](netmap.md) section
+  1.1). A connection that never calls it receives no `standby` member, so a
+  node that does not know the member keeps decoding its maps.
+* A node calls it once per connection, before `watch_netmap`, so the first map
+  already carries the standby routers. It does not wait for the answer: the
+  answer to `watch_netmap` follows it.
+* An older server answers `unknown_method` and keeps the connection open; the
+  node then uses `via` alone.
+
+Errors: `invalid_params`, `unknown_method` (from older servers).
+
 There are no other control methods. Unknown methods return `unknown_method` and
 keep the connection open; control channels never mutate policy, remove nodes, or
 create public ingress.

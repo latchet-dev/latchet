@@ -958,6 +958,54 @@ async fn watch_netmap_pushes_immediately() {
     }
 }
 
+/// A node asks for standby routers before it watches; the request reaches the
+/// map builder for every map of that connection, and only of that connection.
+#[tokio::test]
+async fn accept_route_standby_applies_to_the_maps_of_its_connection() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    client
+        .send(5, Method::AcceptRouteStandby, ping_params())
+        .await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { id: 5, .. })
+    ));
+    client.watch().await;
+    assert!(server
+        .handler
+        .state
+        .lock()
+        .unwrap()
+        .netmap_requests
+        .iter()
+        .any(|request| request.route_standby));
+
+    // Parameters are strict, like every other method's.
+    client
+        .send(6, Method::AcceptRouteStandby, serde_json::json!({"x": 1}))
+        .await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Err { id: 6, .. })
+    ));
+
+    drop(client);
+    let mut other = server.connect().await;
+    server.handler.state.lock().unwrap().netmap_requests.clear();
+    other.register().await;
+    other.watch().await;
+    assert!(server
+        .handler
+        .state
+        .lock()
+        .unwrap()
+        .netmap_requests
+        .iter()
+        .all(|request| !request.route_standby));
+}
+
 #[tokio::test]
 async fn ping_is_answered_while_the_first_map_is_still_building() {
     let server = TestServer::start(Config::default()).await;

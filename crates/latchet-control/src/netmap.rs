@@ -95,6 +95,9 @@ pub struct LockMaterial<'a> {
 pub struct MapCredentials {
     pub relay_ticket: RelayTicket,
     pub server_key_next: Option<ServerKeyNext>,
+    /// Whether the receiver asked for standby routers; an older release
+    /// rejects a route that carries them, so it gets the preferred router only.
+    pub route_standby: bool,
 }
 
 /// Network-wide fields shared by every receiver of a snapshot.
@@ -288,7 +291,12 @@ impl<N: NodeSource> NetmapContext<'_, N> {
             .collect();
         // A node no route matches receives none, so a route is invisible to
         // every node it does not apply to.
-        let routes_out = self.inputs.compiled.routes_out_for(self_node.id).to_vec();
+        let mut routes_out = self.inputs.compiled.routes_out_for(self_node.id).to_vec();
+        if !material.route_standby {
+            for route in &mut routes_out {
+                route.standby.clear();
+            }
+        }
         let routes_in = self.inputs.compiled.routes_in_for(self_node.id).to_vec();
         let names = visible_names(self.inputs.names, self_node.id, &self_tags, &peers);
         let ticket_mh = material
