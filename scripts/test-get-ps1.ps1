@@ -305,7 +305,7 @@ Layout 'TUN install' @(
     'Installed Latchet 0.1.0.', 'Connected as laptop.', '',
     'Reach other nodes by name, for example:', '',
     '    ping NAME', '',
-    'In a PowerShell window opened as administrator, publish a port so others can reach it:', '',
+    'Publish a port so others can reach it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" expose add PORT --state-dir "C:\Program Files\Latchet\state"', '',
     'The node starts at boot. To stop it:', '',
     '    & "C:\Program Files\Latchet\latchet.exe" down --state-dir "C:\Program Files\Latchet\state"') {
@@ -363,6 +363,46 @@ try {
 } finally {
     $env:Path = $oldPath
 }
+# The account the daemon may grant its pipe to is one account SID and nothing else.
+$sidStart = $text.IndexOf('# True for the text of one local, domain or Microsoft Entra account SID')
+$sidEnd = $text.IndexOf('# Starts the administrator copy of the installer.')
+if ($sidStart -lt 0 -or $sidEnd -le $sidStart) { throw 'get.ps1 no longer has the account SID check this test reads.' }
+. ([scriptblock]::Create($text.Substring($sidStart, $sidEnd - $sidStart)))
+$goodSids = @('S-1-5-21-1004336348-1177238915-682003330-1001', 'S-1-5-21-1-2-3-500', 'S-1-12-1-3456789012-1234567890-2345678901-3456789012')
+$badSids = @('', 'garbage', 'S-1-1-0', 'S-1-5-4', 'S-1-5-11', 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-32-545', 'S-1-5-21-1-2-3-513',
+    'S-1-5-21-1-2-3', 'S-1-5-21-1-2-3-1001-5', 'S-1-5-21-1004336348-1177238915-682003330-1001;(A;;GA;;;WD)',
+    'S-1-5-21-1-2-3-1001)(A;;GA;;;WD', 'D:(A;;GA;;;WD)', 's-1-5-21-1-2-3-1001', ' S-1-5-21-1-2-3-1001', "S-1-5-21-1-2-3-1001`n",
+    'S-1-5-21-01-2-3-1001', 'S-1-5-21-4294967296-2-3-1001', "S-1-5-21-1-2-3-1001`nS-1-1-0")
+$wrongSids = @($goodSids | Where-Object { -not (Test-LatchetAccountSid $_) }) + @($badSids | Where-Object { Test-LatchetAccountSid $_ })
+if ($wrongSids.Count -eq 0) { Write-Output 'PASS account SID check: accounts accepted, groups and other text refused' } else { Write-Output "FAIL account SID check: $($wrongSids -join ' | ')"; $failures++ }
+
+# A system install records the account that started the installer, as the
+# administrator copy was told, and keeps an earlier record when run as SYSTEM.
+$recordStart = $text.IndexOf('    # The account that started the installer controls the node from a normal')
+$recordEnd = $text.IndexOf('    [IO.File]::WriteAllText($launcher, $launcherSource)')
+if ($recordStart -lt 0 -or $recordEnd -le $recordStart) { throw 'get.ps1 no longer has the operator record this test reads.' }
+$recordBlock = [scriptblock]::Create("param(`$state)`n" + $text.Substring($recordStart, $recordEnd - $recordStart))
+$recordState = Join-Path $root 'record-state'
+$recordFile = Join-Path $recordState 'operator.sid'
+$global:LatchetCallerSid = $goodSids[0]
+& $recordBlock $recordState
+$first = if (Test-Path -LiteralPath $recordFile) { [IO.File]::ReadAllText($recordFile) } else { '' }
+$global:LatchetCallerSid = $goodSids[1]
+& $recordBlock $recordState
+$second = [IO.File]::ReadAllText($recordFile)
+$global:LatchetCallerSid = 'S-1-5-18'
+& $recordBlock $recordState
+$kept = [IO.File]::ReadAllText($recordFile)
+$global:LatchetCallerSid = 'S-1-5-21-1-2-3-1001;(A;;GA;;;WD)'
+& $recordBlock $recordState
+$injected = [IO.File]::ReadAllText($recordFile)
+Remove-Variable LatchetCallerSid -Scope Global
+if ($first -ceq $goodSids[0] -and $second -ceq $goodSids[1] -and $kept -ceq $goodSids[1] -and $injected -ceq $goodSids[1]) {
+    Write-Output 'PASS operator record: the caller is recorded, a rerun replaces it, SYSTEM and malformed values keep it'
+} else {
+    Write-Output "FAIL operator record: '$first' '$second' '$kept' '$injected'"; $failures++
+}
+
 # Without administrator rights the installer starts an administrator copy of itself:
 # a private file, the options passed on, the key kept off the command line, and
 # the file removed afterwards. Windows only: it uses file ACLs.
@@ -403,6 +443,8 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     $ok = $code -eq 7 -and $script:seen.FileExisted -and $script:seen.KeyText -eq $secret -and $null -eq $script:seen.Join
     if ($ok) { Write-Output 'PASS the administrator copy gets a file, the key in a private key file, and its exit code comes back' } else { Write-Output 'FAIL administrator copy start'; $failures++ }
     if ($script:seen.Arguments -notlike "*$secret*" -and $script:seen.Command -notlike "*$secret*") { Write-Output 'PASS the key is not on the command line' } else { Write-Output 'FAIL the key is on the command line'; $failures++ }
+    $callerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ((Test-LatchetAccountSid $callerSid) -and $script:seen.Command -like "*`$global:LatchetCallerSid = '$callerSid'*") { Write-Output 'PASS the window learns which account started the installer' } else { Write-Output "FAIL the caller account $callerSid did not go to the window"; $failures++ }
     if ($script:seen.Command -like "*'Name'='o''hara$quoted$quoted'*" -and $script:seen.Command -like "*'Version'='0.1.0-rc.1'*" -and $script:seen.Command -like "*'Tun'=`$true*" -and $script:seen.Command -notlike "*Router*" -and $script:seen.Command -notlike "*'Key'=*") {
         Write-Output 'PASS the options are passed on as given'
     } else { Write-Output 'FAIL the options were not passed on'; $failures++ }
@@ -454,6 +496,8 @@ foreach ($timeout in $false, $true) {
         $LocalProxy = $true
         $proxyHint = $true
         $global:LatchetCallerLocalAppData = $root
+        $global:LatchetCallerSid = 'S-1-5-21-1-2-3-1001'
+        $state = Join-Path $installDir 'state'
         $tunOn = $false
         [void][IO.Directory]::CreateDirectory((Join-Path $root 'Latchet'))
         Set-Content (Join-Path $root 'Latchet/latchet.exe') 'user'
@@ -501,7 +545,7 @@ foreach ($timeout in $false, $true) {
         } finally {
             $new.Stop()
             $old.Stop()
-            Remove-Variable LatchetCallerLocalAppData -Scope Global
+            Remove-Variable LatchetCallerLocalAppData, LatchetCallerSid -Scope Global
         }
     }
 }

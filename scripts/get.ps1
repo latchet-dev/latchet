@@ -93,6 +93,22 @@ function Update-LatchetPath {
     }
 }
 
+# True for the text of one local, domain or Microsoft Entra account SID and
+# nothing else: not a group such as Everyone or Users, and no other text. The
+# daemon checks the record the same way before it grants the account access.
+function Test-LatchetAccountSid {
+    param([string]$Sid)
+    if ($Sid -cnotmatch '\AS-1-(5-21|12-1)(-(0|[1-9][0-9]{0,9})){4}\z') { return $false }
+    $parts = $Sid.Split('-')
+    foreach ($part in $parts[4..7]) {
+        if ([uint64]$part -gt [uint32]::MaxValue) { return $false }
+    }
+    # Relative IDs below 1000, but for the built-in Administrator, are groups
+    # and service accounts.
+    if ($parts[2] -eq '5' -and [uint64]$parts[7] -ne 500 -and [uint64]$parts[7] -lt 1000) { return $false }
+    return $true
+}
+
 # Starts the administrator copy of the installer. This is the one place that
 # shows the Windows permission prompt.
 function Start-LatchetElevated {
@@ -178,6 +194,10 @@ function Invoke-LatchetElevated {
         $settingLines = @($settings) -join "`n"
         $callerLocalAppData = [Environment]::GetFolderPath('LocalApplicationData')
         $callerLocalAppDataLine = if ($callerLocalAppData) { '    $global:LatchetCallerLocalAppData = ' + (ConvertTo-LatchetLiteral $callerLocalAppData) } else { '' }
+        # UAC may run the window as another account, so the window learns from
+        # here which account started the installer.
+        $callerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $callerSidLine = if (Test-LatchetAccountSid $callerSid) { '    $global:LatchetCallerSid = ' + (ConvertTo-LatchetLiteral $callerSid) } else { '' }
         $fileLiteral = ConvertTo-LatchetLiteral $file
         $keyLiteral = ConvertTo-LatchetLiteral $keyFile
         # The window checks the file against the hash it was started with, then
@@ -196,6 +216,7 @@ try {
     `$global:LatchetFailed = `$false
     `$global:LatchetElevated = `$true
 $callerLocalAppDataLine
+$callerSidLine
 $settingLines
     `$options = $table
     if (Test-Path -LiteralPath $keyLiteral) {
@@ -430,9 +451,6 @@ function Get-LatchetProxyNote {
 
 function Write-LatchetProxyHint {
     param($Access)
-    # The state folder of a system install is readable only by administrators,
-    # so the commands below need an administrator window.
-    $as = if ($User) { '' } else { 'In a PowerShell window opened as administrator, ' }
     if ($Access.reason) {
         Write-LatchetParagraph ("TUN is off. " + $Access.reason)
     }
@@ -448,7 +466,7 @@ function Write-LatchetProxyHint {
     if ($Access.mode -eq 'tun') {
         Write-LatchetParagraph 'Reach other nodes by name, for example:'
         Write-LatchetCommand 'ping NAME'
-        Write-LatchetParagraph ($(if ($User) { 'Publish a port so others can reach it:' } else { $as + 'publish a port so others can reach it:' }))
+        Write-LatchetParagraph 'Publish a port so others can reach it:'
         Write-LatchetCommand ('& "{0}" expose add PORT --state-dir "{1}"' -f $exe, $state)
     }
 }
@@ -1245,6 +1263,16 @@ try {
     # can change settings through the new daemon's pipe.
     $deferProxy = $migrating -and $LocalProxy
     Set-LatchetSettings -DeferProxy:$deferProxy
+    # The account that started the installer controls the node from a normal
+    # PowerShell: the daemon lets it use its pipe, and nothing in the state
+    # folder. Other accounts still need administrator rights. An install run
+    # as SYSTEM, by a deployment tool, has no account to record and keeps the
+    # one recorded before.
+    $operatorSid = if ($global:LatchetCallerSid) { [string]$global:LatchetCallerSid } else { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+    if (Test-LatchetAccountSid $operatorSid) {
+        [void][IO.Directory]::CreateDirectory($state)
+        [IO.File]::WriteAllText((Join-Path $state 'operator.sid'), $operatorSid)
+    }
     [IO.File]::WriteAllText($launcher, $launcherSource)
     $taskArguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $launcher
     $action = New-ScheduledTaskAction -Execute $powerShellExe -Argument $taskArguments

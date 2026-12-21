@@ -81,7 +81,20 @@ pub fn system_permission_hint() -> &'static str {
     }
     #[cfg(windows)]
     {
-        "Open PowerShell as an administrator and run the command again."
+        "Only the account that installed Latchet and administrators can control Latchet on this computer. Sign in as that account, or run the command again in PowerShell opened as an administrator."
+    }
+}
+
+/// Actionable hint when a command must write the state of the stopped
+/// system daemon, which only administrators can.
+pub fn system_admin_hint() -> &'static str {
+    #[cfg(unix)]
+    {
+        "Run the command again with sudo."
+    }
+    #[cfg(windows)]
+    {
+        "Run the command again in PowerShell opened as an administrator."
     }
 }
 

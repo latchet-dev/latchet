@@ -4,19 +4,18 @@
 //! daemon of exactly one directory. The pipe accepts local clients only and is
 //! the first instance of its name, so another process cannot listen in its
 //! place. Its protected access list grants access to the daemon user and SYSTEM.
+//! A daemon running as SYSTEM grants Administrators, and the account the
+//! installer recorded in the state directory may read and write the pipe.
 
-use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use super::DaemonProbe;
-use latchet_core::sys::create_private_pipe;
+use super::{DaemonProbe, OPERATOR_SID_FILE};
+use latchet_core::sys::{create_private_pipe, open_daemon_pipe, probe_daemon_pipe, OperatorSid};
 use ring::digest;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::windows::named_pipe::{
-    ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
-};
+use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 
 /// How long a client keeps trying to open the pipe while the daemon starts.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -42,10 +41,45 @@ pub fn pipe_name(state_dir: &Path) -> io::Result<String> {
     Ok(name)
 }
 
+/// The longest record the installer writes: an account SID and a line end.
+const MAX_OPERATOR_RECORD: u64 = 256;
+
+/// Reads the account the installer recorded as allowed to control this
+/// daemon. A missing record means administrators only; an unreadable or
+/// malformed one is reported once and means the same.
+fn recorded_operator(state_dir: &Path) -> Option<OperatorSid> {
+    use std::io::Read;
+    let path = state_dir.join(OPERATOR_SID_FILE);
+    let mut text = String::new();
+    match std::fs::File::open(&path) {
+        Ok(file) => {
+            if let Err(error) = file.take(MAX_OPERATOR_RECORD).read_to_string(&mut text) {
+                tracing::warn!(%error, "the recorded operator account could not be read; only administrators can control this node");
+                return None;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(%error, "the recorded operator account could not be read; only administrators can control this node");
+            return None;
+        }
+    }
+    let sid = text.trim_end_matches(['\r', '\n']);
+    let parsed = OperatorSid::parse(sid);
+    if parsed.is_none() {
+        tracing::warn!(
+            file = %path.display(),
+            "the recorded operator account is not an account SID; only administrators can control this node"
+        );
+    }
+    parsed
+}
+
 /// A listening pipe instance.
 pub struct Listener {
     name: String,
     options: ServerOptions,
+    operator: Option<OperatorSid>,
     current: Option<NamedPipeServer>,
 }
 
@@ -60,7 +94,8 @@ impl Listener {
         options
             .first_pipe_instance(true)
             .reject_remote_clients(true);
-        let current = create_private_pipe(&options, &name)?;
+        let operator = recorded_operator(state_dir);
+        let current = create_private_pipe(&options, &name, operator.as_ref())?;
         // Only the first instance may carry FILE_FLAG_FIRST_PIPE_INSTANCE; a
         // second create with the flag would be refused with ACCESS_DENIED and
         // would end the listener after one client.
@@ -68,6 +103,7 @@ impl Listener {
         Ok(Self {
             name,
             options,
+            operator,
             current: Some(current),
         })
     }
@@ -84,13 +120,17 @@ impl Listener {
         // The previous accept may have failed to create the next instance. Try
         // again here instead of leaving the listener permanently dead.
         if self.current.is_none() {
-            self.current = Some(create_private_pipe(&self.options, &self.name)?);
+            self.current = Some(create_private_pipe(
+                &self.options,
+                &self.name,
+                self.operator.as_ref(),
+            )?);
         }
         let current = self.current.take().expect("an instance was created above");
         current.connect().await?;
         // A fresh instance is created before the connection is handed out, so
         // the next client can connect while this one is being served.
-        match create_private_pipe(&self.options, &self.name) {
+        match create_private_pipe(&self.options, &self.name, self.operator.as_ref()) {
             Ok(next) => self.current = Some(next),
             Err(error) => {
                 // Keep serving the accepted client; the next accept retries
@@ -171,7 +211,7 @@ pub async fn connect(state_dir: &Path) -> io::Result<Stream> {
     let name = pipe_name(state_dir)?;
     let deadline = std::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
-        match ClientOptions::new().open(OsStr::new(&name)) {
+        match open_daemon_pipe(&name) {
             Ok(pipe) => {
                 return Ok(Stream {
                     inner: Inner::Client(pipe),
@@ -188,8 +228,8 @@ pub fn probe(state_dir: &Path) -> DaemonProbe {
     let Ok(name) = pipe_name(state_dir) else {
         return DaemonProbe::NotRunning;
     };
-    match ClientOptions::new().open(OsStr::new(&name)) {
-        Ok(_) => DaemonProbe::Running,
+    match probe_daemon_pipe(&name) {
+        Ok(()) => DaemonProbe::Running,
         // ERROR_PIPE_BUSY (231) means the pipe exists and another client is on it.
         Err(error) if error.raw_os_error() == Some(231) => DaemonProbe::Running,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
@@ -213,6 +253,34 @@ mod tests {
         assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
+    #[test]
+    fn only_a_well_formed_operator_record_is_used() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-operator-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let record = dir.join(OPERATOR_SID_FILE);
+        assert!(recorded_operator(&dir).is_none(), "no record");
+        for good in [
+            "S-1-5-21-1004336348-1177238915-682003330-1001",
+            "S-1-5-21-1004336348-1177238915-682003330-1001\r\n",
+        ] {
+            std::fs::write(&record, good).expect("write record");
+            assert!(recorded_operator(&dir).is_some(), "{good:?}");
+        }
+        for bad in [
+            String::new(),
+            String::from("S-1-1-0"),
+            String::from("S-1-5-32-545"),
+            String::from("S-1-5-21-1004336348-1177238915-682003330-1001;(A;;GA;;;WD)"),
+            String::from("S-1-5-21-1004336348-1177238915-682003330-1001\nS-1-1-0"),
+            format!("S-1-5-21-1-2-3-1001{}", " ".repeat(300)),
+        ] {
+            std::fs::write(&record, &bad).expect("write record");
+            assert!(recorded_operator(&dir).is_none(), "{bad:?}");
+        }
+        std::fs::remove_dir_all(&dir).expect("remove test dir");
+    }
+
     #[cfg(windows)]
     fn test_dir(label: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("latchet-pipe-test-{}-{label}", std::process::id()))
@@ -224,7 +292,7 @@ mod tests {
         let dir = test_dir("one");
         let mut listener = Listener::bind(&dir).expect("bind");
         let name = listener.address();
-        let client = ClientOptions::new().open(&name).expect("connect");
+        let client = open_daemon_pipe(&name).expect("connect");
         let stream = listener.accept().await.expect("accept");
         drop(stream);
         drop(client);
@@ -238,7 +306,7 @@ mod tests {
         let mut listener = Listener::bind(&dir).expect("bind");
         for round in 0..3 {
             let name = listener.address();
-            let mut client = ClientOptions::new().open(&name).expect("connect");
+            let mut client = open_daemon_pipe(&name).expect("connect");
             let mut stream = listener.accept().await.expect("accept");
             let payload = [round as u8; 4];
             stream.write_all(&payload).await.expect("write");
@@ -259,13 +327,13 @@ mod tests {
         for round in 0..4u8 {
             let name = name.clone();
             clients.push(tokio::spawn(async move {
-                let mut client = match ClientOptions::new().open(&name) {
+                let mut client = match open_daemon_pipe(&name) {
                     Ok(client) => client,
                     Err(_) => {
                         let deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(2);
                         loop {
-                            match ClientOptions::new().open(&name) {
+                            match open_daemon_pipe(&name) {
                                 Ok(client) => break client,
                                 Err(error) if std::time::Instant::now() < deadline => {
                                     let _ = error;

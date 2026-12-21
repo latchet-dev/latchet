@@ -150,6 +150,34 @@ jobs:
             Wait-Until "$Node to register" { $s = Status $Node; $s -and $s.control.state -eq 'registered' }
             return $process
           }
+          $work = 'C:\latchet-accounts'
+          # net user asks before it sets a password longer than 14 characters.
+          $password = 'Lt1!' + [Guid]::NewGuid().ToString('N').Substring(0, 10)
+          # Runs a command as a local account through a one-off scheduled task
+          # and returns its exit code, its output and whether it was elevated.
+          function Invoke-AsAccount([string]$Account, [string]$Command) {
+            $id = [Guid]::NewGuid().ToString('N')
+            $script = Join-Path $work "$id.ps1"
+            $out = Join-Path $work "$id.json"
+            Set-Content -LiteralPath $script -Value @"
+          `$ErrorActionPreference = 'Continue'
+          `$text = & { $Command } 2>&1 | Out-String
+          `$code = `$LASTEXITCODE
+          `$who = [Security.Principal.WindowsIdentity]::GetCurrent()
+          `$admin = ([Security.Principal.WindowsPrincipal]`$who).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          [IO.File]::WriteAllText('$out.tmp', (@{ code = `$code; text = `$text; user = `$who.Name; admin = `$admin } | ConvertTo-Json -Compress))
+          [IO.File]::Move('$out.tmp', '$out')
+          "@
+            $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`""
+            Register-ScheduledTask -TaskName "latchet-as-$id" -Action $action -User "$env:COMPUTERNAME\$Account" -Password $password -RunLevel Limited | Out-Null
+            try {
+              Start-ScheduledTask -TaskName "latchet-as-$id"
+              Wait-Until "the command as $Account" { Test-Path -LiteralPath $out } 90
+              return (Get-Content -LiteralPath $out -Raw | ConvertFrom-Json)
+            } finally {
+              Unregister-ScheduledTask -TaskName "latchet-as-$id" -Confirm:$false
+            }
+          }
           function Our-Rules { @(Get-DnsClientNrptRule | Where-Object Comment -like $comment) }
           function Hosts-Blocks { @(Select-String -LiteralPath $hosts -Pattern '^# latchet[^:]*: managed host names below').Count }
           function Dump {
@@ -258,7 +286,22 @@ jobs:
               -RedirectStandardOutput (Join-Path $D 'release.log') -RedirectStandardError (Join-Path $D 'release.err')
             Wait-Until 'the release server' { try { Invoke-WebRequest -Uri 'http://127.0.0.1:18090/SHA256SUMS' -UseBasicParsing | Out-Null; $true } catch { $false } } 20
             $env:LATCHET_DOWNLOAD_BASE = 'http://127.0.0.1:18090'
-            powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -Tun -Name laptop
+            # Two standard accounts: the one that starts the installer, and
+            # another. The runner already has administrator rights, so the
+            # installer is told the starting account the way its first copy
+            # tells the administrator copy after the Windows prompt.
+            New-Item -ItemType Directory -Force -Path $work | Out-Null
+            icacls.exe $work /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+            foreach ($account in 'latchetop', 'latchetother') {
+              net.exe user $account $password /add | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "could not create the account $account" }
+              # Performance Log Users may run scheduled tasks as themselves,
+              # which is how the steps below act as these accounts. The group
+              # gives no administrator rights.
+              Add-LocalGroupMember -SID 'S-1-5-32-559' -Member $account
+            }
+            $operatorSid = ([Security.Principal.NTAccount]::new("$env:COMPUTERNAME\latchetop")).Translate([Security.Principal.SecurityIdentifier]).Value
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$global:LatchetCallerSid = '$operatorSid'; & '$installer' -Tun -Name laptop; if (`$global:LatchetFailed) { exit 1 }"
             if ($LASTEXITCODE -ne 0) { throw 'the installer failed' }
             $installed = Join-Path $env:ProgramFiles 'Latchet'
             if (-not (Test-Path -LiteralPath (Join-Path $installed 'wintun.dll'))) { throw 'the installer did not put wintun.dll next to latchet.exe' }
@@ -269,6 +312,26 @@ jobs:
             Wait-Until 'the installed node to run TUN' { Get-NetAdapter -Name 'latchet0' -ErrorAction SilentlyContinue }
             Wait-Until 'the installed node to reach db by name' { (curl.exe -fsS --max-time 10 http://db:18080/) -eq 'hello from db' }
             Write-Output 'the installed node reaches db by its bare name'
+
+            # The account that started the installer controls the node from a
+            # normal PowerShell and finds the node on its own; another account
+            # is refused.
+            $recorded = (Get-Content -LiteralPath (Join-Path $installedState 'operator.sid') -Raw).Trim()
+            if ($recorded -ne $operatorSid) { throw "the installer recorded '$recorded', not $operatorSid" }
+            $run = "& '$installedExe'"
+            $status = Invoke-AsAccount 'latchetop' "$run status --json"
+            if ($status.admin) { throw 'the test account has administrator rights' }
+            if ($status.code -ne 0 -or ($status.text | ConvertFrom-Json).name -ne 'laptop') { throw "latchet status as the installing account: $($status | ConvertTo-Json)" }
+            $added = Invoke-AsAccount 'latchetop' "$run expose add 18099 --target 127.0.0.1:18080"
+            if ($added.code -ne 0) { throw "latchet expose add as the installing account: $($added | ConvertTo-Json)" }
+            $removed = Invoke-AsAccount 'latchetop' "$run expose del 18099"
+            if ($removed.code -ne 0) { throw "latchet expose del as the installing account: $($removed | ConvertTo-Json)" }
+            Write-Output "latchet status, expose add and expose del work for $($status.user) without administrator rights"
+            $other = Invoke-AsAccount 'latchetother' "$run --json status"
+            if ($other.admin) { throw 'the second test account has administrator rights' }
+            $refusal = $other.text -replace '\s+', ' '
+            if ($other.code -eq 0 -or $refusal -notlike '*permission_denied*' -or $refusal -notlike '*Only the account that installed Latchet and administrators can control Latchet on this computer*') { throw "latchet status as another account: $($other | ConvertTo-Json)" }
+            Write-Output "another account is refused: $($refusal.Trim())"
             & $installedExe down --state-dir $installedState
             if ($LASTEXITCODE -ne 0) { throw 'latchet down failed for the installed node' }
             Unregister-ScheduledTask -TaskName Latchet -Confirm:$false

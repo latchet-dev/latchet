@@ -1,4 +1,4 @@
-<!-- source-sha256: 076b6ae2b7b2defff60b6f31e87fa31fe4329946a966c4c6387f3c780b6de652 -->
+<!-- source-sha256: 5363de7928e7aba2c5544f17cfbc80ae644bf2b40fe1296ace1014ca31862cc2 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -126,7 +126,11 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 
 安装脚本会把加入密钥写进新建文件夹 `%TEMP%\latchet-<随机串>` 里名为 `key` 的文件，交给管理员窗口。只有你本人和管理员能读。窗口读完立刻删除该文件，安装脚本结束时删除整个文件夹。如果安装脚本中途被强行结束，文件夹可能残留，里面还有密钥。请手动删除；账户有其他人共用的话，再撤销这把密钥。
 
-安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。`latchet status`、`latchet expose`、`latchet ping`、`latchet logout` 都要在管理员 PowerShell 里运行。
+安装脚本把文件放到 `%ProgramFiles%\Latchet`，并注册一个开机以 SYSTEM 身份自启的 `Latchet` 计划任务。
+
+运行安装脚本的那个 Windows 账户，在普通 PowerShell 里就能用所有 `latchet` 命令，例如 `latchet status`、`latchet expose`、`latchet logout`。这台电脑上的其他账户要用管理员身份打开 PowerShell。有几件事总要管理员 PowerShell：`latchet login`、`latchet uninstall`、在节点停止时改设置，以及 `latchet down` 之后重新启动节点（或者重启电脑）。
+
+安装脚本把这个账户记在 `%ProgramFiles%\Latchet\state\operator.sid`，这个文件夹只有管理员能改。要换成另一个账户，用那个账户再运行一次安装脚本。`latchet uninstall` 会删掉这条记录。
 
 除非指定 `-Ephemeral`，安装脚本会把安装目录加入 `PATH`。
 
@@ -141,7 +145,7 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 | `-Network <network>` | 在确认页预先选中这个网络。 |
 | `-LocalProxy` | 开启本机 HTTP 代理。 |
 | `-Tun` | 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping <node-name>`。需要管理员权限，所以装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。 |
-| `-NoTun` | 首次安装时不开启 TUN。要关闭 TUN，用管理员身份打开 PowerShell，运行 `latchet set tun off`。 |
+| `-NoTun` | 首次安装时不开启 TUN。之后要关闭 TUN，运行 `latchet set tun off`。 |
 
 `-LocalProxy` 配合 `-User`（且不带 `-Ephemeral`）安装、本机又没有其他系统代理时，Latchet 会设置当前用户的自动代理 URL（PAC）。浏览器直接可用，不需要管理员权限。系统安装（SYSTEM 身份）和 `-Ephemeral` 节点不改代理设置，只打印 PAC 地址。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，运行 `latchet local-proxy --env | Invoke-Expression`。
 

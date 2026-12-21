@@ -4,16 +4,19 @@ use std::ffi::{c_void, OsStr};
 use std::fs;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
+#[cfg(feature = "daemon")]
+use std::os::windows::io::IntoRawHandle;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
 #[cfg(feature = "daemon")]
-use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOptions};
 use tokio::sync::Notify;
+use windows_sys::Win32::Foundation::LocalFree;
 #[cfg(feature = "daemon")]
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{GetLastError, GENERIC_READ};
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, NO_ERROR,
 };
@@ -27,7 +30,9 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     IP_REQ_TIMED_OUT, IP_SUCCESS, IP_TTL_EXPIRED_TRANSIT,
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
+use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::CopySid;
 use windows_sys::Win32::Security::{
     AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetTokenInformation, InitializeAcl,
     InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
@@ -40,6 +45,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, CREATE_NEW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
+#[cfg(feature = "daemon")]
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_WRITE_DATA};
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -49,7 +59,7 @@ use super::{validate_icmp_payload, IcmpEchoError, IcmpEchoOutcome, IcmpProbeOutc
 
 const SID_WORDS: usize = SECURITY_MAX_SID_SIZE as usize / size_of::<u32>();
 const ACL_WORDS: usize = (size_of::<ACL>()
-    + 2 * (size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + SECURITY_MAX_SID_SIZE as usize))
+    + 3 * (size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + SECURITY_MAX_SID_SIZE as usize))
     / size_of::<u32>();
 
 #[repr(C)]
@@ -111,68 +121,161 @@ fn with_private_sids<T>(f: impl FnOnce(PSID, PSID) -> io::Result<T>) -> io::Resu
     f(user.user.User.Sid, system.as_mut_ptr().cast())
 }
 
-fn private_acl(inherit: u32) -> io::Result<[u32; ACL_WORDS]> {
+fn private_acl(inherit: u32, operator: Option<&OperatorSid>) -> io::Result<[u32; ACL_WORDS]> {
+    with_private_sids(|user, system| build_private_acl(inherit, user, system, operator))
+}
+
+fn build_private_acl(
+    inherit: u32,
+    user: PSID,
+    system: PSID,
+    operator: Option<&OperatorSid>,
+) -> io::Result<[u32; ACL_WORDS]> {
     let mut storage = [0u32; ACL_WORDS];
     let acl = storage.as_mut_ptr().cast::<ACL>();
-    with_private_sids(|user, system| {
-        // SAFETY: The aligned ACL buffer fits the header and two maximal ACEs,
-        // and at most two are added (user and SYSTEM, or SYSTEM and
-        // Administrators). Every SID buffer is valid and aligned for this call;
-        // AddAccessAllowedAceEx copies the SIDs into the ACL, which keeps no
-        // pointers into them.
-        unsafe {
-            check_bool(InitializeAcl(
+    // SAFETY: The aligned ACL buffer fits the header and three maximal ACEs,
+    // and at most three are added (user and SYSTEM, or SYSTEM, Administrators
+    // and the operator). Every SID buffer is valid and aligned for this call;
+    // AddAccessAllowedAceEx copies the SIDs into the ACL, which keeps no
+    // pointers into them.
+    unsafe {
+        check_bool(InitializeAcl(
+            acl,
+            size_of_val(&storage) as u32,
+            ACL_REVISION,
+        ))?;
+        check_bool(AddAccessAllowedAceEx(
+            acl,
+            ACL_REVISION,
+            inherit,
+            FILE_ALL_ACCESS,
+            user,
+        ))?;
+        if EqualSid(user, system) == 0 {
+            check_bool(AddAccessAllowedAceEx(
                 acl,
-                size_of_val(&storage) as u32,
                 ACL_REVISION,
+                inherit,
+                FILE_ALL_ACCESS,
+                system,
+            ))?;
+        } else {
+            // A daemon running as SYSTEM is the installed service; its
+            // administrators manage it the way root's sudoers do on Unix.
+            // Only an elevated token carries the group enabled, so a
+            // filtered (non-elevated) shell is still refused.
+            let mut admins = [0u32; SID_WORDS];
+            let mut admins_length = SECURITY_MAX_SID_SIZE;
+            check_bool(CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                null_mut(),
+                admins.as_mut_ptr().cast(),
+                &mut admins_length,
             ))?;
             check_bool(AddAccessAllowedAceEx(
                 acl,
                 ACL_REVISION,
                 inherit,
                 FILE_ALL_ACCESS,
-                user,
+                admins.as_mut_ptr().cast(),
             ))?;
-            if EqualSid(user, system) == 0 {
+            // The account that installed the service controls it from a
+            // normal shell. Only a service honours the record: a daemon of
+            // one user already belongs to that user alone.
+            if let Some(operator) = operator {
                 check_bool(AddAccessAllowedAceEx(
                     acl,
                     ACL_REVISION,
                     inherit,
-                    FILE_ALL_ACCESS,
-                    system,
-                ))?;
-            } else {
-                // A daemon running as SYSTEM is the installed service; its
-                // administrators manage it the way root's sudoers do on Unix.
-                // Only an elevated token carries the group enabled, so a
-                // filtered (non-elevated) shell is still refused.
-                let mut admins = [0u32; SID_WORDS];
-                let mut admins_length = SECURITY_MAX_SID_SIZE;
-                check_bool(CreateWellKnownSid(
-                    WinBuiltinAdministratorsSid,
-                    null_mut(),
-                    admins.as_mut_ptr().cast(),
-                    &mut admins_length,
-                ))?;
-                check_bool(AddAccessAllowedAceEx(
-                    acl,
-                    ACL_REVISION,
-                    inherit,
-                    FILE_ALL_ACCESS,
-                    admins.as_mut_ptr().cast(),
+                    OPERATOR_PIPE_ACCESS,
+                    operator.sid.as_ptr().cast_mut().cast(),
                 ))?;
             }
         }
-        Ok(())
-    })?;
+    }
     Ok(storage)
+}
+
+/// What the operator account may do with the daemon pipe: connect, read and
+/// write. It leaves out FILE_APPEND_DATA, which on a pipe is
+/// FILE_CREATE_PIPE_INSTANCE: with it the account could serve an instance of
+/// its own and receive the connections of administrators.
+const OPERATOR_PIPE_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
+
+/// The account that may control the installed service without administrator
+/// rights, as the Windows installer recorded it.
+///
+/// Only the SID of one local, domain or Microsoft Entra account is accepted:
+/// well-known groups such as Everyone, Users or INTERACTIVE, and any text
+/// that is not exactly a SID, are refused.
+pub struct OperatorSid {
+    sid: [u32; SID_WORDS],
+}
+
+impl OperatorSid {
+    /// Parses the recorded SID, or returns `None` when it is not an account SID.
+    pub fn parse(text: &str) -> Option<Self> {
+        if !is_account_sid(text) {
+            return None;
+        }
+        let wide = wide_name(OsStr::new(text)).ok()?;
+        let mut converted = null_mut();
+        // SAFETY: The text is NUL-terminated and the out slot is writable. On
+        // success the API returns a LocalAlloc'ed SID that is freed below.
+        if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut converted) } == 0 {
+            return None;
+        }
+        let mut sid = [0u32; SID_WORDS];
+        // SAFETY: The converted SID is valid, the destination is an aligned
+        // buffer of the maximal SID size, and the allocation is freed once.
+        let copied = unsafe {
+            let copied = CopySid(size_of_val(&sid) as u32, sid.as_mut_ptr().cast(), converted);
+            LocalFree(converted);
+            copied
+        };
+        (copied != 0).then_some(Self { sid })
+    }
+}
+
+/// True for the text form of one account SID and nothing else.
+///
+/// Local and domain accounts are S-1-5-21 followed by three sub-authorities
+/// and a relative ID; Microsoft Entra accounts are S-1-12-1 followed by four
+/// numbers. Relative IDs below 1000 other than the built-in Administrator
+/// name groups and service accounts.
+pub fn is_account_sid(text: &str) -> bool {
+    let (rest, domain) = if let Some(rest) = text.strip_prefix("S-1-5-21-") {
+        (rest, true)
+    } else if let Some(rest) = text.strip_prefix("S-1-12-1-") {
+        (rest, false)
+    } else {
+        return false;
+    };
+    let mut numbers = [0u32; 4];
+    let mut count = 0;
+    for part in rest.split('-') {
+        let canonical = !part.is_empty()
+            && part.len() <= 10
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && (part.len() == 1 || !part.starts_with('0'));
+        let Some(number) = canonical.then(|| part.parse::<u32>().ok()).flatten() else {
+            return false;
+        };
+        if count == numbers.len() {
+            return false;
+        }
+        numbers[count] = number;
+        count += 1;
+    }
+    count == numbers.len() && (!domain || numbers[3] == 500 || numbers[3] >= 1000)
 }
 
 fn with_private_attributes<T>(
     inherit: u32,
+    operator: Option<&OperatorSid>,
     f: impl FnOnce(&mut SECURITY_ATTRIBUTES) -> io::Result<T>,
 ) -> io::Result<T> {
-    let acl = private_acl(inherit)?;
+    let acl = private_acl(inherit, operator)?;
     let mut descriptor = SECURITY_DESCRIPTOR::default();
     let descriptor = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
     // SAFETY: The descriptor is writable for a SECURITY_DESCRIPTOR. Its DACL
@@ -215,7 +318,7 @@ fn wide_name(name: &OsStr) -> io::Result<Vec<u16>> {
 
 fn set_private_acl(path: &Path, inherit: u32) -> io::Result<()> {
     let path = wide_name(path.as_os_str())?;
-    let acl = private_acl(inherit)?;
+    let acl = private_acl(inherit, None)?;
     // SAFETY: The path is NUL-terminated by wide_name and the initialized ACL
     // lives across the call. The API copies its contents into the object's DACL.
     let result = unsafe {
@@ -236,10 +339,17 @@ fn set_private_acl(path: &Path, inherit: u32) -> io::Result<()> {
 }
 
 /// Creates a local-only daemon pipe with a protected DACL.
+///
+/// A daemon running as SYSTEM also grants `operator`, the account that
+/// installed it, read and write access to the pipe.
 #[cfg(feature = "daemon")]
 #[doc(hidden)]
-pub fn create_private_pipe(options: &ServerOptions, name: &str) -> io::Result<NamedPipeServer> {
-    with_private_attributes(0, |attributes| {
+pub fn create_private_pipe(
+    options: &ServerOptions,
+    name: &str,
+    operator: Option<&OperatorSid>,
+) -> io::Result<NamedPipeServer> {
+    with_private_attributes(0, operator, |attributes| {
         // SAFETY: Both the descriptor and its DACL are live through this
         // synchronous call. Tokio passes the attributes to CreateNamedPipeW.
         unsafe {
@@ -249,6 +359,51 @@ pub fn create_private_pipe(options: &ServerOptions, name: &str) -> io::Result<Na
             )
         }
     })
+}
+
+/// Opens a daemon pipe as a client.
+///
+/// The access asked for is read and write data only. GENERIC_WRITE would
+/// also ask for FILE_CREATE_PIPE_INSTANCE, which the operator account is not
+/// granted. The daemon may only identify the client, not act as it.
+#[cfg(feature = "daemon")]
+fn open_pipe_handle(name: &str) -> io::Result<OwnedHandle> {
+    let wide = wide_name(OsStr::new(name))?;
+    // SAFETY: The name is NUL-terminated, no security attributes or template
+    // are passed, and a valid handle is owned by the OwnedHandle at once.
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | FILE_WRITE_DATA,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(handle))
+    }
+}
+
+/// Connects to a daemon pipe; needs a Tokio runtime.
+#[cfg(feature = "daemon")]
+#[doc(hidden)]
+pub fn open_daemon_pipe(name: &str) -> io::Result<NamedPipeClient> {
+    let handle = open_pipe_handle(name)?;
+    // SAFETY: The handle is an open pipe client opened for overlapped I/O,
+    // and ownership passes to the client, which closes it.
+    unsafe { NamedPipeClient::from_raw_handle(handle.into_raw_handle()) }
+}
+
+/// Opens and closes a daemon pipe, to learn whether it exists and admits
+/// this account, without a runtime.
+#[cfg(feature = "daemon")]
+#[doc(hidden)]
+pub fn probe_daemon_pipe(name: &str) -> io::Result<()> {
+    open_pipe_handle(name).map(drop)
 }
 
 /// Reuse port groups do not exist on this platform.
@@ -481,7 +636,7 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     }
     let name = wide_name(path.as_os_str())?;
     let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
-    match with_private_attributes(inherit, |attributes| {
+    match with_private_attributes(inherit, None, |attributes| {
         // SAFETY: The path is NUL-terminated and attributes plus their backing
         // descriptor and DACL are live for the full CreateDirectoryW call.
         check_bool(unsafe { CreateDirectoryW(name.as_ptr(), attributes) })
@@ -510,7 +665,7 @@ pub(crate) fn secure_existing_node_key(path: &Path) -> io::Result<()> {
 /// Creates a new key with a protected DACL from its first open.
 pub fn write_new_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = wide_name(path.as_os_str())?;
-    let mut file = with_private_attributes(0, |attributes| {
+    let mut file = with_private_attributes(0, None, |attributes| {
         // SAFETY: The NUL-terminated path and the descriptor in attributes are
         // live through CreateFileW. A successful call transfers one new handle.
         unsafe {
@@ -818,7 +973,260 @@ mod tests {
         options
             .first_pipe_instance(true)
             .reject_remote_clients(true);
-        let _pipe = create_private_pipe(&options, &name).expect("create daemon pipe");
+        let _pipe = create_private_pipe(&options, &name, None).expect("create daemon pipe");
         assert_private_acl(OsStr::new(&name), true);
+    }
+
+    const ACCOUNT: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
+
+    #[test]
+    fn only_the_text_of_one_account_sid_is_accepted() {
+        for good in [
+            ACCOUNT,
+            "S-1-5-21-1-2-3-500",
+            "S-1-5-21-0-0-0-4294967295",
+            "S-1-12-1-3456789012-1234567890-2345678901-3456789012",
+        ] {
+            assert!(is_account_sid(good), "{good}");
+            assert!(OperatorSid::parse(good).is_some(), "{good}");
+        }
+        for bad in [
+            "",
+            "garbage",
+            "S-1-1-0",
+            "S-1-5-4",
+            "S-1-5-11",
+            "S-1-5-18",
+            "S-1-5-32-544",
+            "S-1-5-32-545",
+            "S-1-5-21-1-2-3-513",
+            "S-1-5-21-1-2-3-501",
+            "S-1-5-21-1-2-3",
+            "S-1-5-21-1-2-3-1001-5",
+            "S-1-12-1-1-2-3",
+            "S-1-5-21-1004336348-1177238915-682003330-1001;(A;;GA;;;WD)",
+            "S-1-5-21-1-2-3-1001)(A;;GA;;;WD",
+            "D:(A;;GA;;;WD)",
+            "WD",
+            "s-1-5-21-1-2-3-1001",
+            " S-1-5-21-1-2-3-1001",
+            "S-1-5-21-1-2-3-1001\n",
+            "S-1-5-21-1-2-3-1001\0",
+            "S-1-5-21-01-2-3-1001",
+            "S-1-5-21-+1-2-3-1001",
+            "S-1-5-21-4294967296-2-3-1001",
+            "S-1-5-21-1--3-1001",
+            "S-1-5-21-0x1-2-3-1001",
+        ] {
+            assert!(!is_account_sid(bad), "{bad:?}");
+            assert!(OperatorSid::parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    fn dacl_sddl(acl: &[u32; ACL_WORDS]) -> String {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let descriptor = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+        let mut text = null_mut();
+        let mut length = 0;
+        // SAFETY: The descriptor is writable and points into the ACL buffer,
+        // which lives across the calls. The returned string is LocalAlloc'ed,
+        // NUL-terminated, `length` characters long and freed once.
+        unsafe {
+            check_bool(InitializeSecurityDescriptor(
+                descriptor,
+                SECURITY_DESCRIPTOR_REVISION,
+            ))
+            .expect("initialize descriptor");
+            check_bool(SetSecurityDescriptorDacl(
+                descriptor,
+                1,
+                acl.as_ptr().cast(),
+                0,
+            ))
+            .expect("set DACL");
+            check_bool(SetSecurityDescriptorControl(
+                descriptor,
+                SE_DACL_PROTECTED,
+                SE_DACL_PROTECTED,
+            ))
+            .expect("protect DACL");
+            check_bool(ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut text,
+                &mut length,
+            ))
+            .expect("descriptor to text");
+            let wide = std::slice::from_raw_parts(text, length as usize);
+            let sddl = String::from_utf16_lossy(wide)
+                .trim_end_matches('\0')
+                .to_owned();
+            LocalFree(text.cast());
+            sddl
+        }
+    }
+
+    fn well_known(kind: i32) -> [u32; SID_WORDS] {
+        let mut sid = [0u32; SID_WORDS];
+        let mut length = SECURITY_MAX_SID_SIZE;
+        // SAFETY: The aligned buffer holds a maximal SID.
+        check_bool(unsafe {
+            CreateWellKnownSid(kind, null_mut(), sid.as_mut_ptr().cast(), &mut length)
+        })
+        .expect("well-known SID");
+        sid
+    }
+
+    #[test]
+    fn the_service_pipe_admits_system_administrators_and_the_operator_only() {
+        let mut system = well_known(WinLocalSystemSid);
+        let operator = OperatorSid::parse(ACCOUNT).expect("operator SID");
+        let acl = build_private_acl(
+            0,
+            system.as_mut_ptr().cast(),
+            system.as_mut_ptr().cast(),
+            Some(&operator),
+        )
+        .expect("service ACL");
+        let sddl = dacl_sddl(&acl);
+        // The text form of the operator's mask depends on the Windows version,
+        // so the mask itself is checked on the ACE.
+        assert!(
+            sddl.starts_with("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;")
+                && sddl.ends_with(&format!(";;;{ACCOUNT})"))
+                && sddl.matches("(A;;").count() == 3,
+            "{sddl}"
+        );
+        // SAFETY: The ACL buffer was initialized above and holds three ACEs;
+        // each is checked to be an allowed ACE before its mask is read.
+        unsafe {
+            let header = acl.as_ptr().cast::<ACL>().cast_mut();
+            assert_eq!((*header).AceCount, 3);
+            let mut ace = null_mut();
+            check_bool(GetAce(header, 2, &mut ace)).expect("operator ACE");
+            assert_eq!(
+                u32::from((*ace.cast::<ACE_HEADER>()).AceType),
+                ACCESS_ALLOWED_ACE_TYPE
+            );
+            assert_eq!((*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask, 0x0012_008B);
+        }
+        // FILE_APPEND_DATA on a pipe is FILE_CREATE_PIPE_INSTANCE.
+        assert_eq!(OPERATOR_PIPE_ACCESS & 0x4, 0);
+        for broad in [";WD)", ";BU)", ";AU)", ";IU)", ";S-1-1-0)", ";S-1-5-11)"] {
+            assert!(!sddl.contains(broad), "{sddl}");
+        }
+        let without = build_private_acl(
+            0,
+            system.as_mut_ptr().cast(),
+            system.as_mut_ptr().cast(),
+            None,
+        )
+        .expect("service ACL without operator");
+        assert_eq!(
+            dacl_sddl(&without).to_ascii_uppercase(),
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
+        );
+    }
+
+    #[test]
+    fn a_daemon_of_one_user_ignores_the_operator() {
+        let mut system = well_known(WinLocalSystemSid);
+        let mut user = well_known(windows_sys::Win32::Security::WinBuiltinUsersSid);
+        let operator = OperatorSid::parse(ACCOUNT).expect("operator SID");
+        let acl = build_private_acl(
+            0,
+            user.as_mut_ptr().cast(),
+            system.as_mut_ptr().cast(),
+            Some(&operator),
+        )
+        .expect("user ACL");
+        assert_eq!(
+            dacl_sddl(&acl).to_ascii_uppercase(),
+            "D:P(A;;FA;;;BU)(A;;FA;;;SY)"
+        );
+    }
+
+    /// A pipe whose only entry grants this account what the operator gets.
+    fn operator_only_pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            SDDL_REVISION_1,
+        };
+        let sddl = with_private_sids(|user, _| {
+            let mut text = null_mut();
+            // SAFETY: The SID is valid for this call; the returned string is
+            // LocalAlloc'ed, NUL-terminated and freed once.
+            unsafe {
+                check_bool(ConvertSidToStringSidW(user, &mut text))?;
+                let mut length = 0;
+                while *text.add(length) != 0 {
+                    length += 1;
+                }
+                let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+                LocalFree(text.cast());
+                Ok(format!("D:P(A;;{OPERATOR_PIPE_ACCESS:#x};;;{sid})"))
+            }
+        })?;
+        let wide = wide_name(OsStr::new(&sddl))?;
+        let mut descriptor = null_mut();
+        // SAFETY: The SDDL text is NUL-terminated; the descriptor returned is
+        // LocalAlloc'ed and freed after the synchronous create.
+        unsafe {
+            check_bool(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            ))?;
+            let mut attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            };
+            let mut options = ServerOptions::new();
+            options
+                .first_pipe_instance(first)
+                .reject_remote_clients(true);
+            let result = options.create_with_security_attributes_raw(
+                name,
+                (&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
+            );
+            LocalFree(descriptor);
+            result
+        }
+    }
+
+    #[tokio::test]
+    async fn the_operator_grant_lets_the_client_in_but_not_serve_the_pipe() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let name = format!(r"\\.\pipe\latchet-operator-test-{}", std::process::id());
+        let server = operator_only_pipe(&name, true).expect("create pipe");
+        // GENERIC_WRITE asks for FILE_CREATE_PIPE_INSTANCE too, which the grant leaves out.
+        let refused = ClientOptions::new().open(&name).expect_err("GENERIC_WRITE");
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        probe_daemon_pipe(&name).expect("probe with the operator grant");
+        let next = operator_only_pipe(&name, false);
+        assert_eq!(
+            next.expect_err("a second instance").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let server = {
+            drop(server);
+            operator_only_pipe(&name, true).expect("create pipe again")
+        };
+        let mut client = open_daemon_pipe(&name).expect("open with the operator grant");
+        server.connect().await.expect("connect");
+        let mut server = server;
+        client.write_all(b"ping").await.expect("client write");
+        let mut buffer = [0u8; 4];
+        server.read_exact(&mut buffer).await.expect("server read");
+        server.write_all(b"pong").await.expect("server write");
+        client.read_exact(&mut buffer).await.expect("client read");
+        assert_eq!(&buffer, b"pong");
     }
 }

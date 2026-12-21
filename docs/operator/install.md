@@ -182,9 +182,19 @@ killed in between, the folder can stay behind with the key in it. Delete it,
 and revoke the key if others share the account.
 
 The installer places files under `%ProgramFiles%\Latchet` and registers a
-`Latchet` scheduled task running as SYSTEM at boot. Run `latchet status`,
-`latchet expose`, `latchet ping`, or `latchet logout` from an elevated
-PowerShell.
+`Latchet` scheduled task running as SYSTEM at boot.
+
+The Windows account that ran the installer can use every `latchet` command,
+such as `latchet status`, `latchet expose` or `latchet logout`, in a normal
+PowerShell. Other accounts on the computer need a PowerShell opened as an
+administrator. A few things always need one: `latchet login`,
+`latchet uninstall`, changing a setting while the node is stopped, and
+starting the node again after `latchet down` (or restart the computer).
+
+The installer records that account in
+`%ProgramFiles%\Latchet\state\operator.sid`, a folder only administrators can
+change. To hand control to another account, run the installer again from that
+account. `latchet uninstall` removes the record.
 
 Unless you use `-Ephemeral`, the installer adds the installation folder to `PATH`.
 
@@ -199,7 +209,7 @@ Unless you use `-Ephemeral`, the installer adds the installation folder to `PATH
 | `-Network <network>` | Preselect the network on the confirmation page. |
 | `-LocalProxy` | Turn on the local HTTP proxy. |
 | `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
-| `-NoTun` | Skip TUN on first install. To turn it off later, run `latchet set tun off` in PowerShell as an administrator. |
+| `-NoTun` | Skip TUN on first install. To turn it off later, run `latchet set tun off`. |
 
 With `-LocalProxy` and `-User` (without `-Ephemeral`), Latchet sets the current
 user's automatic proxy URL (PAC) when no other system proxy is active. Browsers

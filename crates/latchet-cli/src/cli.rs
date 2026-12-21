@@ -1767,6 +1767,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                             protocol::SdkCliAction::Logout,
                         ));
                     }
+                    require_stopped_system_write(&state_dir)?;
                     // Always restore any saved system proxy even if offline logout fails.
                     let dir = state_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -3313,6 +3314,25 @@ async fn set_command(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Refuses early when a command must write the state of the stopped system
+/// daemon and this account cannot. The running daemon does such changes for
+/// whoever may use its socket; a stopped one leaves them to administrators.
+fn require_stopped_system_write(state_dir: &Path) -> Result<(), ErrorObject> {
+    if sys::state_dir::system_state_dir().as_deref() != Some(state_dir) {
+        return Ok(());
+    }
+    match std::fs::read_dir(state_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(ErrorObject::new(
+                ErrorCode::PermissionDenied,
+                "Latchet is not running, and changing it while it is stopped needs administrator rights.",
+            )
+            .with_hint(sys::state_dir::system_admin_hint()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Saves a setting while no daemon runs.
 fn set_saved(
     state_dir: &Path,
@@ -3320,6 +3340,7 @@ fn set_saved(
     value: &str,
     json: bool,
 ) -> Result<ExitCode, ErrorObject> {
+    require_stopped_system_write(state_dir)?;
     let change = crate::daemon::settings::Change::parse(&crate::daemon::settings::SetParams {
         name: name.to_owned(),
         value: value.to_owned(),
