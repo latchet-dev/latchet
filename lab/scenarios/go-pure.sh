@@ -60,7 +60,7 @@ cleanup() {
             pkill -9 -f "[g]o-member"
             pkill -9 -f "[l]atchet .*up"
             pkill -9 -f "[u]dp_datagrams.py"
-            pkill -9 -f "[t]cp-echo"' >/dev/null 2>&1 || true
+            pkill -9 -f "tcp-ech[o]"' >/dev/null 2>&1 || true
     done
     lab_result "$SCENARIO" "$ok" "$detail"
     [ "$ok" = true ] || exit 1

@@ -238,8 +238,17 @@ func prefixes(texts ...string) []netip.Prefix {
 // when it names them.
 var (
 	specialRanges = prefixes("0.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4")
-	privateRanges = prefixes("10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16")
+	privateRanges = []netip.Prefix{
+		ipv4Range(10, 0, 8),
+		ipv4Range(100, 64, 10),
+		ipv4Range(172, 16, 12),
+		ipv4Range(192, 168, 16),
+	}
 )
+
+func ipv4Range(a, b byte, bits int) netip.Prefix {
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{a, b, 0, 0}), bits)
+}
 
 func inRanges(ranges []netip.Prefix, ip netip.Addr) bool {
 	for _, r := range ranges {

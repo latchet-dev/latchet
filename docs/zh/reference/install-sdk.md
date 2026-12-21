@@ -1,4 +1,4 @@
-<!-- source-sha256: 50981a4510e87981d2581cc97e429722a75b8c637b494237ad6ff293bcd2adfb -->
+<!-- source-sha256: 987755d188e5134eaa306fdd61ad50b2b395fea654042c981b087b0ebf36dd8b -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。

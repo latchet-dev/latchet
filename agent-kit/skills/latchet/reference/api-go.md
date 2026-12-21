@@ -190,7 +190,7 @@ other and keep its identity.
 
 A build without cgo has these differences:
 
-- It refuses a [locked network](../spec/lock.md): `Up` fails with `unsupported`,
+- It refuses a [locked network](<DOCS_URL>/spec/lock.md): `Up` fails with `unsupported`,
   for a join key of a locked network and for a state directory that was used in one.
 - Packet mode (`-tags latchet_packet`) fails with `unsupported`.
 - `Version()` ends in `(go)`, and `Commit()` is the module's own commit, or

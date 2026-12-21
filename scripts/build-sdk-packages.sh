@@ -273,9 +273,9 @@ go_tracked = [
 ]
 for rel in go_tracked:
     sub = rel.removeprefix("bindings/go/")
-    if "/" in sub or sub.endswith("_test.go"):
+    if sub.endswith("_test.go") or ("/" in sub and not sub.startswith("internal/")):
         continue
-    if sub in ("README.md", "go.mod", "build.sh") or sub.endswith(".go"):
+    if sub in ("README.md", "go.mod", "go.sum", "build.sh") or sub.endswith(".go"):
         copy_file(rel, sub, executable=(sub == "build.sh"))
 
 # Minimal native workspace for latchet-ffi (including optional packet feature).
