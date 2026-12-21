@@ -3,7 +3,7 @@
 //
 // Joins the network as an ephemeral node and publishes one loopback port. The
 // environment sets the node name and the port and provides the join key. This
-// is the reference route the automated lab scenario uses; a coding agent
+// is the reference route the automated lab scenario uses; an agent
 // following the agent kit writes the equivalent code itself.
 'use strict'
 

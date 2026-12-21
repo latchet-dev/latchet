@@ -6,7 +6,7 @@ Usage: scripts/gen-docs.py [--check]
 
 Sources:
 
-  agent-kit/AGENT.md                    the coding agent entry point
+  agent-kit/AGENT.md                    the agent entry point
   agent-kit/skills/latchet/SKILL.md      the agent skill
   agent-kit/skills/latchet/reference/*   the reference pages
   agent-kit/profiles/*.json             the service profiles
@@ -703,7 +703,7 @@ def index_entries(ref_texts=None):
     """
     entries = [
         ("Start here", "AGENT.md", "Add Latchet to a project",
-         "The short page for a coding agent without skill support: the rules, the "
+         "The short page for an agent without skill support: the rules, the "
          "five commands that matter and an index of the reference pages."),
         ("Start here", "skill/SKILL.md", "Latchet agent skill",
          "The integration workflow as an Agent Skill, with references and tools."),

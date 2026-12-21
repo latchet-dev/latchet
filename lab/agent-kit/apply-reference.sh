@@ -3,7 +3,7 @@
 #
 # Usage: lab/agent-kit/apply-reference.sh [WORKSPACE]
 #
-# The reference integration is the change a competent coding agent makes when it
+# The reference integration is the change a competent agent makes when it
 # follows the agent kit: the project keeps listening on loopback, one ephemeral
 # node publishes the port, and a least-privilege policy draft with a deny test is
 # written next to the project. The automated lab scenario uses this route so the

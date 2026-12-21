@@ -1,4 +1,4 @@
-<!-- source-sha256: 4f3f8e626ecfca41f3f7a81f7c54d23e848228075317cfa0e0250162e4971834 -->
+<!-- source-sha256: 88d46db1013b5f87dd34bdf11d046b265ab51c369c7b1e76844f1d58d946c4f6 -->
 # 在浏览器、curl 和 git 里使用私有域名
 
 节点可以在本机开一个小代理，浏览器就能直接用私有域名访问服务，看到的是服务自己的证书。不用虚拟网卡，也不改系统 DNS。
@@ -11,7 +11,7 @@ latchet set local-proxy on
 
 在非 root、非临时节点上打开后，Latchet 还会把系统自动代理配置（PAC）指向 `http://127.0.0.1:7378/latchet/proxy.pac`。如果本机已经有自己的系统代理或 PAC，Latchet 不会覆盖，只打印一句话告诉你可以怎么加。关掉 `local-proxy`、停止节点或卸载时，会还原之前的设置。守护进程停止期间，浏览器直连。
 
-用 Clash、Surge 这类代理软件的话，可以由你或 coding agent 往规则里加 Latchet（见 [agent 指南](../reference/browser-access.md)）。
+用 Clash、Surge 这类代理软件的话，可以由你或 Agent 往规则里加 Latchet（见 [Agent 指南](../reference/browser-access.md)）。
 
 ## 启动代理
 

@@ -3,7 +3,7 @@
 //! The daemon knows what it serves ([LocalProxyView]); this side adds what only
 //! the user's machine knows: the operating system's proxy setting, the route to
 //! the public internet and the proxy applications with a configuration. A person
-//! or a coding agent reads the result to decide what to change, and nothing here
+//! or an agent reads the result to decide what to change, and nothing here
 //! changes anything.
 
 use std::collections::BTreeMap;

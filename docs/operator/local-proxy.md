@@ -18,7 +18,7 @@ or PAC, Latchet leaves it unchanged and tells you how to add Latchet to it.
 Turning `local-proxy` off, stopping the node or uninstalling restores your
 previous setting. While the daemon is stopped, browsers connect directly.
 
-For proxy apps such as Clash or Surge, you or your coding agent can add the
+For proxy apps such as Clash or Surge, you or your agent can add the
 rule list instead (see the [agent guide](../reference/browser-access.md)).
 
 ## Start the proxy

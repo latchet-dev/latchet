@@ -1,14 +1,14 @@
-<!-- source-sha256: a6dd53010dc705823878658c5cba2700ea7d6e30059e8ad659b941d62795be80 -->
+<!-- source-sha256: f5629216c2f8e519ee1dd3e91273c90efb17d0a3914021471c38e718e57cadc4 -->
 # Latchet
 
-> Latchet 给应用和 AI agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
+> Latchet 给应用和 AI Agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
 
-要把 Latchet 接入项目，先看 agent 工具包；要实现或审查协议，看协议规范。
+要把 Latchet 接入项目，先看 Agent 工具包；要实现或审查协议，看协议规范。
 
 ## 开始使用
 
-- [把 Latchet 接入项目](AGENT.md)：给不支持 skill 的 coding agent 看的简短指引。
-- [Latchet agent skill](skill/SKILL.md)：接入流程和参考资料，以 Agent Skill 的形式提供。
+- [把 Latchet 接入项目](AGENT.md)：给不支持 skill 的 Agent 看的简短指引。
+- [Latchet Agent skill](skill/SKILL.md)：接入流程和参考资料，以 Agent Skill 的形式提供。
 - [快速开始](quickstart.md)：把两个 Python 进程接入托管网络，并从一个访问另一个；后面是自己运行服务端的演示。
 
 ## 运维

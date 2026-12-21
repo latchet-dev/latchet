@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Latchet 给应用和 AI agent 提供私有网络。进程引入 SDK 或运行本机守护进程就能加入网络，流量端到端加密。未发布的端口不可达，已发布端口的访问权限由访问规则决定。托管面板创建的第一个网络默认允许网内所有节点互通（用 `latchet-server init` 自建的网络初始规则相同）；通过托管 API 创建的网络初始没有任何规则。SDK 和守护进程的回环模式都不需要 root、虚拟网卡或公网端口。
+Latchet 给应用和 AI Agent 提供私有网络。进程引入 SDK 或运行本机守护进程就能加入网络，流量端到端加密。未发布的端口不可达，已发布端口的访问权限由访问规则决定。托管面板创建的第一个网络默认允许网内所有节点互通（用 `latchet-server init` 自建的网络初始规则相同）；通过托管 API 创建的网络初始没有任何规则。SDK 和守护进程的回环模式都不需要 root、虚拟网卡或公网端口。
 
 SDK 支持 Rust、Python、Node.js 和 Go，可以从各自的包管理器安装。Android 和 iOS 用 Kotlin 和 Swift 绑定，需要从源码构建。也可以直接用 CLI 发布现有服务，不用改应用代码。想自己运行网络的话，控制服务器和中继也在这个仓库里。
 
@@ -46,7 +46,7 @@ latchet-server --data /var/lib/latchet run
 
 - [快速开始](docs/zh/quickstart.md)：把两个 Python 进程接入托管网络，让一个访问另一个提供的 HTTP 服务。
 - [安装 SDK](docs/zh/reference/install-sdk.md) 与 [CLI 参考](docs/reference/cli.md)。
-- [coding agent 接入指南](docs/AGENT.md)：接入应用，并起草待审批的策略。
+- [Agent 接入指南](docs/AGENT.md)：接入应用，并起草待审批的策略。
 - [校验发行包](docs/verify.md)、[校验审批日志](docs/audit.md)、[排查连接问题](docs/troubleshooting.md)与[威胁模型](docs/threat-model.md)。
 - [各 SDK 内存占用](docs/resource-usage.md)（英文）。
 
@@ -58,7 +58,7 @@ latchet-server --data /var/lib/latchet run
 | `crates/latchet-server/`、`crates/latchet-relay/` | 控制服务器和中继 | AGPL-3.0-only |
 | `bindings/` | Python 和 Node.js SDK（建在 Rust SDK 上的原生扩展），以及走 C ABI 的 Go、Kotlin、Swift SDK | Apache-2.0 |
 | `docs/`、`site/` | 指南、参考、协议规格和文档站 | Apache-2.0 |
-| `agent-kit/` | 给 coding agent 的指南和 skill | Apache-2.0 |
+| `agent-kit/` | 给 Agent 的指南和 skill | Apache-2.0 |
 | `lab/` | 用真实节点、中继和服务器搭的容器网络实验环境，以及基准测试 | Apache-2.0；`lab/evil-server/` 为 AGPL-3.0-only |
 | `fuzz/` | 所有网络输入解析器的模糊测试 | Apache-2.0 |
 | `examples/` | 使用 SDK 的小程序 | Apache-2.0 |
@@ -72,4 +72,4 @@ Apache-2.0 的 crate 不依赖 AGPL-3.0 的 crate，`make check` 会检查这一
 
 ## 参与开发
 
-提交改动前先跑 `make check`。流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，人和 coding agent 都要遵守的规则见 [AGENTS.md](AGENTS.md)（英文）。
+提交改动前先跑 `make check`。流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，人和 Agent 都要遵守的规则见 [AGENTS.md](AGENTS.md)（英文）。

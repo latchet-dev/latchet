@@ -6,7 +6,7 @@ control server and relay, the network lab, the documentation and the agent kit.
 so send issues and pull requests here.
 
 Read [AGENTS.md](AGENTS.md) first. It has the rules a change must follow, for
-people and coding agents alike.
+people and agents alike.
 
 ## Before you open a pull request
 

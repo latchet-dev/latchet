@@ -7,7 +7,7 @@ the smallest real integration: the application keeps listening on 127.0.0.1 and
 nothing else on the host changes. The environment sets the node name and the port
 and provides the join key.
 
-This file is the reference route the automated lab scenario uses; a coding agent
+This file is the reference route the automated lab scenario uses; an agent
 following the agent kit writes the equivalent code itself.
 """
 

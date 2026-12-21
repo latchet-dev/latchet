@@ -1,7 +1,7 @@
 # Latchet agent kit
 
 The [integration guide](agent-kit/AGENT.md) and the
-[Latchet Agent Skill](agent-kit/skills/latchet/SKILL.md) for coding agents that
+[Latchet Agent Skill](agent-kit/skills/latchet/SKILL.md) for agents that
 add [Latchet](https://github.com/latchet-dev/latchet) to a project. The agent
 integrates the application and drafts a policy; the network operator reviews and
 applies it. How to install the skill is in [agent-kit/README.md](agent-kit/README.md).
