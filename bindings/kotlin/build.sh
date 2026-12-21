@@ -9,6 +9,8 @@
 #              packages as a resource
 #   --android  builds arm64-v8a and x86_64 with the Android NDK into
 #              build/native-android/<abi>/, which the AAR packages
+#   --android-packet DIR  link DIR/packet.c with the packet API on Android 29+
+#              using DIR/exports.map, writing build/native-packet/<abi>/
 #   --debug    skips optimisation and stripping (slow; for debugging only)
 #
 # With no flag it builds --jvm. --android needs ANDROID_NDK_HOME and the Rust
@@ -23,11 +25,13 @@ PROFILE=release
 JVM=false
 ANDROID=false
 TRACK_ALLOC=false
+PACKET_DIR=
 API_LEVEL=26
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --jvm) JVM=true ;;
+        --android-packet) ANDROID=true; PACKET_DIR=${2:?provide a JNI source directory}; shift; API_LEVEL=29 ;;
         --android) ANDROID=true ;;
         --track-alloc) TRACK_ALLOC=true ;;
         --debug) PROFILE=debug ;;
@@ -48,6 +52,7 @@ build_archive() { # TRIPLE
     local flags=()
     [ "$PROFILE" = release ] && flags+=(--release)
     [ "$TRACK_ALLOC" = true ] && flags+=(--features track-alloc)
+    [ -n "$PACKET_DIR" ] && flags+=(--features packet)
     local upper_target var_name cur_flags remap_flags
     upper_target="$(printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_')"
     var_name="CARGO_TARGET_${upper_target}_RUSTFLAGS"
@@ -61,10 +66,11 @@ build_archive() { # TRIPLE
 
 # The shared object exports only the JNI entry points, so the linker can drop
 # every library function the layer does not call.
+EXPORTS="$KOTLIN_DIR/native/exports.map"
 link_flags() {
     echo -shared -fPIC -O2 -Wall -Wextra -Werror \
         -I "$ROOT/crates/latchet-ffi/include" \
-        -Wl,--gc-sections "-Wl,--version-script=$KOTLIN_DIR/native/exports.map"
+        -Wl,--gc-sections "-Wl,--version-script=$EXPORTS"
 }
 
 report() { # FILE
@@ -108,10 +114,16 @@ if [ "$ANDROID" = true ]; then
         export "CC_$env_triple=$clang" "AR_$env_triple=$bin/llvm-ar" "CARGO_TARGET_${upper}_LINKER=$clang"
         build_archive "$triple" || { echo "build.sh: the Rust library did not build for $abi" >&2; exit 1; }
         out="$KOTLIN_DIR/build/native-android/$abi"
+        extra=()
+        if [ -n "$PACKET_DIR" ]; then
+            out="$KOTLIN_DIR/build/native-packet/$abi"
+            EXPORTS="$PACKET_DIR/exports.map"
+            extra+=("$PACKET_DIR/packet.c" -landroid)
+        fi
         mkdir -p "$out"
         # shellcheck disable=SC2046
         "$clang" $(link_flags) -Wl,-z,max-page-size=16384 -Wl,--icf=safe \
-            "$KOTLIN_DIR/native/latchet_jni.c" "$TARGET_DIR/$triple/$PROFILE/liblatchet_ffi.a" \
+            "${extra[@]}" "$KOTLIN_DIR/native/latchet_jni.c" "$TARGET_DIR/$triple/$PROFILE/liblatchet_ffi.a" \
             -ldl -lm -o "$out/liblatchet_jni.so" || exit 1
         echo "unstripped $abi: $(wc -c < "$out/liblatchet_jni.so") bytes"
         [ "$PROFILE" = release ] && "$bin/llvm-strip" --strip-all "$out/liblatchet_jni.so"

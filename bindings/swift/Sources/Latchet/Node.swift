@@ -117,7 +117,7 @@ protocol Releasable: AnyObject {
 /// to close. A node that is dropped without being shut down stops itself in the
 /// background.
 public final class Node: @unchecked Sendable {
-    private let handle: latchet_node
+    let handle: latchet_node
     private let defaultTimeout: TimeInterval
     private let lock = NSLock()
     private let closeLock = NSLock()

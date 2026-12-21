@@ -8,10 +8,10 @@
 #   --reference          apply the reference integration (used by the automated
 #                        lab scenario; no language model involved)
 #   --manual             start the fixture and prepare the workspace, then stop;
-#                        a person or a coding agent edits the copies and later
+#                        a person or an agent edits the copies and later
 #                        runs lab/agent-kit/verify.py
 #   --agent "COMMAND"    run COMMAND with a shell in each sample directory, so a
-#                        scriptable coding agent can do the three integrations
+#                        scriptable agent can do the three integrations
 #
 # --label NAME names the result copy (target/lab-work/agent-kit/result-NAME.json,
 # default: the mode). --skip-setup reuses a fixture that is already up.
@@ -84,7 +84,7 @@ case "$mode" in
         bash "$AK_DIR/apply-reference.sh" "$workspace" || die "the reference integration failed"
         ;;
     agent)
-        echo "agent-kit run: running the coding agent on each sample project"
+        echo "agent-kit run: running the agent on each sample project"
         for sample in fastapi-service express-service mcp-service; do
             echo "agent-kit run: $sample"
             ( cd "$workspace/$sample" && LATCHET_PROJECT="$sample" sh -c "$agent_cmd" ) \
@@ -95,7 +95,7 @@ case "$mode" in
         cat <<EOF
 agent-kit run: the fixture is up and the sample projects are ready.
 
-Hand this sentence and the project directory to a coding agent:
+Hand this sentence and the project directory to an agent:
 
   $SENTENCE
   The project is $workspace/<fastapi-service|express-service|mcp-service>.

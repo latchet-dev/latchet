@@ -66,8 +66,9 @@ use tokio::sync::mpsc;
 
 #[cfg(feature = "packet")]
 pub use packet::{
-    latchet_packet_attach, latchet_packet_config_json, latchet_packet_detach, latchet_packet_input,
-    LatchetPacket, LatchetPacketWrite,
+    latchet_packet_attach, latchet_packet_can_forward, latchet_packet_config_json,
+    latchet_packet_detach, latchet_packet_input, latchet_packet_wait, LatchetPacket,
+    LatchetPacketWrite,
 };
 
 use crate::convert::{

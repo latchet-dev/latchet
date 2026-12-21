@@ -60,6 +60,7 @@ interface:
 
 - `address`: the interface's own address, with prefix length `prefix_len` 32.
 - `mtu`, `dns` and `dns_port`, and `suffix`.
+- `domains` (only with `packet-extension`): the split DNS zones served by the IPv4 packet resolver.
 - `mapping` and `flow_identities`: reserved ranges inside the address block.
 - `routes`: the one local /16 block followed by the network's routed targets.
   A peer adds no route, and a catch-all target is never listed.
@@ -71,8 +72,14 @@ first candidate. It keeps the block for the node in the state directory and
 answers every peer name with an address from that block. A connection to an
 address inside the block that the resolver did not hand out is refused.
 
-Call the function again after the network's routes change, because the routed
-targets come from the network's current state. While an interface is attached,
+Before sending a refused DNS question to the system resolver, pass the DNS
+query to `latchet_packet_can_forward()`. Only 1 permits forwarding. A new
+network map may have claimed the name while the reply was queued.
+
+Call `latchet_packet_wait()` on a worker thread with the last map version.
+When it returns, check status and read the configuration again if the map
+changed. The `packet-extension` build applies DNS updates as the host reads
+the configuration, so the host must follow changes while connected. While an interface is attached,
 the call does not choose a block again, even after the device switches networks.
 To move to another block, detach and attach again, then configure the interface
 from a fresh call.
@@ -127,4 +134,6 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_packet_attach`
 - `latchet_packet_input`
 - `latchet_packet_detach`
+- `latchet_packet_wait`
+- `latchet_packet_can_forward`
 - `latchet_packet_config_json`

@@ -422,14 +422,10 @@ impl Records {
     /// names are answered from the mapping table as before. The reverse zone is
     /// the whole block.
     pub fn from_block(map: &Netmap, block: LocalBlock, pinned: &PinnedNames) -> Self {
-        let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
-        let mut records = Self::from_parts(&map.network.suffix, &[], routes);
+        let mut records = Self::block_zones(map, block);
         if records.suffix.is_empty() {
             return records;
         }
-        records.block = Some(block);
-        records.overlay = Some(block.cidr());
-        records.custom = map.names.clone().unwrap_or_default();
         let own = (map.self_node.name.as_str(), map.self_node.ip6, true);
         let peers = map
             .peers
@@ -456,6 +452,23 @@ impl Records {
             records.reverse_v6.insert(ip6, fqdn.clone());
             records.names.insert(fqdn, address);
         }
+        records
+    }
+
+    /// IPv4 packet interface zones without building a second copy of the peer tables.
+    pub fn block_domains(map: &Netmap, block: LocalBlock) -> Domains {
+        Self::block_zones(map, block).without_v6().domains()
+    }
+
+    fn block_zones(map: &Netmap, block: LocalBlock) -> Self {
+        let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
+        let mut records = Self::from_parts(&map.network.suffix, &[], routes);
+        if records.suffix.is_empty() {
+            return records;
+        }
+        records.block = Some(block);
+        records.overlay = Some(block.cidr());
+        records.custom = map.names.clone().unwrap_or_default();
         records.overlay_v6 = Some(network_prefix(&map.network.id));
         records
     }
@@ -674,6 +687,19 @@ impl Responder {
         &self.mapping
     }
 
+    /// A packet host may fall back to the system resolver on REFUSED. Keep
+    /// even incomplete reverse queries for local zones on this side.
+    pub fn packet_answer(&self, message: &[u8], now_ms: u64) -> Option<Vec<u8>> {
+        let reply = self.answer(message, now_ms)?;
+        if reply[3] & 15 == RCODE_REFUSED {
+            let query = parse_query(message).ok()?;
+            if self.owns(&query.name) {
+                return encode(&query, RCODE_NXDOMAIN, Answer::None);
+            }
+        }
+        Some(reply)
+    }
+
     /// Answers one query, or returns `None` when the message is too large to
     /// look at and must be dropped.
     pub fn answer(&self, message: &[u8], now_ms: u64) -> Option<Vec<u8>> {
@@ -700,9 +726,7 @@ impl Responder {
             // Only under a name this answerer owns; a resolver that also asks
             // other servers must be free to find a real `wpad` of the company
             // network elsewhere.
-            let owned = self.under_suffix(&query.name)
-                || self.custom_name(&query.name).is_some()
-                || self.covers_host(&query.name);
+            let owned = self.owns(&query.name);
             let code = if owned { RCODE_NXDOMAIN } else { RCODE_REFUSED };
             return encode(&query, code, Answer::None);
         }
@@ -783,6 +807,15 @@ impl Responder {
         encode(query, RCODE_REFUSED, Answer::None)
     }
 
+    // Packet hosts forward refusals. Keep owned questions private even
+    // when a partial or malformed reverse name identifies no address.
+    fn reverse_miss(&self, query: &Query) -> Option<Vec<u8>> {
+        if self.records.block.is_some() && self.owns(&query.name) {
+            return encode(query, RCODE_NXDOMAIN, Answer::None);
+        }
+        encode(query, RCODE_REFUSED, Answer::None)
+    }
+
     /// Answers a question in the reverse zone.
     ///
     /// Only the overlay range of the network and the mapped range are owned: an
@@ -791,7 +824,7 @@ impl Responder {
     /// ranges does not exist. Everything else is refused.
     fn answer_reverse(&self, query: &Query, now_ms: u64) -> Option<Vec<u8>> {
         let Some(address) = parse_reverse(&query.name) else {
-            return encode(query, RCODE_REFUSED, Answer::None);
+            return self.reverse_miss(query);
         };
         let owned_overlay = self
             .records
@@ -802,7 +835,7 @@ impl Responder {
             None => mapping::MAPPED_RANGES_CIDR.contains(address),
         };
         if !owned_overlay && !owned_mapped {
-            return encode(query, RCODE_REFUSED, Answer::None);
+            return self.reverse_miss(query);
         }
         let name = if owned_mapped {
             self.mapping.lookup(address, now_ms)
@@ -824,7 +857,7 @@ impl Responder {
     /// mapping /64 are owned; anything else is refused.
     fn answer_reverse_v6(&self, query: &Query, now_ms: u64) -> Option<Vec<u8>> {
         let Some(address) = parse_reverse_v6(&query.name) else {
-            return encode(query, RCODE_REFUSED, Answer::None);
+            return self.reverse_miss(query);
         };
         let owned_overlay = self
             .records
@@ -833,7 +866,7 @@ impl Responder {
         let owned_mapped =
             self.records.overlay_v6.is_some() && mapping::is_host_mapping_v6(address);
         if !owned_overlay && !owned_mapped {
-            return encode(query, RCODE_REFUSED, Answer::None);
+            return self.reverse_miss(query);
         }
         let name = if owned_mapped {
             self.mapping.lookup_v6(address, now_ms)
@@ -1777,6 +1810,10 @@ mod tests {
             .answer(&query(3, "64.100.in-addr.arpa", TYPE_PTR), 0)
             .expect("an answer");
         assert_eq!(rcode(&partial), RCODE_REFUSED);
+        let local = responder
+            .packet_answer(&query(3, "64.100.in-addr.arpa", TYPE_PTR), 0)
+            .expect("an answer");
+        assert_eq!(rcode(&local), RCODE_NXDOMAIN);
         // A mapped address answers with its name.
         let mapped = responder
             .answer(&query(4, "api.example.com", TYPE_A), 0)
@@ -2013,6 +2050,15 @@ mod tests {
         let zone = format!("{second}.{first}.in-addr.arpa");
         let domains = records.domains();
         assert!(domains.route.contains(&zone), "{:?}", domains.route);
+        for partial in [
+            zone.clone(),
+            format!("42.{zone}"),
+            format!("wpad.{zone}"),
+            format!("isatap.{zone}"),
+        ] {
+            let reply = responder.answer(&query(8, &partial, TYPE_PTR), 0).unwrap();
+            assert_eq!(rcode(&reply), RCODE_NXDOMAIN);
+        }
         let v4_zones: Vec<&String> = domains
             .route
             .iter()

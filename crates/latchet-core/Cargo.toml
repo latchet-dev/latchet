@@ -27,6 +27,8 @@ daemon = ["latchet-proto/daemon", "router", "tun-state"]
 router = []
 # Local address block and peer name persistence for TUN and mobile packet mode.
 tun-state = []
+# Bound outstanding transport bytes per peer in a system packet extension.
+packet-extension = []
 # On-demand QUIC path statistics and transport mode selection for measurement probes.
 transport-probe = []
 

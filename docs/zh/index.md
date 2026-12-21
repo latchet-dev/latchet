@@ -1,4 +1,4 @@
-<!-- source-sha256: 0e2c8fcefb226630f101821a67b6288fccc74829f613539ef1d3f3c27f24f9ec -->
+<!-- source-sha256: 816b318eeeb4684dfde57ab2c0dcd3e5c2872879c920989b45d6cd4f0ea49c2e -->
 # Latchet
 
 给程序和机器用的私有网络，不在公网开任何端口。
@@ -7,7 +7,7 @@
 
 - [接入一台机器](operator/install.md)
 - [接入一个程序](quickstart.md) · [其他语言的 SDK](reference/install-sdk.md)
-- [用 coding agent 接入](AGENT.md)
+- [用 Agent 接入](AGENT.md)
 
 ## 常用操作
 

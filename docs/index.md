@@ -6,7 +6,7 @@ A private network for your programs and machines, with no ports open to the inte
 
 - [Connect a machine](operator/install.md)
 - [Connect a program](quickstart.md) · [SDKs for other languages](reference/install-sdk.md)
-- [Set up with a coding agent](AGENT.md)
+- [Set up with an agent](AGENT.md)
 
 ## Common tasks
 

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules for anyone changing this repository, people and coding agents alike.
+Rules for anyone changing this repository, people and agents alike.
 [README.md](README.md) explains the layout, [CONTRIBUTING.md](CONTRIBUTING.md)
 how to send a change, [docs/spec/](docs/spec/README.md) the protocol and
 [docs/threat-model.md](docs/threat-model.md) what the design defends against.

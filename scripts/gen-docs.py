@@ -6,7 +6,7 @@ Usage: scripts/gen-docs.py [--check]
 
 Sources:
 
-  agent-kit/AGENT.md                    the coding agent entry point
+  agent-kit/AGENT.md                    the agent entry point
   agent-kit/skills/latchet/SKILL.md      the agent skill
   agent-kit/skills/latchet/reference/*   the reference pages
   agent-kit/profiles/*.json             the service profiles
@@ -137,6 +137,9 @@ EXTRA_PAGES = [
      "Background"),
     ("docs/operator/install.md", "operator/install.md", "Install a Latchet node",
      "Join a Linux, macOS or Windows host to a network with the installer: sign in from the browser, or use a join key for unattended installs.",
+     "Operate"),
+    ("docs/operator/android.md", "operator/android.md", "Latchet for Android",
+     "Install the APK, join a network and reach private services through the phone's VPN.",
      "Operate"),
     ("docs/operator/kubernetes.md", "operator/kubernetes.md", "Run a Latchet node in Kubernetes",
      "One manifest runs one node in a cluster.",
@@ -700,7 +703,7 @@ def index_entries(ref_texts=None):
     """
     entries = [
         ("Start here", "AGENT.md", "Add Latchet to a project",
-         "The short page for a coding agent without skill support: the rules, the "
+         "The short page for an agent without skill support: the rules, the "
          "five commands that matter and an index of the reference pages."),
         ("Start here", "skill/SKILL.md", "Latchet agent skill",
          "The integration workflow as an Agent Skill, with references and tools."),
@@ -868,6 +871,12 @@ def full_text_parts(files, ref_texts=None):
             first, last = part[0][1], part[-1][1]
             listing.append((name, title + (" (part " + str(number) + ")" if suffix else "") +
                             ": " + first + (" to " + last if first != last else "")))
+        if len(packed) > 1:
+            # A topic that grew past one file keeps its unnumbered URL, which
+            # agents and earlier llms.txt copies point at, as a list of the parts.
+            outputs[page_source("llms-full-" + slug + ".txt")] = (
+                "# Latchet: " + title + "\n\nThis topic is split into " + str(len(packed)) + " files:\n\n" +
+                "".join("- <DOCS_URL>/llms-full-" + slug + "-" + str(n) + ".txt\n" for n in range(1, len(packed) + 1)))
     return outputs, listing
 
 

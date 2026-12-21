@@ -30,9 +30,10 @@ PACKAGES=(
     "platforms;android-34"
     "build-tools;34.0.0"
     "ndk;${NDK_VERSION}"
-    "emulator"
-    "system-images;android-34;default;${IMAGE_ABI}"
 )
+if [ "${LATCHET_ANDROID_BUILD_ONLY:-}" != 1 ]; then
+    PACKAGES+=("emulator" "system-images;android-34;default;${IMAGE_ABI}")
+fi
 
 if [ "${LATCHET_ACCEPT_ANDROID_LICENSES:-}" != yes ]; then
     echo "android-sdk.sh: set LATCHET_ACCEPT_ANDROID_LICENSES=yes to accept the Android SDK license" >&2

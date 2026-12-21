@@ -52,19 +52,21 @@
 
 use std::ffi::{c_char, c_void};
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use latchet::{Error, ErrorCode, Node, NodeEvent, Target};
 use latchet_core::state::{self, LocalNamesWriter, StateLocation};
 use latchet_proto::ip::Ipv4Cidr;
+use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
 use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
 use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
 use latchet_tun::pinned::PinnedNames;
 use latchet_tun::{
-    run_controlled, Config as StackConfig, Event, IpPacketIo, Stack, StackUpdate, TcpFlow, UdpFlow,
+    lock_responder, run, Config as StackConfig, Event, IpPacketIo, Responder, Stack, TcpFlow,
+    UdpFlow,
 };
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -105,9 +107,6 @@ const PACKET_QUEUE: usize = 64;
 
 /// How many new flows wait between the stack and the flow tasks.
 const EVENT_QUEUE: usize = 32;
-
-/// How many network map updates wait between the watcher and the stack.
-const UPDATE_QUEUE: usize = 4;
 
 /// Default time an attach waits for the first network map, in milliseconds.
 const ATTACH_TIMEOUT_MS: u64 = 30_000;
@@ -152,6 +151,7 @@ pub(crate) struct PacketState {
     /// new choice: the stack, the answerer and the pinned names stay on it
     /// until detach.
     addresses: Mutex<Option<LocalAddresses>>,
+    dns: OnceLock<Arc<Mutex<LiveDns>>>,
     /// The node is held so the interface keeps working even when the caller
     /// releases the node handle first.
     _node: Option<Arc<Node>>,
@@ -167,6 +167,7 @@ impl PacketState {
             phase_changed: Condvar::new(),
             tasks: Mutex::new(Vec::new()),
             addresses: Mutex::new(None),
+            dns: OnceLock::new(),
             _node: node,
         }
     }
@@ -517,22 +518,43 @@ fn peer_names(map: &latchet_proto::netmap::Netmap) -> Vec<String> {
 
 /// Builds the name records from the node's current view, pinning every peer
 /// name to its local address first and saving the table when it changed.
-fn dns_records(node: &Node, names: &Names) -> Records {
-    let Some(map) = node.runtime_unstable().netmap() else {
-        return Records::empty();
-    };
+fn dns_records(map: &Netmap, names: &Names) -> Records {
     let mut pinned = names
         .pinned
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let peers = peer_names(&map);
+    let peers = peer_names(map);
     pinned.sync(peers.iter().map(String::as_str));
     if let Some(writer) = &names.writer {
         if let Some(bytes) = pinned.take_unsaved() {
             writer.save(bytes);
         }
     }
-    Records::from_block(&map, names.block, &pinned)
+    Records::from_block(map, names.block, &pinned).without_v6()
+}
+
+// Both the map watcher and configuration reader take this lock before
+// sampling the map. An older queued update cannot overwrite newer records.
+struct LiveDns {
+    responder: Arc<Mutex<Responder>>,
+    names: Names,
+    version: u64,
+}
+
+impl LiveDns {
+    fn apply(&mut self, map: &Netmap) {
+        if self.version != map.version {
+            let records = dns_records(map, &self.names);
+            lock_responder(&self.responder).set_records(records);
+            self.version = map.version;
+        }
+    }
+
+    fn refresh(&mut self, node: &Node) {
+        if let Some(map) = node.runtime_unstable().netmap() {
+            self.apply(&map);
+        }
+    }
 }
 
 /// Where the interface sends a connection to one destination address.
@@ -700,7 +722,15 @@ fn start_interface(
     let LocalAddresses { block, seed } = addresses;
     let mut config = StackConfig::for_block(block);
     config.mtu = MTU;
-    let mut stack = Stack::new(config).map_err(|error| {
+    // Keep room for QUIC, the network map and the system extension itself.
+    #[cfg(feature = "packet-extension")]
+    {
+        config.max_connections = 64;
+        config.max_pending_handshakes = 16;
+        config.max_udp_associations = 32;
+        config.flow_channel_len = 2;
+    }
+    let stack = Stack::new(config).map_err(|error| {
         FfiError::internal(format!(
             "The packet stack rejected its configuration: {error}."
         ))
@@ -712,20 +742,26 @@ fn start_interface(
         .unwrap_or(StateLocation::Memory);
     let saved = state::load_local_names(&location).map_err(|error| error.message);
     let pinned = Arc::new(Mutex::new(PinnedNames::restore(block, seed, saved)));
-    let mapping = stack.mapping().ok_or_else(|| {
-        FfiError::internal("The packet stack did not create its name mapping table.")
-    })?;
+    let resolver = stack
+        .responder()
+        .ok_or_else(|| FfiError::internal("The packet stack did not create its DNS responder."))?;
+    let mapping = lock_responder(&resolver).mapping().clone();
     let names = Names {
         block,
         mapping,
         pinned,
         writer: LocalNamesWriter::start(&location).map(Arc::new),
     };
-    stack.set_dns_records(dns_records(node, &names));
+    let dns = Arc::new(Mutex::new(LiveDns {
+        responder: resolver.clone(),
+        names: names.clone(),
+        version: 0,
+    }));
+    dns.lock().unwrap_or_else(|e| e.into_inner()).refresh(node);
+    let _ = state.dns.set(dns.clone());
     state.set_addresses(addresses);
 
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
-    let (updates, update_queue) = mpsc::channel(UPDATE_QUEUE);
     let io = PacketIo {
         inbound: inbound_queue,
         write: WriteHandle {
@@ -738,11 +774,17 @@ fn start_interface(
         let packet_task = runtime.spawn(async move {
             // The loop ends when the host detaches: the inbound queue closes and
             // the stack reads end of file, or the stack reports a device error.
-            let _ = run_controlled(stack, io, events, update_queue).await;
+            let _ = run(stack, io, events).await;
         });
-        let pump_task = runtime.spawn(pump_flows(event_queue, node.clone(), names.clone()));
-        let watch_task = runtime.spawn(watch_netmap(node.clone(), updates, names));
-        vec![packet_task, pump_task, watch_task]
+        let pump_task = runtime.spawn(pump_flows(event_queue, node.clone(), names, resolver));
+        // The extension consumes map notifications itself. Only publish
+        // records when it takes the matching system settings snapshot.
+        if cfg!(feature = "packet-extension") {
+            vec![packet_task, pump_task]
+        } else {
+            let watch_task = runtime.spawn(watch_netmap(node.clone(), dns));
+            vec![packet_task, pump_task, watch_task]
+        }
     });
     if started {
         Ok(())
@@ -862,6 +904,116 @@ fn config_routes(block: LocalBlock, targets: &[(Ipv4Addr, u8)]) -> Vec<String> {
     routes
 }
 
+/// Waits for a map change or a three-second status heartbeat.
+/// Call on a worker thread with the last map version seen by the host.
+/// On return, read status and apply the packet configuration if it changed.
+#[no_mangle]
+pub extern "C" fn latchet_packet_wait(node: LatchetNode, version: u64) -> i32 {
+    call(std::ptr::null_mut(), || {
+        let node = node_of(node)?;
+        let mut events = node.events();
+        // Subscribe before comparing so updates during settings installation
+        // or before this wait cannot slip through.
+        if node.status().map_version == version {
+            runtime()?.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_secs(3), events.recv()).await;
+            });
+        }
+        Ok(())
+    })
+}
+
+/// Returns 1 only if the current attached resolver permits forwarding
+/// this DNS question to the system resolver. Recheck queued refusals just
+/// before forwarding, since the network may now own the name.
+///
+/// # Safety
+///
+/// `bytes` must be readable for `len` bytes for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_can_forward(
+    node: LatchetNode,
+    bytes: *const u8,
+    len: usize,
+) -> i32 {
+    if bytes.is_null() || len == 0 || len > MTU {
+        return 0;
+    }
+    let mut allowed = false;
+    call(std::ptr::null_mut(), || {
+        // SAFETY: the caller supplies a readable buffer for this call.
+        let message = unsafe { std::slice::from_raw_parts(bytes, len) };
+        let Ok(query) = latchet_tun::dns::parse_query(message) else {
+            return Ok(());
+        };
+        let Some(state) = registry().packet_for(node.raw()) else {
+            return Ok(());
+        };
+        if let Some(dns) = state.dns.get() {
+            let live = dns.lock().unwrap_or_else(|e| e.into_inner());
+            let node = node_of(node)?;
+            allowed = node.runtime_unstable().netmap().is_some_and(|map| {
+                map.version == live.version && !lock_responder(&live.responder).owns(&query.name)
+            });
+        }
+        Ok(())
+    });
+    i32::from(allowed)
+}
+
+fn packet_config(
+    block: LocalBlock,
+    map: Option<&Netmap>,
+    live: Option<&mut LiveDns>,
+) -> Result<String, FfiError> {
+    let mut domains = None;
+    let mut suffix = String::new();
+    let mut targets = Vec::new();
+    if let Some(map) = map {
+        suffix = map.network.suffix.clone();
+        targets = ipv4_route_targets(map.self_node.routes_out.as_deref().unwrap_or_default());
+        // Hosts that route all DNS compare the entire JSON to decide whether
+        // to rebuild the interface. Only split DNS needs per-zone changes.
+        if let Some(dns) = live {
+            dns.apply(map);
+            if cfg!(feature = "packet-extension") {
+                domains = Some(lock_responder(&dns.responder).records().domains().route);
+            }
+        } else if cfg!(feature = "packet-extension") {
+            domains = Some(Records::block_domains(map, block).route);
+        }
+    }
+    let routes = config_routes(block, &targets);
+    #[derive(Serialize)]
+    struct PacketConfigDocument {
+        address: String,
+        prefix_len: u8,
+        mtu: usize,
+        dns: String,
+        dns_port: u16,
+        suffix: String,
+        mapping: String,
+        flow_identities: String,
+        routes: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        domains: Option<Vec<String>>,
+    }
+    let document = PacketConfigDocument {
+        address: block.self_addr().to_string(),
+        prefix_len: 32,
+        mtu: MTU,
+        dns: block.dns().to_string(),
+        dns_port: latchet_tun::dns::PORT,
+        suffix,
+        mapping: block.dynamic().to_string(),
+        flow_identities: block.flow_identities().to_string(),
+        domains,
+        routes,
+    };
+    serde_json::to_string(&document)
+        .map_err(|error| FfiError::internal(format!("Failed to encode config: {error}")))
+}
+
 /// Returns what the host has to configure on its virtual interface as JSON.
 ///
 /// The object carries the interface address with prefix length 32, the MTU,
@@ -896,42 +1048,14 @@ pub unsafe extern "C" fn latchet_packet_config_json(
     call(out_error, || {
         let node_handle = node.raw();
         let node = node_of(node)?;
-        let status = node.status();
-        let suffix = status
-            .network
-            .as_ref()
-            .map(|network| network.suffix.clone())
-            .unwrap_or_default();
         let block = config_block(node_handle, || local_addresses(&node))?;
-        let routes = config_routes(
-            block,
-            &ipv4_route_targets(&node.runtime_unstable().routes()),
-        );
-        #[derive(Serialize)]
-        struct PacketConfigDocument {
-            address: String,
-            prefix_len: u8,
-            mtu: usize,
-            dns: String,
-            dns_port: u16,
-            suffix: String,
-            mapping: String,
-            flow_identities: String,
-            routes: Vec<String>,
-        }
-        let document = PacketConfigDocument {
-            address: block.self_addr().to_string(),
-            prefix_len: 32,
-            mtu: MTU,
-            dns: block.dns().to_string(),
-            dns_port: latchet_tun::dns::PORT,
-            suffix,
-            mapping: block.dynamic().to_string(),
-            flow_identities: block.flow_identities().to_string(),
-            routes,
-        };
-        let encoded = serde_json::to_string(&document)
-            .map_err(|error| FfiError::internal(format!("Failed to encode config: {error}")))?;
+        let attached = registry().packet_for(node_handle);
+        let mut live = attached
+            .as_ref()
+            .and_then(|state| state.dns.get())
+            .map(|dns| dns.lock().unwrap_or_else(|e| e.into_inner()));
+        let map = node.runtime_unstable().netmap();
+        let encoded = packet_config(block, map.as_deref(), live.as_deref_mut())?;
         // SAFETY: the out parameter is checked against null by the helper.
         unsafe { write_string_out(out_json, &encoded, "out_json")? };
         Ok(())
@@ -939,13 +1063,22 @@ pub unsafe extern "C" fn latchet_packet_config_json(
 }
 
 /// Serves new flows until the event queue closes.
-async fn pump_flows(mut events: mpsc::Receiver<Event>, node: Arc<Node>, names: Names) {
+async fn pump_flows(
+    mut events: mpsc::Receiver<Event>,
+    node: Arc<Node>,
+    names: Names,
+    resolver: Arc<Mutex<Responder>>,
+) {
     let mut flows = JoinSet::new();
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(Event::Tcp(flow)) => {
-                    flows.spawn(serve_tcp(flow, node.clone(), names.clone()));
+                    if flow.remote_addr() == std::net::SocketAddr::from((names.block.dns(), latchet_tun::dns::PORT)) {
+                        flows.spawn(crate::sys::serve_dns(flow, resolver.clone()));
+                    } else {
+                        flows.spawn(serve_tcp(flow, node.clone(), names.clone()));
+                    }
                 }
                 Some(Event::Udp(flow)) => {
                     flows.spawn(serve_udp(flow, node.clone(), names.clone()));
@@ -965,16 +1098,15 @@ async fn pump_flows(mut events: mpsc::Receiver<Event>, node: Arc<Node>, names: N
 }
 
 /// Keeps the answerer's names current as network maps arrive.
-async fn watch_netmap(node: Arc<Node>, updates: mpsc::Sender<StackUpdate>, names: Names) {
+async fn watch_netmap(node: Arc<Node>, dns: Arc<Mutex<LiveDns>>) {
     let mut events = node.events();
+    dns.lock().unwrap_or_else(|e| e.into_inner()).refresh(&node);
     while let Some(event) = events.recv().await {
-        if matches!(event, NodeEvent::NetmapApplied { .. }) {
-            // A full channel still has a newer map queued; the stack only needs
-            // the latest names, and dropping this update is safe because the
-            // next one replaces it.
-            let _ = updates.try_send(StackUpdate::DnsRecords(Box::new(dns_records(
-                &node, &names,
-            ))));
+        if matches!(
+            event,
+            NodeEvent::NetmapApplied { .. } | NodeEvent::Lagged { .. }
+        ) {
+            dns.lock().unwrap_or_else(|e| e.into_inner()).refresh(&node);
         }
     }
 }
@@ -1277,6 +1409,30 @@ mod tests {
             pinned: Arc::new(Mutex::new(pinned)),
             writer: None,
         }
+    }
+
+    #[test]
+    fn publishing_a_new_zone_also_changes_the_live_answerer() {
+        let (block, _, mut map) = latchet_tun::dns::block_fixture();
+        let custom = map.names.take();
+        let mut dns = LiveDns {
+            responder: Arc::new(Mutex::new(Responder::for_block(block, 8, 60_000))),
+            names: names_for(block, &[]),
+            version: 0,
+        };
+        let before = packet_config(block, Some(&map), Some(&mut dns)).unwrap();
+        assert!(!lock_responder(&dns.responder).owns("api.example.com"));
+        map.version += 1;
+        map.names = custom;
+        let after = packet_config(block, Some(&map), Some(&mut dns)).unwrap();
+        if cfg!(feature = "packet-extension") {
+            assert_ne!(before, after);
+        } else {
+            assert_eq!(before, after);
+        }
+        let resolver = lock_responder(&dns.responder);
+        assert!(resolver.owns("api.example.com"));
+        assert!(!resolver.owns("other.api.example.com"));
     }
 
     /// The host routes the one local block and the routed targets. A peer adds

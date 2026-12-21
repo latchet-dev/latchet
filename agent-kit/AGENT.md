@@ -1,6 +1,6 @@
 # Add Latchet to a project
 
-For coding agents without Agent Skills support. If yours supports skills, load
+For agents without Agent Skills support. If yours supports skills, load
 [Latchet agent skill](skills/latchet/SKILL.md) instead.
 
 Latchet puts a process on a private network, with no root and no public port.

@@ -22,6 +22,8 @@ The SDK and CLI use Apache-2.0. The server and relay use AGPL-3.0.
 
 ## Install
 
+[Install the Android app](docs/operator/android.md) to reach private services through the phone’s VPN.
+
 Add a Linux, macOS, or Windows host to the hosted service at
 [app.latchet.dev](https://app.latchet.dev) with one command:
 
@@ -77,7 +79,7 @@ and [Operating a relay](docs/operator/relay.md).
 | `crates/latchet-server/`, `crates/latchet-relay/` | The control server and the relay | AGPL-3.0-only |
 | `bindings/` | The Python and Node.js SDKs (native extensions on the Rust SDK) and the Go, Kotlin and Swift SDKs (on the C ABI) | Apache-2.0 |
 | `docs/`, `site/` | Guides, references, the protocol spec and the documentation site | Apache-2.0 |
-| `agent-kit/` | The guide and skill for coding agents | Apache-2.0 |
+| `agent-kit/` | The guide and skill for agents | Apache-2.0 |
 | `lab/` | Container network lab with real nodes, relays and servers, plus benchmarks | Apache-2.0; `lab/evil-server/` AGPL-3.0-only |
 | `fuzz/` | Fuzz targets for every parser of network input | Apache-2.0 |
 | `examples/` | Small programs that use the SDK | Apache-2.0 |
@@ -98,4 +100,4 @@ generated from this repository by `scripts/sync-mirrors.sh`.
 
 Run `make check` before you send a change. [CONTRIBUTING.md](CONTRIBUTING.md)
 explains the process, and [AGENTS.md](AGENTS.md) the rules for people and
-coding agents.
+agents.

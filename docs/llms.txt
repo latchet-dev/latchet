@@ -8,7 +8,7 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6
 
 ## Start here
 
-- [Add Latchet to a project](AGENT.md): The short page for a coding agent without skill support: the rules, the five commands that matter and an index of the reference pages.
+- [Add Latchet to a project](AGENT.md): The short page for an agent without skill support: the rules, the five commands that matter and an index of the reference pages.
 - [Latchet agent skill](skill/SKILL.md): The integration workflow as an Agent Skill, with references and tools.
 - [Quick start](quickstart.md): Join two Python processes to a hosted network and reach one from the other; the self-hosted server walkthrough follows.
 
@@ -55,6 +55,7 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6
 ## Operate
 
 - [Install a Latchet node](operator/install.md): Join a Linux, macOS or Windows host to a network with the installer: sign in from the browser, or use a join key for unattended installs.
+- [Latchet for Android](operator/android.md): Install the APK, join a network and reach private services through the phone's VPN.
 - [Run a Latchet node in Kubernetes](operator/kubernetes.md): One manifest runs one node in a cluster.
 - [Kubernetes operator](operator/kubernetes-operator.md): Publish Kubernetes Services, inject sidecars, reach private nodes and offer routes through Connectors.
 - [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
@@ -94,7 +95,8 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6
 Each file below holds several pages with their sources marked, for a reader that cannot follow links. Every file fits in one model context.
 
 - [llms-full-onboarding.txt](llms-full-onboarding.txt): Add Latchet to a project: AGENT.md to quickstart.md
-- [llms-full-sdk-cli.txt](llms-full-sdk-cli.txt): SDK, CLI and C library reference: reference/api-rust.md to c-abi.md
+- [llms-full-sdk-cli-1.txt](llms-full-sdk-cli-1.txt): SDK, CLI and C library reference (part 1): reference/api-rust.md to stability.md
+- [llms-full-sdk-cli-2.txt](llms-full-sdk-cli-2.txt): SDK, CLI and C library reference (part 2): c-abi.md
 - [llms-full-recipes.txt](llms-full-recipes.txt): Recipes: reference/recipe-fastapi.md to reference/recipe-sub-agents.md
 - [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to threat-model.md
 - [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to resource-usage.md

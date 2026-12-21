@@ -84,5 +84,5 @@ word in the last column.
 | The servers that terminate public ingress | edge servers | 边缘节点 | エッジサーバー | |
 | Ending a key or token's validity | revoke | 撤销 | 取り消す | `吊销` |
 | A value stored in a CI platform's settings | secret | secret | secret | |
-| AI tools that write code | coding agent | coding agent | coding agent | `编码 agent`, `编程 agent` |
+| AI tools that work in a project or on a machine for you | agent | Agent | Agent | `coding agent`, `编码 agent`, `编程 agent` |
 | Kept in English in every language | TUN, DNS, SDK, CLI, skill, prompt, PAC | | | |
