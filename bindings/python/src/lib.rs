@@ -9,6 +9,7 @@ mod conn;
 mod error;
 mod events;
 mod node;
+mod runtime;
 #[cfg(feature = "track-alloc")]
 #[path = "../../../crates/latchet-ffi/src/track_alloc.rs"]
 mod track_alloc;
@@ -36,7 +37,8 @@ pub(crate) fn spawn_py_future<'py>(
     py: Python<'py>,
     future: std::pin::Pin<Box<dyn std::future::Future<Output = PyResult<Py<PyAny>>> + Send>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    pyo3_async_runtimes::tokio::future_into_py(py, future)
+    runtime::ensure_running()?;
+    pyo3_async_runtimes::generic::future_into_py::<runtime::Bridge, _, _>(py, future)
 }
 
 /// Converts a typed async method into a Python awaitable through one shared
@@ -110,6 +112,7 @@ fn _latchet(module: &Bound<'_, PyModule>) -> PyResult<()> {
         .worker_threads(worker_threads_from_env(DEFAULT_WORKER_THREADS))
         .enable_all();
     pyo3_async_runtimes::tokio::init(runtime);
+    runtime::register(module.py())?;
     if let Ok(filter) = std::env::var("LATCHET_LOG") {
         if let Ok(targets) = filter.parse::<tracing_subscriber::filter::Targets>() {
             use tracing_subscriber::layer::SubscriberExt;
