@@ -328,7 +328,7 @@ impl CrossOrgGate {
                 files.push(path);
             }
         }
-        files.sort();
+        files.sort_unstable();
         let mut inner = self
             .inner
             .lock()

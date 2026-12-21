@@ -725,10 +725,14 @@ pub fn overcommitted_grants(
         keys.insert(key);
         *limit = (*limit).min(max_members);
     }
-    grants
-        .into_iter()
-        .filter_map(|(id, (keys, limit))| (keys.len() > usize::from(limit)).then_some(id))
-        .collect()
+    // Inserted, not collected: collecting a set compiles in a stable sort.
+    let mut overcommitted = BTreeSet::new();
+    for (id, (keys, limit)) in grants {
+        if keys.len() > usize::from(limit) {
+            overcommitted.insert(id);
+        }
+    }
+    overcommitted
 }
 
 /// Computes the ports one node may reach on each of its peers under a

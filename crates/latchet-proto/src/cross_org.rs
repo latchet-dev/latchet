@@ -243,7 +243,7 @@ fn decode_subjects(r: &mut Reader<'_>) -> Result<Vec<NodeId>, CrossOrgError> {
     // Subjects are signed sorted with no duplicates: any other order is a
     // re-encoding of a different object than the one both keys signed.
     let mut sorted = subjects.clone();
-    sorted.sort();
+    sorted.sort_unstable();
     sorted.dedup();
     if subjects != sorted {
         return Err(CrossOrgError::NotSorted);
@@ -281,7 +281,7 @@ fn decode_services(r: &mut Reader<'_>) -> Result<Vec<ServiceEntry>, CrossOrgErro
         services.push(ServiceEntry { target, port });
     }
     let mut sorted = services.clone();
-    sorted.sort();
+    sorted.sort_unstable();
     sorted.dedup();
     if services != sorted {
         return Err(CrossOrgError::NotSorted);
@@ -593,7 +593,7 @@ impl CrossOrgRevocation {
             entries.push(entry);
         }
         let mut sorted = entries.clone();
-        sorted.sort();
+        sorted.sort_unstable();
         sorted.dedup();
         if entries != sorted {
             return Err(CrossOrgError::NotSorted);

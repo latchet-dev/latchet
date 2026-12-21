@@ -1024,7 +1024,7 @@ impl DirectPath {
             .values()
             .filter_map(|state| state.selected)
             .collect();
-        paths.sort();
+        paths.sort_unstable();
         paths.dedup();
         paths
     }
@@ -2558,7 +2558,9 @@ impl DirectPath {
         now: Instant,
         ips: impl IntoIterator<Item = IpAddr>,
     ) -> bool {
-        let next: BTreeSet<IpAddr> = ips.into_iter().collect();
+        // Extended, not collected: collecting a set compiles in a stable sort.
+        let mut next = BTreeSet::new();
+        next.extend(ips);
         if next == self.observed_ips {
             return false;
         }
@@ -2753,7 +2755,7 @@ pub(crate) fn select_bounded_candidates(
             unique.push(endpoint.clone());
         }
     }
-    unique.sort_by_key(|endpoint| publish_sort_key_with(endpoint, temporary_v6));
+    unique.sort_unstable_by_key(|endpoint| publish_sort_key_with(endpoint, temporary_v6));
     if unique.len() <= MAX_CANDIDATES {
         return unique;
     }
