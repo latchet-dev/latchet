@@ -344,6 +344,9 @@ func (s *Session) record(peer wire.NodeID, inbound bool, proto wire.Proto, port 
 	s.event(Event{Peer: peer, Inbound: inbound, Proto: proto, Port: port, Result: result, Time: uint64(time.Now().Unix())})
 }
 
+// Drop counts a datagram that was lost outside the session.
+func (s *Session) Drop(reason Drop) { s.dropped(reason) }
+
 func (s *Session) dropped(reason Drop) { s.drops[reason].Add(1) }
 
 // Dropped returns how many datagrams were lost for a reason.

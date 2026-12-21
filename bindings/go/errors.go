@@ -9,6 +9,16 @@ import (
 // that has been closed.
 var ErrClosed = errors.New("latchet: closed")
 
+// Status codes of the C ABI, which both implementations mirror on the Error a call
+// returns.
+const (
+	statusOK              int32 = 0
+	statusError           int32 = 1
+	statusInvalidArgument int32 = 2
+	statusTimeout         int32 = 3
+	statusUnsupported     int32 = 4
+)
+
 // Error is a failure from the node or the network.
 //
 // It carries the stable protocol error code, one sentence about what happened

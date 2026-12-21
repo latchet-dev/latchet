@@ -320,6 +320,12 @@ var (
 	ErrDiscoverySignature = errors.New("the discovery document signature is not valid")
 )
 
+// Pins reports whether the join key names this server key.
+func (k ShortKey) Pins(key NodeID) bool {
+	hash := sha256.Sum256(key[:])
+	return bytes.Equal(hash[:16], k.fingerprint[:])
+}
+
 // Resolve checks a discovery document against the short key and returns the
 // full join key. The fingerprint in the short key pins the server key, so the
 // web server that delivered the document cannot substitute another network.
@@ -354,7 +360,7 @@ func (k ShortKey) Resolve(document []byte) (JoinToken, error) {
 		}
 		token.Endpoints = append(token.Endpoints, endpoint)
 	}
-	if hash := sha256.Sum256(key[:]); !bytes.Equal(hash[:16], k.fingerprint[:]) {
+	if !k.Pins(key) {
 		return JoinToken{}, ErrDiscoveryKey
 	}
 	if !key.Verify(tagged("join-discovery/1", payload), signature) {

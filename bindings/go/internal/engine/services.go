@@ -1,0 +1,410 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"latchet.dev/latchet/internal/session"
+	"latchet.dev/latchet/internal/wire"
+)
+
+const (
+	probeInterval      = 10 * time.Second
+	probeTimeout       = 2 * time.Second
+	resolveTimeout     = 3 * time.Second
+	maxExposed         = 1024
+	forwardConnections = 256
+	maxWhois           = 4096
+	maxEndpointText    = 128
+	copyBuffer         = 64 << 10
+)
+
+// services are the local listeners the node has open.
+type services struct {
+	mu     sync.Mutex
+	open   map[io.Closer]bool
+	closed bool
+}
+
+func (s *services) add(c io.Closer) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if s.open == nil {
+		s.open = map[io.Closer]bool{}
+	}
+	s.open[c] = true
+	return true
+}
+
+func (s *services) remove(c io.Closer) {
+	s.mu.Lock()
+	delete(s.open, c)
+	s.mu.Unlock()
+}
+
+func (s *services) close() {
+	s.mu.Lock()
+	s.closed = true
+	open := s.open
+	s.open = nil
+	s.mu.Unlock()
+	for c := range open {
+		c.Close()
+	}
+}
+
+// halfCloser is a connection whose directions end one by one.
+type halfCloser interface {
+	io.ReadWriteCloser
+	CloseWrite() error
+}
+
+var copyBuffers = sync.Pool{New: func() any { return new([copyBuffer]byte) }}
+
+type onlyReader struct{ io.Reader }
+
+type onlyWriter struct{ io.Writer }
+
+// splice carries bytes both ways until both directions are over. A direction
+// that breaks ends the other one too.
+func splice(a, b halfCloser) {
+	var broken sync.Once
+	pump := func(to, from halfCloser) {
+		buffer := copyBuffers.Get().(*[copyBuffer]byte)
+		defer copyBuffers.Put(buffer)
+		// Hiding the other methods keeps the pooled buffer in use.
+		_, err := io.CopyBuffer(onlyWriter{to}, onlyReader{from}, buffer[:])
+		if err == nil {
+			err = to.CloseWrite()
+		}
+		if err != nil {
+			broken.Do(func() {
+				a.Close()
+				b.Close()
+			})
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pump(a, b)
+	}()
+	pump(b, a)
+	<-done
+	a.Close()
+	b.Close()
+}
+
+// parseLocal checks the address of a local service.
+func parseLocal(text string) (string, *wire.Error) {
+	text = strings.TrimSpace(text)
+	if len(text) <= maxEndpointText {
+		if _, err := netip.ParseAddrPort(text); err == nil {
+			return text, nil
+		}
+	}
+	host, port, err := net.SplitHostPort(text)
+	if number, bad := strconv.ParseUint(port, 10, 16); err == nil && bad == nil && number != 0 && validHost(host) {
+		return text, nil
+	}
+	return "", wire.Errorf(wire.CodeInvalidArgument, "The local address is not a usable address.").
+		WithHint("Write the address as HOST:PORT, with an IP address or a DNS name, for example 127.0.0.1:8000 or web.shop.svc:80.")
+}
+
+func validHost(host string) bool {
+	name := strings.TrimSuffix(host, ".")
+	if name == "" || len(name) > maxTargetName || strings.Trim(name, "0123456789.") == "" {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' ||
+			strings.ContainsFunc(label, func(c rune) bool {
+				return (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_'
+			}) {
+			return false
+		}
+	}
+	return true
+}
+
+// Listener is a published TCP port whose connections the application accepts.
+type Listener struct {
+	node     *Node
+	listener *session.TCPListener
+	once     sync.Once
+}
+
+// Listen publishes a TCP port.
+func (n *Node) Listen(ctx context.Context, port uint16) (*Listener, *wire.Error) {
+	return n.listen(ctx, port, nil)
+}
+
+func (n *Node) listen(ctx context.Context, port uint16, backend session.Backend) (*Listener, *wire.Error) {
+	listener, err := n.session.ListenTCP(port, backend)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.announce(ctx, service{wire.TCP, port}); err != nil {
+		listener.Close()
+		return nil, err
+	}
+	return &Listener{node: n, listener: listener}, nil
+}
+
+// Accept waits for the next connection.
+func (l *Listener) Accept(timeout <-chan time.Time) (*session.Incoming, *wire.Error) {
+	return l.listener.Accept(timeout)
+}
+
+// Close withdraws the port. Connections that were accepted stay open.
+func (l *Listener) Close() {
+	l.once.Do(func() {
+		l.listener.Close()
+		l.node.withdraw(service{wire.TCP, l.listener.Port()})
+	})
+}
+
+// exposed is a published port in front of a local service.
+type exposed struct {
+	listener *Listener
+	stop     context.CancelFunc
+	node     *Node
+}
+
+func (e *exposed) Close() error {
+	e.stop()
+	e.listener.Close()
+	e.node.services.remove(e)
+	return nil
+}
+
+// backendConn gives its place back when it is closed.
+type backendConn struct {
+	*net.TCPConn
+	release func()
+}
+
+func (c *backendConn) Close() error {
+	c.release()
+	return c.TCPConn.Close()
+}
+
+var errFull = errors.New("too many connections")
+
+func dialLocal(ctx context.Context, address string) (*net.TCPConn, error) {
+	resolved, cancel := context.WithTimeout(ctx, resolveTimeout)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(resolved, "tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	return conn.(*net.TCPConn), nil
+}
+
+// Expose publishes a port and forwards its connections to a local service.
+func (n *Node) Expose(ctx context.Context, port uint16, local string) (io.Closer, *wire.Error) {
+	address, err := parseLocal(local)
+	if err != nil {
+		return nil, err
+	}
+	var used atomic.Int32
+	listener, err := n.listen(ctx, port, func(ctx context.Context) (net.Conn, error) {
+		release := sync.OnceFunc(func() { used.Add(-1) })
+		if used.Add(1) > maxExposed {
+			release()
+			return nil, errFull
+		}
+		conn, err := dialLocal(ctx, address)
+		if err != nil {
+			release()
+			return nil, err
+		}
+		return &backendConn{conn, release}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	probing, stop := context.WithCancel(n.ctx)
+	e := &exposed{listener: listener, stop: stop, node: n}
+	started := n.services.add(e) &&
+		n.run(func() { n.serveExposed(listener) }) &&
+		n.run(func() { n.probe(probing, service{wire.TCP, port}, address) })
+	if !started {
+		e.Close()
+		return nil, cancelled()
+	}
+	return e, nil
+}
+
+func (n *Node) serveExposed(listener *Listener) {
+	for {
+		in, err := listener.Accept(nil)
+		if err != nil {
+			return
+		}
+		backend := in.Backend.(*backendConn)
+		if !n.run(func() {
+			source := addressKey(backend.LocalAddr())
+			n.remember(source, in.Peer)
+			splice(in.Stream, backend)
+			n.forget(source)
+		}) {
+			in.Stream.Close()
+			backend.Close()
+		}
+	}
+}
+
+// probe keeps the network informed whether the local service answers.
+func (n *Node) probe(ctx context.Context, s service, address string) {
+	for {
+		n.mu.Lock()
+		silent := n.silent
+		n.mu.Unlock()
+		if !silent {
+			limited, cancel := context.WithTimeout(ctx, probeTimeout)
+			conn, err := dialLocal(limited, address)
+			cancel()
+			if err == nil {
+				conn.Close()
+			}
+			if ctx.Err() == nil {
+				n.setHealth(s, err == nil)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(probeInterval):
+		}
+	}
+}
+
+func addressKey(addr net.Addr) string {
+	if tcp, ok := addr.(*net.TCPAddr); ok {
+		address := tcp.AddrPort()
+		return netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String()
+	}
+	return addr.String()
+}
+
+func (n *Node) remember(source string, peer *wire.Peer) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.whois) >= maxWhois {
+		for stale := range n.whois {
+			delete(n.whois, stale)
+			break
+		}
+	}
+	n.whois[source] = peer
+}
+
+func (n *Node) forget(source string) {
+	n.mu.Lock()
+	delete(n.whois, source)
+	n.mu.Unlock()
+}
+
+// Whois tells which member is behind a connection an exposed service accepted.
+func (n *Node) Whois(source netip.AddrPort) (*wire.Peer, *wire.Error) {
+	n.mu.Lock()
+	peer := n.whois[netip.AddrPortFrom(source.Addr().Unmap(), source.Port()).String()]
+	n.mu.Unlock()
+	if peer == nil {
+		return nil, wire.Errorf(wire.CodeNotFound, "No network peer is using the local address %s.", source).
+			WithHint("Pass the local peer address accepted by your service; whois only tracks connections forwarded through an exposed TCP service.")
+	}
+	return peer, nil
+}
+
+// localListener accepts connections of local programs.
+type localListener struct {
+	net.Listener
+	node *Node
+	once sync.Once
+}
+
+func (l *localListener) Close() error {
+	l.once.Do(func() {
+		l.Listener.Close()
+		l.node.services.remove(l)
+	})
+	return nil
+}
+
+// serveLocal runs a loopback listener with a bound on its connections.
+func (n *Node) serveLocal(listener net.Listener, limit int, serve func(*net.TCPConn)) (*localListener, *wire.Error) {
+	l := &localListener{Listener: listener, node: n}
+	places := make(chan struct{}, limit)
+	accept := func() {
+		for {
+			conn, err := listener.Accept()
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if err != nil {
+				// Most likely out of descriptors, which passes.
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			select {
+			case places <- struct{}{}:
+			default:
+				conn.Close()
+				continue
+			}
+			if !n.run(func() {
+				defer func() { <-places }()
+				defer conn.Close()
+				// A stopping node does not wait for local programs.
+				defer context.AfterFunc(n.ctx, func() { conn.Close() })()
+				serve(conn.(*net.TCPConn))
+			}) {
+				conn.Close()
+				<-places
+			}
+		}
+	}
+	if !n.services.add(l) || !n.run(accept) {
+		l.Close()
+		return nil, cancelled()
+	}
+	return l, nil
+}
+
+// Forward listens on a loopback port and carries its connections to a member.
+// It returns the port it listens on.
+func (n *Node) Forward(localPort uint16, target string, port uint16) (io.Closer, uint16, *wire.Error) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(localPort)})
+	if err != nil {
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return nil, 0, wire.Errorf(wire.CodeIoError, "Local port %d is already in use.", localPort).
+				WithHint("Pick another local port, or stop the program already listening on it.")
+		}
+		return nil, 0, wire.Errorf(wire.CodeIoError, "Could not bind the local forward address: %v.", err)
+	}
+	l, failure := n.serveLocal(listener, forwardConnections, func(local *net.TCPConn) {
+		stream, err := n.Dial(n.ctx, target, port)
+		if err != nil {
+			return
+		}
+		splice(local, stream)
+	})
+	if failure != nil {
+		return nil, 0, failure
+	}
+	return l, uint16(listener.Addr().(*net.TCPAddr).Port), nil
+}

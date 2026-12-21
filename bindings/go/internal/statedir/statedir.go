@@ -75,6 +75,10 @@ type Dir struct {
 // Memory returns the state of an ephemeral node.
 func Memory() *Dir { return &Dir{} }
 
+// Peek returns the saved registration of a directory without locking it or
+// creating anything, or nil when there is none.
+func Peek(path string) (*State, error) { return (&Dir{path: path}).Load() }
+
 // Open locks a state directory for this process and creates it when needed.
 func Open(path string) (*Dir, error) {
 	if err := createPrivateDir(path); err != nil {
