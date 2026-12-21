@@ -1205,7 +1205,9 @@ child it created.
 - **Same host, different process.** The node key and state file are owner-only
   on the filesystem, and the CLI daemon socket is owner-only, so another user
   on the same host cannot act as the node. A process running as the same user
-  can, unless the platform isolates it.
+  can, unless the platform isolates it. On Windows the installed service runs
+  as SYSTEM; its pipe also admits administrators and the one account that ran
+  the installer, which can then control the node but not read its key.
 - **TUN mode.** The TUN device delivers decrypted IP packets to the host
   network stack. Any local process that can read the interface, and anyone with
   root on that host, sees the traffic. TUN mode is a convenience for tools that
