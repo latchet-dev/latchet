@@ -28,6 +28,7 @@ to be interpreted as described in RFC 2119.
 | [Network lock (experimental)](spec/lock.md) | Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations |
 | [Approval log](spec/approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
 | [Cross-organization authorization](spec/cross-org.md) | Cross-organization authorization: doubly signed grants, revocations, connector validation |
+| [IoT edge](spec/iot-edge.md) | IoT edge: device link over TLS 1.3 with pinned ECDSA P-256 keys, enrollment, revocation, limits, default deny at the edge |
 | [Multi-replica services](spec/multi-replica-services.md) | One service name backed by up to 8 independent nodes, health-aware selection and failover |
 | [Error codes](spec/errors.md) | Complete wire error code table and numeric code mappings |
 
@@ -444,14 +445,18 @@ encodes to the 213-character token shown at the top of section 6.1. Nodes dial
 * Servers store only `SHA-256(decoded secret)` and verify in constant time.
 * A join key fixes `tags`, `ephemeral`, `ttl`, `max_uses` (`1` when
   non-reusable), and an optional `delegable` scope (`tags`, `max_ttl`,
-  `max_children`).
+  `max_children`, and `persistent`, which also allows persistent children).
 * `ttl` is the key's lifetime from creation. A node the key admits expires at
   `first_registration + ttl`.
 * Only new NodeId registrations consume a use (`ephemeral: true` in `register` is
   advisory; server policy determines ephemerality).
 * Delegated tokens minted via `mint_child_key` ([Control channel](spec/control.md) section
-  6.8) are one level deep, always `ephemeral`, never delegable, and revoked when
-  the parent expires or is removed.
+  6.8) are one level deep, never delegable, and revoked when the parent expires
+  or is removed. They are `ephemeral` unless the parent's scope allows
+  persistent children and the request asks for one: a persistent child token
+  admits exactly one node, which is not ephemeral and has no expiry of its own,
+  and which an administrator can remove on its own without touching the parent
+  or its other children. A locked network supports neither kind.
 
 Errors: `join_secret_invalid`, `join_secret_expired`, `join_secret_revoked`,
 `join_secret_exhausted`, `delegation_denied`, `delegation_tag_denied`,
@@ -931,17 +936,28 @@ Parameters:
 |---|---|---|---|
 | `tags` | array of string | required | 1..16 unique tags inside caller's delegation scope |
 | `ttl` | integer | required | `1..2592000` seconds, within caller scope's `max_ttl` |
-| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children` |
+| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children`; exactly `1` when `persistent` is true |
+| `persistent` | bool | optional | Default `false`. When true the token admits one persistent child; the caller's scope must allow persistent children. A client omits the member when it is false |
 
 Result:
 
 | Member | Type | Meaning |
 |---|---|---|
 | `token` | string | Complete join key ([Identity and credentials](spec/identity.md) section 6.1) |
-| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at` |
+| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at`; for a persistent child, the parent's `expires_at` |
 
-Minted tokens admit `ephemeral`, non-delegable nodes whose membership ends when
-the parent is removed or expires.
+Minted tokens admit non-delegable nodes whose membership ends when the parent is
+removed or expires. Without `persistent` the node is `ephemeral` and expires
+`ttl` seconds after the mint, capped at the parent's expiry. With `persistent`
+the node is not ephemeral and has no expiry of its own: it stays a member
+across disconnects and restarts until an administrator removes it or its
+parent, or the parent expires. `ttl` then bounds only how long the token admits
+a node. A persistent request without a persistent scope fails with
+`delegation_denied`. The server records every persistent child token, and every
+administrative removal of a persistent child, in the approval log
+([Approval log](spec/approvals.md) section 2) before the change takes effect.
+Persistent and ephemeral children count toward the same `max_children` limit,
+at most 256.
 
 Rate limit: a burst of 256 per connection (the largest child limit), then 1 per
 second.

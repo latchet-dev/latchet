@@ -1,0 +1,206 @@
+# IoT edge
+
+An IoT edge is a node that stands in for microcontrollers on its local network.
+Each device appears in the network as its own node, with its own name, tags,
+published ports and policy grants, but the device itself only speaks a small
+TLS protocol to the edge. This document specifies the device link, how a
+device is enrolled and revoked, the limits, and what the edge enforces.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Roles
+
+| Role | Meaning |
+|---|---|
+| device | A microcontroller with a TCP/IP stack and TLS 1.3, such as an ESP32 running ESP-IDF |
+| edge | A node on the device's local network that runs the device listener |
+| child | The persistent child node that represents one device ([Control channel](control.md) section 6.8) |
+| person | Someone with a shell on the edge host who approves devices |
+| administrator | Someone with the control plane's admin socket or panel |
+
+The edge joins with a join key whose delegation scope allows persistent
+children ([Identity and credentials](identity.md) section 6.2). On a
+self-hosted server the administrator creates it with `latchet-server admin key
+create --delegable-tags TAGS --delegable-max-ttl TTL --delegable-max-children N
+--delegable-persistent`. A locked network does not support an edge.
+
+For every approved device the edge mints one persistent child token, generates
+the child's Ed25519 node key, and runs the child node in its own process with
+the key in the edge's state directory. The edge holds every child key; a device
+never holds a Latchet key and never talks to the control plane, a relay or a
+peer.
+
+## 2. Device link
+
+### 2.1 Transport
+
+* TCP to one address and port the operator configures on the edge. There is no
+  default address and no discovery protocol.
+* TLS 1.3 only. TLS 1.2 and below, 0-RTT, session resumption, pre-shared keys
+  and certificate compression MUST be refused.
+* Cipher suite `TLS_AES_128_GCM_SHA256`. Key exchange group `x25519`.
+  Signature scheme `ecdsa_secp256r1_sha256` (`0x0403`). Nothing else is offered
+  or accepted.
+* ALPN `latchet-dev/1`. A session that negotiates no ALPN or another one is
+  closed after the handshake.
+* Mutual authentication: the edge requests a client certificate and a session
+  without one is closed.
+
+This link is the only place Latchet uses ECDSA P-256, because the hardware and
+TLS stacks of small devices support it and not Ed25519. Node identities,
+sessions and every other channel stay Ed25519.
+
+### 2.2 Keys and pinning
+
+Each side presents one self-signed X.509 v3 DER certificate of at most 1024
+bytes carrying an ECDSA P-256 SubjectPublicKeyInfo (`1.2.840.10045.2.1` with
+`1.2.840.10045.3.1.7`, uncompressed point). As in [Identity and
+credentials](identity.md) section 7, only the public key is used: subject,
+issuer, serial number, validity and extensions MUST NOT influence identity or
+authorization. A receiver requires byte-for-byte equality of the
+SubjectPublicKeyInfo with the pinned key and verifies `CertificateVerify`.
+
+* The device generates its P-256 key on first boot from its hardware random
+  number generator and keeps it in encrypted non-volatile storage (on ESP32,
+  NVS with flash encryption). A device without flash encryption SHOULD refuse
+  to enroll.
+* The edge generates its P-256 device-link key once and keeps it in its state
+  directory with owner-only permissions.
+* The device pins the edge key. It SHOULD be provisioned with it when the
+  firmware is flashed; otherwise the device pins the key it sees during
+  enrollment (section 3), and the claim code lets the person detect a different
+  edge.
+* The edge pins the keys of approved devices. An unknown key is accepted only
+  while claim mode is open (section 3) and only for a claim request.
+
+A device presents the same key to the edge every time; the SNI it sends, if
+any, MUST NOT affect authentication.
+
+### 2.3 Sessions and requests
+
+One TLS session carries one stream. There are no multiplexing frames: a device
+that needs two streams opens two sessions. A device has at most 2 sessions at a
+time; the edge closes a third right after the handshake.
+
+After the handshake the device sends one request, at most 258 bytes, within 10
+seconds. All integers are big-endian.
+
+| Byte | Field | Meaning |
+|---|---|---|
+| 0 | `version` | `1`; any other value closes the session |
+| 1 | `kind` | `1` dial, `2` accept, `3` claim; any other value closes the session |
+
+`dial` (`kind` 1) is followed by `port` u16, `len` u8 (`1..253`) and `len`
+bytes of target: a node name, a name under the network suffix, or a service
+name, as a peer would dial it. The edge opens a stream from the device's child
+node to that target and port and answers with the status byte of [Peer
+sessions](session.md) section 3. After `0x00` the session carries the stream's
+bytes both ways; any other status closes the session.
+
+`accept` (`kind` 2) is followed by `port` u16, which MUST be one of the
+device's published ports. The session then waits for one inbound stream to
+that port. When a peer's stream arrives, the edge sends `0x00`, `len` u8 and
+`len` bytes of the peer's node name, and the session carries that stream. For a
+port the device does not publish the edge answers `0x02` and closes. A peer
+stream that arrives while no accept session waits for its port is refused with
+`0x03`; the edge does not buffer it.
+
+`claim` (`kind` 3) has no fields. The edge answers one byte and closes:
+`0x00` approved, `0x01` pending, `0x03` refused because the pending list is
+full. These claim answers are not the stream status bytes. Section 3 defines
+when each is sent.
+
+When the device closes its sending side, the edge half-closes the stream, and
+the other way round. Closing the TLS session ends the stream. The device opens
+a new session for the next stream; a device that serves inbound streams keeps
+one accept session open.
+
+TLS records the edge sends carry at most 4096 bytes of plaintext, so the
+device's receive buffer can stay small. Devices SHOULD send records of the
+same size. The edge accepts records up to the TLS 1.3 maximum.
+
+## 3. Enrollment
+
+1. The device boots without an approval and repeatedly opens a session and
+   sends `claim`, at most once every 5 seconds.
+2. A person opens claim mode on the edge host, for at most 10 minutes. Outside
+   claim mode an unknown device key fails the handshake.
+3. In claim mode the edge records the claim as pending: the device's public
+   key, its source address and when it was first and last seen. It answers
+   `0x01` (pending) and closes. A repeated claim from the same key refreshes
+   the entry instead of adding one. A pending entry expires 10 minutes after
+   the last claim.
+4. Both sides compute the claim code: the first 40 bits of
+   `SHA-256(device SPKI DER || edge SPKI DER)` in RFC 4648 base32 without
+   padding, shown as two groups of four characters. The device shows it on its
+   console or display, the edge lists it with the pending entry.
+5. The person compares the codes and approves the entry on the edge host,
+   choosing the device's name, tags (inside the edge's scope) and up to 4
+   published ports. A code that differs means the device saw another edge key;
+   the person must not approve it.
+6. On approval the edge mints a persistent child token, generates the child's
+   node key, starts the child with the chosen name, tags and published ports,
+   and stores the device key with the child. Its next `claim` is answered
+   `0x00`. A device that pinned the edge key during enrollment keeps it from
+   then on, and then sends `dial` and `accept` requests.
+
+Approval exists only on the edge host. A device cannot approve itself, and
+nothing reachable over the network can approve a device.
+
+## 4. Revocation
+
+* An administrator removes the device's child node (`latchet-server admin node
+  remove NAME`, or the panel). The child's control session ends with
+  `node_removed`; the edge then deletes the child's node key and the device's
+  pinned key and closes the device's sessions. The device's next handshake
+  fails as an unknown key. Peers lose the child within the 5-second map
+  enforcement deadline of [Peer sessions](session.md) section 8.
+* Removing the edge node removes all of its children and revokes their unused
+  tokens.
+* A person can forget a device on the edge host. The edge then deletes the
+  device's pinned key, stops the child and prints the administrator command
+  that removes the child node; removing a node stays on the administrator's
+  side.
+* A device that generates a new key enrolls again as a new device.
+
+Every persistent child token and every administrator removal of a persistent
+child is an entry in the [Approval log](approvals.md).
+
+## 5. Default deny at the edge
+
+* A device acts only as its own child node. The edge checks each `dial` against
+  the child's compiled allow list before it opens the stream, and the
+  destination checks it again, as for any node.
+* Inbound streams reach a device only on its published ports and only from
+  peers its allow list admits.
+* Devices never reach each other, the edge node or the edge host's own
+  network except through the private network under policy. The edge does not
+  bridge or route between devices.
+* The device listener is the only socket the edge opens for devices. It binds
+  to the configured local address and is never published into the network.
+
+## 6. Limits
+
+| Limit | Value |
+|---|---|
+| devices per edge | 256 (the delegation's `max_children`, at most 256) |
+| pending claims | 16; a claim beyond them is answered `0x03` and closed |
+| pending claim lifetime | 10 minutes after the last claim |
+| claim mode | at most 10 minutes per opening |
+| claim requests per device | 1 per 5 seconds |
+| sessions per device | 2 |
+| TLS handshakes in progress | 32 per edge, 4 per source address |
+| TLS handshake timeout | 10 s |
+| request size / deadline | 258 bytes / 10 s after the handshake |
+| certificate size | 1024 bytes |
+| plaintext per record the edge sends | 4096 bytes |
+| published ports per device | 4 |
+| TCP keepalive | after 60 s idle, every 10 s, 3 probes |
+
+## 7. Security considerations
+
+The edge holds every child's node key and sees device traffic in plaintext
+between the device link and the child's session. See [Threat
+model](../threat-model.md) section 6.3 for what a compromised edge can and
+cannot do.

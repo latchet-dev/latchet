@@ -80,6 +80,7 @@ Measured SDK footprint on `v0.2.0` (minimal host integration delta): Rust adds 6
 - [Network lock (experimental)](spec/lock.md): Network lock (experimental): signed grants, member declarations, signed policies, node and server obligations
 - [Approval log](spec/approvals.md): Approval log: append-only leaves, checkpoints, Merkle tree and verification
 - [Cross-organization authorization](spec/cross-org.md): Cross-organization authorization: doubly signed grants, revocations, connector validation
+- [IoT edge](spec/iot-edge.md): IoT edge: device link over TLS 1.3 with pinned ECDSA P-256 keys, enrollment, revocation, limits, default deny at the edge
 - [Multi-replica services](spec/multi-replica-services.md): One service name backed by up to 8 independent nodes, health-aware selection and failover
 - [Error codes](spec/errors.md): Complete wire error code table and numeric code mappings
 

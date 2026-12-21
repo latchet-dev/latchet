@@ -822,8 +822,9 @@ or CSV from the **Audit log** page or the REST API. This page is for a
 self-hosted `latchet-server`.
 
 `latchet audit verify` checks a self-hosted approval log export offline. It does
-not contact the server. The log records policy applies, node tag changes, and
-cross-organization approvals and revocations. It holds each document's digest,
+not contact the server. The log records policy applies, node tag changes,
+cross-organization approvals and revocations, and the keys and removals of
+persistent child nodes. It holds each document's digest,
 not the document or any traffic.
 
 ## Check one export
@@ -969,11 +970,18 @@ an attacker gains by compromising one part of a deployment.
    exist only on a local Unix socket created with owner-only permissions. There
    is no path to those operations over the node control channel or SDK. The one
    bounded exception is child-token minting by a node that joined with a
-   delegable key: it can only create shorter lived, narrower identities inside a
-   scope a human set on its own key (section 6.2).
+   delegable key: it can only create narrower identities inside a scope a human
+   set on its own key (section 6.2).
 6. **Internet to gateway.** A public ingress listener is the only port Latchet
    opens to the internet, and it accepts only the source ranges in its policy
    entry. Anyone who can reach it is untrusted.
+7. **Device to IoT edge.** A microcontroller reaches its edge over TLS 1.3 on
+   the local network. Both sides pin each other's ECDSA P-256 public key; the
+   edge accepts an unknown key only while a person has claim mode open, and only
+   into a pending list. Each device is a persistent child node whose Latchet key
+   the edge holds, so the edge, not the device, is the end of the encrypted
+   path into the network ([IoT edge specification](spec/iot-edge.md); section
+   6.3).
 
 ## 3. A compromised control plane
 
@@ -1181,23 +1189,64 @@ may mint child join keys through the control channel:
 - The scope is fixed before the node can use it: which tags a child may carry, the
   longest lifetime and the largest number of live children. The server checks
   every request against it, and the node cannot mint outside it.
-- A child token is always ephemeral, cannot delegate further, and never admits a
-  node that expires after the node that minted it. Removing the parent removes its
-  children and revokes unused child tokens, so removing a whole subtree is one
-  administrator action.
+- A child token cannot delegate further and never admits a node that expires
+  after the node that minted it. It is ephemeral unless the scope allows
+  persistent children; a persistent child token admits one node, and its mint
+  and the child's removal are entries in the approval log. Removing the parent
+  removes its children and revokes unused child tokens, so removing a whole
+  subtree is one administrator action; one persistent child can also be removed
+  on its own.
 - The server shows a minted token only to the node that asked for it, and only
   once.
 
 Consequence: **a compromised delegating node can mint child identities inside its
 scope and leak their tokens.** Inside that scope the attacker gets the tags, the
 lifetime and the child count the human allowed, without further approval, and
-those children look like legitimate ones until the parent is removed. The attacker
+those children look like legitimate ones until the parent is removed. With a
+persistent scope the children also stay after the attacker is gone, until they
+are removed; the approval log lists every such child key. The attacker
 cannot widen its own tags, mint a longer lived identity than the scope allows,
 re-delegate, or mint on a node without a delegable key. The mitigations are the
 scope itself, the child limit, the short lifetimes delegation is meant for, and
 removal of the parent. Give a delegable key only to an orchestrator that must
 create sandboxes, and treat a compromise of that node as a compromise of every
 child it created.
+
+### 6.3 A compromised IoT edge
+
+An IoT edge ([specification](spec/iot-edge.md)) is a node that stands in for
+microcontrollers on its local network. It holds a delegable key with a
+persistent scope, holds the Latchet private key of every device's child node,
+and terminates each device's TLS session, so device traffic is plaintext
+inside the edge process. An attacker who controls the edge host or process
+can:
+
+- **Impersonate every device it serves.** It holds their node keys, so it can
+  open and accept streams as any of them, with their names, tags and policy
+  grants, while the devices themselves are offline or cut off.
+- **Read and change all their traffic.** What a device sends and receives
+  passes through the edge in plaintext between the device link and the
+  device's Latchet session.
+- **Mint new persistent children** inside its scope, up to the child limit,
+  each recorded in the approval log.
+
+It cannot:
+
+- **Reach more than its devices' policy allows.** Each device is its own node
+  and the edge enforces that node's compiled allow list; every other node
+  enforces its own. The edge gains no right of its own over the devices'
+  destinations.
+- **Widen the scope.** Tags, the child limit and the persistent right were set
+  by a human on the edge's key, and the server checks every mint against them.
+- **Survive removal.** Removing the edge node removes all of its children and
+  revokes their unused tokens; removing one child takes only that device out,
+  and the edge deletes that child's key when the control plane reports it.
+- **Act as another edge's devices.** A device pins its own edge's public key,
+  and an edge accepts only the device keys a person approved on it.
+
+Treat an edge like the devices it serves: run it on a host you control,
+give its key only the tags the devices need, keep the child limit close to the
+number of devices, and remove the edge as soon as you suspect it.
 
 ## 7. A compromised local process, SDK or host
 

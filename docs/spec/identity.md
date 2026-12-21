@@ -142,14 +142,18 @@ encodes to the 213-character token shown at the top of section 6.1. Nodes dial
 * Servers store only `SHA-256(decoded secret)` and verify in constant time.
 * A join key fixes `tags`, `ephemeral`, `ttl`, `max_uses` (`1` when
   non-reusable), and an optional `delegable` scope (`tags`, `max_ttl`,
-  `max_children`).
+  `max_children`, and `persistent`, which also allows persistent children).
 * `ttl` is the key's lifetime from creation. A node the key admits expires at
   `first_registration + ttl`.
 * Only new NodeId registrations consume a use (`ephemeral: true` in `register` is
   advisory; server policy determines ephemerality).
 * Delegated tokens minted via `mint_child_key` ([Control channel](control.md) section
-  6.8) are one level deep, always `ephemeral`, never delegable, and revoked when
-  the parent expires or is removed.
+  6.8) are one level deep, never delegable, and revoked when the parent expires
+  or is removed. They are `ephemeral` unless the parent's scope allows
+  persistent children and the request asks for one: a persistent child token
+  admits exactly one node, which is not ephemeral and has no expiry of its own,
+  and which an administrator can remove on its own without touching the parent
+  or its other children. A locked network supports neither kind.
 
 Errors: `join_secret_invalid`, `join_secret_expired`, `join_secret_revoked`,
 `join_secret_exhausted`, `delegation_denied`, `delegation_tag_denied`,
