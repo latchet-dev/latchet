@@ -9,7 +9,8 @@
 #   GO_VERSION defaults to VERSION; it differs only when a Go tag had to be
 #   replaced by a later one (a Go version can never be re-published).
 #   SKIP_SITES=1 leaves out the download and docs sites, which are signed and
-#   uploaded by hand after the release workflow.
+#   uploaded by hand after the release workflow, and the hosted panel, whose
+#   recommended version is deployed by hand too.
 # Needs curl, python3 and docker (for the Go build and the image checks).
 set -uo pipefail
 
@@ -17,6 +18,7 @@ VERSION="${1:?usage: scripts/verify-release.sh VERSION [GO_VERSION]}"
 GO_VERSION="${2:-$VERSION}"
 GET="${LATCHET_GET:-https://get.latchet.dev}"
 DOCS="${LATCHET_DOCS:-https://docs.latchet.dev}"
+APP="${LATCHET_APP:-https://app.latchet.dev}"
 failures=0
 ok() { printf 'ok    %s\n' "$1"; }
 bad() { printf 'FAIL  %s\n' "$1"; failures=$((failures + 1)); }
@@ -75,6 +77,13 @@ check "get.sh installs $VERSION" sh -c "curl -fsS '$GET/get.sh' | grep -q 'SHA25
 # The install page pins the Go module to the release; llms.txt only names the
 # version the footprint was measured on.
 check "$DOCS/reference/install-sdk.md pins $VERSION" sh -c "curl -fsS '$DOCS/reference/install-sdk.md' | grep -q 'latchet.dev/latchet@v$VERSION'"
+
+# Hosted panel: nodes older than the release get an update prompt only once the
+# panel recommends it.
+[ "$(json_field "$APP/api/v1/meta/release" 'd["recommended_node_version"]' 2>/dev/null)" = "$VERSION" ] \
+    && ok "$APP recommends $VERSION" || bad "$APP recommends $VERSION"
+[ "$(json_field "$APP/api/v1/meta/release" 'd["docker_image"]' 2>/dev/null)" = "ghcr.io/latchet-dev/latchet:$VERSION" ] \
+    && ok "$APP upgrade image is $VERSION" || bad "$APP upgrade image is $VERSION"
 fi
 
 echo
