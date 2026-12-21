@@ -1,4 +1,4 @@
-<!-- source-sha256: 454d9b91bb40c30c1dbf8929c39d0586eb31528ca85e3b6c98af0f6bb1117892 -->
+<!-- source-sha256: 44110bfc39542101bad5bd33c04c340403806dcf13c67e3c6db53812f275b32f -->
 # 快速开始
 
 把两个 Python 进程接入你的网络，并让一个进程访问另一个进程提供的 HTTP 服务。需要 Python 3.9 或更新版本，以及一个邮箱地址。
@@ -46,7 +46,10 @@ async def main():
     print("web is up", flush=True)
     await asyncio.sleep(3600)
 
-asyncio.run(main())
+try:
+    asyncio.run(main())
+except KeyboardInterrupt:
+    pass
 ```
 
 目录 `./web-state` 保存节点的密钥和名称，不要放进版本控制。单次密钥只能用一次，所以每次都在同一个文件夹里运行 `server.py`。节点会从这个目录重新连接。

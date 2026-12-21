@@ -77,6 +77,16 @@ volumes:
 
 The `latchet` image ships a built-in `HEALTHCHECK` (`latchet status --ready`),
 so `condition: service_healthy` waits until the node has joined the network.
+The `latchet` container runs as uid 10001, and Compose mounts a secret file with
+its permissions on the host, so uid 10001 must be able to read the file. A
+`0600` file owned by another user is unreadable: the container stays unhealthy
+and logs `no join key yet`. To keep other host users out, restrict the
+directory instead:
+
+```sh
+chmod 700 secrets
+chmod 644 secrets/latchet_join
+```
 Both containers share `127.0.0.1`. `LATCHET_EXPOSE` publishes the app's
 loopback port, and `LATCHET_FORWARD` makes other nodes reachable by the app on
 `127.0.0.1`.
@@ -133,6 +143,7 @@ to re-attach it.
 | Symptom | Cause | Fix |
 |---|---|---|
 | the node joins but peers cannot connect | no policy rule allows the traffic, or the exposed target port is wrong | approve the rule under **Access** in the panel, and confirm the app listens on `127.0.0.1` on the exposed target port |
+| the sidecar logs `no join key yet` | uid 10001 cannot read the secret file | make the file readable by uid 10001 |
 | the node cannot join | the address in the join key is unreachable from this Docker network | fix the routing; do not publish the app instead |
 | every restart creates a new node | no state directory, so the node is ephemeral | mount a volume for `--state-dir` when the node must keep its name |
 | the join key appears in container metadata | it was put in `environment:` | use a Compose secret or a mounted file |

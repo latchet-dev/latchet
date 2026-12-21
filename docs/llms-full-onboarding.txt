@@ -23,7 +23,7 @@ publish. It joins with the join key in `LATCHET_JOIN`.
 - Never approve or apply a live policy. Write drafts (and, on the hosted
   service, submit them as proposals with a `propose`-scoped API token) and hand
   them to the human; only a person approves and applies policy.
-- When access is denied (`policy_denied`), submit a node-side request with
+- When access is denied (`policy_denied`, or `not_found` for a node that exists), submit a node-side request with
   `latchet request <target>:<port> --reason "<why>" --json` and attach the
   reason; check status with `latchet request --list --json`.
 
@@ -99,7 +99,7 @@ publish. It joins with the join key in `LATCHET_JOIN`.
   a published port.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
-- When access is denied (`policy_denied`), submit an access request from the
+- When access is denied (`policy_denied`, or `not_found` for a node that exists), submit an access request from the
   node with `latchet request <target>:<port> --reason "<why>" --json` instead of
   only asking verbally. A request never changes policy on its own; wait for a
   person to approve the resulting policy proposal, or check status with
@@ -219,9 +219,11 @@ package. Other platforms build from source.
 
 ```sh
 cargo add latchet
+cargo add tokio --features macros,rt-multi-thread,io-util
 ```
 
-Requires Rust 1.89 or newer.
+Requires Rust 1.89 or newer. The API is async and runs on Tokio; a complete
+program is in the [crate README](https://github.com/latchet-dev/latchet/blob/main/crates/latchet/README.md).
 
 <!-- sdk-footprint:rust -->
 Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](resource-usage.md)).
@@ -259,7 +261,9 @@ Requires Go 1.21 or newer. The module carries the prebuilt static library for
 Linux (amd64, arm64, riscv64) and macOS (amd64, arm64), so `go build` needs only
 cgo (`CGO_ENABLED=1` and a C compiler) and no Rust toolchain. Check the library
 against `lib/SHA256SUMS` in the module; `lib/SOURCE` names the commit it was
-built from. Windows is not supported. The `latchet_packet` build tag needs the
+built from. On Linux the library needs glibc, so Alpine, musl and `scratch`
+images do not work (see the [Dockerfile](reference/recipe-go.md#4-build-the-image)).
+Windows is not supported. The `latchet_packet` build tag needs the
 packet library, which the module does not carry: build it with
 `bindings/go/build.sh --packet` from a checkout.
 
@@ -713,7 +717,10 @@ async def main():
     print("web is up", flush=True)
     await asyncio.sleep(3600)
 
-asyncio.run(main())
+try:
+    asyncio.run(main())
+except KeyboardInterrupt:
+    pass
 ```
 
 The directory `./web-state` keeps the node's key and name. Keep it out of

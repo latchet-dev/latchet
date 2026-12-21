@@ -52,7 +52,10 @@ async def main():
     print("web is up", flush=True)
     await asyncio.sleep(3600)
 
-asyncio.run(main())
+try:
+    asyncio.run(main())
+except KeyboardInterrupt:
+    pass
 ```
 
 The directory `./web-state` keeps the node's key and name. Keep it out of

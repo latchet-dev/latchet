@@ -66,7 +66,7 @@ Submit the draft as a proposal under **Access** in the panel
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `policy_denied` | no rule for app → db on the port | ask for a rule; do not retry with another port |
+| `policy_denied` or `not_found` | no rule for app → db on the port | ask for a rule; do not retry with another port |
 | `port_not_published` | the database node has not published the port | the database node must publish it; do not move the database |
 | connection refused on loopback | the forward handle was dropped, or the daemon stopped | keep the handle, or start the daemon before the client |
 | the client tries to resolve the database name directly | a forwarded port does not configure DNS for the client | point the client at `127.0.0.1:<forward port>` (or use `--local-proxy` or `--tun --dns` for private DNS names) |

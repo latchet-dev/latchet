@@ -41,9 +41,11 @@ package. Other platforms build from source.
 
 ```sh
 cargo add latchet
+cargo add tokio --features macros,rt-multi-thread,io-util
 ```
 
-Requires Rust 1.89 or newer.
+Requires Rust 1.89 or newer. The API is async and runs on Tokio; a complete
+program is in the [crate README](https://github.com/latchet-dev/latchet/blob/main/crates/latchet/README.md).
 
 <!-- sdk-footprint:rust -->
 Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
@@ -81,7 +83,9 @@ Requires Go 1.21 or newer. The module carries the prebuilt static library for
 Linux (amd64, arm64, riscv64) and macOS (amd64, arm64), so `go build` needs only
 cgo (`CGO_ENABLED=1` and a C compiler) and no Rust toolchain. Check the library
 against `lib/SHA256SUMS` in the module; `lib/SOURCE` names the commit it was
-built from. Windows is not supported. The `latchet_packet` build tag needs the
+built from. On Linux the library needs glibc, so Alpine, musl and `scratch`
+images do not work (see the [Dockerfile](recipe-go.md#4-build-the-image)).
+Windows is not supported. The `latchet_packet` build tag needs the
 packet library, which the module does not carry: build it with
 `bindings/go/build.sh --packet` from a checkout.
 
