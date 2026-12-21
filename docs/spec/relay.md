@@ -16,6 +16,10 @@ existing data-plane socket with domain-separated tickets; see
   no ALPN without sending a frame ([Protocol version](compat.md)).
 * Nodes verify the relay's self-signed X.509 Ed25519 certificate against
   `relays[].key` in the netmap ([Identity and credentials](identity.md) section 7).
+* A relay's key can change under the same `relays[].id`: the relay built into the
+  server makes a new key each time it starts. When the key or the addresses of a
+  relay change in the netmap, the node ends its association and authenticates
+  again with the new values.
 * One UDP datagram carries one relay message (`<= 1400` bytes for node-to-relay
   messages; transit messages follow section 2.2).
 * Inside TLS fallback, each message is framed with a 2-byte big-endian length

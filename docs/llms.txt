@@ -104,5 +104,5 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to operator/node-networking.md
 - [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): resource-usage.md to troubleshooting.md
 - [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/policy.md
-- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/session.md to spec/compat.md
-- [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/lock.md to spec/errors.md
+- [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/session.md to spec/peer-relay.md
+- [llms-full-spec-3.txt](llms-full-spec-3.txt): Protocol specification (part 3): spec/compat.md to spec/errors.md

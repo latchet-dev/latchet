@@ -178,9 +178,9 @@ Parameters:
 | `join_secret` | string | optional | `s` member of a join key; required for unknown or removed NodeIds, forbidden for already-registered NodeIds |
 | `name` | string | optional | Requested node name (1..63 DNS label chars); ignored when already registered |
 | `hostname` | string | required | OS host name, 1..253 printable ASCII (`0x21..0x7E`), informational |
-| `os` | string | required | Recommended `linux`, `macos`, `windows`, `other`, 1..32 printable ASCII, informational |
-| `arch` | string | required | Recommended `x86_64`, `aarch64`, `armv7`, `x86`, `other`, 1..32 printable ASCII, informational |
-| `version` | string | required | Client software version, 1..64 printable ASCII, informational |
+| `os` | string | required | One of `linux`, `macos`, `windows`, `other`; any other value is `invalid_request`. Informational |
+| `arch` | string | required | One of `x86_64`, `aarch64`, `armv7`, `x86`, `other`; any other value is `invalid_request`. Informational |
+| `version` | string | required | Client software version, 1..32 printable ASCII characters without spaces, informational |
 | `ephemeral` | bool | optional | Advisory; the server determines ephemerality from the join key |
 | `protocol` | integer | required | The protocol version the client speaks; `2` |
 

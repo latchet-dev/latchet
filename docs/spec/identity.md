@@ -252,6 +252,7 @@ Every TLS 1.3 endpoint presents one self-signed X.509 v3 DER certificate
 
 Before switching server identity keys, the server publishes `server_key_next` in
 network maps: `{"key": "<64 hex>", "at": <unix seconds>, "sig": "<128 hex>"}`.
+`key` is lowercase; a receiver accepts `sig` in either case.
 
 * `sig` is the current server key's Ed25519 signature over the 65-byte input
   `"latchet-server-key-next/1" || key[32] || at_be_u64[8]`.
