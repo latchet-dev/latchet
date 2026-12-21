@@ -3,7 +3,7 @@
 A Go process joins a private network by importing this package. The package is a
 thin layer over the project's C ABI and uses only the Go standard library.
 
-Install the module with `go get latchet.dev/latchet@v0.2.2`. From 0.2.0 that
+Install the module with `go get latchet.dev/latchet@v0.2.3`. From 0.2.0 that
 is all: the module carries the prebuilt native library, so `go build` needs cgo
 and a C compiler but no Rust. With 0.1.1 the library has to be built first; see
 [Building](#building).
