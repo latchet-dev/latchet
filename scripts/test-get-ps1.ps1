@@ -346,6 +346,23 @@ Layout 'upgrade says nothing about the name' @(
     Write-LatchetParagraph 'The node starts at boot. To stop it:'
     Write-LatchetCommand ('& "{0}" down --state-dir "{1}"' -f $exe, $state)
 }
+$pathStart = $text.IndexOf('function Update-LatchetPath')
+$pathEnd = $text.IndexOf('# Starts the administrator copy', $pathStart)
+. ([scriptblock]::Create($text.Substring($pathStart, $pathEnd - $pathStart)))
+$oldPath = $env:Path
+try {
+    $env:Path = 'C:\Tools;C:\Latchet-extra'
+    Update-LatchetPath 'C:\Latchet' Process
+    if ($env:Path -ne 'C:\Tools;C:\Latchet-extra;C:\Latchet') { throw 'The caller cannot find Latchet on PATH.' }
+    $env:Path = 'C:\Tools;C:\LATCHET\;C:\Latchet-extra'
+    Update-LatchetPath 'C:\Latchet' Process
+    if ($env:Path -cne 'C:\Tools;C:\LATCHET\;C:\Latchet-extra') { throw 'Reinstall changed an existing PATH entry.' }
+    Update-LatchetPath 'C:\Latchet' Process -Remove
+    if ($env:Path -ne 'C:\Tools;C:\Latchet-extra') { throw 'Removing Latchet changed other PATH entries.' }
+    Write-Output 'PASS ps1 path: the caller sees the install once and keeps other entries'
+} finally {
+    $env:Path = $oldPath
+}
 # Without administrator rights the installer starts an administrator copy of itself:
 # a private file, the options passed on, the key kept off the command line, and
 # the file removed afterwards. Windows only: it uses file ACLs.
@@ -696,8 +713,8 @@ if ($out -like "*A system-wide Latchet is also installed in $sysDirTest and was 
 $script:mockFound = $null
 $script:printed = $false
 $out = (Write-LatchetPathNote -IsUser $true -IsEphemeral $false -InstalledExe $userExeTest -InstalledDir $userDirTest -SystemDir $sysDirTest) -join ' '
-if ($out -like "*A system-wide Latchet is also installed in $sysDirTest and was left as it is; neither copy is on PATH.*") {
-    Write-Output 'PASS ps1 path: user install notes neither copy on PATH'
+if ($out -like "*A system-wide Latchet is also installed in $sysDirTest*Run $userExeTest directly.*") {
+    Write-Output 'PASS ps1 path: user install gives the full path when lookup fails'
 } else {
     Write-Output "FAIL ps1 path user-none: $out"; $failures++
 }

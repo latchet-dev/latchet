@@ -2100,6 +2100,7 @@ pub fn remove_binary(
             match std::fs::remove_file(&layout.binary) {
                 Ok(()) => {
                     removed.push(layout.binary.display().to_string());
+                    remove_windows_path_entry(layout, warnings);
                     return (true, false);
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => return (false, false),
@@ -2118,6 +2119,7 @@ pub fn remove_binary(
         ) {
             Ok(()) => {
                 removed.push(layout.binary.display().to_string());
+                remove_windows_path_entry(layout, warnings);
                 (true, true)
             }
             Err(err) => {
@@ -2128,6 +2130,37 @@ pub fn remove_binary(
                 (false, false)
             }
         }
+    }
+}
+
+#[cfg(windows)]
+fn remove_windows_path_entry(layout: &InstallLayout, warnings: &mut Vec<String>) {
+    let Some(dir) = &layout.install_dir else {
+        return;
+    };
+    let scope = match layout.scope {
+        InstallScope::System => "Machine",
+        InstallScope::User => "User",
+    };
+    let literal = crate::sys::nrpt::quote(&dir.to_string_lossy());
+    // Update PATH before returning, even when the executable has to delete itself later.
+    let script = format!(
+        r"$ErrorActionPreference = 'Stop';
+          $path = [Environment]::GetEnvironmentVariable('Path', '{scope}');
+          $keep = ($path -split ';' | Where-Object {{ $_.TrimEnd('\') -ine {literal} }}) -join ';';
+          if ($path -and $keep -cne $path) {{ [Environment]::SetEnvironmentVariable('Path', $keep, '{scope}') }}"
+    );
+    if !crate::sys::tool::run_command_timeout(
+        &crate::sys::tun::powershell(),
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+        CMD_TIMEOUT,
+    )
+    .is_ok_and(|result| result.success)
+    {
+        warnings.push(format!(
+            "Could not update the {scope} PATH. Remove {} from it manually.",
+            dir.display()
+        ));
     }
 }
 
