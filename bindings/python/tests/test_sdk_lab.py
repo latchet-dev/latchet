@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import hashlib
 import ipaddress
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import textwrap
@@ -348,6 +350,37 @@ def test_expose_forward_and_whois(lab):
                             forward.close()
                 finally:
                     exposed.close()
+            finally:
+                server.close()
+                await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
+@requires_lab
+def test_expose_and_forward_outlive_an_unused_handle(lab):
+    """A program that ignores the returned handles still serves and forwards."""
+
+    async def scenario():
+        async with joined(unique("pykept")) as server_node:
+            assert server_node.name is not None
+            server = await identity_http_server(server_node)
+            try:
+                await server_node.expose(
+                    PORT_EXPOSE, f"127.0.0.1:{server_port(server)}"
+                )
+                async with joined(unique("pyasks")) as client_node:
+                    with socket.socket() as probe:
+                        probe.bind(("127.0.0.1", 0))
+                        local = probe.getsockname()[1]
+                    await client_node.forward(local, server_node.name, PORT_EXPOSE)
+                    gc.collect()
+                    await asyncio.sleep(1)
+                    body = await asyncio.wait_for(http_get("127.0.0.1", local), TIMEOUT)
+                    assert json.loads(body)["peer"]["name"] == client_node.name
+                # shutdown() ends the services the node kept.
+                with pytest.raises(OSError):
+                    await asyncio.open_connection("127.0.0.1", local)
             finally:
                 server.close()
                 await server.wait_closed()
