@@ -732,6 +732,10 @@ jobs:
           set -euo pipefail
           for tgz in dist/node-platform/*.tgz; do
             case "$tgz" in *latchet-win32-x64-msvc-*) continue ;; esac
+            # A rerun after a partial publish must not stop at the packages
+            # that already went out: npm refuses to publish a version twice.
+            spec="$(tar -xOzf "$tgz" package/package.json | node -p 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")); p.name+"@"+p.version')"
+            if npm view "$spec" version >/dev/null 2>&1; then echo "$spec is already published"; continue; fi
             npm publish "$tgz" --provenance --access public
           done
       - name: Publish main latchet package with optionalDependencies
@@ -758,6 +762,7 @@ jobs:
             };
             fs.writeFileSync(process.argv[1] + "/package.json", JSON.stringify(pkg, null, 2) + "\n");
           ' "$stage"
+          if npm view "latchet@$version" version >/dev/null 2>&1; then echo "latchet@$version is already published"; exit 0; fi
           (cd "$stage" && npm publish --provenance --access public)
 
   # The container images carry the glibc programs of this run, built in the
