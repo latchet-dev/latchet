@@ -72,7 +72,9 @@ check "$GET/sdk/$VERSION/SHA256SUMS.sig" has "$GET/sdk/$VERSION/SHA256SUMS.sig"
 check "get.sh installs $VERSION" sh -c "curl -fsS '$GET/get.sh' | grep -q 'SHA256SUMS'"
 
 # Docs site.
-check "$DOCS/llms.txt mentions $VERSION" sh -c "curl -fsS '$DOCS/llms.txt' | grep -q '$VERSION'"
+# The install page pins the Go module to the release; llms.txt only names the
+# version the footprint was measured on.
+check "$DOCS/reference/install-sdk.md pins $VERSION" sh -c "curl -fsS '$DOCS/reference/install-sdk.md' | grep -q 'latchet.dev/latchet@v$VERSION'"
 fi
 
 echo
