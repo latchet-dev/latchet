@@ -184,7 +184,8 @@ async fn chatter(mut stream: TcpStream, size: usize, interval: Duration) {
     let mut ticker = tokio::time::interval(interval);
     loop {
         ticker.tick().await;
-        if stream.write_all(&message).await.is_err() || stream.read_exact(&mut reply).await.is_err() {
+        if stream.write_all(&message).await.is_err() || stream.read_exact(&mut reply).await.is_err()
+        {
             emit(json!({"event": "stream-closed"}));
             return;
         }
