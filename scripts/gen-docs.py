@@ -871,6 +871,12 @@ def full_text_parts(files, ref_texts=None):
             first, last = part[0][1], part[-1][1]
             listing.append((name, title + (" (part " + str(number) + ")" if suffix else "") +
                             ": " + first + (" to " + last if first != last else "")))
+        if len(packed) > 1:
+            # A topic that grew past one file keeps its unnumbered URL, which
+            # agents and earlier llms.txt copies point at, as a list of the parts.
+            outputs[page_source("llms-full-" + slug + ".txt")] = (
+                "# Latchet: " + title + "\n\nThis topic is split into " + str(len(packed)) + " files:\n\n" +
+                "".join("- <DOCS_URL>/llms-full-" + slug + "-" + str(n) + ".txt\n" for n in range(1, len(packed) + 1)))
     return outputs, listing
 
 
