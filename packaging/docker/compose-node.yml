@@ -6,6 +6,8 @@
 #
 # Usage:
 #   LATCHET_JOIN='JOIN_KEY' docker compose -f packaging/docker/compose-node.yml up -d
+name: latchet-node
+
 services:
   latchet:
     image: ghcr.io/latchet-dev/latchet:0.2.3
