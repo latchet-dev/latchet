@@ -237,7 +237,7 @@ func (s *Stream) finish() error {
 	s.ended = true
 	session := s.conn.session
 	session.mu.Lock()
-	if s.over.Load()&writeOver == 0 {
+	if s.over.Load()&writeOver == 0 && !s.conn.closed.Load() {
 		session.finishing[s] = true
 	}
 	session.mu.Unlock()

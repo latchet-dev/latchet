@@ -62,6 +62,12 @@ func (c *conn) close(code quic.ApplicationErrorCode) {
 			c.flows--
 		}
 	}
+	// Nothing acknowledges the end of these streams any more.
+	for stream := range s.finishing {
+		if stream.conn == c {
+			delete(s.finishing, stream)
+		}
+	}
 	if c.keepalive != nil {
 		c.keepalive.Stop()
 	}

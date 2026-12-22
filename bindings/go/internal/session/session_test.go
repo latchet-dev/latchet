@@ -786,6 +786,47 @@ func TestHandshakeSlotsAreReturned(t *testing.T) {
 	}
 }
 
+// A node that runs for months loses many connections. None of them may stay
+// reachable because a stream on it never heard that its end arrived.
+func TestALostConnectionIsForgotten(t *testing.T) {
+	service, client := pair(t)
+	listener, _ := service.ListenTCP(80, nil)
+	for _, closedFirst := range []bool{true, false} {
+		stream, err := client.DialTCP(context.Background(), service.id.ID, 80, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := listener.Accept(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if closedFirst {
+			// The peer never reads, so the end stays unacknowledged.
+			_ = stream.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+			_, _ = stream.Write(make([]byte, 32<<20))
+			_ = stream.CloseWrite()
+			client.mu.Lock()
+			waiting := len(client.finishing)
+			client.mu.Unlock()
+			if waiting != 1 {
+				t.Fatalf("%d streams wait for the peer, not 1", waiting)
+			}
+		}
+		stream.conn.close(wire.CloseNoError)
+		<-in.Stream.conn.qc.Context().Done()
+		_ = stream.Close()
+		_ = in.Stream.Close()
+	}
+	for _, m := range []*member{service, client} {
+		m.Session.mu.Lock()
+		left := len(m.finishing)
+		m.Session.mu.Unlock()
+		if left != 0 {
+			t.Errorf("%d streams of lost connections are kept", left)
+		}
+	}
+}
+
 func TestShutdownDeliversWhatWasWritten(t *testing.T) {
 	service, client := pair(t)
 	listener, _ := service.ListenTCP(80, nil)
