@@ -58,6 +58,10 @@ pub(super) struct Session {
     pub(super) resync: RateLimiter,
     /// Spaces out `list_access_requests` requests from this connection.
     pub(super) list_access_requests: RateLimiter,
+    /// Bounds `set_endpoints` requests from this connection.
+    set_endpoints_limit: RateLimiter,
+    /// Bounds `set_services` requests from this connection.
+    set_services_limit: RateLimiter,
     /// Spaces out `set_peer_relay` requests from this connection.
     pub(super) set_peer_relay_limit: RateLimiter,
     /// Spaces out `report_paths` requests from this connection.
@@ -148,6 +152,14 @@ impl Session {
             pings: RateLimiter::new(super::limits::PING_BURST, super::limits::PING_REFILL),
             resync: RateLimiter::new(1, super::limits::NETMAP_RESYNC_INTERVAL),
             list_access_requests: RateLimiter::new(1, super::limits::LIST_ACCESS_REQUESTS_INTERVAL),
+            set_endpoints_limit: RateLimiter::new(
+                super::limits::SET_ENDPOINTS_BURST,
+                super::limits::SET_PUBLICATION_INTERVAL,
+            ),
+            set_services_limit: RateLimiter::new(
+                super::limits::SET_SERVICES_BURST,
+                super::limits::SET_PUBLICATION_INTERVAL,
+            ),
             set_peer_relay_limit: RateLimiter::new(2, super::limits::SET_PEER_RELAY_INTERVAL),
             report_paths_limit: RateLimiter::new(1, super::limits::REPORT_PATHS_INTERVAL),
             wake_limit: crate::peer_relay::WakeRateLimiter::default(),
@@ -772,6 +784,12 @@ impl<H: Handler> ControlServer<H> {
                             session.respond_error(id, error).await?;
                             return Ok(());
                         }
+                        if !session.set_endpoints_limit.try_acquire(Instant::now()) {
+                            session
+                                .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                                .await?;
+                            return Ok(());
+                        }
                         match self.handler.set_endpoints(session.key, params).await {
                             Ok(()) => session.respond(Response::ok(id)).await?,
                             Err(error) => session.respond_error(id, error).await?,
@@ -786,6 +804,12 @@ impl<H: Handler> ControlServer<H> {
                     Ok(params) => {
                         if let Err(error) = params.validate() {
                             session.respond_error(id, error).await?;
+                            return Ok(());
+                        }
+                        if !session.set_services_limit.try_acquire(Instant::now()) {
+                            session
+                                .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
+                                .await?;
                             return Ok(());
                         }
                         match self.handler.set_services(session.key, params).await {

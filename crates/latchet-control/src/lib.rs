@@ -90,6 +90,17 @@ pub mod limits {
     pub const NETMAP_RESYNC_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `list_access_requests` calls on one connection.
     pub const LIST_ACCESS_REQUESTS_INTERVAL: Duration = Duration::from_secs(1);
+    /// `set_endpoints` requests one connection may send at once. A node sends
+    /// a few as its addresses and relay settle after start-up or a network
+    /// change.
+    pub const SET_ENDPOINTS_BURST: u32 = 10;
+    /// `set_services` requests one connection may send at once. A node that
+    /// publishes port by port sends at most two lists per port (one it waits
+    /// for, one from its background publisher), up to every port it may have.
+    pub const SET_SERVICES_BURST: u32 = 2 * latchet_proto::limits::MAX_SERVICES_PER_NODE as u32;
+    /// Sustained spacing of `set_endpoints` and of `set_services` requests on
+    /// one connection, once the burst is used.
+    pub const SET_PUBLICATION_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `set_peer_relay` requests on one connection.
     pub const SET_PEER_RELAY_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `report_paths` requests on one connection.

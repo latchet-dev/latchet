@@ -849,7 +849,9 @@ Parameters:
 Validation: rejects unspecified (`0.0.0.0`, `::`), multicast, broadcast
 (`255.255.255.255`), and port 0 with `address_invalid`; rejects duplicate
 addresses with `invalid_endpoint`; requires `home_relay` to match a relay in the
-network or null (`invalid_params`). Result: `{}`. Rate limit: 1 per second.
+network or null (`invalid_params`). Result: `{}`. Rate limit: a burst of 10
+per connection, then 1 per second. A node keeps publishing the current value
+until it is accepted.
 
 Errors: `address_invalid`, `invalid_endpoint`, `invalid_params`,
 `rate_limited`, `internal`.
@@ -870,7 +872,8 @@ Parameters:
   `available` fail with `service_invalid`). Absent `available` means no health
   state, never unavailable.
 * `offers` replaces any previous offers as a whole.
-* Result: `{}`. Rate limit: 1 per second.
+* Result: `{}`. Rate limit: a burst of 512 per connection (two lists for each
+  of the 256 ports), then 1 per second.
 
 Errors: `service_invalid`, `invalid_params`, `rate_limited`, `internal`.
 

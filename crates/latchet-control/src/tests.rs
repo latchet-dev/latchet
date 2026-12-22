@@ -2304,3 +2304,51 @@ fn one_ipv6_subnet_shares_one_registration_budget() {
     assert!(admitted("198.51.100.1"));
     assert!(!admitted("::ffff:198.51.100.1"));
 }
+
+/// Repeats one request and returns how many were accepted before the first
+/// `rate_limited`, giving up at `attempts`.
+async fn accepted_before_rate_limit(
+    client: &mut Client,
+    method: Method,
+    params: &serde_json::Value,
+    attempts: u64,
+) -> u64 {
+    for n in 0..attempts {
+        client.send(100 + n, method, params.clone()).await;
+        match client.next().await {
+            Message::Response(Response::Ok { .. }) => {}
+            Message::Response(Response::Err { error, .. }) => {
+                assert_eq!(error.code, ErrorCode::RateLimited);
+                return n;
+            }
+            other => panic!("unexpected {}", describe(other)),
+        }
+    }
+    attempts
+}
+
+#[tokio::test]
+async fn set_endpoints_is_rate_limited_after_a_burst() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    let params = serde_json::json!({"candidates": [], "home_relay": null});
+    let accepted = accepted_before_rate_limit(&mut client, Method::SetEndpoints, &params, 20).await;
+    assert!((10..20).contains(&accepted), "{accepted}");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(accepted_before_rate_limit(&mut client, Method::SetEndpoints, &params, 1).await == 1);
+}
+
+#[tokio::test]
+async fn set_services_allows_publishing_every_port_twice_before_it_limits() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.register().await;
+    // A node that publishes its ports one by one sends at most two lists for
+    // each of the most ports it may publish.
+    let burst = 2 * latchet_proto::limits::MAX_SERVICES_PER_NODE as u64;
+    let params = serde_json::json!({"services": [{"proto": "tcp", "port": 80}]});
+    let accepted =
+        accepted_before_rate_limit(&mut client, Method::SetServices, &params, burst + 100).await;
+    assert!((burst..burst + 100).contains(&accepted), "{accepted}");
+}
