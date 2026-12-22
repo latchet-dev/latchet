@@ -102,7 +102,7 @@ through the loopback proxy with `http://api.<suffix>:8000/`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `policy_denied` on the peer | the policy does not allow peer → this node on `tcp:8000` | ask for a rule, do not bind wider |
+| `policy_denied` or `not_found` on the peer | the policy does not allow peer → this node on `tcp:8000` | ask for a rule, do not bind wider |
 | `port_not_published` | `expose` was not reached, or its handle was dropped | keep the handle alive for the whole lifespan |
 | the service is reachable from the host's LAN | uvicorn was started with `--host 0.0.0.0` | bind `127.0.0.1` |
 | `already_running` | another worker holds the state directory | stop that worker or choose a different directory |
@@ -119,7 +119,8 @@ inside the network.
 ## 1. Install the SDK
 
 ```sh
-npm install latchet
+npm install latchet express
+npm pkg set type=module    # server.js below is an ES module
 ```
 
 Node.js 22 or newer is required; see [Installing an SDK](reference/install-sdk.md) for
@@ -197,7 +198,7 @@ Express listener uses only `127.0.0.1:8000`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `policy_denied` on the peer | no policy rule for peer → this node on `tcp:8000` | ask for a rule; do not widen the bind |
+| `policy_denied` or `not_found` on the peer | no policy rule for peer → this node on `tcp:8000` | ask for a rule; do not widen the bind |
 | `port_not_published` | `expose` handle was dropped or the process exited | keep the handle for the process lifetime |
 | the port is open on the LAN | `app.listen(8000)` without a host | pass `'127.0.0.1'` |
 | the process exits before the peer connects | a top-level await or the listener was not awaited | await `up()` and `expose()`, keep the event loop alive |
@@ -268,6 +269,15 @@ func main() {
 	defer cancel()
 	_ = server.Shutdown(shutdown)
 }
+
+// routes is the service's own handler.
+func routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	return mux
+}
 ```
 
 The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Create the key under **Join keys** in the panel (https://app.latchet.dev), and keep it in the environment or a secret store. Never put it in `main.go`, a test fixture or a committed `.env`.
@@ -301,7 +311,28 @@ opens `127.0.0.1:15432` and the client connects to `127.0.0.1`.
 
 ## 4. Build the image
 
-Build the service with `CGO_ENABLED=1` in a stage that has Go and a C compiler (`gcc` or `clang`), or, after `v0.2.3`, with `CGO_ENABLED=0` in any Go image; the second gives a static binary that runs in an image built `FROM scratch`. Copy the compiled binary into the runtime image. Pass `LATCHET_JOIN` at runtime, and mount the state directory if the node must keep its identity across restarts.
+With cgo, the library on Linux needs glibc: Alpine, musl and `scratch` images do
+not work. Build and run on Debian or another glibc distribution:
+
+```Dockerfile
+FROM golang:1.25-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=1 go build -o /app .
+
+FROM debian:bookworm-slim
+COPY --from=build /app /app
+WORKDIR /data
+ENTRYPOINT ["/app"]
+```
+
+After `v0.2.3` you can build with `CGO_ENABLED=0` instead, in any Go image. The
+binary is static and also runs in an image built `FROM scratch`.
+
+Pass `LATCHET_JOIN` at runtime, and mount a volume at `/data/latchet-state` if
+the node must keep its identity across restarts.
 
 ## 5. Draft the policy
 
@@ -349,8 +380,10 @@ no join key or node state.
 | a link error after an SDK update | the Go build cache kept the old archive | run `go clean -cache` and rebuild |
 | the build fails with `CGO_ENABLED=0` | `v0.2.3` and older need cgo and a C toolchain | use a newer release, or keep `CGO_ENABLED=1` and install gcc in the build stage |
 | `unsupported` from `Up` in a build without cgo | the network is locked, which that build cannot check | build with `CGO_ENABLED=1`; see [Builds](reference/api-go.md#builds) |
+| `undefined reference to 'fstat64'` (or `open64`, `mmap64`) when linking | the build image uses musl (Alpine) | build on a glibc image such as `golang:1.25-bookworm` |
+| `exec /app: no such file or directory` at start | the runtime image has no glibc (Alpine, `scratch`) | run on `debian:bookworm-slim` or another glibc image |
 | the process exits right after joining | the only work was the node; nothing kept the process alive | `http.Serve` or another blocking call keeps it running |
-| `policy_denied` on a dial | no rule for this source, destination and port | ask the human for a rule; do not widen the bind or add a tunnel |
+| `policy_denied` or `not_found` on a dial | no rule for this source, destination and port | ask the human for a rule; do not widen the bind or add a tunnel |
 | `port_not_published` | the destination does not publish the port | publish it on the destination, or dial the port it does serve |
 | the node changes name after a restart | no `StateDir`, so the identity is new each time | give the process a state directory outside the repository |
 
@@ -378,13 +411,13 @@ Install the SDK (`pip install latchet` for Python or `npm install latchet` for
 Node.js; see [Installing an SDK](reference/install-sdk.md)). Ask the administrator to supply a join key as
 `LATCHET_JOIN`. Add `latchet-state/` to `.gitignore`.
 
-Python, with the official `mcp` package:
+Python, with the official `mcp` package, version 2 (`pip install "mcp>=2"`):
 
 ```python
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
 from latchet import sync
 
-mcp = FastMCP("db-tools", host="127.0.0.1", port=8080)
+mcp = MCPServer("db-tools")
 
 @mcp.tool()
 def schema(table: str) -> str:
@@ -393,7 +426,7 @@ def schema(table: str) -> str:
 
 node = sync.up(name="db-tools", state_dir="./latchet-state")
 handle = node.expose(8080, "127.0.0.1:8080")   # tcp:8080 inside the network
-mcp.run(transport="streamable-http")
+mcp.run(transport="streamable-http", host="127.0.0.1", port=8080)
 ```
 
 `mcp.run()` blocks, so join and `expose()` first, as shown.
@@ -432,7 +465,7 @@ latchet doctor --json --connect db-tools:8080
 |---|---|---|
 | the client gets a connection reset | the MCP server binds only stdio | add the HTTP transport and publish that port |
 | `port_not_published` | the MCP HTTP server bound another port than the exposed one | expose the port the transport uses |
-| `policy_denied` | no rule for client → server on `tcp:8080` | ask for a rule; do not publish a second copy elsewhere |
+| `policy_denied` or `not_found` | no rule for client → server on `tcp:8080` | ask for a rule; do not publish a second copy elsewhere |
 
 
 <!-- source: https://docs.latchet.dev/reference/recipe-mcp-client.md -->
@@ -446,18 +479,20 @@ server's port off the host network.
 
 ## Forward the port, then point the client at loopback
 
+Install both packages with `pip install latchet "mcp>=2"`.
+
 ```python
 import asyncio
 import latchet
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 async def main() -> None:
     node = await latchet.up(name="mcp-client", state_dir="./latchet-state")
     # 127.0.0.1:18080 reaches db-tools:8080 through the network while `forward` lives.
     forward = await node.forward(18080, "db-tools", 8080)
 
-    async with streamablehttp_client("http://127.0.0.1:18080/mcp") as (read, write, _):
+    async with streamable_http_client("http://127.0.0.1:18080/mcp") as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             result = await session.list_tools()
@@ -546,7 +581,8 @@ connector.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `policy_denied` | the policy does not allow client → server on the port | ask for a rule; do not move the client out of the network |
+| `policy_denied` or `not_found` | the policy does not allow client → server on the port | ask for a rule; do not move the client out of the network |
+| `421 Invalid Host header` through the proxy | an MCP server bound to `127.0.0.1` accepts only loopback host names | forward the port and use `127.0.0.1:<forward port>` |
 | the client cannot resolve `db-tools` | names resolve only inside the node, not through the forward | use `127.0.0.1:<forward port>` in the client URL |
 | the server sees no caller identity | the MCP transport does not carry it | put the peer identity in the server's own tool results if it matters, from `node.whois()` |
 
@@ -664,7 +700,7 @@ Submit the draft as a proposal under **Access** in the panel
 | Symptom | Cause | Fix |
 |---|---|---|
 | `connect error` to `127.0.0.1:18080` | the forward was dropped, or the node shut down | keep the handle alive for the client's lifetime |
-| `policy_denied` | the policy does not allow app → llm on the port | ask for a rule |
+| `policy_denied` or `not_found` | the policy does not allow app → llm on the port | ask for a rule |
 | TLS errors | the client insists on `https://` for a plain in-network endpoint | the endpoint is plain HTTP inside the network; do not terminate TLS in Latchet |
 | proxy 407 / auth error | the proxy token was dropped from the URL | pass the URL exactly as the SDK printed it |
 
@@ -731,7 +767,8 @@ from langchain_openai import ChatOpenAI
 
 llm = ChatOpenAI(base_url="http://llm.latchet.internal:8080/v1",
                  api_key="in-network",
-                 http_async_client=http_client)
+                 http_client=httpx.Client(proxy=socks, timeout=60),   # invoke()
+                 http_async_client=http_client)                      # ainvoke()
 ```
 
 Set `HTTPS_PROXY` only on a child process you launch for this purpose; the URL
@@ -765,7 +802,8 @@ through it; the base URL stays the in-network name:
 import { ProxyAgent, setGlobalDispatcher } from 'undici'
 
 const proxyUrl = await node.proxy()
-setGlobalDispatcher(new ProxyAgent(proxyUrl))
+// proxyTunnel: the proxy takes CONNECT, not a forwarded plain request.
+setGlobalDispatcher(new ProxyAgent({ uri: proxyUrl, proxyTunnel: true }))
 const openai = createOpenAI({
   baseURL: 'http://llm.latchet.internal:8080/v1',
   apiKey: 'in-network',
@@ -842,7 +880,7 @@ an off-network endpoint, the access is a route instead of a rule; see
 | Symptom | Cause | Fix |
 |---|---|---|
 | `connect error` from the framework | the framework did not receive the proxy or the forward stopped | pass the proxy object or keep the forward handle alive for the client's lifetime |
-| a 403 or `policy_denied` in the node's events | no rule for caller → endpoint on the port | ask the human for a rule |
+| a 403, `policy_denied` or `not_found` | no rule for caller → endpoint on the port | ask the human for a rule |
 | `not_found` or a refused request through the proxy | the target is neither a member nor covered by a route | use a member name, or ask for a route; do not point the framework at the host network |
 | TLS errors on a plain in-network endpoint | the client forces `https://` | the endpoint is plain HTTP inside the network; use `http://` |
 | proxy 407 | the proxy token was dropped from the URL | pass the URL exactly as the SDK printed it |
@@ -920,7 +958,7 @@ Submit the draft as a proposal under **Access** in the panel
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `policy_denied` | no rule for app → db on the port | ask for a rule; do not retry with another port |
+| `policy_denied` or `not_found` | no rule for app → db on the port | ask for a rule; do not retry with another port |
 | `port_not_published` | the database node has not published the port | the database node must publish it; do not move the database |
 | connection refused on loopback | the forward handle was dropped, or the daemon stopped | keep the handle, or start the daemon before the client |
 | the client tries to resolve the database name directly | a forwarded port does not configure DNS for the client | point the client at `127.0.0.1:<forward port>` (or use `--local-proxy` or `--tun --dns` for private DNS names) |
@@ -1007,6 +1045,16 @@ volumes:
 
 The `latchet` image ships a built-in `HEALTHCHECK` (`latchet status --ready`),
 so `condition: service_healthy` waits until the node has joined the network.
+The `latchet` container runs as uid 10001, and Compose mounts a secret file with
+its permissions on the host, so uid 10001 must be able to read the file. A
+`0600` file owned by another user is unreadable: the container stays unhealthy
+and logs `no join key yet`. To keep other host users out, restrict the
+directory instead:
+
+```sh
+chmod 700 secrets
+chmod 644 secrets/latchet_join
+```
 Both containers share `127.0.0.1`. `LATCHET_EXPOSE` publishes the app's
 loopback port, and `LATCHET_FORWARD` makes other nodes reachable by the app on
 `127.0.0.1`.
@@ -1063,6 +1111,7 @@ to re-attach it.
 | Symptom | Cause | Fix |
 |---|---|---|
 | the node joins but peers cannot connect | no policy rule allows the traffic, or the exposed target port is wrong | approve the rule under **Access** in the panel, and confirm the app listens on `127.0.0.1` on the exposed target port |
+| the sidecar logs `no join key yet` | uid 10001 cannot read the secret file | make the file readable by uid 10001 |
 | the node cannot join | the address in the join key is unreachable from this Docker network | fix the routing; do not publish the app instead |
 | every restart creates a new node | no state directory, so the node is ephemeral | mount a volume for `--state-dir` when the node must keep its name |
 | the join key appears in container metadata | it was put in `environment:` | use a Compose secret or a mounted file |
@@ -1131,8 +1180,9 @@ removed, even if it keeps its key in memory.
 
 - the node joins and `latchet doctor --json` reports `ok`;
 - the test dials a service the job is allowed to reach, and the dial succeeds;
-- an access the policy does not allow fails with `policy_denied`, not with a
-  timeout;
+- an access the policy does not allow fails at once, not with a timeout: with
+  `policy_denied` when a rule lets the job reach another port of that node, and
+  with `not_found` when no rule connects the two nodes at all;
 - the job exits non-zero if the node cannot join, so a silent skip does not pass
   CI.
 

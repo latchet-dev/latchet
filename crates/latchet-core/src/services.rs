@@ -1278,6 +1278,25 @@ pub(crate) fn http_reject(status: u16, reason: &str) -> ProxyReject {
     )
 }
 
+/// The answer to a request whose target could not be reached.
+///
+/// The body says why in words: a browser shows it as the page, where a bare
+/// status would leave the person looking at a blank one.
+fn http_target_error(target: &ProxyTarget, error: &ErrorObject) -> ProxyReject {
+    let (status, reason) = http_status_for(error);
+    let body = format!(
+        "Latchet could not open {}:{}.\n{}\n{}\n",
+        target.host, target.port, error.message, error.hint
+    );
+    ProxyReject::new(
+        format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes(),
+    )
+}
+
 fn http_auth_required() -> ProxyReject {
     ProxyReject::new(
         b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"latchet\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
@@ -1417,8 +1436,7 @@ async fn http_tunnel(
         Ok(remote) => remote,
         Err(error) => {
             debug!(%error, "the proxy could not open a connection");
-            let (status, reason) = http_status_for(&error);
-            return Err(Some(http_reject(status, reason)));
+            return Err(Some(http_target_error(&target, &error)));
         }
     };
     if answer
@@ -1913,6 +1931,22 @@ mod tests {
         let timeout_error = ErrorObject::new(ErrorCode::Timeout, "slow");
         assert_eq!(http_status_for(&timeout_error), (504, "Gateway Timeout"));
         assert_eq!(socks5_status_for(&timeout_error), 0x06);
+    }
+
+    #[test]
+    fn a_proxy_failure_says_why_in_the_body() {
+        let target = ProxyTarget {
+            host: "api".to_owned(),
+            port: 8000,
+        };
+        let error = ErrorObject::new(ErrorCode::PortNotPublished, "The port is not published.");
+        let reject = http_target_error(&target, &error);
+        let reply = std::str::from_utf8(reject.reply()).expect("text");
+        let (head, body) = reply.split_once("\r\n\r\n").expect("a head and a body");
+        assert!(head.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
+        assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(body.starts_with("Latchet could not open api:8000.\nThe port is not published.\n"));
+        assert!(body.contains(&error.hint));
     }
 
     fn http_head(request: &str) -> Vec<u8> {

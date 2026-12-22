@@ -12,9 +12,10 @@ Documentation: [docs.latchet.dev](https://docs.latchet.dev)
 pip install latchet
 ```
 
-Requires Python 3.9 or newer. Prebuilt `abi3` wheels cover Linux (`x86_64`,
-`aarch64`), macOS (`x86_64`, `arm64`), and Windows (`x86_64`, `arm64`); other
-platforms build from the source package.
+Requires Python 3.9 or newer. Prebuilt `abi3` wheels cover Linux with glibc 2.31
+or newer (`x86_64`, `aarch64`, `riscv64`), Linux with musl 1.2 or newer
+(`x86_64`, `aarch64`), macOS (`x86_64`, `arm64`), and Windows (`x64`, `arm64`);
+other platforms build from the source package.
 
 ## Quick start
 
@@ -49,8 +50,8 @@ asyncio.run(main())
   `asyncio` loop.
 - `latchet.PeerMiddleware` attaches the authenticated peer identity to ASGI
   requests.
-- `latchet.httpx_client(node)` returns an `httpx` transport that dials peers
-  over Latchet.
+- `await latchet.httpx_client(node)` returns an `httpx.AsyncClient` that reaches
+  peers over Latchet. It needs `pip install "httpx[socks]"`.
 
 ## Local services and routing
 

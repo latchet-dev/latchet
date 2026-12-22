@@ -1,11 +1,94 @@
 //! The socket pair implementation for Unix platforms.
 
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::pin::Pin;
+use std::task::{ready, Context, Poll};
 
+use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::UnixStream;
 
 /// The library's end of one bridged stream.
-pub(crate) type RustEnd = UnixStream;
+///
+/// The caller may close its end at any time. A plain write would then raise
+/// SIGPIPE, which ends a host process that does not ignore the signal, so data
+/// arriving from the network could stop the program. Writes here report the
+/// closed end as an error instead.
+pub(crate) struct RustEnd(UnixStream);
+
+/// Apple platforms have no such flag; the socket option in [`pair`] covers them.
+#[cfg(not(target_vendor = "apple"))]
+const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+#[cfg(target_vendor = "apple")]
+const SEND_FLAGS: libc::c_int = 0;
+
+impl AsyncRead for RustEnd {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for RustEnd {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        loop {
+            ready!(self.0.poll_write_ready(cx))?;
+            let sent = self.0.try_io(Interest::WRITABLE, || {
+                // SAFETY: the descriptor is live while self is borrowed, and the
+                // pointer and length describe buf, which send only reads.
+                let sent = unsafe {
+                    libc::send(
+                        self.0.as_raw_fd(),
+                        buf.as_ptr().cast(),
+                        buf.len(),
+                        SEND_FLAGS,
+                    )
+                };
+                usize::try_from(sent).map_err(|_| std::io::Error::last_os_error())
+            });
+            match sent {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return Poll::Ready(result),
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Makes writes to a closed peer fail without raising SIGPIPE.
+#[cfg(target_vendor = "apple")]
+fn set_nosigpipe(descriptor: RawFd) -> std::io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: the descriptor is live and owned by the caller for the duration of
+    // the call; the pointer and length describe one integer on this stack.
+    let status = unsafe {
+        libc::setsockopt(
+            descriptor,
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            std::ptr::from_ref(&on).cast(),
+            std::mem::size_of_val(&on) as libc::socklen_t,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Marks one descriptor close-on-exec.
 ///
@@ -54,9 +137,11 @@ pub(crate) fn pair() -> std::io::Result<(RawFd, RustEnd)> {
     let library_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(descriptors[1]) };
     set_cloexec(caller_stream.as_raw_fd())?;
     set_cloexec(library_stream.as_raw_fd())?;
+    #[cfg(target_vendor = "apple")]
+    set_nosigpipe(library_stream.as_raw_fd())?;
     library_stream.set_nonblocking(true)?;
     let caller = caller_stream.into_raw_fd();
-    let library = UnixStream::from_std(library_stream)?;
+    let library = RustEnd(UnixStream::from_std(library_stream)?);
     Ok((caller, library))
 }
 
@@ -79,8 +164,36 @@ mod tests {
         // SAFETY: fcntl only reads the flag word of live descriptors.
         let caller_flags = unsafe { libc::fcntl(caller.as_raw_fd(), libc::F_GETFD) };
         // SAFETY: the library end is a live descriptor owned by this test.
-        let library_flags = unsafe { libc::fcntl(library.as_raw_fd(), libc::F_GETFD) };
+        let library_flags = unsafe { libc::fcntl(library.0.as_raw_fd(), libc::F_GETFD) };
         assert!(caller_flags >= 0 && caller_flags & libc::FD_CLOEXEC != 0);
         assert!(library_flags >= 0 && library_flags & libc::FD_CLOEXEC != 0);
+    }
+
+    /// Runs in a child process, because the default action of SIGPIPE would end
+    /// this one and Rust programs start with the signal ignored.
+    #[tokio::test]
+    async fn writing_after_the_caller_closed_is_an_error_and_not_a_signal() {
+        use tokio::io::AsyncWriteExt;
+
+        const CHILD: &str = "LATCHET_TEST_SIGPIPE_CHILD";
+        const NAME: &str =
+            "sys::unix::tests::writing_after_the_caller_closed_is_an_error_and_not_a_signal";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", NAME])
+                .env(CHILD, "1")
+                .status()
+                .expect("the child runs");
+            assert!(status.success(), "the child ended with {status}");
+            return;
+        }
+        // SAFETY: restores the default action in this child process, which runs
+        // only this test.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        let (caller, mut library) = pair().expect("a socket pair");
+        // SAFETY: the caller end is owned by this test from here on.
+        drop(unsafe { std::os::unix::net::UnixStream::from_raw_fd(caller) });
+        let error = library.write_all(b"late").await.expect_err("no reader");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

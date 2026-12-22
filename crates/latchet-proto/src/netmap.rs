@@ -94,7 +94,7 @@ impl Offers {
     /// Builds a canonical list: sorted and without duplicates.
     pub fn from_names(names: impl IntoIterator<Item = Offer>) -> Self {
         let mut names: Vec<Offer> = names.into_iter().collect();
-        names.sort_by(|left, right| left.name().cmp(right.name()));
+        names.sort_unstable_by(|left, right| left.name().cmp(right.name()));
         names.dedup();
         Self(names)
     }

@@ -424,6 +424,7 @@ fn not_visible(what: &str) -> ErrorObject {
         ErrorCode::NotFound,
         format!("No peer matching {what} is visible in the current network map."),
     )
+    .with_hint("Check the name. A node this one has no access to is not visible either: ask an administrator to allow it.")
 }
 
 fn invalid_name(text: &str) -> ErrorObject {
@@ -1390,8 +1391,12 @@ impl Node {
         };
         // The announced next server key, if a map carried one before this
         // process started. A memory-only node keeps it in memory only.
-        let announced = state::load_server_key_next(&config.location)?;
-        let next_server_key = announced.map(|record| NextServerKey {
+        let next_server_key = state::server_key_next_for(
+            &config.location,
+            saved.as_ref().map(|state| state.server_key),
+            pinned_server_key,
+        )?
+        .map(|record| NextServerKey {
             key: record.key,
             at: record.at,
         });

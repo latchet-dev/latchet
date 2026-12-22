@@ -29,9 +29,13 @@ customer network 10.20.0.0/24 (no route to the host)
 Without an authorization, the route above is the only gate. The connector can
 add a second one: the cross-organization mode judges every routed request
 against signed authorization objects before the policy route is consulted.
-Start the connector with
+`customer-connector` is the launcher in `connector/`. Build it with
+`examples/customer-connector/connector/build.sh`, which writes
+`connector/target/release/customer-connector`. It needs the `latchet` CLI on
+`PATH`, or `--latchet <path>`. With the connector's join key for the vendor
+network in the file `vendor.token`, start it with
 
-```
+```sh
 customer-connector --join vendor.token --cross-org-dir /etc/latchet/cross-org
 ```
 
@@ -82,13 +86,19 @@ between the check and the connection.
 
 ## Run it
 
-From the server checkout, run the scenario with Docker available:
+From a clone of the repository:
 
 ```sh
-lab/run-all.sh router
+lab/build-image.sh
+lab/build-binaries.sh
+examples/customer-connector/vendor/build.sh
+docker pull postgres:16-alpine && docker pull python:3.12-slim
+examples/customer-connector/verify.sh
 ```
 
-The scenario starts the customer network, a control plane, the connector and the
+These scripts run everything in Docker on a Linux x86_64 host. The first run
+compiles the workspace in release mode, which takes a while.
+`verify.sh` starts the customer network, a control plane, the connector and the
 vendor node, then checks that:
 
 - the vendor node sees the route the control plane compiled for it;

@@ -460,7 +460,12 @@ impl K8sService {
             [n @ b'1'..=b'8'] => n - b'0',
             _ => {
                 return ServiceDisposition::Invalid {
-                    reason: format!("Set {ANN_REPLICAS} to a number from 1 to 8."),
+                    reason: format!(
+                        "Service {}/{} has invalid `{ANN_REPLICAS}` value `{}`. Set a number from 1 to 8.",
+                        self.namespace,
+                        self.name,
+                        self.annotations.get(ANN_REPLICAS).map_or("", String::as_str)
+                    ),
                 }
             }
         };
@@ -490,9 +495,12 @@ impl K8sService {
 
         if self.annotations.contains_key(ANN_REPLICAS) && node_name.as_str().len() > 61 {
             return ServiceDisposition::Invalid {
-                reason:
-                    "Use a node name of at most 61 characters to leave room for the replica number."
-                        .into(),
+                reason: format!(
+                    "Service {}/{}: node name `{}` is too long with `{ANN_REPLICAS}`. Use at most 61 characters.",
+                    self.namespace,
+                    self.name,
+                    node_name.as_str()
+                ),
             };
         }
         let proxy_protocol = self
@@ -584,8 +592,14 @@ impl K8sService {
                 if !self.selector.is_empty() {
                     return ServiceDisposition::Invalid {
                         reason: format!(
-                            "Egress Service {}/{} must omit `spec.selector` so the operator can manage its Endpoints (use `{ANN_ALLOW_FROM}` to restrict source pods via NetworkPolicy).",
-                            self.namespace, self.name
+                            "Egress Service {}/{} must omit `spec.selector` (found `{}`) so the operator can manage its Endpoints. Use `{ANN_ALLOW_FROM}` to restrict source pods.",
+                            self.namespace,
+                            self.name,
+                            self.selector
+                                .iter()
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect::<Vec<_>>()
+                                .join(",")
                         ),
                     };
                 }

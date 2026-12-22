@@ -428,7 +428,7 @@ fn reconcile(inner: &Arc<GatewayInner>) {
 /// even if a map asks for more.
 fn desired_listeners(endpoints: &[IngressEndpoint], now: u64) -> Vec<(u16, IngressEndpoint)> {
     let mut sorted: Vec<&IngressEndpoint> = endpoints.iter().collect();
-    sorted.sort_by(|left, right| left.name.cmp(&right.name));
+    sorted.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     if sorted.len() > MAX_INGRESS_PER_GATEWAY {
         warn!(
             assigned = sorted.len(),

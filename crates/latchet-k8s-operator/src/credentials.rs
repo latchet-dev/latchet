@@ -152,16 +152,9 @@ impl CredentialProvider for StaticJoinKeyProvider {
 
     fn provision<'a>(
         &'a self,
-        req: &'a ProxyIdentityRequest,
+        _req: &'a ProxyIdentityRequest,
     ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
         Box::pin(async move {
-            if !req.requested_tags.is_empty() {
-                tracing::warn!(
-                    namespace = %req.namespace,
-                    service = %req.service,
-                    "ignoring latchet.dev/tags in static join-secret mode; tags come only from the pre-created join key"
-                );
-            }
             Ok(ProxyJoinSource::SharedSecret {
                 secret_name: self.secret_name.clone(),
                 key: self.secret_key.clone(),

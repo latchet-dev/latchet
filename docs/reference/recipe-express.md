@@ -7,7 +7,8 @@ inside the network.
 ## 1. Install the SDK
 
 ```sh
-npm install latchet
+npm install latchet express
+npm pkg set type=module    # server.js below is an ES module
 ```
 
 Node.js 22 or newer is required; see [Installing an SDK](install-sdk.md) for
@@ -85,7 +86,7 @@ Express listener uses only `127.0.0.1:8000`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `policy_denied` on the peer | no policy rule for peer → this node on `tcp:8000` | ask for a rule; do not widen the bind |
+| `policy_denied` or `not_found` on the peer | no policy rule for peer → this node on `tcp:8000` | ask for a rule; do not widen the bind |
 | `port_not_published` | `expose` handle was dropped or the process exited | keep the handle for the process lifetime |
 | the port is open on the LAN | `app.listen(8000)` without a host | pass `'127.0.0.1'` |
 | the process exits before the peer connects | a top-level await or the listener was not awaited | await `up()` and `expose()`, keep the event loop alive |

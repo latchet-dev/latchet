@@ -41,9 +41,11 @@ package. Other platforms build from source.
 
 ```sh
 cargo add latchet
+cargo add tokio --features macros,rt-multi-thread,io-util
 ```
 
-Requires Rust 1.89 or newer.
+Requires Rust 1.89 or newer. The API is async and runs on Tokio; a complete
+program is in the [crate README](https://github.com/latchet-dev/latchet/blob/main/crates/latchet/README.md).
 
 <!-- sdk-footprint:rust -->
 Measured footprint on Linux x86_64 (`v0.2.0`): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **6.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
@@ -84,6 +86,8 @@ require Go 1.24 and build two ways with the same API:
   and macOS (amd64, arm64), `go build` links the prebuilt static library that the
   module carries. No Rust toolchain is needed. Check the library against
   `lib/SHA256SUMS` in the module; `lib/SOURCE` names the commit it was built from.
+  On Linux that library needs glibc, so Alpine, musl and `scratch` images do not
+  work with it (see the [Dockerfile](recipe-go.md#4-build-the-image)).
 - With `CGO_ENABLED=0`, on Linux, macOS, Windows and FreeBSD, `go build` compiles
   a node written in Go. It needs no C compiler and no library, so
   cross-compiling works as for any Go program. Windows and FreeBSD always use it.

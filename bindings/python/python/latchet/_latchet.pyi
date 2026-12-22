@@ -135,14 +135,20 @@ class Listener:
     async def close(self) -> None: ...
 
 class ExposeHandle:
-    """An overlay port forwarded to a local service."""
+    """An overlay port forwarded to a local service.
+
+    The port stays published until `close()` or the node's `shutdown()`.
+    """
 
     port: int
     local: str
     def close(self) -> None: ...
 
 class ForwardHandle:
-    """A local port forwarded into the network."""
+    """A local port forwarded into the network.
+
+    The port stays open until `close()` or the node's `shutdown()`.
+    """
 
     local_addr: str
     def close(self) -> None: ...

@@ -8,6 +8,8 @@
 #
 # Usage:
 #   LATCHET_JOIN='JOIN_KEY' docker compose -f packaging/docker/compose-sidecar.yml up -d
+name: latchet-sidecar
+
 services:
   latchet:
     image: ghcr.io/latchet-dev/latchet:0.2.3

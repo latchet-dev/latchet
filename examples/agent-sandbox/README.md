@@ -34,13 +34,19 @@ it is removed; see the [threat model](../../docs/threat-model.md).
 
 ## Run it
 
-From the server checkout, run the scenario with Docker available:
+From a clone of the repository:
 
 ```sh
-lab/run-all.sh sandbox-delegation
+lab/build-image.sh
+lab/build-binaries.sh
+examples/agent-sandbox/build.sh
+examples/agent-sandbox/verify.sh
 ```
 
-The scenario starts a control plane, creates the delegable key as a human would,
+These scripts run everything in Docker on a Linux x86_64 host. The first run
+compiles the workspace in release mode, which takes a while.
+
+`verify.sh` starts a control plane, creates the delegable key as a human would,
 runs the orchestrator and one sandbox in separate containers, and checks that:
 
 - the orchestrator's token was minted in-network (its container has no

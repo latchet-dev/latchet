@@ -33,12 +33,49 @@ plane.
 
 ## Run
 
-From the server checkout, run the scenario with Docker available:
+You need Rust 1.89 or newer and a control server you run yourself (see
+[Operating the control server](../../docs/operator/server.md)). From a clone of
+the repository, build the two programs:
 
 ```sh
-lab/run-all.sh subagent-delegation
+cd examples/agent-subagents
+cargo build --release
 ```
 
-Start the orchestrator with the delegable token in `LATCHET_JOIN` and an
-output directory for the token files, then start each worker with its token.
-The exact sequence the lab scenario runs is the reference.
+On the server host, create the delegable key:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator \
+    --delegable-tags subagent --delegable-max-ttl 10m \
+    --delegable-max-children 10 --yes-delegable
+```
+
+Start the orchestrator with that key. It writes the two worker tokens into
+`./tokens` and keeps running:
+
+```sh
+read -rs LATCHET_JOIN && export LATCHET_JOIN    # paste the delegable key
+mkdir -m 700 tokens
+./target/release/subagent-orchestrator --state ./orchestrator-state \
+    --out-dir ./tokens --short-ttl 60
+```
+
+Start each worker in its own terminal, in the same directory, with its token.
+The first keeps its access. Start the second within 60 seconds of the
+orchestrator: after 75 seconds it dials again and is refused.
+
+```sh
+LATCHET_JOIN="$(cat tokens/worker-ok.token)" ./target/release/subagent-worker \
+    --orchestrator orchestrator --name worker-ok
+LATCHET_JOIN="$(cat tokens/worker-expiry.token)" ./target/release/subagent-worker \
+    --orchestrator orchestrator --name worker-expiry --hold 75
+```
+
+Each program prints one JSON line per step. Stop them with Ctrl+C.
+
+The same sequence runs as an automated check, in Docker on a Linux x86_64 host:
+
+```sh
+lab/build-image.sh
+lab/run-all.sh subagent-delegation
+```

@@ -233,6 +233,9 @@ impl NetworkSnapshot {
 /// One running relay client, as seen by the path layer.
 #[derive(Clone)]
 struct RelayHandle {
+    /// The map entry the client was started from. A client pins the key and
+    /// dials the addresses it was given, so a changed entry needs a new one.
+    entry: latchet_proto::netmap::Relay,
     wire_id: latchet_proto::relay::RelayWireId,
     actions: mpsc::Sender<relay_client::Action>,
     state: watch::Receiver<relay_client::State>,
@@ -247,6 +250,11 @@ struct RelayHandle {
 }
 
 impl RelayHandle {
+    /// True when this client still reaches the relay as the map describes it.
+    fn serves(&self, relay: &latchet_proto::netmap::Relay) -> bool {
+        self.entry.key == relay.key && self.entry.udp == relay.udp && self.entry.tcp == relay.tcp
+    }
+
     /// True when the relay session is authenticated over UDP and carrying datagrams.
     fn is_ready(&self) -> bool {
         matches!(
@@ -1324,9 +1332,15 @@ impl PathLayer {
             return;
         }
         for relay in &netmap.relays {
-            if relays.contains_key(&relay.id) {
+            // The id outlives the key: a server's built-in relay takes a new
+            // key on every start, and the old client would be refused forever.
+            if relays
+                .get(&relay.id)
+                .is_some_and(|handle| handle.serves(relay))
+            {
                 continue;
             }
+            relays.remove(&relay.id);
             let addrs: Vec<SocketAddr> = relay
                 .udp
                 .iter()
@@ -1373,6 +1387,7 @@ impl PathLayer {
             relays.insert(
                 relay.id.clone(),
                 RelayHandle {
+                    entry: relay.clone(),
                     wire_id: latchet_proto::relay::relay_wire_id(relay.key),
                     actions: actions_tx,
                     state: state_rx.clone(),
@@ -3014,7 +3029,7 @@ impl PathLayer {
                 .iter()
                 .map(|(_, addr)| *addr)
                 .collect();
-            relays.sort();
+            relays.sort_unstable();
             relays.dedup();
             relays.truncate(MAX_ROUTE_CHECKS);
             relays
@@ -3658,7 +3673,7 @@ fn build_local_candidates(
         }
     }
     let mut hosts: Vec<EndpointAddr> = candidates.iter().map(|endpoint| endpoint.addr).collect();
-    hosts.sort();
+    hosts.sort_unstable();
     for addr in observed {
         // A relay that saw this node over IPv6 cannot report the source
         // address in its IPv4 field; that placeholder is not a candidate.
@@ -4549,6 +4564,37 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         buf.maybe_release(sleep.as_mut());
         assert!(!buf.is_allocated());
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_returns_with_a_new_key_gets_a_new_client() {
+        let layer = layer_with_candidates();
+        let id = RelayId::parse("r1").unwrap();
+        let mut netmap = netmap_with_one_relay();
+        layer.update_netmap(netmap.clone());
+        let first = layer.relay_handle(&id).expect("relay client");
+
+        netmap.relays[0].region = "renamed".to_owned();
+        layer.update_netmap(netmap.clone());
+        let same = layer.relay_handle(&id).expect("relay client");
+        assert!(
+            first.actions.same_channel(&same.actions),
+            "a map that leaves the key and the addresses alone keeps the session"
+        );
+
+        netmap.relays[0].key = NodeId::from_bytes([0x5a; 32]);
+        layer.update_netmap(netmap.clone());
+        let second = layer.relay_handle(&id).expect("relay client");
+        assert!(!first.actions.same_channel(&second.actions));
+        assert_eq!(
+            second.wire_id,
+            latchet_proto::relay::relay_wire_id(netmap.relays[0].key)
+        );
+
+        netmap.relays[0].udp = vec![EndpointAddr::parse("198.51.100.77:7301").unwrap()];
+        layer.update_netmap(netmap);
+        let third = layer.relay_handle(&id).expect("relay client");
+        assert!(!second.actions.same_channel(&third.actions));
     }
 
     #[tokio::test]

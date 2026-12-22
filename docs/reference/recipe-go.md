@@ -61,6 +61,15 @@ func main() {
 	defer cancel()
 	_ = server.Shutdown(shutdown)
 }
+
+// routes is the service's own handler.
+func routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	return mux
+}
 ```
 
 The join key comes from `LATCHET_JOIN` when `Options.JoinToken` is empty. Create the key under **Join keys** in the panel (https://app.latchet.dev), and keep it in the environment or a secret store. Never put it in `main.go`, a test fixture or a committed `.env`.
@@ -94,7 +103,28 @@ opens `127.0.0.1:15432` and the client connects to `127.0.0.1`.
 
 ## 4. Build the image
 
-Build the service with `CGO_ENABLED=1` in a stage that has Go and a C compiler (`gcc` or `clang`), or, after `v0.2.3`, with `CGO_ENABLED=0` in any Go image; the second gives a static binary that runs in an image built `FROM scratch`. Copy the compiled binary into the runtime image. Pass `LATCHET_JOIN` at runtime, and mount the state directory if the node must keep its identity across restarts.
+With cgo, the library on Linux needs glibc: Alpine, musl and `scratch` images do
+not work. Build and run on Debian or another glibc distribution:
+
+```Dockerfile
+FROM golang:1.25-bookworm AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=1 go build -o /app .
+
+FROM debian:bookworm-slim
+COPY --from=build /app /app
+WORKDIR /data
+ENTRYPOINT ["/app"]
+```
+
+After `v0.2.3` you can build with `CGO_ENABLED=0` instead, in any Go image. The
+binary is static and also runs in an image built `FROM scratch`.
+
+Pass `LATCHET_JOIN` at runtime, and mount a volume at `/data/latchet-state` if
+the node must keep its identity across restarts.
 
 ## 5. Draft the policy
 
@@ -142,7 +172,9 @@ no join key or node state.
 | a link error after an SDK update | the Go build cache kept the old archive | run `go clean -cache` and rebuild |
 | the build fails with `CGO_ENABLED=0` | `v0.2.3` and older need cgo and a C toolchain | use a newer release, or keep `CGO_ENABLED=1` and install gcc in the build stage |
 | `unsupported` from `Up` in a build without cgo | the network is locked, which that build cannot check | build with `CGO_ENABLED=1`; see [Builds](api-go.md#builds) |
+| `undefined reference to 'fstat64'` (or `open64`, `mmap64`) when linking | the build image uses musl (Alpine) | build on a glibc image such as `golang:1.25-bookworm` |
+| `exec /app: no such file or directory` at start | the runtime image has no glibc (Alpine, `scratch`) | run on `debian:bookworm-slim` or another glibc image |
 | the process exits right after joining | the only work was the node; nothing kept the process alive | `http.Serve` or another blocking call keeps it running |
-| `policy_denied` on a dial | no rule for this source, destination and port | ask the human for a rule; do not widen the bind or add a tunnel |
+| `policy_denied` or `not_found` on a dial | no rule for this source, destination and port | ask the human for a rule; do not widen the bind or add a tunnel |
 | `port_not_published` | the destination does not publish the port | publish it on the destination, or dial the port it does serve |
 | the node changes name after a restart | no `StateDir`, so the identity is new each time | give the process a state directory outside the repository |

@@ -15,7 +15,7 @@ publish. It joins with the join key in `LATCHET_JOIN`.
   a published port.
 - To make something reachable: publish the port on its node, then write a policy
   draft that allows it. Keep the app on `127.0.0.1`, never `0.0.0.0`.
-- When access is denied (`policy_denied`), submit an access request from the
+- When access is denied (`policy_denied`, or `not_found` for a node that exists), submit an access request from the
   node with `latchet request <target>:<port> --reason "<why>" --json` instead of
   only asking verbally. A request never changes policy on its own; wait for a
   person to approve the resulting policy proposal, or check status with

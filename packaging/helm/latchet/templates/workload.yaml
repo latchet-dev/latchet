@@ -48,8 +48,11 @@ spec:
             {{- range .Values.extraArgs }}
             - {{ . | quote }}
             {{- end }}
-          {{- if or .Values.nodeName .Values.extraEnv }}
           env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             {{- if .Values.nodeName }}
             - name: LATCHET_NAME
               value: {{ .Values.nodeName | quote }}
@@ -57,7 +60,6 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- end }}
           {{- if .Values.probes.enabled }}
           livenessProbe:
             exec:

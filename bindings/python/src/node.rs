@@ -93,6 +93,36 @@ fn validate_location(ephemeral: Option<bool>, state_dir: &Option<PathBuf>) -> Py
     }
 }
 
+/// One local service started through the node: an exposed port or a forward.
+/// Emptying the slot stops it.
+type ServiceSlot = Arc<std::sync::Mutex<Option<Box<dyn Send + Sync>>>>;
+
+/// The local services of one node.
+///
+/// Python collects a handle as soon as nothing refers to it, so a program that
+/// ignores the return value of `expose` would unpublish its port on the same
+/// line. The node owns the services instead: `close()` or `shutdown()` ends them.
+type Services = Arc<std::sync::Mutex<Vec<ServiceSlot>>>;
+
+fn keep_service(services: &Services, service: Box<dyn Send + Sync>) -> ServiceSlot {
+    let slot: ServiceSlot = Arc::new(std::sync::Mutex::new(Some(service)));
+    let mut kept = lock(services);
+    kept.retain(|slot| lock(slot).is_some());
+    kept.push(slot.clone());
+    slot
+}
+
+fn stop_service(slot: &ServiceSlot) {
+    let service = lock(slot).take();
+    drop(service);
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A running node: the handle every SDK call goes through.
 ///
 /// The node keeps running until `shutdown()` is awaited, even after the Python
@@ -102,6 +132,7 @@ pub struct Node {
     inner: latchet::Node,
     pending: bool,
     proxy: Arc<tokio::sync::Mutex<Option<latchet::ProxyUrl>>>,
+    services: Services,
 }
 
 impl Node {
@@ -111,6 +142,7 @@ impl Node {
             inner,
             pending: true,
             proxy: Arc::new(tokio::sync::Mutex::new(None)),
+            services: Services::default(),
         }
     }
 }
@@ -123,6 +155,11 @@ impl Drop for Node {
             pyo3_async_runtimes::tokio::get_runtime().spawn(async move {
                 let _ = node.shutdown().await;
             });
+        } else {
+            // The node outlives this object, and so must what it serves.
+            // After shutdown() both are already empty.
+            std::mem::forget(self.services.clone());
+            std::mem::forget(self.proxy.clone());
         }
     }
 }
@@ -202,9 +239,10 @@ impl Node {
         local: String,
     ) -> PyResult<Bound<'py, PyAny>> {
         let node = self.inner.clone();
+        let services = self.services.clone();
         py_future(py, async move {
             let handle = node.expose(port, local).await.map_err(from_error)?;
-            Ok(ExposeHandle::new(handle))
+            Ok(ExposeHandle::new(handle, &services))
         })
     }
 
@@ -221,12 +259,13 @@ impl Node {
     ) -> PyResult<Bound<'py, PyAny>> {
         let listen = parse_listen(local)?;
         let node = self.inner.clone();
+        let services = self.services.clone();
         py_future(py, async move {
             let handle = node
                 .forward(listen, Target::from(target), target_port)
                 .await
                 .map_err(from_error)?;
-            Ok(ForwardHandle::new(handle))
+            Ok(ForwardHandle::new(handle, &services))
         })
     }
 
@@ -429,9 +468,13 @@ impl Node {
     pub fn shutdown<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let node = self.inner.clone();
         let proxy = self.proxy.clone();
+        let services = self.services.clone();
         py_future(py, async move {
             let started = proxy.lock().await.take();
             drop(started);
+            for slot in std::mem::take(&mut *lock(&services)) {
+                stop_service(&slot);
+            }
             node.shutdown().await.map_err(from_error)?;
             Ok(())
         })
@@ -589,19 +632,21 @@ fn listener_closed() -> PyErr {
 }
 
 /// An overlay port forwarded to a local service.
+///
+/// The port stays published until `close()` or the node's `shutdown()`.
 #[pyclass(module = "latchet._latchet")]
 pub struct ExposeHandle {
-    handle: std::sync::Mutex<Option<latchet::ExposeHandle>>,
+    slot: ServiceSlot,
     port: u16,
     local: String,
 }
 
 impl ExposeHandle {
-    fn new(handle: latchet::ExposeHandle) -> Self {
+    fn new(handle: latchet::ExposeHandle, services: &Services) -> Self {
         let port = handle.port();
         let local = handle.local().to_string();
         Self {
-            handle: std::sync::Mutex::new(Some(handle)),
+            slot: keep_service(services, Box::new(handle)),
             port,
             local,
         }
@@ -624,9 +669,7 @@ impl ExposeHandle {
 
     /// Stop forwarding and unpublish the port.
     pub fn close(&self) {
-        if let Ok(mut slot) = self.handle.lock() {
-            slot.take();
-        }
+        stop_service(&self.slot);
     }
 
     fn __repr__(&self) -> String {
@@ -635,17 +678,19 @@ impl ExposeHandle {
 }
 
 /// A local port forwarded into the network.
+///
+/// The port stays open until `close()` or the node's `shutdown()`.
 #[pyclass(module = "latchet._latchet")]
 pub struct ForwardHandle {
-    handle: std::sync::Mutex<Option<latchet::ForwardHandle>>,
+    slot: ServiceSlot,
     local: String,
 }
 
 impl ForwardHandle {
-    fn new(handle: latchet::ForwardHandle) -> Self {
+    fn new(handle: latchet::ForwardHandle, services: &Services) -> Self {
         let local = handle.local_addr().to_string();
         Self {
-            handle: std::sync::Mutex::new(Some(handle)),
+            slot: keep_service(services, Box::new(handle)),
             local,
         }
     }
@@ -661,9 +706,7 @@ impl ForwardHandle {
 
     /// Stop accepting new connections on the local port.
     pub fn close(&self) {
-        if let Ok(mut slot) = self.handle.lock() {
-            slot.take();
-        }
+        stop_service(&self.slot);
     }
 
     fn __repr__(&self) -> String {

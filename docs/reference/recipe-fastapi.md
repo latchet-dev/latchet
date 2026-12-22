@@ -97,7 +97,7 @@ through the loopback proxy with `http://api.<suffix>:8000/`.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `policy_denied` on the peer | the policy does not allow peer → this node on `tcp:8000` | ask for a rule, do not bind wider |
+| `policy_denied` or `not_found` on the peer | the policy does not allow peer → this node on `tcp:8000` | ask for a rule, do not bind wider |
 | `port_not_published` | `expose` was not reached, or its handle was dropped | keep the handle alive for the whole lifespan |
 | the service is reachable from the host's LAN | uvicorn was started with `--host 0.0.0.0` | bind `127.0.0.1` |
 | `already_running` | another worker holds the state directory | stop that worker or choose a different directory |

@@ -108,6 +108,6 @@ Submit the draft as a proposal under **Access** in the panel
 | Symptom | Cause | Fix |
 |---|---|---|
 | `connect error` to `127.0.0.1:18080` | the forward was dropped, or the node shut down | keep the handle alive for the client's lifetime |
-| `policy_denied` | the policy does not allow app → llm on the port | ask for a rule |
+| `policy_denied` or `not_found` | the policy does not allow app → llm on the port | ask for a rule |
 | TLS errors | the client insists on `https://` for a plain in-network endpoint | the endpoint is plain HTTP inside the network; do not terminate TLS in Latchet |
 | proxy 407 / auth error | the proxy token was dropped from the URL | pass the URL exactly as the SDK printed it |

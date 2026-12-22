@@ -880,11 +880,18 @@ fn is_kubernetes_join_wait(state_secret: bool, kubernetes_service_host: Option<&
     state_secret || kubernetes_service_host.is_some_and(|host| !host.trim().is_empty())
 }
 
-fn waiting_for_join_lines(path: &Path, in_kubernetes: bool) -> Vec<String> {
+fn waiting_for_join_lines(
+    path: &Path,
+    in_kubernetes: bool,
+    pod_namespace: Option<&str>,
+) -> Vec<String> {
     if in_kubernetes {
+        let namespace = pod_namespace
+            .filter(|ns| !ns.is_empty())
+            .unwrap_or("latchet");
         return vec![
-            String::from(
-                "latchet: no join key yet. Create the Secret: printf '%s' \"$LATCHET_JOIN\" | kubectl -n latchet create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin",
+            format!(
+                "latchet: no join key yet. Create the Secret: printf '%s' \"$LATCHET_JOIN\" | kubectl -n {namespace} create secret generic latchet-join --from-file=LATCHET_JOIN=/dev/stdin",
             ),
             String::from("latchet: this pod picks the key up by itself within a minute or two."),
         ];
@@ -912,7 +919,11 @@ async fn wait_for_join_file(
             .map(|when| when.elapsed() >= JOIN_FILE_LOG_INTERVAL)
             .unwrap_or(true);
         if should_log {
-            for line in waiting_for_join_lines(path, in_kubernetes) {
+            for line in waiting_for_join_lines(
+                path,
+                in_kubernetes,
+                std::env::var("POD_NAMESPACE").ok().as_deref(),
+            ) {
                 eprintln!("{line}");
             }
             last_logged = Some(Instant::now());
@@ -2872,10 +2883,8 @@ impl DaemonState {
         let peer = resolve_for_ping(|| self.inner.node.resolve(&target))
             .await
             .map_err(|error| {
-                if error.code == ErrorCode::NotFound
-                    && (error.hint.is_empty() || error.hint == ErrorCode::NotFound.hint())
-                {
-                    error.with_hint("Run latchet peers to list the peers visible to this node.")
+                if error.code == ErrorCode::NotFound {
+                    error.with_hint("Run latchet peers to list the peers visible to this node. A node it has no access to is not listed: ask an administrator to allow it.")
                 } else {
                     error
                 }
@@ -3730,7 +3739,7 @@ mod tests {
         assert!(is_kubernetes_join_wait(true, None));
 
         let standalone =
-            waiting_for_join_lines(path, is_kubernetes_join_wait(false, None)).join("\n");
+            waiting_for_join_lines(path, is_kubernetes_join_wait(false, None), None).join("\n");
         assert!(standalone.contains("no join key yet"), "{standalone}");
         assert!(
             standalone.contains("waiting for /tmp/join.token"),
@@ -3741,9 +3750,14 @@ mod tests {
             "{standalone}"
         );
 
-        let k8s_statefulset =
-            waiting_for_join_lines(path, is_kubernetes_join_wait(false, Some("10.43.0.1")))
-                .join("\n");
+        let k8s_statefulset = waiting_for_join_lines(
+            path,
+            is_kubernetes_join_wait(false, Some("10.43.0.1")),
+            None,
+        )
+        .join("\n");
+        let named = waiting_for_join_lines(path, true, Some("m1")).join("\n");
+        assert!(named.contains("kubectl -n m1 create secret"), "{named}");
         assert!(
             k8s_statefulset.contains("no join key yet"),
             "{k8s_statefulset}"
@@ -3754,7 +3768,7 @@ mod tests {
         );
 
         let k8s_secret =
-            waiting_for_join_lines(path, is_kubernetes_join_wait(true, None)).join("\n");
+            waiting_for_join_lines(path, is_kubernetes_join_wait(true, None), None).join("\n");
         assert!(k8s_secret.contains("no join key yet"), "{k8s_secret}");
         assert!(k8s_secret.contains("kubectl"), "{k8s_secret}");
     }

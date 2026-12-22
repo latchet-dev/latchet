@@ -6,18 +6,20 @@ server's port off the host network.
 
 ## Forward the port, then point the client at loopback
 
+Install both packages with `pip install latchet "mcp>=2"`.
+
 ```python
 import asyncio
 import latchet
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 async def main() -> None:
     node = await latchet.up(name="mcp-client", state_dir="./latchet-state")
     # 127.0.0.1:18080 reaches db-tools:8080 through the network while `forward` lives.
     forward = await node.forward(18080, "db-tools", 8080)
 
-    async with streamablehttp_client("http://127.0.0.1:18080/mcp") as (read, write, _):
+    async with streamable_http_client("http://127.0.0.1:18080/mcp") as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             result = await session.list_tools()
@@ -106,6 +108,7 @@ connector.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `policy_denied` | the policy does not allow client → server on the port | ask for a rule; do not move the client out of the network |
+| `policy_denied` or `not_found` | the policy does not allow client → server on the port | ask for a rule; do not move the client out of the network |
+| `421 Invalid Host header` through the proxy | an MCP server bound to `127.0.0.1` accepts only loopback host names | forward the port and use `127.0.0.1:<forward port>` |
 | the client cannot resolve `db-tools` | names resolve only inside the node, not through the forward | use `127.0.0.1:<forward port>` in the client URL |
 | the server sees no caller identity | the MCP transport does not carry it | put the peer identity in the server's own tool results if it matters, from `node.whois()` |

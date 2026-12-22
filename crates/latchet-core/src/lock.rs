@@ -338,9 +338,7 @@ impl NetworkLock {
             &material.grant.encode_signed(&material.grant_signature),
             &member.encode_signed(&member_signature),
         );
-        let mut own_tags = material.grant.tags.clone();
-        own_tags.sort();
-        own_tags.dedup();
+        let own_tags = sorted_tags(&material.grant.tags);
         Ok(Self {
             node_key,
             network_key: material.network_key,
@@ -838,11 +836,14 @@ impl NetworkLock {
         let endpoints = local_ingress(&document, &self_name, now, &verified, &poisoned);
         // Route partners stay visible even when neither direction allows a
         // port: a source must be able to open a session to its router.
-        let route_related: std::collections::BTreeSet<NodeId> = routes_out
-            .iter()
-            .flat_map(RouteOut::routers)
-            .chain(routes_in.iter().flat_map(|route| route.src.iter().copied()))
-            .collect();
+        // Extended, not collected: collecting a set compiles in a stable sort.
+        let mut route_related = std::collections::BTreeSet::new();
+        for route in &routes_out {
+            route_related.extend(route.routers());
+        }
+        for route in &routes_in {
+            route_related.extend(&route.src);
+        }
         map.peers.retain(|peer| {
             verified
                 .get(&peer.key)
@@ -922,7 +923,7 @@ impl NetworkLock {
                 names.push(entry);
             }
         }
-        names.sort_by(|a, b| a.name.cmp(&b.name));
+        names.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         map.names = (!names.is_empty()).then_some(names);
         map.validate().map_err(|_| LockReject::UnusableMap)?;
         self.commit_policy(&policy, &digest)?;
@@ -1077,7 +1078,7 @@ fn load_proof(saved: &LockStateFile) -> Result<(lock::Grant, MemberDeclaration),
 /// Sorted, deduplicated tags, the form a map carries.
 fn sorted_tags(tags: &[Tag]) -> Vec<Tag> {
     let mut out = tags.to_vec();
-    out.sort();
+    out.sort_unstable();
     out.dedup();
     out
 }
@@ -1148,7 +1149,7 @@ fn local_routes(
             continue;
         }
         let mut targets = route.targets.clone();
-        targets.sort();
+        targets.sort_unstable();
         targets.dedup();
         if route
             .src
@@ -1170,7 +1171,8 @@ fn local_routes(
             }
         }
         if serves {
-            let mut src: Vec<NodeId> = verified
+            // The members are keyed by node, so the list is sorted and unique.
+            let src: Vec<NodeId> = verified
                 .iter()
                 .filter(|(_, peer)| {
                     let ident = NodeIdent {
@@ -1181,8 +1183,6 @@ fn local_routes(
                 })
                 .map(|(key, _)| *key)
                 .collect();
-            src.sort();
-            src.dedup();
             if !src.is_empty() {
                 incoming.push(RouteIn {
                     name: route.name.clone(),
@@ -1193,8 +1193,8 @@ fn local_routes(
             }
         }
     }
-    out.sort_by(|left, right| left.name.cmp(&right.name));
-    incoming.sort_by(|left, right| left.name.cmp(&right.name));
+    out.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    incoming.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     (out, incoming)
 }
 
@@ -1242,7 +1242,7 @@ fn local_ingress(
             expires_at,
         });
     }
-    out.sort_by(|left, right| left.name.cmp(&right.name));
+    out.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     out
 }
 

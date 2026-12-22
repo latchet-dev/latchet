@@ -1,4 +1,4 @@
-<!-- source-sha256: 987755d188e5134eaa306fdd61ad50b2b395fea654042c981b087b0ebf36dd8b -->
+<!-- source-sha256: 1f6b7c7cc62419ecd7e9b180807c5a2af179e24ec03c29ebb503f951a7be3c43 -->
 # 安装 SDK
 
 Python、Node.js、Rust 和 Go 的 SDK 直接用各自的包管理器安装。Kotlin 和 Swift 从源码构建（见[从源码构建](#从源码构建)）。下载站 `https://get.latchet.dev/sdk/` 也放着这些安装包和源码包，给离线或有镜像的环境用（见[离线和镜像环境](#离线和镜像环境)）。体积和内存见 [SDK 体积与内存](../resource-usage.md)。
@@ -32,9 +32,10 @@ npm install latchet
 
 ```sh
 cargo add latchet
+cargo add tokio --features macros,rt-multi-thread,io-util
 ```
 
-需要 Rust 1.89 或更新版本。
+需要 Rust 1.89 或更新版本。接口是异步的，运行在 Tokio 上；完整程序见 [crate README](https://github.com/latchet-dev/latchet/blob/main/crates/latchet/README.md)。
 
 在 Linux x86_64 上实测（`v0.2.0`）：默认多出 **6.7 MiB** 二进制体积（把下面的设置加进 `Cargo.toml` 后是 **3.7 MiB**），空闲时多占 **6.7 MiB** 内存（[体积与内存表](../resource-usage.md)）。
 
@@ -68,7 +69,7 @@ go get latchet.dev/latchet@v0.2.3
 
 `v0.2.3` 及更早版本需要 Go 1.21 和 cgo。之后的版本需要 Go 1.24，有两种构建方式，API 相同：
 
-- 用 cgo（`CGO_ENABLED=1` 和 C 编译器）：支持 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64），链接模块自带的预编译静态库，不需要 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写明编译来源提交。
+- 用 cgo（`CGO_ENABLED=1` 和 C 编译器）：支持 Linux（amd64、arm64、riscv64）和 macOS（amd64、arm64），链接模块自带的预编译静态库，不需要 Rust 工具链。库的校验和在模块的 `lib/SHA256SUMS` 里，`lib/SOURCE` 写明编译来源提交。Linux 上这个库依赖 glibc，Alpine、musl 和 `scratch` 镜像都用不了（可用的 Dockerfile 见 [Go 示例](recipe-go.md#4-build-the-image)）。
 - 用 `CGO_ENABLED=0`：支持 Linux、macOS、Windows 和 FreeBSD，编译的是用 Go 写的节点，不需要 C 编译器，也不需要库，可以像普通 Go 程序一样交叉编译。Windows 和 FreeBSD 只有这一种方式。
 
 不用 cgo 的构建[缺少的功能](api-go.md#builds)很少。`latchet_packet` 构建标签需要 cgo 和 packet 版的库，模块里不包含，需要在源码检出里运行 `bindings/go/build.sh --packet` 构建。
