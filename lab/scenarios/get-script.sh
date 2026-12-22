@@ -608,7 +608,7 @@ import json, sys
 doc = json.load(sys.stdin)
 assert doc["code"] == "not_running", doc
 assert "/var/lib/latchet" in doc["message"], doc
-assert "systemctl status latchet" in doc["hint"], doc
+assert "systemctl start latchet" in doc["hint"], doc
 '
 lab_compose exec -T systemd systemctl start latchet.service
 wait_identity "${system_status[@]}" >/dev/null

@@ -224,9 +224,17 @@ fn bypass_mark_error(mark: u32, error: &std::io::Error) -> ErrorObject {
 enum SessionEnd {
     /// The daemon stops.
     Stopped,
-    /// `latchet set` saved a change that needs a new start; the preferences
-    /// from before the change, to go back to if the new start fails.
-    Restart(latchet_core::state::NodePreferences),
+    /// `latchet set` saved a change that needs a new start.
+    Restart(Restart),
+}
+
+/// What a restart for a changed setting must remember.
+struct Restart {
+    /// The preferences from before the change, to go back to if the new start
+    /// fails.
+    previous: latchet_core::state::NodePreferences,
+    /// The change asked for TUN mode, so a start without the device fails.
+    require_tun: bool,
 }
 
 /// Runs the daemon until it is stopped.
@@ -241,10 +249,15 @@ pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
     let mut secret_sync = None;
     let mut fallback = None;
     let mut failed_change = None;
+    let mut require_tun = false;
     loop {
-        match run_session(options, failed_change.take(), &mut secret_sync).await {
+        let required = std::mem::take(&mut require_tun);
+        match run_session(options, failed_change.take(), required, &mut secret_sync).await {
             Ok(SessionEnd::Stopped) => return Ok(()),
-            Ok(SessionEnd::Restart(previous)) => fallback = Some(previous),
+            Ok(SessionEnd::Restart(restart)) => {
+                require_tun = restart.require_tun;
+                fallback = Some(restart.previous);
+            }
             Err(error) => {
                 let Some(previous) = fallback.take() else {
                     return Err(error);
@@ -278,11 +291,58 @@ fn permission_hint(
     error.with_hint(hint.trim_end().to_owned())
 }
 
+/// Why `latchet set tun on` did not take, when the node started without the
+/// device.
+fn tun_not_started(access: &view::AccessView) -> Option<ErrorObject> {
+    if access.mode == "tun" {
+        return None;
+    }
+    let reason = access
+        .reason
+        .as_deref()
+        .unwrap_or("the TUN device did not start")
+        .trim_end_matches('.');
+    let code = if access.reason_code.as_deref() == Some("no_permission") {
+        ErrorCode::PermissionDenied
+    } else {
+        ErrorCode::Unsupported
+    };
+    let error = ErrorObject::new(
+        code,
+        format!("TUN mode could not start: {reason}. The settings are unchanged."),
+    );
+    Some(match &access.hint {
+        Some(hint) => error.with_hint(hint.clone()),
+        None => error,
+    })
+}
+
+fn direction_text(direction: latchet_proto::control::EventDirection) -> &'static str {
+    match direction {
+        latchet_proto::control::EventDirection::Outbound => "outbound",
+        latchet_proto::control::EventDirection::Inbound => "inbound",
+    }
+}
+
+/// A ping that got no answer, said in terms of the peer when the control
+/// server knows it is offline.
+fn ping_error(node: &str, offline: bool, error: ErrorObject) -> ErrorObject {
+    if offline {
+        return ErrorObject::new(
+            ErrorCode::PeerUnreachable,
+            format!("{node} is offline."),
+        )
+        .with_hint("Start Latchet on that machine, then ping it again. latchet peers shows which nodes are online.");
+    }
+    error
+}
+
 type SecretSync = (K8sSecretStore, Arc<tokio::sync::Mutex<StateDigest>>);
 
 async fn run_session(
     options: &UpOptions,
     failed_change: Option<ErrorObject>,
+    require_tun: bool,
     secret_sync: &mut Option<SecretSync>,
 ) -> Result<SessionEnd, ErrorObject> {
     if options.state_secret.is_some() && options.ephemeral {
@@ -577,6 +637,7 @@ async fn run_session(
                         &StateLocation::directory(state_dir.clone()),
                         expected,
                     )? {
+                        crate::sys::state_dir::record_removal(&state_dir, removal_message(&error));
                         if let Some((store, digest)) = secret_sync {
                             let mut guard = digest.lock().await;
                             store.push_if_changed(&state_dir, &mut guard).await?;
@@ -584,9 +645,13 @@ async fn run_session(
                     }
                 }
             }
-            return Err(missing_key_hint(error, join_token.is_some()));
+            return Err(missing_key_hint(error, join_token.is_some(), &state_dir));
         }
     };
+
+    if !options.ephemeral {
+        crate::sys::state_dir::clear_removal(&state_dir);
+    }
 
     let want_relay = initial_desired
         .relay
@@ -660,6 +725,14 @@ async fn run_session(
             return Err(error);
         }
     };
+    if require_tun {
+        if let Some(error) = tun_not_started(&access.view()) {
+            stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+            access_task.stop().await;
+            let _ = node.shutdown().await;
+            return Err(error);
+        }
+    }
 
     // Free heap memory goes back to the system when traffic stops, so a daemon
     // that just moved a large transfer does not stay that big.
@@ -782,8 +855,9 @@ async fn run_session(
                 &StateLocation::directory(state_dir.clone()),
                 node.node_id(),
             );
+            crate::sys::state_dir::record_removal(&state_dir, removal_message(error));
         }
-        print_removed(error, options.json);
+        print_removed(error, &state_dir, options.json);
     }
     if let Some((store, digest)) = secret_sync {
         let mut guard = digest.lock().await;
@@ -798,7 +872,7 @@ async fn run_session(
     };
     print_stopped(options.json);
     Ok(match restart {
-        Some(previous) => SessionEnd::Restart(previous),
+        Some(restart) => SessionEnd::Restart(restart),
         None => SessionEnd::Stopped,
     })
 }
@@ -835,10 +909,18 @@ async fn stop_before_ready(
     let _ = serve.await;
 }
 
-/// Points a first start with no key at `latchet login` or a join key.
-fn missing_key_hint(error: ErrorObject, had_key: bool) -> ErrorObject {
+/// Points a first start with no key at `latchet login` or a join key, and
+/// says why when the node was removed.
+fn missing_key_hint(error: ErrorObject, had_key: bool, state_dir: &Path) -> ErrorObject {
     if had_key || error.code != ErrorCode::JoinSecretRequired {
         return error;
+    }
+    if let Some(removal) = crate::sys::state_dir::removal_reason(state_dir) {
+        return ErrorObject::new(error.code, format!("{removal} It needs to join again."))
+            .with_hint(crate::sys::state_dir::rejoin_hint(
+                crate::sys::state_dir::install_scope(state_dir),
+                state_dir,
+            ));
     }
     error.with_hint(
         "Run latchet login to sign in with your account, or pass a join key with LATCHET_JOIN, --join, or latchet up --join-file <path>.",
@@ -1354,6 +1436,7 @@ impl WaitingStatus {
             icmp_support: None,
             tun_check: None,
             names: Vec::new(),
+            bypass_mark: latchet_core::egress::bypass_mark(),
             outbound_proxy,
             outbound_proxy_has_auth,
             outbound_no_proxy,
@@ -1556,8 +1639,25 @@ fn is_network_deleted_error(error: &ErrorObject) -> Option<&str> {
     None
 }
 
-fn print_removed(error: &ErrorObject, json_output: bool) {
-    let rejoin = "Run `latchet login` for a hosted network. For a self-hosted network, ask the administrator for a new join key.";
+/// What ended this node's membership, as one sentence.
+fn removal_message(error: &ErrorObject) -> &str {
+    if is_replaced_error(error) {
+        "This machine rejoined with a new identity."
+    } else if error.code == ErrorCode::NodeExpired {
+        "This node's membership expired."
+    } else if let Some(deleted) = is_network_deleted_error(error) {
+        deleted
+    } else {
+        "An administrator removed this node from the network."
+    }
+}
+
+fn print_removed(error: &ErrorObject, state_dir: &Path, json_output: bool) {
+    let rejoin = crate::sys::state_dir::rejoin_hint(
+        crate::sys::state_dir::install_scope(state_dir),
+        state_dir,
+    );
+    let rejoin = rejoin.as_str();
     let (reason, message, hint) = if is_replaced_error(error) {
         (
             "replaced",
@@ -1565,7 +1665,7 @@ fn print_removed(error: &ErrorObject, json_output: bool) {
             "Use the new node on this machine.",
         )
     } else if error.code == ErrorCode::NodeExpired {
-        ("expired", "This node's membership expired.", rejoin)
+        ("expired", removal_message(error), rejoin)
     } else if let Some(deleted_msg) = is_network_deleted_error(error) {
         (
             "removed",
@@ -1573,7 +1673,7 @@ fn print_removed(error: &ErrorObject, json_output: bool) {
             "Ask the administrator which network to join.",
         )
     } else {
-        ("removed", "This node was removed.", rejoin)
+        ("removed", removal_message(error), rejoin)
     };
     if json_output {
         println!(
@@ -1704,6 +1804,7 @@ fn spawn_event_pump(
                     proto: connection.proto.as_str().to_owned(),
                     port: Some(connection.port),
                     result: event_result(connection.result).to_owned(),
+                    direction: Some(direction_text(connection.dir).to_owned()),
                     ingress: None,
                     source: None,
                     message: None,
@@ -1722,6 +1823,7 @@ fn spawn_event_pump(
                     proto: String::from("udp"),
                     port,
                     result: reason.as_str().to_owned(),
+                    direction: None,
                     ingress: None,
                     source: None,
                     message: None,
@@ -1735,6 +1837,7 @@ fn spawn_event_pump(
                     proto: String::from("tcp"),
                     port: Some(ingress.port),
                     result: ingress.result.as_str().to_owned(),
+                    direction: None,
                     ingress: Some(ingress.ingress),
                     source: Some(ingress.source.to_string()),
                     message: None,
@@ -1748,6 +1851,7 @@ fn spawn_event_pump(
                     proto: update.proto.as_str().to_owned(),
                     port: Some(update.port),
                     result: update.status.as_str().to_owned(),
+                    direction: None,
                     ingress: None,
                     source: None,
                     message: Some(match &update.note {
@@ -1798,7 +1902,7 @@ struct StateInner {
     declared: Mutex<Vec<String>>,
     /// Set when `latchet set` saved a change that needs a new start: the
     /// preferences from before it.
-    restart: Mutex<Option<latchet_core::state::NodePreferences>>,
+    restart: Mutex<Option<Restart>>,
     /// Why the last change could not be applied.
     setting_error: Mutex<Option<ErrorObject>>,
 }
@@ -2054,15 +2158,35 @@ impl DaemonState {
             }
             Method::Expose => {
                 let params: ExposeParams = decode(params)?;
+                if let Some(view) = requested_expose(&params).filter(|view| self.has_expose(view)) {
+                    return already_there(&view);
+                }
                 let view = self.expose(params).await?;
                 self.remember_exposes(std::slice::from_ref(&view))?;
                 value(view)
             }
             Method::ExposePorts => {
-                let params: ExposePortsParams = decode(params)?;
-                let views = self.expose_ports(params).await?;
-                self.remember_exposes(&views)?;
-                value(views)
+                let mut params: ExposePortsParams = decode(params)?;
+                check_port_list(&params.ports)?;
+                let (there, missing): (Vec<_>, Vec<_>) = params.ports.iter().partition(|port| {
+                    requested_expose_port(&params, **port)
+                        .is_some_and(|view| self.has_expose(&view))
+                });
+                let mut answer = Vec::new();
+                for port in there {
+                    if let Some(view) = requested_expose_port(&params, port) {
+                        answer.push(already_there(&view)?);
+                    }
+                }
+                if !missing.is_empty() {
+                    params.ports = missing;
+                    let views = self.expose_ports(params).await?;
+                    self.remember_exposes(&views)?;
+                    for view in views {
+                        answer.push(value(view)?);
+                    }
+                }
+                value(answer)
             }
             Method::Unexpose => {
                 let params: UnexposeParams = decode(params)?;
@@ -2070,18 +2194,62 @@ impl DaemonState {
             }
             Method::Forward => {
                 let params: ForwardParams = decode(params)?;
+                let same = requested_forward(&params, self.inner.forward_bind)
+                    .filter(|view| self.has_forward(view));
+                if let Some(view) = same {
+                    return already_there(&view);
+                }
                 let view = self.forward(params).await?;
                 self.remember_forwards(std::slice::from_ref(&view))?;
                 value(view)
             }
             Method::ForwardPorts => {
-                let params: ForwardPortsParams = decode(params)?;
-                let views = self.forward_ports(params).await?;
-                self.remember_forwards(&views)?;
-                value(views)
+                let mut params: ForwardPortsParams = decode(params)?;
+                check_port_list(
+                    &params
+                        .ports
+                        .iter()
+                        .map(|pair| pair.local)
+                        .collect::<Vec<_>>(),
+                )?;
+                let bind = self.inner.forward_bind;
+                let mut answer = Vec::new();
+                let mut missing = Vec::new();
+                for pair in std::mem::take(&mut params.ports) {
+                    let view =
+                        loopback_forward(bind, pair.local, &params.node, pair.remote, params.udp);
+                    if self.has_forward(&view) {
+                        answer.push(already_there(&view)?);
+                    } else {
+                        missing.push(pair);
+                    }
+                }
+                if !missing.is_empty() {
+                    params.ports = missing;
+                    let views = self.forward_ports(params).await?;
+                    self.remember_forwards(&views)?;
+                    for view in views {
+                        answer.push(value(view)?);
+                    }
+                }
+                value(answer)
             }
             Method::ForwardVia => {
                 let params: ForwardViaParams = decode(params)?;
+                let same = ForwardView {
+                    via: Some(params.node.clone()),
+                    target: Some(params.host.clone()),
+                    ..loopback_forward(
+                        self.inner.forward_bind,
+                        params.local_port,
+                        &params.node,
+                        params.port,
+                        false,
+                    )
+                };
+                if self.has_forward(&same) {
+                    return already_there(&same);
+                }
                 let view = self.forward_via(params).await?;
                 self.remember_forwards(std::slice::from_ref(&view))?;
                 value(view)
@@ -2146,6 +2314,16 @@ impl DaemonState {
             }
             Method::ListAccessRequests => self.list_access_requests().await,
         }
+    }
+
+    fn has_expose(&self, view: &ExposeView) -> bool {
+        let publications = self.inner.publications.lock().expect("publications");
+        publications.has_same_expose(view)
+    }
+
+    fn has_forward(&self, view: &ForwardView) -> bool {
+        let publications = self.inner.publications.lock().expect("publications");
+        publications.has_same_forward(view)
     }
 
     /// Saves ports a command published, so the next start restores them.
@@ -2889,8 +3067,25 @@ impl DaemonState {
                     error
                 }
             })?;
+        if peer == self.inner.node.node_id() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("{} is this node itself.", params.node),
+            )
+            .with_hint("Ping another node. latchet peers lists them."));
+        }
         let started = Instant::now();
-        self.inner.node.ping(peer).await?;
+        if let Err(error) = self.inner.node.ping(peer).await {
+            let offline = self
+                .inner
+                .node
+                .status()
+                .peers
+                .iter()
+                .find(|entry| entry.peer.key == peer)
+                .is_some_and(|entry| !entry.online);
+            return Err(ping_error(&params.node, offline, error));
+        }
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let status = self.inner.node.status();
         let entry = status
@@ -2980,13 +3175,19 @@ impl DaemonState {
         }
         let before = self.saved_preferences()?;
         let after = change.applied_to(before);
-        if after == before {
+        // Saved as on but not running: start again to try the device once more.
+        let require_tun =
+            change == settings::Change::Tun(true) && self.inner.access.view().mode != "tun";
+        if after == before && !require_tun {
             *self.inner.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));
         }
         let location = StateLocation::directory(self.inner.state_dir.clone());
         latchet_core::state::save_preferences(&location, &after)?;
-        *self.inner.restart.lock().expect("restart") = Some(before);
+        *self.inner.restart.lock().expect("restart") = Some(Restart {
+            previous: before,
+            require_tun,
+        });
         *self.inner.setting_error.lock().expect("setting error") = None;
         let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
@@ -3249,6 +3450,98 @@ struct ForwardPortsParams {
     ports: Vec<PortPair>,
     #[serde(default)]
     udp: bool,
+}
+
+/// The answer to an add that repeats what is already in place.
+fn already_there(view: &impl serde::Serialize) -> Result<Value, ErrorObject> {
+    let mut answer = value(view)?;
+    answer["already_exists"] = json!(true);
+    Ok(answer)
+}
+
+fn exposed_view(udp: bool, port: u16, target: &str, proxy_protocol: bool) -> Option<ExposeView> {
+    let local = latchet_core::services::parse_target(target, "local service").ok()?;
+    let local = if udp {
+        udp_target(local).ok()?.to_string()
+    } else {
+        local.to_string()
+    };
+    Some(ExposeView {
+        proto: String::from(if udp { "udp" } else { "tcp" }),
+        overlay_port: port,
+        local,
+        proxy_protocol,
+    })
+}
+
+/// What `expose add` asks for; `None` when the request is not valid, which the
+/// add itself then reports.
+fn requested_expose(params: &ExposeParams) -> Option<ExposeView> {
+    let udp = match params.proto.as_deref().unwrap_or("tcp") {
+        "tcp" => false,
+        "udp" => true,
+        _ => return None,
+    };
+    let target = params
+        .target
+        .clone()
+        .unwrap_or_else(|| format!("127.0.0.1:{}", params.port));
+    exposed_view(
+        udp,
+        params.as_port.unwrap_or(params.port),
+        &target,
+        params.proxy_protocol,
+    )
+}
+
+fn requested_expose_port(params: &ExposePortsParams, port: u16) -> Option<ExposeView> {
+    let udp = match params.proto.as_deref().unwrap_or("tcp") {
+        "tcp" => false,
+        "udp" => true,
+        _ => return None,
+    };
+    let host = params.host.as_deref().unwrap_or("127.0.0.1");
+    exposed_view(udp, port, &format!("{host}:{port}"), params.proxy_protocol)
+}
+
+fn loopback_forward(
+    bind: std::net::IpAddr,
+    local_port: u16,
+    node: &str,
+    port: u16,
+    udp: bool,
+) -> ForwardView {
+    ForwardView {
+        local: std::net::SocketAddr::new(bind, local_port).to_string(),
+        node: node.to_owned(),
+        port,
+        via: None,
+        target: None,
+        unix: false,
+        udp,
+    }
+}
+
+fn requested_forward(params: &ForwardParams, bind: std::net::IpAddr) -> Option<ForwardView> {
+    match (params.local_port, &params.unix) {
+        (Some(local), None) => Some(loopback_forward(
+            bind,
+            local,
+            &params.node,
+            params.port,
+            params.udp,
+        )),
+        (None, Some(path)) if !params.udp => Some(ForwardView {
+            local: path.clone(),
+            node: params.node.clone(),
+            port: params.port,
+            via: None,
+            target: None,
+            unix: true,
+            udp: false,
+        }),
+        _ => None,
+    }
 }
 
 /// Binds every port with `stage`, in order, and returns what it bound.
@@ -3654,7 +3947,7 @@ mod tests {
     #[test]
     fn a_first_start_without_a_key_suggests_login() {
         let error = ErrorObject::from_code(ErrorCode::JoinSecretRequired);
-        let hinted = missing_key_hint(error.clone(), false);
+        let hinted = missing_key_hint(error.clone(), false, Path::new("/nonexistent"));
         assert!(hinted.hint.contains("latchet login"), "{}", hinted.hint);
         assert!(
             hinted.hint.contains("latchet up --join-file"),
@@ -3663,11 +3956,14 @@ mod tests {
         );
         // A rejected key keeps the server's own hint.
         assert_eq!(
-            missing_key_hint(error, true).hint,
+            missing_key_hint(error, true, Path::new("/nonexistent")).hint,
             ErrorObject::from_code(ErrorCode::JoinSecretRequired).hint
         );
         let other = ErrorObject::from_code(ErrorCode::StateCorrupt);
-        assert_eq!(missing_key_hint(other.clone(), false).hint, other.hint);
+        assert_eq!(
+            missing_key_hint(other.clone(), false, Path::new("/nonexistent")).hint,
+            other.hint
+        );
     }
 
     #[test]
@@ -3912,5 +4208,39 @@ mod tests {
         .expect("local_proxy view");
         assert_eq!(local_proxy["enabled"], false);
         drop(shutdown_rx);
+    }
+
+    #[test]
+    fn set_tun_on_fails_when_the_node_started_without_the_device() {
+        let mut access = view::AccessView {
+            mode: String::from("local-proxy"),
+            wanted: String::from("tun"),
+            reason_code: Some(String::from("no_permission")),
+            reason: Some(String::from("this process may not create a TUN device")),
+            hint: Some(String::from("Start the daemon as root.")),
+            ..view::AccessView::default()
+        };
+        let error = tun_not_started(&access).expect("TUN is off");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(
+            error.message.contains("may not create a TUN device")
+                && error.message.contains("unchanged"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.hint, "Start the daemon as root.");
+        access.mode = String::from("tun");
+        assert!(tun_not_started(&access).is_none());
+    }
+
+    #[test]
+    fn a_ping_of_an_offline_peer_says_it_is_offline() {
+        let timeout = ErrorObject::from_code(ErrorCode::Timeout);
+        let offline = ping_error("db", true, timeout.clone());
+        assert_eq!(offline.message, "db is offline.");
+        assert_eq!(
+            ping_error("db", false, timeout.clone()).message,
+            timeout.message
+        );
     }
 }
