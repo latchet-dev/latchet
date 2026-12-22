@@ -37,6 +37,7 @@ fn full_and_delta_wire_bytes_for_each_node() {
         members: Vec::new(),
         revoked_grants: Vec::new(),
         revoked_nodes: Vec::new(),
+        checked: Default::default(),
     };
     let relay_id = RelayId::parse("west").expect("relay id");
     let mut nodes = Vec::new();

@@ -12,9 +12,11 @@
 //! operator applied, and each member's verified proof chain. Everything here
 //! exists only when the network was initialised with `--lock`.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ring::signature::KeyPair;
 use serde::{Deserialize, Serialize};
@@ -464,7 +466,67 @@ pub struct LockState {
     pub revoked_grants: Vec<[u8; GRANT_ID_LEN]>,
     /// Nodes revoked by the operator but not yet part of a signed policy.
     pub revoked_nodes: Vec<NodeId>,
+    /// Proofs whose signatures this process already checked.
+    #[serde(skip)]
+    pub checked: CheckedSignatures,
 }
+
+/// Remembers which proofs carry good signatures.
+///
+/// A registration counts every member its grant admitted, and checking their
+/// signatures again each time would let one node keep the server busy. Only the
+/// signatures are remembered: expiry and revocation are checked on every use.
+/// Copies of the state share it, because a good signature stays good.
+#[derive(Debug, Clone, Default)]
+pub struct CheckedSignatures(Arc<Mutex<HashSet<[u8; 32]>>>);
+
+/// Not part of what the state says, so it never makes two states differ.
+impl PartialEq for CheckedSignatures {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CheckedSignatures {}
+
+impl CheckedSignatures {
+    /// Twice the members a network can have, so a full network fits.
+    const MAX: usize = 2 * crate::state::MAX_NODES;
+
+    /// Whether `proof` carries good signatures under `network_key`; `check`
+    /// runs only when that is not known yet.
+    fn check(
+        &self,
+        network_key: &NodeId,
+        proof: &RegisterLock,
+        check: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        digest.update(network_key.as_bytes());
+        digest.update(&(proof.grant.len() as u64).to_be_bytes());
+        digest.update(proof.grant.as_bytes());
+        digest.update(proof.member.as_bytes());
+        let mut id = [0u8; 32];
+        id.copy_from_slice(digest.finish().as_ref());
+        if self.lock().contains(&id) {
+            return true;
+        }
+        if !check() {
+            return false;
+        }
+        let mut known = self.lock();
+        if known.len() >= Self::MAX {
+            known.clear();
+        }
+        known.insert(id);
+        true
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<[u8; 32]>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 pub use latchet_control::netmap::MemberProof;
 
 impl LockState {
@@ -601,7 +663,14 @@ impl LockState {
             revoked_nodes,
             revoked_before,
         };
-        match lock::verify_chain(&check, verify) {
+        let signed = self.checked.check(&self.network_key, proof, || {
+            lock::verify_grant(&grant, &grant_signature, &self.network_key, verify)
+                && lock::verify_member(&member, &member_signature, &grant, verify)
+        });
+        if !signed {
+            return Err(ErrorObject::from_code(ErrorCode::JoinSecretInvalid));
+        }
+        match lock::check_chain_claims(&check) {
             ChainStatus::Valid(data) => Ok(VerifiedMemberData {
                 name: data.name,
                 grant_id: data.grant_id,
@@ -926,5 +995,92 @@ mod tests {
         let signature = sign_policy(&key_file(&dir), &policy).expect("sign");
         assert!(verify(&policy.sign_bytes(), &signature, public.as_bytes()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_member_is_checked_once_but_revocation_and_expiry_always() {
+        use latchet_proto::lock::MemberDeclaration;
+        let pair = |seed: u8| {
+            ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).expect("key")
+        };
+        let sign = |key: &ring::signature::Ed25519KeyPair, message: &[u8]| {
+            signature_to_array(&key.sign(message))
+        };
+        let (network, admission) = (pair(1), pair(2));
+        let grant = Grant {
+            id: [3; GRANT_ID_LEN],
+            tags: vec![Tag::parse("agent").expect("tag")],
+            ephemeral: false,
+            admit_until: None,
+            max_members: 8,
+            grant_pub: public_key_of(&admission),
+            policy_version: 1,
+            name: None,
+        };
+        let policy = SignedPolicy {
+            version: 1,
+            policy_bytes: br#"{"rules":[],"tests":[],"endpoints":[]}"#.to_vec(),
+            revoked_grants: vec![],
+            revoked_nodes: vec![],
+            not_after: None,
+            revoked_before: 0,
+        };
+        let proof = |seed: u8, signer: &ring::signature::Ed25519KeyPair| {
+            let member = MemberDeclaration {
+                node_key: public_key_of(&pair(seed)),
+                name: NodeName::parse(&format!("node{seed}")).expect("name"),
+                grant_id: grant.id,
+                issued_at: 100,
+                member_until: Some(1000),
+            };
+            RegisterLock::new(
+                &grant.encode_signed(&sign(&network, &grant.sign_bytes())),
+                &member.encode_signed(&sign(signer, &member.sign_bytes())),
+            )
+        };
+        let node = |seed: u8| public_key_of(&pair(seed));
+        let mut state = LockState {
+            network_key: public_key_of(&network),
+            signed_policy: encode_signed_policy(&policy, &sign(&network, &policy.sign_bytes()))
+                .expect("policy"),
+            members: (10..13)
+                .map(|seed| {
+                    let proof = proof(seed, &admission);
+                    MemberProof {
+                        node: node(seed),
+                        grant: proof.grant,
+                        member: proof.member,
+                    }
+                })
+                .collect(),
+            revoked_grants: Vec::new(),
+            revoked_nodes: Vec::new(),
+            checked: CheckedSignatures::default(),
+        };
+
+        state.verify_member(node(10), 200).expect("valid");
+        assert_eq!(state.checked.lock().len(), 3);
+        let known = |proof: &RegisterLock| {
+            let mut ran = false;
+            state.checked.check(&state.network_key, proof, || {
+                ran = true;
+                false
+            });
+            !ran
+        };
+        assert!(known(&proof(11, &admission)));
+
+        // A bad signature is refused every time and never remembered.
+        let forged = proof(13, &pair(9));
+        for _ in 0..2 {
+            assert!(state.verify_proof(&forged, node(13), 200).is_err());
+        }
+        assert!(!known(&forged));
+
+        // A remembered signature does not outlive its deadline or a revocation.
+        assert!(state.verify_member(node(10), 1000).is_err());
+        state.revoke_node(node(10));
+        assert!(state.verify_member(node(10), 200).is_err());
+        state.verify_member(node(11), 200).expect("still valid");
     }
 }

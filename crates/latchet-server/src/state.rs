@@ -1974,6 +1974,7 @@ impl Server {
                     members: Vec::new(),
                     revoked_grants: Vec::new(),
                     revoked_nodes: Vec::new(),
+                    checked: Default::default(),
                 })
             }
             (true, None) => {
@@ -9739,6 +9740,7 @@ mod tests {
             members: Vec::new(),
             revoked_grants: Vec::new(),
             revoked_nodes: Vec::new(),
+            checked: Default::default(),
         };
         let mut locked = snapshot_copy(&base);
         locked.lock = Some(lock.clone());
