@@ -42,8 +42,10 @@ services:
       LATCHET_RELAY_ADVERTISE: "${LATCHET_RELAY_ADVERTISE:-}"
     command:
       - run
+      # On a host with several addresses, set this to the one nodes connect to.
+      # Replies sent from another address are dropped, and nodes fall back to TCP.
       - --listen
-      - 0.0.0.0:7301
+      - ${LATCHET_RELAY_LISTEN:-0.0.0.0:7301}
       - --key-file
       - /data/relay.key
     # Persists relay.key across restarts on this host only; never move it across hosts.

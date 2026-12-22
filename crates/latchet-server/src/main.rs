@@ -968,8 +968,7 @@ fn init(
     // a warning because a trial on one machine wants exactly that.
     if no_advertise && options.advertise == "localhost" {
         eprintln!(
-            "warning: no --advertise was given, so the join key points at localhost and only works on this machine. To let other machines join, delete the files in {} (nothing has joined it yet) and repeat init with --advertise HOST, where HOST is the name or IP address they use to reach this server.",
-            report.data_dir.display()
+            "warning: no --advertise was given, so the join key points at localhost and only works on this machine. To let other machines join, run init again with a new, empty --data directory and --advertise HOST, where HOST is the name or IP address they use to reach this server."
         );
     }
     let relay = options.relay.clone();

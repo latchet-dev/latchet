@@ -129,6 +129,9 @@ LATCHET_SERVER_KEY=<server-key>
 LATCHET_RELAY_ADVERTISE=net.example.com:7301
 ```
 
+On a host with several addresses, add `LATCHET_RELAY_LISTEN=<address>:7301` with
+the address nodes connect to; see [Relay operations](relay.md).
+
 Start the relay, then register it with the `relay-key` line it prints:
 
 ```sh
