@@ -817,12 +817,20 @@ func TestALostConnectionIsForgotten(t *testing.T) {
 		_ = stream.Close()
 		_ = in.Stream.Close()
 	}
+	// The side that did not close the connection cleans up a moment later.
+	deadline := time.Now().Add(5 * time.Second)
 	for _, m := range []*member{service, client} {
-		m.Session.mu.Lock()
-		left := len(m.finishing)
-		m.Session.mu.Unlock()
-		if left != 0 {
-			t.Errorf("%d streams of lost connections are kept", left)
+		for {
+			m.Session.mu.Lock()
+			left := len(m.finishing)
+			m.Session.mu.Unlock()
+			if left == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d streams of lost connections are kept", left)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
 }
