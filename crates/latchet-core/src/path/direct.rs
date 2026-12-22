@@ -1230,7 +1230,7 @@ impl DirectPath {
         let mut out = Vec::new();
         match classify(payload.first().copied().unwrap_or(0)) {
             DatagramClass::Ping => self.handle_ping(now, relay, payload, Some(peer), &mut out),
-            DatagramClass::Callme => self.handle_callme(now, relay, peer, payload, &mut out),
+            DatagramClass::Callme => self.handle_callme(now, peer, payload, &mut out),
             // A PONG that travelled through a relay cannot verify a candidate:
             // its source address is the relay, not the candidate it names.
             _ => {}
@@ -2307,7 +2307,6 @@ impl DirectPath {
     fn handle_callme(
         &mut self,
         now: Instant,
-        relay: EndpointAddr,
         peer: NodeId,
         payload: &[u8],
         out: &mut Vec<Outbound>,
