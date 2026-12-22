@@ -1158,7 +1158,7 @@ fn local_routes(
         if route
             .src
             .iter()
-            .any(|selector| selector.matches(self_ident))
+            .any(|selector| lock::matches_selector(selector, self_ident, poisoned))
             && !serves
         {
             let mut routers = router_names
@@ -1183,7 +1183,10 @@ fn local_routes(
                         name: &peer.name,
                         tags: &peer.tags,
                     };
-                    route.src.iter().any(|selector| selector.matches(&ident))
+                    route
+                        .src
+                        .iter()
+                        .any(|selector| lock::matches_selector(selector, &ident, poisoned))
                 })
                 .map(|(key, _)| *key)
                 .collect();
@@ -2541,6 +2544,43 @@ pub(crate) mod tests {
         assert!(table
             .values()
             .all(|list| list.allows(latchet_proto::policy::Proto::Tcp, 5432)));
+    }
+
+    #[test]
+    fn a_route_does_not_serve_a_name_two_members_signed() {
+        let member = |byte: u8, name: &str| {
+            (
+                NodeId::from_bytes([byte; 32]),
+                VerifiedPeer {
+                    name: NodeName::parse(name).expect("name"),
+                    tags: vec![Tag::parse("staff").expect("tag")],
+                    not_after: None,
+                    grant_id: [0; lock::GRANT_ID_LEN],
+                },
+            )
+        };
+        let verified = BTreeMap::from([
+            member(0x22, "laptop"),
+            member(0x33, "laptop"),
+            member(0x44, "desk"),
+        ]);
+        let poisoned = std::collections::BTreeSet::from([NodeName::parse("laptop").expect("name")]);
+        let router = NodeName::parse("router").expect("name");
+        let sources = |src: &str| {
+            let document: PolicyDocument = serde_json::from_str(&format!(
+                r#"{{"rules":[],"tests":[],"endpoints":[],"routes":[{{"name":"lan","src":["{src}"],"via":"node:router","targets":["10.20.0.0/24"],"ports":["tcp:80"]}}]}}"#
+            ))
+            .expect("policy");
+            let ident = NodeIdent {
+                name: &router,
+                tags: &[],
+            };
+            let (_, incoming) = local_routes(&document, &router, &ident, &verified, &poisoned);
+            incoming.into_iter().flat_map(|route| route.src).count()
+        };
+        assert_eq!(sources("node:laptop"), 0);
+        assert_eq!(sources("node:desk"), 1);
+        assert_eq!(sources("tag:staff"), 3);
     }
 
     #[test]

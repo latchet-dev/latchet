@@ -800,7 +800,7 @@ where
 
 /// Selector matching with poisoned names: a `node:` selector on a poisoned
 /// name matches nothing, while tag selectors are unaffected.
-fn matches_selector(
+pub fn matches_selector(
     selector: &Selector,
     ident: &NodeIdent<'_>,
     poisoned: &std::collections::BTreeSet<NodeName>,
