@@ -635,6 +635,24 @@ pub fn load_server_key_next(
     Ok(Some(record))
 }
 
+/// Loads the announced next server key when the server that announced it is the
+/// one this start trusts, and forgets it otherwise.
+///
+/// `registered_with` is the server key of the saved registration. A join key
+/// for another network can reuse the directory, and the previous network's next
+/// key must not be accepted there.
+pub(crate) fn server_key_next_for(
+    location: &StateLocation,
+    registered_with: Option<NodeId>,
+    pinned: NodeId,
+) -> Result<Option<ServerKeyNextRecord>, ErrorObject> {
+    if registered_with == Some(pinned) {
+        return load_server_key_next(location);
+    }
+    clear_server_key_next(location)?;
+    Ok(None)
+}
+
 /// Persists an announced next server key. Does nothing in memory-only mode.
 pub fn save_server_key_next(
     location: &StateLocation,
@@ -1334,6 +1352,25 @@ mod tests {
         assert_eq!(load_server_key_next(&location).expect("load"), None);
         // Clearing twice is not an error.
         clear_server_key_next(&location).expect("clear again");
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn another_networks_announced_key_is_not_trusted() {
+        let path = directory("next-key-moved");
+        let location = StateLocation::directory(&path);
+        let record = ServerKeyNextRecord {
+            key: key(9),
+            at: 1_760_003_600,
+        };
+        let load = |registered_with, pinned| {
+            server_key_next_for(&location, registered_with, pinned).expect("load")
+        };
+        save_server_key_next(&location, &record).expect("save");
+        assert_eq!(load(Some(key(1)), key(1)), Some(record));
+        assert_eq!(load(Some(key(1)), key(2)), None);
+        // Forgotten for good: the next start pins the new network's key.
+        assert_eq!(load(Some(key(2)), key(2)), None);
         let _ = fs::remove_dir_all(&path);
     }
 
