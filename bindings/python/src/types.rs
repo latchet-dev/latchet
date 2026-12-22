@@ -235,8 +235,8 @@ impl Status {
         self.name.as_deref()
     }
 
-    /// The name asked for, when the network assigned another one because it
-    /// was taken. Peers reach this node under `name`.
+    /// The name asked for, when the network uses another one: the name was
+    /// taken, or this node had already joined under another name. Peers reach this node under `name`.
     #[getter]
     pub fn renamed_from(&self) -> Option<&str> {
         self.renamed_from.as_deref()

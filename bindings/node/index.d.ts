@@ -68,8 +68,8 @@ export interface NodeStatus {
   readonly nodeId: string
   readonly name: string | null
   /**
-   * The name this node asked for, when the network assigned another one
-   * because it was taken. Peers reach this node under `name`.
+   * The name this node asked for, when the network uses another one: the name
+   * was taken, or this node had already joined under another name. Peers reach this node under `name`.
    */
   readonly renamedFrom: string | null
   readonly ip6: string | null

@@ -414,8 +414,9 @@ pub struct Status {
     pub node_id: NodeId,
     /// The name the network assigned, once registered.
     pub name: Option<String>,
-    /// The name this node asked for, when the network assigned another one
-    /// because it was taken: peers reach this node under [Status::name].
+    /// The name this node asked for, when the network uses another one: the
+    /// name was taken, or this node had already joined under another name.
+    /// Peers reach this node under [Status::name].
     pub renamed_from: Option<String>,
     /// This node's network address, once registered.
     pub ip6: Option<Ipv6Addr>,
