@@ -96,6 +96,9 @@ type Status struct {
 	NodeID string `json:"node_id"`
 	// Name is the name the network assigned, once registered.
 	Name string `json:"name"`
+	// RenamedFrom is the name this node asked for, set only when the network
+	// assigned another one because it was taken. Peers reach it under Name.
+	RenamedFrom string `json:"renamed_from"`
 	// IP6 is this node's network address (IPv6), empty before registration.
 	IP6 string `json:"ip6"`
 	// Network is the network this node joined.

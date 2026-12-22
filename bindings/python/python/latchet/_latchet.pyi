@@ -61,6 +61,9 @@ class Status:
     state: str
     node_id: str
     name: Optional[str]
+    renamed_from: Optional[str]
+    """The name asked for, when the network assigned another one because it
+    was taken. Peers reach this node under `name`."""
     ip6: Optional[str]
     network: Optional[dict[str, str]]
     map_version: int

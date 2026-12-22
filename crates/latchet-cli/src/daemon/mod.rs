@@ -962,11 +962,20 @@ fn is_kubernetes_join_wait(state_secret: bool, kubernetes_service_host: Option<&
     state_secret || kubernetes_service_host.is_some_and(|host| !host.trim().is_empty())
 }
 
+/// What to print while the daemon waits for the join key file. `unreadable` is
+/// why the file could not be read, when it is there but cannot be.
 fn waiting_for_join_lines(
     path: &Path,
     in_kubernetes: bool,
     pod_namespace: Option<&str>,
+    unreadable: Option<&std::io::Error>,
 ) -> Vec<String> {
+    if let Some(error) = unreadable {
+        return vec![format!(
+            "latchet: cannot read the join key file {}: {error}. Next: make it readable by the user Latchet runs as.",
+            path.display(),
+        )];
+    }
     if in_kubernetes {
         let namespace = pod_namespace
             .filter(|ns| !ns.is_empty())
@@ -991,12 +1000,16 @@ async fn wait_for_join_file(
 ) -> JoinResolution {
     let mut last_logged: Option<Instant> = None;
     loop {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return JoinResolution::Token(Some(trimmed.to_owned()));
+        let unreadable = match std::fs::read_to_string(path) {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return JoinResolution::Token(Some(trimmed.to_owned()));
+                }
+                None
             }
-        }
+            Err(error) => (error.kind() != std::io::ErrorKind::NotFound).then_some(error),
+        };
         let should_log = last_logged
             .map(|when| when.elapsed() >= JOIN_FILE_LOG_INTERVAL)
             .unwrap_or(true);
@@ -1005,6 +1018,7 @@ async fn wait_for_join_file(
                 path,
                 in_kubernetes,
                 std::env::var("POD_NAMESPACE").ok().as_deref(),
+                unreadable.as_ref(),
             ) {
                 eprintln!("{line}");
             }
@@ -4035,7 +4049,8 @@ mod tests {
         assert!(is_kubernetes_join_wait(true, None));
 
         let standalone =
-            waiting_for_join_lines(path, is_kubernetes_join_wait(false, None), None).join("\n");
+            waiting_for_join_lines(path, is_kubernetes_join_wait(false, None), None, None)
+                .join("\n");
         assert!(standalone.contains("no join key yet"), "{standalone}");
         assert!(
             standalone.contains("waiting for /tmp/join.token"),
@@ -4050,9 +4065,10 @@ mod tests {
             path,
             is_kubernetes_join_wait(false, Some("10.43.0.1")),
             None,
+            None,
         )
         .join("\n");
-        let named = waiting_for_join_lines(path, true, Some("m1")).join("\n");
+        let named = waiting_for_join_lines(path, true, Some("m1"), None).join("\n");
         assert!(named.contains("kubectl -n m1 create secret"), "{named}");
         assert!(
             k8s_statefulset.contains("no join key yet"),
@@ -4064,9 +4080,19 @@ mod tests {
         );
 
         let k8s_secret =
-            waiting_for_join_lines(path, is_kubernetes_join_wait(true, None), None).join("\n");
+            waiting_for_join_lines(path, is_kubernetes_join_wait(true, None), None, None)
+                .join("\n");
         assert!(k8s_secret.contains("no join key yet"), "{k8s_secret}");
         assert!(k8s_secret.contains("kubectl"), "{k8s_secret}");
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let unreadable = waiting_for_join_lines(path, false, None, Some(&denied)).join("\n");
+        assert!(
+            unreadable.contains("cannot read the join key file /tmp/join.token"),
+            "{unreadable}"
+        );
+        assert!(unreadable.contains(&denied.to_string()), "{unreadable}");
+        assert!(!unreadable.contains("no join key yet"), "{unreadable}");
     }
 
     #[test]

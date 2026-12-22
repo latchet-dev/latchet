@@ -275,6 +275,8 @@ pub struct Status {
     pub node_id: NodeId,
     /// The name the server assigned, once registered.
     pub name: Option<NodeName>,
+    /// The name that was asked for, when the server assigned another one.
+    pub renamed_from: Option<NodeName>,
     /// The derived IPv6 overlay address, once a network map is applied.
     pub ip6: Option<std::net::Ipv6Addr>,
     /// The network this node joined, once registered.
@@ -425,6 +427,40 @@ fn not_visible(what: &str) -> ErrorObject {
         format!("No peer matching {what} is visible in the current network map."),
     )
     .with_hint("Check the name. A node this one has no access to is not visible either: ask an administrator to allow it.")
+}
+
+/// The error for a dial to a peer the map shows as offline, `None` otherwise.
+///
+/// Only nodes in this node's own map are named, so nothing the policy hides
+/// shows through.
+fn offline_peer(map: &Netmap, key: NodeId) -> Option<ErrorObject> {
+    let peer = map.peers.iter().find(|peer| peer.key == key)?;
+    if peer.online || peer.paused {
+        return None;
+    }
+    let name = peer.name.as_str();
+    // A second node that asked for a taken name is registered as `name-2`, so
+    // the caller may be dialling the one that was left behind.
+    let renamed = map.peers.iter().filter(|other| other.online).find(|other| {
+        other
+            .name
+            .as_str()
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let mut message = format!(
+        "{name} is offline: the network map shows no connection from it to the control plane."
+    );
+    let hint = match renamed {
+        Some(other) => {
+            let other = other.name.as_str();
+            message.push_str(&format!(" {other} is online."));
+            format!("Start {name}, or dial {other} if that is the node you mean.")
+        }
+        None => format!("Start {name}, then dial again."),
+    };
+    Some(ErrorObject::new(ErrorCode::PeerUnreachable, message).with_hint(hint))
 }
 
 fn invalid_name(text: &str) -> ErrorObject {
@@ -1527,7 +1563,20 @@ impl Node {
                     });
                     hits_proxy.then(|| proxy.proxy().to_string())
                 });
-                Err(startup_timeout_error(refused, outbound_proxy.as_deref()))
+                // A node that registered before has no use for a join key, so
+                // its failure to start is a failure to reach the server.
+                let server = saved.is_some().then(|| {
+                    let all: Vec<String> = endpoints
+                        .iter()
+                        .map(|e| format!("{}:{}", e.host(), e.port()))
+                        .collect();
+                    all.join(", ")
+                });
+                Err(startup_timeout_error(
+                    refused,
+                    outbound_proxy.as_deref(),
+                    server.as_deref(),
+                ))
             }
         };
         if let Err(error) = result {
@@ -1657,6 +1706,10 @@ impl Node {
             state,
             node_id: self.inner.node_id(),
             name: registered.as_ref().map(|result| result.name.clone()),
+            renamed_from: registered.as_ref().and_then(|result| {
+                let requested = self.inner.requested_name.as_ref()?;
+                (*requested != result.name).then(|| requested.clone())
+            }),
             ip6,
             network,
             map_version: self.map_version(),
@@ -2279,7 +2332,23 @@ impl Node {
     /// Opens a TCP connection to `port` on `peer`.
     pub async fn dial_tcp(&self, peer: NodeId, port: u16) -> Result<TcpStream, ErrorObject> {
         let session = self.session()?;
-        session.dial_tcp(peer, port).await.map_err(session_error)
+        session
+            .dial_tcp(peer, port)
+            .await
+            .map_err(|error| self.dial_error(peer, error))
+    }
+
+    /// Why a dial that reached nobody failed. The map is read after the
+    /// attempt, so a map that was stale when it started costs nothing: the
+    /// dial is always tried.
+    fn dial_error(&self, peer: NodeId, error: SessionError) -> ErrorObject {
+        matches!(
+            error.code(),
+            ErrorCode::Timeout | ErrorCode::PeerUnreachable
+        )
+        .then(|| self.netmap().and_then(|map| offline_peer(&map, peer)))
+        .flatten()
+        .unwrap_or_else(|| session_error(error))
     }
 
     /// Opens a single replica stream. The caller owns the failover budget.
@@ -2783,7 +2852,7 @@ impl Node {
         let association = session
             .associate_udp(peer, port)
             .await
-            .map_err(session_error)?;
+            .map_err(|error| self.dial_error(peer, error))?;
         Ok(UdpSocket::new(association))
     }
 
@@ -2890,7 +2959,20 @@ impl Node {
         updates.iter().rev().cloned().collect()
     }
 
+    /// A node that was shut down says so, instead of reporting whatever part
+    /// of it the call ran into first.
+    fn check_running(&self) -> Result<(), ErrorObject> {
+        if !self.inner.is_stopped() {
+            return Ok(());
+        }
+        Err(
+            ErrorObject::new(ErrorCode::Cancelled, "The node is already shut down.")
+                .with_hint("Start a new node to connect again."),
+        )
+    }
+
     fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
+        self.check_running()?;
         read(&self.inner.network).clone().ok_or_else(|| {
             ErrorObject::new(
                 ErrorCode::Internal,
@@ -3119,7 +3201,13 @@ impl Node {
 /// A refusal the control plane reported says more than the deadline: a
 /// registration refused for the rate of its source address needs waiting, not
 /// a check of the join key or the network.
-fn startup_timeout_error(last: Option<ErrorCode>, outbound_proxy: Option<&str>) -> ErrorObject {
+///
+/// `server` is set for a node that already has an identity.
+fn startup_timeout_error(
+    last: Option<ErrorCode>,
+    outbound_proxy: Option<&str>,
+    server: Option<&str>,
+) -> ErrorObject {
     if last == Some(ErrorCode::RateLimited) {
         return ErrorObject::new(
             ErrorCode::RateLimited,
@@ -3129,6 +3217,25 @@ fn startup_timeout_error(last: Option<ErrorCode>, outbound_proxy: Option<&str>) 
             ),
         )
         .with_hint("Wait a minute and start the node again.");
+    }
+    let unreached = matches!(
+        last,
+        None | Some(ErrorCode::ControlUnavailable | ErrorCode::Timeout)
+    );
+    if let Some(server) = server.filter(|_| unreached) {
+        let via = outbound_proxy
+            .map(|proxy| format!(" through outbound proxy {proxy}"))
+            .unwrap_or_default();
+        return ErrorObject::new(
+            ErrorCode::Timeout,
+            format!(
+                "Could not reach the server at {server}{via} within {} seconds.",
+                STARTUP_TIMEOUT.as_secs()
+            ),
+        )
+        .with_hint(
+            "Check that the server is running and reachable from this machine, then start the node again.",
+        );
     }
     if let Some(proxy) = outbound_proxy {
         return ErrorObject::new(
@@ -3995,6 +4102,7 @@ impl Node {
         if port == 0 {
             return Err(ErrorObject::from_code(ErrorCode::InvalidArgument));
         }
+        self.check_running()?;
         let guard = read(&self.inner.lock);
         let map = self
             .netmap()
@@ -4188,6 +4296,80 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(denied.code, ErrorCode::PolicyDenied);
+    }
+
+    #[test]
+    fn a_dial_to_an_offline_peer_names_it_and_an_online_namesake() {
+        use latchet_proto::identity::NetworkId;
+        use latchet_proto::netmap::{Peer, RelayTicket, SelfNode};
+        use latchet_proto::policy::AllowList;
+        let id = NetworkId::from_bytes([1; 16]);
+        let key = |i| NodeId::from_bytes([i; 32]);
+        let addr = |i| latchet_proto::names::node_ip6(&id, &key(i));
+        let peer = |i, name: &str, online| Peer {
+            name: NodeName::parse(name).unwrap(),
+            key: key(i),
+            ip6: addr(i),
+            tags: vec![],
+            online,
+            paused: false,
+            endpoints: vec![],
+            home_relay: None,
+            services: vec![],
+            allow_in: AllowList::empty(),
+            allow_out: AllowList::empty(),
+            lock: None,
+            offers: Default::default(),
+        };
+        let mut map = Netmap {
+            version: 1,
+            network: Network {
+                id,
+                suffix: "latchet.internal".into(),
+            },
+            self_node: SelfNode {
+                key: key(9),
+                name: NodeName::parse("caller").unwrap(),
+                ip6: addr(9),
+                tags: vec![],
+                expires_at: None,
+                routes_in: None,
+                routes_out: None,
+            },
+            peers: vec![
+                peer(1, "api", false),
+                peer(2, "api-2", true),
+                peer(3, "api-db", true),
+                peer(4, "web", true),
+            ],
+            relays: vec![],
+            relay_ticket: RelayTicket::from_raw(b"{}", &[0; 64]),
+            endpoints: vec![],
+            server_time: 0,
+            server_key_next: None,
+            lock_policy: None,
+            names: None,
+            multihop_offers: None,
+        };
+        let error = offline_peer(&map, key(1)).expect("offline");
+        assert_eq!(error.code, ErrorCode::PeerUnreachable);
+        assert!(
+            error.message.starts_with("api is offline"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("api-2 is online"),
+            "{}",
+            error.message
+        );
+        // Online peers and unknown keys keep the error the dial produced.
+        assert!(offline_peer(&map, key(4)).is_none());
+        assert!(offline_peer(&map, key(7)).is_none());
+        // Without a numbered namesake that is online, only the peer is named.
+        map.peers[1].online = false;
+        let error = offline_peer(&map, key(1)).expect("offline");
+        assert!(!error.message.contains("api-"), "{}", error.message);
     }
 
     #[test]
@@ -4388,15 +4570,32 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_node_that_cannot_reach_the_server_is_told_the_address() {
+        for last in [None, Some(ErrorCode::ControlUnavailable)] {
+            let error = startup_timeout_error(last, None, Some("s.example:7300"));
+            assert_eq!(error.code, ErrorCode::Timeout);
+            assert!(
+                error.message.contains("s.example:7300"),
+                "{}",
+                error.message
+            );
+            assert!(!error.hint.contains("join key"), "{}", error.hint);
+        }
+    }
+
+    #[test]
     fn a_start_refused_for_the_registration_rate_says_so() {
-        let refused = startup_timeout_error(Some(ErrorCode::RateLimited), None);
+        let refused = startup_timeout_error(Some(ErrorCode::RateLimited), None, None);
         assert_eq!(refused.code, ErrorCode::RateLimited);
         assert!(refused.message.contains("too many registrations"));
         assert!(!refused.hint.contains("join key"));
         for other in [None, Some(ErrorCode::ControlUnavailable)] {
-            assert_eq!(startup_timeout_error(other, None).code, ErrorCode::Timeout);
+            assert_eq!(
+                startup_timeout_error(other, None, None).code,
+                ErrorCode::Timeout
+            );
         }
-        let proxied = startup_timeout_error(None, Some("http://127.0.0.1:9"));
+        let proxied = startup_timeout_error(None, Some("http://127.0.0.1:9"), None);
         assert_eq!(proxied.code, ErrorCode::Timeout);
         assert!(proxied.message.contains("http://127.0.0.1:9"));
         assert!(proxied.hint.contains("HTTPS_PROXY"));
