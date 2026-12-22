@@ -979,9 +979,6 @@ mod tests {
             Some(reason),
         );
         assert!(!joined.message.contains(reason), "{}", joined.message);
-        assert!(!joined.hint.contains("latchet login"), "{}", joined.hint);
-        assert!(joined
-            .hint
-            .contains(&crate::sys::state_dir::system_start_command()));
+        assert_eq!(joined.hint, crate::sys::state_dir::system_stopped_hint());
     }
 }
