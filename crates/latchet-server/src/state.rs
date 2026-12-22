@@ -393,6 +393,31 @@ pub enum ProposalStatus {
     Rejected,
 }
 
+/// The error for acting on a proposal that was already decided.
+pub fn settled_proposal(id: u64, status: ProposalStatus) -> ErrorObject {
+    let state = match status {
+        ProposalStatus::Applied => "was already applied",
+        ProposalStatus::Rejected => "was already rejected",
+        ProposalStatus::Pending => "is still pending",
+    };
+    ErrorObject::new(ErrorCode::NotFound, format!("Proposal {id} {state}.")).with_hint(
+        "Nothing was changed. Run `admin policy proposals` to see the state of each proposal.",
+    )
+}
+
+/// The position of a pending proposal, or why there is none with this id.
+fn pending_proposal(state: &ServerState, id: u64) -> Result<usize, ErrorObject> {
+    let index = state
+        .proposals
+        .iter()
+        .position(|proposal| proposal.id == id)
+        .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+    match state.proposals[index].status {
+        ProposalStatus::Pending => Ok(index),
+        status => Err(settled_proposal(id, status)),
+    }
+}
+
 /// One policy proposal, kept until it is applied or rejected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProposalRecord {
@@ -1846,10 +1871,12 @@ impl Server {
                 ErrorCode::InvalidArgument,
                 "The data directory already contains an initialized server.".to_owned(),
             )
-            .with_hint("Use a different directory, or run the existing server with run."));
+            .with_hint("Use a different directory, or start the existing server with `run`."));
         }
-        fs::create_dir_all(data_dir).map_err(io_error)?;
-        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+        fs::create_dir_all(data_dir)
+            .map_err(|error| init_path_error("created", data_dir, error))?;
+        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|error| init_path_error("made owner-only", data_dir, error))?;
         if let Some(address) = options.relay.as_deref() {
             validate_relay_address(address)?;
         }
@@ -1886,10 +1913,7 @@ impl Server {
             )
         })?;
         key.save(data_dir).map_err(|error| {
-            ErrorObject::new(
-                ErrorCode::IoError,
-                format!("The server key file could not be written: {error}."),
-            )
+            init_path_error("written to", data_dir, io::Error::other(error.to_string()))
         })?;
         let document = policy::first_run_policy();
         let limits = PolicyLimits::new(config.ingress_port_min, config.ingress_port_max)
@@ -2031,7 +2055,9 @@ impl Server {
                 format!("The server state could not be encoded: {error}."),
             )
         })?;
-        write_atomic_private(&data_dir.join(SERVER_STATE_FILE), &bytes).map_err(io_error)?;
+        let state_path = data_dir.join(SERVER_STATE_FILE);
+        write_atomic_private(&state_path, &bytes)
+            .map_err(|error| init_path_error("written", &state_path, error))?;
         // The approval log starts empty: init itself is not a policy apply, and
         // the initial policy is version 1 without an entry.
         crate::audit::AuditLog::create(data_dir, &state.network.id.to_text())?;
@@ -2162,6 +2188,19 @@ fn io_error(error: io::Error) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::IoError,
         format!("A local file operation failed: {error}."),
+    )
+}
+
+/// A file system failure during init, naming the path: with the default data
+/// directory or a mistyped one the system error alone does not say where.
+fn init_path_error(action: &str, path: &Path, error: io::Error) -> ErrorObject {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    ErrorObject::new(
+        ErrorCode::IoError,
+        format!("{} could not be {action}: {error}.", path.display()),
+    )
+    .with_hint(
+        "Pass --data DIR with a directory this user can write. The official container image keeps its data in /data, so pass --data /data there.",
     )
 }
 
@@ -3106,7 +3145,10 @@ impl Server {
     }
 
     /// Removes a node by name.
-    pub fn remove_node(&self, name: &NodeName) -> Result<(), ErrorObject> {
+    ///
+    /// Returns the id of the join key that admitted the node when that key can
+    /// still admit nodes, because whoever holds it can join again.
+    pub fn remove_node(&self, name: &NodeName) -> Result<Option<String>, ErrorObject> {
         let now = unix_now();
         let name = name.clone();
         self.update(true, true, |state| {
@@ -3116,6 +3158,7 @@ impl Server {
                 .find(|node| node.name == name)
                 .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
             let removed = node.id;
+            let join_key_id = node.join_key_id;
             remove_node_and_children(state, removed, TombstoneReason::Removed, now);
             // A locked network revokes the member's chain: the next signed
             // policy carries it, and until then the server refuses to admit it.
@@ -3123,7 +3166,11 @@ impl Server {
                 lock.revoke_node(removed);
                 lock.members.retain(|member| member.node != removed);
             }
-            Ok(())
+            Ok(state
+                .join_keys
+                .iter()
+                .find(|record| Some(record.id) == join_key_id && record.check(now).is_ok())
+                .map(JoinKeyRecord::display_id))
         })
     }
 
@@ -3740,7 +3787,7 @@ impl Server {
                             ErrorCode::NotFound,
                             format!("No node is named {node}."),
                         )
-                        .with_hint("Run admin node list to see the node names.")
+                        .with_hint("Run `admin node list` to see the node names.")
                     })?;
                 targets.push(NameSource::Node { key: record.id });
             }
@@ -3773,7 +3820,7 @@ impl Server {
             if state.names.len() == before {
                 return Err(
                     ErrorObject::new(ErrorCode::NotFound, "No custom name has this text.")
-                        .with_hint("Run admin name list to see the names."),
+                        .with_hint("Run `admin name list` to see the names."),
                 );
             }
             Ok(())
@@ -3903,7 +3950,7 @@ impl Server {
                 .ok_or_else(|| {
                     ErrorObject::new(ErrorCode::NotFound, "No relay has this identifier.")
                         .with_hint(
-                            "Run admin relay list, or omit --replace to register a new relay.",
+                            "Run `admin relay list`, or omit --replace to register a new relay.",
                         )
                 })?;
             *entry = relay;
@@ -3920,7 +3967,7 @@ impl Server {
             if state.relays.len() == before {
                 return Err(
                     ErrorObject::new(ErrorCode::NotFound, "No relay has this identifier.")
-                        .with_hint("Run admin relay list to see the registered relays."),
+                        .with_hint("Run `admin relay list` to see the registered relays."),
                 );
             }
             for node in &mut state.nodes {
@@ -4324,11 +4371,7 @@ impl Server {
     pub fn locked_policy_material(&self, id: u64) -> Result<LockedPolicyMaterial, ErrorObject> {
         let guard = self.lock();
         let lock = guard.lock.as_ref().ok_or_else(locked_required)?;
-        let proposal = guard
-            .proposals
-            .iter()
-            .find(|proposal| proposal.id == id && proposal.status == ProposalStatus::Pending)
-            .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+        let proposal = &guard.proposals[pending_proposal(&guard, id)?];
         let (revoked_grants, revoked_nodes) = lock.pending_revocations()?;
         Ok(LockedPolicyMaterial {
             policy_json: proposal.policy_json.clone(),
@@ -4357,13 +4400,7 @@ impl Server {
         let state = &mut candidate;
         let compiled;
         let summary = {
-            let index = state
-                .proposals
-                .iter()
-                .position(|proposal| {
-                    proposal.id == id && proposal.status == ProposalStatus::Pending
-                })
-                .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+            let index = pending_proposal(state, id)?;
             let proposal = state.proposals[index].clone();
             if let Some(expected) = expected_sha256 {
                 if proposal.policy_sha256 != expected {
@@ -7255,6 +7292,20 @@ mod tests {
         assert!(server.is_current_node(key(21)).await);
         assert!(!server.is_current_node(key(22)).await);
         assert!(!server.is_current_node(key(23)).await);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn removing_a_node_names_the_join_key_that_still_admits() {
+        let (directory, report) = initialized("open-key");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        register_node(&server, 31, "first", secret.as_str());
+        register_node(&server, 32, "second", secret.as_str());
+        let remove = |name: &str| server.remove_node(&NodeName::parse(name).expect("name"));
+        assert_eq!(remove("first").expect("remove").as_deref(), Some("k1"));
+        server.revoke_join_key(1).expect("revoke");
+        assert_eq!(remove("second").expect("remove"), None);
         let _ = fs::remove_dir_all(&directory);
     }
 

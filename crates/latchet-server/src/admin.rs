@@ -702,12 +702,17 @@ fn node_remove(server: &Server, params: Value, expire: bool) -> Result<Value, Er
             format!("The node name is not valid: {error}."),
         )
     })?;
+    let mut open_key = None;
     if expire {
         server.expire_node(&name)?;
     } else {
-        server.remove_node(&name)?;
+        open_key = server.remove_node(&name)?;
     }
-    Ok(serde_json::json!({ "name": name, "removed": true, "expired": expire }))
+    let mut result = serde_json::json!({ "name": name, "removed": true, "expired": expire });
+    if let Some(id) = open_key {
+        result["join_key_still_valid"] = serde_json::json!(id);
+    }
+    Ok(result)
 }
 
 /// Parameters of node.peer_relay.
@@ -1463,6 +1468,24 @@ fn internal() -> ErrorObject {
 
 // --- client side ---------------------------------------------------------
 
+/// `latchet-server` with the data directory the operator passed, written so it
+/// can be pasted into a shell.
+pub fn server_command(data_dir: &Path) -> String {
+    if data_dir == Path::new(".") {
+        return "latchet-server".to_owned();
+    }
+    let text = data_dir.display().to_string();
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c));
+    if plain {
+        format!("latchet-server --data {text}")
+    } else {
+        format!("latchet-server --data '{}'", text.replace('\'', r"'\''"))
+    }
+}
+
 /// Sends one admin command and waits for its result.
 ///
 /// The client is synchronous: one command is one request, so the command line
@@ -1478,10 +1501,24 @@ pub fn request_blocking(
         if error.kind() == io::ErrorKind::NotFound
             || error.kind() == io::ErrorKind::ConnectionRefused
         {
+            // The default is ".", so the path is spelled out in full.
+            let searched =
+                std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+            let run = if data_dir == Path::new(".") {
+                "latchet-server --data DIR run".to_owned()
+            } else {
+                format!("{} run", server_command(data_dir))
+            };
             ErrorObject::new(
                 ErrorCode::NotRunning,
-                format!("No server is running for {}.", data_dir.display()),
+                format!(
+                    "No server is running for the data directory {}.",
+                    searched.display()
+                ),
             )
+            .with_hint(format!(
+                "Pass --data DIR with the server's data directory. If the server is not running, start it with `{run}`."
+            ))
         } else {
             ErrorObject::new(
                 ErrorCode::IoError,
