@@ -674,7 +674,13 @@ struct NoteInput<'a> {
 fn compose_notes(input: &NoteInput<'_>) -> Vec<Note> {
     let mut notes = Vec::new();
     let file = input.hosts_file.unwrap_or("hosts file");
+    let own_label = input.own_name.split('.').next().unwrap_or("");
     for claim in input.claims {
+        // Debian writes the machine's own name on a loopback line, which is
+        // what anyone who types that name on this machine means.
+        if claim.name == own_label && claim.address.is_loopback() {
+            continue;
+        }
         let place = format!("{file}, line {}", claim.line);
         if claim.name.contains('.') {
             notes.push(Note::new(
@@ -1684,6 +1690,25 @@ mod tests {
             notes[0].did.contains(&block().self_addr().to_string()),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn a_loopback_line_for_this_machine_s_own_name_is_not_reported() {
+        let claim = |name: &str, address: &str| HostsClaim {
+            line: 2,
+            name: String::from(name),
+            address: address.parse().expect("address"),
+        };
+        let claims = [claim("me", "127.0.1.1")];
+        let mut own = input(&Probe::Right, &[]);
+        own.claims = &claims;
+        assert!(compose_notes(&own).is_empty());
+        for other in [claim("db", "127.0.1.1"), claim("me", "10.0.0.9")] {
+            let claims = [other];
+            let mut input = input(&Probe::Right, &[]);
+            input.claims = &claims;
+            assert_eq!(compose_notes(&input).len(), 1);
+        }
     }
 
     #[test]
