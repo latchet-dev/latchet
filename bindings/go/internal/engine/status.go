@@ -66,6 +66,7 @@ type Status struct {
 	Error       *ErrorInfo   `json:"error,omitempty"`
 	NodeID      string       `json:"node_id"`
 	Name        *string      `json:"name"`
+	RenamedFrom *string      `json:"renamed_from"`
 	IP6         *string      `json:"ip6"`
 	Network     *NetworkInfo `json:"network"`
 	MapVersion  uint64       `json:"map_version"`
@@ -95,6 +96,9 @@ func (n *Node) Status() Status {
 	}
 	if registration != nil {
 		out.Name = &registration.Name
+		if requested := n.config.Name; requested != "" && requested != registration.Name {
+			out.RenamedFrom = &requested
+		}
 		out.Network = &NetworkInfo{registration.Network.String(), registration.Suffix}
 	}
 	if netmap == nil {

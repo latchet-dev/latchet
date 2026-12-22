@@ -183,7 +183,7 @@ func (n *Node) DialUDP(ctx context.Context, target string, port uint16) (*UDPSoc
 	}
 	a, err := n.session.DialUDP(ctx, keys[0], port)
 	if err != nil {
-		return nil, err
+		return nil, n.dialError(keys[0], err)
 	}
 	s := &UDPSocket{node: n, port: port, done: make(chan struct{}), direct: a}
 	if !shared {

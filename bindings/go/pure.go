@@ -94,6 +94,14 @@ func takeHandle[T any](id uint64) (item T, ok bool) {
 
 func nodeOf(id uint64) (*engine.Node, *Error) { return handle[*engine.Node](id, "node") }
 
+// libraryHints replace the default hints that name the command line tool, which
+// can sign in and request access. A program using the library cannot.
+var libraryHints = map[string]string{
+	wire.CodeJoinSecretRequired:  "Pass a join key (or set LATCHET_JOIN), or use the state directory this node joined with before.",
+	wire.CodeJoinSecretExhausted: "If this node joined before, use the state directory it joined with; otherwise ask an administrator for a new join key.",
+	wire.CodePolicyDenied:        "Ask an administrator to allow this access in the network policy.",
+}
+
 func fromWire(failure *wire.Error) *Error {
 	if failure == nil {
 		return nil
@@ -107,7 +115,11 @@ func fromWire(failure *wire.Error) *Error {
 	case wire.CodeUnsupported:
 		status = statusUnsupported
 	}
-	return &Error{Status: int(status), Code: failure.Code, Message: failure.Message, Hint: failure.Hint}
+	hint := failure.Hint
+	if own, ok := libraryHints[failure.Code]; ok && hint == wire.NewError(failure.Code).Hint {
+		hint = own
+	}
+	return &Error{Status: int(status), Code: failure.Code, Message: failure.Message, Hint: hint}
 }
 
 func timedOut(what string, limit time.Duration) *Error {

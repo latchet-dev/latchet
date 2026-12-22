@@ -118,3 +118,30 @@ func (neverEnding) Read(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
+
+func TestADialToAnOfflinePeerNamesItAndAnOnlineNamesake(t *testing.T) {
+	netmap := &wire.Netmap{Peers: []wire.Peer{
+		{Key: wire.NodeID{1}, Name: "api"}, {Key: wire.NodeID{2}, Name: "api-2", Online: true},
+		{Key: wire.NodeID{3}, Name: "api-db", Online: true},
+	}}
+	err := offlinePeer(netmap, wire.NodeID{1})
+	if err == nil || err.Code != wire.CodePeerUnreachable || !strings.HasPrefix(err.Message, "api is offline") || !strings.Contains(err.Message, "api-2 is online") {
+		t.Fatalf("%v", err)
+	}
+	for _, key := range []wire.NodeID{{2}, {7}} {
+		if err := offlinePeer(netmap, key); err != nil {
+			t.Errorf("%v", err)
+		}
+	}
+	netmap.Peers[1].Online = false
+	if err := offlinePeer(netmap, wire.NodeID{1}); strings.Contains(err.Message, "api-") {
+		t.Errorf("%v", err)
+	}
+}
+
+func TestARegisteredNodeThatCannotReachTheServerIsToldTheAddress(t *testing.T) {
+	n := &Node{known: true, endpoints: []wire.Endpoint{{Host: "s.example", Port: 7300}}}
+	if err := n.startupTimedOut(""); !strings.Contains(err.Message, "s.example:7300") || strings.Contains(err.Hint, "join key") {
+		t.Fatalf("%v", err)
+	}
+}

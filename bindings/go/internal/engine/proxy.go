@@ -21,9 +21,11 @@ import (
 )
 
 const (
-	proxyTunnels   = 64
-	proxyHeader    = 8 << 10
-	proxyHandshake = 10 * time.Second
+	proxyTunnels = 64
+	proxyHeader  = 8 << 10
+	// Longer than a dial may take, so a dial that fails is answered with its
+	// own reason.
+	proxyHandshake = 12 * time.Second
 	proxyDrain     = 64 << 10
 	proxyDrainTime = time.Second
 	tokenBytes     = 16
@@ -132,6 +134,10 @@ func httpRefusal(code string) refusedClient {
 	switch code {
 	case wire.CodePolicyDenied:
 		return httpAnswer(403, "Forbidden")
+	case wire.CodePeerUnreachable:
+		return httpAnswer(502, "Peer Unreachable")
+	case wire.CodePortNotPublished:
+		return httpAnswer(502, "Port Not Published")
 	case wire.CodeTimeout:
 		return httpAnswer(504, "Gateway Timeout")
 	case wire.CodeNotFound:
@@ -308,7 +314,9 @@ func socksRefusal(code string) refusedClient {
 	switch code {
 	case wire.CodePolicyDenied:
 		return socksAnswer(0x02)
-	case wire.CodePortNotPublished, wire.CodePeerUnreachable:
+	case wire.CodePeerUnreachable:
+		return socksAnswer(0x04)
+	case wire.CodePortNotPublished:
 		return socksAnswer(0x05)
 	case wire.CodeTimeout:
 		return socksAnswer(0x06)

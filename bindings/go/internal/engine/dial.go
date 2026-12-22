@@ -174,6 +174,42 @@ func (n *Node) eligible(target string, proto wire.Proto, port uint16, key wire.N
 	return ok
 }
 
+// offlinePeer is the error for a dial to a peer the map shows as offline, nil
+// otherwise. It names only nodes in this node's own map, so nothing the policy
+// hides shows through.
+func offlinePeer(netmap *wire.Netmap, key wire.NodeID) *wire.Error {
+	at := slices.IndexFunc(netmap.Peers, func(p wire.Peer) bool { return p.Key == key })
+	if at < 0 || netmap.Peers[at].Online || netmap.Peers[at].Paused {
+		return nil
+	}
+	name := netmap.Peers[at].Name
+	message := name + " is offline: the network map shows no connection from it to the control plane."
+	// A second node that asked for a taken name is registered as name-2, so the
+	// caller may be dialling the one that was left behind.
+	for _, other := range netmap.Peers {
+		number, numbered := strings.CutPrefix(other.Name, name+"-")
+		if other.Online && numbered && number != "" && strings.Trim(number, "0123456789") == "" {
+			return wire.Errorf(wire.CodePeerUnreachable, "%s %s is online.", message, other.Name).
+				WithHint("Start " + name + ", or dial " + other.Name + " if that is the node you mean.")
+		}
+	}
+	return wire.Errorf(wire.CodePeerUnreachable, "%s", message).WithHint("Start " + name + ", then dial again.")
+}
+
+// dialError says why a dial that reached nobody failed. The map is read after
+// the attempt, so one that was stale when it started costs nothing.
+func (n *Node) dialError(key wire.NodeID, err *wire.Error) *wire.Error {
+	if err == nil || err.Code != wire.CodeTimeout && err.Code != wire.CodePeerUnreachable {
+		return err
+	}
+	if netmap := n.Netmap(); netmap != nil {
+		if offline := offlinePeer(netmap, key); offline != nil {
+			return offline
+		}
+	}
+	return err
+}
+
 // Dial opens a connection to a port another member published.
 func (n *Node) Dial(ctx context.Context, target string, port uint16) (*session.Stream, *wire.Error) {
 	keys, shared, err := n.candidates(target, wire.TCP, port)
@@ -181,7 +217,8 @@ func (n *Node) Dial(ctx context.Context, target string, port uint16) (*session.S
 		return nil, err
 	}
 	if !shared {
-		return n.session.DialTCP(ctx, keys[0], port, true)
+		stream, err := n.session.DialTCP(ctx, keys[0], port, true)
+		return stream, n.dialError(keys[0], err)
 	}
 	last := wire.NewError(wire.CodeTimeout)
 	for tries := 0; len(keys) > 0 && tries < replicaTries; keys = keys[1:] {

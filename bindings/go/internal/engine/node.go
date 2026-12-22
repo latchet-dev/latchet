@@ -71,8 +71,10 @@ type Node struct {
 	proxy    *egress.Proxy
 	// secret is the join key's secret, and join says whether the first
 	// registration sends it.
-	secret   string
-	join     bool
+	secret string
+	join   bool
+	// known says that the node registered before.
+	known    bool
 	session  *session.Session
 	path     *path.Layer
 	gateway  *gateway
@@ -234,6 +236,7 @@ func newNode(config Config, dir *statedir.Dir, token *wire.JoinToken, proxy *egr
 		whois:     map[string]*wire.Peer{},
 		stopped:   make(chan struct{}),
 	}
+	n.known = saved != nil
 	if saved != nil && saved.NodeID != n.identity.ID.String() {
 		return nil, wire.Errorf(wire.CodeStateCorrupt, "The saved node identity belongs to a different node key.")
 	}
@@ -357,6 +360,19 @@ func (n *Node) startupTimedOut(refused string) *wire.Error {
 	case refused == wire.CodeRateLimited:
 		return wire.Errorf(wire.CodeRateLimited, "The node did not register within %d seconds: the control plane refused it because too many registrations came from this address in the last minute.", seconds).
 			WithHint("Wait a minute and start the node again.")
+	case n.known && (refused == "" || refused == wire.CodeControlUnavailable || refused == wire.CodeTimeout):
+		// A node that registered before has no use for a join key, so its
+		// failure to start is a failure to reach the server.
+		var servers []string
+		for _, endpoint := range n.endpoints {
+			servers = append(servers, endpoint.String())
+		}
+		via := ""
+		if n.proxy != nil {
+			via = " through an outbound proxy"
+		}
+		return wire.Errorf(wire.CodeTimeout, "Could not reach the server at %s%s within %d seconds.", strings.Join(servers, ", "), via, seconds).
+			WithHint("Check that the server is running and reachable from this machine, then start the node again.")
 	case n.proxy != nil:
 		return wire.Errorf(wire.CodeTimeout, "The node did not register within %d seconds while an outbound proxy is configured.", seconds).
 			WithHint("Check that the proxy is reachable and tunnels TLS without decrypting it (check LATCHET_PROXY, HTTPS_PROXY, ALL_PROXY, and NO_PROXY), and that the control endpoint is reachable and the join key has not expired, then start the node again.")
