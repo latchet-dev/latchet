@@ -18,6 +18,7 @@ use latchet_proto::ip::EndpointAddr;
 use latchet_proto::relay::{encode_tcp_frame, relay_wire_id, Hello, MultihopMessage, RelayMessage};
 use rustls::pki_types::ServerName;
 use support::{expect_recv, network, Cluster, TcpNode};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -317,4 +318,40 @@ async fn the_fallback_requires_the_documented_message_sequence() {
         }
         other => panic!("expected AUTH_ERR, got {other:?}"),
     }
+}
+
+/// Sends a keepalive about once a second until the relay closes the connection,
+/// and returns how long that took, or None after `seconds`.
+async fn keep_talking(node: &mut TcpNode, seconds: u64) -> Option<std::time::Duration> {
+    let started = std::time::Instant::now();
+    while started.elapsed().as_secs() < seconds {
+        node.send_message(&RelayMessage::Keepalive([0x66; 16]))
+            .await;
+        match tokio::time::timeout(std::time::Duration::from_secs(1), node.stream.read_u8()).await {
+            // An answer to the keepalive: still connected.
+            Ok(Ok(_)) => tokio::time::sleep(std::time::Duration::from_secs(1)).await,
+            Ok(Err(_)) => return Some(started.elapsed()),
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn a_connection_that_does_not_authenticate_is_closed_despite_its_frames() {
+    let cluster = Cluster::start().await;
+    let mut node = TcpNode::connect(&cluster, 0x59, network()).await;
+    let closed_after = keep_talking(&mut node, 14).await;
+    assert!(
+        closed_after.is_some_and(|after| after.as_secs() >= 9),
+        "{closed_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_authenticated_connection_outlives_the_authentication_deadline() {
+    let cluster = Cluster::start().await;
+    let mut node = TcpNode::connect(&cluster, 0x5a, network()).await;
+    node.authenticate(&cluster, 3600).await.expect("auth");
+    assert_eq!(keep_talking(&mut node, 13).await, None);
 }

@@ -237,3 +237,6 @@ receives `CHALLENGE`, `AUTH_OK`, `AUTH_ERR`, `RECV`, `PEER_GONE` and
 `KEEPALIVE_ACK`. `NAT_PROBE` is refused (section 7.1), and `NAT_PROBE_ECHO` and
 `TRANSIT` never appear on it. Authenticated UDP and TCP sessions for the same
 `(net, node)` replace one another on new `AUTH`.
+
+The relay closes a fallback connection that has not authenticated within
+10 seconds, and one that does not take a frame it is sending within 10 seconds.

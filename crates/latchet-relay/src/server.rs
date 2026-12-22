@@ -67,6 +67,10 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a fallback connection may go without progress before the relay
 /// gives up on it when it has no session.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a fallback connection has to authenticate, whatever it sends.
+const TCP_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one frame may wait for a peer that does not read.
+const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often session expiry and limiter pruning run.
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(500);
@@ -743,11 +747,22 @@ async fn run_tcp_session(inner: Arc<RelayInner>, stream: FallbackStream, peer: S
     let queue = Arc::new(OutQueue::new(TCP_QUEUE_FRAMES));
     let (read_half, write_half) = tokio::io::split(stream);
     let writer = tokio::spawn(write_frames(
-        Arc::clone(&inner),
+        inner.shutdown.clone(),
         write_half,
         Arc::clone(&queue),
     ));
-    read_frames(Arc::clone(&inner), read_half, peer, &queue).await;
+    let unauthenticated = async {
+        tokio::time::sleep(TCP_AUTH_TIMEOUT).await;
+        if inner.lock().sessions.get(&key).is_some() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = read_frames(Arc::clone(&inner), read_half, peer, &queue) => {}
+        _ = unauthenticated => {
+            debug!(%peer, "relay closed a fallback connection that did not authenticate");
+        }
+    }
     // A session must not outlive its connection: close the queue so the writer
     // stops and the reader that may still be waiting wakes up.
     queue.close();
@@ -868,11 +883,10 @@ async fn read_into<R: AsyncRead + Unpin>(
 }
 
 async fn write_frames<W: AsyncWrite + Unpin>(
-    inner: Arc<RelayInner>,
+    mut shutdown: watch::Receiver<bool>,
     mut writer: W,
     queue: Arc<OutQueue>,
 ) {
-    let mut shutdown = inner.shutdown.clone();
     loop {
         let frame = tokio::select! {
             _ = stopped(&mut shutdown) => break,
@@ -881,12 +895,13 @@ async fn write_frames<W: AsyncWrite + Unpin>(
                 None => break,
             },
         };
-        if writer.write_all(frame.as_slice()).await.is_err() {
+        let written = tokio::time::timeout(TCP_WRITE_TIMEOUT, writer.write_all(frame.as_slice()));
+        if !matches!(written.await, Ok(Ok(()))) {
             break;
         }
     }
     queue.close();
-    let _ = writer.shutdown().await;
+    let _ = tokio::time::timeout(TCP_WRITE_TIMEOUT, writer.shutdown()).await;
 }
 
 async fn run_housekeeping(inner: Arc<RelayInner>) {
@@ -1470,5 +1485,19 @@ mod tests {
         assert!(records_auth_failure(AuthErrCode::NodeMismatch));
         // A spoofed AUTH does not spend the real client's failure budget.
         assert!(records_auth_failure(AuthErrCode::NodeSigInvalid));
+    }
+
+    #[tokio::test]
+    async fn a_writer_whose_peer_stops_reading_gives_up() {
+        // A pipe that takes a few bytes and is never drained.
+        let (near, _far) = tokio::io::duplex(16);
+        let (_shutdown, stopping) = watch::channel(false);
+        let queue = Arc::new(OutQueue::new(1));
+        assert!(queue.push(Frame::from_message(&[0x29; 64]).expect("frame")));
+        let writer = write_frames(stopping, near, Arc::clone(&queue));
+        tokio::time::timeout(Duration::from_secs(15), writer)
+            .await
+            .expect("the blocked write never timed out");
+        assert!(queue.is_closed());
     }
 }
