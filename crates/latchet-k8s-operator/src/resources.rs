@@ -315,6 +315,9 @@ pub fn build_deployment(
         "name": "latchet",
         "image": cfg.proxy_image,
         "imagePullPolicy": cfg.proxy_image_pull_policy,
+        // Puts a failed proxy's last error in the Pod status, where the
+        // operator can read it without access to logs.
+        "terminationMessagePolicy": "FallbackToLogsOnError",
         "args": args,
         "livenessProbe": {
             "exec": {
