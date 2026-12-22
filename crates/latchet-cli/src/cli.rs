@@ -1799,6 +1799,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     .await?;
                     match outcome {
                         latchet_core::control::SavedLogout::Nothing => {
+                            sys::state_dir::clear_removal(&state_dir);
                             if json {
                                 println!("{}", json!({ "stopped": true, "logged_out": false }));
                             } else {

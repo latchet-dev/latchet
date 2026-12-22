@@ -222,7 +222,7 @@ pub fn install_scope(state_dir: &Path) -> Option<InstalledScope> {
 
 /// Why the control server ended this node's membership, kept after the daemon
 /// has cleared the identity and exited so later commands can still say it.
-const REMOVAL_FILE: &str = "removed.txt";
+pub(crate) const REMOVAL_FILE: &str = "removed.txt";
 
 /// Saves why this node's membership ended.
 pub fn record_removal(state_dir: &Path, reason: &str) {
@@ -851,6 +851,9 @@ mod tests {
             super::removal_reason(&dir).as_deref(),
             Some("This node's membership expired.")
         );
+        assert!(crate::sys::uninstall::is_known_state_file(
+            super::REMOVAL_FILE
+        ));
         super::clear_removal(&dir);
         assert_eq!(super::removal_reason(&dir), None);
         std::fs::remove_dir_all(&dir).expect("cleanup");
