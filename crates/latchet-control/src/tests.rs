@@ -2352,3 +2352,29 @@ async fn set_services_allows_publishing_every_port_twice_before_it_limits() {
         accepted_before_rate_limit(&mut client, Method::SetServices, &params, burst + 100).await;
     assert!((burst..burst + 100).contains(&accepted), "{accepted}");
 }
+
+/// True when the server ends the socket within a second.
+async fn refused(socket: &mut TcpStream) -> bool {
+    let mut buffer = [0u8; 1];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), socket.read(&mut buffer)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+#[tokio::test]
+async fn one_source_address_holds_only_its_share_of_unregistered_connections() {
+    let server = TestServer::start(Config::default()).await;
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(TcpStream::connect(server.addr).await.unwrap());
+    }
+    wait_for_pending(&server, 32).await;
+    let mut extra = TcpStream::connect(server.addr).await.unwrap();
+    assert!(refused(&mut extra).await, "the source exceeded its share");
+    // A slot that is given back can be taken again.
+    held.pop();
+    wait_for_pending(&server, 31).await;
+    let mut next = TcpStream::connect(server.addr).await.unwrap();
+    assert!(!refused(&mut next).await);
+}

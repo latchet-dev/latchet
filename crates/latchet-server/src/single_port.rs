@@ -89,6 +89,13 @@ pub async fn serve<H: control::Handler>(
                 continue;
             }
         };
+        // Taken before the handshake, so that connections which never finish
+        // one are bounded as well. Which profile it is shows only later, so a
+        // relay connection holds it until its handshake is done.
+        let Some(admission) = control.admit(peer.ip()) else {
+            debug!(%peer, "rejecting connection: too many unregistered connections");
+            continue;
+        };
         let control = Arc::clone(&control);
         let relay_config = relay_config.clone();
         let relay = relay.clone();
@@ -136,8 +143,12 @@ pub async fn serve<H: control::Handler>(
                 }
             };
             match (is_relay, relay) {
-                (true, Some(relay)) => serve_relay(relay, tls, peer).await,
-                _ => control.serve_tls(tls, peer).await,
+                (true, Some(relay)) => {
+                    // The relay counts its own connections.
+                    drop(admission);
+                    serve_relay(relay, tls, peer).await;
+                }
+                _ => control.serve_tls(tls, peer, admission).await,
             }
         });
     }

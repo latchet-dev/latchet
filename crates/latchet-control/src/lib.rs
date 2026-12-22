@@ -37,6 +37,7 @@ use latchet_proto::control::{
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
+use latchet_proto::ip::source_prefix;
 use latchet_proto::naming;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -56,6 +57,9 @@ pub mod limits {
     pub const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
     /// Unregistered connections the server accepts at the same time.
     pub const MAX_UNREGISTERED: usize = 256;
+    /// Unregistered connections one source address (IPv6: one /64) holds at
+    /// the same time, so that a single source leaves room for the others.
+    pub const MAX_UNREGISTERED_PER_SOURCE: usize = 32;
     /// Connections one node may hold while it hands over to a new one.
     pub const MAX_CONNECTIONS_PER_NODE: u32 = 2;
     /// New-node registration attempts allowed per source address per minute.
@@ -364,28 +368,28 @@ pub trait Handler: Send + Sync + 'static {
 /// the guard releases the count, so a connection that fails its handshake or
 /// sends something else first cannot leave the figure stuck above zero.
 ///
-/// It also owns the connection's slot in the unregistered-connection limit,
-/// so that limit bounds sockets that have not registered yet and does not cap
+/// It also owns the connection's [`Admission`],
+/// so those limits bound sockets that have not registered yet and does not cap
 /// how many nodes can stay online.
 struct PendingRegistration<H: Handler> {
     handler: Arc<H>,
     counted: bool,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    admission: Option<Admission>,
 }
 
 impl<H: Handler> PendingRegistration<H> {
-    fn new(handler: Arc<H>, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+    fn new(handler: Arc<H>, admission: Admission) -> Self {
         handler.pending_registration(1);
         Self {
             handler,
             counted: true,
-            permit: Some(permit),
+            admission: Some(admission),
         }
     }
 
     /// The connection registered and is no longer waiting.
     fn registered(&mut self) {
-        self.permit = None;
+        self.admission = None;
         if self.counted {
             self.counted = false;
             self.handler.pending_registration(-1);
@@ -397,6 +401,27 @@ impl<H: Handler> Drop for PendingRegistration<H> {
     fn drop(&mut self) {
         if self.counted {
             self.handler.pending_registration(-1);
+        }
+    }
+}
+
+/// One connection's room among those that have not registered, given back when
+/// dropped.
+#[derive(Debug)]
+pub struct Admission {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    held: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+    source: IpAddr,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap();
+        if let Some(count) = held.get_mut(&self.source) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.source);
+            }
         }
     }
 }
@@ -535,6 +560,8 @@ pub struct ControlServer<H: Handler> {
     handler: Arc<H>,
     config: Config,
     unregistered: Arc<Semaphore>,
+    /// Unregistered connections per source prefix.
+    unregistered_sources: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
     connections: Arc<std::sync::Mutex<HashMap<NodeKey, Vec<ActiveSession>>>>,
     next_session_id: AtomicU64,
     registration_attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
@@ -556,6 +583,7 @@ impl<H: Handler> ControlServer<H> {
             handler,
             config,
             unregistered,
+            unregistered_sources: Arc::default(),
             connections: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_session_id: AtomicU64::new(0),
             registration_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -575,6 +603,28 @@ impl<H: Handler> ControlServer<H> {
             &(self.identity)(),
             Arc::new(AcceptAnyKey),
         )?))
+    }
+
+    /// Makes room for one more connection from `peer`, or `None` when all
+    /// unregistered connections, or this source's share of them, are taken.
+    ///
+    /// Call it when the socket is accepted, before any handshake work.
+    pub fn admit(&self, peer: IpAddr) -> Option<Admission> {
+        let permit = self.unregistered.clone().try_acquire_owned().ok()?;
+        let source = source_prefix(peer);
+        {
+            let mut held = self.unregistered_sources.lock().unwrap();
+            let count = held.entry(source).or_default();
+            if *count >= limits::MAX_UNREGISTERED_PER_SOURCE {
+                return None;
+            }
+            *count += 1;
+        }
+        Some(Admission {
+            _permit: permit,
+            held: Arc::clone(&self.unregistered_sources),
+            source,
+        })
     }
 
     /// Accepts connections until the shutdown signal fires.
@@ -603,13 +653,10 @@ impl<H: Handler> ControlServer<H> {
                     continue;
                 }
             };
-            let permit = match self.unregistered.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    debug!(%peer, "rejecting control connection: too many unregistered connections");
-                    drop(stream);
-                    continue;
-                }
+            let Some(admission) = self.admit(peer.ip()) else {
+                debug!(%peer, "rejecting control connection: too many unregistered connections");
+                drop(stream);
+                continue;
             };
             // The identity is read per accepted connection: a rotation switches
             // it without interrupting the listener.
@@ -624,7 +671,7 @@ impl<H: Handler> ControlServer<H> {
             let server = self.clone();
             let handler = Arc::clone(&self.handler);
             tokio::spawn(async move {
-                let pending = PendingRegistration::new(handler, permit);
+                let pending = PendingRegistration::new(handler, admission);
                 if let Err(error) = server.connection(stream, peer, &acceptor, pending).await {
                     debug!(%peer, %error, "control connection ended");
                 }
@@ -644,15 +691,9 @@ impl<H: Handler> ControlServer<H> {
         self: Arc<Self>,
         tls: tokio_rustls::server::TlsStream<TcpStream>,
         peer: SocketAddr,
+        admission: Admission,
     ) {
-        let permit = match self.unregistered.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                debug!(%peer, "rejecting control connection: too many unregistered connections");
-                return;
-            }
-        };
-        let pending = PendingRegistration::new(Arc::clone(&self.handler), permit);
+        let pending = PendingRegistration::new(Arc::clone(&self.handler), admission);
         if let Err(error) = self.serve_handshake(tls, peer, pending).await {
             debug!(%peer, %error, "control connection ended");
         }

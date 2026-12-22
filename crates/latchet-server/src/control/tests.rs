@@ -322,3 +322,48 @@ async fn lab_counters_measure_handshakes_registrations_reconnects_and_pushes() {
     task.await.unwrap().unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_single_port_listener_bounds_one_source_before_tls() {
+    let directory =
+        std::env::temp_dir().join(format!("latchet-single-port-share-{}", std::process::id()));
+    let options = crate::state::InitOptions::new(
+        directory.clone(),
+        "127.0.0.1:7300".to_owned(),
+        "127.0.0.1".to_owned(),
+    );
+    crate::state::Server::init(&options).expect("init");
+    let server = crate::state::Server::open(&directory).expect("open");
+    let keys = crate::keys::ServerKeys::single(crate::keys::ServerKey::generate().expect("key"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("local address");
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let control = Arc::new(ControlServer::new(
+        move || keys.identity(crate::state::unix_now()),
+        server,
+        Config::default(),
+    ));
+    let task = tokio::spawn(crate::single_port::serve(
+        listener,
+        control,
+        None,
+        shutdown_rx,
+    ));
+
+    // None of these sends a client hello.
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        held.push(TcpStream::connect(address).await.expect("connect"));
+    }
+    let mut extra = TcpStream::connect(address).await.expect("connect");
+    let mut buffer = [0u8; 1];
+    let answer = tokio::time::timeout(Duration::from_secs(2), extra.read(&mut buffer)).await;
+    assert!(
+        matches!(answer, Ok(Ok(0) | Err(_))),
+        "the source exceeded its share: {answer:?}"
+    );
+
+    let _ = shutdown.send(true);
+    task.abort();
+    let _ = std::fs::remove_dir_all(&directory);
+}
