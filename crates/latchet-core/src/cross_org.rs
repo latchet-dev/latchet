@@ -96,13 +96,22 @@ pub enum DenyReason {
     Limit,
 }
 
+/// Counts an admitted request against its authorization until its stream is
+/// registered. Resolving and connecting take time, and without this a sweep in
+/// between would forget the request and let more in than the limit allows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pending(Arc<()>);
+
 /// The accept decision for one routed request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     /// The request is covered by this authorization.
     Allow {
         /// The authorization that covers the request.
         authorization_id: [u8; 16],
+        /// Hand this to [`CrossOrgGate::register_stream`]; dropping it gives
+        /// the place back at the next sweep.
+        pending: Pending,
     },
     /// The request is not covered; no customer byte may be sent.
     Deny(DenyReason),
@@ -153,6 +162,8 @@ struct GateInner {
     pending_save: bool,
     /// Live cross-organization streams.
     live: Vec<TrackedStream>,
+    /// Admitted requests whose stream is not registered yet.
+    pending: Vec<([u8; 16], Weak<()>)>,
 }
 
 /// One accepted authorization with the rate state the gate enforces.
@@ -287,6 +298,7 @@ impl CrossOrgGate {
             revocation_overflow: false,
             pending_save: false,
             live: Vec::new(),
+            pending: Vec::new(),
         };
         let gate = Arc::new(Self {
             self_key,
@@ -546,16 +558,18 @@ impl CrossOrgGate {
         if before != inner.live.len() {
             changed = true;
         }
-        // Recount the live streams per authorization.
+        inner.pending.retain(|(_, slot)| slot.strong_count() > 0);
+        // Recount the streams per authorization.
         let ids: Vec<[u8; 16]> = inner.authorizations.keys().copied().collect();
         for id in ids {
             let live = inner
                 .live
                 .iter()
                 .filter(|tracked| tracked.authorization_id == id)
-                .count() as u32;
+                .count()
+                + inner.pending.iter().filter(|(of, _)| *of == id).count();
             if let Some(accepted) = inner.authorizations.get_mut(&id) {
-                accepted.active_streams = live;
+                accepted.active_streams = live as u32;
             }
         }
         changed
@@ -598,8 +612,11 @@ impl CrossOrgGate {
             }
             accepted.window_count += 1;
             accepted.active_streams += 1;
+            let pending = Pending::default();
+            inner.pending.push((*id, Arc::downgrade(&pending.0)));
             return Decision::Allow {
                 authorization_id: *id,
+                pending,
             };
         }
         Decision::Deny(DenyReason::Subject)
@@ -609,7 +626,7 @@ impl CrossOrgGate {
     /// close it.
     pub fn register_stream(
         &self,
-        authorization_id: [u8; 16],
+        (authorization_id, pending): ([u8; 16], Pending),
         subject: NodeId,
         target: GateTarget,
         port: u16,
@@ -630,6 +647,8 @@ impl CrossOrgGate {
             port,
             stream: Arc::downgrade(stream),
         });
+        // Counted as a live stream from here on.
+        drop(pending);
     }
 
     /// The watched directory.
@@ -1377,6 +1396,33 @@ mod tests {
     }
 
     #[test]
+    fn a_request_still_connecting_counts_against_the_stream_limit() {
+        let dir = temp("limits-pending");
+        let (customer_pair, vendor_pair) = (customer(), vendor());
+        setup(&dir, &customer_pair, &vendor_pair, || {
+            let mut auth = auth_of([9; 16], 1, now() - 10, now() + 60, vec![subject(0x11)]);
+            auth.max_streams = 1;
+            auth.max_new_streams_per_sec = 100;
+            auth
+        });
+        let gate = CrossOrgGate::load(&dir, self_key(), customer_network(), vendor_network())
+            .expect("gate");
+        let ask = || gate.decide(&subject(0x11), &db_target(), 5432);
+        let connecting = ask();
+        assert!(matches!(connecting, Decision::Allow { .. }));
+        gate.reload().expect("reload");
+        assert_eq!(ask(), Decision::Deny(DenyReason::Limit));
+
+        // A request that came to nothing gives its place back.
+        drop(connecting);
+        gate.reload().expect("reload");
+        let _stream = register_db_stream(&gate, subject(0x11));
+        gate.reload().expect("reload");
+        assert_eq!(ask(), Decision::Deny(DenyReason::Limit));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn regression_revocations_survive_restart() {
         let dir = temp("revoked-restart");
         let (customer_pair, vendor_pair) = (customer(), vendor());
@@ -1427,6 +1473,7 @@ mod tests {
             Decision::Deny(DenyReason::Subject),
             Decision::Allow {
                 authorization_id: [12; 16],
+                pending: Pending::default(),
             },
         ];
         assert_eq!(decisions(&gate), expected);
@@ -1447,7 +1494,11 @@ mod tests {
     ) -> Arc<crate::session::StreamShared> {
         use crate::session::{ConnectionState, StreamRegistry};
 
-        let Decision::Allow { authorization_id } = gate.decide(&source, &db_target(), 5432) else {
+        let Decision::Allow {
+            authorization_id,
+            pending,
+        } = gate.decide(&source, &db_target(), 5432)
+        else {
             panic!("stream was not authorized");
         };
         let stream = Arc::new(StreamRegistry::default()).register_via(
@@ -1458,7 +1509,13 @@ mod tests {
             latchet_proto::routes::ViaTarget::parse_text("127.0.0.1").expect("target"),
             Arc::new(ConnectionState::new()),
         );
-        gate.register_stream(authorization_id, source, db_target(), 5432, &stream);
+        gate.register_stream(
+            (authorization_id, pending),
+            source,
+            db_target(),
+            5432,
+            &stream,
+        );
         stream
     }
 
@@ -1549,7 +1606,13 @@ mod tests {
             latchet_proto::routes::ViaTarget::parse_text("127.0.0.1").expect("target"),
             connection,
         );
-        gate.register_stream([10; 16], subject(0x11), db_target(), 5432, &stream);
+        gate.register_stream(
+            ([10; 16], Pending::default()),
+            subject(0x11),
+            db_target(),
+            5432,
+            &stream,
+        );
         assert!(stream.failure().is_none());
 
         // The customer revokes the whole authorization; the reload sweep

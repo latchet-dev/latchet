@@ -4462,8 +4462,11 @@ impl Inner {
         if let Some(gate) = gate.as_ref() {
             let gate_target = crate::cross_org::GateTarget::of_target(&target);
             match gate.decide(&peer_id, &gate_target, port) {
-                crate::cross_org::Decision::Allow { authorization_id } => {
-                    cross_org_grant = Some((authorization_id, gate_target));
+                crate::cross_org::Decision::Allow {
+                    authorization_id,
+                    pending,
+                } => {
+                    cross_org_grant = Some(((authorization_id, pending), gate_target));
                 }
                 crate::cross_org::Decision::Deny(reason) => {
                     self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
