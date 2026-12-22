@@ -942,9 +942,12 @@ Result:
 Minted tokens admit `ephemeral`, non-delegable nodes whose membership ends when
 the parent is removed or expires.
 
+Rate limit: a burst of 256 per connection (the largest child limit), then 1 per
+second.
+
 Errors: `delegation_denied`, `delegation_tag_denied`, `delegation_ttl_denied`,
 `delegation_limit`, `unauthorized`, `node_expired`, `invalid_params`,
-`unsupported`, `internal`.
+`rate_limited`, `unsupported`, `internal`.
 
 ### 6.9 `netmap_resync`
 
@@ -1296,6 +1299,7 @@ deterministic behaviour in both mixed-version directions:
 | `request_access` rate limit | 5 per 10 minutes and 20 per 24 hours per node |
 | `request_access` caps | 16 pending per node / 256 pending per network / 1000 stored per network |
 | `request_access` default expiry | 7 days (604800 s) |
+| `mint_child_key` rate limit | burst 256, then 1 per second |
 | `list_access_requests` max entries / rate limit | 32 entries / 1 per second |
 | node-side cached access request updates | 32 entries |
 

@@ -105,6 +105,12 @@ pub mod limits {
     /// Sustained spacing of `set_endpoints` and of `set_services` requests on
     /// one connection, once the burst is used.
     pub const SET_PUBLICATION_INTERVAL: Duration = Duration::from_secs(1);
+    /// `mint_child_key` requests one connection may send at once: as many
+    /// children as a delegation scope may ever hold live, so an orchestrator
+    /// can fill its whole allowance without waiting.
+    pub const MINT_CHILD_KEY_BURST: u32 = latchet_proto::limits::MAX_DELEGATED_CHILDREN;
+    /// Sustained spacing of `mint_child_key` requests once the burst is used.
+    pub const MINT_CHILD_KEY_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `set_peer_relay` requests on one connection.
     pub const SET_PEER_RELAY_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `report_paths` requests on one connection.

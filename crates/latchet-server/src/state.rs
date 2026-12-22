@@ -1196,6 +1196,9 @@ pub struct Server {
     persisted_generation: std::sync::atomic::AtomicU64,
     /// Number of failed background writes since the last success.
     write_failures: std::sync::atomic::AtomicU64,
+    /// Copies of the state made for a persisted change.
+    #[cfg(test)]
+    candidate_clones: AtomicU64,
     /// Test-only switch that makes the next state write fail.
     #[cfg(test)]
     fail_next_write: std::sync::atomic::AtomicBool,
@@ -1386,6 +1389,8 @@ impl Server {
             event_index: Mutex::default(),
             write_failures: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
+            candidate_clones: AtomicU64::new(0),
+            #[cfg(test)]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
             persist_buffer: Mutex::new(Vec::new()),
             netmap_snapshot: Mutex::new(None),
@@ -1542,6 +1547,8 @@ impl Server {
     ) -> Result<T, ErrorObject> {
         let mut guard = self.lock();
         if persist {
+            #[cfg(test)]
+            self.candidate_clones.fetch_add(1, Ordering::Relaxed);
             let mut candidate = guard.clone();
             let result = change(&mut candidate)?;
             self.commit_candidate(&mut guard, candidate, bump_maps)?;
@@ -3592,89 +3599,11 @@ impl Server {
         }
         let parent_id = NodeId::from_bytes(key);
         let now = unix_now();
+        // Asked first: a persisted change copies the whole state, which a node
+        // that may not mint must not be able to cause.
+        check_delegation(&self.lock(), parent_id, &params, now)?;
         let (record, secret) = self.update(true, false, |state| {
-            let parent = state
-                .nodes
-                .iter()
-                .find(|node| node.id == parent_id)
-                .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
-            if parent
-                .expires_at
-                .is_some_and(|expires_at| now >= expires_at)
-            {
-                return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
-            }
-            // The delegation right lives on the key that admitted the node: an
-            // operator who revokes that key also takes the right away, and the
-            // children cannot be minted any more.
-            let key_still_valid = parent
-                .join_key_id
-                .and_then(|id| state.join_keys.iter().find(|record| record.id == id))
-                .is_some_and(|record| !record.revoked);
-            if !key_still_valid {
-                return Err(ErrorObject::new(
-                    ErrorCode::DelegationDenied,
-                    "The join key that admitted this node was revoked, so it may no longer delegate.",
-                ));
-            }
-            let scope = parent.delegation.clone().ok_or_else(|| {
-                ErrorObject::new(
-                    ErrorCode::DelegationDenied,
-                    "This node did not join with a key that may delegate.",
-                )
-            })?;
-            if !scope.allows(&params.tags) {
-                return Err(ErrorObject::new(
-                    ErrorCode::DelegationTagDenied,
-                    "The requested tags are not inside this node's delegation scope.",
-                ));
-            }
-            if params.ttl > scope.max_ttl {
-                return Err(ErrorObject::new(
-                    ErrorCode::DelegationTtlDenied,
-                    format!(
-                        "The requested lifetime of {} seconds is longer than the {} seconds this node may grant.",
-                        params.ttl, scope.max_ttl
-                    ),
-                ));
-            }
-            if params.max_uses > scope.max_children {
-                return Err(ErrorObject::new(
-                    ErrorCode::DelegationLimit,
-                    "One join key may not admit more nodes than this node's child limit.",
-                ));
-            }
-            let live = state
-                .nodes
-                .iter()
-                .filter(|node| {
-                    node.parent == Some(parent_id)
-                        && node.expires_at.is_none_or(|expires_at| now < expires_at)
-                })
-                .count() as u32;
-            let outstanding = state
-                .join_keys
-                .iter()
-                .filter(|record| {
-                    record.parent == Some(parent_id)
-                        && !record.revoked
-                        && record
-                            .expires_at
-                            .is_none_or(|expires_at| now < expires_at)
-                        && record
-                            .effective_max_uses()
-                            .is_none_or(|max_uses| record.uses < max_uses)
-                })
-                .count() as u32;
-            if live.saturating_add(outstanding) >= scope.max_children {
-                return Err(ErrorObject::new(
-                    ErrorCode::DelegationLimit,
-                    format!(
-                        "This node already holds {} live children or unused child join keys, the maximum its delegation allows.",
-                        scope.max_children
-                    ),
-                ));
-            }
+            let parent_expires_at = check_delegation(state, parent_id, &params, now)?;
             let id = state.next_join_key_id;
             let (record, secret) = keys::create_child_key(
                 id,
@@ -3685,7 +3614,7 @@ impl Server {
                     max_uses: params.max_uses,
                 },
                 now,
-                parent.expires_at,
+                parent_expires_at,
             )?;
             state.next_join_key_id = id.saturating_add(1);
             state.join_keys.push(record.clone());
@@ -6684,6 +6613,97 @@ fn sanitize_name(hostname: &str) -> String {
     }
 }
 
+/// Whether `parent_id` may mint the requested child key now, and when the
+/// parent itself expires, which bounds the child.
+fn check_delegation(
+    state: &ServerState,
+    parent_id: NodeId,
+    params: &MintChildKeyParams,
+    now: u64,
+) -> Result<Option<u64>, ErrorObject> {
+    let parent = state
+        .nodes
+        .iter()
+        .find(|node| node.id == parent_id)
+        .ok_or_else(|| ErrorObject::from_code(ErrorCode::Unauthorized))?;
+    if parent
+        .expires_at
+        .is_some_and(|expires_at| now >= expires_at)
+    {
+        return Err(ErrorObject::from_code(ErrorCode::NodeExpired));
+    }
+    // The delegation right lives on the key that admitted the node: an
+    // operator who revokes that key also takes the right away, and the
+    // children cannot be minted any more.
+    let key_still_valid = parent
+        .join_key_id
+        .and_then(|id| state.join_keys.iter().find(|record| record.id == id))
+        .is_some_and(|record| !record.revoked);
+    if !key_still_valid {
+        return Err(ErrorObject::new(
+            ErrorCode::DelegationDenied,
+            "The join key that admitted this node was revoked, so it may no longer delegate.",
+        ));
+    }
+    let scope = parent.delegation.clone().ok_or_else(|| {
+        ErrorObject::new(
+            ErrorCode::DelegationDenied,
+            "This node did not join with a key that may delegate.",
+        )
+    })?;
+    if !scope.allows(&params.tags) {
+        return Err(ErrorObject::new(
+            ErrorCode::DelegationTagDenied,
+            "The requested tags are not inside this node's delegation scope.",
+        ));
+    }
+    if params.ttl > scope.max_ttl {
+        return Err(ErrorObject::new(
+            ErrorCode::DelegationTtlDenied,
+            format!(
+                "The requested lifetime of {} seconds is longer than the {} seconds this node may grant.",
+                params.ttl, scope.max_ttl
+            ),
+        ));
+    }
+    if params.max_uses > scope.max_children {
+        return Err(ErrorObject::new(
+            ErrorCode::DelegationLimit,
+            "One join key may not admit more nodes than this node's child limit.",
+        ));
+    }
+    let live = state
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.parent == Some(parent_id)
+                && node.expires_at.is_none_or(|expires_at| now < expires_at)
+        })
+        .count() as u32;
+    let outstanding = state
+        .join_keys
+        .iter()
+        .filter(|record| {
+            record.parent == Some(parent_id)
+                && !record.revoked
+                && record.expires_at.is_none_or(|expires_at| now < expires_at)
+                && record
+                    .effective_max_uses()
+                    .is_none_or(|max_uses| record.uses < max_uses)
+        })
+        .count() as u32;
+    if live.saturating_add(outstanding) >= scope.max_children {
+        return Err(ErrorObject::new(
+            ErrorCode::DelegationLimit,
+            format!(
+                "This node already holds {} live children or unused child join keys, the maximum its delegation allows.",
+                scope.max_children
+            ),
+        ));
+    }
+    Ok(parent.expires_at)
+}
+
 fn trim_proposals(state: &mut ServerState) {
     let decided: Vec<usize> = state
         .proposals
@@ -7935,6 +7955,27 @@ mod tests {
             .mint_child_key(key(2), mint_params(&["agent"], 60, 1))
             .expect_err("a child may not delegate");
         assert_eq!(error.code, ErrorCode::DelegationDenied);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_refused_mint_does_not_copy_the_state() {
+        let (directory, report) = initialized("mint-refused");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        server
+            .register(
+                key(1),
+                registration(None, Some(secret.as_str()), "host"),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+            .expect("join");
+        let copies = server.candidate_clones.load(Ordering::Relaxed);
+        let error = server
+            .mint_child_key(key(1), mint_params(&["agent"], 60, 1))
+            .expect_err("no delegation");
+        assert_eq!(error.code, ErrorCode::DelegationDenied);
+        assert_eq!(server.candidate_clones.load(Ordering::Relaxed), copies);
         let _ = fs::remove_dir_all(&directory);
     }
 
