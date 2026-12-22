@@ -14,6 +14,30 @@
 /// The framing layer rejects a longer payload before buffering its body.
 pub const MAX_CONTROL_FRAME: usize = 1 << 20;
 
+/// Largest frame payload a control connection may send before it has
+/// registered: the largest `register` request.
+///
+/// Every string member is counted at its own limit with each byte written as a
+/// six-byte `\\u00XX` escape, which some encoders do, and the two signed lock
+/// objects as base64url of their widest form (four bytes for three). The last
+/// term covers member names, punctuation and the numbers.
+pub const MAX_REGISTER_FRAME: usize = 6
+    * (MAX_JOIN_SECRET_LEN
+        + MAX_NODE_NAME_LEN
+        + MAX_HOSTNAME_LEN
+        + MAX_OS_LEN
+        + MAX_ARCH_LEN
+        + MAX_CLIENT_VERSION_LEN
+        + (MAX_SIGNED_GRANT + MAX_SIGNED_MEMBER) * 4 / 3)
+    + 1024;
+
+/// Widest signed lock grant: its tags and name, plus room for the prefix, the
+/// fixed-width fields and the signature.
+const MAX_SIGNED_GRANT: usize = MAX_TAGS_PER_NODE * (MAX_TAG_LEN + 1) + MAX_NODE_NAME_LEN + 256;
+
+/// Widest signed member declaration: its name, plus the same room.
+const MAX_SIGNED_MEMBER: usize = MAX_NODE_NAME_LEN + 256;
+
 /// Largest number of requests a client may have in flight on one connection.
 pub const MAX_INFLIGHT_REQUESTS: usize = 64;
 

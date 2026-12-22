@@ -15,6 +15,7 @@ use latchet_proto::control::{
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
+use latchet_proto::limits::MAX_REGISTER_FRAME;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
@@ -156,8 +157,21 @@ impl Session {
         }
     }
 
-    async fn read_payload(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+    /// Reads the first frame, the one that has to be `register`.
+    async fn read_register(&mut self) -> std::io::Result<Option<Vec<u8>>> {
         loop {
+            // Nothing is known about the peer yet, so it may only make the
+            // server hold and parse as much as a registration needs.
+            if self
+                .decoder
+                .declared_len()
+                .is_some_and(|len| len > MAX_REGISTER_FRAME)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "registration frame too large",
+                ));
+            }
             if let Some(payload) = self
                 .decoder
                 .next_frame()
@@ -214,7 +228,7 @@ impl<H: Handler> ControlServer<H> {
         pending: &mut PendingRegistration<H>,
     ) -> Result<(), ConnectionError> {
         // The first request must be register and must arrive in time.
-        let first = tokio::time::timeout(self.config.register_deadline, session.read_payload())
+        let first = tokio::time::timeout(self.config.register_deadline, session.read_register())
             .await
             .map_err(|_| ConnectionError::RegisterDeadline)?
             .map_err(ConnectionError::Io)?;

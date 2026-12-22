@@ -2221,3 +2221,63 @@ async fn set_peer_relay_returns_unknown_method_on_default_handler_without_closin
         Message::Response(Response::Ok { id: 3, .. })
     ));
 }
+
+#[tokio::test]
+async fn an_unregistered_connection_may_not_announce_a_large_frame() {
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    // Only the length prefix: the refusal must not wait for the body.
+    client
+        .tls
+        .write_all(&100_000u32.to_be_bytes())
+        .await
+        .unwrap();
+    client.tls.flush().await.unwrap();
+    assert!(matches!(client.next().await, Message::Closed));
+}
+
+#[tokio::test]
+async fn the_largest_register_fits_and_later_frames_may_be_larger() {
+    use latchet_proto::limits;
+
+    // Every string at its limit, every byte of it written as a JSON escape.
+    fn escaped(text: &str) -> String {
+        let body: String = text.bytes().map(|b| format!("\\u{b:04x}")).collect();
+        format!("\"{body}\"")
+    }
+    let signed_grant = limits::MAX_TAGS_PER_NODE * (limits::MAX_TAG_LEN + 1) + 256;
+    let lock = format!(
+        "{{\"grant\":{},\"member\":{}}}",
+        escaped(&"A".repeat((signed_grant + limits::MAX_NODE_NAME_LEN) * 4 / 3)),
+        escaped(&"A".repeat((limits::MAX_NODE_NAME_LEN + 256) * 4 / 3)),
+    );
+    let payload = format!(
+        "{{\"id\":1,\"method\":\"register\",\"params\":{{\"join_secret\":{},\"name\":{},\
+         \"hostname\":{},\"os\":{},\"arch\":{},\"version\":{},\"ephemeral\":false,\
+         \"protocol\":{},\"lock\":{lock}}}}}",
+        escaped(&"A".repeat(limits::MAX_JOIN_SECRET_LEN)),
+        escaped(&"a".repeat(limits::MAX_NODE_NAME_LEN)),
+        escaped(&"h".repeat(limits::MAX_HOSTNAME_LEN)),
+        escaped("linux"),
+        escaped("x86_64"),
+        escaped(&"1".repeat(limits::MAX_CLIENT_VERSION_LEN)),
+        latchet_proto::naming::PROTOCOL_VERSION,
+    );
+    let server = TestServer::start(Config::default()).await;
+    let mut client = server.connect().await;
+    client.send_raw(payload.as_bytes()).await;
+    match client.next().await {
+        Message::Response(Response::Ok { id: 1, .. }) => {}
+        other => panic!("register failed: {}", describe(other)),
+    }
+    let event = serde_json::json!({
+        "peer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "proto": "tcp", "port": 8000, "result": "denied", "ts": 1_760_000_000u64
+    });
+    let events = serde_json::json!({ "events": vec![event; limits::MAX_EVENTS_PER_BATCH] });
+    client.send(2, Method::ReportEvents, events).await;
+    assert!(matches!(
+        client.next().await,
+        Message::Response(Response::Ok { id: 2, .. })
+    ));
+}

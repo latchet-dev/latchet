@@ -144,6 +144,13 @@ impl FrameDecoder {
         Ok(Some(payload))
     }
 
+    /// The payload length the next frame announces, once its prefix is in, so
+    /// a caller can apply a tighter limit before the body is buffered.
+    pub fn declared_len(&self) -> Option<usize> {
+        let prefix = self.buffer.first_chunk::<LENGTH_PREFIX_LEN>()?;
+        Some(u32::from_be_bytes(*prefix) as usize)
+    }
+
     /// Bytes buffered but not yet returned as a frame.
     pub fn buffered(&self) -> usize {
         self.buffer.len()

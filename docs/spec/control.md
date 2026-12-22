@@ -31,6 +31,9 @@ Rules:
   close the connection immediately without an error frame when `length` is out
   of bounds, the payload is invalid JSON, or the payload is not a single JSON
   object conforming to [Latchet protocol specification](README.md).
+* Until a connection has registered, the server accepts only a frame no longer
+  than the largest legitimate `register` request (under 20 KiB) and closes the
+  connection as soon as a longer length is announced.
 * Frames are independent and requests, responses, and events may interleave.
   Responses correlate by `id`, not position.
 * At most 64 requests may be in flight per connection; excess requests receive
@@ -685,6 +688,7 @@ deterministic behaviour in both mixed-version directions:
 | TLS handshake timeout | 10 s |
 | backup endpoint sticky window / primary probe interval | 5 min / 5 min |
 | maximum frame size | 1 MiB (1048576 bytes) |
+| maximum frame size before `register` is accepted | 17470 bytes |
 | minimum frame size | 2 bytes |
 | maximum in-flight requests per connection | 64 |
 | client request timeout | 15 s |

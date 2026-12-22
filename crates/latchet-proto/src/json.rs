@@ -7,6 +7,8 @@
 //! cannot be longer than the control frame that carries it. Doing this before
 //! serde parses the document keeps every later decode simple and cheap.
 
+use std::collections::HashSet;
+
 use serde::de::DeserializeOwned;
 
 /// Deepest object or array nesting the wire JSON profile allows.
@@ -180,7 +182,9 @@ impl<'a> Parser<'a> {
     fn parse_object(&mut self) -> Result<(), JsonError> {
         self.enter()?;
         self.pos += 1; // '{'
-        let mut keys: Vec<Vec<u8>> = Vec::new();
+                       // A set keeps the duplicate check linear: one frame can carry over a
+                       // hundred thousand members.
+        let mut keys: HashSet<Vec<u8>> = HashSet::new();
         self.skip_whitespace();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -193,10 +197,9 @@ impl<'a> Parser<'a> {
                 return Err(JsonError::Syntax);
             }
             let key = self.parse_string()?;
-            if keys.iter().any(|known| known == &key) {
+            if !keys.insert(key) {
                 return Err(JsonError::DuplicateMember);
             }
-            keys.push(key);
             self.skip_whitespace();
             if self.bump() != Some(b':') {
                 return Err(JsonError::Syntax);
@@ -439,6 +442,24 @@ mod tests {
         assert_eq!(
             from_slice::<Pair>(br#"{"a": 1, "a": 2}"#).unwrap_err(),
             JsonError::DuplicateMember
+        );
+    }
+
+    #[test]
+    fn an_object_filling_a_frame_with_members_is_checked_quickly() {
+        let mut text = String::from("{");
+        let mut index = 0u32;
+        while text.len() < MAX_JSON_STRING_BYTES - 16 {
+            text.push_str(&format!("\"{index:x}\":0,"));
+            index += 1;
+        }
+        text.push_str("\"end\":0}");
+        let started = std::time::Instant::now();
+        assert!(validate(text.as_bytes()).is_ok());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{index} members took {:?}",
+            started.elapsed()
         );
     }
 }
