@@ -52,6 +52,7 @@ func TestProxyRequests(t *testing.T) {
 
 func FuzzProxyHead(f *testing.F) {
 	f.Add([]byte(connectHead("api:8000", testToken+":"+testToken) + "rest"))
+	f.Add([]byte(strings.Replace(connectHead("api:8000", testToken+":"+testToken), "Authorization", "AuthorIzation", 1)))
 	f.Add([]byte(connectHead("api:8000", "")))
 	f.Add(bytes.Repeat([]byte("a"), proxyHeader+10))
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -66,7 +67,7 @@ func FuzzProxyHead(f *testing.F) {
 			t.Fatalf("%q was split into %q and %q", data, head, rest)
 		}
 		host, port, err := parseConnect(head, testToken)
-		if err == nil && (host == "" || len(host) > maxTargetName || port == 0 || !bytes.Contains(head, []byte("uthorization"))) {
+		if err == nil && (host == "" || len(host) > maxTargetName || port == 0 || !bytes.Contains(bytes.ToLower(head), []byte("authorization"))) {
 			t.Fatalf("%q was accepted as %q %d", head, host, port)
 		}
 	})
