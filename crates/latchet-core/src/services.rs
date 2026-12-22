@@ -36,8 +36,10 @@ use crate::session::{self, PeerInfo, SessionLayer};
 
 /// Largest proxy handshake this proxy reads before answering.
 pub const PROXY_HEADER_LIMIT: usize = 8 * 1024;
-/// How long a proxy client has to finish its handshake and its dial.
-pub const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a proxy client has to finish its handshake and its dial. It is
+/// longer than the dial deadline, so a dial that fails is answered with its own
+/// reason in the protocol the client speaks.
+pub const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const PROXY_CLOSE_DRAIN_LIMIT: u64 = 64 * 1024;
 const PROXY_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -1687,7 +1689,8 @@ async fn connect_target(
 fn http_status_for(error: &ErrorObject) -> (u16, &'static str) {
     match error.code {
         ErrorCode::PolicyDenied => (403, "Forbidden"),
-        ErrorCode::PortNotPublished | ErrorCode::PeerUnreachable => (502, "Bad Gateway"),
+        ErrorCode::PeerUnreachable => (502, "Peer Unreachable"),
+        ErrorCode::PortNotPublished => (502, "Port Not Published"),
         ErrorCode::Timeout => (504, "Gateway Timeout"),
         ErrorCode::NotFound => (404, "Not Found"),
         ErrorCode::InvalidName | ErrorCode::InvalidArgument => (400, "Bad Request"),
@@ -1699,7 +1702,8 @@ fn socks5_status_for(error: &ErrorObject) -> u8 {
     match error.code {
         ErrorCode::PolicyDenied => 0x02,
         ErrorCode::Timeout => 0x06,
-        ErrorCode::PortNotPublished | ErrorCode::PeerUnreachable => 0x05,
+        ErrorCode::PeerUnreachable => 0x04,
+        ErrorCode::PortNotPublished => 0x05,
         _ => 0x01,
     }
 }
@@ -1926,8 +1930,13 @@ mod tests {
         assert_eq!(http_status_for(&denied), (403, "Forbidden"));
         assert_eq!(socks5_status_for(&denied), 0x02);
         let missing = ErrorObject::new(ErrorCode::PortNotPublished, "missing");
-        assert_eq!(http_status_for(&missing), (502, "Bad Gateway"));
+        assert_eq!(http_status_for(&missing), (502, "Port Not Published"));
         assert_eq!(socks5_status_for(&missing), 0x05);
+        // Clients see only the status, so an offline peer and a closed port
+        // must not look alike.
+        let offline = ErrorObject::new(ErrorCode::PeerUnreachable, "offline");
+        assert_eq!(socks5_status_for(&offline), 0x04);
+        assert_eq!(http_status_for(&offline), (502, "Peer Unreachable"));
         let timeout_error = ErrorObject::new(ErrorCode::Timeout, "slow");
         assert_eq!(http_status_for(&timeout_error), (504, "Gateway Timeout"));
         assert_eq!(socks5_status_for(&timeout_error), 0x06);
@@ -1943,7 +1952,7 @@ mod tests {
         let reject = http_target_error(&target, &error);
         let reply = std::str::from_utf8(reject.reply()).expect("text");
         let (head, body) = reply.split_once("\r\n\r\n").expect("a head and a body");
-        assert!(head.starts_with("HTTP/1.1 502 Bad Gateway\r\n"));
+        assert!(head.starts_with("HTTP/1.1 502 Port Not Published\r\n"));
         assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())));
         assert!(body.starts_with("Latchet could not open api:8000.\nThe port is not published.\n"));
         assert!(body.contains(&error.hint));

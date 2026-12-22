@@ -1055,7 +1055,18 @@ def test_dialing_an_offline_node_says_so_and_names_its_replacement(tmp_path):
                 with pytest.raises(latchet.LatchetError) as raised:
                     await asyncio.wait_for(caller.dial(base, 80), TIMEOUT)
                 assert f"{base}-2 is online" in raised.value.message
+
+                client = await latchet.httpx_client(caller, timeout=60)
+                try:
+                    for url in (f"http://{base}:80/", f"https://{base}:443/"):
+                        with pytest.raises(latchet.LatchetError) as raised:
+                            await client.get(url)
+                        assert raised.value.code == "peer_unreachable", url
+                        assert isinstance(raised.value, httpx.ProxyError)
+                finally:
+                    await client.aclose()
             finally:
                 await new.shutdown()
 
+    httpx = pytest.importorskip("httpx")
     asyncio.run(scenario())
