@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 
 use latchet_proto::identity::{NetworkId, NodeId};
+use latchet_proto::ip::source_prefix;
 use latchet_proto::relay_stats::NetworkStats;
 
 use crate::config::ForwardLimits;
@@ -20,13 +21,13 @@ pub const NETWORK_IDLE_MS: u64 = 300_000;
 
 /// Key in the pre-authentication source limiter table.
 ///
-/// Direct UDP/TCP traffic is keyed by source IP; chained traffic arriving via a
+/// Direct UDP/TCP traffic is keyed by source IP (IPv6 by /64); chained traffic arriving via a
 /// platform relay is keyed by the authenticated outer `RECV.src` peer identity so
 /// one misbehaving chained peer cannot lock out other peers sharing the same
 /// platform relay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreAuthSourceKey {
-    /// Direct UDP or TCP/TLS source IP address.
+    /// Direct UDP or TCP/TLS source, as [`source_prefix`] reduces it.
     UdpIp(IpAddr),
     /// Authenticated peer identity carried inside a platform relay `RECV`.
     PlatformPeer(NodeId),
@@ -34,7 +35,7 @@ pub enum PreAuthSourceKey {
 
 impl From<IpAddr> for PreAuthSourceKey {
     fn from(ip: IpAddr) -> Self {
-        Self::UdpIp(ip)
+        Self::UdpIp(source_prefix(ip))
     }
 }
 
@@ -548,5 +549,22 @@ mod tests {
         assert!(rates.allow_peer_gone(NodeId::from_bytes([1; 32]), 0));
         assert!(rates.allow_peer_gone(NodeId::from_bytes([2; 32]), 0));
         assert!(!rates.allow_peer_gone(NodeId::from_bytes([3; 32]), 0));
+    }
+
+    #[test]
+    fn one_ipv6_subnet_shares_one_source_entry() {
+        let mut limiter = PreAuthLimiter::new(crate::config::ForwardLimits::default());
+        let ip = |text: &str| text.parse::<IpAddr>().expect("address");
+        for text in ["2001:db8:1:2::1", "2001:db8:1:2:ffff:ffff:ffff:9"] {
+            assert!(limiter.entry(ip(text), 0).is_some());
+        }
+        assert_eq!(limiter.len(), 1);
+        assert!(limiter.entry(ip("2001:db8:1:3::1"), 0).is_some());
+        assert_eq!(limiter.len(), 2);
+        // A mapped address is the IPv4 client, not a member of the ::/64.
+        for text in ["::ffff:198.51.100.1", "198.51.100.1", "::ffff:198.51.100.2"] {
+            assert!(limiter.entry(ip(text), 0).is_some());
+        }
+        assert_eq!(limiter.len(), 4);
     }
 }

@@ -380,6 +380,17 @@ pub enum CidrError {
     HostBitsSet,
 }
 
+/// The part of a source address that per-source limits are counted under.
+///
+/// One IPv6 host is normally given a whole /64, so counting single addresses
+/// would not bound it. An IPv4-mapped address is the IPv4 client it stands for.
+pub fn source_prefix(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64))),
+        v4 => v4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

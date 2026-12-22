@@ -595,7 +595,7 @@ fn source_context(
             Some((
                 CookieSource::Address(observed),
                 observed,
-                PreAuthSourceKey::UdpIp(canonical.ip()),
+                PreAuthSourceKey::from(canonical.ip()),
                 None,
             ))
         }

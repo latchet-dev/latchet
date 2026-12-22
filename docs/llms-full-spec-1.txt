@@ -811,6 +811,8 @@ Behaviour:
   reconnects in the minute. A source IP may cause at most 30 lookups per minute
   that find no current node. After that, every `register` from it counts
   without a lookup until the minute is over.
+* Every per-source-IP limit counts an IPv6 address as its /64, and an
+  IPv4-mapped address as the IPv4 address.
 
 Errors: `version_unsupported`, `join_secret_invalid`, `join_secret_expired`,
 `join_secret_revoked`, `join_secret_exhausted`, `node_removed`,

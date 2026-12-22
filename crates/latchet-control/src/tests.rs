@@ -2281,3 +2281,26 @@ async fn the_largest_register_fits_and_later_frames_may_be_larger() {
         Message::Response(Response::Ok { id: 2, .. })
     ));
 }
+
+#[test]
+fn one_ipv6_subnet_shares_one_registration_budget() {
+    let identity = Arc::new(Identity::generate().unwrap());
+    let server = ControlServer::new(
+        move || Arc::clone(&identity),
+        Arc::new(TestHandler::default()),
+        Config {
+            registration_attempts_per_minute: 1,
+            ..Config::default()
+        },
+    );
+    let admitted = |text: &str| {
+        server
+            .check_registration_rate(text.parse().expect("address"))
+            .is_ok()
+    };
+    assert!(admitted("2001:db8:1:2::1"));
+    assert!(!admitted("2001:db8:1:2:ffff::9"));
+    assert!(admitted("2001:db8:1:3::1"));
+    assert!(admitted("198.51.100.1"));
+    assert!(!admitted("::ffff:198.51.100.1"));
+}

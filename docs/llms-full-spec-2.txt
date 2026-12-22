@@ -606,6 +606,9 @@ every reply is no larger than its triggering request:
 | `NAT_PROBE` | 26 or 38 | `NAT_PROBE_ECHO` | 19 |
 | `SEND` | `50..1399` | `PEER_GONE` | 49 |
 
+Per-source limits count an IPv6 address as its /64, and an IPv4-mapped address
+as the IPv4 address.
+
 ## 4. Cookie
 
 ~~~

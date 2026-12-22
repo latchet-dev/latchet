@@ -15,6 +15,7 @@ use latchet_proto::control::{
 };
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NetworkId;
+use latchet_proto::ip::source_prefix;
 use latchet_proto::limits::MAX_REGISTER_FRAME;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -526,6 +527,7 @@ impl<H: Handler> ControlServer<H> {
     /// its size. A key found current returns its slot, so legitimate churn
     /// behind one NAT address is not charged for it.
     async fn is_current_node(&self, key: NodeKey, ip: std::net::IpAddr) -> bool {
+        let ip = source_prefix(ip);
         {
             let mut map = self.current_misses.lock().unwrap();
             if !count_per_minute(&mut map, ip, super::limits::CURRENT_MISSES_PER_MINUTE) {
@@ -646,9 +648,16 @@ impl<H: Handler> ControlServer<H> {
         }
     }
 
-    fn check_registration_rate(&self, ip: std::net::IpAddr) -> Result<(), ConnectionError> {
+    pub(super) fn check_registration_rate(
+        &self,
+        ip: std::net::IpAddr,
+    ) -> Result<(), ConnectionError> {
         let mut map = self.registration_attempts.lock().unwrap();
-        if count_per_minute(&mut map, ip, self.config.registration_attempts_per_minute) {
+        if count_per_minute(
+            &mut map,
+            source_prefix(ip),
+            self.config.registration_attempts_per_minute,
+        ) {
             Ok(())
         } else {
             Err(ConnectionError::RateLimited)
