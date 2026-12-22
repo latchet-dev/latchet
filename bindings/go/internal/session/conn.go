@@ -210,9 +210,14 @@ func (c *conn) ping() {
 	}
 }
 
-// admits reports whether a peer may still open streams on this connection.
-func (c *conn) admits() bool {
+// admits reports whether a peer may still open streams on this connection, and
+// otherwise the code to reset them with. Only a peer that left the map is
+// refused by the network; one whose connection is ending can dial again.
+func (c *conn) admits() (quic.StreamErrorCode, bool) {
 	c.session.mu.Lock()
 	defer c.session.mu.Unlock()
-	return !c.gone && !c.closed.Load() && !c.session.stopping
+	if c.gone {
+		return wire.ResetNotAllowed, false
+	}
+	return 0, !c.closed.Load() && !c.session.stopping
 }

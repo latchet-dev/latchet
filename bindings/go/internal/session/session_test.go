@@ -503,6 +503,27 @@ func TestDatagramsOfEverySize(t *testing.T) {
 	expect(t, socket.Send(make([]byte, wire.MaxUDPPayload+1)), wire.CodeFrameTooLarge)
 }
 
+// Closing a connection says nothing about the policy, so a stream that arrives
+// at that moment must not be answered as a denied one.
+func TestStreamOnAClosingConnectionIsNotDenied(t *testing.T) {
+	service, client := pair(t)
+	service.echo(80)
+	stream, err := client.DialTCP(context.Background(), service.id.ID, 80, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream.Close()
+	service.Session.mu.Lock()
+	c := service.conns[client.id.ID]
+	service.Session.mu.Unlock()
+	c.closed.Store(true)
+	stream, err = client.DialTCP(context.Background(), service.id.ID, 80, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange(t, stream, []byte("again"))
+}
+
 func TestSimultaneousDials(t *testing.T) {
 	f := newFabric(t)
 	a, b := f.node(), f.node()

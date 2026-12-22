@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"io"
 	"slices"
 	"time"
@@ -198,8 +199,8 @@ func (s *Session) request(ctx context.Context, peer wire.NodeID, header wire.Str
 			return opened{c, qs}, status, nil
 		}
 		c.settle()
-		if err.Code == wire.CodePolicyDenied || err.Code == wire.CodeCancelled || !retry || ctx.Err() != nil {
-			return opened{}, 0, err
+		if err.Code == wire.CodePolicyDenied || err.Code == wire.CodeCancelled || !retry || ctx.Err() != nil || c.duplicate() {
+			return opened{conn: c}, 0, err
 		}
 		retry = false
 		c.close(wire.CloseNoError)
@@ -228,6 +229,36 @@ func (c *conn) request(ctx context.Context, header []byte, limit time.Duration) 
 		return nil, 0, c.interrupted(ctx, limited, err)
 	}
 	return qs, wire.KnownStatus(status[0]), nil
+}
+
+// duplicate reports whether the connection ended because another one to the same
+// peer took its place.
+func (c *conn) duplicate() bool {
+	if c.closed.Load() {
+		// This side is closing it, and the reason follows at once.
+		<-c.qc.Context().Done()
+	}
+	var ended *quic.ApplicationError
+	return errors.As(context.Cause(c.qc.Context()), &ended) && ended.ErrorCode == wire.CloseDuplicate
+}
+
+// settleDuplicates repeats a dial whose connection lost against one the peer
+// opened at the same time. The peer is there, so that is no failed try.
+func (s *Session) settleDuplicates(ctx context.Context, peer wire.NodeID, dial func() (*conn, *wire.Error)) *wire.Error {
+	for lost := 0; ; lost++ {
+		c, err := dial()
+		if err == nil || err.Code != wire.CodePeerUnreachable || c == nil || !c.duplicate() || lost == maxDuplicates {
+			return err
+		}
+		c.close(wire.CloseNoError)
+		// The connection that stayed may still be on its way.
+		wait, cancel := context.WithTimeout(ctx, duplicateWait)
+		_ = s.awaitConnection(wait, peer)
+		cancel()
+		if ctx.Err() != nil {
+			return err
+		}
+	}
 }
 
 func (c *conn) interrupted(ctx, limited context.Context, err error) *wire.Error {
@@ -313,29 +344,34 @@ func (s *Session) DialTCP(ctx context.Context, peer wire.NodeID, port uint16, re
 	return s.dialTCP(ctx, peer, port, nil, retry)
 }
 
-func (s *Session) dialTCP(ctx context.Context, peer wire.NodeID, port uint16, target *wire.ViaTarget, retry bool) (*Stream, *wire.Error) {
+func (s *Session) dialTCP(ctx context.Context, peer wire.NodeID, port uint16, target *wire.ViaTarget, retry bool) (stream *Stream, err *wire.Error) {
 	header := wire.StreamHeader{Type: wire.StreamTCP, Port: port}
 	if target != nil {
 		header.Type, header.Target = wire.StreamTCPVia, *target
 	}
-	o, status, err := s.request(ctx, peer, header, retry)
-	if err != nil {
-		return nil, err
-	}
-	defer o.conn.settle()
-	if status != wire.StatusOK {
-		o.qs.CancelWrite(0)
-		o.qs.CancelRead(0)
-		s.recordStatus(peer, wire.TCP, port, status)
-		return nil, statusError(status)
-	}
-	f := &flow{conn: o.conn, peer: peer, proto: wire.TCP, port: port, dialed: true, target: target}
-	stream := o.conn.newStream(o.qs, f, len(header.Encode()))
-	if err := s.open(f); err != nil {
-		stream.abort(wire.ResetNotAllowed)
-		return nil, err
-	}
-	return stream, nil
+	err = s.settleDuplicates(ctx, peer, func() (*conn, *wire.Error) {
+		stream = nil
+		o, status, err := s.request(ctx, peer, header, retry)
+		if err != nil {
+			return o.conn, err
+		}
+		defer o.conn.settle()
+		if status != wire.StatusOK {
+			o.qs.CancelWrite(0)
+			o.qs.CancelRead(0)
+			s.recordStatus(peer, wire.TCP, port, status)
+			return nil, statusError(status)
+		}
+		f := &flow{conn: o.conn, peer: peer, proto: wire.TCP, port: port, dialed: true, target: target}
+		dialed := o.conn.newStream(o.qs, f, len(header.Encode()))
+		if err := s.open(f); err != nil {
+			dialed.abort(wire.ResetNotAllowed)
+			return o.conn, err
+		}
+		stream = dialed
+		return o.conn, nil
+	})
+	return stream, err
 }
 
 // DialTCPVia connects to an address behind a router.

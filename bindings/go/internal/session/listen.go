@@ -168,8 +168,12 @@ func (c *conn) handle(qs *quic.Stream) {
 		reset(qs, wire.ResetMalformed)
 		return
 	}
-	if !c.admits() {
-		reset(qs, wire.ResetNotAllowed)
+	if code, ok := c.admits(); !ok {
+		// Without a code the end of the connection is the answer. It also says
+		// why, which a reset would hide.
+		if code != 0 {
+			reset(qs, code)
+		}
 		return
 	}
 	switch header.Type {
@@ -277,7 +281,8 @@ func (c *conn) acceptTCP(qs *quic.Stream, port uint16) {
 	// being connected.
 	if err := s.open(f); err != nil {
 		if err.Code != wire.CodePolicyDenied {
-			stream.abort(wire.ResetNotAllowed)
+			code, _ := c.admits()
+			stream.abort(code)
 			return
 		}
 		s.record(c.peer, true, wire.TCP, port, Denied)

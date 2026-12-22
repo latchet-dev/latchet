@@ -226,7 +226,7 @@ func (c *conn) receiveDatagrams() {
 			return
 		}
 		c.noteDatagram()
-		if !c.admits() {
+		if _, ok := c.admits(); !ok {
 			continue
 		}
 		c.deliverDatagram(data)
@@ -404,6 +404,11 @@ func (c *conn) acceptUDP(qs *quic.Stream, port uint16) {
 		return
 	}
 	if err := s.open(f); err != nil {
+		if err.Code != wire.CodePolicyDenied {
+			code, _ := c.admits()
+			a.end(err, code)
+			return
+		}
 		s.record(c.peer, true, wire.UDP, port, Denied)
 		_, _ = qs.Write([]byte{byte(wire.StatusDenied)})
 		a.Close()
@@ -447,44 +452,48 @@ func (s *Session) DialUDPVia(ctx context.Context, router wire.NodeID, target wir
 	})
 }
 
-func (s *Session) dialUDP(ctx context.Context, peer wire.NodeID, port uint16, target *wire.ViaTarget) (*Association, *wire.Error) {
+func (s *Session) dialUDP(ctx context.Context, peer wire.NodeID, port uint16, target *wire.ViaTarget) (a *Association, err *wire.Error) {
 	header := wire.StreamHeader{Type: wire.StreamUDP, Port: port}
 	if target != nil {
 		header.Type, header.Target = wire.StreamUDPVia, *target
 	}
-	o, status, err := s.request(ctx, peer, header, true)
-	if err != nil {
-		return nil, err
-	}
-	defer o.conn.settle()
-	if status != wire.StatusOK {
-		reset(o.qs, 0)
-		s.recordStatus(peer, wire.UDP, port, status)
-		return nil, statusError(status)
-	}
-	if !o.conn.qc.ConnectionState().SupportsDatagrams.Remote {
-		reset(o.qs, 0)
-		return nil, wire.NewError(wire.CodeUnsupported)
-	}
-	_ = o.qs.SetReadDeadline(time.Now().Add(reusedTimeout))
-	id, failed := readFlow(o.qs)
-	if failed != nil {
-		reset(o.qs, 0)
-		return nil, streamFailure(failed)
-	}
-	_ = o.qs.SetReadDeadline(time.Time{})
-	f := &flow{conn: o.conn, peer: peer, proto: wire.UDP, port: port, dialed: true, target: target}
-	a, ok := o.conn.associate(o.qs, id, f)
-	if !ok {
-		reset(o.qs, wire.ResetNotAllowed)
-		return nil, wire.Errorf(wire.CodeResourceLimit, "too many UDP associations")
-	}
-	if err := s.open(f); err != nil {
-		a.end(err, wire.ResetNotAllowed)
-		return nil, err
-	}
-	a.begin()
-	return a, nil
+	err = s.settleDuplicates(ctx, peer, func() (*conn, *wire.Error) {
+		o, status, err := s.request(ctx, peer, header, true)
+		if err != nil {
+			return o.conn, err
+		}
+		defer o.conn.settle()
+		if status != wire.StatusOK {
+			reset(o.qs, 0)
+			s.recordStatus(peer, wire.UDP, port, status)
+			return nil, statusError(status)
+		}
+		if !o.conn.qc.ConnectionState().SupportsDatagrams.Remote {
+			reset(o.qs, 0)
+			return nil, wire.NewError(wire.CodeUnsupported)
+		}
+		_ = o.qs.SetReadDeadline(time.Now().Add(reusedTimeout))
+		id, failed := readFlow(o.qs)
+		if failed != nil {
+			reset(o.qs, 0)
+			return o.conn, streamFailure(failed)
+		}
+		_ = o.qs.SetReadDeadline(time.Time{})
+		f := &flow{conn: o.conn, peer: peer, proto: wire.UDP, port: port, dialed: true, target: target}
+		association, ok := o.conn.associate(o.qs, id, f)
+		if !ok {
+			reset(o.qs, wire.ResetNotAllowed)
+			return nil, wire.Errorf(wire.CodeResourceLimit, "too many UDP associations")
+		}
+		if err := s.open(f); err != nil {
+			association.end(err, wire.ResetNotAllowed)
+			return o.conn, err
+		}
+		association.begin()
+		a = association
+		return o.conn, nil
+	})
+	return a, err
 }
 
 // readFlow reads the flow number that follows a success.

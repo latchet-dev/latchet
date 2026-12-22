@@ -34,6 +34,7 @@ const (
 	firstDialWindow  = 2 * time.Second
 	firstDialWait    = 400 * time.Millisecond
 	firstDialSettle  = 20 * time.Millisecond
+	duplicateWait    = time.Second
 
 	maxHandshakes   = 64
 	maxStreams      = 1024
@@ -41,6 +42,7 @@ const (
 	streamWindow    = 8 << 20
 	connWindow      = 16 << 20
 	listenerBacklog = 256
+	maxDuplicates   = 3
 )
 
 var dialBackoff = [...]time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 10 * time.Second}
