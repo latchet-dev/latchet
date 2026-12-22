@@ -2261,7 +2261,7 @@ fn dns_checks(snapshot: &DoctorSnapshot) -> Vec<Check> {
             checks.push(Check::warn(
                 "tun-dns",
                 message,
-                String::from("Use the library API or the local proxy for those names, or start the daemon with --dns=resolv-conf to let the answerer take every query on this machine."),
+                String::from("Use the library API or the local proxy for the names the hosts file does not carry, or start the daemon with --dns=resolv-conf to let the answerer take every query on this machine."),
             ));
         }
         connection => checks.push(Check::ok(

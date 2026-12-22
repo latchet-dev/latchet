@@ -5606,7 +5606,13 @@ async fn ping(conn: &PeerConn) -> Result<(), SessionError> {
     let mut echo = [0u8; PING_NONCE_LEN];
     recv.read_exact(&mut echo)
         .await
-        .map_err(|_| SessionError::Protocol("the peer did not echo the ping"))?;
+        .map_err(|error| match error {
+            // The path went away while the answer was on its way.
+            quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(_)) => {
+                SessionError::Unreachable
+            }
+            _ => SessionError::Protocol("the peer did not echo the ping"),
+        })?;
     if echo != nonce {
         return Err(SessionError::Protocol(
             "the peer echoed a different ping nonce",
