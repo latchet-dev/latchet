@@ -131,3 +131,31 @@ Check status with `kubectl`:
 kubectl -n latchet get pods
 kubectl -n latchet logs -l app.kubernetes.io/name=latchet
 ```
+
+## Uninstall
+
+`helm uninstall` stops the node but keeps its identity: the volume claim
+`state-latchet-0`, or the Secret `latchet-state` in Secret mode. Installing
+again reuses it and comes back as the same node. The join key Secret and the
+namespace stay too. To remove everything:
+
+```sh
+helm uninstall latchet -n latchet
+kubectl -n latchet delete pvc state-latchet-0 --ignore-not-found
+kubectl -n latchet delete secret latchet-join latchet-state --ignore-not-found
+kubectl delete namespace latchet
+```
+
+If you installed the standalone manifest, this one command removes it all,
+**including the namespace, the volume with the node identity and every Secret
+in the namespace**:
+
+```sh
+kubectl delete -f https://get.latchet.dev/k8s.yaml
+```
+
+The server still lists the node. Remove it on the **Nodes** tab, or on a
+self-hosted server with
+`latchet-server --data /var/lib/latchet admin node remove <node-name>`. Revoke
+a reusable join key on the **Join keys** tab, or with
+`latchet-server --data /var/lib/latchet admin key revoke <id>`.

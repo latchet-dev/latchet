@@ -14,6 +14,7 @@ use crate::config::{
 
 const ANN_SPEC_HASH: &str = "latchet.dev/spec-hash";
 use crate::credentials::{CredentialProvider, ProxyIdentityRequest, ProxyJoinSource};
+use crate::events::{Reporter, Subject};
 use crate::k8s::{encode_query_value, K8sApi};
 use crate::resources::{
     build_config_map, build_deployment, build_egress_endpoints, build_minted_join_secret,
@@ -50,12 +51,18 @@ pub struct Reconciler<A: K8sApi> {
     api: Arc<A>,
     creds: Arc<dyn CredentialProvider>,
     cfg: OperatorConfig,
+    events: Reporter,
 }
 
 impl<A: K8sApi> Reconciler<A> {
     /// Creates a reconciler backed by `api` and `creds`.
     pub fn new(api: Arc<A>, creds: Arc<dyn CredentialProvider>, cfg: OperatorConfig) -> Self {
-        Self { api, creds, cfg }
+        Self {
+            api,
+            creds,
+            cfg,
+            events: Reporter::default(),
+        }
     }
 
     /// Returns the URL path for listing or watching Services.
@@ -81,6 +88,19 @@ impl<A: K8sApi> Reconciler<A> {
             needs_fast_requeue: false,
             renew_at: None,
         };
+        self.events.begin_pass();
+        // A second node with a taken name silently joins under a suffix.
+        let mut owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for raw in &raw_services {
+            if let Ok(svc) = K8sService::from_json(raw) {
+                if let ServiceDisposition::Manage(plan) = svc.classify(&self.cfg.cluster_name) {
+                    owners
+                        .entry(plan.node_name.as_str().to_owned())
+                        .or_default()
+                        .push(format!("{}/{}", svc.namespace, svc.name));
+                }
+            }
+        }
 
         for raw in &raw_services {
             let svc = match K8sService::from_json(raw) {
@@ -99,12 +119,7 @@ impl<A: K8sApi> Reconciler<A> {
                         &svc.name,
                     ));
                     active_proxies.extend(numbered_proxies(&svc));
-                    warn!(
-                        namespace = %svc.namespace,
-                        service = %svc.name,
-                        %reason,
-                        "refusing invalid Latchet Service configuration"
-                    );
+                    self.report(&svc, "InvalidConfiguration", &reason).await;
                 }
                 ServiceDisposition::Cleanup {
                     proxy_name,
@@ -165,6 +180,22 @@ impl<A: K8sApi> Reconciler<A> {
                 }
                 ServiceDisposition::Manage(plan) => {
                     summary.active_services += 1;
+                    let node = plan.node_name.as_str();
+                    if let Some(all) = owners.get(node).filter(|all| all.len() > 1) {
+                        let message = format!(
+                            "Node name `{node}` is used by Services {}. Only one of them gets it, and rules that name `{node}` do not match the others. Set a different latchet.dev/node-name on each.",
+                            all.join(" and ")
+                        );
+                        self.report(&svc, "DuplicateNodeName", &message).await;
+                    }
+                    if !plan.requested_tags.is_empty() && self.creds.kind() == "static-join-secret"
+                    {
+                        let message = format!(
+                            "Service {}/{}: latchet.dev/tags is ignored with a join Secret. Tags come from the join key.",
+                            svc.namespace, svc.name
+                        );
+                        self.report(&svc, "TagsIgnored", &message).await;
+                    }
                     let mut plans = Vec::new();
                     for i in 0..plan.replicas {
                         let mut replica = (*plan).clone();
@@ -200,8 +231,11 @@ impl<A: K8sApi> Reconciler<A> {
                             .is_none_or(|(label, _)| label == plan.node_name.as_str())
                     {
                         active_proxies.extend(previous);
-                        warn!(service=%svc.name,namespace=%svc.namespace,
-                            "Keeping the standalone proxy. Choose a different service name or stop publishing, wait for the node name to be released, then reserve it and publish replicas.");
+                        let message = format!(
+                            "Service {}/{}: keeping the standalone proxy, which holds node name `{}`. Choose a different node name, or stop publishing, wait for the name to be released, then reserve it and publish replicas.",
+                            svc.namespace, svc.name, plan.node_name.as_str()
+                        );
+                        self.report(&svc, "NodeNameInUse", &message).await;
                         continue;
                     }
                     if !svc.has_finalizer() {
@@ -211,6 +245,15 @@ impl<A: K8sApi> Reconciler<A> {
                             summary.needs_fast_requeue = true;
                             continue;
                         }
+                    }
+                    for pod in plans
+                        .iter()
+                        .filter_map(|p| proxy_pods.get(&p.proxy_name))
+                        .flatten()
+                    {
+                        self.events
+                            .check_pod(&*self.api, service_subject(&svc), &pod.object)
+                            .await;
                     }
                     for replica in &plans {
                         let result = self.reconcile_proxy(replica, &mut summary).await;
@@ -288,7 +331,14 @@ impl<A: K8sApi> Reconciler<A> {
             }
         }
 
+        self.events.end_pass();
         Ok(summary)
+    }
+
+    async fn report(&self, svc: &K8sService, reason: &str, message: &str) {
+        self.events
+            .warn(&*self.api, service_subject(svc), reason, message)
+            .await;
     }
 
     async fn reconcile_proxy(
@@ -377,15 +427,24 @@ impl<A: K8sApi> Reconciler<A> {
             ]));
             template["metadata"]["annotations"]["latchet.dev/egress-revision"] = json!(revision);
         }
-        self.apply_object(
-            &format!("/apis/apps/v1/namespaces/{ns}/deployments"),
-            &format!(
-                "/apis/apps/v1/namespaces/{ns}/deployments/{}",
-                names.deployment
-            ),
-            &dep,
-        )
-        .await?;
+        let created = self
+            .apply_object(
+                &format!("/apis/apps/v1/namespaces/{ns}/deployments"),
+                &format!(
+                    "/apis/apps/v1/namespaces/{ns}/deployments/{}",
+                    names.deployment
+                ),
+                &dep,
+            )
+            .await?;
+        if created {
+            info!(
+                "creating node {} for Service {}/{}",
+                plan.node_name.as_str(),
+                plan.namespace,
+                plan.name
+            );
+        }
 
         Ok(revision)
     }
@@ -899,6 +958,7 @@ impl<A: K8sApi> Reconciler<A> {
                     })
                 });
             out.entry(proxy.to_owned()).or_default().push(PodInfo {
+                object: item.clone(),
                 egress_revision: item
                     .pointer("/metadata/annotations/latchet.dev~1egress-revision")
                     .and_then(Value::as_str)
@@ -1014,7 +1074,7 @@ impl<A: K8sApi> Reconciler<A> {
         collection_path: &str,
         item_path: &str,
         body: &Value,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let endpoints = body["kind"] == "Endpoints";
         let mut stamped = body.clone();
         let desired_hash = hash_json(&stamped);
@@ -1043,10 +1103,10 @@ impl<A: K8sApi> Reconciler<A> {
                         )
                         .await?;
                     expect_ok(&patched, "PATCH", item_path)?;
-                    return Ok(());
+                    return Ok(false);
                 }
                 expect_ok(&created, "POST", collection_path)?;
-                Ok(())
+                Ok(true)
             }
             200 => {
                 if endpoints
@@ -1061,7 +1121,7 @@ impl<A: K8sApi> Reconciler<A> {
                     .pointer("/metadata/annotations/latchet.dev~1spec-hash")
                     .and_then(Value::as_str);
                 if current_hash == Some(desired_hash.as_str()) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let patched = self
                     .api
@@ -1073,7 +1133,7 @@ impl<A: K8sApi> Reconciler<A> {
                     )
                     .await?;
                 expect_ok(&patched, "PATCH", item_path)?;
-                Ok(())
+                Ok(false)
             }
             other => Err(format!("GET {item_path} returned HTTP {other}")),
         }
@@ -1101,6 +1161,16 @@ fn stamp_spec_hash(value: &mut Value, hash: &str) {
         if let Some(map) = annotations.as_object_mut() {
             map.insert(ANN_SPEC_HASH.to_owned(), Value::String(hash.to_owned()));
         }
+    }
+}
+
+fn service_subject(svc: &K8sService) -> Subject<'_> {
+    Subject {
+        api_version: "v1",
+        kind: "Service",
+        namespace: &svc.namespace,
+        name: &svc.name,
+        uid: &svc.uid,
     }
 }
 
@@ -1132,6 +1202,7 @@ struct ProxyStatusData {
 
 #[derive(Debug, Clone)]
 struct PodInfo {
+    object: Value,
     egress_revision: Option<String>,
     group: Option<String>,
     service_uid: Option<String>,
@@ -1897,5 +1968,56 @@ mod tests {
                 healthy_names.deployment
             ))
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn bad_configuration_is_reported_once_on_the_service() {
+        let api = Arc::new(FakeK8s::default());
+        for (name, annotations) in [
+            (
+                "bad",
+                json!({"latchet.dev/expose":"true","latchet.dev/replicas":"9"}),
+            ),
+            (
+                "one",
+                json!({"latchet.dev/expose":"true","latchet.dev/node-name":"web"}),
+            ),
+            (
+                "two",
+                json!({"latchet.dev/expose":"true","latchet.dev/node-name":"web"}),
+            ),
+        ] {
+            api.insert(
+                &format!("/api/v1/namespaces/default/services/{name}"),
+                json!({
+                    "metadata": {"namespace":"default","name":name,"uid":format!("uid-{name}"),"annotations":annotations},
+                    "spec": {"clusterIP":"10.43.0.9","ports":[{"port":80}]}
+                }),
+            );
+        }
+        let creds = StaticJoinKeyProvider::new("join".into(), "LATCHET_JOIN".into()).unwrap();
+        let rec = Reconciler::new(api.clone(), Arc::new(creds), test_cfg());
+        rec.reconcile_all().await.unwrap();
+        rec.reconcile_all().await.unwrap();
+
+        let events: Vec<Value> = api
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.contains("/events/"))
+            .map(|(_, event)| event.clone())
+            .collect();
+        assert_eq!(events.len(), 3, "{events:?}");
+        let message = |name: &str| {
+            events
+                .iter()
+                .find(|e| e["involvedObject"]["name"] == name)
+                .and_then(|e| e["message"].as_str())
+                .unwrap()
+                .to_owned()
+        };
+        assert!(message("bad").contains("default/bad") && message("bad").contains("`9`"));
+        assert!(message("two").contains("default/one and default/two"));
     }
 }

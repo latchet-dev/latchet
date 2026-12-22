@@ -1,6 +1,7 @@
 //! Isolated ephemeral workloads. Credentials are references, never secret data.
 use crate::{
     config::OperatorConfig,
+    events::{Reporter, Subject},
     k8s::{encode_query_value, K8sApi, K8sClient},
 };
 use latchet_proto::{identity::NodeName, ip::Ipv4Cidr};
@@ -25,7 +26,9 @@ pub async fn connectors(api: Arc<K8sClient>, cfg: OperatorConfig, secret: String
         "/apis/latchet.dev/v1alpha1/namespaces/{}/connectors",
         cfg.proxy_namespace
     );
+    let events = Reporter::default();
     loop {
+        events.begin_pass();
         // Four maximum-sized Kubernetes objects fit below the client's 8 MiB cap.
         let mut cursor = String::new();
         loop {
@@ -39,10 +42,8 @@ pub async fn connectors(api: Arc<K8sClient>, cfg: OperatorConfig, secret: String
                 break;
             };
             for item in items {
-                if item["metadata"]["deletionTimestamp"].is_null()
-                    && reconcile(&*api, &cfg, &secret, &key, item).await.is_none()
-                {
-                    tracing::warn!("Could not reconcile a Connector. Check its name, ranges and operator permissions.");
+                if item["metadata"]["deletionTimestamp"].is_null() {
+                    check(&*api, &events, &cfg, &secret, &key, item).await;
                 }
             }
             let Some(next) = body["metadata"]["continue"]
@@ -53,7 +54,65 @@ pub async fn connectors(api: Arc<K8sClient>, cfg: OperatorConfig, secret: String
             };
             cursor = next.into();
         }
+        events.end_pass();
         tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// The first entry of `spec.cidrs` that is not an IPv4 network.
+fn invalid_cidr(item: &Value) -> Option<String> {
+    item["spec"]["cidrs"]
+        .as_array()?
+        .iter()
+        .find(|range| range.as_str().is_none_or(|s| Ipv4Cidr::parse(s).is_err()))
+        .map(|range| {
+            range
+                .as_str()
+                .map_or_else(|| range.to_string(), str::to_owned)
+        })
+}
+
+async fn check(
+    api: &impl K8sApi,
+    events: &Reporter,
+    cfg: &OperatorConfig,
+    secret: &str,
+    key: &str,
+    item: &Value,
+) {
+    let meta = &item["metadata"];
+    let (Some(name), Some(uid)) = (meta["name"].as_str(), meta["uid"].as_str()) else {
+        return;
+    };
+    let ns = &cfg.proxy_namespace;
+    let subject = Subject {
+        api_version: "latchet.dev/v1alpha1",
+        kind: "Connector",
+        namespace: ns,
+        name,
+        uid,
+    };
+    if let Some(bad) = invalid_cidr(item) {
+        let message = format!(
+            "Connector {ns}/{name}: `{bad}` in spec.cidrs is not an IPv4 network. The router stays stopped until you write a network address and prefix, such as 10.43.0.0/16."
+        );
+        events.warn(api, subject, "InvalidCIDR", &message).await;
+    }
+    if reconcile(api, cfg, secret, key, item).await.is_none() {
+        let message = format!(
+            "Could not apply Connector {ns}/{name}. Check that its name is a lowercase DNS label, that spec.cidrs has 1 to 32 entries and that the operator has its permissions."
+        );
+        events.warn(api, subject, "ReconcileFailed", &message).await;
+    }
+    let selector = encode_query_value(&format!("latchet.dev/connector={uid}"));
+    let path = format!("/api/v1/namespaces/{ns}/pods?labelSelector={selector}&limit=4");
+    let pods = api.request("GET", &path, None, None).await;
+    for pod in pods
+        .ok()
+        .iter()
+        .flat_map(|r| r.body["items"].as_array().into_iter().flatten())
+    {
+        events.check_pod(api, subject, pod).await;
     }
 }
 
@@ -80,7 +139,6 @@ async fn reconcile(
         let text = range.as_str().filter(|s| s.len() <= 18)?;
         // An invalid edit must withdraw the previous offer.
         if Ipv4Cidr::parse(text).is_err() {
-            tracing::warn!("Invalid Connector CIDR. Correct spec.cidrs to start the router.");
             replicas = 0;
             break;
         }
@@ -108,6 +166,7 @@ async fn reconcile(
             crate::config::registration_hostname(&cfg.cluster_name, ns, name),
         ],
     );
+    router["terminationMessagePolicy"] = json!("FallbackToLogsOnError");
     router["resources"] = json!({
         "requests": {"cpu": cfg.proxy_cpu_request, "memory": cfg.proxy_memory_request},
         "limits": {"memory": cfg.proxy_memory_limit}
@@ -148,4 +207,23 @@ async fn apply(api: &impl K8sApi, path: &str, body: &Value) -> bool {
     )
     .await
     .is_ok_and(|r| (200..300).contains(&r.status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_the_bad_connector_range() {
+        let item = |range: &str| json!({"spec":{"cidrs":["10.0.0.0/8", range]}});
+        assert_eq!(
+            invalid_cidr(&item("10.43.0.0/33")).as_deref(),
+            Some("10.43.0.0/33")
+        );
+        assert_eq!(
+            invalid_cidr(&item("10.43.0.1/16")).as_deref(),
+            Some("10.43.0.1/16")
+        );
+        assert_eq!(invalid_cidr(&item("10.43.0.0/16")), None);
+    }
 }

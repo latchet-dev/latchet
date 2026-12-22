@@ -89,6 +89,11 @@ spec:
             - /etc/latchet-join/LATCHET_JOIN
             - --config
             - /etc/latchet/node.conf
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           livenessProbe:
             exec:
               command:

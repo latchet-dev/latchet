@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod credentials;
+pub mod events;
 pub mod k8s;
 pub mod reconciler;
 pub mod resources;

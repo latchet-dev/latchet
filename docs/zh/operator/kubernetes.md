@@ -1,4 +1,4 @@
-<!-- source-sha256: f53fe99a26d799e33381ad277bc2766c0972baea916478d44905e1638a178fa5 -->
+<!-- source-sha256: c0cfaf7f5134d81fee1b388f3e653a7c1a0ce173e4f5862a17ff42d791286695 -->
 # 在 Kubernetes 里运行 Latchet 节点
 
 在集群里以非 root 身份运行 Latchet 节点，不需要虚拟网卡或 `NET_ADMIN` 权限。通过 Helm values 或 `ConfigMap` 声明配置。
@@ -104,3 +104,22 @@ Secret 模式下：
 kubectl -n latchet get pods
 kubectl -n latchet logs -l app.kubernetes.io/name=latchet
 ```
+
+## 卸载
+
+`helm uninstall` 会停掉节点，但保留它的身份：卷声明 `state-latchet-0`，Secret 模式下是 Secret `latchet-state`。重新安装会沿用它，以同一个节点回来。加入密钥的 Secret 和命名空间也还在。要全部删掉：
+
+```sh
+helm uninstall latchet -n latchet
+kubectl -n latchet delete pvc state-latchet-0 --ignore-not-found
+kubectl -n latchet delete secret latchet-join latchet-state --ignore-not-found
+kubectl delete namespace latchet
+```
+
+用独立清单装的，下面这一条命令就全删了，**命名空间、存着节点身份的卷和命名空间里的所有 Secret 都会一起删掉**：
+
+```sh
+kubectl delete -f https://get.latchet.dev/k8s.yaml
+```
+
+服务端上的节点记录还在。到 **Nodes** 页删除，自建服务端用 `latchet-server --data /var/lib/latchet admin node remove <node-name>`。可重复使用的加入密钥到 **Join keys** 页撤销，或者运行 `latchet-server --data /var/lib/latchet admin key revoke <id>`。

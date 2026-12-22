@@ -1,0 +1,24 @@
+The Latchet operator is installed in namespace {{ .Release.Namespace }}.
+
+Next steps:
+{{- if .Values.cloud.enabled }}
+1. If Secret {{ .Values.cloud.tokenSecretName }} does not exist yet, create it with the operator token:
+   printf '%s' "$LATCHET_OPERATOR_TOKEN" | kubectl -n {{ .Release.Namespace }} create secret generic {{ .Values.cloud.tokenSecretName }} --from-file={{ .Values.cloud.tokenSecretKey }}=/dev/stdin
+{{- else }}
+1. If Secret {{ .Values.joinSecret.name }} does not exist yet, create it with a reusable ephemeral join key:
+   printf '%s' "$LATCHET_JOIN" | kubectl -n {{ .Release.Namespace }} create secret generic {{ .Values.joinSecret.name }} --from-file={{ .Values.joinSecret.key }}=/dev/stdin
+{{- end }}
+2. Publish a Service:
+   kubectl -n <namespace> annotate service <name> latchet.dev/expose=true
+3. Watch the operator, and look at the Service if nothing happens:
+   kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "latchet-operator.fullname" . }}
+   kubectl -n <namespace> describe service <name>
+4. Allow access to node:<name> in your network policy. On another node, "latchet peers" lists the new node.
+
+Before you uninstall, do these first. "helm uninstall" alone leaves the proxies
+serving your services and leaves Services that cannot be deleted.
+   kubectl -n {{ .Release.Namespace }} delete connectors.latchet.dev --all
+   Delete each published Service, or remove its latchet.dev/expose and latchet.dev/target annotations.
+   kubectl -n {{ .Release.Namespace }} get pods     (wait until only the operator is left)
+   helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
+A Service with loadBalancerClass latchet.dev/lb has no annotation to remove: delete it or change its type.

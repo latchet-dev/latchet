@@ -5,6 +5,7 @@
 //! enforce isolation. Admission is limited to opted-in creates in one namespace.
 use crate::{
     config::OperatorConfig,
+    events::timestamp,
     k8s::{encode_query_value, K8sApi, K8sClient},
     workloads,
 };
@@ -39,7 +40,7 @@ pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(),
     let dns = format!("{name}.svc");
     let path =
         format!("/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/{name}");
-    tokio::spawn(observe(api.clone(), ns.clone()));
+    tokio::spawn(observe(api.clone(), cfg.clone(), ns.clone()));
     tokio::spawn(async move {
         let Ok(listener) = TcpListener::bind("0.0.0.0:8443").await else {
             tracing::error!("Cannot listen for Pod admission. Check port 8443.");
@@ -167,22 +168,37 @@ async fn check_namespace(
         if batch.is_empty() {
             continue;
         }
-        // Only the fixed Secret in the configured namespace may be inspected.
-        // No request field selects the credential or the API path.
-        let path = format!("/api/v1/namespaces/{ns}/secrets/latchet-sidecar-join");
-        let ready = api.request("GET", &path, None, None).await.is_ok_and(|r| {
-            r.status == 200
-                && r.body["metadata"]["deletionTimestamp"].is_null()
-                && r.body["data"]["LATCHET_JOIN"]
-                    .as_str()
-                    .is_some_and(valid_join_key)
-        });
-        let ready = ready && permits_extra_container(&api, &ns).await;
+        let ready = namespace_blocker(&api, &ns).await.is_none();
         for (account, tx) in batch {
             let permitted = ready && account_permits_secret(&api, &ns, &account).await;
             let _ = tx.send(permitted);
         }
     }
+}
+
+// Why no Pod in the namespace can get the sidecar, if none can.
+async fn namespace_blocker(api: &K8sClient, ns: &str) -> Option<String> {
+    // Only the fixed Secret in the configured namespace may be inspected.
+    // No request field selects the credential or the API path.
+    let path = format!("/api/v1/namespaces/{ns}/secrets/latchet-sidecar-join");
+    let key_ready = api.request("GET", &path, None, None).await.is_ok_and(|r| {
+        r.status == 200
+            && r.body["metadata"]["deletionTimestamp"].is_null()
+            && r.body["data"]["LATCHET_JOIN"]
+                .as_str()
+                .is_some_and(valid_join_key)
+    });
+    if !key_ready {
+        return Some(format!(
+            "Secret {ns}/latchet-sidecar-join is missing or its LATCHET_JOIN is not a join key."
+        ));
+    }
+    if !permits_extra_container(api, ns).await {
+        return Some(format!(
+            "Namespace {ns} has a ResourceQuota or LimitRange, or they could not be read."
+        ));
+    }
+    None
 }
 
 async fn account_permits_secret(api: &K8sClient, ns: &str, account: &str) -> bool {
@@ -316,7 +332,7 @@ pub fn review(raw: &[u8], cfg: &OperatorConfig, ns: &str) -> Option<(Value, Stri
         && request["operation"] == "CREATE"
         && request["kind"]["kind"] == "Pod"
     {
-        if let Some(patch) = inject(&request["object"], cfg, ns, uid) {
+        if let Ok(patch) = inject(&request["object"], cfg, ns, uid) {
             response["patchType"] = json!("JSONPatch");
             response["patch"] = json!(STANDARD.encode(serde_json::to_vec(&patch).ok()?));
         }
@@ -335,18 +351,37 @@ fn port(s: &str) -> Option<u16> {
     s.parse().ok().filter(|p| *p > 0)
 }
 
-fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Option<Value> {
+fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Result<Value, String> {
     let spec = &pod["spec"];
-    if pod.pointer(INJECT)? != "true"
-        || !spec["resources"].is_null()
-        || cfg.proxy_image.chars().any(char::is_whitespace)
-        || spec["hostNetwork"] == true
-        || spec["hostPID"] == true
-        || spec["shareProcessNamespace"] == true
-        || spec["os"]["name"] == "windows"
-        || !matches!(spec["restartPolicy"].as_str(), None | Some("Always"))
-    {
-        return None;
+    let refused = |why: &str| Err(why.to_owned());
+    if pod.pointer(INJECT) != Some(&json!("true")) {
+        return refused("The Pod does not set latchet.dev/inject to \"true\".");
+    }
+    if cfg.proxy_image.chars().any(char::is_whitespace) {
+        return refused("The operator's proxy image setting contains a space.");
+    }
+    for (set, field) in [
+        (!spec["resources"].is_null(), "Pod-level resources"),
+        (spec["hostNetwork"] == true, "hostNetwork"),
+        (spec["hostPID"] == true, "hostPID"),
+        (
+            spec["shareProcessNamespace"] == true,
+            "shareProcessNamespace",
+        ),
+        (
+            spec["os"]["name"] == "windows",
+            "a Windows operating system",
+        ),
+        (
+            !matches!(spec["restartPolicy"].as_str(), None | Some("Always")),
+            "a restartPolicy other than Always",
+        ),
+    ] {
+        if set {
+            return Err(format!(
+                "The Pod sets {field}, which the sidecar does not support."
+            ));
+        }
     }
     for field in ["containers", "initContainers", "ephemeralContainers"] {
         for c in spec[field].as_array().into_iter().flatten() {
@@ -357,7 +392,7 @@ fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Option<Valu
                     .flatten()
                     .any(|v| v["name"] == "latchet-state")
             {
-                return None;
+                return refused("The Pod already uses the name latchet or latchet-state.");
             }
         }
     }
@@ -366,11 +401,10 @@ fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Option<Valu
         json!({"op":"add","path":"/spec/volumes","value":[volume]})
     } else {
         if spec["volumes"]
-            .as_array()?
-            .iter()
-            .any(|v| v["name"] == "latchet-state")
+            .as_array()
+            .is_none_or(|all| all.iter().any(|v| v["name"] == "latchet-state"))
         {
-            return None;
+            return refused("The Pod already has a volume named latchet-state.");
         }
         json!({"op":"add","path":"/spec/volumes/-","value":volume})
     };
@@ -381,10 +415,9 @@ fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Option<Valu
     let mut name = format!("pod-{pod_name}-{ns}");
     if NodeName::parse(&name).is_err() {
         name = format!("pod-{uid}");
-        NodeName::parse(&name).ok()?;
     }
-    if !pod_name.is_ascii() {
-        return None;
+    if NodeName::parse(&name).is_err() || !pod_name.is_ascii() {
+        return refused("No node name can be made from the Pod name.");
     }
     let mut args = vec![
         "up".into(),
@@ -400,29 +433,38 @@ fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Option<Valu
         let Some(raw) = ann.get(format!("latchet.dev/{key}")) else {
             continue;
         };
-        let raw = raw.as_str().filter(|s| s.len() <= 2048)?;
+        let invalid = || {
+            let text = raw.as_str().unwrap_or_default();
+            let text: String = text.chars().take(100).collect();
+            let form = if key == "publish" {
+                "port numbers"
+            } else {
+                "<local port from 1024>=<node>:<port>"
+            };
+            format!("The latchet.dev/{key} value `{text}` is not valid. Use up to 16 distinct {form}, separated by commas.")
+        };
+        let raw = raw
+            .as_str()
+            .filter(|s| s.len() <= 2048)
+            .ok_or_else(invalid)?;
         for (i, entry) in raw.split(',').enumerate() {
             if i >= 16 {
-                return None;
+                return Err(invalid());
             }
             if key == "publish" {
-                let p = port(entry)?;
-                if !seen.insert(p) {
-                    return None;
-                }
+                let p = port(entry)
+                    .filter(|p| seen.insert(*p))
+                    .ok_or_else(invalid)?;
                 args.extend(["--expose".into(), format!("{p} --target 127.0.0.1:{p}")]);
             } else {
-                let (local, remote) = entry.split_once('=')?;
-                let (node, dest) = remote.split_once(':')?;
-                NodeName::parse(node).ok()?;
-                let local = port(local).filter(|p| *p >= 1024)?;
-                if !seen.insert(local) {
-                    return None;
-                }
-                args.extend([
-                    "--forward".into(),
-                    format!("{local} {node}:{}", port(dest)?),
-                ]);
+                let (local, remote) = entry.split_once('=').ok_or_else(invalid)?;
+                let (node, dest) = remote.split_once(':').ok_or_else(invalid)?;
+                NodeName::parse(node).map_err(|_| invalid())?;
+                let local = port(local)
+                    .filter(|p| *p >= 1024 && seen.insert(*p))
+                    .ok_or_else(invalid)?;
+                let dest = port(dest).ok_or_else(invalid)?;
+                args.extend(["--forward".into(), format!("{local} {node}:{dest}")]);
             }
         }
     }
@@ -433,13 +475,39 @@ fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Option<Valu
         "requests": {"cpu": "25m", "memory": "32Mi"},
         "limits": {"memory": "256Mi"}
     });
-    Some(json!([add,{"op":"add","path":"/spec/containers/-","value":sidecar}]))
+    Ok(json!([add,{"op":"add","path":"/spec/containers/-","value":sidecar}]))
 }
 
-async fn observe(api: Arc<K8sClient>, ns: String) {
+async fn skip_reason(
+    api: &K8sClient,
+    cfg: &OperatorConfig,
+    ns: &str,
+    pod: &Value,
+    uid: &str,
+) -> String {
+    if let Err(why) = inject(pod, cfg, ns, uid) {
+        return why;
+    }
+    if let Some(why) = namespace_blocker(api, ns).await {
+        return why;
+    }
+    let account = pod["spec"]["serviceAccountName"]
+        .as_str()
+        .unwrap_or("default");
+    if !account_permits_secret(api, ns, account).await {
+        return format!(
+            "ServiceAccount {ns}/{account} could not be read or does not permit Secret latchet-sidecar-join."
+        );
+    }
+    "The admission webhook was not called or did not answer when the Pod was created, for example while the operator was starting.".into()
+}
+
+async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
     let base = format!("/api/v1/namespaces/{ns}");
     // Two 3 MiB Pods plus the list envelope fit the 8 MiB client limit.
     let mut cursor = String::new();
+    // The reason is worked out once per Pod.
+    let mut reported = std::collections::BTreeSet::new();
     loop {
         let path = format!(
             "{base}/pods?limit=2&continue={}",
@@ -472,12 +540,18 @@ async fn observe(api: Arc<K8sClient>, ns: String) {
                 let Some(name) = meta["name"].as_str().filter(|s| s.len() <= 253) else {
                     continue;
                 };
+                if reported.contains(uid) {
+                    continue;
+                }
+                let why = skip_reason(&api, &cfg, &ns, pod, uid).await;
+                let now = timestamp(std::time::SystemTime::now());
                 let owner = json!({"kind":"Pod","apiVersion":"v1","name":name,"uid":uid});
                 let event = json!({"apiVersion":"v1","kind":"Event","metadata":{"name":format!("injection-{uid}"),"namespace":ns,"ownerReferences":[owner]},
                     "involvedObject":{"apiVersion":"v1","kind":"Pod","name":name,"uid":uid,"namespace":ns},
                     "reason":"InjectionSkipped","type":"Warning","source":{"component":"latchet-operator"},
-                    "message":"Latchet sidecar missing. Check namespace resource constraints, the join Secret, annotations and webhook availability, then recreate the Pod."});
-                let _ = api
+                    "firstTimestamp":now,"lastTimestamp":now,"count":1,
+                    "message":format!("Latchet sidecar missing. {why} Fix that if needed, then recreate the Pod.")});
+                let posted = api
                     .request(
                         "POST",
                         &format!("{base}/events"),
@@ -485,6 +559,12 @@ async fn observe(api: Arc<K8sClient>, ns: String) {
                         Some(&event),
                     )
                     .await;
+                if posted.is_ok_and(|r| r.status == 201 || r.status == 409) {
+                    if reported.len() >= 1024 {
+                        reported.clear();
+                    }
+                    reported.insert(uid.to_owned());
+                }
             }
             if let Some(next) = resp.body["metadata"]["continue"]
                 .as_str()
@@ -538,11 +618,14 @@ mod tests {
             reply["response"]["patch"].is_string()
         };
         assert!(admit(&pod));
+        let why = |pod: &Value| inject(pod, &cfg, "apps", "uid").unwrap_err();
         pod["spec"]["resources"] = json!({"limits":{"memory":"32Mi"}});
+        assert!(why(&pod).contains("Pod-level resources"));
         assert!(!admit(&pod));
         pod["spec"]["resources"] = Value::Null;
         pod["metadata"]["annotations"]["latchet.dev/forward"] = json!("5432=db:5432 --via other");
         assert!(!admit(&pod));
+        assert!(why(&pod).contains("`5432=db:5432 --via other`"));
         pod["metadata"]["annotations"]["latchet.dev/forward"] = json!("5432=db:5432");
         pod["spec"]["initContainers"] = json!([{"name":"latchet"}]);
         assert!(!admit(&pod));

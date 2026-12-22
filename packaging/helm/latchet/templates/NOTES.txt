@@ -1,0 +1,14 @@
+{{- $fullname := include "latchet.fullname" . -}}
+The Latchet node is installed in namespace {{ .Release.Namespace }}.
+
+Next steps:
+1. If the node has not joined before and Secret {{ .Values.joinSecret.name }} does not exist, create it with a join key:
+   printf '%s' "$LATCHET_JOIN" | kubectl -n {{ .Release.Namespace }} create secret generic {{ .Values.joinSecret.name }} --from-file={{ .Values.joinSecret.key }}=/dev/stdin
+2. Wait for the node to join. This can take a minute or two after you create the Secret:
+   kubectl -n {{ .Release.Namespace }} logs -l app={{ $fullname }}
+   kubectl -n {{ .Release.Namespace }} get pods
+3. Publish a cluster service with config.expose in your values, then allow access to the node in your network policy.
+   On another node, "latchet peers" lists this one.
+
+"helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}" keeps the node's identity
+({{ if eq (include "latchet.stateMode" .) "secret" }}Secret {{ include "latchet.stateSecretName" . }}{{ else }}volume claim state-{{ $fullname }}-0{{ end }}), the join Secret and the namespace.
