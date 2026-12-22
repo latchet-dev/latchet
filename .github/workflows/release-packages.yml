@@ -110,8 +110,10 @@ jobs:
         if: "!endsWith(matrix.target, '-linux-musl')"
         with:
           targets: ${{ matrix.target }}
+      # The project's own Mac has Python 3.12 on its PATH, and this action can
+      # only install one with rights that machine does not give.
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        if: "!endsWith(matrix.target, '-linux-musl')"
+        if: "!endsWith(matrix.target, '-linux-musl') && runner.environment == 'github-hosted'"
         with:
           python-version: "3.12"
       - name: Install maturin
