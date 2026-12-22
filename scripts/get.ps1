@@ -1068,7 +1068,9 @@ $ProgressPreference = 'SilentlyContinue'
 $oldProtocol = [Net.ServicePointManager]::SecurityProtocol
 Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
 try {
-    [void][IO.Directory]::CreateDirectory($download)
+    # Every account can read what is created below Program Files, and the
+    # sign-in leaves its join key here for a moment.
+    if ($User) { [void][IO.Directory]::CreateDirectory($download) } else { Initialize-LatchetMachineDirectory $download }
     if ($PSVersionTable.PSVersion.Major -eq 5) {
         [Net.ServicePointManager]::SecurityProtocol = $oldProtocol -bor [Net.SecurityProtocolType]::Tls12
     }
