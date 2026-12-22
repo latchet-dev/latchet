@@ -987,20 +987,17 @@ fn check_resolved_against(
     if matched.is_empty() {
         return Err(RouteRefusal::NoRoute);
     }
-    if is_special(ip) {
-        if any_explicitly_names(matched, ip, SPECIAL_RANGES) {
-            return Ok(());
+    match matched_kind {
+        // No route named the host, so the address has to pass exactly what the
+        // same address written as a literal has to pass.
+        HostMatch::Resolution => check_ip_against(matched, ip),
+        HostMatch::Pattern
+            if is_special(ip) && !any_explicitly_names(matched, ip, SPECIAL_RANGES) =>
+        {
+            Err(RouteRefusal::SpecialAddress)
         }
-        return Err(RouteRefusal::SpecialAddress);
+        HostMatch::Pattern => Ok(()),
     }
-    if is_private(ip)
-        && !any_explicitly_names(matched, ip, PRIVATE_RANGES)
-        && matched_kind == HostMatch::Resolution
-        && matched.iter().all(|targets| is_exit_route(targets))
-    {
-        return Err(RouteRefusal::PrivateUnderExit);
-    }
-    Ok(())
 }
 
 /// True when the resolved address falls in a range some matching route names.
@@ -1356,6 +1353,28 @@ mod tests {
             ),
             Err(RouteRefusal::PrivateUnderExit)
         );
+        // A second route for the same port that has nothing to do with the
+        // address does not lift the refusal; one that covers it does.
+        for (second, answer) in [
+            ("203.0.113.0/24", Err(RouteRefusal::PrivateUnderExit)),
+            ("10.20.0.0/24", Ok(())),
+        ] {
+            let both = vec![
+                route_in("exit", 1, &["0.0.0.0/0"], &["*"]),
+                route_in("other", 1, &[second], &["tcp:80"]),
+            ];
+            let ip = Ipv4Addr::new(10, 20, 0, 5);
+            assert_eq!(
+                check_resolved_address(&both, src, ip, Proto::Tcp, 80, HostMatch::Resolution),
+                answer,
+                "{second}"
+            );
+            assert_eq!(
+                check_ip_target(&both, src, ip, Proto::Tcp, 80),
+                answer,
+                "{second}"
+            );
+        }
         assert!(resolved_in_range(
             &exit,
             src,
