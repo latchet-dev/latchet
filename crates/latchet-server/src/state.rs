@@ -4669,7 +4669,10 @@ impl Server {
             state.config.ingress_port_min,
             state.config.ingress_port_max,
         )
-        .map_err(|error| policy::PolicyError::from(error).to_error_object())?;
+        .map_err(|error| {
+            crate::policy_file::explain_parse_error(bytes)
+                .unwrap_or_else(|| policy::PolicyError::from(error).to_error_object())
+        })?;
         // In a locked network every node reads the signed policy itself, and a
         // release without standby routers cannot read a route that names more
         // than one router: it would refuse every new session.
