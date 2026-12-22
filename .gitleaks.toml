@@ -26,3 +26,17 @@ condition = "AND"
 paths = ['^\.github/workflows/ci\.yml$']
 regexTarget = "secret"
 regexes = ['^latchet1_aebagbafaydqqcikbmga2dqpca\.lropxugvofkmpwcqqufmu5pmde\.join\.invalid$']
+
+[[rules.allowlists]]
+description = "The Go wire vectors hold fixed-seed test keys written by scripts/diff-wire.sh."
+condition = "AND"
+paths = ['^bindings/go/internal/wire/testdata/vectors\.txt$']
+regexTarget = "secret"
+regexes = ['^[0-9a-f]{64}$']
+
+[[rules.allowlists]]
+description = "The Go proxy test checks authentication with a made-up token."
+condition = "AND"
+paths = ['^bindings/go/internal/engine/proxy_test\.go$']
+regexTarget = "secret"
+regexes = ['^0123456789abcdef0123456789abcdef$']
