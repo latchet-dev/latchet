@@ -80,7 +80,12 @@ func TestSpliceLetsGoOfAStalledService(t *testing.T) {
 			close(done)
 		}()
 		_ = client.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
-		if _, err := client.Write(make([]byte, 64<<20)); err == nil {
+		// In chunks: Windows takes a single write of any size whole.
+		var stalled error
+		for chunk, sent := make([]byte, 64<<10), 0; stalled == nil && sent < 1024; sent++ {
+			_, stalled = client.Write(chunk)
+		}
+		if stalled == nil {
 			t.Fatal("the service was meant to stall the connection")
 		}
 		if cause == "node stopping" {
