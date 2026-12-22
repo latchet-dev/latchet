@@ -1523,7 +1523,20 @@ impl Node {
                     });
                     hits_proxy.then(|| proxy.proxy().to_string())
                 });
-                Err(startup_timeout_error(refused, outbound_proxy.as_deref()))
+                // A node that registered before has no use for a join key, so
+                // its failure to start is a failure to reach the server.
+                let server = saved.is_some().then(|| {
+                    let all: Vec<String> = endpoints
+                        .iter()
+                        .map(|e| format!("{}:{}", e.host(), e.port()))
+                        .collect();
+                    all.join(", ")
+                });
+                Err(startup_timeout_error(
+                    refused,
+                    outbound_proxy.as_deref(),
+                    server.as_deref(),
+                ))
             }
         };
         if let Err(error) = result {
@@ -3115,7 +3128,13 @@ impl Node {
 /// A refusal the control plane reported says more than the deadline: a
 /// registration refused for the rate of its source address needs waiting, not
 /// a check of the join key or the network.
-fn startup_timeout_error(last: Option<ErrorCode>, outbound_proxy: Option<&str>) -> ErrorObject {
+///
+/// `server` is set for a node that already has an identity.
+fn startup_timeout_error(
+    last: Option<ErrorCode>,
+    outbound_proxy: Option<&str>,
+    server: Option<&str>,
+) -> ErrorObject {
     if last == Some(ErrorCode::RateLimited) {
         return ErrorObject::new(
             ErrorCode::RateLimited,
@@ -3125,6 +3144,25 @@ fn startup_timeout_error(last: Option<ErrorCode>, outbound_proxy: Option<&str>) 
             ),
         )
         .with_hint("Wait a minute and start the node again.");
+    }
+    let unreached = matches!(
+        last,
+        None | Some(ErrorCode::ControlUnavailable | ErrorCode::Timeout)
+    );
+    if let Some(server) = server.filter(|_| unreached) {
+        let via = outbound_proxy
+            .map(|proxy| format!(" through outbound proxy {proxy}"))
+            .unwrap_or_default();
+        return ErrorObject::new(
+            ErrorCode::Timeout,
+            format!(
+                "Could not reach the server at {server}{via} within {} seconds.",
+                STARTUP_TIMEOUT.as_secs()
+            ),
+        )
+        .with_hint(
+            "Check that the server is running and reachable from this machine, then start the node again.",
+        );
     }
     if let Some(proxy) = outbound_proxy {
         return ErrorObject::new(
@@ -4384,15 +4422,32 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_node_that_cannot_reach_the_server_is_told_the_address() {
+        for last in [None, Some(ErrorCode::ControlUnavailable)] {
+            let error = startup_timeout_error(last, None, Some("s.example:7300"));
+            assert_eq!(error.code, ErrorCode::Timeout);
+            assert!(
+                error.message.contains("s.example:7300"),
+                "{}",
+                error.message
+            );
+            assert!(!error.hint.contains("join key"), "{}", error.hint);
+        }
+    }
+
+    #[test]
     fn a_start_refused_for_the_registration_rate_says_so() {
-        let refused = startup_timeout_error(Some(ErrorCode::RateLimited), None);
+        let refused = startup_timeout_error(Some(ErrorCode::RateLimited), None, None);
         assert_eq!(refused.code, ErrorCode::RateLimited);
         assert!(refused.message.contains("too many registrations"));
         assert!(!refused.hint.contains("join key"));
         for other in [None, Some(ErrorCode::ControlUnavailable)] {
-            assert_eq!(startup_timeout_error(other, None).code, ErrorCode::Timeout);
+            assert_eq!(
+                startup_timeout_error(other, None, None).code,
+                ErrorCode::Timeout
+            );
         }
-        let proxied = startup_timeout_error(None, Some("http://127.0.0.1:9"));
+        let proxied = startup_timeout_error(None, Some("http://127.0.0.1:9"), None);
         assert_eq!(proxied.code, ErrorCode::Timeout);
         assert!(proxied.message.contains("http://127.0.0.1:9"));
         assert!(proxied.hint.contains("HTTPS_PROXY"));
