@@ -38,8 +38,8 @@ use latchet_server::admin;
 use latchet_server::control::{self, ControlServer};
 use latchet_server::embedded;
 use latchet_server::state::{
-    InitOptions, RelayLimitConfig, RelaySessionCount, Server, DEFAULT_RELAY_BYTES_PER_SECOND,
-    DEFAULT_RELAY_PACKETS_PER_SECOND,
+    InitOptions, ProposalStatus, RelayLimitConfig, RelaySessionCount, Server,
+    DEFAULT_RELAY_BYTES_PER_SECOND, DEFAULT_RELAY_PACKETS_PER_SECOND, SERVER_STATE_FILE,
 };
 
 /// How often expired nodes are reaped.
@@ -692,6 +692,7 @@ async fn main() -> ExitCode {
         }
     };
     init_logging();
+    let server_command = admin::server_command(&cli.data);
     let result = match cli.command {
         Command::Init {
             listen,
@@ -749,7 +750,12 @@ async fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
+        Err(mut error) => {
+            // Hints built without the command line quote bare subcommands.
+            error.hint = error
+                .hint
+                .replace("`admin ", &format!("`{server_command} admin "))
+                .replace("`run`", &format!("`{server_command} run`"));
             print_error(cli.json, &error);
             ExitCode::FAILURE
         }
@@ -930,6 +936,8 @@ fn init(
 ) -> Result<(), ErrorObject> {
     // The first advertised host is the token's primary address; the rest are
     // the additional addresses it lists.
+    let server_command = admin::server_command(&data);
+    let no_advertise = advertise.is_empty();
     let mut advertise = advertise.into_iter();
     let (advertise, advertise_extra) = match advertise.next() {
         Some(host) => (host, advertise.collect()),
@@ -956,6 +964,14 @@ fn init(
         ));
     }
     let report = Server::init(&options)?;
+    // A wildcard listener names no host, so the key got localhost. This stays
+    // a warning because a trial on one machine wants exactly that.
+    if no_advertise && options.advertise == "localhost" {
+        eprintln!(
+            "warning: no --advertise was given, so the join key points at localhost and only works on this machine. To let other machines join, delete the files in {} (nothing has joined it yet) and repeat init with --advertise HOST, where HOST is the name or IP address they use to reach this server.",
+            report.data_dir.display()
+        );
+    }
     let relay = options.relay.clone();
     let limits = options.relay_limits;
     let value = json!({
@@ -1001,6 +1017,14 @@ fn init(
             naming::JOIN_TOKEN_ENV
         );
         println!("{}", report.token);
+        if options.lock {
+            println!("This join key admits one node and does not expire.");
+        } else {
+            println!(
+                "This join key can be used by any number of machines and does not expire. When you no longer need it, revoke it while the server is running with `{server_command} admin key revoke {}`.",
+                report.join_key_id
+            );
+        }
     });
     Ok(())
 }
@@ -1039,6 +1063,7 @@ fn restore(
     force: bool,
 ) -> Result<(), ErrorObject> {
     let report = latchet_server::backup::restore(&from, &data, force)?;
+    let server_command = admin::server_command(&data);
     let value = json!({
         "data_dir": report.data_dir.to_string_lossy(),
         "files": report.files,
@@ -1057,7 +1082,7 @@ fn restore(
             report.network_id, report.schema_version, report.audit_leaves
         );
         println!(
-            "start the server with run: its first start verifies the approval log checkpoint signature"
+            "start the server with `{server_command} run`; its first start verifies the approval log checkpoint signature"
         );
     });
     Ok(())
@@ -1079,6 +1104,21 @@ async fn run(
             ErrorObject::new(ErrorCode::InvalidParams, message)
                 .with_hint("Pass an address such as https://get.example.com.")
         })?;
+    // Checked first: the lock below would fail on a missing directory with an
+    // error that does not say what to do.
+    if matches!(data.join(SERVER_STATE_FILE).try_exists(), Ok(false)) {
+        let server_command = admin::server_command(&data);
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "The data directory {} is not initialised.",
+                std::path::absolute(&data).unwrap_or(data).display()
+            ),
+        )
+        .with_hint(format!(
+            "Run `{server_command} init --advertise HOST`, where HOST is the name or IP address nodes use to reach this server, then run `{server_command} run`."
+        )));
+    }
     // One server per data directory. The lock is held for the whole run, so a
     // second start fails here instead of removing the live admin socket or
     // rewriting the state file underneath the running server.
@@ -1091,7 +1131,7 @@ async fn run(
                 ErrorCode::InvalidArgument,
                 "The embedded relay is disabled.",
             )
-            .with_hint("Register a standalone relay with admin relay add."));
+            .with_hint("Register a standalone relay with `admin relay add`."));
         }
         config.relay_advertise = Some(advertise);
     }
@@ -2251,9 +2291,15 @@ async fn node_command(
             Ok(())
         }
         NodeCommand::Remove { name } => {
+            let server_command = admin::server_command(&data);
             let result = request(data, "node.remove", json!({ "name": name })).await?;
             print_value(json_output, &result, || {
                 println!("removed {}", result["name"].as_str().unwrap_or("-"));
+                if let Some(id) = result["join_key_still_valid"].as_str() {
+                    println!(
+                        "The join key it used, {id}, can still admit nodes, so a machine that still has that key joins again as a new node. To stop that, run `{server_command} admin key revoke {id}`."
+                    );
+                }
             });
             Ok(())
         }
@@ -2364,6 +2410,7 @@ async fn requests_command(
             Ok(())
         }
         RequestsCommand::Approve { id, note } => {
+            let server_command = admin::server_command(&data);
             let result =
                 request(data, "requests.approve", json!({ "id": id, "note": note })).await?;
             print_value(json_output, &result, || {
@@ -2374,7 +2421,7 @@ async fn requests_command(
                     result["request"]["id"].as_str().unwrap_or("-")
                 );
                 println!(
-                    "Review and apply with: latchet-server admin policy diff {proposal_id} && latchet-server admin policy apply {proposal_id} --yes-i-reviewed {proposal_id}"
+                    "Review and apply with: {server_command} admin policy diff {proposal_id} && {server_command} admin policy apply {proposal_id} --yes-i-reviewed {proposal_id}"
                 );
             });
             Ok(())
@@ -2432,7 +2479,13 @@ async fn policy_command(
                 "policy.explain",
                 json!({ "src": src, "dst": dst, "port": port }),
             )
-            .await?;
+            .await
+            .map_err(|error| match error.code {
+                ErrorCode::InvalidPolicy => error.with_hint(
+                    "Name each side as a registered node, node:<name> or tag:<tag>, and the port as tcp:5432. `admin node list` shows the node names.",
+                ),
+                _ => error,
+            })?;
             print_value(json_output, &result, || {
                 if result["allowed"].as_bool().unwrap_or(false) {
                     if let Some(rule) = result["rule"].as_u64() {
@@ -2466,6 +2519,7 @@ async fn policy_command(
             Ok(())
         }
         PolicyCommand::Propose { file } => {
+            let server_command = admin::server_command(&data);
             let bytes = read_policy_file(&file)?;
             let result = request(data, "policy.propose", json!({ "policy": bytes })).await?;
             print_value(json_output, &result, || {
@@ -2474,7 +2528,7 @@ async fn policy_command(
                     result["id"], result["widening"]
                 );
                 println!(
-                    "apply it with: admin policy apply {} --yes-i-reviewed {}",
+                    "apply it with: {server_command} admin policy apply {} --yes-i-reviewed {}",
                     result["id"], result["id"]
                 );
             });
@@ -2542,8 +2596,12 @@ async fn policy_command(
                 if !json_output {
                     show_locked_review(id, &review, false);
                 }
-                let approved =
-                    confirm_locked_apply(&review.digest, reviewed_digest.as_deref(), json_output)?;
+                let approved = confirm_locked_apply(
+                    id,
+                    &review.digest,
+                    reviewed_digest.as_deref(),
+                    json_output,
+                )?;
                 let (signed, guard) = signer.sign(review, &approved)?;
                 (
                     json!({ "id": id, "policy_sha256": body_digest, "yes_i_reviewed": id, "signed_policy": signed }),
@@ -2551,6 +2609,11 @@ async fn policy_command(
                 )
             } else {
                 let diff = request(data.clone(), "policy.diff", json!({ "id": id })).await?;
+                if let Ok(status) = serde_json::from_value(diff["status"].clone()) {
+                    if status != ProposalStatus::Pending {
+                        return Err(latchet_server::state::settled_proposal(id, status));
+                    }
+                }
                 if !json_output {
                     println!("proposal {id} widening: {}", diff["widening"]);
                     if let Some(reason) = diff["reason"].as_str() {
@@ -2646,13 +2709,16 @@ fn show_locked_review(id: u64, review: &latchet_server::lock::PolicyReview, json
 }
 
 fn confirm_locked_apply(
+    id: u64,
     digest: &str,
     approved: Option<&str>,
     json_output: bool,
 ) -> Result<String, ErrorObject> {
     let error = || {
         ErrorObject::new(ErrorCode::ConfirmationRequired, "Confirm the locked policy's signing digest.")
-        .with_hint("Run admin policy diff with --network-key, then pass its digest with --reviewed-digest.")
+        .with_hint(format!(
+            "Run `admin policy diff {id}` with --network-key, then pass its digest with --reviewed-digest."
+        ))
     };
     let entered = if let Some(approved) = approved {
         approved.to_owned()
