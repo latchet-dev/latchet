@@ -283,6 +283,10 @@ native_base = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACH
 for rel in native_base:
     copy_file(rel, f"native/{rel}")
 
+def unit_test_file(rel):
+    # Only `#[cfg(test)]` modules live in these; a build from the archive never reads them.
+    return rel.endswith("/tests.rs") or "/src/tests/" in rel
+
 go_crates = (
     "crates/latchet/",
     "crates/latchet-core/",
@@ -297,7 +301,7 @@ all_tracked = [
     if raw
 ]
 for rel in all_tracked:
-    if not any(rel.startswith(prefix) for prefix in go_crates):
+    if not any(rel.startswith(prefix) for prefix in go_crates) or unit_test_file(rel):
         continue
     parts = rel.split("/")
     # Keep Cargo.toml, build.rs, README.md, src/**, and include/** only (no tests/).
@@ -306,7 +310,7 @@ for rel in all_tracked:
 # The workspace patches crates.io crates with local copies; without them the
 # [patch] path is missing and Cargo refuses to build the archive.
 for rel in all_tracked:
-    if rel.startswith("third_party/"):
+    if rel.startswith("third_party/") and not unit_test_file(rel):
         copy_file(rel, f"native/{rel}")
 
 exp.select_workspace(dst / "native")

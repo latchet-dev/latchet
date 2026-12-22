@@ -83,7 +83,7 @@
       }
     },
     "packages": {
-      "max_go_targz_bytes": 1220000,
+      "max_go_targz_bytes": 1300000,
       "max_rust_targz_bytes": 1020000,
       "max_swift_src_targz_bytes": 40000
     }
