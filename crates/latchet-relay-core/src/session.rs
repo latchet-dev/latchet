@@ -211,7 +211,18 @@ impl<O> SessionTable<O> {
         if !known && self.by_source.len() >= self.capacity {
             return Inserted::Full;
         }
-        let displaced = self.remove(&key);
+        let mut displaced = self.remove(&key);
+        let mut roamed = roamed;
+        let mut session = session;
+        // The limits belong to the identity: a session that replaces its own
+        // predecessor continues with what that one had left.
+        if let Some(previous) = roamed
+            .as_mut()
+            .or(displaced.as_mut())
+            .filter(|previous| previous.identity() == identity)
+        {
+            std::mem::swap(&mut session.rates, &mut previous.rates);
+        }
         self.by_source.insert(key, session);
         self.by_identity.insert(identity, key);
         self.by_node

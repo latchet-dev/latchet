@@ -573,3 +573,29 @@ async fn a_session_may_only_re_authenticate_at_a_limited_rate() {
     cluster.clock.advance(1);
     assert_eq!(accepted_auths(&cluster, &node, &auth, 20).await, 1);
 }
+
+#[tokio::test]
+async fn re_authenticating_from_a_new_port_keeps_the_spent_budget() {
+    let limits = RelayLimits {
+        session_packets_burst: 3,
+        session_packets_per_sec: 1,
+        ..RelayLimits::default()
+    };
+    let cluster = Cluster::start_with(limits).await;
+    let first = cluster.node(0x72, network()).await;
+    first.authenticate(&cluster, 3600).await.expect("auth");
+    for _ in 0..4 {
+        first.keepalive(cluster.udp()).await;
+    }
+    let mut acked = 0;
+    while first.recv_message().await.is_some() {
+        acked += 1;
+    }
+    assert_eq!(acked, 3);
+
+    // The same key from another source port.
+    let second = cluster.node(0x72, network()).await;
+    second.authenticate(&cluster, 3600).await.expect("auth");
+    second.keepalive(cluster.udp()).await;
+    second.expect_silence().await;
+}

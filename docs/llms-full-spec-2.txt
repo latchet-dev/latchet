@@ -641,6 +641,7 @@ unsigned `CHALLENGE` and `KEEPALIVE_ACK` addresses for reflexive discovery). On
 `AUTH_ERR`, nodes close the relay association, back off **2 seconds**, and retry
 from `HELLO`. Re-authenticating from a new source replaces the previous session
 for `(net, node)`.
+The new session continues with the rate limit budgets the previous one had left.
 
 ## 6. Ticket
 
