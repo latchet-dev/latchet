@@ -503,6 +503,54 @@ func TestDatagramsOfEverySize(t *testing.T) {
 	expect(t, socket.Send(make([]byte, wire.MaxUDPPayload+1)), wire.CodeFrameTooLarge)
 }
 
+// Datagrams nobody read must not count against the connection for good, and a
+// reply sent right before the peer ends the association must still be readable.
+func TestUnreadDatagramsAndTheEnd(t *testing.T) {
+	service, client := pair(t)
+	listener, _ := service.ListenUDP(53)
+	go func() {
+		for {
+			in, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			for i := 0; i < 60; i++ {
+				_ = in.Association.Send(make([]byte, 1100))
+				time.Sleep(200 * time.Microsecond)
+			}
+			time.Sleep(50 * time.Millisecond)
+			in.Association.Close()
+		}
+	}()
+	for round := 0; round < 3; round++ {
+		socket, err := client.DialUDP(context.Background(), service.id.ID, 53)
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-socket.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the association did not end")
+		}
+		if _, err := socket.Receive(nil); err != nil {
+			t.Fatalf("what arrived before the end is gone: %v", err)
+		}
+		socket.Close()
+		if _, err := socket.Receive(nil); err == nil {
+			t.Fatal("a closed association still returns datagrams")
+		}
+		client.mu.Lock()
+		c := client.conns[service.id.ID]
+		client.mu.Unlock()
+		c.udp.mu.Lock()
+		queued := c.udp.queued
+		c.udp.mu.Unlock()
+		if queued != 0 {
+			t.Fatalf("round %d: %d bytes stay charged with no association open", round, queued)
+		}
+	}
+}
+
 // Closing a connection says nothing about the policy, so a stream that arrives
 // at that moment must not be answered as a denied one.
 func TestStreamOnAClosingConnectionIsNotDenied(t *testing.T) {

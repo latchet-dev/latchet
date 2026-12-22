@@ -263,7 +263,14 @@ func newNode(config Config, dir *statedir.Dir, token *wire.JoinToken, proxy *egr
 			return nil, asError(err, wire.CodeStateCorrupt)
 		}
 	}
-	next, err := dir.LoadNextKey()
+	var next *statedir.NextKey
+	if saved != nil && saved.ServerKey == pinned.String() {
+		next, err = dir.LoadNextKey()
+	} else {
+		// The directory may come from another network, and only the server that
+		// announced a key vouches for it.
+		err = dir.SaveNextKey(nil)
+	}
 	if err != nil {
 		return nil, asError(err, wire.CodeIoError)
 	}

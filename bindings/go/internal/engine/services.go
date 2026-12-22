@@ -77,9 +77,13 @@ type onlyReader struct{ io.Reader }
 
 type onlyWriter struct{ io.Writer }
 
+// drainTime is how long a stopping node still hands over data it has already
+// acknowledged to the peer.
+const drainTime = time.Second
+
 // splice carries bytes both ways until both directions are over. A direction
 // that breaks ends the other one too.
-func splice(a, b halfCloser) {
+func (n *Node) splice(a, b halfCloser) {
 	var broken sync.Once
 	end := func() {
 		broken.Do(func() {
@@ -87,6 +91,14 @@ func splice(a, b halfCloser) {
 			b.Close()
 		})
 	}
+	// A side that neither reads nor sends blocks both directions, so neither
+	// would notice that access was withdrawn or that the node is stopping.
+	for _, side := range []halfCloser{a, b} {
+		if stream, ok := side.(interface{ OnRevoked(func()) }); ok {
+			stream.OnRevoked(end)
+		}
+	}
+	defer context.AfterFunc(n.ctx, func() { time.AfterFunc(drainTime, end) })()
 	pump := func(to, from halfCloser) {
 		buffer := copyBuffers.Get().(*[copyBuffer]byte)
 		defer copyBuffers.Put(buffer)
@@ -270,7 +282,7 @@ func (n *Node) serveExposed(listener *Listener) {
 				release()
 			})
 			n.remember(source, in.Peer)
-			splice(in.Stream, backend)
+			n.splice(in.Stream, backend)
 		}) {
 			in.Stream.Close()
 			backend.Close()
@@ -412,7 +424,7 @@ func (n *Node) Forward(localPort uint16, target string, port uint16) (io.Closer,
 		if err != nil {
 			return
 		}
-		splice(local, stream)
+		n.splice(local, stream)
 	})
 	if failure != nil {
 		return nil, 0, failure

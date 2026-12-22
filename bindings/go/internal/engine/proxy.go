@@ -90,7 +90,7 @@ func (n *Node) serveProxy(client *net.TCPConn, token string) {
 			return
 		}
 	}
-	splice(client, remote)
+	n.splice(client, remote)
 }
 
 func (n *Node) openTunnel(client *net.TCPConn, token string) (*session.Stream, []byte, error) {

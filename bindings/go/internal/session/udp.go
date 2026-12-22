@@ -61,7 +61,10 @@ type Association struct {
 func (c *conn) associate(qs *quic.Stream, id uint64, f *flow) (*Association, bool) {
 	a := &Association{conn: c, qs: qs, id: id, dialed: f.dialed, flow: f,
 		incoming: make(chan []byte, flowBacklog), done: make(chan struct{})}
-	f.revoke = func(reason *wire.Error) { a.end(reason, wire.ResetNotAllowed) }
+	f.revoke = func(reason *wire.Error) {
+		a.end(reason, wire.ResetNotAllowed)
+		a.discard()
+	}
 	u := &c.udp
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -116,8 +119,25 @@ func (a *Association) end(reason *wire.Error, code quic.StreamErrorCode) {
 	})
 }
 
-// Close ends the association.
-func (a *Association) Close() { a.end(wire.NewError(wire.CodeCancelled), 0) }
+// Close ends the association. What was received and not read is lost.
+func (a *Association) Close() {
+	a.end(wire.NewError(wire.CodeCancelled), 0)
+	a.discard()
+}
+
+// discard gives back the share of the connection's receive budget that unread
+// datagrams hold. Nothing is added once the association has ended. When the
+// peer ends it, what it sent before stays readable.
+func (a *Association) discard() {
+	for {
+		select {
+		case data := <-a.incoming:
+			a.consumed(data)
+		default:
+			return
+		}
+	}
+}
 
 // Done is closed when the association has ended.
 func (a *Association) Done() <-chan struct{} { return a.done }
@@ -146,7 +166,13 @@ func (a *Association) Receive(timeout <-chan time.Time) ([]byte, *wire.Error) {
 	case data := <-a.incoming:
 		return a.consumed(data), nil
 	case <-a.done:
-		return nil, a.reason
+		// The last datagram may have come just before the end.
+		select {
+		case data := <-a.incoming:
+			return a.consumed(data), nil
+		default:
+			return nil, a.reason
+		}
 	case <-timeout:
 		return nil, wire.NewError(wire.CodeTimeout)
 	}

@@ -36,6 +36,9 @@ type Stream struct {
 
 	closing atomic.Bool
 	failed  atomic.Pointer[wire.Error]
+	// revoked is done once access was withdrawn.
+	revoked  context.Context
+	withdraw context.CancelFunc
 	// The flow is released when both directions are over.
 	over atomic.Uint32
 }
@@ -49,6 +52,7 @@ const (
 // many bytes this side has written. The flow still has to be opened.
 func (c *conn) newStream(qs *quic.Stream, f *flow, sent int) *Stream {
 	s := &Stream{conn: c, qs: qs, flow: f}
+	s.revoked, s.withdraw = context.WithCancel(context.Background())
 	f.revoke = s.revoke
 	s.progress = c.tracker.follow(qs.StreamID(), sent, func() { s.end(writeOver) })
 	c.session.mu.Lock()
@@ -76,6 +80,7 @@ func (s *Stream) end(side uint32) {
 func (s *Stream) revoke(reason *wire.Error) {
 	s.failed.CompareAndSwap(nil, reason)
 	s.abort(wire.ResetNotAllowed)
+	s.withdraw()
 }
 
 func (s *Stream) abort(code quic.StreamErrorCode) {
@@ -324,6 +329,9 @@ func (s *Stream) SetWriteDeadline(t time.Time) error { return s.qs.SetWriteDeadl
 // Peer returns the node at the other end. For a routed connection that is the
 // router.
 func (s *Stream) Peer() wire.NodeID { return s.conn.peer }
+
+// OnRevoked calls f when access to the stream is withdrawn.
+func (s *Stream) OnRevoked(f func()) { context.AfterFunc(s.revoked, f) }
 
 // OnBroken calls f once nothing written to the stream can reach the peer any
 // more: it was reset, or its connection ended. Closing the write side is not

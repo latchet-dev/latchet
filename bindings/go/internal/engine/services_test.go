@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"io"
 	"net"
 	"testing"
@@ -36,7 +37,7 @@ func TestSpliceLetsGoOfASilentService(t *testing.T) {
 	backend, service := tcpPair(t)
 	done := make(chan struct{})
 	go func() {
-		splice(halfClosed{stream}, backend)
+		(&Node{ctx: context.Background()}).splice(halfClosed{stream}, backend)
 		close(done)
 	}()
 	io.WriteString(client, "request")
@@ -48,5 +49,49 @@ func TestSpliceLetsGoOfASilentService(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the connection to the service stayed open after its peer left")
+	}
+}
+
+// withdrawn is a stream whose access ends when the channel closes.
+type withdrawn struct {
+	*net.TCPConn
+	at chan struct{}
+}
+
+func (w withdrawn) OnRevoked(f func()) {
+	go func() {
+		<-w.at
+		f()
+	}()
+}
+
+// The service neither reads nor sends, so both directions are blocked.
+func TestSpliceLetsGoOfAStalledService(t *testing.T) {
+	for _, cause := range []string{"access withdrawn", "node stopping"} {
+		client, stream := tcpPair(t)
+		backend, service := tcpPair(t)
+		_ = service.SetReadBuffer(8192)
+		_ = backend.SetWriteBuffer(8192)
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		revoked, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			(&Node{ctx: ctx}).splice(withdrawn{stream, revoked}, backend)
+			close(done)
+		}()
+		_ = client.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+		if _, err := client.Write(make([]byte, 64<<20)); err == nil {
+			t.Fatal("the service was meant to stall the connection")
+		}
+		if cause == "node stopping" {
+			stop()
+		} else {
+			close(revoked)
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the connection to the stalled service stayed open", cause)
+		}
 	}
 }
