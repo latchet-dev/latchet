@@ -176,6 +176,7 @@ fn choose_block(
     if let Some(error) = &read.not_kept {
         warn!(error = %error.message, "the chosen local address block cannot be saved; it may change after a restart");
     }
+    latchet_core::routes::set_own_block(Some(block.cidr()));
     Ok(Chosen {
         block,
         seed: read.seed,

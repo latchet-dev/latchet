@@ -9,15 +9,17 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
 
 use latchet_proto::identity::NodeId;
+use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::limits::{
     MAX_NETMAP_PEERS, MAX_VIA_CONCURRENT_RESOLUTIONS, MAX_VIA_CONNECTIONS_PER_SECOND,
-    MAX_VIA_CONNECTIONS_PER_SOURCE, MAX_VIA_RESOLVED_ADDRESSES, VIA_RESOLVE_TIMEOUT_SECS,
+    MAX_VIA_CONNECTIONS_PER_SOURCE, MAX_VIA_RESOLUTIONS_PER_SOURCE, MAX_VIA_RESOLVED_ADDRESSES,
+    VIA_RESOLVE_TIMEOUT_SECS,
 };
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{self, HostMatch, HostPattern, RouteIn, RouteRefusal, ViaTarget};
@@ -27,6 +29,27 @@ pub const VIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long all attempts for one request may take together.
 pub const VIA_TOTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The range this host's own TUN device answers for, if it has one.
+///
+/// Process wide, like the bypass mark: it describes the host's routing.
+static OWN_BLOCK: RwLock<Option<Ipv4Cidr>> = RwLock::new(None);
+
+/// Names the range this host's own TUN device answers for.
+///
+/// A connection the router opens to an address in it enters the network again
+/// as the router itself, so what the policy gives the router would be open to
+/// every node that may route through it. No route reaches the range.
+pub fn set_own_block(block: Option<Ipv4Cidr>) {
+    *OWN_BLOCK.write().unwrap_or_else(|error| error.into_inner()) = block;
+}
+
+fn in_own_block(ip: Ipv4Addr) -> bool {
+    OWN_BLOCK
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some_and(|block| block.contains(ip))
+}
 
 /// What a router resolved one VIA request into.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +78,7 @@ pub fn decide(
     target: &ViaTarget,
 ) -> Result<RoutePlan, RouteRefusal> {
     match target {
+        ViaTarget::Ip(ip) if in_own_block(*ip) => Err(RouteRefusal::SpecialAddress),
         ViaTarget::Ip(ip) => {
             routes::check_ip_target(routes, src, *ip, proto, port)?;
             Ok(RoutePlan::Ip(*ip))
@@ -77,6 +101,7 @@ pub fn decide_icmp(
     target: &ViaTarget,
 ) -> Result<RoutePlan, RouteRefusal> {
     match target {
+        ViaTarget::Ip(ip) if in_own_block(*ip) => Err(RouteRefusal::SpecialAddress),
         ViaTarget::Ip(ip) => {
             routes::check_ip_icmp_target(routes, src, *ip)?;
             Ok(RoutePlan::Ip(*ip))
@@ -103,6 +128,9 @@ pub fn filter_icmp_addresses(
         .iter()
         .copied()
         .filter(|ip| {
+            if in_own_block(*ip) {
+                return false;
+            }
             if matched == HostMatch::Resolution && !routes::resolved_icmp_in_range(routes, src, *ip)
             {
                 return false;
@@ -147,21 +175,34 @@ fn resolution_slots() -> Arc<tokio::sync::Semaphore> {
     )
 }
 
-/// Resolves a host name exactly once, keeping only IPv4 addresses.
+/// The share of those slots one peer may hold, so a peer whose names resolve
+/// slowly does not take the others' names away.
+fn resolution_shares() -> &'static Arc<SourceLimiter> {
+    static SHARES: OnceLock<Arc<SourceLimiter>> = OnceLock::new();
+    SHARES.get_or_init(|| Arc::new(SourceLimiter::new(MAX_VIA_RESOLUTIONS_PER_SOURCE, u32::MAX)))
+}
+
+/// Resolves a host name exactly once for one peer, keeping only IPv4 addresses.
 ///
 /// The caller must use the addresses this returns and must not resolve again: a
 /// second lookup is what a rebinding attack needs.
-pub async fn resolve(host: &HostPattern) -> Result<Vec<Ipv4Addr>, ResolveError> {
+pub async fn resolve(source: NodeId, host: &HostPattern) -> Result<Vec<Ipv4Addr>, ResolveError> {
     // Refuse instead of queueing: a request refused here fails fast and the
     // peer sees a routed refusal, while an unbounded queue would keep a
     // blocking thread for every request and stall the whole process.
-    let Ok(_slot) = resolution_slots().try_acquire_owned() else {
+    let Some(share) = resolution_shares().try_acquire(source) else {
+        return Err(ResolveError::Busy);
+    };
+    let Ok(slot) = resolution_slots().try_acquire_owned() else {
         return Err(ResolveError::Busy);
     };
     let name = host.as_str().to_owned();
     let looked_up = tokio::time::timeout(
         Duration::from_secs(VIA_RESOLVE_TIMEOUT_SECS),
         tokio::task::spawn_blocking(move || {
+            // The thread is busy until the lookup ends, also when nobody waits
+            // for it any more, so the places are held until then.
+            let _held = (share, slot);
             // Port 0 only satisfies the resolver API; nothing connects to it.
             let addresses: Vec<SocketAddr> = match (name.as_str(), 0u16).to_socket_addrs() {
                 Ok(addresses) => addresses.collect(),
@@ -209,6 +250,9 @@ pub fn filter_addresses(
     addresses
         .iter()
         .filter(|ip| {
+            if in_own_block(**ip) {
+                return false;
+            }
             if matched == HostMatch::Resolution
                 && !routes::resolved_in_range(routes, src, **ip, proto, port)
             {
@@ -519,7 +563,7 @@ mod tests {
         );
         let host = HostPattern::parse("example.com").expect("host name");
         assert_eq!(
-            resolve(&host).await,
+            resolve(key(1), &host).await,
             Err(ResolveError::Busy),
             "a request above the limit is refused instead of waiting for a blocking thread"
         );
@@ -528,6 +572,49 @@ mod tests {
             super::resolution_slots().available_permits() > 0,
             "the slots are returned after a refusal path is not taken"
         );
+    }
+
+    #[tokio::test]
+    async fn one_peer_does_not_hold_every_resolution() {
+        let host = HostPattern::parse("localhost.localdomain").expect("host name");
+        let held: Vec<_> =
+            std::iter::from_fn(|| super::resolution_shares().try_acquire(key(41))).collect();
+        assert_eq!(held.len(), MAX_VIA_RESOLUTIONS_PER_SOURCE);
+        assert_eq!(resolve(key(41), &host).await, Err(ResolveError::Busy));
+        assert_ne!(resolve(key(42), &host).await, Err(ResolveError::Busy));
+        drop(held);
+        assert_ne!(resolve(key(41), &host).await, Err(ResolveError::Busy));
+    }
+
+    /// A router that is on the network through a TUN device of its own must not
+    /// dial into that device for a peer: the far end would see the router.
+    #[test]
+    fn no_route_reaches_the_routers_own_tun_block() {
+        let source = key(1);
+        let own = Ipv4Addr::new(198, 19, 7, 7);
+        let other = Ipv4Addr::new(198, 18, 7, 7);
+        let routes = vec![
+            route(&[source], &["0.0.0.0/0"], &["tcp:443"]),
+            route(&[source], &["198.19.0.0/16"], &["tcp:443"]),
+        ];
+        let allowed = || {
+            let literal = [own, other]
+                .map(|ip| decide(&routes, source, Proto::Tcp, 443, &ViaTarget::Ip(ip)).is_ok());
+            let resolved = filter_addresses(
+                &routes,
+                source,
+                Proto::Tcp,
+                443,
+                HostMatch::Resolution,
+                &[own, other],
+            );
+            (literal, resolved.len())
+        };
+        assert_eq!(allowed(), ([true, true], 2));
+        set_own_block(Some(Ipv4Cidr::new(Ipv4Addr::new(198, 19, 0, 0), 16)));
+        let with_block = allowed();
+        set_own_block(None);
+        assert_eq!(with_block, ([false, true], 1));
     }
 
     #[cfg(feature = "daemon")]

@@ -3573,6 +3573,15 @@ impl Inner {
         Ok(())
     }
 
+    /// True while the map in force lets the peer route to the target.
+    #[cfg(feature = "router")]
+    fn still_routed(&self, peer: NodeId, proto: Proto, port: u16, target: &ViaTarget) -> bool {
+        self.netmap
+            .peer(peer.as_bytes())
+            .is_some_and(|entry| !entry.paused)
+            && router::decide(&self.routes_in(), peer, proto, port, target).is_ok()
+    }
+
     /// The addresses the router may contact for one request, after the route
     /// checks and, for a name, after the one resolution.
     #[cfg(feature = "router")]
@@ -3587,7 +3596,7 @@ impl Inner {
         match plan {
             RoutePlan::Ip(ip) => Ok(vec![std::net::SocketAddr::from((*ip, port))]),
             RoutePlan::Host { host, matched } => {
-                let addresses = router::resolve(host).await.map_err(|reason| {
+                let addresses = router::resolve(src, host).await.map_err(|reason| {
                     debug!(
                         reason = reason.as_str(),
                         host = %host,
@@ -4302,6 +4311,21 @@ impl Inner {
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         }
+        let shared =
+            self.streams
+                .register(peer, Proto::Udp, port, Direction::Accepted, state.clone());
+        // Register before rechecking, and before the answer that may have to
+        // wait for the peer, so a concurrent map change either denies the open
+        // here or finds the association in its enforcement pass.
+        if !self
+            .netmap
+            .peer(&peer)
+            .is_some_and(|p| !p.paused && p.allow_in.allows(Proto::Udp, port))
+        {
+            state.remove_flow(false, flow_id);
+            answer_status(&mut send, StreamStatus::PolicyDenied).await;
+            return;
+        }
         let reply = match (UdpAssocReply::Accepted { flow_id }).encode() {
             Ok(reply) => reply,
             Err(_) => {
@@ -4314,13 +4338,6 @@ impl Inner {
             state.remove_flow(false, flow_id);
             return;
         }
-        let shared = self.streams.register(
-            *peer_entry.key.as_bytes(),
-            Proto::Udp,
-            port,
-            Direction::Accepted,
-            state.clone(),
-        );
         let spawn = self.spawner();
         let lifetime = spawn_udp_lifetime(
             send,
@@ -4505,17 +4522,30 @@ impl Inner {
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         };
-        if !answer_status(&mut send, StreamStatus::Success).await {
-            return;
-        }
-        let shared =
-            self.streams
-                .register_via(peer, Proto::Tcp, port, Direction::Accepted, target, state);
+        let shared = self.streams.register_via(
+            peer,
+            Proto::Tcp,
+            port,
+            Direction::Accepted,
+            target.clone(),
+            state,
+        );
         // The gate tracks the stream it admitted, so a revocation or an
         // expiry closes it within the specification's five second budget.
         #[cfg(feature = "cross-org")]
         if let (Some(gate), Some((grant, gate_target))) = (gate.as_ref(), cross_org_grant) {
             gate.register_stream(grant, peer_id, gate_target, port, &shared);
+        }
+        // Resolving and connecting took time, and the answer may have to wait
+        // for the peer. A map change since the check above either denies the
+        // open here or finds the registered stream in its enforcement pass.
+        if !self.still_routed(peer_id, Proto::Tcp, port, &target) {
+            self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
+            answer_status(&mut send, StreamStatus::PolicyDenied).await;
+            return;
+        }
+        if !answer_status(&mut send, StreamStatus::Success).await {
+            return;
         }
         let mut app = TcpStream::new(shared, send, recv, self.spawner());
         let mut stream = stream;
@@ -4605,7 +4635,7 @@ impl Inner {
                 ip
             }
             router::RoutePlan::Host { host, matched } => {
-                let Ok(resolved) = router::resolve(&host).await else {
+                let Ok(resolved) = router::resolve(peer_id, &host).await else {
                     answer_status(&mut send, StreamStatus::TargetUnreachable).await;
                     return;
                 };
@@ -4721,6 +4751,21 @@ impl Inner {
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         }
+        let shared = self.streams.register_via(
+            peer,
+            Proto::Udp,
+            port,
+            Direction::Accepted,
+            target.clone(),
+            state.clone(),
+        );
+        // As for a routed TCP stream: registered first, then checked again.
+        if !self.still_routed(peer_id, Proto::Udp, port, &target) {
+            state.remove_flow(false, flow_id);
+            self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
+            answer_status(&mut send, StreamStatus::PolicyDenied).await;
+            return;
+        }
         let reply = match (UdpAssocReply::Accepted { flow_id }).encode() {
             Ok(reply) => reply,
             Err(_) => {
@@ -4733,14 +4778,6 @@ impl Inner {
             state.remove_flow(false, flow_id);
             return;
         }
-        let shared = self.streams.register_via(
-            peer,
-            Proto::Udp,
-            port,
-            Direction::Accepted,
-            target,
-            state.clone(),
-        );
         let spawn = self.spawner();
         spawn_udp_via(
             shared, send, recv, state, socket, flow_id, incoming, conn, permit, &spawn,

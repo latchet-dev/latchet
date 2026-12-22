@@ -569,6 +569,84 @@ async fn a_router_switched_off_refuses_the_next_routed_request() {
     assert_eq!(status, StreamStatus::PortNotPublished.as_byte());
 }
 
+/// Connecting to a routed target can take seconds. A map that takes the route
+/// away in the meantime has to stop the request, although no stream existed yet
+/// when the map was enforced.
+#[cfg(all(feature = "router", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_removed_while_its_target_connects_opens_nothing() {
+    // A full accept queue keeps the router's connection attempt waiting.
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    socket
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("bind");
+    let target = socket.listen(1).expect("listen");
+    let address = target.local_addr().expect("address");
+    let mut waiting = Vec::new();
+    while let Ok(stream) = timeout(
+        Duration::from_millis(300),
+        tokio::net::TcpStream::connect(address),
+    )
+    .await
+    {
+        waiting.push(stream.expect("fill the accept queue"));
+    }
+
+    let plan = NodePlan::new("router");
+    let pair = acceptor_and_raw(plan.clone()).await;
+    let map = |version, open: bool| {
+        let mut map = build_map(
+            version,
+            pair.acceptor.key(),
+            &plan,
+            pair.raw.key(),
+            &NodePlan::new("raw"),
+        );
+        map.self_node.routes_in = Some(if open {
+            vec![RouteIn {
+                name: "local".to_owned(),
+                src: vec![NodeId::from_bytes(pair.raw.key())],
+                targets: vec![RouteTarget::parse("127.0.0.0/8").expect("target")],
+                ports: AllowList::canonicalise(vec![tcp(address.port())]),
+            }]
+        } else {
+            Vec::new()
+        });
+        map
+    };
+    pair.acceptor
+        .layer
+        .update_netmap(&map(2, true))
+        .expect("open the route");
+    pair.acceptor.layer.set_router(true);
+
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open routed stream");
+    let header = StreamHeader::TcpConnectVia {
+        port: address.port(),
+        target: ViaTarget::Ip(Ipv4Addr::LOCALHOST),
+    }
+    .encode();
+    write_header(&mut send, &header).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    pair.acceptor
+        .layer
+        .update_netmap(&map(3, false))
+        .expect("remove the route");
+    let accepting = tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        while let Ok((stream, _)) = target.accept().await {
+            accepted.push(stream);
+        }
+    });
+    assert_eq!(
+        read_status(&mut recv).await,
+        StreamStatus::PolicyDenied.as_byte()
+    );
+    accepting.abort();
+}
+
 #[cfg(all(feature = "router", feature = "cross-org"))]
 #[tokio::test]
 async fn routed_udp_is_denied_and_counted_by_a_cross_org_connector() {
