@@ -8,6 +8,7 @@
 #     nodes, transfers 100 MB with a SHA-256 check, serves and calls HTTP,
 #     forwards a local port, exposes a local service and whois-es the peer, and
 #     opens and closes 1000 connections while watching descriptors and memory;
+#   - the same suite with the node written in Go instead of the C library;
 #   - Rust, Python, Node and the CLI dialling the Go node;
 #   - the quick start in a fresh golang container.
 #
@@ -391,24 +392,30 @@ peers=""
 [ "$python_ready" = true ] && peers="${peers}pyecho:$PYTHON_ECHO_PORT;"
 [ "$node_ready" = true ] && peers="${peers}nodeecho:$NODE_ECHO_PORT;"
 [ "$cli_ready" = true ] && peers="${peers}clinode:$CLI_EXPOSE_PORT;"
-docker rm -f "${PREFIX}tests" >/dev/null 2>&1 || true
-if timeout 1800 docker run -e LATCHET_DATA_PLANE_THREAD --rm --name "${PREFIX}tests" --network "$NETWORK" \
-    -v "$GO_DIR":/app:ro -v "$SECRETS":/lab-secrets:ro -w /app \
-    -e LATCHET_LAB=1 \
-    -e LATCHET_ECHO_TARGET=rustecho -e LATCHET_ECHO_PORT="$ECHO_PORT" \
-    -e LATCHET_HTTP_PORT="$HTTP_PORT" -e LATCHET_EXPOSE_PORT="$EXPOSE_PORT" \
-    -e LATCHET_LISTENER_PORT="$LISTENER_PORT" \
-    -e LATCHET_FORWARD_TARGET_PORT="$FORWARD_OVERLAY_PORT" \
-    -e LATCHET_FORWARD_LOCAL_PORT="$FORWARD_LOCAL_PORT" \
-    -e LATCHET_TRANSFER_BYTES="$TRANSFER_BYTES" \
-    -e LATCHET_LEAK_CYCLES=1000 \
-    -e LATCHET_PEERS="$peers" \
-    "$GO_IMAGE" bash -c 'LATCHET_JOIN="$(cat /lab-secrets/join.token)" CGO_ENABLED=1 go test -race -count=1 -v ./...' \
-    >/tmp/s16-go-test.log 2>&1; then
-    go_status=0
-else
-    go_status=$?
-fi
+# Runs the suite and keeps its status in go_status: go_suite LOG [go test flags...]
+go_suite() {
+    local log="$1"
+    shift
+    docker rm -f "${PREFIX}tests" >/dev/null 2>&1 || true
+    if timeout 1800 docker run -e LATCHET_DATA_PLANE_THREAD --rm --name "${PREFIX}tests" --network "$NETWORK" \
+        -v "$GO_DIR":/app:ro -v "$SECRETS":/lab-secrets:ro -w /app \
+        -e LATCHET_LAB=1 \
+        -e LATCHET_ECHO_TARGET=rustecho -e LATCHET_ECHO_PORT="$ECHO_PORT" \
+        -e LATCHET_HTTP_PORT="$HTTP_PORT" -e LATCHET_EXPOSE_PORT="$EXPOSE_PORT" \
+        -e LATCHET_LISTENER_PORT="$LISTENER_PORT" \
+        -e LATCHET_FORWARD_TARGET_PORT="$FORWARD_OVERLAY_PORT" \
+        -e LATCHET_FORWARD_LOCAL_PORT="$FORWARD_LOCAL_PORT" \
+        -e LATCHET_TRANSFER_BYTES="$TRANSFER_BYTES" \
+        -e LATCHET_LEAK_CYCLES=1000 \
+        -e LATCHET_PEERS="$peers" \
+        "$GO_IMAGE" bash -c 'LATCHET_JOIN="$(cat /lab-secrets/join.token)" CGO_ENABLED=1 go test -race -count=1 -v '"$*"' ./...' \
+        >"$log" 2>&1; then
+        go_status=0
+    else
+        go_status=$?
+    fi
+}
+go_suite /tmp/s16-go-test.log
 if [ "$go_status" -ne 0 ] || grep -q 'DATA RACE' /tmp/s16-go-test.log; then
     fail_step "go-test-race" "status=$go_status $(grep -E '^(--- FAIL|FAIL|DATA RACE)' /tmp/s16-go-test.log | head -3 | tr '\n' ' ')"
 else
@@ -439,6 +446,16 @@ if grep -q 'transferred 104857600 bytes' /tmp/s16-go-test.log; then
     pass_step "transfer-100mb"
 else
     fail_step "transfer-100mb" "the 100 MB transfer did not report"
+fi
+
+# The same suite with the node written in Go. The race detector needs cgo, so a
+# tag selects that node instead of CGO_ENABLED=0.
+progress "running the Go network test suite against the node written in Go"
+go_suite /tmp/s16-go-pure-test.log -tags latchet_purego
+if [ "$go_status" -ne 0 ] || grep -q 'DATA RACE' /tmp/s16-go-pure-test.log; then
+    fail_step "go-pure-test-race" "status=$go_status $(grep -E '^(--- FAIL|FAIL|DATA RACE)' /tmp/s16-go-pure-test.log | head -3 | tr '\n' ' ')"
+else
+    pass_step "go-pure-tests-$(grep -c '^--- PASS' /tmp/s16-go-pure-test.log)"
 fi
 
 # --- the other languages dial the Go node -----------------------------------
