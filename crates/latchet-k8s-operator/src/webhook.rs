@@ -13,7 +13,10 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use latchet_proto::{discovery::JoinCredential, identity::NodeName, limits::MAX_JOIN_TOKEN_LEN};
 use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig};
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -502,12 +505,16 @@ async fn skip_reason(
     "The admission webhook was not called or did not answer when the Pod was created, for example while the operator was starting.".into()
 }
 
+/// How long a Pod without its sidecar counts as reported.
+const REPORT_AGAIN: Duration = Duration::from_secs(30 * 60);
+
 async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
     let base = format!("/api/v1/namespaces/{ns}");
     // Two 3 MiB Pods plus the list envelope fit the 8 MiB client limit.
     let mut cursor = String::new();
-    // The reason is worked out once per Pod.
-    let mut reported = std::collections::BTreeSet::new();
+    // The reason is worked out once per Pod, then again now and then: the
+    // cluster drops an Event after a while, one hour by default.
+    let mut reported = std::collections::BTreeMap::<String, Instant>::new();
     loop {
         let path = format!(
             "{base}/pods?limit=2&continue={}",
@@ -540,7 +547,10 @@ async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
                 let Some(name) = meta["name"].as_str().filter(|s| s.len() <= 253) else {
                     continue;
                 };
-                if reported.contains(uid) {
+                if reported
+                    .get(uid)
+                    .is_some_and(|at| at.elapsed() < REPORT_AGAIN)
+                {
                     continue;
                 }
                 let why = skip_reason(&api, &cfg, &ns, pod, uid).await;
@@ -563,7 +573,7 @@ async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
                     if reported.len() >= 1024 {
                         reported.clear();
                     }
-                    reported.insert(uid.to_owned());
+                    reported.insert(uid.to_owned(), Instant::now());
                 }
             }
             if let Some(next) = resp.body["metadata"]["continue"]
