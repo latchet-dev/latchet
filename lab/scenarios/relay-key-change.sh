@@ -3,8 +3,9 @@
 # server restarts. The built-in relay takes a new key on every start, so a node
 # has to notice that the relay it knows came back as a different one.
 #
-# The dialer sits behind symmetric NAT, which leaves the relay as the only path,
-# and it is a new process each time: only the listener lives through the restart.
+# The listener's host drops UDP to anywhere but the relay, so the relay is the only
+# path. The dialer is a new process each time: only the listener lives through the
+# restart.
 # Usage: lab/scenarios/relay-key-change.sh
 set -uo pipefail
 source "$(dirname "$0")/../lib.sh"
@@ -41,8 +42,15 @@ relay_key() {
 }
 dial() {
     lab_compose exec -T node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) timeout 60 $DIAL --target api --port 8000 --bytes 65536 --timeout 40 >/tmp/dial.log 2>&1"
-    lab_compose exec -T node_b grep -qF '"match":true' /tmp/dial.log
+    lab_compose exec -T node_b grep -qF '"match":true' /tmp/dial.log || return 1
+    lab_compose exec -T node_b grep -qF '"path":"relay:' /tmp/dial.log ||
+        fail "the transfer did not use the relay, so this run proves nothing"
 }
+
+lab_compose exec -T node_a sh -c "nft add table inet relayonly &&
+    nft 'add chain inet relayonly out { type filter hook output priority 0; }' &&
+    nft 'add rule inet relayonly out ip daddr != ${LAB_NET_WAN}.20 udp dport != 53 drop' &&
+    nft 'add rule inet relayonly out ip6 version 6 udp dport != 53 drop'" || fail "could not block the direct path"
 
 lab_server_start || fail "the server did not start"
 lab_wait_for_text node_wan /tmp/server.log "embedded relay listening" 30 || fail "the relay did not start"
