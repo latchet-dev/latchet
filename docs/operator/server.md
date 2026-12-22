@@ -22,6 +22,10 @@ without building from source, extract `/usr/local/bin/latchet-server` (or
 cargo build --release -p latchet-server -p latchet-relay
 ```
 
+A binary copied out of an image needs glibc 2.31 or newer (2.34 on riscv64). On
+an older system or one without glibc, such as Alpine, it fails to start with
+`not found`; run the container image there instead.
+
 Create the network once, on a host that nodes can reach, then run the server:
 
 ```sh
@@ -29,8 +33,8 @@ latchet-server --data /var/lib/latchet init --advertise net.example.com
 latchet-server --data /var/lib/latchet run
 ```
 
-`run` needs an initialized data directory: on an empty one it stops with
-`The server key could not be loaded`.
+`run` needs an initialized data directory: on an empty one it stops and prints
+the `init` command to run first.
 
 With the container image, keep the data directory in a volume, run `init` once,
 then start the server:
@@ -46,12 +50,19 @@ The image runs as uid `10001`. To bind-mount a host directory instead of a named
 volume, first `chown 10001:10001` it. Run the administration commands inside the
 container, for example
 `docker exec latchet-server latchet-server --data /data admin key create --tags web`.
+The image keeps its data in `/data`, so use `--data /data` wherever this page
+shows `--data /var/lib/latchet`.
 
 `init` prints the server key, the first join key ID (`k1`), and the first join
 key (`--json` prints them as `server_key`, `join_key_id`, and `join_key`).
 `--advertise` is the hostname, IP address, or `host:port` written into join
 keys (when the port is omitted, the `--listen` port is used); repeat it for a
 standby (see [Running a standby control plane](../reference/cold-standby.md)).
+Without it the join key points at `localhost` and works only on the server host.
+
+The first join key can be used by any number of machines and does not expire.
+Once your first machines have joined, revoke it with `admin key revoke k1`. In a
+network created with `--lock`, the first join key admits one node.
 
 An unpublished port on a node is unreachable, and access rules decide which
 nodes can reach a published port. A network created by `latchet-server init`
@@ -65,11 +76,17 @@ Open TCP 7300 for nodes to reach the server, and UDP and TCP 7301 for the
 built-in relay. Run `latchet-server run` under systemd or another supervisor.
 
 Make a join key for each node or group of nodes and install the nodes with it
-([Install a Latchet node](install.md)):
+([Install a Latchet node](install.md)). A key admits one node unless you pass
+`--reusable`, so a key shared by several machines needs it:
 
 ```sh
-latchet-server --data /var/lib/latchet admin key create --tags web
+latchet-server --data /var/lib/latchet admin key create --tags web --reusable
 ```
+
+`admin node remove <node-name>` takes a node out of the network. A machine that
+still has a join key that can admit nodes joins again as a new node, so revoke
+that key too with `admin key revoke <key-id>`; the remove command prints the id
+when this applies.
 
 To change the domain suffix that node names live under (default
 `latchet.internal`), run `admin suffix set <suffix>` (for example
@@ -187,6 +204,30 @@ latchet-server restore --from backup.json --data /var/lib/latchet
 
 Pass `--force` to overwrite a non-empty directory. For cold-standby failover,
 see [Running a standby control plane](../reference/cold-standby.md).
+
+With Docker Compose, write the backup inside the data volume, which the server
+can write to, then copy it to the host:
+
+```sh
+docker compose -f packaging/docker/compose.yml exec server latchet-server \
+    --data /data admin backup --out /data/backup.json
+docker compose -f packaging/docker/compose.yml cp server:/data/backup.json backup.json
+```
+
+To restore that file, stop the server, stream the file back into the volume so
+that the server's user owns it, restore, and start again:
+
+```sh
+docker compose -f packaging/docker/compose.yml stop server
+docker compose -f packaging/docker/compose.yml run --rm -T --entrypoint sh server \
+    -c 'umask 077; cat > /data/restore.json' < backup.json
+docker compose -f packaging/docker/compose.yml run --rm server \
+    --data /data restore --from /data/restore.json --force
+docker compose -f packaging/docker/compose.yml up -d server
+```
+
+The two copies left in the volume, `/data/backup.json` and `/data/restore.json`,
+are as sensitive as the server key.
 
 ## Exporting connection events
 
