@@ -275,12 +275,13 @@ func (s *Session) admit(ctx context.Context, info *quic.ClientInfo) (context.Con
 	ctx, cancel := context.WithCancel(ctx)
 	a := &admission{peer: peer, verified: info.AddrVerified, started: time.Now(), cancel: cancel}
 	s.handshakes[peer] = a
-	context.AfterFunc(ctx, func() { s.release(a) })
+	context.AfterFunc(ctx, func() { s.vacate(a) })
 	ctx, _ = withTracker(ctx)
 	return context.WithValue(ctx, admissionKey{}, a), nil
 }
 
-func (s *Session) release(a *admission) {
+// vacate gives the place of a handshake back.
+func (s *Session) vacate(a *admission) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.handshakes[a.peer] == a {
@@ -295,7 +296,7 @@ func (s *Session) accept() {
 			return
 		}
 		if a, ok := qc.Context().Value(admissionKey{}).(*admission); ok {
-			s.release(a)
+			s.vacate(a)
 		}
 		key, err := identity.ConnectedPeer(qc.ConnectionState().TLS)
 		// The address names a peer too; both have to be the same one, or

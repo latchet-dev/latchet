@@ -761,6 +761,57 @@ func TestBacklogIsBounded(t *testing.T) {
 	expect(t, err, wire.CodePeerUnreachable)
 }
 
+// Somebody who writes a peer's address on their packets must not keep that peer
+// out for as long as a handshake may take.
+func TestAForgedFirstPacketDoesNotShutOutThePeer(t *testing.T) {
+	service, client := pair(t)
+	service.Session.mu.Lock()
+	forged := &admission{peer: client.id.ID, started: time.Now(), cancel: func() {}}
+	service.handshakes[client.id.ID] = forged
+	service.Session.mu.Unlock()
+	listener, err := service.ListenTCP(80, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := client.DialTCP(ctx, service.id.ID, 80, false); err != nil {
+		t.Fatalf("the peer is shut out: %v", err)
+	}
+}
+
+// Peers that never answer fill every place; one that does still gets in, and
+// one that proved its address is not pushed out again.
+func TestAFullTableGivesWayToAPeerThatAnswers(t *testing.T) {
+	service, client := pair(t)
+	var cancelled []int
+	service.Session.mu.Lock()
+	for i := 0; i < maxHandshakes; i++ {
+		a := &admission{peer: wire.NodeID{byte(i + 1)}, started: time.Unix(int64(i), 0), cancel: func() { cancelled = append(cancelled, i) }}
+		service.handshakes[a.peer] = a
+	}
+	service.Session.mu.Unlock()
+	from := service.path.Addr(client.id.ID)
+	if !service.contended(from) {
+		t.Fatal("a full table does not ask for proof of address")
+	}
+	if _, err := service.admit(context.Background(), &quic.ClientInfo{RemoteAddr: from}); err == nil {
+		t.Fatal("an unproven address took a place")
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	if _, err := service.admit(ctx, &quic.ClientInfo{RemoteAddr: from, AddrVerified: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(cancelled) != 1 || cancelled[0] != 0 {
+		t.Fatalf("ended %v, not only the oldest", cancelled)
+	}
+	if _, err := service.admit(ctx, &quic.ClientInfo{RemoteAddr: from, AddrVerified: true}); err == nil {
+		t.Fatal("a second handshake pushed out a proven one")
+	}
+}
+
 // A failed handshake gives its slot back.
 func TestHandshakeSlotsAreReturned(t *testing.T) {
 	f := newFabric(t)
