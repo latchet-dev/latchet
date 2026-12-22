@@ -190,8 +190,9 @@ func (l *Listener) Accept(timeout <-chan time.Time) (*session.Incoming, *wire.Er
 // Close withdraws the port. Connections that were accepted stay open.
 func (l *Listener) Close() {
 	l.once.Do(func() {
-		l.listener.Close()
+		// First, so that it cannot withdraw the port of the next listener.
 		l.node.withdraw(service{wire.TCP, l.listener.Port()})
+		l.listener.Close()
 	})
 }
 

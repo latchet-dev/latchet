@@ -146,6 +146,8 @@ func (l *UDPListener) Send(peer wire.NodeID, data []byte) *wire.Error {
 func (l *UDPListener) Close() {
 	l.once.Do(func() {
 		close(l.done)
+		// First, so that it cannot withdraw the port of the next listener.
+		l.node.withdraw(service{wire.UDP, l.listener.Port()})
 		l.listener.Close()
 		l.mu.Lock()
 		var open []*session.Association
@@ -156,7 +158,6 @@ func (l *UDPListener) Close() {
 		for _, a := range open {
 			a.Close()
 		}
-		l.node.withdraw(service{wire.UDP, l.listener.Port()})
 	})
 }
 
@@ -230,7 +231,8 @@ func (s *UDPSocket) follow(current *session.Association) {
 			}
 		}
 	}
-	if !n.run(func() { watch(current) }) {
+	first := current
+	if !n.run(func() { watch(first) }) {
 		return
 	}
 	for {

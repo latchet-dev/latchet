@@ -102,8 +102,12 @@ type Node struct {
 	silent       bool
 	published    map[service]bool
 	dirty        bool
-	replicas     replicas
-	whois        map[string]*wire.Peer
+	// sending counts the port lists on their way, and overlapped is set when
+	// there was more than one.
+	sending    int
+	overlapped bool
+	replicas   replicas
+	whois      map[string]*wire.Peer
 
 	stopping sync.Once
 	stopped  chan struct{}
@@ -364,9 +368,11 @@ func (n *Node) startupTimedOut(refused string) *wire.Error {
 		// A node that registered before has no use for a join key, so its
 		// failure to start is a failure to reach the server.
 		var servers []string
+		n.mu.Lock()
 		for _, endpoint := range n.endpoints {
 			servers = append(servers, endpoint.String())
 		}
+		n.mu.Unlock()
 		via := ""
 		if n.proxy != nil {
 			via = " through an outbound proxy"

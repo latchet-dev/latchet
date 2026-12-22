@@ -126,7 +126,25 @@ func (n *Node) setHealth(s service, available bool) {
 	}
 }
 
+// sendServices sends the current list. Lists sent at the same time can arrive
+// in any order, so the last of them has the list sent once more.
 func (n *Node) sendServices(ctx context.Context) *wire.Error {
+	n.mu.Lock()
+	n.sending++
+	n.overlapped = n.overlapped || n.sending > 1
+	n.mu.Unlock()
+	defer func() {
+		n.mu.Lock()
+		n.sending--
+		again := n.sending == 0 && n.overlapped
+		if again {
+			n.overlapped = false
+		}
+		n.mu.Unlock()
+		if again {
+			n.markDirty()
+		}
+	}()
 	for attempt := 0; ; attempt++ {
 		_, err := n.request(ctx, "set_services", n.serviceSnapshot())
 		if err == nil || err.Code != wire.CodeRateLimited || attempt == limitedRetries {
