@@ -1,4 +1,4 @@
-<!-- source-sha256: 2d1ad462e652c8f02a444db16efd1acf8812743a939c06e96b3762b8e9e0d18d -->
+<!-- source-sha256: ee119c33318cc43a1370c240683bfea22aae5ffd0ea013de37921afa10bc42f9 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -174,10 +174,12 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 
 用官方镜像 `ghcr.io/latchet-dev/latchet:latest`，首次启动时设置 `LATCHET_JOIN`。镜像有 amd64、arm64、riscv64 三种架构，默认以非 root 用户 `latchet`（uid `10001`）运行，环境变量 `LATCHET_STATE_DIR` 默认指向 `/var/lib/latchet`（属主 `10001:10001`）。把命名卷挂到 `/var/lib/latchet` 就能在重建容器时保留节点身份；如果改用宿主机目录挂载或自定义 `--state-dir`，请先对该目录执行 `chown 10001:10001`。
 
-发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明：
+发布的服务、本地转发和路由开关，用环境变量（`LATCHET_EXPOSE`、`LATCHET_FORWARD`、`LATCHET_ROUTER`）或挂载的配置文件（`LATCHET_CONFIG`）声明。要用容器名连到另一个容器（例子里的 `app`），先把两者放进同一个 Docker 网络：
 
 ~~~sh
-docker run -d --name latchet --restart unless-stopped \
+docker network create web
+docker network connect web app
+docker run -d --name latchet --restart unless-stopped --network web \
     --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     -e LATCHET_JOIN \
     -e LATCHET_NAME=web \
@@ -325,6 +327,18 @@ Docker 重启容器时会重建它的网络命名空间，所以重启 `latchet`
 ## Kubernetes
 
 见[在 Kubernetes 里运行 Latchet 节点](kubernetes.md)。
+
+## 只装命令行工具
+
+只要 `latchet` 这个程序，不要后台服务，也不走浏览器登录（例如接入你自己的服务器），就自己下载压缩包：
+
+~~~sh
+curl -fsSLO https://get.latchet.dev/<version>/latchet-linux-amd64.tar.gz
+tar -xzf latchet-linux-amd64.tar.gz latchet
+sudo install -m 755 latchet /usr/local/bin/latchet
+~~~
+
+压缩包按 `latchet-<系统>-<架构>.tar.gz` 命名：系统是 `linux` 或 `darwin`，架构是 `amd64`、`arm64`，Linux 另有 `riscv64`。Alpine 用带 `-musl` 的包。解压前怎么核对，见[校验发布包](../verify.md)。
 
 ## 校验下载包
 

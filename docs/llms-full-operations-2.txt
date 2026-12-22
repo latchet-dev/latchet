@@ -268,10 +268,13 @@ that directory first.
 
 Declare exposed services, local forwards, and router consent through environment
 variables (`LATCHET_EXPOSE`, `LATCHET_FORWARD`, `LATCHET_ROUTER`) or a mounted
-config file (`LATCHET_CONFIG`):
+config file (`LATCHET_CONFIG`). To reach another container by name, `app` in this
+example, put both on the same Docker network:
 
 ~~~sh
-docker run -d --name latchet --restart unless-stopped \
+docker network create web
+docker network connect web app
+docker run -d --name latchet --restart unless-stopped --network web \
     --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     -e LATCHET_JOIN \
     -e LATCHET_NAME=web \
@@ -441,6 +444,22 @@ restarts, restart attached `service:latchet` containers after restarting
 ## Kubernetes
 
 See [Run a Latchet node in Kubernetes](operator/kubernetes.md).
+
+## Install only the command-line tool
+
+To get the `latchet` program without a background service or a browser login,
+for example to join a network on your own server, download the archive yourself:
+
+~~~sh
+curl -fsSLO https://get.latchet.dev/<version>/latchet-linux-amd64.tar.gz
+tar -xzf latchet-linux-amd64.tar.gz latchet
+sudo install -m 755 latchet /usr/local/bin/latchet
+~~~
+
+Archives are named `latchet-<system>-<architecture>.tar.gz`: `linux` or `darwin`,
+then `amd64`, `arm64` or, on Linux only, `riscv64`. On Alpine, use the
+`-musl` archives. [Verify a release package](verify.md) shows how to check a
+download before you unpack it.
 
 ## Verify the download
 

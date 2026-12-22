@@ -1641,9 +1641,11 @@ in [Browser access](reference/browser-access.md).
 
 ## What you must handle yourself
 
-**DNS.** A resolver on your LAN or on this machine keeps working, since its
-route is more specific than the default route. A public resolver is reached
-through the exit node, so allow `udp:53` in the route.
+**DNS.** Queries to a resolver on your LAN keep going there, since its route is
+more specific than the default route. Queries to a public resolver go through
+the exit node, so allow `udp:53` in the route. A resolver on this machine, such
+as systemd-resolved, passes queries on; what counts is the server it uses, which
+`resolvectl status` shows.
 
 **IPv6.** The exit route covers IPv4 only. IPv6 traffic leaves through the
 normal network, outside the tunnel. Turn it off while the tunnel is up:
