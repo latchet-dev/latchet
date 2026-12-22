@@ -855,23 +855,43 @@ pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
             None
         }
     };
+    // The probes have to leave the tunnel the way the daemon's own sockets do.
+    if let Some(mark) = inputs.snapshot.bypass_mark {
+        if let Err(error) = latchet_core::egress::set_bypass_mark(mark) {
+            checks.push(Check::warn(
+                "relay-route",
+                format!("The relay probe below goes through the tunnel, because this user may not mark sockets: {error}."),
+                String::from("Run latchet doctor with sudo."),
+            ));
+        }
+    }
     checks.push(token_check(&inputs));
     let registered = inputs.snapshot.status.control.is_registered();
+    // A running daemon keeps using its last network map while the control
+    // server is away, so what depends on the map can still be checked.
+    let mapped = registered || (inputs.mode == "daemon" && inputs.snapshot.self_node.is_some());
     checks.push(control_check(&inputs.snapshot));
     if let Some(proxy) = proxy.as_ref() {
         checks.push(proxy_check(&inputs.snapshot, proxy, proxy_from_daemon_with_auth).await);
     }
-    checks.push(relay_check(&inputs.snapshot, registered, proxy.as_ref()).await);
-    checks.push(path_check(&inputs.snapshot, registered));
-    checks.push(policy_check(&inputs.snapshot, registered));
-    checks.push(services_check(&inputs.snapshot, registered, prober).await);
+    let relay = relay_check(&inputs.snapshot, mapped, proxy.as_ref()).await;
+    let relay_down = relay.verdict == Verdict::Fail;
+    checks.push(relay);
+    checks.push(path_check(&inputs.snapshot, mapped, relay_down));
+    checks.push(policy_check(&inputs.snapshot, mapped));
+    checks.push(services_check(&inputs.snapshot, mapped, prober).await);
     for target in &inputs.targets {
         checks.push(connect_check(&inputs.snapshot, &inputs.mode, target, prober).await);
     }
-    checks.extend(route_checks(&inputs.snapshot, registered));
+    checks.extend(route_checks(&inputs.snapshot, mapped));
     checks.extend(access_checks(&inputs.snapshot));
     checks.extend(tun_checks(&inputs.snapshot));
     checks.extend(dns_checks(&inputs.snapshot));
+    for check in &mut checks {
+        if check.hint == ErrorCode::Timeout.hint() {
+            check.hint = String::from(crate::cli::TIMEOUT_HINT);
+        }
+    }
     let ok = checks.iter().all(|check| check.verdict != Verdict::Fail);
     let access = &inputs.snapshot.status.access;
     Report {
@@ -1158,7 +1178,7 @@ async fn probe_relay(address: &str, node: NodeId) -> Result<Duration, String> {
     let address: SocketAddr = address
         .parse()
         .map_err(|_| format!("{address} is not an address"))?;
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
+    let socket = latchet_core::egress::bind_udp("0.0.0.0:0")
         .await
         .map_err(|error| error.to_string())?;
     socket
@@ -1189,7 +1209,7 @@ async fn probe_relay(address: &str, node: NodeId) -> Result<Duration, String> {
     }).await.map_err(|_| String::from("no answer in time"))?
 }
 
-fn path_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
+fn path_check(snapshot: &DoctorSnapshot, registered: bool, relay_down: bool) -> Check {
     if !registered {
         return Check::warn(
             "path",
@@ -1204,17 +1224,28 @@ fn path_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
             String::from("See the policy check: a node with no relation to any peer sees none."),
         );
     }
-    let established: Vec<&PeerView> = snapshot
-        .peers
+    let online: Vec<&PeerView> = snapshot.peers.iter().filter(|peer| peer.online).collect();
+    if online.is_empty() {
+        return Check::warn(
+            "path",
+            format!(
+                "All {} visible peers are offline, so there is no path to check.",
+                snapshot.peers.len()
+            ),
+            String::from("Start Latchet on another node, then run latchet doctor again."),
+        );
+    }
+    let established: Vec<&PeerView> = online
         .iter()
+        .copied()
         .filter(|peer| peer.path.is_some())
         .collect();
     if established.is_empty() {
         return Check::warn(
             "path",
             format!(
-                "{} peers are visible but no connection is established yet.",
-                snapshot.peers.len()
+                "{} online peers are visible but no connection is established yet.",
+                online.len()
             ),
             String::from("Paths are chosen when traffic starts; open a connection and run latchet doctor again."),
         );
@@ -1227,15 +1258,25 @@ fn path_check(snapshot: &DoctorSnapshot, registered: bool) -> Check {
             (None, _) => peer.name.clone(),
         })
         .collect();
-    Check::ok(
-        "path",
-        format!(
-            "{} of {} peers have an established path: {}.",
-            established.len(),
-            snapshot.peers.len(),
-            described.join(", ")
-        ),
-    )
+    let summary = format!(
+        "{} of {} online peers have an established path: {}.",
+        established.len(),
+        online.len(),
+        described.join(", ")
+    );
+    let over_relay = |peer: &&PeerView| {
+        peer.path
+            .as_deref()
+            .is_some_and(|path| path.starts_with("relay"))
+    };
+    if relay_down && established.iter().any(over_relay) {
+        return Check::warn(
+            "path",
+            format!("{summary} The relay did not answer, so the paths over it may no longer work."),
+            String::from("Fix the relay check above first."),
+        );
+    }
+    Check::ok("path", summary)
 }
 
 /// The key exchange group of a session, as a suffix for the path check.
@@ -1287,7 +1328,12 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
     // A port the policy keeps this node away from is the default, not a fault:
     // the map lists every port a peer publishes, whoever may reach it.
     let mut denied = 0usize;
-    for peer in &snapshot.peers {
+    // An offline peer cannot answer, and that says nothing about this node.
+    for peer in snapshot
+        .peers
+        .iter()
+        .filter(|peer| peer.online || peer.paused)
+    {
         for service in &peer.services {
             if probes >= MAX_SERVICE_PROBES {
                 break;
@@ -1866,14 +1912,33 @@ fn route_checks(snapshot: &DoctorSnapshot, registered: bool) -> Vec<Check> {
                 count => format!("{count} via {peer}"),
             })
             .collect();
-        checks.push(Check::ok(
-            "routes",
-            format!(
-                "{} route(s) are available to this node: {}.",
-                snapshot.routes.len(),
-                described.join(", ")
-            ),
-        ));
+        let off: Vec<String> = snapshot
+            .routes
+            .iter()
+            .filter(|route| !route.router_enabled)
+            .map(|route| format!("{} (via {})", route.name, route.via))
+            .collect();
+        if off.is_empty() {
+            checks.push(Check::ok(
+                "routes",
+                format!(
+                    "{} route(s) are available to this node: {}.",
+                    snapshot.routes.len(),
+                    described.join(", ")
+                ),
+            ));
+        } else {
+            checks.push(Check::warn(
+                "routes",
+                format!(
+                    "{} of {} route(s) carry nothing, because the router role is off on their node: {}.",
+                    off.len(),
+                    snapshot.routes.len(),
+                    off.join(", ")
+                ),
+                String::from("Run latchet set router on on that node."),
+            ));
+        }
     }
     let served = snapshot.routes_in.len();
     if served > 0 && !snapshot.router {
@@ -2499,6 +2564,7 @@ mod tests {
             icmp_support: None,
             tun_check: None,
             names: Vec::new(),
+            bypass_mark: None,
             outbound_proxy: None,
             outbound_proxy_has_auth: false,
             outbound_no_proxy: None,
@@ -2614,6 +2680,60 @@ mod tests {
         );
     }
 
+    /// The daemon keeps its last map while the control server is away, an
+    /// offline peer says nothing about this node, a path over a relay that does
+    /// not answer is not fine, and a route with its router off carries nothing.
+    #[tokio::test]
+    async fn the_checks_read_the_cached_map_and_stay_honest_about_it() {
+        let control = ControlView {
+            state: String::from("reconnecting"),
+            attempt: Some(1),
+            delay_ms: Some(1000),
+            code: Some(String::from("control_unavailable")),
+            error: None,
+        };
+        let mut offline = peer("gone", Some("direct"), &[(Proto::Tcp, 7000)]);
+        offline.online = false;
+        let relayed = peer("far", Some("relay:r1"), &[]);
+        let mut snap = snapshot(
+            control,
+            vec![offline, relayed],
+            vec![relay_view("127.0.0.1:1")],
+        );
+        snap.relays[0].tcp = Vec::new();
+        snap.routes = vec![crate::daemon::view::RouteView {
+            name: String::from("crm"),
+            via: String::from("connector"),
+            targets: vec![String::from("10.20.0.0/24")],
+            ports: vec![String::from("tcp:80")],
+            router_enabled: false,
+            routers: Vec::new(),
+        }];
+        let result = report(
+            Inputs {
+                mode: String::from("daemon"),
+                snapshot: snap,
+                token: TokenState::NotNeeded,
+                targets: Vec::new(),
+            },
+            &FixedProber {
+                result: "service_unavailable",
+                code: None,
+            },
+        )
+        .await;
+        assert_eq!(find(&result, "relay").verdict, Verdict::Fail);
+        let path = find(&result, "path");
+        assert_eq!(path.verdict, Verdict::Warn, "{path:?}");
+        assert!(path.message.contains("1 of 1 online"), "{path:?}");
+        assert!(!path.message.contains("gone"), "{path:?}");
+        // The only published port belongs to the offline peer.
+        assert_eq!(find(&result, "services").verdict, Verdict::Ok);
+        let routes = find(&result, "routes");
+        assert_eq!(routes.verdict, Verdict::Warn, "{routes:?}");
+        assert!(routes.message.contains("crm (via connector)"), "{routes:?}");
+    }
+
     #[tokio::test]
     async fn skipped_checks_point_to_the_control_check_in_the_right_direction() {
         let control = ControlView {
@@ -2623,10 +2743,12 @@ mod tests {
             code: Some(String::from("control_unavailable")),
             error: None,
         };
+        let mut no_map = snapshot(control, Vec::new(), Vec::new());
+        no_map.self_node = None;
         let result = report(
             Inputs {
                 mode: String::from("daemon"),
-                snapshot: snapshot(control, Vec::new(), Vec::new()),
+                snapshot: no_map,
                 token: TokenState::Unverified,
                 targets: Vec::new(),
             },
@@ -3333,6 +3455,7 @@ mod tests {
                 proto: String::from("tcp"),
                 port: Some(5432),
                 result: String::from("allowed"),
+                direction: None,
                 ingress: None,
                 source: None,
                 message: None,
@@ -3346,6 +3469,7 @@ mod tests {
                 proto: String::from("tcp"),
                 port: Some(5432),
                 result: String::from("denied"),
+                direction: None,
                 ingress: None,
                 source: Some(String::from("198.51.100.77:54321")),
                 message: None,

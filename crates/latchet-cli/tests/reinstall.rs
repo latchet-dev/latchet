@@ -374,6 +374,15 @@ async fn running_daemon_exits_cleanly_on_panel_removal_and_clears_matching_state
     assert!(state_dir.join("state.json").exists());
     assert!(state_dir.join("node.key").exists());
 
+    // The same add twice is one publication, not an error.
+    for repeated in [false, true] {
+        let added = cli_json(&state_dir, &["expose", "add", "8000"]);
+        assert_eq!(added["overlay_port"], 8000, "{added}");
+        assert_eq!(added["already_exists"] == true, repeated, "{added}");
+    }
+    let listed = cli_json(&state_dir, &["expose"]);
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+
     // Simulate admin removing the node in the panel.
     let _ = tx.send(());
 
@@ -412,6 +421,25 @@ async fn running_daemon_exits_cleanly_on_panel_removal_and_clears_matching_state
         state_dir.join("node-config.json").exists(),
         "saved node-config.json preferences should be preserved"
     );
+    // The daemon is gone; status still says who ended the membership.
+    let status = cli_json(&state_dir, &["status"]);
+    assert!(
+        status["message"].as_str().is_some_and(
+            |text| text.starts_with("An administrator removed this node from the network.")
+        ),
+        "{status}"
+    );
+}
+
+/// The one JSON object a command prints, whatever its exit status.
+fn cli_json(state_dir: &Path, args: &[&str]) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .args(["--json", "--state-dir"])
+        .arg(state_dir)
+        .args(args)
+        .output()
+        .expect("run latchet");
+    serde_json::from_slice(&out.stdout).expect("JSON output")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -540,16 +540,18 @@ pub async fn login_command(
         network,
     } = options;
     if join.is_some() || args.join_file.is_some() {
+        let with_key =
+            sys::state_dir::join_key_command(sys::state_dir::install_scope(&state_dir), &state_dir);
         let hint = if join.is_some()
             && std::env::var_os("LATCHET_JOIN").is_some_and(|v| !v.is_empty())
         {
             if crate::sys::proxy_detect::powershell_default() {
-                "LATCHET_JOIN is set in your environment. Unset it (`Remove-Item Env:LATCHET_JOIN`) to sign in with a browser, or use `latchet up` with the key."
+                format!("LATCHET_JOIN is set in your environment. Unset it (`Remove-Item Env:LATCHET_JOIN`) to sign in with a browser, or join with the key: {with_key}")
             } else {
-                "LATCHET_JOIN is set in your environment. Unset it (`unset LATCHET_JOIN`) to sign in with a browser, or use `latchet up` with the key."
+                format!("LATCHET_JOIN is set in your environment. Unset it (`unset LATCHET_JOIN`) to sign in with a browser, or join with the key: {with_key}")
             }
         } else {
-            "Use latchet up with the key, or leave the key out to sign in."
+            format!("Leave the key out to sign in, or join with the key: {with_key}")
         };
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -609,8 +611,26 @@ pub async fn login_command(
         ensure_state_dir_writable(&state_dir)?;
     }
 
-    let authorization =
-        authorize(&server, kind.map(sys::node_kind::NodeKind::as_str), network).await?;
+    let authorization = authorize(&server, kind.map(sys::node_kind::NodeKind::as_str), network)
+        .await
+        .map_err(|error| {
+            if error.code != ErrorCode::Unsupported {
+                return error;
+            }
+            // With --env-file the installer is calling, and it is what takes
+            // the key.
+            let scope = if env_file.is_none() {
+                sys::state_dir::install_scope(&state_dir)
+            } else if sys::state_dir::user_installer_state_dir().as_deref() == Some(&state_dir) {
+                Some(InstalledScope::User)
+            } else {
+                Some(InstalledScope::System)
+            };
+            error.with_hint(format!(
+                "This server uses join keys; get one from its administrator and run: {}",
+                sys::state_dir::join_key_command(scope, &state_dir)
+            ))
+        })?;
     if json_output {
         println!("{}", pending_json(&authorization));
     } else {
@@ -814,7 +834,7 @@ async fn register_for_installed_service(
 
 fn service_start_command(scope: InstalledScope, state_dir: &Path) -> String {
     match scope {
-        InstalledScope::System => sys::state_dir::system_start_command().to_owned(),
+        InstalledScope::System => sys::state_dir::system_start_command(),
         InstalledScope::User => sys::state_dir::user_start_command(true, state_dir),
     }
 }
@@ -1461,7 +1481,7 @@ mod tests {
         let stopped_lines = service_login_lines("laptop", sys_dir, InstalledScope::System, false);
         let stopped_text = stopped_lines.join("\n");
         assert!(stopped_text.contains("/var/lib/latchet"), "{stopped_text}");
-        assert!(stopped_text.contains(sys::state_dir::system_start_command()));
+        assert!(stopped_text.contains(&sys::state_dir::system_start_command()));
 
         let started_json = service_saved_json(&g, "laptop", sys_dir, InstalledScope::System, true);
         assert_eq!(started_json["login"], "saved");

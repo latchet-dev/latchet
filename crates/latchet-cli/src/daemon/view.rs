@@ -618,6 +618,10 @@ pub struct EventView {
     pub port: Option<u16>,
     /// Connection result or UDP drop reason.
     pub result: String,
+    /// For a connection: `outbound` when this node opened it, `inbound` when
+    /// the peer did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
     /// Name of the public ingress entry, for an ingress event.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ingress: Option<String>,
@@ -809,6 +813,10 @@ pub struct DoctorSnapshot {
     /// The custom names this node sees.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// The mark the daemon puts on its own sockets so that they pass outside
+    /// the tunnel; a probe needs the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_mark: Option<u32>,
     /// Outbound proxy URL configured on the daemon (credentials stripped), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_proxy: Option<String>,
@@ -898,6 +906,8 @@ pub fn peer_views(node: &Node, names: Option<&crate::tun_names::LocalNames>) -> 
                     .get(&peer.key)
                     .cloned()
                     .unwrap_or((peer.online, None, None));
+            // What is left of a path to a peer that went offline is not one.
+            let path = path.filter(|_| online);
             PeerView {
                 key: peer.key.to_hex(),
                 name: peer.name.as_str().to_owned(),
@@ -946,9 +956,22 @@ pub fn services_view(node: &Node, publications: &Publications) -> ServicesView {
         published: publications.published_ports(),
         expose: publications.expose_views(),
         forward: publications.forward_views(),
-        proxy: publications.proxy_view(),
+        proxy: publications.proxy_view().map(without_credentials),
         peers,
     }
+}
+
+/// A list of services gets pasted into tickets, so the proxy is shown by its
+/// address only; `latchet proxy` prints the URLs that hold the token.
+fn without_credentials(mut proxy: ProxyView) -> ProxyView {
+    let strip = |url: &mut String| {
+        if let (Some(scheme), Some(at)) = (url.find("://"), url.rfind('@')) {
+            url.replace_range(scheme + 3..=at, "");
+        }
+    };
+    strip(&mut proxy.http_url);
+    strip(&mut proxy.socks5_url);
+    proxy
 }
 
 /// Builds the doctor snapshot of a running node.
@@ -1034,6 +1057,7 @@ pub fn doctor_snapshot(
         router,
         routes_in,
         icmp_support,
+        bypass_mark: latchet_core::egress::bypass_mark(),
         outbound_proxy,
         outbound_proxy_has_auth,
         outbound_no_proxy,
@@ -1160,5 +1184,21 @@ mod dns_tests {
         other.recheck_libc(&|| false);
         other.settle_dns();
         assert_eq!(other.dns, "NRPT");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_list_shows_the_proxy_without_its_token() {
+        let proxy = without_credentials(ProxyView {
+            http_url: String::from("http://secret:secret@127.0.0.1:42119"),
+            socks5_url: String::from("socks5h://secret:secret@127.0.0.1:42119"),
+            port: 42119,
+        });
+        assert_eq!(proxy.http_url, "http://127.0.0.1:42119");
+        assert_eq!(proxy.socks5_url, "socks5h://127.0.0.1:42119");
     }
 }

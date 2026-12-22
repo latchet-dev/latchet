@@ -202,9 +202,9 @@ fn permission_hint_for(
         });
     // A unit that already grants the capability gains nothing from another run
     // of the script: the machine or container around it refuses the device.
-    let granted = drop_in.lines().any(|line| {
-        line.starts_with("AmbientCapabilities=") && line.contains("CAP_NET_ADMIN")
-    });
+    let granted = drop_in
+        .lines()
+        .any(|line| line.starts_with("AmbientCapabilities=") && line.contains("CAP_NET_ADMIN"));
     if installed_service && granted {
         return String::from(
             "The service already has the permission, so this machine or container does not allow TUN. Give it CAP_NET_ADMIN and /dev/net/tun (for Docker: --cap-add NET_ADMIN --device /dev/net/tun), then run: sudo latchet set tun on",
@@ -413,7 +413,8 @@ mod tests {
         );
         // A unit that already has the capability is not sent back to the script.
         let granted = "# Written by the Latchet install script; it replaces this file.\n[Service]\nAmbientCapabilities=CAP_NET_ADMIN\n";
-        let hint = super::permission_hint_for(true, service, granted, "https://get.example", false, "");
+        let hint =
+            super::permission_hint_for(true, service, granted, "https://get.example", false, "");
         assert!(!hint.contains("install script"), "{hint}");
         assert!(hint.ends_with("sudo latchet set tun on"), "{hint}");
         // Another service, a user unit, a unit the script did not write, or

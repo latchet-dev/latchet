@@ -454,7 +454,11 @@ mod tests {
         keygen(&out).expect("first key");
         let before = std::fs::read(&out).expect("read");
         let error = keygen(&out).expect_err("the key must not be replaced");
-        assert!(error.message.contains("already exists"), "{}", error.message);
+        assert!(
+            error.message.contains("already exists"),
+            "{}",
+            error.message
+        );
         assert!(error.hint.contains("--out"), "{}", error.hint);
         assert_eq!(std::fs::read(&out).expect("read"), before);
         let _ = std::fs::remove_dir_all(&dir);

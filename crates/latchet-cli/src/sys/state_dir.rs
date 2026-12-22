@@ -98,6 +98,18 @@ pub fn system_admin_hint() -> &'static str {
     }
 }
 
+/// Actionable hint when the installed system daemon is stopped.
+pub fn system_stopped_hint() -> String {
+    #[cfg(windows)]
+    {
+        String::from("Check the Latchet task in Task Scheduler, then start it.")
+    }
+    #[cfg(unix)]
+    {
+        format!("Start it with: {}", system_start_command())
+    }
+}
+
 /// Actionable hint when the caller lacks permission to write node identity into
 /// the system service state directory during `latchet login`.
 pub fn system_login_permission_hint() -> &'static str {
@@ -111,32 +123,129 @@ pub fn system_login_permission_hint() -> &'static str {
     }
 }
 
-/// Actionable hint when the installed system daemon is stopped.
-pub fn system_stopped_hint() -> &'static str {
-    #[cfg(unix)]
-    {
-        "Check the service with systemctl status latchet (or launchctl print system/com.latchet.daemon on macOS), then restart it."
-    }
-    #[cfg(windows)]
-    {
-        "Check the Latchet task in Task Scheduler, then start it."
-    }
-}
-
-/// Command that starts an installed system service on this platform.
-pub fn system_start_command() -> &'static str {
+/// Command that starts the installed system daemon on this machine.
+pub fn system_start_command() -> String {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        "systemctl start latchet"
+        let systemd = Path::new("/run/systemd/system").is_dir() && system_service_installed();
+        let program = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .unwrap_or_else(|| String::from(latchet_proto::naming::BINARY_NAME));
+        linux_start_command(systemd, super::uninstall::is_elevated(), &program)
     }
     #[cfg(target_os = "macos")]
     {
-        "sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist"
+        String::from(
+            "sudo launchctl bootstrap system /Library/LaunchDaemons/com.latchet.daemon.plist",
+        )
     }
     #[cfg(windows)]
     {
-        "Start-ScheduledTask -TaskName Latchet"
+        String::from("Start-ScheduledTask -TaskName Latchet")
     }
+}
+
+/// Without a systemd service the installer runs the daemon in the background;
+/// this repeats that, with the log opened by the same user as the daemon.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_start_command(systemd: bool, elevated: bool, program: &str) -> String {
+    if systemd {
+        return String::from("systemctl start latchet");
+    }
+    let run = format!(
+        "nohup {program} up --state-dir /var/lib/latchet >>/var/lib/latchet/latchet.log 2>&1 &"
+    );
+    if elevated {
+        run
+    } else {
+        format!("sudo sh -c '{run}'")
+    }
+}
+
+/// The command that joins this machine with a join key: the installer for an
+/// installed node, because `latchet up` refuses to run beside its service, and
+/// `latchet up` for any other state directory.
+pub fn join_key_command(scope: Option<InstalledScope>, state_dir: &Path) -> String {
+    let base = latchet_proto::naming::download_base();
+    #[cfg(unix)]
+    {
+        match scope {
+            Some(InstalledScope::System) => format!("curl -fsSL {base} | LATCHET_JOIN=KEY sh"),
+            Some(InstalledScope::User) => {
+                format!("curl -fsSL {base} | LATCHET_JOIN=KEY sh -s -- --user")
+            }
+            None => format!(
+                "LATCHET_JOIN=KEY latchet up --state-dir {}",
+                state_dir.display()
+            ),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let script = format!("& ([scriptblock]::Create((irm {base}/windows)))");
+        match scope {
+            Some(InstalledScope::System) => format!("$env:LATCHET_JOIN='KEY'; {script}"),
+            Some(InstalledScope::User) => format!("$env:LATCHET_JOIN='KEY'; {script} -User"),
+            None => format!(
+                "$env:LATCHET_JOIN='KEY'; latchet up --state-dir \"{}\"",
+                state_dir.display()
+            ),
+        }
+    }
+}
+
+/// How a machine that is not logged in joins again, with an account or a key.
+pub fn rejoin_hint(scope: Option<InstalledScope>, state_dir: &Path) -> String {
+    let sign_in = match scope {
+        #[cfg(unix)]
+        Some(InstalledScope::System) => String::from("sudo latchet login"),
+        Some(_) => String::from("latchet login"),
+        None => format!("latchet login --state-dir {}", state_dir.display()),
+    };
+    format!(
+        "To sign in with your account at {}, run: {sign_in}. On a self-hosted network, get a join key from its administrator and run: {}",
+        latchet_proto::naming::login_base(),
+        join_key_command(scope, state_dir)
+    )
+}
+
+/// The installation that owns `state_dir`. A system without a service manager
+/// has no unit to look for, so the log its background daemon writes counts too.
+pub fn install_scope(state_dir: &Path) -> Option<InstalledScope> {
+    if let Some(scope) = installed_service_for(state_dir) {
+        return Some(scope);
+    }
+    (system_state_dir().as_deref() == Some(state_dir) && state_dir.join("latchet.log").exists())
+        .then_some(InstalledScope::System)
+}
+
+/// Why the control server ended this node's membership, kept after the daemon
+/// has cleared the identity and exited so later commands can still say it.
+const REMOVAL_FILE: &str = "removed.txt";
+
+/// Saves why this node's membership ended.
+pub fn record_removal(state_dir: &Path, reason: &str) {
+    if let Err(error) =
+        super::private_file::write_private(&state_dir.join(REMOVAL_FILE), reason.as_bytes())
+    {
+        tracing::warn!(%error, "could not save why this node was removed");
+    }
+}
+
+/// The saved reason this node's membership ended, if it did.
+pub fn removal_reason(state_dir: &Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(state_dir.join(REMOVAL_FILE)).ok()?;
+    let mut text = String::new();
+    file.take(512).read_to_string(&mut text).ok()?;
+    let text = text.trim();
+    (!text.is_empty() && !text.chars().any(char::is_control)).then(|| text.to_owned())
+}
+
+/// Forgets the saved reason once the machine joined again or logged out.
+pub fn clear_removal(state_dir: &Path) {
+    let _ = std::fs::remove_file(state_dir.join(REMOVAL_FILE));
 }
 
 /// Command that inspects the system service when the caller lacks permission
@@ -713,6 +822,40 @@ fn other_running_daemons_with(
 
 #[cfg(test)]
 mod tests {
+    /// A machine without systemd must never be told to run `systemctl`.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn the_start_command_without_systemd_runs_the_daemon_itself() {
+        let program = "/usr/local/bin/latchet";
+        assert_eq!(
+            super::linux_start_command(true, false, program),
+            "systemctl start latchet"
+        );
+        let as_root = super::linux_start_command(false, true, program);
+        assert!(
+            as_root.starts_with("nohup /usr/local/bin/latchet up "),
+            "{as_root}"
+        );
+        assert!(!as_root.contains("systemctl") && !as_root.contains("sudo"));
+        let as_user = super::linux_start_command(false, false, program);
+        assert_eq!(as_user, format!("sudo sh -c '{as_root}'"));
+    }
+
+    #[test]
+    fn a_removal_is_remembered_until_cleared() {
+        let dir = std::env::temp_dir().join(format!("latchet-removal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        assert_eq!(super::removal_reason(&dir), None);
+        super::record_removal(&dir, "This node's membership expired.");
+        assert_eq!(
+            super::removal_reason(&dir).as_deref(),
+            Some("This node's membership expired.")
+        );
+        super::clear_removal(&dir);
+        assert_eq!(super::removal_reason(&dir), None);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
     use super::*;
 
     #[test]

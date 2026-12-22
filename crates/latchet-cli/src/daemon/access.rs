@@ -328,6 +328,7 @@ impl Runner {
             proto: String::new(),
             port: None,
             result: result.to_owned(),
+            direction: None,
             ingress: None,
             source: None,
             message: Some(message.to_owned()),

@@ -105,7 +105,6 @@ fn every_command_without_a_daemon_reports_not_running() {
         vec!["services", "--json", "--state-dir", &path],
         vec!["proxy", "--json", "--state-dir", &path],
         vec!["ping", "db", "--json", "--state-dir", &path],
-        vec!["down", "--json", "--state-dir", &path],
         vec!["events", "--json", "--state-dir", &path],
         vec!["expose", "add", "8000", "--json", "--state-dir", &path],
         vec!["expose", "--json", "--state-dir", &path],
@@ -125,6 +124,17 @@ fn every_command_without_a_daemon_reports_not_running() {
             serde_json::from_str(stdout.trim()).expect("{arguments:?} prints one JSON object");
         assert_eq!(error["code"], "not_running", "{arguments:?}");
     }
+}
+
+#[test]
+fn down_on_a_stopped_daemon_succeeds() {
+    let directory = support::TempDir::new("down-twice");
+    let path = directory.path().to_str().expect("path");
+    let (code, stdout, _stderr) = run(&["down", "--json", "--state-dir", path]);
+    assert_eq!(code, 0, "{stdout}");
+    let answer: Value = serde_json::from_str(stdout.trim()).expect("one JSON object");
+    assert_eq!(answer["stopped"], true);
+    assert_eq!(answer["already_stopped"], true);
 }
 
 #[test]
