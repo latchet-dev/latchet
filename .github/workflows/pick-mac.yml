@@ -1,0 +1,37 @@
+name: Pick a Mac
+
+# Which machine the macOS jobs of the calling workflow run on. GitHub often has
+# no macOS machine free and cancels the job, so the project's own Mac is used
+# when it is idle. See scripts/pick-mac-runner.sh.
+on:
+  workflow_call:
+    inputs:
+      hosted:
+        description: The GitHub-hosted label to use otherwise
+        type: string
+        default: macos-15
+    outputs:
+      first:
+        description: Label for the first attempt of a run
+        value: ${{ jobs.pick.outputs.first }}
+      retry:
+        description: Label for every rerun
+        value: ${{ jobs.pick.outputs.retry }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    outputs:
+      first: ${{ steps.pick.outputs.first }}
+      retry: ${{ steps.pick.outputs.retry }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOSTED: ${{ inputs.hosted }}
+        run: scripts/pick-mac-runner.sh "$HOSTED" | tee -a "$GITHUB_OUTPUT"

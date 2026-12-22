@@ -33,6 +33,12 @@ env:
   RUSTUP_TOOLCHAIN: "1.89.0"
 
 jobs:
+  pick-mac:
+    uses: ./.github/workflows/pick-mac.yml
+    permissions:
+      contents: read
+      actions: read
+
   audit-crates:
     runs-on: ubuntu-latest
     steps:
@@ -57,6 +63,7 @@ jobs:
           fi
 
   build-python:
+    needs: pick-mac
     strategy:
       fail-fast: false
       matrix:
@@ -88,7 +95,7 @@ jobs:
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
             manylinux: off
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os != 'macos-15' && matrix.os || github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
@@ -165,6 +172,7 @@ jobs:
           if-no-files-found: error
 
   build-node:
+    needs: pick-mac
     strategy:
       fail-fast: false
       matrix:
@@ -217,7 +225,7 @@ jobs:
             npm_os: win32
             npm_cpu: arm64
             npm_libc: ""
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os != 'macos-15' && matrix.os || github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
@@ -286,6 +294,7 @@ jobs:
   # Rust. The assembled module is an artifact; publishing it to latchet-go is a
   # separate, approved step (see scripts/sync-mirrors.sh --libs).
   build-go-libs:
+    needs: pick-mac
     name: Go library, ${{ matrix.go_platform }}
     strategy:
       fail-fast: false
@@ -306,7 +315,7 @@ jobs:
           - os: macos-15
             go_platform: darwin/arm64
             target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os != 'macos-15' && matrix.os || github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     permissions:
       contents: read
       id-token: write
@@ -345,11 +354,12 @@ jobs:
           retention-days: 7
 
   build-macos-cli:
+    needs: pick-mac
     # The two macOS CLI archives and macos-provenance.json, the same files the
     # release build takes from the Mac builder. The archives are ad-hoc signed
     # by the linker only; there is no Developer ID signing or notarization.
     name: macOS CLI archives
-    runs-on: macos-15
+    runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     permissions:
       contents: read
       id-token: write
@@ -385,7 +395,7 @@ jobs:
           [ "$(lipo -archs verify-arm64/latchet)" = arm64 ]
           [ "$(lipo -archs verify-amd64/latchet)" = x86_64 ]
           codesign --verify verify-arm64/latchet
-          # macos-15 is Apple silicon, so only the arm64 binary runs here.
+          # The builder is Apple silicon, so only the arm64 binary runs here.
           ver="$(verify-arm64/latchet --version --json)"
           echo "$ver"
           python3 - "$ver" "$(git rev-parse --short=8 HEAD)" <<'PY'
@@ -402,7 +412,7 @@ jobs:
           set -euo pipefail
           os_ver="$(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion))"
           python3 - dist/macos "$GITHUB_REF_NAME" "$(git rev-parse HEAD)" "$os_ver" "$(rustc --version)" <<'PY'
-          import datetime, hashlib, json, pathlib, sys, tomllib
+          import datetime, hashlib, json, os, pathlib, sys, tomllib
           out = pathlib.Path(sys.argv[1])
           ref, commit, os_ver, rustc_ver = sys.argv[2:6]
           artifacts = []
@@ -415,7 +425,7 @@ jobs:
                   "filename": filename,
                   "target": target,
                   "commit": commit,
-                  "build_host": "github-macos-15",
+                  "build_host": os.environ["RUNNER_NAME"],
                   "os": os_ver,
                   "rustc": rustc_ver,
                   "container_image": None,

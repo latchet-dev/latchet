@@ -11,6 +11,12 @@ permissions:
   contents: read
 
 jobs:
+  pick-mac:
+    uses: ./.github/workflows/pick-mac.yml
+    permissions:
+      contents: read
+      actions: read
+
   linux:
     name: Linux amd64, arm64 and riscv64
     runs-on: ubuntu-latest
@@ -94,12 +100,13 @@ jobs:
           done
 
   pure-native:
+    needs: pick-mac
     name: Without cgo, ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [macos-15, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os != 'macos-15' && matrix.os || github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -113,8 +120,9 @@ jobs:
           CGO_ENABLED=0 go test -count=1 ./...
 
   macos:
+    needs: pick-mac
     name: macOS arm64
-    runs-on: macos-15
+    runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
@@ -187,6 +195,7 @@ jobs:
   # them, assemble the module the way the release does and install it on a
   # machine that has only Go and a C compiler.
   libs:
+    needs: pick-mac
     name: Prebuilt library, ${{ matrix.platform }}
     strategy:
       fail-fast: false
@@ -196,7 +205,7 @@ jobs:
             os: ubuntu-latest
           - platform: darwin_arm64
             os: macos-15
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os != 'macos-15' && matrix.os || github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
@@ -287,8 +296,8 @@ jobs:
 
   install-macos:
     name: go get and go build on macOS arm64 without Rust
-    needs: module
-    runs-on: macos-15
+    needs: [module, pick-mac]
+    runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0

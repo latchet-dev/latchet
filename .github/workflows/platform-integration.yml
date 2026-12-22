@@ -26,6 +26,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  pick-mac:
+    uses: ./.github/workflows/pick-mac.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      hosted: macos-latest
+
   server-linux:
     name: Static Linux control server for WSL
     runs-on: ubuntu-latest
@@ -153,8 +161,9 @@ jobs:
         run: exit 1
 
   macos:
+    needs: pick-mac
     name: macOS CLI, daemon, SDK tests
-    runs-on: macos-latest
+    runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
