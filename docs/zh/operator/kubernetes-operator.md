@@ -1,4 +1,4 @@
-<!-- source-sha256: 9d3f50055cbf9517a9c633930def477eb3ecd86b3f588a714cff60fb303cb24f -->
+<!-- source-sha256: 443c44dad83f6b35d41a17eea105bbd957da7c22a626788dc6cd2171c36540d2 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -177,6 +177,8 @@ kubectl -n latchet-system describe connector cluster-router
 * **副本隔离**。每个副本独占代理 `Deployment`、内存 Ed25519 私钥（不落盘也不写进 `Secret`）、`ServiceAccount`，以及仅通过 `resourceNames` 限定到自身状态 `ConfigMap` 的 `Role`。
 * 自建模式下，Operator 管理 Service 和 Connector 时无需读写 Secret。开启 sidecar 注入后，Operator 需要读取应用命名空间里的 `latchet-sidecar-join`。Operator 没有 `pods/exec` 权限。
 * **发布代理默认拒绝入站**：expose 与 LoadBalancer 代理只主动向外建连，均附带全拒绝入站 `NetworkPolicy`。
+* **谁能发布**：能在被监听的命名空间里创建或修改 `Service` 的人，可以用任何空闲的节点名发布。如果规则里写了某个节点名，又信不过这些人，就把规则改成按标签写，或者设置 `watchNamespace`，让 Operator 只看一个命名空间。
+* **不能发布 ExternalName 类型的 Service**：否则代理会替写这个 `Service` 的人去连别的命名空间或主机。
 
 ## 用一个名称运行多个副本
 

@@ -537,6 +537,17 @@ impl K8sService {
 
         match mode {
             ProxyMode::Expose | ProxyMode::LoadBalancer => {
+                // The proxy would connect to whatever name the Service points
+                // at, from the operator's namespace and past the network
+                // policies that keep the Service's author away from it.
+                if self.service_type == "ExternalName" {
+                    return ServiceDisposition::Invalid {
+                        reason: format!(
+                            "Service {}/{} has type ExternalName, which cannot be published. Publish the Service that selects the Pods.",
+                            self.namespace, self.name
+                        ),
+                    };
+                }
                 let mut ports = Vec::with_capacity(self.ports.len());
                 for sp in &self.ports {
                     let proto = match sp.protocol.as_str() {
@@ -1074,6 +1085,25 @@ mod tests {
         .unwrap();
         assert!(matches!(
             conflict.classify("c"),
+            ServiceDisposition::Invalid { .. }
+        ));
+
+        let external = K8sService::from_json(&json!({
+            "metadata": {
+                "namespace": "default",
+                "name": "elsewhere",
+                "uid": "u4",
+                "annotations": {"latchet.dev/expose": "true"}
+            },
+            "spec": {
+                "type": "ExternalName",
+                "externalName": "db.other-team.svc.cluster.local",
+                "ports": [{"port": 5432}]
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            external.classify("c"),
             ServiceDisposition::Invalid { .. }
         ));
 

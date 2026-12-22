@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{
     K8sService, OperatorConfig, ProxyMode, ServiceDisposition, ServicePlan, FINALIZER,
-    LABEL_MANAGED_BY, LABEL_ROLE, LABEL_SVC_NAMESPACE, MANAGED_BY_VALUE,
+    LABEL_MANAGED_BY, LABEL_ROLE, LABEL_SVC_NAME, LABEL_SVC_NAMESPACE, MANAGED_BY_VALUE,
 };
 
 const ANN_SPEC_HASH: &str = "latchet.dev/spec-hash";
@@ -78,7 +78,7 @@ impl<A: K8sApi> Reconciler<A> {
         let (raw_services, resource_version) = self.list(&self.services_list_path()).await?;
         let mut status_maps = self.list_status_config_maps().await?;
         let mut proxy_pods = self.list_proxy_pods().await?;
-        let existing_proxies = self.list_managed_proxy_names().await?;
+        let mut existing_proxies = self.list_managed_proxies().await?;
 
         let mut active_proxies = BTreeSet::new();
         let mut cleaned_proxies = BTreeSet::new();
@@ -110,7 +110,32 @@ impl<A: K8sApi> Reconciler<A> {
                     continue;
                 }
             };
-            match svc.classify(&self.cfg.cluster_name) {
+            let disposition = svc.classify(&self.cfg.cluster_name);
+            // Resource names carry a short hash, so a Service can be named to
+            // collide with another one. It must not change or remove the
+            // proxy that belongs to the other.
+            if !matches!(disposition, ServiceDisposition::Ignored) {
+                let me = (svc.namespace.clone(), svc.name.clone());
+                let base = crate::config::proxy_resource_name(&svc.namespace, &svc.name);
+                let taken = numbered_proxies(&svc)
+                    .chain([base])
+                    .find_map(|name| existing_proxies.get(&name).filter(|owner| **owner != me));
+                if let Some((namespace, name)) = taken {
+                    let message = format!(
+                        "Service {}/{} gets the same proxy name as Service {namespace}/{name}. Rename one of them.",
+                        svc.namespace, svc.name
+                    );
+                    self.report(&svc, "ProxyNameInUse", &message).await;
+                    if svc.deleting && svc.has_finalizer() {
+                        if let Err(error) = self.remove_finalizer(&svc).await {
+                            warn!(service=%svc.name,%error,"failed removing Service finalizer; will retry");
+                            summary.needs_fast_requeue = true;
+                        }
+                    }
+                    continue;
+                }
+            }
+            match disposition {
                 ServiceDisposition::Ignored => {}
                 ServiceDisposition::Invalid { reason } => {
                     // A bad edit is not a request to remove the last working proxies.
@@ -128,7 +153,8 @@ impl<A: K8sApi> Reconciler<A> {
                 } => {
                     let mut waiting = false;
                     for replica in numbered_proxies(&svc) {
-                        if existing_proxies.contains(&replica) || proxy_pods.contains_key(&replica)
+                        if existing_proxies.contains_key(&replica)
+                            || proxy_pods.contains_key(&replica)
                         {
                             cleaned_proxies.insert(replica.clone());
                             match self.teardown_proxy(&replica, &proxy_pods, None).await {
@@ -213,6 +239,11 @@ impl<A: K8sApi> Reconciler<A> {
                         plans.push(replica);
                     }
                     active_proxies.extend(plans.iter().map(|p| p.proxy_name.clone()));
+                    for replica in &plans {
+                        existing_proxies
+                            .entry(replica.proxy_name.clone())
+                            .or_insert_with(|| (svc.namespace.clone(), svc.name.clone()));
+                    }
                     // Explicit replicas use numbered resources, including replicas=1.
                     // Keep the other layout until the replacement can serve traffic.
                     let previous: Vec<_> = if plan.service_group.is_some() {
@@ -220,7 +251,9 @@ impl<A: K8sApi> Reconciler<A> {
                     } else {
                         numbered_proxies(&svc).collect()
                     };
-                    let migrating = previous.iter().any(|name| existing_proxies.contains(name));
+                    let migrating = previous
+                        .iter()
+                        .any(|name| existing_proxies.contains_key(name));
                     // A node and a service cannot own the same DNS label.
                     // Never retire the only owner to make a reservation succeed.
                     if migrating
@@ -311,7 +344,7 @@ impl<A: K8sApi> Reconciler<A> {
             }
         }
         // Garbage-collect any managed proxy resources whose owner Service vanished.
-        for orphan in existing_proxies {
+        for orphan in existing_proxies.into_keys() {
             if !active_proxies.contains(&orphan) && !cleaned_proxies.contains(&orphan) {
                 info!(proxy = %orphan, "cleaning up orphaned Latchet proxy resources");
                 match self.teardown_proxy(&orphan, &proxy_pods, None).await {
@@ -979,14 +1012,16 @@ impl<A: K8sApi> Reconciler<A> {
         Ok(out)
     }
 
-    async fn list_managed_proxy_names(&self) -> Result<BTreeSet<String>, String> {
+    /// Every proxy this operator made, with the namespace and name of the
+    /// Service it belongs to.
+    async fn list_managed_proxies(&self) -> Result<BTreeMap<String, (String, String)>, String> {
         let mut labels = format!("{LABEL_MANAGED_BY}={MANAGED_BY_VALUE}");
         if let Some(ns) = &self.cfg.watch_namespace {
             labels.push_str(&format!(",{LABEL_SVC_NAMESPACE}={ns}"));
         }
         let selector = encode_query_value(&labels);
         let ns = &self.cfg.proxy_namespace;
-        let mut names = BTreeSet::new();
+        let mut proxies = BTreeMap::new();
         let mut paths = vec![
             format!("/apis/apps/v1/namespaces/{ns}/deployments?labelSelector={selector}"),
             format!("/api/v1/namespaces/{ns}/configmaps?labelSelector={selector}"),
@@ -1004,11 +1039,19 @@ impl<A: K8sApi> Reconciler<A> {
                     .pointer("/metadata/labels/latchet.dev~1proxy")
                     .and_then(Value::as_str)
                 {
-                    names.insert(proxy.to_owned());
+                    let label = |key: &str| {
+                        item["metadata"]["labels"][key]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    proxies
+                        .entry(proxy.to_owned())
+                        .or_insert_with(|| (label(LABEL_SVC_NAMESPACE), label(LABEL_SVC_NAME)));
                 }
             }
         }
-        Ok(names)
+        Ok(proxies)
     }
 
     // Complete the snapshot before deciding which proxies are orphaned.
@@ -2019,5 +2062,51 @@ mod tests {
         };
         assert!(message("bad").contains("default/bad") && message("bad").contains("`9`"));
         assert!(message("two").contains("default/one and default/two"));
+    }
+
+    #[tokio::test]
+    async fn a_service_whose_proxy_name_collides_cannot_touch_the_other_proxy() {
+        // Two real names whose short hashes are equal.
+        let owner = ("team-a", "a-service-name-that-is-long-enough-4801");
+        let other = ("team-b", "a-service-name-that-is-long-enough-f939");
+        let proxy = proxy_resource_name(owner.0, owner.1);
+        assert_eq!(proxy, proxy_resource_name(other.0, other.1));
+        let deployment = format!("/apis/apps/v1/namespaces/latchet-system/deployments/{proxy}");
+        let path = |(ns, name): (&str, &str)| format!("/api/v1/namespaces/{ns}/services/{name}");
+        let service = |(ns, name): (&str, &str)| {
+            json!({
+                "metadata":{"namespace":ns,"name":name,"uid":format!("uid-{ns}"),
+                   "annotations":{"latchet.dev/expose":"true"},
+                   "finalizers":[crate::config::FINALIZER]},
+                "spec":{"type":"ClusterIP","clusterIP":"10.43.0.9","ports":[{"port":80}]}
+            })
+        };
+        for together in [false, true] {
+            let api = Arc::new(FakeK8s::default());
+            let creds = StaticJoinKeyProvider::new("join".into(), "LATCHET_JOIN".into()).unwrap();
+            let rec = Reconciler::new(api.clone(), Arc::new(creds), test_cfg());
+            let owned_by = || {
+                api.get(&deployment)
+                    .map(|d| d["metadata"]["labels"][LABEL_SVC_NAMESPACE].clone())
+            };
+            api.insert(&path(owner), service(owner));
+            if !together {
+                rec.reconcile_all().await.unwrap();
+            }
+            api.insert(&path(other), service(other));
+            rec.reconcile_all().await.unwrap();
+            assert_eq!(owned_by(), Some(json!("team-a")), "together: {together}");
+
+            let mut deleted = service(other);
+            deleted["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+            api.insert(&path(other), deleted);
+            rec.reconcile_all().await.unwrap();
+            assert_eq!(owned_by(), Some(json!("team-a")), "together: {together}");
+            assert_eq!(
+                api.get(&path(other)).unwrap()["metadata"]["finalizers"],
+                json!([]),
+                "the colliding Service can still be deleted"
+            );
+        }
     }
 }

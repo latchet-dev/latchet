@@ -945,6 +945,12 @@ kubectl -n latchet-system describe connector cluster-router
   the application namespace. The operator never holds `pods/exec`.
 * **Default-deny ingress on expose proxies:** expose and LoadBalancer proxies
   receive a deny-all ingress `NetworkPolicy` because they only dial outbound.
+* **Who can publish:** anyone who can create or annotate a Service in a watched
+  namespace can publish it under any free node name. If you do not trust them
+  with a name that your rules mention, write those rules for a tag instead, or
+  set `watchNamespace` so the operator reads one namespace.
+* **ExternalName Services cannot be published:** the proxy would connect to
+  another namespace or host on behalf of whoever wrote the Service.
 
 ## Run several replicas behind one name
 
