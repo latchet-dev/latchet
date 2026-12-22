@@ -565,6 +565,10 @@ mod tests {
             panic!("an IPv4 address");
         };
         drop(probe);
+        // A child process another test starts holds a copy until its exec.
+        while std::net::UdpSocket::bind(listen).is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let block = LocalBlock::candidates()[0];
         let responder = Arc::new(Mutex::new(Responder::for_block(block, 16, 60_000)));
         let settings = DnsSettings {

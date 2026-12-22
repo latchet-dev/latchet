@@ -184,6 +184,10 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
         std::os::unix::net::UnixStream::connect(&path).expect("the live socket still accepts");
         drop(live);
+        // A child process another test starts holds a copy until its exec.
+        while std::os::unix::net::UnixStream::connect(&path).is_ok() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
 
         // The file left by a stopped listener has no one behind it.
         assert!(path.exists(), "the test needs a leftover socket file");
