@@ -394,12 +394,15 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 download() {
     status=0
-    curl -fsSL "$download_base/$1" -o "$work/$1" || status=$?
+    curl -fsSL "$download_base/$1" -o "$work/$1" 2>"$work/curl.err" || status=$?
     [ "$status" -ne 0 ] || return 0
-    if [ "$status" -eq 22 ] && [ -n "$version" ]; then
+    # Over HTTP/2 some curl versions exit with 56 instead of 22 on a 404, so the
+    # message decides. The sentence below says it better than curl's own line.
+    if [ -n "$version" ] && grep -q 'error: 404' "$work/curl.err"; then
         fail "There is no Latchet $version to download." \
             'Check the version number, or leave --version out to install the latest release.'
     fi
+    cat "$work/curl.err" >&2
     fail "Could not download $download_base/$1." 'Check the network connection, then run the installer again.'
 }
 download "$archive"

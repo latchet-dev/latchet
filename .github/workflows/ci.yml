@@ -48,6 +48,8 @@ jobs:
         with:
           tool: cargo-xwin
       - run: make check
+      - name: Test the install script
+        run: bash scripts/test-get-sh.sh
       - name: Guard against unapproved SDK budget increases
         env:
           EVENT_NAME: ${{ github.event_name }}

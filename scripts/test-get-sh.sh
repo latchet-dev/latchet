@@ -416,7 +416,7 @@ de=$(grep -n '^# The settings in force after this run' "$here/get.sh" | cut -d: 
 sed -n "${ds},$((de - 1))p" "$here/get.sh" > "$work/default_tun.sh"
 tun_default_check() { # LABEL WANT [ENV...]
     label=$1; want=$2; shift 2
-    got=$(env "$@" work="$work" sh -c 'set -eu; state_run() { "$@"; }; state_dir=$work/state; system_bin=$work/system-bin; set_tun=$tun; . "$work/default_tun.sh"; printf "%s %s" "$tun" "$set_tun"' 2>&1) || true
+    got=$(env "$@" work="$work" sh -c 'set -eu; state_run() { "$@"; }; state_dir=$work/state; system_bin=$work/system-bin; system_unit=$work/no-unit; set_tun=$tun; . "$work/default_tun.sh"; printf "%s %s" "$tun" "$set_tun"' 2>&1) || true
     if [ "$got" = "$want" ]; then
         echo "PASS default_tun: $label -> $want"
     else
