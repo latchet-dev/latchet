@@ -1,4 +1,4 @@
-<!-- source-sha256: 906353cf18e72b78b53f6d2cd90275eda4faeceebae4b898e239d123859829f5 -->
+<!-- source-sha256: 3bef98e37c155dd235d9c9edc7ce6faa3ea233d412dc2384e87dc471c80dc878 -->
 # 哪些接口是稳定的
 
 ## 承诺
@@ -45,6 +45,15 @@
 协议版本 2 随 0.2.0 发布，没有更老的版本可以和它并存：0.1 与 0.2.0 互相拒绝，见下面的升级说明。
 
 从 0.2.0 之后第一个把协议升过版本 2 的发布起，托管服务同时支持当前和上一个协议版本。停用较老的那个版本之前，`latchet status` 和面板会提前至少 6 个月显示提示。
+
+## 从 0.2.3 升级到 0.2.4
+
+0.2.3 和 0.2.4 的节点、服务端和中继可以互相配合，升级顺序不限。
+
+- **Docker Compose 文件有了项目名。** 如果之前用旧文件启动过 `compose-node.yml` 或 `compose-sidecar.yml`，换成新文件会启动一个新节点，用的是空的数据卷。要保留原来的节点，每条命令都加上 `-p docker`（或原来存放文件的目录名）。
+- **Kubernetes operator。** Helm 不会更新 CRD。运行 `helm upgrade` 之前，先用新 chart 里的文件执行 `kubectl apply -f crds/connectors.yaml`。
+- **Go SDK 需要 Go 1.24**，用 cgo 构建也一样。
+- **虚拟网卡启动不了时，`latchet set tun on` 会报错**，节点保留原来的设置。以前会在没有 TUN 模式的情况下继续运行。
 
 ## 从 0.2.0 升级到 0.2.2
 

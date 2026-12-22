@@ -565,7 +565,7 @@ Measured footprint on Linux x64 (`v0.2.0`): **5.1 MiB** native `.node` addon (**
 
 Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
 cgo; later releases need Go 1.24 and build [with or without cgo](reference/api-go.md#builds).
-Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.3`.
+Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.4`.
 
 ## Join
 
@@ -1328,7 +1328,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.3",
+  "version": "0.2.4",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -2114,6 +2114,22 @@ From the first release after 0.2.0 that moves the protocol past version 2, the
 hosted service supports the current and the previous protocol version side by
 side. Before it drops the older one, `latchet status` and the panel show a
 notice for at least 6 months.
+
+## Upgrading from 0.2.3 to 0.2.4
+
+Nodes, servers and relays of 0.2.3 and 0.2.4 work together, so you can upgrade
+them in any order.
+
+- **Docker Compose files have project names.** `compose-node.yml` and
+  `compose-sidecar.yml` start a new node with an empty volume if you started them
+  before with an older copy of the file. To keep the node, add `-p docker` to
+  every command (or the name of the directory that held the file).
+- **Kubernetes operator.** Helm does not update CRDs. Run
+  `kubectl apply -f crds/connectors.yaml` from the new chart before
+  `helm upgrade`.
+- **The Go SDK needs Go 1.24**, with cgo as well.
+- **`latchet set tun on` fails when the device cannot start**, and the node keeps
+  its old settings. Before, it went on without TUN mode.
 
 ## Upgrading from 0.2.0 to 0.2.2
 

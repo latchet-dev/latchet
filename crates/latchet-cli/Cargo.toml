@@ -24,11 +24,11 @@ path = "src/main.rs"
 test-panic = []
 
 [dependencies]
-latchet = { version = "0.2.3", path = "../latchet" }
-latchet-audit = { version = "0.2.3", path = "../latchet-audit" }
-latchet-core = { version = "0.2.3", path = "../latchet-core", features = ["cross-org", "daemon"] }
-latchet-proto = { version = "0.2.3", path = "../latchet-proto", features = ["cross-org", "daemon"] }
-latchet-relay-core = { version = "0.2.3", path = "../latchet-relay-core" }
+latchet = { version = "0.2.4", path = "../latchet" }
+latchet-audit = { version = "0.2.4", path = "../latchet-audit" }
+latchet-core = { version = "0.2.4", path = "../latchet-core", features = ["cross-org", "daemon"] }
+latchet-proto = { version = "0.2.4", path = "../latchet-proto", features = ["cross-org", "daemon"] }
+latchet-relay-core = { version = "0.2.4", path = "../latchet-relay-core" }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -47,7 +47,7 @@ base64 = { workspace = true }
 webpki-roots = { workspace = true }
 
 # The packet stack of TUN mode, on every platform that has a device layer.
-latchet-tun = { version = "0.2.3", path = "../latchet-tun" }
+latchet-tun = { version = "0.2.4", path = "../latchet-tun" }
 
 # The Unix TUN device. Windows uses Wintun through its own small binding.
 [target.'cfg(unix)'.dependencies]

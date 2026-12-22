@@ -70,7 +70,7 @@ variable "root_volume_gb" {
 }
 
 variable "latchet_version" {
-  description = "Latchet version to install, for example 0.2.3. Empty installs the latest release."
+  description = "Latchet version to install, for example 0.2.4. Empty installs the latest release."
   type        = string
   default     = ""
 

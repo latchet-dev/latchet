@@ -72,7 +72,7 @@ There, write `sudo /usr/local/bin/latchet` where this page says `sudo latchet`.
 | `--gateway` | Let this node serve public ingress on ports below 1024. |
 | `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
 | `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
-| `--version <version>` | Install that release, such as `0.2.3` or `v0.2.3`, instead of the latest. |
+| `--version <version>` | Install that release, such as `0.2.4` or `v0.2.4`, instead of the latest. |
 | `-h`, `--help` | List the options. |
 
 With `--user`, the node starts when you log in: a systemd user service on
@@ -1350,9 +1350,9 @@ then start the server:
 
 ```sh
 docker run --rm -v latchet-server-data:/data \
-    ghcr.io/latchet-dev/latchet-server:0.2.3 --data /data init --advertise net.example.com
+    ghcr.io/latchet-dev/latchet-server:0.2.4 --data /data init --advertise net.example.com
 docker run -d --name latchet-server --restart unless-stopped --network host \
-    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.3
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.4
 ```
 
 The image runs as uid `10001`. To bind-mount a host directory instead of a named

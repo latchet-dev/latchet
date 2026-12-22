@@ -14,7 +14,7 @@ name: latchet-node
 
 services:
   latchet:
-    image: ghcr.io/latchet-dev/latchet:0.2.3
+    image: ghcr.io/latchet-dev/latchet:0.2.4
     restart: unless-stopped
     read_only: true
     cap_drop:

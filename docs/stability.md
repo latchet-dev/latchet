@@ -55,6 +55,22 @@ hosted service supports the current and the previous protocol version side by
 side. Before it drops the older one, `latchet status` and the panel show a
 notice for at least 6 months.
 
+## Upgrading from 0.2.3 to 0.2.4
+
+Nodes, servers and relays of 0.2.3 and 0.2.4 work together, so you can upgrade
+them in any order.
+
+- **Docker Compose files have project names.** `compose-node.yml` and
+  `compose-sidecar.yml` start a new node with an empty volume if you started them
+  before with an older copy of the file. To keep the node, add `-p docker` to
+  every command (or the name of the directory that held the file).
+- **Kubernetes operator.** Helm does not update CRDs. Run
+  `kubectl apply -f crds/connectors.yaml` from the new chart before
+  `helm upgrade`.
+- **The Go SDK needs Go 1.24**, with cgo as well.
+- **`latchet set tun on` fails when the device cannot start**, and the node keeps
+  its old settings. Before, it went on without TUN mode.
+
 ## Upgrading from 0.2.0 to 0.2.2
 
 Give each persistent SDK node its own state directory. Stop the daemon

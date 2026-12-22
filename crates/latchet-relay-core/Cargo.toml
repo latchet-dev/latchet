@@ -7,7 +7,7 @@ rust-version.workspace = true
 license = "Apache-2.0"
 
 [dependencies]
-latchet-proto = { version = "0.2.3", path = "../latchet-proto" }
+latchet-proto = { version = "0.2.4", path = "../latchet-proto" }
 ring = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
