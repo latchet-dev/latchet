@@ -96,7 +96,7 @@ impl<'a> Serialize for StatusJson<'a> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // Hand-serialize the state union fields directly instead of using
         // `#[serde(flatten)]`, avoiding serde's buffered `Content` machinery.
-        let mut s = serializer.serialize_struct("StatusJson", 8)?;
+        let mut s = serializer.serialize_struct("StatusJson", 9)?;
         match &self.status.state {
             ConnectionState::Connecting => s.serialize_field("state", "connecting")?,
             ConnectionState::Registered => s.serialize_field("state", "registered")?,
@@ -121,6 +121,9 @@ impl<'a> Serialize for StatusJson<'a> {
         }
         s.serialize_field("node_id", &self.node_id_hex)?;
         s.serialize_field("name", &self.status.name.as_deref())?;
+        if let Some(requested) = &self.status.renamed_from {
+            s.serialize_field("renamed_from", requested)?;
+        }
         s.serialize_field("ip6", &self.ip6_str)?;
         let network = self.status.network.as_ref().map(|network| NetworkJson {
             id: &network.id,

@@ -868,6 +868,7 @@ fn clap_error_message(error: &clap::Error) -> String {
 }
 
 fn print_error(json: bool, error: &ErrorObject) {
+    let error = &without_false_promise(without_deadline(error.clone()));
     if json {
         println!("{}", error_json(error));
         return;
@@ -879,6 +880,28 @@ fn print_error(json: bool, error: &ErrorObject) {
     eprintln!("code: {}", error.code);
     eprintln!("docs: {}", crate::docs_link::url_for_code(error.code));
 }
+
+/// The shared timeout hint speaks of a deadline, which the command line has
+/// no way to set.
+pub(crate) fn without_deadline(error: ErrorObject) -> ErrorObject {
+    if error.hint != ErrorCode::Timeout.hint() {
+        return error;
+    }
+    error.with_hint(TIMEOUT_HINT)
+}
+
+/// The shared rate limit hint says the client retries on its own, which a
+/// command that has just failed did not.
+fn without_false_promise(error: ErrorObject) -> ErrorObject {
+    if error.hint != ErrorCode::RateLimited.hint() {
+        return error;
+    }
+    error.with_hint("Wait a moment, then run the command again.")
+}
+
+/// What to do after a timeout on the command line.
+pub(crate) const TIMEOUT_HINT: &str =
+    "Check that both machines are online and run latchet doctor on each, then try again.";
 
 /// The error object as printed with `--json`. The link is added here and not
 /// on `ErrorObject`, which is also the wire form.
@@ -1375,7 +1398,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 let ports = parse_port_list(&ports)?;
                 let params =
                     expose_many_params(&ports, as_port, target.as_deref(), udp, proxy_protocol)?;
-                let views: Vec<ExposeView> =
+                let views: Vec<Added<ExposeView>> =
                     protocol::call_typed_once(&state_dir, Method::ExposePorts, params).await?;
                 print_expose_many(json, &views);
                 return Ok(ExitCode::SUCCESS);
@@ -1392,7 +1415,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             if proxy_protocol {
                 params["proxy_protocol"] = json!(true);
             }
-            let view: ExposeView =
+            let view: Added<ExposeView> =
                 protocol::call_typed_once(&state_dir, Method::Expose, params).await?;
             print_expose(json, &view);
             Ok(ExitCode::SUCCESS)
@@ -1419,7 +1442,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     .iter()
                     .map(|(local, remote)| json!({ "local": local, "remote": remote }))
                     .collect();
-                let views: Vec<ForwardView> = protocol::call_typed_once(
+                let views: Vec<Added<ForwardView>> = protocol::call_typed_once(
                     &state_dir,
                     Method::ForwardPorts,
                     json!({ "node": node, "ports": ports, "udp": udp }),
@@ -1428,7 +1451,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 print_forward_many(json, &views);
                 return Ok(ExitCode::SUCCESS);
             }
-            let view: ForwardView = match plan {
+            let view: Added<ForwardView> = match plan {
                 ForwardPlan::Many { .. } => unreachable!("a port list is handled above"),
                 ForwardPlan::Tcp {
                     local_port,
@@ -1716,12 +1739,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     print_access_request_submit(json, &view);
                 }
                 RequestAction::List { id } => {
-                    let view: AccessRequestsView = protocol::call_typed_once(
-                        &state_dir,
-                        Method::ListAccessRequests,
-                        json!({}),
-                    )
-                    .await?;
+                    let view = list_access_requests(&state_dir).await?;
                     if let Some(wanted_id) = id {
                         let item = view
                             .requests
@@ -1811,10 +1829,26 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                             "The daemon is already stopped, but the saved system proxy could not be restored automatically. Run: {cmd}"
                         )));
                     }
-                    return Err(error.with_hint("The daemon is already stopped."));
+                    // Stopping what is stopped leaves what was asked for.
+                    if json {
+                        println!("{}", json!({ "stopped": true, "already_stopped": true }));
+                    } else {
+                        println!("the daemon is already stopped");
+                    }
+                    return Ok(ExitCode::SUCCESS);
                 }
                 Err(error) => return Err(error),
             };
+            if was_running && !wait_for_daemon_exit(&state_dir).await {
+                return Err(ErrorObject::new(
+                    ErrorCode::Timeout,
+                    "The daemon was told to stop and is still stopping.",
+                )
+                .with_hint("Run latchet down again in a moment."));
+            }
+            if logout {
+                sys::state_dir::clear_removal(&state_dir);
+            }
             let pending_restore = crate::sys::system_proxy::pending_manual_restore(&state_dir);
             if json {
                 let mut value = json!({ "stopped": true });
@@ -2029,8 +2063,12 @@ fn installed_daemon_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObjec
         InstalledScope::User if found.service_installed => "The Latchet user service",
         InstalledScope::User => "The Latchet user daemon",
     };
+    let label = match found.scope {
+        InstalledScope::System if !found.service_installed => "The Latchet system daemon",
+        _ => label,
+    };
     let start_cmd = match found.scope {
-        InstalledScope::System => sys::state_dir::system_start_command().to_owned(),
+        InstalledScope::System => sys::state_dir::system_start_command(),
         InstalledScope::User => {
             sys::state_dir::user_start_command(found.service_installed, &found.state_dir)
         }
@@ -2073,15 +2111,19 @@ fn installed_daemon_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObjec
             .with_hint(hint)
         }
         InstalledState::Stopped => {
-            let hint = if found.registered == Some(false) {
-                format!(
-                    "This machine is not logged in yet. Sign in with latchet login (then start the service with {start_cmd} if it does not start automatically), or pass --state-dir DIRECTORY to run a separate daemon."
-                )
-            } else {
-                format!(
-                    "Start it with {start_cmd}, or pass --state-dir DIRECTORY to run a separate daemon."
-                )
-            };
+            if found.registered == Some(false) {
+                let message = match sys::state_dir::removal_reason(&found.state_dir) {
+                    Some(removal) => format!("{removal} This machine is not logged in."),
+                    None => format!(
+                        "{label} is installed at {}, but it is not running and this machine is not logged in.",
+                        found.state_dir.display()
+                    ),
+                };
+                return ErrorObject::new(ErrorCode::NotRunning, message).with_hint(format!(
+                    "Pass --state-dir DIRECTORY to run a separate daemon instead. {}",
+                    sys::state_dir::rejoin_hint(Some(found.scope), &found.state_dir)
+                ));
+            }
             ErrorObject::new(
                 ErrorCode::NotRunning,
                 format!(
@@ -2089,7 +2131,7 @@ fn installed_daemon_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObjec
                     found.state_dir.display()
                 ),
             )
-            .with_hint(hint)
+            .with_hint(format!("Start it with: {start_cmd}"))
         }
     }
 }
@@ -2156,6 +2198,25 @@ fn resolve_client_state_dir(
             .with_hint("Pass --state-dir DIRECTORY.")
         },
     )
+}
+
+/// The control server takes one listing a second from a node, so a command
+/// run right after another waits that long and asks once more.
+async fn list_access_requests(state_dir: &Path) -> Result<AccessRequestsView, ErrorObject> {
+    let ask = || {
+        protocol::call_typed_once::<AccessRequestsView>(
+            state_dir,
+            Method::ListAccessRequests,
+            json!({}),
+        )
+    };
+    match ask().await {
+        Err(error) if error.code == ErrorCode::RateLimited => {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            ask().await
+        }
+        answer => answer,
+    }
 }
 
 // --- events -----------------------------------------------------------------
@@ -2321,36 +2382,20 @@ async fn collect_doctor(
                     protocol::SdkCliAction::Doctor,
                 ));
             }
-            // An installed system service whose daemon is stopped must report
-            // that real state instead of quietly spinning up a throwaway node.
+            // An installed node whose daemon is stopped, or a node that was
+            // removed, must report that instead of quietly spinning up a
+            // throwaway node.
+            let system_dir = sys::state_dir::system_state_dir();
             if join.is_none()
-                && sys::state_dir::system_state_dir().as_deref() == Some(state_dir)
-                && (sys::state_dir::has_saved_state(state_dir)
-                    || sys::state_dir::system_service_installed())
+                && (sys::state_dir::removal_reason(state_dir).is_some()
+                    || (system_dir.as_deref() == Some(state_dir)
+                        && (sys::state_dir::has_saved_state(state_dir)
+                            || sys::state_dir::system_service_installed())))
             {
-                if sys::state_dir::system_service_installed()
-                    && !sys::state_dir::has_registration(state_dir)
-                {
-                    return Err(ErrorObject::new(
-                        ErrorCode::NotRunning,
-                        format!(
-                            "The Latchet system service is installed at {}, but it is not running and this machine is not logged in.",
-                            state_dir.display()
-                        ),
-                    )
-                    .with_hint(format!(
-                        "Sign in with latchet login (then start the service with {} if it does not start automatically).",
-                        sys::state_dir::system_start_command()
-                    )));
-                }
-                return Err(ErrorObject::new(
-                    ErrorCode::NotRunning,
-                    format!(
-                        "The system daemon at {} is installed but not running.",
-                        state_dir.display()
-                    ),
-                )
-                .with_hint(sys::state_dir::system_stopped_hint()));
+                return Err(protocol::not_running_error(
+                    state_dir,
+                    system_dir.as_deref(),
+                ));
             }
         }
     }
@@ -2790,6 +2835,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
         icmp_support: None,
         tun_check: None,
         names: Vec::new(),
+        bypass_mark: None,
         outbound_proxy: None,
         outbound_proxy_has_auth: false,
         outbound_no_proxy: None,
@@ -3314,6 +3360,24 @@ async fn set_command(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Waits until the daemon's process has released the state directory: it
+/// answers before it has removed its device, routes and names. A daemon holds a
+/// shared lock on the directory for its whole life; where this account cannot
+/// open that file there is nothing to wait on.
+async fn wait_for_daemon_exit(state_dir: &Path) -> bool {
+    let Ok(lock) = std::fs::File::open(state_dir.join(latchet_core::state::SDK_LOCK_FILE)) else {
+        return true;
+    };
+    let started = Instant::now();
+    while matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        if started.elapsed() > Duration::from_secs(30) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
 /// Refuses early when a command must write the state of the stopped system
 /// daemon and this account cannot. The running daemon does such changes for
 /// whoever may use its socket; a stopped one leaves them to administrators.
@@ -3486,6 +3550,9 @@ fn print_status(json: bool, status: &StatusView) {
     }
     if let Some(line) = status.access.fallback_line() {
         println!("tun      {line}");
+        if let Some(hint) = &status.access.hint {
+            println!("tun      {hint}");
+        }
     }
     if let Some(tun) = &status.tun {
         if let Some(ip6_prefix) = &tun.ip6_prefix {
@@ -3526,7 +3593,7 @@ pub(crate) fn note_text(note: &crate::tun_names::Note) -> String {
         crate::tun_names::NoteLevel::Hint => format!("{}: {}", note.place, note.did),
     };
     if !note.todo.is_empty() {
-        line.push_str("; ");
+        line.push(' ');
         line.push_str(&note.todo);
     }
     line
@@ -3709,23 +3776,38 @@ fn print_services(json: bool, services: &ServicesView) {
     }
 }
 
-fn print_expose(json: bool, view: &ExposeView) {
+/// What an add command reports: the helper, and whether it was there before.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Added<T> {
+    #[serde(flatten)]
+    view: T,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    already_exists: bool,
+}
+
+fn print_expose(json: bool, added: &Added<ExposeView>) {
     if json {
-        print_json(view);
+        print_json(added);
         return;
     }
+    let view = &added.view;
     let header = if view.proxy_protocol {
         " (PROXY protocol header)"
     } else {
         ""
     };
+    let already = if added.already_exists {
+        " (already exists)"
+    } else {
+        ""
+    };
     println!(
-        "published  {}:{} -> {}{header}",
+        "published  {}:{} -> {}{header}{already}",
         view.proto, view.overlay_port, view.local
     );
 }
 
-fn print_expose_many(json: bool, views: &[ExposeView]) {
+fn print_expose_many(json: bool, views: &[Added<ExposeView>]) {
     if json {
         print_json(&views);
         return;
@@ -3735,7 +3817,7 @@ fn print_expose_many(json: bool, views: &[ExposeView]) {
     }
 }
 
-fn print_forward_many(json: bool, views: &[ForwardView]) {
+fn print_forward_many(json: bool, views: &[Added<ForwardView>]) {
     if json {
         print_json(&views);
         return;
@@ -3745,11 +3827,17 @@ fn print_forward_many(json: bool, views: &[ForwardView]) {
     }
 }
 
-fn print_forward(json: bool, view: &ForwardView) {
+fn print_forward(json: bool, added: &Added<ForwardView>) {
     if json {
-        print_json(view);
+        print_json(added);
         return;
     }
+    let view = &added.view;
+    let already = if added.already_exists {
+        " (already exists)"
+    } else {
+        ""
+    };
     let listener = if view.unix {
         format!("{} (Unix socket)", view.local)
     } else if view.udp {
@@ -3760,11 +3848,14 @@ fn print_forward(json: bool, view: &ForwardView) {
     match (&view.via, &view.target) {
         (Some(via), Some(target)) => {
             println!(
-                "forwarding {listener} -> {} -> {}:{}",
+                "forwarding {listener} -> {} -> {}:{}{already}",
                 via, target, view.port
             )
         }
-        _ => println!("forwarding {listener} -> {}:{}", view.node, view.port),
+        _ => println!(
+            "forwarding {listener} -> {}:{}{already}",
+            view.node, view.port
+        ),
     }
 }
 
@@ -4033,20 +4124,26 @@ fn print_events(json: bool, view: &EventsView) {
                 event.name.as_deref().unwrap_or("unknown"),
                 event.message.as_deref().unwrap_or("")
             ),
-            _ => println!(
-                "{:<6} {:<13} {}:{}  from {} ({})",
-                age_text(age),
-                event.result,
-                event.proto,
-                port,
-                event
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| String::from("unknown")),
-                node
-            ),
+            _ => println!("{}", connection_line(event, age, &port, &node)),
         }
     }
+}
+
+/// One connection event: `to` the peer this node dialled, `from` the peer that
+/// dialled this node.
+fn connection_line(event: &EventView, age: u64, port: &str, node: &str) -> String {
+    let word = if event.direction.as_deref() == Some("outbound") {
+        "to"
+    } else {
+        "from"
+    };
+    format!(
+        "{:<6} {:<13} {}:{port}  {word} {} ({node})",
+        age_text(age),
+        event.result,
+        event.proto,
+        event.name.as_deref().unwrap_or("unknown"),
+    )
 }
 
 fn age_text(seconds: u64) -> String {
@@ -4176,11 +4273,11 @@ mod tests {
         };
         assert_eq!(
             note_text(&note(NoteLevel::Hint)),
-            "hosts, line 3: left alone.; Delete that line."
+            "hosts, line 3: left alone. Delete that line."
         );
         assert_eq!(
             note_text(&note(NoteLevel::Error)),
-            "names broken: hosts, line 3: left alone.; Delete that line."
+            "names broken: hosts, line 3: left alone. Delete that line."
         );
     }
 
@@ -4859,10 +4956,9 @@ mod tests {
             service_installed: true,
         });
         assert_eq!(stopped_unjoined.code, ErrorCode::NotRunning);
+        #[cfg(unix)]
         assert!(
-            stopped_unjoined
-                .hint
-                .contains(sys::state_dir::system_start_command()),
+            stopped_unjoined.hint.ends_with("LATCHET_JOIN=KEY sh"),
             "{}",
             stopped_unjoined.hint
         );
@@ -4888,7 +4984,7 @@ mod tests {
         assert!(
             denied_sys
                 .hint
-                .contains(sys::state_dir::system_start_command()),
+                .contains(&sys::state_dir::system_start_command()),
             "{}",
             denied_sys.hint
         );
@@ -5040,5 +5136,27 @@ mod tests {
         assert_eq!(node_named_udp.node, "udp");
         assert_eq!(node_named_udp.port, 9090);
         assert_eq!(node_named_udp.proto, None);
+    }
+
+    #[test]
+    fn a_connection_event_says_which_side_opened_it() {
+        let mut event: EventView = serde_json::from_value(json!({
+            "seq": 1, "ts": 0, "kind": "connection", "name": "db",
+            "proto": "tcp", "port": 80, "result": "denied", "direction": "outbound",
+        }))
+        .expect("event");
+        let line = connection_line(&event, 0, "80", "abc");
+        assert!(line.contains("tcp:80  to db (abc)"), "{line}");
+        event.direction = Some(String::from("inbound"));
+        let line = connection_line(&event, 0, "80", "abc");
+        assert!(line.contains("tcp:80  from db (abc)"), "{line}");
+    }
+
+    #[test]
+    fn printed_hints_promise_nothing_the_command_line_lacks() {
+        let timeout = without_deadline(ErrorObject::from_code(ErrorCode::Timeout));
+        assert!(!timeout.hint.contains("deadline"), "{}", timeout.hint);
+        let limited = without_false_promise(ErrorObject::from_code(ErrorCode::RateLimited));
+        assert!(!limited.hint.contains("automatically"), "{}", limited.hint);
     }
 }

@@ -1038,7 +1038,7 @@ mod tests {
         let document = serde_json::to_value(sample_state()).expect("encode");
         let mut names = Vec::new();
         member_names("", &document, &mut names);
-        names.sort();
+        names.sort_unstable();
         let layout = names.join(" ");
         let recorded = STATE_LAYOUTS
             .iter()

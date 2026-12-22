@@ -75,6 +75,9 @@ pub const DIRTY_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
 /// How long a node may stay offline before an ephemeral node is deleted.
 pub const EPHEMERAL_GRACE_SECS: u64 = 60;
+/// Expired child join keys kept so that their holder is told the key expired,
+/// not that it is wrong. The newest are kept, for the whole network.
+const MAX_EXPIRED_CHILD_KEYS: usize = 256;
 /// A compile that costs at least this much is spaced out while nodes churn.
 ///
 /// Compiling is proportional to the pairs the policy allows over the
@@ -3366,15 +3369,28 @@ impl Server {
         for id in gone {
             changes += remove_node_and_children(state, id, TombstoneReason::Expired, now);
         }
-        // A delegated key can only admit a node before it expires, and the
-        // nodes it creates are gone by then, so an expired child key is dead
-        // weight. Operator keys are kept until the operator revokes them.
-        let before_keys = state.join_keys.len();
-        state.join_keys.retain(|record| {
-            record.parent.is_none() || record.expires_at.is_none_or(|expires_at| now < expires_at)
-        });
-        if state.join_keys.len() != before_keys {
-            changes += before_keys - state.join_keys.len();
+        // A delegated key can only admit a node before it expires, and a node
+        // may mint any number of them, so only a bounded number of expired ones
+        // is kept. Operator keys are kept until the operator revokes them.
+        let mut expired: Vec<u64> = state
+            .join_keys
+            .iter()
+            .filter(|record| {
+                record.parent.is_some()
+                    && record
+                        .expires_at
+                        .is_some_and(|expires_at| now >= expires_at)
+            })
+            .map(|record| record.id)
+            .collect();
+        if expired.len() > MAX_EXPIRED_CHILD_KEYS {
+            // Key ids only grow, so the smallest are the oldest.
+            expired.sort_unstable();
+            expired.truncate(expired.len() - MAX_EXPIRED_CHILD_KEYS);
+            state
+                .join_keys
+                .retain(|record| expired.binary_search(&record.id).is_err());
+            changes += expired.len();
         }
         let before = state.tombstones.len();
         state
@@ -7969,6 +7985,55 @@ mod tests {
             .mint_child_key(key(1), mint_params(&["agent"], 60, 1))
             .expect_err("above the child limit");
         assert_eq!(error.code, ErrorCode::DelegationLimit);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn an_expired_child_key_says_it_expired_and_only_so_many_are_kept() {
+        let (directory, _report) = initialized("child-expired");
+        let server = Server::open(&directory).expect("open");
+        let secret = delegable_key(&server, agent_scope(900, 4), None);
+        register_node(&server, 1, "orchestrator", secret.as_str());
+        let minted = server
+            .mint_child_key(key(1), mint_params(&["agent"], 600, 1))
+            .expect("mint");
+        let child_secret = secret_from_token(&minted.token);
+        {
+            let mut guard = server.lock();
+            let record = guard
+                .join_keys
+                .iter_mut()
+                .find(|record| record.parent.is_some())
+                .expect("the child key");
+            record.expires_at = Some(1);
+            let template = record.clone();
+            for extra in 1..=MAX_EXPIRED_CHILD_KEYS as u64 {
+                let mut newer = template.clone();
+                newer.id = template.id + extra;
+                newer.secret_sha256 = format!("{extra:064x}");
+                guard.join_keys.push(newer);
+            }
+        }
+        let register = |server: &Server| {
+            server
+                .register(
+                    key(2),
+                    registration(None, Some(child_secret.as_str()), "host"),
+                    "127.0.0.1:1001".parse().expect("address"),
+                )
+                .expect_err("expired")
+                .code
+        };
+        assert_eq!(register(&server), ErrorCode::JoinSecretExpired);
+        // One more expired key than the bound: the oldest goes.
+        server.reap().expect("reap");
+        let kept = server
+            .list_join_keys()
+            .iter()
+            .filter(|record| record.parent.is_some())
+            .count();
+        assert_eq!(kept, MAX_EXPIRED_CHILD_KEYS);
+        assert_eq!(register(&server), ErrorCode::JoinSecretInvalid);
         let _ = fs::remove_dir_all(&directory);
     }
 

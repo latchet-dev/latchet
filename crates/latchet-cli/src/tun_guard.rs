@@ -202,11 +202,16 @@ pub fn open_candidates(given_up: &[Blocked]) -> Vec<LocalBlock> {
 /// Every candidate with the reason it cannot be used: the ones given up in
 /// this run and the ones the host blocks now, in candidate order.
 fn all_blocked(given_up: &[Blocked], blocked: Vec<Blocked>) -> Vec<Blocked> {
-    let mut all: Vec<Blocked> = given_up.iter().cloned().chain(blocked).collect();
-    let order = LocalBlock::candidates();
-    all.sort_by_key(|blocked| order.iter().position(|block| *block == blocked.block));
-    all.dedup_by_key(|blocked| blocked.block);
-    all
+    LocalBlock::candidates()
+        .into_iter()
+        .filter_map(|block| {
+            given_up
+                .iter()
+                .chain(&blocked)
+                .find(|reason| reason.block == block)
+                .cloned()
+        })
+        .collect()
 }
 
 impl TunGuard {
@@ -424,7 +429,7 @@ impl TunGuard {
             .unwrap_or_default();
         addresses.extend(relay_addresses(map));
         addresses.extend(crate::sys::tun_bridge::exit::peer_endpoints(map));
-        addresses.sort();
+        addresses.sort_unstable();
         addresses.dedup();
         addresses
     }

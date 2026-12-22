@@ -9,12 +9,13 @@
 #   system-stopped   when the system service is stopped, `latchet up` exits
 #                    non-zero and gives the `systemctl start latchet` command
 #   system-unjoined  when the system service is installed, stopped, and has not
-#                    joined a network yet, `latchet up` prompts `latchet login`
+#                    joined a network yet, `latchet up` gives `latchet login` and
+#                    the installer command that takes a join key
 #   system-deleted   after deleting `/var/lib/latchet` and restarting
 #                    `latchet.service` (exits 78 `join_secret_required`),
 #                    `latchet status` without `--state-dir` identifies the
-#                    stopped unjoined system service (`latchet login`,
-#                    `systemctl start latchet`, never `/root/.local/state/latchet`),
+#                    stopped unjoined system service (`latchet login` or the
+#                    installer with a join key, never `/root/.local/state/latchet`),
 #                    `latchet login` without `--state-dir` writes identity into
 #                    `/var/lib/latchet` and starts `latchet.service`, and
 #                    `latchet status` then succeeds
@@ -226,7 +227,7 @@ lab_compose exec -T systemd sh -c 'rm -f /var/lib/latchet/state.json /var/lib/la
 unjoined_sys_rc=0
 unjoined_sys_out="$(lab_compose exec -T systemd sh -c 'unset LATCHET_STATE_DIR LATCHET_JOIN && /usr/local/bin/latchet up' 2>&1)" || unjoined_sys_rc=$?
 if [ "$unjoined_sys_rc" -ne 0 ] \
-    && printf '%s' "$unjoined_sys_out" | grep -q 'systemctl start latchet' \
+    && printf '%s' "$unjoined_sys_out" | grep -q 'LATCHET_JOIN=KEY sh' \
     && printf '%s' "$unjoined_sys_out" | grep -q 'latchet login'; then
     pass_step "system-unjoined.login-hint"
 else
@@ -272,7 +273,7 @@ if [ "$exited_78" = true ] \
     && ! printf '%s' "$del_status_out" | grep -q '/root/.local/state/latchet' \
     && ! printf '%s' "$del_status_out" | grep -q 'latchet up' \
     && printf '%s' "$del_status_out" | grep -q 'latchet login' \
-    && printf '%s' "$del_status_out" | grep -q 'systemctl start latchet' \
+    && printf '%s' "$del_status_out" | grep -q 'LATCHET_JOIN=KEY sh' \
     && printf '%s' "$del_status_json" | grep -q '"code": *"not_running"' \
     && printf '%s' "$gone_status_out" | grep -q '/var/lib/latchet' \
     && printf '%s' "$gone_status_out" | grep -q 'latchet login' \
@@ -417,7 +418,7 @@ if [ "$user_del_rc" -ne 0 ] \
     && printf '%s' "$user_del_out" | grep -q '/root/.latchet' \
     && ! printf '%s' "$user_del_out" | grep -q '/root/.local/state/latchet' \
     && printf '%s' "$user_del_out" | grep -q 'latchet login' \
-    && printf '%s' "$user_del_out" | grep -q 'systemctl --user start latchet'; then
+    && printf '%s' "$user_del_out" | grep -q 'LATCHET_JOIN=KEY sh -s -- --user'; then
     pass_step "user-service.deleted-status"
 else
     fail_step "user-service.deleted-status" "rc=$user_del_rc out=$(printf '%s' "$user_del_out" | tr '\n' ' ' | head -c 160)"

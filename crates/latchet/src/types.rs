@@ -66,15 +66,38 @@ impl std::error::Error for Error {}
 // public `From` would make the runtime crates part of this crate's interface.
 impl Error {
     pub(crate) fn from_core(error: ErrorObject) -> Self {
+        let mut hint = error.hint;
+        // The default hints are written for the command line tool, which can
+        // sign in and request access. A program using the library cannot.
+        if hint == error.code.hint() {
+            if let Some(own) = sdk_hint(error.code) {
+                hint = own.to_owned();
+            }
+        }
         Self {
             code: error.code,
             message: error.message,
-            hint: error.hint,
+            hint,
         }
     }
 
     pub(crate) fn from_session(error: core_session::SessionError) -> Self {
         Self::from_core(ErrorObject::from(error))
+    }
+}
+
+fn sdk_hint(code: ErrorCode) -> Option<&'static str> {
+    match code {
+        ErrorCode::JoinSecretRequired => Some(
+            "Pass a join key (or set LATCHET_JOIN), or use the state directory this node joined with before.",
+        ),
+        ErrorCode::JoinSecretExhausted => Some(
+            "If this node joined before, use the state directory it joined with; otherwise ask an administrator for a new join key.",
+        ),
+        ErrorCode::PolicyDenied => {
+            Some("Ask an administrator to allow this access in the network policy.")
+        }
+        _ => None,
     }
 }
 
@@ -391,6 +414,9 @@ pub struct Status {
     pub node_id: NodeId,
     /// The name the network assigned, once registered.
     pub name: Option<String>,
+    /// The name this node asked for, when the network assigned another one
+    /// because it was taken: peers reach this node under [Status::name].
+    pub renamed_from: Option<String>,
     /// This node's network address, once registered.
     pub ip6: Option<Ipv6Addr>,
     /// The network this node joined, once registered.
@@ -410,6 +436,7 @@ impl Status {
             state: ConnectionState::from_core(status.state),
             node_id: NodeId::from_core(status.node_id),
             name: status.name.map(|name| name.as_str().to_owned()),
+            renamed_from: status.renamed_from.map(|name| name.as_str().to_owned()),
             ip6: status.ip6,
             network: status.network.map(NetworkInfo::from_core),
             map_version: status.map_version,
@@ -810,5 +837,28 @@ impl RouteInfo {
                 .collect(),
             standby: route.standby.into_iter().map(NodeId::from_core).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_errors_do_not_send_the_caller_to_the_command_line_tool() {
+        for code in [
+            ErrorCode::JoinSecretRequired,
+            ErrorCode::JoinSecretExhausted,
+            ErrorCode::PolicyDenied,
+        ] {
+            let error = Error::from_code(code);
+            assert!(!error.hint.contains("latchet "), "{}", error.hint);
+        }
+        assert!(Error::from_code(ErrorCode::JoinSecretExhausted)
+            .hint
+            .contains("state directory"));
+        // A hint written for one particular failure is left alone.
+        let own = ErrorObject::new(ErrorCode::PolicyDenied, "denied").with_hint("Look here.");
+        assert_eq!(Error::from_core(own).hint, "Look here.");
     }
 }

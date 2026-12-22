@@ -157,6 +157,8 @@ pub struct NodeStatusObject {
     pub state: String,
     pub node_id: String,
     pub name: Option<String>,
+    /// The name asked for, when the network assigned another one.
+    pub renamed_from: Option<String>,
     pub ip6: Option<String>,
     pub network: Option<NetworkObject>,
     /// Network map version in force, as a JavaScript number.
@@ -396,6 +398,7 @@ fn status_object(status: latchet::Status) -> NodeStatusObject {
         state: state_text(&status.state).to_owned(),
         node_id: status.node_id.to_hex(),
         name: status.name.as_ref().map(|name| name.as_str().to_owned()),
+        renamed_from: status.renamed_from,
         ip6: status.ip6.map(|ip| ip.to_string()),
         network: status.network.map(|network| NetworkObject {
             id: network.id.to_string(),

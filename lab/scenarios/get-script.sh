@@ -608,7 +608,7 @@ import json, sys
 doc = json.load(sys.stdin)
 assert doc["code"] == "not_running", doc
 assert "/var/lib/latchet" in doc["message"], doc
-assert "systemctl status latchet" in doc["hint"], doc
+assert "systemctl start latchet" in doc["hint"], doc
 '
 lab_compose exec -T systemd systemctl start latchet.service
 wait_identity "${system_status[@]}" >/dev/null
@@ -894,15 +894,23 @@ wait_until listens_7378
 
 step='settings-system-no-permission'
 sleep 60
-# Without the permission the node does not go down and does not lose the
-# setting: it keeps running on the local proxy, status says why, and turning
-# the setting off ends the fall back.
+# Without the permission the command fails with the installer's way back and
+# the node keeps running with the settings it had. A service that starts with
+# TUN saved as on but without the permission runs on the local proxy, status
+# says why, and turning the setting off ends the fall back.
 access_field() { # FIELD: one field of the access object of the system node
     "${system_status[@]}" | python3 -c 'import json, sys; print(json.load(sys.stdin)["access"].get(sys.argv[1], ""))' "$1"
 }
 access_is() { [ "$(access_field mode)" = "$1" ]; }
 tun_is_off() { [ "$(system_setting tun)" = False ] && [ -z "$(access_field reason_code)" ]; }
-system_set tun on >/dev/null
+if refused="$(system_set tun on 2>&1)"; then exit 1; fi
+grep -Fq '"permission_denied"' <<<"$refused"
+grep -Fq 'Run the install script again with --tun: curl -fsSL ' <<<"$refused"
+[ "$(wait_identity "${system_status[@]}")" = "$settings_identity" ]
+[ "$(system_setting tun)" = False ]
+wait_until listens_7378
+lab_compose exec -T systemd sed -i 's/"router":/"tun":true,"router":/' /var/lib/latchet/node-config.json
+lab_compose exec -T systemd systemctl restart latchet.service
 wait_until access_is local-proxy
 [ "$(access_field wanted)" = tun ]
 [ "$(access_field reason_code)" = no_permission ]

@@ -253,7 +253,7 @@ pub fn version_mismatch(peer: &str, theirs: Option<u32>) -> ErrorObject {
         ),
     )
     .with_hint(
-        "Restart the daemon so it runs the installed release: restart its service (for example systemctl restart latchet), or end the old latchet process and start it again with latchet up. Running the installer again does this too.",
+        "Restart the daemon so it runs the installed release: restart its service (with systemd: systemctl restart latchet), or end the old latchet process and start it again with latchet up. Running the installer again does this too.",
     )
 }
 
@@ -580,7 +580,7 @@ pub(crate) fn sdk_process_running_error(
     ErrorObject::new(code, message).with_hint(hint)
 }
 
-fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> ErrorObject {
+pub(crate) fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> ErrorObject {
     if let Some(sdk) = latchet_core::state::active_sdk_process(state_dir) {
         return sdk_process_running_error(state_dir, &sdk, SdkCliAction::Inspect);
     }
@@ -599,6 +599,8 @@ fn not_running_error(state_dir: &Path, system_dir: Option<&Path>) -> ErrorObject
         has_registration,
         has_saved_state,
         system_has_socket,
+        state_dir.join("latchet.log").exists(),
+        crate::sys::state_dir::removal_reason(state_dir).as_deref(),
     )
 }
 
@@ -612,8 +614,47 @@ fn not_running_error_with(
     has_registration: bool,
     has_saved_state: bool,
     system_has_socket: bool,
+    background_log: bool,
+    removal: Option<&str>,
 ) -> ErrorObject {
-    if system_service && system_dir == Some(state_dir) {
+    use crate::sys::state_dir::{rejoin_hint, InstalledScope};
+    let system = system_dir == Some(state_dir) && (system_service || background_log);
+    let user = user_service && user_installer_dir == Some(state_dir);
+    let scope = if system {
+        Some(InstalledScope::System)
+    } else if user {
+        Some(InstalledScope::User)
+    } else {
+        None
+    };
+    if let Some(removal) = removal.filter(|_| !has_registration) {
+        return ErrorObject::new(
+            ErrorCode::NotRunning,
+            format!("{removal} This machine is not logged in."),
+        )
+        .with_hint(rejoin_hint(scope, state_dir));
+    }
+    if system && !system_service {
+        if !has_registration {
+            return ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The Latchet daemon in {} is not running and this machine is not logged in.",
+                    state_dir.display()
+                ),
+            )
+            .with_hint(rejoin_hint(scope, state_dir));
+        }
+        return ErrorObject::new(
+            ErrorCode::NotRunning,
+            format!(
+                "The Latchet daemon in {} is not running.",
+                state_dir.display()
+            ),
+        )
+        .with_hint(crate::sys::state_dir::system_stopped_hint());
+    }
+    if system {
         let start_cmd = crate::sys::state_dir::system_start_command();
         if !has_registration {
             return ErrorObject::new(
@@ -623,9 +664,7 @@ fn not_running_error_with(
                     state_dir.display()
                 ),
             )
-            .with_hint(format!(
-                "Sign in with latchet login (then start the service with {start_cmd} if it does not start automatically)."
-            ));
+            .with_hint(rejoin_hint(scope, state_dir));
         }
         return ErrorObject::new(
             ErrorCode::NotRunning,
@@ -646,9 +685,7 @@ fn not_running_error_with(
                     state_dir.display()
                 ),
             )
-            .with_hint(format!(
-                "Sign in with latchet login (then start the service with {start_cmd} if it does not start automatically)."
-            ));
+            .with_hint(rejoin_hint(scope, state_dir));
         }
         return ErrorObject::new(
             ErrorCode::NotRunning,
@@ -845,15 +882,20 @@ mod tests {
             false,
             false,
             false,
+            false,
+            None,
         );
         assert_eq!(sys_unjoined.code, ErrorCode::NotRunning);
         assert!(sys_unjoined.message.contains("/var/lib/latchet"));
         assert!(sys_unjoined.message.contains("not logged in"));
         assert!(sys_unjoined.hint.contains("latchet login"));
-        assert!(sys_unjoined
-            .hint
-            .contains(crate::sys::state_dir::system_start_command()));
         assert!(!sys_unjoined.hint.contains("latchet up"));
+        #[cfg(unix)]
+        assert!(
+            sys_unjoined.hint.contains("LATCHET_JOIN=KEY sh"),
+            "{}",
+            sys_unjoined.hint
+        );
 
         let sys_joined = not_running_error_with(
             sys_dir,
@@ -864,13 +906,15 @@ mod tests {
             true,
             true,
             false,
+            false,
+            None,
         );
         assert_eq!(sys_joined.code, ErrorCode::NotRunning);
         assert!(sys_joined.message.contains("/var/lib/latchet"));
         assert!(!sys_joined.message.contains("not logged in"));
         assert!(sys_joined
             .hint
-            .contains(crate::sys::state_dir::system_start_command()));
+            .contains(&crate::sys::state_dir::system_start_command()));
         assert!(!sys_joined.hint.contains("latchet up"));
 
         let user_unjoined = not_running_error_with(
@@ -882,13 +926,59 @@ mod tests {
             false,
             false,
             false,
+            false,
+            None,
         );
         assert_eq!(user_unjoined.code, ErrorCode::NotRunning);
         assert!(user_unjoined.message.contains("/home/u/.latchet"));
         assert!(user_unjoined.message.contains("not logged in"));
         assert!(user_unjoined.hint.contains("latchet login"));
-        assert!(user_unjoined
-            .hint
-            .contains(&crate::sys::state_dir::user_start_command(true, user_dir)));
+        #[cfg(unix)]
+        assert!(user_unjoined.hint.ends_with("sh -s -- --user"));
+    }
+
+    /// The daemon of a removed node has exited, and a system without a service
+    /// manager has no unit: later commands still say what happened and how to
+    /// join again.
+    #[test]
+    fn a_removed_node_is_reported_after_its_daemon_exited() {
+        let sys_dir = Path::new("/var/lib/latchet");
+        let reason = "An administrator removed this node from the network.";
+        let removed = not_running_error_with(
+            sys_dir,
+            Some(sys_dir),
+            false,
+            None,
+            false,
+            false,
+            true,
+            false,
+            true,
+            Some(reason),
+        );
+        assert!(removed.message.starts_with(reason), "{}", removed.message);
+        assert!(removed.hint.contains("latchet login"), "{}", removed.hint);
+        #[cfg(unix)]
+        assert!(
+            removed.hint.ends_with("LATCHET_JOIN=KEY sh"),
+            "{}",
+            removed.hint
+        );
+
+        // Joined again since: the saved reason is stale.
+        let joined = not_running_error_with(
+            sys_dir,
+            Some(sys_dir),
+            false,
+            None,
+            false,
+            true,
+            true,
+            false,
+            true,
+            Some(reason),
+        );
+        assert!(!joined.message.contains(reason), "{}", joined.message);
+        assert_eq!(joined.hint, crate::sys::state_dir::system_stopped_hint());
     }
 }

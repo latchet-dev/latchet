@@ -10,8 +10,9 @@ use pyo3::prelude::*;
 
 use latchet::Error;
 
+// Named for the public module, so a traceback shows `latchet.LatchetError`.
 create_exception!(
-    _latchet,
+    latchet,
     LatchetError,
     PyException,
     "A failure reported by the network."
