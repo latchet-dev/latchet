@@ -418,7 +418,7 @@ if [ "$user_del_rc" -ne 0 ] \
     && printf '%s' "$user_del_out" | grep -q '/root/.latchet' \
     && ! printf '%s' "$user_del_out" | grep -q '/root/.local/state/latchet' \
     && printf '%s' "$user_del_out" | grep -q 'latchet login' \
-    && printf '%s' "$user_del_out" | grep -q 'systemctl --user start latchet'; then
+    && printf '%s' "$user_del_out" | grep -q 'LATCHET_JOIN=KEY sh -s -- --user'; then
     pass_step "user-service.deleted-status"
 else
     fail_step "user-service.deleted-status" "rc=$user_del_rc out=$(printf '%s' "$user_del_out" | tr '\n' ' ' | head -c 160)"
