@@ -3,7 +3,6 @@ package latchet
 import (
 	"fmt"
 	"net"
-	"os"
 	"sync"
 	"time"
 )
@@ -29,28 +28,11 @@ type Conn struct {
 	closeErr  error
 }
 
-// newConn wraps a stream the C ABI handed over.
-//
-// net.FileConn duplicates the descriptor into the Go runtime's poller, so the
-// original is closed here and the returned connection owns the duplicate. A
-// stream that cannot be wrapped is released, so nothing is left open.
+// newConn wraps a stream the node handed over.
 func newConn(stream bridged, peer Peer, port uint16, local string) (net.Conn, error) {
-	file := os.NewFile(uintptr(stream.descriptor), "latchet-stream")
-	if file == nil {
-		ffiStreamFree(stream.stream)
-		return nil, &Error{
-			Status:  int(statusError),
-			Code:    "internal",
-			Message: "The connection descriptor could not be wrapped.",
-			Hint:    "Retry the connection; if it keeps failing, report the version.",
-		}
-	}
-	underlying, err := net.FileConn(file)
-	// The duplicate, when there is one, is all the connection needs.
-	_ = file.Close()
+	underlying, err := stream.open()
 	if err != nil {
-		ffiStreamFree(stream.stream)
-		return nil, fmt.Errorf("latchet: wrapping the connection descriptor: %w", err)
+		return nil, err
 	}
 	remote := peer.Name
 	if remote == "" {

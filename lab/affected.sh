@@ -17,7 +17,7 @@ bindings = {
                "shutdown-delivery", "agent-kit", "agent-kit-evals", "udp-languages"},
     "node": {"node-sdk", "go-sdk", "router", "shutdown-delivery", "agent-kit",
              "agent-kit-evals", "udp-languages", "subagent-delegation"},
-    "go": {"go-sdk", "udp-languages", "agent-kit", "agent-kit-evals"},
+    "go": {"go-sdk", "go-pure", "udp-languages", "agent-kit", "agent-kit-evals"},
     "swift": {"sdk-swift"},
     "kotlin": {"sdk-kotlin"},
 }

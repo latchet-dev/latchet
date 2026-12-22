@@ -100,6 +100,8 @@ type u8 || flow_id varint || [packet u64 || offset u16 || total u16] || payload
   opens fail with status `0x03`.
 * Fragments exceeding `total`, overlapping/conflicting lengths, or >64
   fragments / >1 s partial lifetime are discarded silently without retransmission.
+* A receiver holds at most 8 incomplete payloads per association and 256 KiB of
+  fragments per connection. A fragment beyond either limit is discarded.
 
 ### 4.4 `TCP_CONNECT_VIA` (`0x04`)
 

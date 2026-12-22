@@ -5,12 +5,9 @@
 // network to existing code through net/http: Serve accepts connections from a
 // Listener and HTTPClient dials through the node.
 //
-// The package is a thin layer over the C ABI. Control operations block with a
-// deadline and report failures as *Error, which carries the protocol error code,
-// a message and a hint. The data plane is a file descriptor per connection: the
-// library hands over one end of a local socket pair connected to the network
-// stream, so deadlines, half-close and non-blocking mode are ordinary
-// net.Conn behaviour.
+// Control operations block with a deadline and report failures as *Error, which
+// carries the protocol error code, a message and a hint. Connections are
+// ordinary net.Conns with deadlines and half-close.
 //
 // # Getting started
 //
@@ -63,8 +60,13 @@
 //
 // # Build
 //
-// The package needs the static library and the header produced by the
-// repository's build script:
+// Without cgo, and on platforms the native library does not support, the package
+// compiles a node written in Go and needs nothing else. The build tag
+// latchet_purego selects it while cgo is enabled. It refuses a locked network and
+// packet mode with the error code "unsupported".
+//
+// With cgo the package links the native library. A released module carries it; in
+// a checkout, the static library and the header come from the build script:
 //
 //	bindings/go/build.sh
 //

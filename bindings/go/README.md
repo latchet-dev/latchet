@@ -1,12 +1,16 @@
 # Latchet for Go
 
 A Go process joins a private network by importing this package. The package is a
-thin layer over the project's C ABI and uses only the Go standard library.
+thin layer over a node that comes in two builds with the same API:
 
-Install the module with `go get latchet.dev/latchet@v0.2.3`. From 0.2.0 that
-is all: the module carries the prebuilt native library, so `go build` needs cgo
-and a C compiler but no Rust. With 0.1.1 the library has to be built first; see
-[Building](#building).
+- With cgo, on Linux and macOS, it links the project's native library. The module
+  carries that library, so `go build` needs a C compiler but no Rust.
+- With `CGO_ENABLED=0`, on Linux, macOS, Windows and FreeBSD, the node is written
+  in Go. Nothing has to be linked, and cross-compiling works as usual.
+
+Install the module with `go get latchet.dev/latchet@v0.2.3`. Releases up to
+`v0.2.3` have only the build with cgo, and with 0.1.1 the library has to be built
+first; see [Building](#building).
 
 ```go
 node, err := latchet.Up(ctx, latchet.Options{StateDir: "./latchet-state"})
@@ -59,7 +63,7 @@ Released modules from 0.2.0 on already contain the library in `lib/`, with
 this section is for a checkout, for `v0.1.1`, and for the `latchet_packet` tag,
 whose library the module does not carry.
 
-The package links a Rust static library through cgo. From the repository root,
+With cgo the package links a Rust static library. From the repository root,
 run `make build` in the standalone Go checkout or `bindings/go/build.sh` in the
 full checkout. Both use the Rust toolchain and a C compiler and write the archive to
 `lib/<goos>_<goarch>/liblatchet_ffi.a` under the Go module root.
@@ -69,13 +73,32 @@ the new library.
 
 ## Platforms
 
-Linux amd64, arm64 and riscv64 and macOS amd64 and arm64 are supported (the
-`v0.1.1` module has no riscv64 link settings); all use the same socket pair and
-the same build script. Windows is not supported in this version: the data
-plane hands out a descriptor from a local socket pair, which needs a Unix
-socket, so only the C ABI builds there.
+With cgo: Linux amd64, arm64 and riscv64 and macOS amd64 and arm64 (the `v0.1.1`
+module has no riscv64 link settings). The native library hands out a descriptor
+from a local socket pair, so it needs a Unix socket. Every other platform uses
+the build without cgo, as does the build tag `latchet_purego`.
+
+## Without cgo
+
+The node in `internal/` speaks the same protocol as the native one: the QUIC
+connections come from [quic-go](https://github.com/quic-go/quic-go) and the
+cryptography from the Go standard library and `golang.org/x/crypto`. It shares the state directory format
+with the native library, so a program can change builds and keep its identity.
+
+Two things are missing and fail with the code `unsupported`: a locked network,
+because this build cannot check the network's signatures, and packet mode
+(`-tags latchet_packet`).
+
+Connections are ordinary Go values instead of descriptors, so `*latchet.Conn` does
+not use a file descriptor of the process.
+
+`scripts/diff-wire.sh` in the full checkout compares the Go parsers with the Rust
+ones over generated input, and `lab/scenarios/go-pure.sh` runs the node against
+the real server, relay and native nodes.
 
 ## How it works
+
+This section describes the build with cgo.
 
 Control calls block with a deadline and return `*latchet.Error` with the
 protocol error code, a message and a hint. `Dial` and `Accept` transfer the

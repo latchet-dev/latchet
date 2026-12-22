@@ -1,0 +1,510 @@
+// Package session runs the connections between this node and its peers: one
+// mutually authenticated QUIC connection per peer, a stream per TCP connection
+// and a flow of QUIC datagrams per UDP association. It decides on every inbound
+// stream whether the network map lets the peer use the port.
+package session
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/quic-go/quic-go"
+
+	"latchet.dev/latchet/internal/identity"
+	"latchet.dev/latchet/internal/wire"
+)
+
+// Timing and bounds of the session layer. Those a peer can notice are the same
+// in every implementation.
+const (
+	dialTimeout      = 10 * time.Second
+	statusTimeout    = 10 * time.Second
+	reusedTimeout    = 5 * time.Second
+	keepaliveEvery   = 15 * time.Second
+	keepaliveWait    = 10 * time.Second
+	keepaliveTries   = 2
+	datagramActivity = 60 * time.Second
+	departedGrace    = 1500 * time.Millisecond
+	idleTimeout      = 300 * time.Second
+	handshakeTimeout = 10 * time.Second
+	firstDialWindow  = 2 * time.Second
+	firstDialWait    = 400 * time.Millisecond
+	firstDialSettle  = 20 * time.Millisecond
+	duplicateWait    = time.Second
+
+	maxHandshakes   = 64
+	maxStreams      = 1024
+	streamsPerSec   = 256
+	streamWindow    = 8 << 20
+	connWindow      = 16 << 20
+	listenerBacklog = 256
+	maxDuplicates   = 3
+)
+
+var dialBackoff = [...]time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 10 * time.Second}
+
+// Result says how an access attempt ended.
+type Result string
+
+// The results the network's log keeps.
+const (
+	Allowed      Result = "allowed"
+	Denied       Result = "denied"
+	NotPublished Result = "not_published"
+)
+
+// Event is one access attempt, for the network's log.
+type Event struct {
+	Peer    wire.NodeID
+	Inbound bool
+	Proto   wire.Proto
+	Port    uint16
+	Result  Result
+	Time    uint64
+}
+
+// Drop says why a datagram was not delivered.
+type Drop uint8
+
+// The reasons, in the order the counters are reported.
+const (
+	DropReassemblyTimeout Drop = iota
+	DropReassemblyLimit
+	DropInvalidFragment
+	DropSend
+	DropReceive
+	dropReasons
+)
+
+// Path carries the packets of the session layer. It names a peer by an address
+// that stays the same whichever way the packets take.
+type Path interface {
+	PacketConn() net.PacketConn
+	Addr(peer wire.NodeID) net.Addr
+	PeerOf(addr net.Addr) (wire.NodeID, bool)
+	// Update hands over a new map before the session enforces it.
+	Update(netmap *wire.Netmap)
+	// Opened notes that a peer has a connection until closed is called.
+	Opened(peer wire.NodeID) (closed func())
+}
+
+// Session is the session layer of one node.
+type Session struct {
+	identity  *identity.Identity
+	path      Path
+	event     func(Event)
+	transport *quic.Transport
+	listener  *quic.Listener
+	config    *quic.Config
+	ctx       context.Context
+	stop      context.CancelFunc
+	tasks     sync.WaitGroup
+	started   time.Time
+	drops     [dropReasons]atomic.Uint64
+
+	netmap atomic.Pointer[wire.Netmap]
+
+	mu         sync.Mutex
+	changed    chan struct{}
+	conns      map[wire.NodeID]*conn
+	draining   map[*conn]bool
+	rounds     map[wire.NodeID]*round
+	flows      map[*flow]bool
+	finishing  map[*Stream]bool
+	tcp        map[uint16]*TCPListener
+	udp        map[uint16]*UDPListener
+	handshakes map[wire.NodeID]bool
+	failed     []failedRouter
+	firstMap   uint64
+	paused     bool
+	stopping   bool
+	closeIdle  bool
+}
+
+// flow is one open stream or association. The enforcement of a new map walks
+// all of them.
+type flow struct {
+	conn   *conn
+	peer   wire.NodeID
+	proto  wire.Proto
+	port   uint16
+	dialed bool
+	// target is set for a routed dial, which the routes govern instead of the
+	// peer's port lists.
+	target *wire.ViaTarget
+	revoke func(*wire.Error)
+}
+
+// New creates the layer on top of the path layer. Start opens it.
+func New(id *identity.Identity, event func(Event)) *Session {
+	ctx, stop := context.WithCancel(context.Background())
+	return &Session{
+		identity: id,
+		event:    event,
+		ctx:      ctx,
+		stop:     stop,
+		config: &quic.Config{
+			HandshakeIdleTimeout:       handshakeTimeout,
+			MaxIdleTimeout:             idleTimeout,
+			InitialPacketSize:          minPacket,
+			MaxStreamReceiveWindow:     streamWindow,
+			MaxConnectionReceiveWindow: connWindow,
+			MaxIncomingStreams:         maxStreams,
+			MaxIncomingUniStreams:      -1,
+			EnableDatagrams:            true,
+			Tracer:                     traceConnection,
+		},
+		changed:    make(chan struct{}),
+		conns:      map[wire.NodeID]*conn{},
+		draining:   map[*conn]bool{},
+		rounds:     map[wire.NodeID]*round{},
+		flows:      map[*flow]bool{},
+		finishing:  map[*Stream]bool{},
+		tcp:        map[uint16]*TCPListener{},
+		udp:        map[uint16]*UDPListener{},
+		handshakes: map[wire.NodeID]bool{},
+	}
+}
+
+// Start accepts connections from the peers of the map.
+func (s *Session) Start(layer Path, netmap *wire.Netmap) error {
+	s.path = layer
+	s.started = time.Now()
+	s.firstMap = netmap.Version
+	s.Apply(netmap)
+	s.transport = &quic.Transport{
+		Conn:                             layer.PacketConn(),
+		DisableVersionNegotiationPackets: true,
+		ConnContext:                      s.admit,
+	}
+	listener, err := s.transport.Listen(s.identity.Server(wire.PeerALPN, s.known), s.config)
+	if err != nil {
+		return err
+	}
+	s.listener = listener
+	s.run(s.accept)
+	return nil
+}
+
+func (s *Session) run(f func()) {
+	s.tasks.Add(1)
+	go func() {
+		defer s.tasks.Done()
+		f()
+	}()
+}
+
+// known accepts the keys of the current map, before anything else is sent.
+func (s *Session) known(key wire.NodeID) error {
+	if key == s.identity.ID || s.netmap.Load().Peer(key) == nil {
+		return identity.ErrUntrusted
+	}
+	return nil
+}
+
+var errBusy = errors.New("too many handshakes at once")
+
+type admission struct{ release func() }
+
+type admissionKey struct{}
+
+// admit bounds the handshakes other nodes can start: one per peer, and a fixed
+// number overall.
+func (s *Session) admit(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
+	peer, ok := s.path.PeerOf(info.RemoteAddr)
+	if !ok {
+		return nil, identity.ErrUntrusted
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping || s.paused || s.handshakes[peer] || len(s.handshakes) >= maxHandshakes {
+		return nil, errBusy
+	}
+	s.handshakes[peer] = true
+	release := sync.OnceFunc(func() {
+		s.mu.Lock()
+		delete(s.handshakes, peer)
+		s.mu.Unlock()
+	})
+	context.AfterFunc(ctx, release)
+	ctx, _ = withTracker(ctx)
+	return context.WithValue(ctx, admissionKey{}, admission{release}), nil
+}
+
+func (s *Session) accept() {
+	for {
+		qc, err := s.listener.Accept(s.ctx)
+		if err != nil {
+			return
+		}
+		if a, ok := qc.Context().Value(admissionKey{}).(admission); ok {
+			a.release()
+		}
+		key, err := identity.ConnectedPeer(qc.ConnectionState().TLS)
+		// The address names a peer too; both have to be the same one, or
+		// answers would go to somebody else.
+		if at, ok := s.path.PeerOf(qc.RemoteAddr()); err != nil || !ok || at != key {
+			_ = qc.CloseWithError(wire.CloseWrongPeerKey, "")
+			continue
+		}
+		_ = s.adopt(qc, key, false)
+	}
+}
+
+// Netmap returns the map in force.
+func (s *Session) Netmap() *wire.Netmap { return s.netmap.Load() }
+
+// Apply puts a newer map in force and ends whatever it no longer allows.
+func (s *Session) Apply(netmap *wire.Netmap) {
+	s.mu.Lock()
+	if current := s.netmap.Load(); current != nil && netmap.Version <= current.Version {
+		s.mu.Unlock()
+		return
+	}
+	s.netmap.Store(netmap)
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.mu.Unlock()
+	s.path.Update(netmap)
+	s.enforce(netmap)
+}
+
+func (s *Session) enforce(netmap *wire.Netmap) {
+	var revoked []*flow
+	var closed []*conn
+	s.mu.Lock()
+	for key, c := range s.conns {
+		switch peer := netmap.Peer(key); {
+		case peer == nil:
+			// Nothing new is accepted from a peer that left, but data that
+			// already arrived can still be read for a moment.
+			c.gone = true
+			delete(s.conns, key)
+			s.draining[c] = true
+			time.AfterFunc(departedGrace, func() { c.close(wire.ClosePeerUnknown) })
+		case peer.Paused:
+			delete(s.conns, key)
+			closed = append(closed, c)
+		}
+	}
+	for f := range s.flows {
+		if !f.conn.gone && !f.permitted(netmap) {
+			revoked = append(revoked, f)
+		}
+	}
+	s.mu.Unlock()
+	for _, f := range revoked {
+		f.revoke(wire.NewError(wire.CodePolicyDenied))
+	}
+	for _, c := range closed {
+		c.close(wire.CloseNoError)
+	}
+}
+
+// permitted reports whether the map still allows a flow. A port that is no
+// longer published keeps its open flows: a service may close its listener right
+// after the last answer.
+func (f *flow) permitted(netmap *wire.Netmap) bool {
+	peer := netmap.Peer(f.peer)
+	switch {
+	case peer == nil:
+		return false
+	case f.target != nil:
+		return wire.CheckDial(netmap.RoutesOut, f.peer, *f.target, f.proto, f.port) == wire.RouteAllowed
+	case f.dialed:
+		return peer.AllowOut.Allows(f.proto, f.port)
+	default:
+		return peer.AllowIn.Allows(f.proto, f.port)
+	}
+}
+
+// open registers a flow and reports whether the map in force still allows it.
+// Registering first means a map change either refuses the flow here or finds it
+// in its enforcement.
+func (s *Session) open(f *flow) *wire.Error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping || f.conn.closed.Load() {
+		return wire.NewError(wire.CodePeerUnreachable)
+	}
+	netmap := s.netmap.Load()
+	peer := netmap.Peer(f.peer)
+	if f.conn.gone || peer == nil {
+		return wire.NewError(wire.CodePeerUnreachable)
+	}
+	if !f.permitted(netmap) || !f.dialed && peer.Paused {
+		return wire.NewError(wire.CodePolicyDenied)
+	}
+	s.flows[f] = true
+	f.conn.flows++
+	return nil
+}
+
+func (s *Session) release(f *flow) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.flows[f] {
+		delete(s.flows, f)
+		f.conn.flows--
+	}
+}
+
+func (s *Session) record(peer wire.NodeID, inbound bool, proto wire.Proto, port uint16, result Result) {
+	s.event(Event{Peer: peer, Inbound: inbound, Proto: proto, Port: port, Result: result, Time: uint64(time.Now().Unix())})
+}
+
+// Drop counts a datagram that was lost outside the session.
+func (s *Session) Drop(reason Drop) { s.dropped(reason) }
+
+func (s *Session) dropped(reason Drop) { s.drops[reason].Add(1) }
+
+// Dropped returns how many datagrams were lost for a reason.
+func (s *Session) Dropped(reason Drop) uint64 { return s.drops[reason].Load() }
+
+// Authenticated returns how many packets of a peer the engine decrypted.
+func (s *Session) Authenticated(peer wire.NodeID) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c := s.conns[peer]; c != nil {
+		return c.tracker.received.Load(), true
+	}
+	return 0, false
+}
+
+// Flowing reports whether a peer has an open stream or recent datagrams.
+func (s *Session) Flowing(peer wire.NodeID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := s.conns[peer]
+	return c != nil && c.active()
+}
+
+// Peer describes the connection to a peer: its round trip in milliseconds and
+// the key exchange that protects it.
+func (s *Session) Peer(peer wire.NodeID) (rtt uint32, exchange string, connected bool) {
+	s.mu.Lock()
+	c := s.conns[peer]
+	s.mu.Unlock()
+	if c == nil {
+		return 0, "", false
+	}
+	return uint32(c.qc.ConnectionStats().SmoothedRTT.Milliseconds()),
+		identity.KeyExchange(c.qc.ConnectionState().TLS), true
+}
+
+// SetCloseIdle makes connections without a flow end early, to save power.
+func (s *Session) SetCloseIdle(on bool) {
+	s.mu.Lock()
+	s.closeIdle = on
+	s.mu.Unlock()
+}
+
+// SetPaused closes every connection and refuses new ones until it is undone.
+func (s *Session) SetPaused(paused bool) {
+	s.mu.Lock()
+	s.paused = paused
+	var closed []*conn
+	if paused {
+		for key, c := range s.conns {
+			delete(s.conns, key)
+			closed = append(closed, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range closed {
+		c.close(wire.CloseNoError)
+	}
+}
+
+// Shutdown waits until the peers have acknowledged what was written to finished
+// streams, but not beyond the deadline, and closes everything. It reports how
+// many streams were not acknowledged.
+func (s *Session) Shutdown(deadline time.Duration) (unacknowledged int) {
+	s.mu.Lock()
+	s.stopping = true
+	var waiting []*Stream
+	for stream := range s.finishing {
+		waiting = append(waiting, stream)
+	}
+	s.mu.Unlock()
+	timer := time.NewTimer(deadline)
+	defer timer.Stop()
+	expired := false
+	for _, stream := range waiting {
+		if !expired {
+			select {
+			case <-stream.progress.done:
+			case <-stream.conn.qc.Context().Done():
+			case <-timer.C:
+				expired = true
+			}
+		}
+		if delivered, _ := stream.delivery(); !delivered {
+			unacknowledged++
+		}
+	}
+	s.close()
+	return unacknowledged
+}
+
+// connections lists the live and the draining ones. The lock is held.
+func (s *Session) connections() []*conn {
+	var all []*conn
+	for _, c := range s.conns {
+		all = append(all, c)
+	}
+	for c := range s.draining {
+		all = append(all, c)
+	}
+	return all
+}
+
+func (s *Session) close() {
+	s.mu.Lock()
+	s.stopping = true
+	all := s.connections()
+	var listeners []interface{ Close() }
+	for _, l := range s.tcp {
+		listeners = append(listeners, l)
+	}
+	for _, l := range s.udp {
+		listeners = append(listeners, l)
+	}
+	s.mu.Unlock()
+	for _, l := range listeners {
+		l.Close()
+	}
+	s.stop()
+	for _, c := range all {
+		c.close(wire.CloseNoError)
+	}
+	if s.transport != nil {
+		if s.listener != nil {
+			s.listener.Close()
+		}
+		s.transport.Close()
+	}
+	s.tasks.Wait()
+}
+
+func failure(err error, fallback string) *wire.Error {
+	var known *wire.Error
+	var ended *quic.ApplicationError
+	switch {
+	case errors.As(err, &known):
+		return known
+	case errors.As(err, &ended):
+		// The engine reports this as closed too, but a lost connection is not
+		// an operation that this node gave up.
+		return wire.NewError(fallback)
+	case errors.Is(err, context.DeadlineExceeded):
+		return wire.NewError(wire.CodeTimeout)
+	case errors.Is(err, context.Canceled), errors.Is(err, net.ErrClosed):
+		return wire.NewError(wire.CodeCancelled)
+	}
+	return wire.NewError(fallback)
+}

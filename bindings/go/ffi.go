@@ -1,3 +1,5 @@
+//go:build cgo && !latchet_purego && (linux || darwin) && (amd64 || arm64 || riscv64)
+
 package latchet
 
 /*
@@ -10,17 +12,9 @@ import "C"
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"unsafe"
-)
-
-// Status codes of the C ABI. They are mirrored on the Error a call returns.
-const (
-	statusOK              int32 = 0
-	statusError           int32 = 1
-	statusInvalidArgument int32 = 2
-	statusTimeout         int32 = 3
-	statusUnsupported     int32 = 4
 )
 
 // Version returns the version of the C library, for diagnostics.
@@ -243,6 +237,33 @@ type bridged struct {
 func (b bridged) release() {
 	releaseDescriptor(b.descriptor)
 	ffiStreamFree(b.stream)
+}
+
+// open turns the descriptor into a connection. The stream is released when that
+// fails.
+//
+// net.FileConn duplicates the descriptor into the Go runtime's poller, so the
+// original is closed here and the returned connection owns the duplicate. A
+// stream that cannot be wrapped is released, so nothing is left open.
+func (b bridged) open() (net.Conn, error) {
+	file := os.NewFile(uintptr(b.descriptor), "latchet-stream")
+	if file == nil {
+		ffiStreamFree(b.stream)
+		return nil, &Error{
+			Status:  int(statusError),
+			Code:    "internal",
+			Message: "The connection descriptor could not be wrapped.",
+			Hint:    "Retry the connection; if it keeps failing, report the version.",
+		}
+	}
+	underlying, err := net.FileConn(file)
+	// The duplicate, when there is one, is all the connection needs.
+	_ = file.Close()
+	if err != nil {
+		ffiStreamFree(b.stream)
+		return nil, fmt.Errorf("latchet: wrapping the connection descriptor: %w", err)
+	}
+	return underlying, nil
 }
 
 // ffiAccept waits for one connection and returns it with the peer JSON.

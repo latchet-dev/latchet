@@ -672,6 +672,7 @@ func main() {
 GO
 
     (cd "$go_work/without" && CGO_ENABLED=1 go build -o "$go_work/wo-plain" . && CGO_ENABLED=1 go build -ldflags="-s -w" -o "$go_work/wo-stripped" .)
+    (cd "$go_work/with" && go mod tidy >&2)
     (cd "$go_work/with" && CGO_ENABLED=1 go build -o "$go_work/w-plain" . && CGO_ENABLED=1 go build -ldflags="-s -w" -o "$go_work/w-stripped" .)
 
     local wo_p w_p wo_s w_s out_json="$WORK/go.json"

@@ -1,4 +1,4 @@
-//go:build !latchet_packet
+//go:build !latchet_packet && cgo && !latchet_purego && (linux || darwin) && (amd64 || arm64 || riscv64)
 
 package latchet
 

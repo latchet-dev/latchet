@@ -10,7 +10,7 @@ Add the published Go module (`v0.2.1` or newer; `v0.2.0` is retracted):
 go get latchet.dev/latchet@v0.2.3
 ```
 
-The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`). `go build` needs only `CGO_ENABLED=1` and a C compiler, not a Rust toolchain. See [Installing an SDK](install-sdk.md) for offline archives or building from source.
+The module carries the prebuilt static library for Linux (`amd64`, `arm64`, `riscv64`) and macOS (`amd64`, `arm64`). `go build` needs only `CGO_ENABLED=1` and a C compiler, not a Rust toolchain. Releases after `v0.2.3` also build with `CGO_ENABLED=0`, without the library and without a C compiler. See [Installing an SDK](install-sdk.md) for offline archives or building from source.
 
 ## 2. Join and serve
 
@@ -102,8 +102,8 @@ opens `127.0.0.1:15432` and the client connects to `127.0.0.1`.
 
 ## 4. Build the image
 
-The module needs cgo, and on Linux it needs glibc: Alpine, musl and `scratch`
-images do not work. Build and run on Debian or another glibc distribution:
+With cgo, the library on Linux needs glibc: Alpine, musl and `scratch` images do
+not work. Build and run on Debian or another glibc distribution:
 
 ```Dockerfile
 FROM golang:1.25-bookworm AS build
@@ -118,6 +118,9 @@ COPY --from=build /app /app
 WORKDIR /data
 ENTRYPOINT ["/app"]
 ```
+
+After `v0.2.3` you can build with `CGO_ENABLED=0` instead, in any Go image. The
+binary is static and also runs in an image built `FROM scratch`.
 
 Pass `LATCHET_JOIN` at runtime, and mount a volume at `/data/latchet-state` if
 the node must keep its identity across restarts.
@@ -164,9 +167,10 @@ no join key or node state.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `undefined: C.latchet_...` or a missing archive | unsupported platform (Windows) or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.3` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](install-sdk.md) |
+| `undefined: C.latchet_...` or a missing archive | a platform without a prebuilt library or a stale `replace` line in `go.mod` | use `go get latchet.dev/latchet@v0.2.3` on Linux or macOS, and remove any local `replace` line; see [Installing an SDK](install-sdk.md) |
 | a link error after an SDK update | the Go build cache kept the old archive | run `go clean -cache` and rebuild |
-| the build fails with `CGO_ENABLED=0` | the module needs cgo and a C toolchain | keep `CGO_ENABLED=1` and install gcc in the build stage |
+| the build fails with `CGO_ENABLED=0` | `v0.2.3` and older need cgo and a C toolchain | use a newer release, or keep `CGO_ENABLED=1` and install gcc in the build stage |
+| `unsupported` from `Up` in a build without cgo | the network is locked, which that build cannot check | build with `CGO_ENABLED=1`; see [Builds](api-go.md#builds) |
 | `undefined reference to 'fstat64'` (or `open64`, `mmap64`) when linking | the build image uses musl (Alpine) | build on a glibc image such as `golang:1.25-bookworm` |
 | `exec /app: no such file or directory` at start | the runtime image has no glibc (Alpine, `scratch`) | run on `debian:bookworm-slim` or another glibc image |
 | the process exits right after joining | the only work was the node; nothing kept the process alive | `http.Serve` or another blocking call keeps it running |

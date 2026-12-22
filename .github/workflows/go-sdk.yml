@@ -1,4 +1,5 @@
-# Builds the C ABI and the Go SDK on the three desktop platforms.
+# Builds the C ABI and both builds of the Go SDK: with cgo on the platforms the
+# native library supports, without cgo everywhere.
 name: Go SDK
 
 on:
@@ -47,6 +48,70 @@ jobs:
             -lpthread -ldl -lm
           "$RUNNER_TEMP/abi_smoke"
 
+  # The same module without cgo: no archive, no C compiler, more platforms.
+  pure:
+    name: Without cgo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Vet and build for every platform
+        run: |
+          cd bindings/go
+          for os in linux darwin windows freebsd; do
+            for arch in amd64 arm64; do
+              echo "$os/$arch"
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go vet ./...
+              CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build ./...
+            done
+          done
+      - name: staticcheck and tests
+        run: |
+          cd bindings/go
+          go install honnef.co/go/tools/cmd/staticcheck@2025.1.1
+          CGO_ENABLED=0 "$(go env GOPATH)/bin/staticcheck" -tags latchet_packet ./...
+          CGO_ENABLED=0 go test -count=1 ./...
+          CGO_ENABLED=0 go test -count=1 -tags latchet_packet .
+      # The race detector needs cgo; the tag keeps the Go implementation.
+      - name: Race detector
+        run: |
+          cd bindings/go
+          CGO_ENABLED=1 go test -race -count=1 -tags latchet_purego ./...
+      - name: The Go and the Rust parsers agree
+        run: scripts/diff-wire.sh 200000
+      - name: Short fuzzing of everything that reads from the network
+        run: |
+          cd bindings/go
+          for package in $(CGO_ENABLED=0 go list ./internal/...); do
+            for target in $(CGO_ENABLED=0 go test -list '^Fuzz' "$package" | grep '^Fuzz' || true); do
+              echo "$package $target"
+              CGO_ENABLED=0 go test -run '^$' -fuzz "^$target\$" -fuzztime 20s "$package"
+            done
+          done
+
+  pure-native:
+    name: Without cgo, ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Tests
+        shell: bash
+        run: |
+          cd bindings/go
+          CGO_ENABLED=0 go test -count=1 ./...
+
   macos:
     name: macOS arm64
     runs-on: macos-15
@@ -75,7 +140,8 @@ jobs:
           "$RUNNER_TEMP/abi_smoke"
 
   windows:
-    # The Go SDK needs the descriptor data plane, which is Unix-only.
+    # The native library behind the Go SDK needs descriptors, which are
+    # Unix-only; on Windows the module builds without cgo.
     name: Windows amd64 C ABI
     runs-on: windows-latest
     steps:
