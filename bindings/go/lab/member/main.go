@@ -272,7 +272,11 @@ func dial(ctx context.Context, node *latchet.Node) error {
 		if err != nil {
 			return err
 		}
-		sent.Write(part[:wrote])
+		if !*upload {
+			// Hashing costs more than the network does, so it would hide the
+			// speed that an upload is for.
+			sent.Write(part[:wrote])
+		}
 		left -= int64(wrote)
 	}
 	if err := conn.(*latchet.Conn).CloseWrite(); err != nil {
