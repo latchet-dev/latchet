@@ -162,16 +162,25 @@ against `self.routes_in` (after confirming router role is active, else `0x02`):
 
 1. Source peer is in `route.src` and port matches `route.ports` (`icmp` explicit
    for `0x06`).
-2. IPv4 literal matches `route.targets`, or hostname matches pattern and resolves
-   once into a valid target range.
+2. IPv4 literal matches `route.targets`, or hostname matches a host pattern, or
+   the hostname resolves into a target range. A hostname is resolved once. When no
+   host pattern matches it, each resolved address MUST pass the same checks as that
+   address sent as a literal, including rules 3 and 4.
 3. Special-use IPv4 addresses (loopback, link-local including `169.254.169.254`,
    multicast, unspecified, `100.64.0.0/10`, reserved space) are refused unless
    explicitly covered by a matching non-catch-all route entry.
 4. Exit routes (`>= 50%` of IPv4 space, such as `0.0.0.0/0` or `0.0.0.0/1`)
    additionally refuse private ranges (RFC 1918, CGNAT, ULA) unless another
    route explicitly names them.
-5. Per-source router limits (`<= 64` concurrent routed streams, `<= 16` new
-   routed connections/s) are satisfied (else status `0x03`).
+5. An address in the block that the router's own TUN device uses is always
+   refused, even when a route names it.
+6. Per-source router limits (`<= 64` concurrent routed streams, `<= 16` new
+   routed connections/s, `<= 8` hostname resolutions in flight) are satisfied
+   (else status `0x03`).
+
+For TCP and UDP, the route MUST still be valid when the router sends the success
+reply. A router that lost the route while it was resolving or connecting closes
+the target connection and refuses the request.
 
 ## 6. Connection reuse and tie-break
 

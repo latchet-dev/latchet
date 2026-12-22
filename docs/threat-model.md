@@ -322,6 +322,7 @@ source address in its connection events.
 
 - Node names, TUN ping and traceroute, and DNS answers support IPv4 (the local addresses of TUN mode) and derived IPv6 (`fd00::/8`).
 - Off-network routed targets and TUN exit routes are IPv4-only.
+- An exit route covers every public address, including the router's own. A service that listens on that address sees these connections as coming from the router itself, so a firewall rule for traffic from the internet does not apply to them.
 - Control and relay endpoints support IPv4 and IPv6.
 - An outbound proxy sees destination, timing and traffic volume; pinned TLS excludes proxies that terminate TLS.
 - The control plane sees network metadata, and platform or peer relays see transport metadata for flows that traverse them; none of them sees application payload. A peer relay can observe `NodeId`s, source addresses, timing, and volume for same-network flows routed through it even when it shares no policy rule with those peers; administrators can exclude nodes or disable peer relay per network ([Peer relay](spec/peer-relay.md)).
