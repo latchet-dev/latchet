@@ -196,7 +196,7 @@ func newDirect(local wire.NodeID, sign func([]byte) []byte) *direct {
 		sign:    sign,
 		peers:   map[wire.NodeID]*peerState{},
 		byAddr:  map[netip.AddrPort]wire.NodeID{},
-		sources: sourceLimiter{buckets: map[netip.AddrPort]*bucket{}},
+		sources: sourceLimiter{buckets: map[rateSource]*bucket{}},
 		replay:  replayWindow{seen: map[wire.NodeID]map[wire.TxID]bool{}},
 		pings:   newBucket(40, 20, now),
 		answers: newBucket(40, 20, now),
@@ -839,11 +839,14 @@ func (d *direct) receiveRelayed(now time.Time, relay netip.AddrPort, peer wire.N
 
 func (d *direct) receivePing(now time.Time, source netip.AddrPort, data []byte, relayed *wire.NodeID) {
 	ping, err := wire.DecodePing(data)
-	if err != nil || !d.sources.allow(source, now) {
+	if err != nil {
 		return
 	}
 	p := d.peers[ping.From]
 	if p == nil || ping.To != d.local || relayed != nil && *relayed != ping.From {
+		return
+	}
+	if !d.sources.allow(sourceOf(source, relayed), now) {
 		return
 	}
 	if !d.isOwn(ping.Target, p, relayed != nil) || !fresh(ping.Time) || !ping.Verified() {
@@ -904,16 +907,18 @@ func (d *direct) learn(now time.Time, p *peerState, source netip.AddrPort) {
 
 func (d *direct) receivePong(now time.Time, source netip.AddrPort, data []byte) {
 	pong, err := wire.DecodePong(data)
-	if err != nil || !d.sources.allow(source, now) {
+	if err != nil || !d.sources.allow(sourceOf(source, nil), now) {
 		return
 	}
 	p := d.peers[pong.From]
-	if p == nil || pong.To != d.local || !pong.Verified() {
+	if p == nil || pong.To != d.local {
 		return
 	}
-	// A PONG answers one PING to exactly the address it came from, once.
+	// A PONG answers one PING to exactly the address it came from, once. Only
+	// that one is worth a signature check, which costs far more than sending
+	// the datagram did.
 	at := slices.IndexFunc(p.pending, func(q probe) bool { return q.tx == pong.Tx && q.addr == source })
-	if at < 0 {
+	if at < 0 || !pong.Verified() {
 		return
 	}
 	sent := p.pending[at].sent
@@ -971,11 +976,14 @@ func (d *direct) preferFresh(p *peerState, fresh *candidate, probed time.Time) {
 
 func (d *direct) receiveCallme(now time.Time, relay netip.AddrPort, peer wire.NodeID, data []byte) {
 	callme, err := wire.DecodeCallme(data)
-	if err != nil || !d.sources.allow(relay, now) {
+	if err != nil {
 		return
 	}
 	p := d.peers[callme.From]
-	if p == nil || callme.From != peer || callme.To != d.local || !fresh(callme.Time) || !callme.Verified() {
+	if p == nil || callme.From != peer || callme.To != d.local {
+		return
+	}
+	if !d.sources.allow(sourceOf(relay, &peer), now) || !fresh(callme.Time) || !callme.Verified() {
 		return
 	}
 	if !p.callmeTakes.allow(now) {
@@ -1152,13 +1160,35 @@ func (d *direct) relayedQUIC(now time.Time, peer wire.NodeID) {
 	}
 }
 
-// sourceLimiter bounds how many path messages one address may cost.
-type sourceLimiter struct {
-	buckets map[netip.AddrPort]*bucket
-	order   []netip.AddrPort
+// rateSource is whose messages one bucket counts. The port of a sender on the
+// network is left out, because a sender picks it freely and each new one would
+// start with a full burst; one IPv6 host has a whole /64. Behind a relay it is
+// the sender, or one of them could use up the allowance of the others.
+type rateSource struct {
+	addr netip.Addr
+	peer wire.NodeID
 }
 
-func (l *sourceLimiter) allow(source netip.AddrPort, now time.Time) bool {
+func sourceOf(source netip.AddrPort, relayed *wire.NodeID) rateSource {
+	if relayed != nil {
+		return rateSource{peer: *relayed}
+	}
+	addr := source.Addr().Unmap()
+	if addr.Is6() {
+		if prefix, err := addr.WithZone("").Prefix(64); err == nil {
+			addr = prefix.Addr()
+		}
+	}
+	return rateSource{addr: addr}
+}
+
+// sourceLimiter bounds how many path messages one source may cost.
+type sourceLimiter struct {
+	buckets map[rateSource]*bucket
+	order   []rateSource
+}
+
+func (l *sourceLimiter) allow(source rateSource, now time.Time) bool {
 	b := l.buckets[source]
 	if b == nil {
 		if len(l.order) >= maxRateSources {

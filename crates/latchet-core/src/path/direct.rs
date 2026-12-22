@@ -30,7 +30,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use latchet_proto::identity::NodeId;
-use latchet_proto::ip::EndpointAddr;
+use latchet_proto::ip::{source_prefix, EndpointAddr};
 use latchet_proto::limits::MAX_PATH_CANDIDATES;
 use latchet_proto::netmap::{Endpoint, EndpointKind, Netmap, PathKind, RelayId};
 use latchet_proto::path::{classify, Callme, Candidate, DatagramClass, Ping, Pong, TX_ID_LEN};
@@ -310,11 +310,31 @@ struct SourceEntry {
     generation: u64,
 }
 
-/// Bounded token-bucket table keyed by source address.
+/// Whose messages one bucket counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateSource {
+    /// A sender on the network. Its port is left out: a sender picks that
+    /// freely, and each new one would start with a full burst.
+    Addr(IpAddr),
+    /// A sender the relay named. The relay's own address stands for everyone
+    /// behind it, so one of them could use up the allowance of the others.
+    Relayed(NodeId),
+}
+
+impl RateSource {
+    fn of(source: EndpointAddr, relayed_from: Option<NodeId>) -> Self {
+        match relayed_from {
+            Some(peer) => Self::Relayed(peer),
+            None => Self::Addr(source_prefix(source.ip())),
+        }
+    }
+}
+
+/// Bounded token-bucket table of message sources.
 #[derive(Debug)]
 struct SourceLimiter {
-    entries: HashMap<EndpointAddr, SourceEntry>,
-    order: VecDeque<(u64, EndpointAddr)>,
+    entries: HashMap<RateSource, SourceEntry>,
+    order: VecDeque<(u64, RateSource)>,
     next_generation: u64,
 }
 
@@ -327,7 +347,7 @@ impl SourceLimiter {
         }
     }
 
-    fn allow(&mut self, now: Instant, source: EndpointAddr) -> bool {
+    fn allow(&mut self, now: Instant, source: RateSource) -> bool {
         if !self.entries.contains_key(&source) {
             while self.entries.len() >= MAX_RATE_SOURCES {
                 let Some((generation, oldest)) = self.order.pop_front() else {
@@ -2020,16 +2040,19 @@ impl DirectPath {
             self.stats.dropped_framing += 1;
             return;
         };
-        if !self.source_limiter.allow(now, source) {
-            self.stats.dropped_rate_limited += 1;
-            return;
-        }
         if ping.from == self.local || !self.map.contains_key(&ping.from) {
             self.stats.dropped_not_in_map += 1;
             return;
         }
         if relayed_from.is_some_and(|peer| peer != ping.from) {
             self.stats.dropped_unexpected += 1;
+            return;
+        }
+        if !self
+            .source_limiter
+            .allow(now, RateSource::of(source, relayed_from))
+        {
+            self.stats.dropped_rate_limited += 1;
             return;
         }
         if ping.to != self.local {
@@ -2123,7 +2146,7 @@ impl DirectPath {
             self.stats.dropped_framing += 1;
             return;
         };
-        if !self.source_limiter.allow(now, source) {
+        if !self.source_limiter.allow(now, RateSource::of(source, None)) {
             self.stats.dropped_rate_limited += 1;
             return;
         }
@@ -2135,26 +2158,26 @@ impl DirectPath {
             self.stats.dropped_not_for_us += 1;
             return;
         }
+        // A PONG answers exactly one PING, sent to exactly this address. Only
+        // that one is worth a signature check, which costs far more than the
+        // datagram did.
+        let Some(position) = self.peers.get(&pong.from).and_then(|state| {
+            state
+                .pending
+                .iter()
+                .position(|probe| probe.tx_id == pong.tx_id && probe.addr == source)
+        }) else {
+            self.stats.dropped_unexpected += 1;
+            return;
+        };
         if !verify(pong.from, &pong.signing_bytes(), &pong.sig) {
             self.stats.dropped_bad_signature += 1;
             return;
         }
-
         let Some(mut state) = self.peers.remove(&pong.from) else {
-            self.stats.dropped_unexpected += 1;
             return;
         };
-        // A PONG answers exactly one PING, sent to exactly this address; it is
-        // single use because the matching probe is removed here.
-        let Some(position) = state
-            .pending
-            .iter()
-            .position(|probe| probe.tx_id == pong.tx_id && probe.addr == source)
-        else {
-            self.store_peer(state);
-            self.stats.dropped_unexpected += 1;
-            return;
-        };
+        // Single use: the matching probe is removed here.
         let probe = state.pending.remove(position);
         if now.saturating_duration_since(probe.sent_at) > Duration::from_secs(PONG_WINDOW_SECS) {
             self.store_peer(state);
@@ -2293,16 +2316,16 @@ impl DirectPath {
             self.stats.dropped_framing += 1;
             return;
         };
-        if !self.source_limiter.allow(now, relay) {
-            self.stats.dropped_rate_limited += 1;
-            return;
-        }
         if callme.from == self.local || !self.map.contains_key(&callme.from) {
             self.stats.dropped_not_in_map += 1;
             return;
         }
         if callme.from != peer {
             self.stats.dropped_unexpected += 1;
+            return;
+        }
+        if !self.source_limiter.allow(now, RateSource::Relayed(peer)) {
+            self.stats.dropped_rate_limited += 1;
             return;
         }
         if callme.to != self.local {

@@ -87,6 +87,11 @@ const PROBE_LOSS_WINDOW: usize = 8;
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
 /// Maximum timestamp skew accepted on relayed `PING` (§7.2).
 const PING_MAX_SKEW_SECS: u64 = 60;
+/// Relayed `PING`s of one peer answered per second, over all peer relays. Two
+/// a second on each of eight relays is the most a peer sends.
+const PING_ANSWER_RATE: f64 = 20.0;
+/// Burst of the relayed `PING` answers.
+const PING_ANSWER_BURST: f64 = 20.0;
 /// Number of missed `KEEPALIVE_ACK`s before declaring a peer-relay session lost (§7.4).
 const MAX_MISSED_KEEPALIVES: u8 = 3;
 
@@ -574,6 +579,8 @@ struct PeerState {
     active: Option<ActivePeerRelay>,
     base_kind: Option<NonPrPathKind>,
     base_quic: PathMetrics,
+    /// Answers this peer's relayed `PING`s may still cost, and since when.
+    ping_answers: (f64, Option<Instant>),
 }
 
 impl PeerState {
@@ -586,7 +593,20 @@ impl PeerState {
             active: None,
             base_kind: None,
             base_quic: PathMetrics::default(),
+            ping_answers: (PING_ANSWER_BURST, None),
         }
+    }
+
+    /// Takes one `PING` answer, if the peer has any left.
+    fn take_ping_answer(&mut self, now: Instant) -> bool {
+        let (left, since) = self.ping_answers;
+        let earned = since.map_or(0.0, |at| {
+            now.saturating_duration_since(at).as_secs_f64() * PING_ANSWER_RATE
+        });
+        let left = (left + earned).min(PING_ANSWER_BURST);
+        let allowed = left >= 1.0;
+        self.ping_answers = (if allowed { left - 1.0 } else { left }, Some(now));
+        allowed
     }
 }
 
@@ -1182,6 +1202,18 @@ impl PeerRelayManager {
                 }
             }
             RelayMessage::AuthOk(ok) => {
+                // An answer to nothing is dropped before its signature costs
+                // anything.
+                if !matches!(
+                    self.relays[ridx].hs,
+                    Some(Handshake {
+                        stage: HsStage::Auth { transport, .. },
+                        nonce,
+                        ..
+                    }) if nonce == ok.nonce && transport == from_transport
+                ) {
+                    return actions;
+                }
                 let signing_input = auth_ok_signing_input(
                     ok.nonce,
                     self.local,
@@ -1194,34 +1226,25 @@ impl PeerRelayManager {
                 }
                 let keepalive = Duration::from_secs(u64::from(ok.keepalive_secs.clamp(1, 60)));
                 let entry = &mut self.relays[ridx];
-                if matches!(
-                    entry.hs,
-                    Some(Handshake {
-                        stage: HsStage::Auth { transport, .. },
-                        nonce,
-                        ..
-                    }) if nonce == ok.nonce && transport == from_transport
-                ) {
-                    let ticket_exp = entry.candidate.ticket_exp;
-                    entry.hs = None;
-                    if let Some(r) = &mut entry.ready {
-                        if r.transport == from_transport {
-                            r.session_ticket_exp = ticket_exp;
-                            r.last_rx = now;
-                            r.missed_keepalives = 0;
-                        }
-                    } else {
-                        entry.ready = Some(ReadySession {
-                            transport: from_transport,
-                            keepalive,
-                            last_rx: now,
-                            last_keepalive_sent: None,
-                            keepalive_nonce: None,
-                            missed_keepalives: 0,
-                            session_ticket_exp: ticket_exp,
-                            last_used: now,
-                        });
+                let ticket_exp = entry.candidate.ticket_exp;
+                entry.hs = None;
+                if let Some(r) = &mut entry.ready {
+                    if r.transport == from_transport {
+                        r.session_ticket_exp = ticket_exp;
+                        r.last_rx = now;
+                        r.missed_keepalives = 0;
                     }
+                } else {
+                    entry.ready = Some(ReadySession {
+                        transport: from_transport,
+                        keepalive,
+                        last_rx: now,
+                        last_keepalive_sent: None,
+                        keepalive_nonce: None,
+                        missed_keepalives: 0,
+                        session_ticket_exp: ticket_exp,
+                        last_used: now,
+                    });
                 }
             }
             RelayMessage::AuthErr(err) => {
@@ -1293,7 +1316,8 @@ impl PeerRelayManager {
                 }
                 match inner_first {
                     PATH_PING => {
-                        if let Some(pong_bytes) = self.handle_relayed_ping(recv.src, &recv.payload)
+                        if let Some(pong_bytes) =
+                            self.handle_relayed_ping(recv.src, &recv.payload, now)
                         {
                             if let Some((send_action, _)) =
                                 self.encode_peer_relay_send(relay_key, recv.src, &pong_bytes, now)
@@ -2025,12 +2049,17 @@ impl PeerRelayManager {
         Some(action)
     }
 
-    fn handle_relayed_ping(&self, src: NodeId, bytes: &[u8]) -> Option<Vec<u8>> {
+    fn handle_relayed_ping(&mut self, src: NodeId, bytes: &[u8], now: Instant) -> Option<Vec<u8>> {
         let ping = Ping::decode(bytes).ok()?;
         if ping.from != src || ping.to != self.local {
             return None;
         }
         if unix_secs().abs_diff(ping.ts) > PING_MAX_SKEW_SECS {
+            return None;
+        }
+        // Before the signature: checking one costs far more than sending it.
+        let index = self.peer_idx_mut(src);
+        if !self.peers[index].take_ping_answer(now) {
             return None;
         }
         if !verify_ed25519(ping.from, &ping.signing_bytes(), &ping.sig) {
@@ -2659,6 +2688,29 @@ mod tests {
         mgr_a.send_quic(peer, &[0x40; 64], resumed).unwrap();
         mgr_a.tick(resumed + Duration::from_secs(2), &inputs, &[]);
         assert!(mgr_a.in_failover_dual_send(peer, resumed + Duration::from_secs(2)));
+
+        // The relay, or the peer, repeats one probe: only the burst is answered.
+        let t_flood = t0 + Duration::from_secs(60);
+        let Some(ClientAction::SendUdp { bytes, .. }) =
+            mgr_a.send_relayed_ping(nid(&relay), nid(&node_b), t_flood)
+        else {
+            panic!("expected UDP probe");
+        };
+        let (_, _, payload) = RelaySend::decode_parts(&bytes).unwrap();
+        let repeated = RelayMessage::Recv(latchet_proto::relay::Recv {
+            src: nid(&node_a),
+            payload: payload.to_vec(),
+        })
+        .encode()
+        .unwrap();
+        let answered: usize = (0..200)
+            .map(|_| {
+                mgr_b
+                    .on_udp_message(nid(&relay), addr, &repeated, t_flood)
+                    .len()
+            })
+            .sum();
+        assert_eq!(answered, 20);
     }
 
     #[test]
