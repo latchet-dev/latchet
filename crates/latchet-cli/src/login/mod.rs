@@ -701,7 +701,9 @@ fn login_permission_error(state_dir: &Path) -> ErrorObject {
     let hint = if is_system {
         sys::state_dir::system_login_permission_hint()
     } else {
-        "Run as the user that owns that state directory, or pass --state-dir DIRECTORY."
+        String::from(
+            "Run as the user that owns that state directory, or pass --state-dir DIRECTORY.",
+        )
     };
     ErrorObject::new(
         ErrorCode::PermissionDenied,

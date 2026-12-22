@@ -206,8 +206,9 @@ fn permission_hint_for(
         .lines()
         .any(|line| line.starts_with("AmbientCapabilities=") && line.contains("CAP_NET_ADMIN"));
     if installed_service && granted {
-        return String::from(
-            "The service already has the permission, so this machine or container does not allow TUN. Give it CAP_NET_ADMIN and /dev/net/tun (for Docker: --cap-add NET_ADMIN --device /dev/net/tun), then run: sudo latchet set tun on",
+        return format!(
+            "The service already has the permission, so this machine or container does not allow TUN. Give it CAP_NET_ADMIN and /dev/net/tun (for Docker: --cap-add NET_ADMIN --device /dev/net/tun), then run: {} set tun on",
+            crate::sys::state_dir::sudo_latchet()
         );
     }
     if installed_service {

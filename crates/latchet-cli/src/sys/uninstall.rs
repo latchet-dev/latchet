@@ -199,7 +199,8 @@ pub fn elevation_required_error(purge: bool) -> ErrorObject {
             "Uninstalling the system-wide Latchet installation requires root privileges.",
         )
         .with_hint(format!(
-            "Run the command again with sudo (for example, sudo latchet uninstall{purge_flag}), or pass --user to uninstall a per-user installation."
+            "Run the command again with sudo (for example, {} uninstall{purge_flag}), or pass --user to uninstall a per-user installation.",
+            crate::sys::state_dir::sudo_latchet()
         ))
     }
     #[cfg(windows)]

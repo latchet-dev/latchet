@@ -3352,7 +3352,7 @@ async fn set_command(
     } else {
         println!("settings {}", settings_text(&settings));
         if name == "router" && settings.router {
-            println!("router forwards once a policy route uses this node");
+            println!("This node may forward traffic now. Nothing is forwarded until an administrator adds a route through it.");
         }
         if let Some(note) = proxy_note {
             println!("{note}");
@@ -3923,13 +3923,13 @@ fn print_ping(json: bool, view: &PingView) {
         return;
     }
     let path = view.path.as_deref().unwrap_or("unknown path");
-    let rtt = view
-        .rtt_ms
-        .map(|rtt| format!(", rtt {rtt} ms"))
-        .unwrap_or_default();
+    let took = match view.elapsed_ms {
+        0 => String::from("under 1 ms"),
+        ms => format!("{ms} ms"),
+    };
     println!(
-        "pong from {} ({}) via {path}{rtt} in {} ms",
-        view.name, view.node, view.elapsed_ms
+        "pong from {} ({}) via {path} in {took}",
+        view.name, view.node
     );
 }
 

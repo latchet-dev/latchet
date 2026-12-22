@@ -673,7 +673,7 @@ pub struct PingView {
     /// Round trip time of the selected path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u32>,
-    /// How long the ping took.
+    /// How long a message to the peer and its answer took.
     pub elapsed_ms: u64,
 }
 

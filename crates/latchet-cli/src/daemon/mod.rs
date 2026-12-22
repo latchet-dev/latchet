@@ -3100,7 +3100,14 @@ impl DaemonState {
                 .is_some_and(|entry| !entry.online);
             return Err(ping_error(&params.node, offline, error));
         }
-        let elapsed_ms = started.elapsed().as_millis() as u64;
+        // The first ping may have opened the connection; the second one tells
+        // how long a message takes there and back.
+        let connected_ms = started.elapsed().as_millis() as u64;
+        let started = Instant::now();
+        let elapsed_ms = match self.inner.node.ping(peer).await {
+            Ok(()) => started.elapsed().as_millis() as u64,
+            Err(_) => connected_ms,
+        };
         let status = self.inner.node.status();
         let entry = status
             .peers

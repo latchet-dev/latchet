@@ -110,16 +110,32 @@ pub fn system_stopped_hint() -> String {
     }
 }
 
+/// How to run latchet with sudo here. On Red Hat Enterprise Linux and its
+/// rebuilds sudo does not look in `/usr/local/bin`, where the installer puts it.
+#[cfg(unix)]
+pub fn sudo_latchet() -> &'static str {
+    let short_path =
+        Path::new("/etc/redhat-release").exists() && !Path::new("/etc/fedora-release").exists();
+    if short_path && Path::new("/usr/local/bin/latchet").exists() {
+        "sudo /usr/local/bin/latchet"
+    } else {
+        "sudo latchet"
+    }
+}
+
 /// Actionable hint when the caller lacks permission to write node identity into
 /// the system service state directory during `latchet login`.
-pub fn system_login_permission_hint() -> &'static str {
+pub fn system_login_permission_hint() -> String {
     #[cfg(unix)]
     {
-        "Run with sudo (sudo latchet login), or pass --state-dir DIRECTORY to sign in a separate node."
+        format!(
+            "Run with sudo ({} login), or pass --state-dir DIRECTORY to sign in a separate node.",
+            sudo_latchet()
+        )
     }
     #[cfg(windows)]
     {
-        "Run from an administrator PowerShell, or pass --state-dir DIRECTORY to sign in a separate node."
+        String::from("Run from an administrator PowerShell, or pass --state-dir DIRECTORY to sign in a separate node.")
     }
 }
 
@@ -199,7 +215,7 @@ pub fn join_key_command(scope: Option<InstalledScope>, state_dir: &Path) -> Stri
 pub fn rejoin_hint(scope: Option<InstalledScope>, state_dir: &Path) -> String {
     let sign_in = match scope {
         #[cfg(unix)]
-        Some(InstalledScope::System) => String::from("sudo latchet login"),
+        Some(InstalledScope::System) => format!("{} login", sudo_latchet()),
         Some(_) => String::from("latchet login"),
         None => format!("latchet login --state-dir {}", state_dir.display()),
     };
@@ -250,14 +266,14 @@ pub fn clear_removal(state_dir: &Path) {
 
 /// Command that inspects the system service when the caller lacks permission
 /// to reach its socket directly.
-pub fn system_status_command() -> &'static str {
+pub fn system_status_command() -> String {
     #[cfg(unix)]
     {
-        "sudo latchet status"
+        format!("{} status", sudo_latchet())
     }
     #[cfg(windows)]
     {
-        "latchet status (from an administrator PowerShell)"
+        String::from("latchet status (from an administrator PowerShell)")
     }
 }
 
