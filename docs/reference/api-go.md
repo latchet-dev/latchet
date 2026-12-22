@@ -189,6 +189,8 @@ selects the second one while cgo is enabled, for example for `go test -race`.
 Both builds read the same state directory, so a service can change from one to the
 other and keep its identity.
 
+The FreeBSD build is compiled in CI, but no test runs on FreeBSD.
+
 A build without cgo has these differences:
 
 - It refuses a [locked network](../spec/lock.md): `Up` fails with `unsupported`,
