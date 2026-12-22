@@ -540,3 +540,36 @@ async fn unproven_auths_do_not_starve_a_real_client() {
         .await
         .expect("the real client must still authenticate");
 }
+
+/// Sends one `AUTH` `times` times and counts the accepted ones.
+async fn accepted_auths(cluster: &Cluster, node: &TestNode, auth: &[u8], times: u32) -> u32 {
+    for _ in 0..times {
+        node.send_raw(cluster.udp(), auth).await;
+    }
+    let mut accepted = 0;
+    while let Some(message) = node.recv_message().await {
+        if matches!(message, RelayMessage::AuthOk(_)) {
+            accepted += 1;
+        }
+    }
+    accepted
+}
+
+#[tokio::test]
+async fn a_session_may_only_re_authenticate_at_a_limited_rate() {
+    let cluster = Cluster::start().await;
+    let node = cluster.node(0x71, network()).await;
+    let challenge = node.challenge(cluster.udp()).await;
+    let exp = cluster.clock.unix_secs() + 3600;
+    let auth = node.auth(
+        &cluster.server,
+        cluster.relay_key,
+        &challenge.cookie,
+        network(),
+        exp,
+    );
+    assert_eq!(accepted_auths(&cluster, &node, &auth, 1).await, 1);
+    assert_eq!(accepted_auths(&cluster, &node, &auth, 20).await, 5);
+    cluster.clock.advance(1);
+    assert_eq!(accepted_auths(&cluster, &node, &auth, 20).await, 1);
+}

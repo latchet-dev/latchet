@@ -121,12 +121,20 @@ impl PeerGoneRates {
     }
 }
 
+/// `AUTH` messages an authenticated session may have verified in one burst, and
+/// per second after it. A node renews once per ticket, with a few
+/// retransmissions, while each verification costs signature checks under the
+/// relay's state lock.
+const SESSION_AUTH_BURST: u64 = 5;
+const SESSION_AUTH_PER_SEC: u64 = 1;
+
 /// The per-session limiters of an authenticated node.
 #[derive(Debug)]
 pub struct SessionRates {
     packets: TokenBucket,
     bytes: Option<TokenBucket>,
     peer_gone: PeerGoneRates,
+    auth: TokenBucket,
 }
 
 impl SessionRates {
@@ -141,12 +149,18 @@ impl SessionRates {
                 TokenBucket::new(limits.session_bytes_burst, limits.session_bytes_per_sec)
             }),
             peer_gone: PeerGoneRates::new(limits),
+            auth: TokenBucket::new(SESSION_AUTH_BURST, SESSION_AUTH_PER_SEC),
         }
     }
 
     /// Charges one forwarded packet of `payload_len` bytes.
     pub fn allow_packet(&mut self, now_ms: u64, payload_len: u64) -> bool {
         self.packets.try_take(now_ms, 1.0) && self.allow_bytes(now_ms, payload_len)
+    }
+
+    /// Charges one re-authentication of the session.
+    pub fn allow_auth(&mut self, now_ms: u64) -> bool {
+        self.auth.try_take(now_ms, 1.0)
     }
 
     /// Charges forwarded payload bytes without charging a packet.

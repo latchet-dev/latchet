@@ -1295,6 +1295,17 @@ fn handle_session_message(
             let Ok(RelayMessage::Auth(auth)) = RelayMessage::decode(buffer) else {
                 return Next::Nothing;
             };
+            // The cookie comes first so that only a source that proved the
+            // address can spend the session's budget.
+            if !inner.auth.cookie_proven(observed, &auth, unix_secs) {
+                return auth_error(auth.nonce, AuthErrCode::BadCookie);
+            }
+            if !sessions
+                .get_mut(&key)
+                .is_some_and(|session| session.rates_mut().allow_auth(now_ms))
+            {
+                return Next::Nothing;
+            }
             match inner.auth.verify(observed, &auth, unix_secs) {
                 Ok(grant) => insert_session(
                     inner,
