@@ -117,7 +117,7 @@ type Session struct {
 	finishing  map[*Stream]bool
 	tcp        map[uint16]*TCPListener
 	udp        map[uint16]*UDPListener
-	handshakes map[wire.NodeID]bool
+	handshakes map[wire.NodeID]*admission
 	failed     []failedRouter
 	firstMap   uint64
 	paused     bool
@@ -166,7 +166,7 @@ func New(id *identity.Identity, event func(Event)) *Session {
 		finishing:  map[*Stream]bool{},
 		tcp:        map[uint16]*TCPListener{},
 		udp:        map[uint16]*UDPListener{},
-		handshakes: map[wire.NodeID]bool{},
+		handshakes: map[wire.NodeID]*admission{},
 	}
 }
 
@@ -180,6 +180,7 @@ func (s *Session) Start(layer Path, netmap *wire.Netmap) error {
 		Conn:                             layer.PacketConn(),
 		DisableVersionNegotiationPackets: true,
 		ConnContext:                      s.admit,
+		VerifySourceAddress:              s.contended,
 	}
 	listener, err := s.transport.Listen(s.identity.Server(wire.PeerALPN, s.known), s.config)
 	if err != nil {
@@ -208,12 +209,52 @@ func (s *Session) known(key wire.NodeID) error {
 
 var errBusy = errors.New("too many handshakes at once")
 
-type admission struct{ release func() }
+// admission is one handshake another node started.
+type admission struct {
+	peer wire.NodeID
+	// verified reports that the peer answered a Retry, so the handshake is not
+	// from somebody who only writes its address on their packets.
+	verified bool
+	started  time.Time
+	cancel   context.CancelFunc
+}
 
 type admissionKey struct{}
 
+// displaced returns the handshake a new one from peer has to replace, and
+// whether it needs a place at all. The caller holds mu.
+func (s *Session) displaced(peer wire.NodeID) (held *admission, full bool) {
+	if held = s.handshakes[peer]; held != nil {
+		return held, true
+	}
+	if len(s.handshakes) < maxHandshakes {
+		return nil, false
+	}
+	for _, a := range s.handshakes {
+		if !a.verified && (held == nil || a.started.Before(held.started)) {
+			held = a
+		}
+	}
+	return held, true
+}
+
+// contended asks a peer to prove its address when there is no free place for
+// its handshake.
+func (s *Session) contended(addr net.Addr) bool {
+	peer, ok := s.path.PeerOf(addr)
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, full := s.displaced(peer)
+	return full
+}
+
 // admit bounds the handshakes other nodes can start: one per peer, and a fixed
-// number overall.
+// number overall. The address of a first packet can be forged, so a place taken
+// that way must not shut out the peer that really has the address: a peer that
+// proved its address takes the place of one that did not.
 func (s *Session) admit(ctx context.Context, info *quic.ClientInfo) (context.Context, error) {
 	peer, ok := s.path.PeerOf(info.RemoteAddr)
 	if !ok {
@@ -221,18 +262,30 @@ func (s *Session) admit(ctx context.Context, info *quic.ClientInfo) (context.Con
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopping || s.paused || s.handshakes[peer] || len(s.handshakes) >= maxHandshakes {
+	if s.stopping || s.paused {
 		return nil, errBusy
 	}
-	s.handshakes[peer] = true
-	release := sync.OnceFunc(func() {
-		s.mu.Lock()
-		delete(s.handshakes, peer)
-		s.mu.Unlock()
-	})
-	context.AfterFunc(ctx, release)
+	if held, full := s.displaced(peer); full {
+		if !info.AddrVerified || held == nil || held.verified {
+			return nil, errBusy
+		}
+		delete(s.handshakes, held.peer)
+		held.cancel()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	a := &admission{peer: peer, verified: info.AddrVerified, started: time.Now(), cancel: cancel}
+	s.handshakes[peer] = a
+	context.AfterFunc(ctx, func() { s.release(a) })
 	ctx, _ = withTracker(ctx)
-	return context.WithValue(ctx, admissionKey{}, admission{release}), nil
+	return context.WithValue(ctx, admissionKey{}, a), nil
+}
+
+func (s *Session) release(a *admission) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handshakes[a.peer] == a {
+		delete(s.handshakes, a.peer)
+	}
 }
 
 func (s *Session) accept() {
@@ -241,8 +294,8 @@ func (s *Session) accept() {
 		if err != nil {
 			return
 		}
-		if a, ok := qc.Context().Value(admissionKey{}).(admission); ok {
-			a.release()
+		if a, ok := qc.Context().Value(admissionKey{}).(*admission); ok {
+			s.release(a)
 		}
 		key, err := identity.ConnectedPeer(qc.ConnectionState().TLS)
 		// The address names a peer too; both have to be the same one, or

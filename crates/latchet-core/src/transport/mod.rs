@@ -21,14 +21,14 @@ pub(crate) mod bbr;
 mod bbr;
 pub mod udp;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, warn};
 
 pub use udp::{Config as SocketConfig, Delivered, PeerHold, PeerKey, PeerSocket, Sender};
@@ -354,7 +354,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accept_bounds_stalled_handshakes_to_one_per_source_and_refuses_when_full() {
+    async fn accept_bounds_stalled_handshakes_to_one_per_source() {
         use std::collections::HashMap;
         use std::sync::atomic::AtomicUsize;
         use std::sync::OnceLock;
@@ -485,7 +485,7 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(
-            server.in_flight_sources.lock().unwrap().len(),
+            server.handshake_slots.lock().unwrap().len(),
             1,
             "same source address must occupy at most 1 in-flight handshake slot"
         );
@@ -511,7 +511,7 @@ mod tests {
             "stalled handshake unexpectedly succeeded: {ev:?}"
         );
         assert!(
-            server.in_flight_sources.lock().unwrap().is_empty(),
+            server.handshake_slots.lock().unwrap().is_empty(),
             "all source handshake guards must be released after timeout"
         );
 
@@ -520,6 +520,102 @@ mod tests {
         for handle in stalled_dials {
             handle.abort();
         }
+    }
+
+    /// Somebody who writes a peer's address on their packets must not keep that
+    /// peer out for as long as a handshake may take.
+    #[tokio::test]
+    async fn a_forged_first_packet_does_not_shut_out_the_peer_with_that_address() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::OnceLock;
+
+        #[derive(Debug)]
+        struct ToHonest {
+            server_key: PeerKey,
+            honest: OnceLock<Arc<PeerSocket>>,
+        }
+        impl Sender for ToHonest {
+            fn send(&self, _peer: PeerKey, datagram: &[u8]) {
+                if let Some(honest) = self.honest.get() {
+                    let _ = honest.deliver(self.server_key, datagram);
+                }
+            }
+        }
+
+        let server_id = Arc::new(Identity::generate().expect("server id"));
+        let honest_id = Arc::new(Identity::generate().expect("honest id"));
+        let forger_id = Arc::new(Identity::generate().expect("forger id"));
+        let server_key = server_id.node_key();
+        let honest_key = honest_id.node_key();
+        let router = Arc::new(ToHonest {
+            server_key,
+            honest: OnceLock::new(),
+        });
+        let socket = |port, sender: Arc<dyn Sender>| {
+            PeerSocket::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                sender,
+                SocketConfig::default(),
+            )
+        };
+        let server_sock = socket(42001, router.clone());
+        // Both senders arrive under the honest peer's key; the answers go to
+        // the honest peer only.
+        let sender = |packets| {
+            let sender = CappedLoopbackSender {
+                local_key: honest_key,
+                target: OnceLock::new(),
+                remaining_packets: AtomicUsize::new(packets),
+            };
+            sender.target.set(Arc::clone(&server_sock)).unwrap();
+            Arc::new(sender)
+        };
+        let honest_sock = socket(42002, sender(usize::MAX));
+        let forger_sock = socket(42003, sender(1));
+        router.honest.set(honest_sock.clone()).unwrap();
+        server_sock.register_peer(honest_key).unwrap();
+        honest_sock.register_peer(server_key).unwrap();
+        forger_sock.register_peer(server_key).unwrap();
+
+        let server = Arc::new(
+            Transport::new(
+                server_id,
+                server_sock,
+                Arc::new(AllowAnyOf(vec![honest_key])),
+            )
+            .expect("server"),
+        );
+        let only_server = || Arc::new(tls::OnlyKey::new(server_key));
+        let honest = Transport::new(honest_id, honest_sock, only_server()).expect("honest");
+        let forger = Transport::new(forger_id, forger_sock, only_server()).expect("forger");
+
+        let accepted = tokio::spawn({
+            let server = Arc::clone(&server);
+            async move {
+                loop {
+                    if let Ok(conn) = server.accept().await {
+                        return conn.peer();
+                    }
+                }
+            }
+        });
+        let forged = tokio::spawn(async move { forger.connect(server_key).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.handshake_slots.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the forged packet must take the slot first");
+
+        let (dialed, peer) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(honest.connect(server_key), accepted)
+        })
+        .await
+        .expect("the honest peer had to wait for the forged handshake");
+        assert!(dialed.is_ok(), "{dialed:?}");
+        assert_eq!(peer.unwrap(), honest_key);
+        forged.abort();
     }
 
     #[tokio::test]
@@ -615,7 +711,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accept_refuses_overflow_without_queueing_and_resists_continuous_flood() {
+    async fn a_full_pool_of_stalled_handshakes_gives_way_to_a_peer_that_answers() {
         use std::collections::HashMap;
         use std::sync::atomic::AtomicUsize;
         use std::sync::OnceLock;
@@ -783,7 +879,7 @@ mod tests {
         // have started their TLS handshake in Quinn (unoptimized debug builds
         // take ~300 ms for 64 initial Ed25519 handshakes on one thread).
         let filled = tokio::time::timeout(Duration::from_secs(5), async {
-            while server.in_flight_sources.lock().unwrap().len() < MAX_INFLIGHT_HANDSHAKES
+            while server.handshake_slots.lock().unwrap().len() < MAX_INFLIGHT_HANDSHAKES
                 || server.endpoint.stats().accepted_handshakes < MAX_INFLIGHT_HANDSHAKES as u64
             {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -792,45 +888,30 @@ mod tests {
         .await;
         assert!(filled.is_ok(), "pool did not reach capacity 64 in time");
 
-        // While all 64 slots are busy, extra callers must be immediately refused
-        // rather than queued behind the 2s handshake timeout.
-        for attempt in 0..2 {
-            let overflow_result = tokio::time::timeout(
-                Duration::from_millis(500),
-                overflow.connect(server_key),
-            )
-            .await
-            .expect(
-                "overflow incoming must be refused immediately, not queued behind 64 stalled slots",
-            );
-            assert!(
-                overflow_result.is_err(),
-                "overflow connection #{attempt} succeeded unexpectedly when pool was full"
-            );
-        }
-        assert!(
-            server.endpoint.stats().refused_handshakes >= 2,
-            "expected >= 2 immediate handshake refusals, got {}",
-            server.endpoint.stats().refused_handshakes
-        );
-        assert!(
-            rx.try_recv().is_err(),
-            "stalled handshakes must still be occupying the pool while overflow was refused"
-        );
+        // A full pool of sources that never answered must not shut out one that
+        // does: it proves its address and takes the place of the oldest.
+        let (overflow_res, server_ev) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(overflow.connect(server_key), rx.recv())
+        })
+        .await
+        .expect("the overflow peer must not wait for the stalled handshakes");
+        assert!(overflow_res.is_ok(), "{overflow_res:?}");
+        assert_eq!(server_ev, Some(Ok(overflow_key)));
         assert_eq!(
-            server.in_flight_sources.lock().unwrap().len(),
-            MAX_INFLIGHT_HANDSHAKES
+            server.handshake_slots.lock().unwrap().len(),
+            MAX_INFLIGHT_HANDSHAKES - 1,
+            "exactly one stalled handshake must have made room"
         );
 
-        // Drain all 64 stalled handshake timeouts and verify the pool recovers completely.
-        for _ in 0..MAX_INFLIGHT_HANDSHAKES {
+        // Drain the other stalled handshake timeouts and verify the pool recovers completely.
+        for _ in 1..MAX_INFLIGHT_HANDSHAKES {
             let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                 .await
                 .expect("stalled handshake timed out")
                 .expect("channel open");
             assert!(ev.is_err());
         }
-        assert!(server.in_flight_sources.lock().unwrap().is_empty());
+        assert!(server.handshake_slots.lock().unwrap().is_empty());
 
         let (honest_res, server_ev) = tokio::time::timeout(Duration::from_secs(2), async {
             let dial = honest.connect(server_key);
@@ -891,28 +972,55 @@ pub enum TransportError {
 
 struct AcceptState {
     in_flight: JoinSet<Result<PeerConn, TransportError>>,
+    next_id: u64,
 }
 
 impl AcceptState {
     fn new() -> Self {
         Self {
             in_flight: JoinSet::new(),
+            next_id: 0,
         }
     }
 }
 
+/// One inbound handshake in progress.
+struct HandshakeSlot {
+    /// Tells this handshake from a later one of the same source.
+    id: u64,
+    /// The source answered a Retry, so the handshake is not from somebody who
+    /// only writes that address on their packets.
+    validated: bool,
+    /// Ends the handshake when a validated one takes its place.
+    abort: Option<AbortHandle>,
+}
+
+type HandshakeSlots = Arc<std::sync::Mutex<HashMap<SocketAddr, HandshakeSlot>>>;
+
 struct SourceHandshakeGuard {
     source: SocketAddr,
-    sources: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
+    id: u64,
+    slots: HandshakeSlots,
 }
 
 impl Drop for SourceHandshakeGuard {
     fn drop(&mut self) {
-        self.sources
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.source);
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots
+            .get(&self.source)
+            .is_some_and(|slot| slot.id == self.id)
+        {
+            slots.remove(&self.source);
+        }
     }
+}
+
+/// What to do with an inbound handshake.
+enum Admission {
+    Admit(SourceHandshakeGuard),
+    /// Ask the source to prove its address first. Nothing is stored for it.
+    Validate,
+    Refuse,
 }
 
 /// The QUIC transport for one node.
@@ -923,7 +1031,7 @@ pub struct Transport {
     socket: Arc<PeerSocket>,
     identity: Arc<Identity>,
     accept_state: tokio::sync::Mutex<AcceptState>,
-    in_flight_sources: Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
+    handshake_slots: HandshakeSlots,
 }
 
 impl Transport {
@@ -979,7 +1087,7 @@ impl Transport {
             socket,
             identity,
             accept_state: tokio::sync::Mutex::new(AcceptState::new()),
-            in_flight_sources: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            handshake_slots: HandshakeSlots::default(),
         })
     }
 
@@ -1059,6 +1167,9 @@ impl Transport {
                         // Reporting it as `Closed` would make the caller stop
                         // accepting for good, so log it and keep serving.
                         Some(Err(error)) => {
+                            if error.is_cancelled() {
+                                continue;
+                            }
                             warn!(%error, "an inbound handshake task failed");
                             continue;
                         }
@@ -1075,20 +1186,25 @@ impl Transport {
                         incoming.refuse();
                         continue;
                     }
-                    if state.in_flight.len() >= MAX_INFLIGHT_HANDSHAKES {
-                        debug!(?remote, "refused inbound handshake: pool full");
-                        incoming.refuse();
-                        continue;
-                    }
-                    let Some(guard) =
-                        Self::try_acquire_source_slot(&self.in_flight_sources, remote)
-                    else {
-                        debug!(?remote, "refused concurrent inbound handshake from same source");
-                        incoming.refuse();
-                        continue;
+                    let id = state.next_id;
+                    state.next_id += 1;
+                    let validated = incoming.remote_address_validated();
+                    let guard = match Self::admit(&self.handshake_slots, remote, validated, id) {
+                        Admission::Admit(guard) => guard,
+                        Admission::Validate => {
+                            debug!(?remote, "asked an inbound handshake to prove its address");
+                            // Only fails for a source that already did.
+                            let _ = incoming.retry();
+                            continue;
+                        }
+                        Admission::Refuse => {
+                            debug!(?remote, "refused inbound handshake: no slot");
+                            incoming.refuse();
+                            continue;
+                        }
                     };
                     let socket = Arc::clone(&self.socket);
-                    state.in_flight.spawn(async move {
+                    let abort = state.in_flight.spawn(async move {
                         let _guard = guard;
                         let connection = match tokio::time::timeout(handshake_timeout, incoming).await {
                             Ok(result) => result?,
@@ -1119,22 +1235,68 @@ impl Transport {
                             }
                         }
                     });
+                    if let Some(slot) = self
+                        .handshake_slots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&remote)
+                        .filter(|slot| slot.id == id)
+                    {
+                        slot.abort = Some(abort);
+                    }
                 }
             }
         }
     }
 
-    fn try_acquire_source_slot(
-        sources: &Arc<std::sync::Mutex<HashSet<SocketAddr>>>,
-        source: SocketAddr,
-    ) -> Option<SourceHandshakeGuard> {
-        let mut active = sources.lock().unwrap_or_else(|e| e.into_inner());
-        if !active.insert(source) {
-            return None;
+    /// Bounds the inbound handshakes: one per source, and a fixed number
+    /// overall.
+    ///
+    /// The source address of a first packet can be forged, so a slot taken that
+    /// way must not shut out the peer that really has the address. When there is
+    /// no free slot, a source has to answer a Retry; one that did takes the
+    /// place of one that did not.
+    fn admit(slots: &HandshakeSlots, source: SocketAddr, validated: bool, id: u64) -> Admission {
+        let mut active = slots.lock().unwrap_or_else(|e| e.into_inner());
+        let displaced = if active.contains_key(&source) {
+            Some(source)
+        } else if active.len() >= MAX_INFLIGHT_HANDSHAKES {
+            // The oldest one that proved nothing.
+            active
+                .iter()
+                .filter(|(_, slot)| !slot.validated)
+                .min_by_key(|(_, slot)| slot.id)
+                .map(|(source, _)| *source)
+                .or(Some(source))
+        } else {
+            None
+        };
+        if let Some(displaced) = displaced {
+            if !validated {
+                return Admission::Validate;
+            }
+            match active.get(&displaced) {
+                Some(slot) if !slot.validated => {
+                    if let Some(abort) = &slot.abort {
+                        abort.abort();
+                    }
+                    active.remove(&displaced);
+                }
+                _ => return Admission::Refuse,
+            }
         }
-        Some(SourceHandshakeGuard {
+        active.insert(
             source,
-            sources: Arc::clone(sources),
+            HandshakeSlot {
+                id,
+                validated,
+                abort: None,
+            },
+        );
+        Admission::Admit(SourceHandshakeGuard {
+            source,
+            id,
+            slots: Arc::clone(slots),
         })
     }
 
