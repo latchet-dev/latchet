@@ -76,7 +76,7 @@ pub fn peer_endpoints(map: &Netmap) -> Vec<Ipv4Addr> {
         .filter_map(|endpoint| endpoint.addr.ipv4())
         .filter(|address| is_public(*address))
         .collect();
-    found.sort();
+    found.sort_unstable();
     found.dedup();
     found
 }
@@ -444,7 +444,7 @@ impl ExitRules {
             return;
         };
         let mut wanted: Vec<Ipv4Addr> = transport.to_vec();
-        wanted.sort();
+        wanted.sort_unstable();
         wanted.dedup();
         wanted.truncate(MAX_BYPASS);
         let mut changed = false;

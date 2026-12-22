@@ -72,6 +72,17 @@ async def up(
     node._claim()
     return node
 
+def _error_text(error: LatchetError) -> str:
+    """The message with the code and the hint, so a traceback shows all three."""
+    code = getattr(error, "code", None)
+    if code is None:
+        return Exception.__str__(error)
+    return f"{code}: {error.message} {error.hint}"
+
+
+LatchetError.__str__ = _error_text
+
+
 # The Rust SDK calls the error type `Error`; Python code that follows that
 # documentation gets the same class under that name.
 Error = LatchetError

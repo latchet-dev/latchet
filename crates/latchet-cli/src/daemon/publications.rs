@@ -318,6 +318,31 @@ impl Publications {
         }
     }
 
+    /// Whether a command added exactly this publication before. A declared one
+    /// does not count: it is changed where it is declared.
+    pub fn has_same_expose(&self, view: &ExposeView) -> bool {
+        match proto_of_view(view) {
+            Proto::Tcp => self.exposed.iter().any(|entry| {
+                entry.declarative.is_none()
+                    && entry.overlay_port == view.overlay_port
+                    && entry.local.to_string() == view.local
+                    && entry.proxy_protocol == view.proxy_protocol
+            }),
+            Proto::Udp => self.udp.iter().any(|entry| {
+                entry.declarative.is_none()
+                    && entry.overlay_port == view.overlay_port
+                    && entry.local.to_string() == view.local
+            }),
+        }
+    }
+
+    /// Whether a command added exactly this forward before.
+    pub fn has_same_forward(&self, view: &ForwardView) -> bool {
+        self.forwarded
+            .iter()
+            .any(|entry| entry.declarative.is_none() && entry.view() == *view)
+    }
+
     /// Returns a human description of the existing target and whether it is
     /// declarative when this node already forwards `local`.
     pub fn existing_forward(&self, local: &str, udp: bool, unix: bool) -> Option<(String, bool)> {
@@ -742,6 +767,14 @@ impl Publications {
     /// Forward helpers for output.
     pub fn forward_views(&self) -> Vec<ForwardView> {
         self.forwarded.iter().map(Forwarded::view).collect()
+    }
+}
+
+fn proto_of_view(view: &ExposeView) -> Proto {
+    if view.proto == Proto::Udp.as_str() {
+        Proto::Udp
+    } else {
+        Proto::Tcp
     }
 }
 

@@ -67,6 +67,11 @@ export interface NodeStatus {
   readonly state: ConnectionState
   readonly nodeId: string
   readonly name: string | null
+  /**
+   * The name this node asked for, when the network assigned another one
+   * because it was taken. Peers reach this node under `name`.
+   */
+  readonly renamedFrom: string | null
   readonly ip6: string | null
   readonly network: NetworkInfo | null
   /** Version of the network map in force; zero before the first map. */

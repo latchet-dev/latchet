@@ -6,6 +6,22 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+/// An optional string as Python writes it.
+pub(crate) fn optional(value: &Option<String>) -> String {
+    match value {
+        Some(value) => format!("{value:?}"),
+        None => String::from("None"),
+    }
+}
+
+fn py_bool(value: bool) -> &'static str {
+    if value {
+        "True"
+    } else {
+        "False"
+    }
+}
+
 /// What the node knows about one peer.
 #[derive(Clone)]
 #[pyclass(module = "latchet._latchet", frozen)]
@@ -123,8 +139,11 @@ impl PeerStatus {
 
     fn __repr__(&self) -> String {
         format!(
-            "PeerStatus(name={:?}, online={}, paused={}, path={:?})",
-            self.peer.name, self.online, self.paused, self.path
+            "PeerStatus(name={:?}, online={}, paused={}, path={})",
+            self.peer.name,
+            py_bool(self.online),
+            py_bool(self.paused),
+            optional(&self.path)
         )
     }
 }
@@ -157,6 +176,7 @@ pub struct Status {
     state: String,
     node_id: String,
     name: Option<String>,
+    renamed_from: Option<String>,
     ip6: Option<String>,
     network_id: Option<String>,
     network_suffix: Option<String>,
@@ -171,6 +191,7 @@ impl Status {
             state: state_text(&status.state),
             node_id: status.node_id.to_hex(),
             name: status.name.as_ref().map(|name| name.as_str().to_owned()),
+            renamed_from: status.renamed_from.clone(),
             ip6: status.ip6.map(|ip| ip.to_string()),
             network_id: status.network.as_ref().map(|network| network.id.clone()),
             network_suffix: status
@@ -214,6 +235,13 @@ impl Status {
         self.name.as_deref()
     }
 
+    /// The name asked for, when the network assigned another one because it
+    /// was taken. Peers reach this node under `name`.
+    #[getter]
+    pub fn renamed_from(&self) -> Option<&str> {
+        self.renamed_from.as_deref()
+    }
+
     /// This node's network address (IPv6), once the node is registered.
     #[getter]
     pub fn ip6(&self) -> Option<&str> {
@@ -245,10 +273,15 @@ impl Status {
     }
 
     fn __repr__(&self) -> String {
+        let renamed = self
+            .renamed_from
+            .as_ref()
+            .map(|name| format!(", renamed_from={name:?}"))
+            .unwrap_or_default();
         format!(
-            "Status(state={:?}, name={:?}, peers={})",
+            "Status(state={:?}, name={}{renamed}, peers={})",
             self.state,
-            self.name,
+            optional(&self.name),
             self.peers.len()
         )
     }

@@ -9,8 +9,10 @@ accepts these global flags:
 | `--state-dir <dir>` | State directory for the daemon socket and node identity (also read from `LATCHET_STATE_DIR`). `latchet up` defaults to the platform user state directory, and refuses to start a second daemon when a system (`/var/lib/latchet` on Linux/macOS, `%ProgramFiles%\Latchet\state` on Windows) or per-user (`~/.latchet`, `%LOCALAPPDATA%\Latchet\state`) installation is already present unless `--state-dir` is explicit. Client commands (`status`, `login`, `down`, `logout`, and others) prefer a running daemon and otherwise default to an installed per-user or system service directory (even when empty or deleted) when `--state-dir` is omitted. |
 | `--join <key>` | Join key, in the full form or the short `latchet1_` form. Prefer the `LATCHET_JOIN` environment variable; the flag reads it by default. |
 
-Errors, also with `--json`, are one object printed on standard output, with
-exit status 1 (including command-line argument and subcommand parse errors, which report `invalid_argument`):
+With `--json`, an error is one object printed on standard output, with exit
+status 1. That includes command-line argument and subcommand parse errors, which
+report `invalid_argument`. Without `--json`, an error goes to standard error with
+exit status 1, except that a parse error prints the usage text and exits with 2.
 
 ```json
 {
@@ -285,6 +287,15 @@ a `notice` line. It is absent when there is nothing to say.
 peers, which is when it can reach them. Check it instead of the state word.
 `status --ready` exits 0 under the same condition.
 
+`down` returns once the daemon has removed its device, routes and names. On a
+daemon that is already stopped it succeeds too, and prints
+`{"stopped": true, "already_stopped": true}`. After a logout, or after an
+administrator removed the node, `status` and the other commands say how to join
+again.
+
+`services` shows the local proxy by its address only. `latchet proxy` prints the
+URLs that hold its token.
+
 `routes_waiting` names routes whose router has not enabled the role (omitted
 when empty). `saved` lists the ports and forwards that commands saved (see
 [Saved ports and forwards](#saved-ports-and-forwards); omitted when empty). A
@@ -402,7 +413,10 @@ latchet forward add 47984,47989,48010 gamepc --json
 latchet forward add 47998-48000 gamepc --udp --json
 ```
 
-`expose add --json` and `forward add --json` print the entry they started:
+`expose add --json` and `forward add --json` print the entry they started. Adding
+exactly the same entry again succeeds and adds `"already_exists": true`. With a
+list of ports they print an array of entries. `expose --json` and
+`forward --json` (the lists) and both `del` commands print an array too:
 
 ```json
 {"proto": "tcp", "overlay_port": 8000, "local": "127.0.0.1:8080"}
@@ -593,6 +607,12 @@ latchet doctor --report
 latchet doctor --report /tmp/latchet-diag.json
 ```
 
+`ping` of a node that is offline fails with `peer_unreachable`, and `ping` of
+this node itself fails with `invalid_argument`.
+
+In `events`, a connection has `direction`: `outbound` when this node opened it
+and `inbound` when the peer did.
+
 `latchet ping db --json`:
 
 ```json
@@ -612,7 +632,8 @@ latchet doctor --report /tmp/latchet-diag.json
       "name": "db",
       "proto": "tcp",
       "port": 8000,
-      "result": "allowed"
+      "result": "allowed",
+      "direction": "inbound"
     }
   ],
   "last_seq": 7
@@ -621,7 +642,8 @@ latchet doctor --report /tmp/latchet-diag.json
 
 Additional commands: `latchet admin stats --json` reads local daemon UDP drop
 counters; `latchet cross-org keygen` and `latchet cross-org sign` manage offline
-cross-organization authorization signatures (see
+cross-organization authorization signatures. `keygen` never replaces an existing
+file (see
 [Recipe: cross-organization access through a connector](recipe-cross-org.md));
 `latchet audit verify` verifies an exported self-hosted approval log offline
 (see [Verify an approval log](<DOCS_URL>/audit.md)).

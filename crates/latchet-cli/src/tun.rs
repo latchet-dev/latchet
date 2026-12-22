@@ -837,7 +837,7 @@ fn sync_routes_with(
     mut desired: Vec<RoutePlan>,
     runner: &dyn CommandRunner,
 ) {
-    desired.sort_by_key(RoutePlan::cidr);
+    desired.sort_unstable_by_key(RoutePlan::cidr);
     desired.dedup();
     installed.retain(|plan| {
         if desired.contains(plan) {
@@ -1320,21 +1320,22 @@ fn strip_blocks(
 }
 
 fn block(instance: &str, entries: &[(IpAddr, String)]) -> String {
-    let mut lines: Vec<(IpAddr, &str)> = entries
+    let mut lines: Vec<(IpAddr, usize, &str)> = entries
         .iter()
-        .filter(|(address, name)| !address.is_unspecified() && valid_host_name(name))
-        .map(|(address, name)| (*address, name.as_str()))
+        .enumerate()
+        .filter(|(_, (address, name))| !address.is_unspecified() && valid_host_name(name))
+        .map(|(position, (address, name))| (*address, position, name.as_str()))
         .collect();
     // Grouped by address, but each address keeps the order the entries came
     // in: a reverse lookup in the hosts file answers with the first name on an
     // address, which must be the full name, as the answerer's PTR record is.
-    lines.sort_by_key(|(address, _)| *address);
+    lines.sort_unstable();
     let mut seen = std::collections::HashSet::new();
-    lines.retain(|line| seen.insert(*line));
+    lines.retain(|(address, _, name)| seen.insert((*address, *name)));
     let mut out = String::new();
     out.push_str(&mark(instance, HOSTS_BEGIN_TEXT));
     out.push('\n');
-    for (address, name) in lines {
+    for (address, _, name) in lines {
         out.push_str(&address.to_string());
         out.push('\t');
         out.push_str(name);

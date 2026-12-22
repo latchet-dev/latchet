@@ -116,7 +116,8 @@ pub fn env_vars(view: &LocalProxyView) -> Option<BTreeMap<String, String>> {
 /// PowerShell. Upper case first, then lower case.
 pub fn render_env(vars: &BTreeMap<String, String>, powershell: bool) -> String {
     let mut names: Vec<&String> = vars.keys().collect();
-    names.sort_by_key(|name| (name.chars().any(|c| c.is_ascii_lowercase()), name.as_str()));
+    names
+        .sort_unstable_by_key(|name| (name.chars().any(|c| c.is_ascii_lowercase()), name.as_str()));
     let mut out = String::new();
     for name in names {
         let value = &vars[name];

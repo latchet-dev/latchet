@@ -269,6 +269,64 @@ def test_httpx_client_rejects_its_own_proxy_options():
         asyncio.run(latchet.httpx_client(_AsyncProxyNode(), proxy="http://x"))
 
 
+def test_an_error_prints_its_code_and_hint_and_no_command_for_another_tool(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("LATCHET_JOIN", raising=False)
+    with pytest.raises(latchet.LatchetError) as raised:
+        asyncio.run(latchet.up(state_dir=str(tmp_path / "state")))
+    error = raised.value
+    assert error.code == "join_secret_required"
+    assert str(error) == f"{error.code}: {error.message} {error.hint}"
+    assert "latchet login" not in error.hint
+    assert f"{type(error).__module__}.{type(error).__name__}" == "latchet.LatchetError"
+
+
+@pytest.mark.parametrize(
+    ("url", "reply", "code"),
+    [
+        ("http://api:80/", b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00", "peer_unreachable"),
+        ("http://api:80/", b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00", "port_not_published"),
+        ("https://api/", b"HTTP/1.1 502 Peer Unreachable\r\n\r\n", "peer_unreachable"),
+        ("https://api/", b"HTTP/1.1 403 Forbidden\r\n\r\n", "policy_denied"),
+    ],
+)
+def test_httpx_client_reports_a_refusal_as_a_latchet_error(url, reply, code):
+    httpx = pytest.importorskip("httpx")
+    pytest.importorskip("socksio")
+
+    async def serve(reader, writer):
+        first = await reader.read(1024)
+        if first[:1] == b"\x05":
+            writer.write(b"\x05\x02")
+            await reader.read(1024)
+            writer.write(b"\x01\x00")
+            await reader.read(1024)
+        writer.write(reply)
+        await writer.drain()
+        writer.close()
+
+    async def run():
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+        class _Node:
+            def proxy(self) -> str:
+                return f"http://token:token@{address}"
+
+            def socks5_proxy(self) -> str:
+                return f"socks5h://token:token@{address}"
+
+        async with server, await latchet.httpx_client(_Node()) as client:
+            with pytest.raises(latchet.LatchetError) as raised:
+                await client.get(url)
+        assert raised.value.code == code
+        assert raised.value.hint
+        assert isinstance(raised.value, httpx.ProxyError)
+
+    asyncio.run(run())
+
+
 def test_sync_module_mirrors_the_api():
     for name in (
         "Conn",

@@ -32,8 +32,46 @@ pub fn keygen(out: &Path) -> Result<String, ErrorObject> {
         .map_err(|_| internal("The key pair could not be generated."))?;
     let pair = Ed25519KeyPair::from_pkcs8(document.as_ref())
         .map_err(|_| internal("The generated key document could not be parsed."))?;
-    write_file(out, document.as_ref(), true)?;
+    create_key_file(out, document.as_ref())?;
     Ok(hex_encode(pair.public_key().as_ref()))
+}
+
+/// Writes a new private key. An existing file is never replaced, because the
+/// key in it cannot be made again; creating it exclusively leaves no window
+/// between the check and the write.
+fn create_key_file(out: &Path, document: &[u8]) -> Result<(), ErrorObject> {
+    create_parent(out)?;
+    crate::sys::private_file::write_new(out, document).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "{} already exists, so no key was written and the file is unchanged.",
+                    out.display()
+                ),
+            )
+            .with_hint("Pass a path that does not exist yet with --out.")
+        } else {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("The output file could not be written: {error}."),
+            )
+        }
+    })
+}
+
+fn create_parent(path: &Path) -> Result<(), ErrorObject> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::IoError,
+                    format!("The output directory could not be created: {error}."),
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// What the sign command reports.
@@ -294,16 +332,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 pub(crate) fn write_file(path: &Path, bytes: &[u8], private: bool) -> Result<(), ErrorObject> {
     use std::io::Write;
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|error| {
-                ErrorObject::new(
-                    ErrorCode::IoError,
-                    format!("The output directory could not be created: {error}."),
-                )
-            })?;
-        }
-    }
+    create_parent(path)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -415,6 +444,23 @@ mod tests {
         let bytes = std::fs::read(&out).expect("read");
         let pair = Ed25519KeyPair::from_pkcs8(&bytes).expect("parse");
         assert_eq!(hex_encode(pair.public_key().as_ref()), public);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keygen_refuses_an_existing_file_and_leaves_it_alone() {
+        let dir = temp_dir("keygen-twice");
+        let out = dir.join("cak.pem");
+        keygen(&out).expect("first key");
+        let before = std::fs::read(&out).expect("read");
+        let error = keygen(&out).expect_err("the key must not be replaced");
+        assert!(
+            error.message.contains("already exists"),
+            "{}",
+            error.message
+        );
+        assert!(error.hint.contains("--out"), "{}", error.hint);
+        assert_eq!(std::fs::read(&out).expect("read"), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

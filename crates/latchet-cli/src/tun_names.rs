@@ -191,7 +191,10 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
     names.retain(|(full, _, _, _)| {
         !latchet_proto::identity::is_reserved_label(full.split('.').next().unwrap_or(""))
     });
-    names.sort_by(|left, right| left.0.cmp(&right.0));
+    // A node keeps its name when a custom name says the same.
+    names.sort_unstable_by(|left, right| {
+        (&left.0, left.1.is_none()).cmp(&(&right.0, right.1.is_none()))
+    });
     names.dedup_by(|left, right| left.0 == right.0);
     let over_limit = names.len() > MAX_HOSTS_NAMES;
     let own_full = map.self_node.name.with_suffix(suffix).to_ascii_lowercase();
@@ -208,7 +211,10 @@ pub fn hosts_plan(map: &Netmap, block: LocalBlock, pinned: &PinnedNames, ip6: bo
     // A custom name shares its target's address, and a reverse lookup through
     // the hosts file answers with the first name on an address: node names go
     // first so that answer is the node's full name, as the answerer's is.
-    names.sort_by_key(|(_, short, _, _)| short.is_none());
+    let (mut names, custom): (Vec<_>, Vec<_>) = names
+        .into_iter()
+        .partition(|(_, short, _, _)| short.is_some());
+    names.extend(custom);
     let lines = |names: Vec<(String, Option<String>, Ipv4Addr, Option<std::net::Ipv6Addr>)>| {
         let mut entries = Vec::with_capacity(4 * names.len());
         for (full, short, address, address6) in names {
@@ -674,7 +680,13 @@ struct NoteInput<'a> {
 fn compose_notes(input: &NoteInput<'_>) -> Vec<Note> {
     let mut notes = Vec::new();
     let file = input.hosts_file.unwrap_or("hosts file");
+    let own_label = input.own_name.split('.').next().unwrap_or("");
     for claim in input.claims {
+        // Debian writes the machine's own name on a loopback line, which is
+        // what anyone who types that name on this machine means.
+        if claim.name == own_label && claim.address.is_loopback() {
+            continue;
+        }
         let place = format!("{file}, line {}", claim.line);
         if claim.name.contains('.') {
             notes.push(Note::new(
@@ -1684,6 +1696,25 @@ mod tests {
             notes[0].did.contains(&block().self_addr().to_string()),
             "{notes:?}"
         );
+    }
+
+    #[test]
+    fn a_loopback_line_for_this_machine_s_own_name_is_not_reported() {
+        let claim = |name: &str, address: &str| HostsClaim {
+            line: 2,
+            name: String::from(name),
+            address: address.parse().expect("address"),
+        };
+        let claims = [claim("me", "127.0.1.1")];
+        let mut own = input(&Probe::Right, &[]);
+        own.claims = &claims;
+        assert!(compose_notes(&own).is_empty());
+        for other in [claim("db", "127.0.1.1"), claim("me", "10.0.0.9")] {
+            let claims = [other];
+            let mut input = input(&Probe::Right, &[]);
+            input.claims = &claims;
+            assert_eq!(compose_notes(&input).len(), 1);
+        }
     }
 
     #[test]

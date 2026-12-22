@@ -132,7 +132,7 @@ impl PrivateNames {
             &mut names.wildcards,
             &mut names.cidrs,
         ] {
-            list.sort();
+            list.sort_unstable();
             list.dedup();
         }
         names
