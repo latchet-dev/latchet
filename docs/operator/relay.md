@@ -31,6 +31,11 @@ latchet-relay run --server-key '<server-public-key>' \
   --listen 10.0.0.10:7301 --advertise relay.example.net:7301
 ```
 
+On a host with several addresses, `--listen` must name the one that nodes
+connect to. With `0.0.0.0` the system may answer from another address; nodes
+drop those replies and fall back to the slower TCP path. The Compose file reads
+this address from `LATCHET_RELAY_LISTEN`.
+
 In Docker, run `latchet-relay` with `network_mode: host` (not bridge port
 mapping) and mount a persistent named volume at `/data` for `relay.key`. The
 official image runs as user `latchet` (uid `10001`) with `/data` pre-owned by
