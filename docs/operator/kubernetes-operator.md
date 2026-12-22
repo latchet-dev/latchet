@@ -90,7 +90,11 @@ spec:
       protocol: TCP
 ```
 
-Ready-to-apply manifest: `packaging/kubernetes/operator-examples/01-expose-service.yaml`.
+A ready-made manifest, with a sample workload where one is needed:
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/latchet-dev/latchet/main/packaging/kubernetes/operator-examples/01-expose-service.yaml
+```
 
 Deleting the Service or removing the annotation stops the proxy pod. Because
 the proxy runs with `--ephemeral` and a reusable ephemeral join key, it sends
@@ -123,7 +127,11 @@ spec:
       protocol: TCP
 ```
 
-Ready-to-apply manifest: `packaging/kubernetes/operator-examples/02-loadbalancer-service.yaml`.
+A ready-made manifest, with a sample workload where one is needed:
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/latchet-dev/latchet/main/packaging/kubernetes/operator-examples/02-loadbalancer-service.yaml
+```
 
 Once the proxy registers and receives its network map, it mirrors its public
 identity (never its private key) into a per-proxy status `ConfigMap`. The
@@ -158,7 +166,11 @@ spec:
       protocol: TCP
 ```
 
-Ready-to-apply manifest: `packaging/kubernetes/operator-examples/03-egress-private-node.yaml`.
+A ready-made manifest, with a sample workload where one is needed:
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/latchet-dev/latchet/main/packaging/kubernetes/operator-examples/03-egress-private-node.yaml
+```
 
 For egress Services, the operator:
 
@@ -176,6 +188,18 @@ For egress Services, the operator:
 Allowed pods reach the remote private node through ordinary Kubernetes DNS
 (`private-db.default.svc.cluster.local:5432`) once network policy allows
 `node:private-db-default` to reach `db:5432`.
+
+## When something does not work
+
+The operator puts a Warning Event on the `Service` or `Connector` when its
+configuration is wrong, its node name is already used, or its proxy cannot
+start, for example because the join key Secret is missing or the key is
+rejected:
+
+```sh
+kubectl -n default describe service hello-web
+kubectl -n latchet-system describe connector cluster-router
+```
 
 ## Annotations reference
 
@@ -257,7 +281,23 @@ Run the next line, paste the new key and press Enter. Then run the remaining com
 read -rs LATCHET_SIDECAR_JOIN
 printf '%s' "$LATCHET_SIDECAR_JOIN" | kubectl -n default create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set injection.namespace=default
-kubectl apply -f packaging/kubernetes/operator-examples/04-sidecar.yaml
+kubectl -n latchet-system rollout status deploy/latchet-operator
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: default
+  annotations:
+    latchet.dev/inject: "true"
+    latchet.dev/publish: "80"
+    latchet.dev/forward: "15432=k8s-a:15432"
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: web
+      image: nginx:1.30.7-alpine
+EOF
 ```
 
 New Pods with `latchet.dev/inject: "true"` get a `latchet` container:
@@ -283,7 +323,16 @@ operator's join key, so it needs a self-hosted server:
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true
-kubectl apply -f packaging/kubernetes/operator-examples/05-connector.yaml
+kubectl -n latchet-system rollout status deploy/latchet-operator
+kubectl apply -f - <<'EOF'
+apiVersion: latchet.dev/v1alpha1
+kind: Connector
+metadata:
+  name: cluster-router
+  namespace: latchet-system
+spec:
+  cidrs: ["10.43.0.0/16"]
+EOF
 ```
 
 The example offers `10.43.0.0/16` as the node `cluster-router`. Nothing is
@@ -298,3 +347,72 @@ The router only forwards to addresses inside its offer, even if a route
 covers more. Delete the Connector to remove the router; remove its routes from
 policy as well. When upgrading an existing release, apply the chart's
 `crds/connectors.yaml` first.
+
+## Uninstall
+
+Remove what the operator runs before you remove the operator. `helm uninstall`
+on its own leaves the proxies and routers running, so cluster services stay
+reachable on the private network, and `kubectl delete service` hangs on the
+`latchet.dev/finalizer`.
+
+1. Delete the Connectors:
+
+   ```sh
+   kubectl -n latchet-system delete connectors.latchet.dev --all
+   ```
+
+2. Find the Services the operator manages:
+
+   ```sh
+   kubectl get services -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,FINALIZERS:.metadata.finalizers | grep latchet.dev/finalizer
+   ```
+
+3. Delete each one, or keep it and stop publishing it. Remove the annotations:
+
+   ```sh
+   kubectl -n <namespace> annotate service <name> latchet.dev/expose- latchet.dev/target-
+   ```
+
+   A Service with `loadBalancerClass: latchet.dev/lb` needs another type
+   instead:
+
+   ```sh
+   kubectl -n <namespace> patch service <name> -p '{"spec":{"type":"ClusterIP"}}'
+   ```
+
+4. Wait until only the operator Pod is left, then uninstall:
+
+   ```sh
+   kubectl -n latchet-system get pods
+   ```
+
+   ```sh
+   helm uninstall latchet-operator -n latchet-system
+   ```
+
+Pods with an injected sidecar keep it until they are recreated. If you already
+uninstalled the operator, install it again and follow the steps above.
+
+### What stays
+
+`helm uninstall` leaves these. Remove the ones you no longer need:
+
+```sh
+kubectl delete crd connectors.latchet.dev
+kubectl -n latchet-system delete secret latchet-operator-join --ignore-not-found
+kubectl -n latchet-system delete secret latchet-operator-cloud-token --ignore-not-found
+kubectl -n default delete secret latchet-sidecar-join --ignore-not-found
+kubectl delete namespace latchet-system
+```
+
+Deleting a Secret does not revoke the key in it, and the join keys are
+reusable. Revoke them on the **Join keys** tab, or on a self-hosted server:
+
+```sh
+latchet-server --data /var/lib/latchet admin key list
+latchet-server --data /var/lib/latchet admin key revoke <id>
+```
+
+Proxy nodes leave the network when their Pods stop. If one is still listed,
+remove it on the **Nodes** tab, or with
+`latchet-server --data /var/lib/latchet admin node remove <node-name>`.

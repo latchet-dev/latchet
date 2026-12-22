@@ -1,4 +1,4 @@
-<!-- source-sha256: 8043323d518aab3498e0af16aeed50090a66578777f8eb1cd74469f7142c73a4 -->
+<!-- source-sha256: 9d3f50055cbf9517a9c633930def477eb3ecd86b3f588a714cff60fb303cb24f -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -72,7 +72,11 @@ spec:
       protocol: TCP
 ```
 
-可直接应用的示例见 `packaging/kubernetes/operator-examples/01-expose-service.yaml`。
+现成的清单（需要示例应用时已一并带上）：
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/latchet-dev/latchet/main/packaging/kubernetes/operator-examples/01-expose-service.yaml
+```
 
 删除 `Service` 或去掉注解后，operator 会删除对应代理 `Deployment`。代理以 `--ephemeral` 配合临时加入密钥运行，收到终止信号时发送 `logout`，控制面随即删除该节点。operator 会保留 `latchet.dev/finalizer` 直到代理 Pod 退出，避免网络里留下失效节点。
 
@@ -100,7 +104,11 @@ spec:
       protocol: TCP
 ```
 
-可直接应用的示例见 `packaging/kubernetes/operator-examples/02-loadbalancer-service.yaml`。
+现成的清单（需要示例应用时已一并带上）：
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/latchet-dev/latchet/main/packaging/kubernetes/operator-examples/02-loadbalancer-service.yaml
+```
 
 代理注册并拿到 `network map` 后，会把公开状态（不含私钥）写进各自的状态 `ConfigMap`。operator 读取后把私有域名和 Latchet IP 写回 `status.loadBalancer.ingress`：
 
@@ -129,7 +137,11 @@ spec:
       protocol: TCP
 ```
 
-可直接应用的示例见 `packaging/kubernetes/operator-examples/03-egress-private-node.yaml`。
+现成的清单（需要示例应用时已一并带上）：
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/latchet-dev/latchet/main/packaging/kubernetes/operator-examples/03-egress-private-node.yaml
+```
 
 对于这类出向 `Service`，operator 会完成三件事：
 
@@ -138,6 +150,15 @@ spec:
 3. 代理 Pod 收到 `network map` 并监听所有配置端口后，operator 把 `Service` 的 `Endpoints` 指向代理 Pod。UDP 转发会等目标节点出现在 `network map` 里再开始监听。
 
 网络策略允许 `node:private-db-default` 访问 `db:5432` 后，集群内获得放行的 Pod 访问 `private-db.default.svc.cluster.local:5432` 就能连到远端节点。
+
+## 出问题时
+
+配置有误、节点名被占用，或者代理起不来（比如缺加入密钥的 Secret、密钥被拒绝）时，Operator 会在对应的 `Service` 或 `Connector` 上记一条 Warning 事件：
+
+```sh
+kubectl -n default describe service hello-web
+kubectl -n latchet-system describe connector cluster-router
+```
 
 ## 注解参考
 
@@ -198,7 +219,23 @@ latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral -
 read -rs LATCHET_SIDECAR_JOIN
 printf '%s' "$LATCHET_SIDECAR_JOIN" | kubectl -n default create secret generic latchet-sidecar-join --from-file=LATCHET_JOIN=/dev/stdin
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set injection.namespace=default
-kubectl apply -f packaging/kubernetes/operator-examples/04-sidecar.yaml
+kubectl -n latchet-system rollout status deploy/latchet-operator
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: default
+  annotations:
+    latchet.dev/inject: "true"
+    latchet.dev/publish: "80"
+    latchet.dev/forward: "15432=k8s-a:15432"
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: web
+      image: nginx:1.30.7-alpine
+EOF
 ```
 
 带 `latchet.dev/inject: "true"` 的新 Pod 会多一个 `latchet` 容器：
@@ -216,7 +253,16 @@ Connector 会运行一个路由节点，把集群能访问的 IPv4 网段（比�
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true
-kubectl apply -f packaging/kubernetes/operator-examples/05-connector.yaml
+kubectl -n latchet-system rollout status deploy/latchet-operator
+kubectl apply -f - <<'EOF'
+apiVersion: latchet.dev/v1alpha1
+kind: Connector
+metadata:
+  name: cluster-router
+  namespace: latchet-system
+spec:
+  cidrs: ["10.43.0.0/16"]
+EOF
 ```
 
 示例以节点 `cluster-router` 提供 `10.43.0.0/16`。管理员批准路由之前，什么都访问不到。在服务端策略的 `routes` 里加下面这条，`k8s-a` 就能访问一个 Service 的 80 端口：
@@ -226,3 +272,64 @@ kubectl apply -f packaging/kubernetes/operator-examples/05-connector.yaml
 ```
 
 路由节点只转发到它提供的网段内的地址，即使路由写得更宽也一样。删除 Connector 会移除路由节点，策略里对应的路由也要一并删掉。升级已有的 release 时，先应用 chart 里的 `crds/connectors.yaml`。
+
+## 卸载
+
+先删掉 Operator 运行的东西，再删 Operator。只执行 `helm uninstall` 的话，代理和路由节点会继续运行，集群服务仍然能从私网访问，`kubectl delete service` 也会卡在 `latchet.dev/finalizer` 上。
+
+1. 删除 Connector：
+
+   ```sh
+   kubectl -n latchet-system delete connectors.latchet.dev --all
+   ```
+
+2. 找出 Operator 管理的 Service：
+
+   ```sh
+   kubectl get services -A -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,FINALIZERS:.metadata.finalizers | grep latchet.dev/finalizer
+   ```
+
+3. 删掉这些 Service，或者保留它们、停止发布。停止发布就是去掉注解：
+
+   ```sh
+   kubectl -n <namespace> annotate service <name> latchet.dev/expose- latchet.dev/target-
+   ```
+
+   `loadBalancerClass: latchet.dev/lb` 的 Service 要改成别的类型：
+
+   ```sh
+   kubectl -n <namespace> patch service <name> -p '{"spec":{"type":"ClusterIP"}}'
+   ```
+
+4. 等到只剩 Operator 自己的 Pod，再卸载：
+
+   ```sh
+   kubectl -n latchet-system get pods
+   ```
+
+   ```sh
+   helm uninstall latchet-operator -n latchet-system
+   ```
+
+注入过 sidecar 的 Pod 要重建后才会去掉 sidecar。如果已经先卸掉了 Operator，重新安装一次，再按上面的步骤做。
+
+### 会留下什么
+
+`helm uninstall` 之后下面这些还在，不需要的自己删：
+
+```sh
+kubectl delete crd connectors.latchet.dev
+kubectl -n latchet-system delete secret latchet-operator-join --ignore-not-found
+kubectl -n latchet-system delete secret latchet-operator-cloud-token --ignore-not-found
+kubectl -n default delete secret latchet-sidecar-join --ignore-not-found
+kubectl delete namespace latchet-system
+```
+
+删掉 Secret 并不会撤销里面的密钥，而这些加入密钥可以重复使用。到 **Join keys** 页撤销，自建服务端用：
+
+```sh
+latchet-server --data /var/lib/latchet admin key list
+latchet-server --data /var/lib/latchet admin key revoke <id>
+```
+
+代理节点在 Pod 停止时会退出网络。如果列表里还有，到 **Nodes** 页删除，或者运行 `latchet-server --data /var/lib/latchet admin node remove <node-name>`。
