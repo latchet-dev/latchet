@@ -25,10 +25,17 @@ pub struct Subject<'a> {
     pub uid: &'a str,
 }
 
+// One (object UID, reason). A crashing proxy can alternate between errors, so
+// every message is remembered until the problem is gone.
+#[derive(Default)]
+struct Problem {
+    messages: BTreeMap<String, Instant>,
+    found: bool,
+}
+
 #[derive(Default)]
 struct Seen {
-    // (object UID, reason) to (message, last recorded, reported in this pass).
-    problems: BTreeMap<(String, String), (String, Instant, bool)>,
+    problems: BTreeMap<(String, String), Problem>,
     // Pod UID to (first seen waiting, seen in this pass).
     waiting: BTreeMap<String, (Instant, bool)>,
 }
@@ -47,14 +54,14 @@ impl Reporter {
     /// Starts a pass over every object.
     pub fn begin_pass(&self) {
         let mut seen = self.seen();
-        seen.problems.values_mut().for_each(|v| v.2 = false);
+        seen.problems.values_mut().for_each(|v| v.found = false);
         seen.waiting.values_mut().for_each(|v| v.1 = false);
     }
 
     /// Forgets problems the completed pass no longer found.
     pub fn end_pass(&self) {
         let mut seen = self.seen();
-        seen.problems.retain(|_, v| v.2);
+        seen.problems.retain(|_, v| v.found);
         seen.waiting.retain(|_, v| v.1);
     }
 
@@ -64,14 +71,17 @@ impl Reporter {
         {
             let mut seen = self.seen();
             let key = (subject.uid.to_owned(), reason.to_owned());
-            if let Some(entry) = seen.problems.get_mut(&key) {
-                entry.2 = true;
-                if entry.0 == message && entry.1.elapsed() < REPEAT {
-                    return;
-                }
+            let problem = seen.problems.entry(key).or_default();
+            problem.found = true;
+            if problem
+                .messages
+                .get(&message)
+                .is_some_and(|at| at.elapsed() < REPEAT)
+            {
+                return;
             }
-            seen.problems
-                .insert(key, (message.clone(), Instant::now(), true));
+            problem.messages.retain(|_, at| at.elapsed() < REPEAT);
+            problem.messages.insert(message.clone(), Instant::now());
         }
         tracing::warn!(reason, "{message}");
         let now = SystemTime::now();
@@ -261,7 +271,7 @@ mod tests {
     async fn repeats_only_when_the_problem_changes_or_returns() {
         let api = Events::default();
         let reporter = Reporter::default();
-        for message in ["bad 9", "bad 9", "bad 10"] {
+        for message in ["bad 9", "bad 9", "bad 10", "bad 9", "bad 10"] {
             reporter.begin_pass();
             reporter.warn(&api, SUBJECT, "Invalid", message).await;
             reporter.end_pass();
