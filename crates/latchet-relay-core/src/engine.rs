@@ -405,7 +405,12 @@ impl<O> ForwardEngine<O> {
                     self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
                     return (EngineAction::Nothing, [None, None]);
                 };
-                if !entry.auth_allowed(now_ms) {
+                if !entry.auth_allowed(now_ms)
+                    || !self
+                        .sessions
+                        .get_mut(&key)
+                        .is_some_and(|session| session.rates_mut().allow_auth(now_ms))
+                {
                     self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
                     return (EngineAction::Nothing, [None, None]);
                 }
@@ -654,7 +659,7 @@ mod tests {
         net: NetworkId,
         relay_id: NodeId,
         key: SourceKey,
-    ) {
+    ) -> Vec<u8> {
         let mut hello = RelayMessage::Hello(Hello {
             nonce: [1; 16],
             node: nid(client),
@@ -691,6 +696,7 @@ mod tests {
         })
         .encode()
         .unwrap();
+        let sent = auth.clone();
         let EngineAction::Reply(ok_bytes) = engine
             .handle_in_place(key, &mut auth, 20, NOW, || ())
             .action
@@ -701,6 +707,32 @@ mod tests {
             RelayMessage::decode(&ok_bytes).unwrap(),
             RelayMessage::AuthOk(_)
         ));
+        sent
+    }
+
+    #[test]
+    fn a_session_may_only_re_authenticate_at_a_limited_rate() {
+        let server = kp(0x51);
+        let client = kp(0x61);
+        let net = NetworkId::from_bytes([0x31; 16]);
+        let relay_id = nid(&kp(0x52));
+        let mut engine = ForwardEngine::<()>::new_peer_relay(
+            vec![nid(&server)],
+            net,
+            relay_id,
+            &[0x52; 32],
+            ForwardLimits::peer_relay_default(),
+        )
+        .unwrap();
+        let key = SourceKey::Udp(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), 40001)));
+        let auth = auth_client(&mut engine, &server, &client, net, relay_id, key);
+        let replies = (0..1000)
+            .filter(|_| {
+                let outcome = engine.handle_in_place(key, &mut auth.clone(), 20, NOW, || ());
+                matches!(outcome.action, EngineAction::Reply(_))
+            })
+            .count();
+        assert_eq!(replies, 5);
     }
 
     #[test]
