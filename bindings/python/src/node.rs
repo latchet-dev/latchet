@@ -482,8 +482,8 @@ impl Node {
 
     fn __repr__(&self) -> String {
         format!(
-            "Node(name={:?}, node_id={:?})",
-            self.inner.name().map(|name| name.as_str().to_owned()),
+            "Node(name={}, node_id={:?})",
+            crate::types::optional(&self.inner.name().map(|name| name.as_str().to_owned())),
             self.inner.node_id().short()
         )
     }

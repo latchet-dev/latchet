@@ -269,6 +269,19 @@ def test_httpx_client_rejects_its_own_proxy_options():
         asyncio.run(latchet.httpx_client(_AsyncProxyNode(), proxy="http://x"))
 
 
+def test_an_error_prints_its_code_and_hint_and_no_command_for_another_tool(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("LATCHET_JOIN", raising=False)
+    with pytest.raises(latchet.LatchetError) as raised:
+        asyncio.run(latchet.up(state_dir=str(tmp_path / "state")))
+    error = raised.value
+    assert error.code == "join_secret_required"
+    assert str(error) == f"{error.code}: {error.message} {error.hint}"
+    assert "latchet login" not in error.hint
+    assert f"{type(error).__module__}.{type(error).__name__}" == "latchet.LatchetError"
+
+
 @pytest.mark.parametrize(
     ("url", "reply", "code"),
     [

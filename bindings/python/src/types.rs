@@ -6,6 +6,22 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+/// An optional string as Python writes it.
+pub(crate) fn optional(value: &Option<String>) -> String {
+    match value {
+        Some(value) => format!("{value:?}"),
+        None => String::from("None"),
+    }
+}
+
+fn py_bool(value: bool) -> &'static str {
+    if value {
+        "True"
+    } else {
+        "False"
+    }
+}
+
 /// What the node knows about one peer.
 #[derive(Clone)]
 #[pyclass(module = "latchet._latchet", frozen)]
@@ -123,8 +139,11 @@ impl PeerStatus {
 
     fn __repr__(&self) -> String {
         format!(
-            "PeerStatus(name={:?}, online={}, paused={}, path={:?})",
-            self.peer.name, self.online, self.paused, self.path
+            "PeerStatus(name={:?}, online={}, paused={}, path={})",
+            self.peer.name,
+            py_bool(self.online),
+            py_bool(self.paused),
+            optional(&self.path)
         )
     }
 }
@@ -254,10 +273,15 @@ impl Status {
     }
 
     fn __repr__(&self) -> String {
+        let renamed = self
+            .renamed_from
+            .as_ref()
+            .map(|name| format!(", renamed_from={name:?}"))
+            .unwrap_or_default();
         format!(
-            "Status(state={:?}, name={:?}, peers={})",
+            "Status(state={:?}, name={}{renamed}, peers={})",
             self.state,
-            self.name,
+            optional(&self.name),
             self.peers.len()
         )
     }

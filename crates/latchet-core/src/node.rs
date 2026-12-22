@@ -2955,7 +2955,20 @@ impl Node {
         updates.iter().rev().cloned().collect()
     }
 
+    /// A node that was shut down says so, instead of reporting whatever part
+    /// of it the call ran into first.
+    fn check_running(&self) -> Result<(), ErrorObject> {
+        if !self.inner.is_stopped() {
+            return Ok(());
+        }
+        Err(
+            ErrorObject::new(ErrorCode::Cancelled, "The node is already shut down.")
+                .with_hint("Start a new node to connect again."),
+        )
+    }
+
     fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
+        self.check_running()?;
         read(&self.inner.network).clone().ok_or_else(|| {
             ErrorObject::new(
                 ErrorCode::Internal,
@@ -4085,6 +4098,7 @@ impl Node {
         if port == 0 {
             return Err(ErrorObject::from_code(ErrorCode::InvalidArgument));
         }
+        self.check_running()?;
         let guard = read(&self.inner.lock);
         let map = self
             .netmap()

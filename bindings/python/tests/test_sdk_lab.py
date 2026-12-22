@@ -1070,3 +1070,20 @@ def test_dialing_an_offline_node_says_so_and_names_its_replacement(tmp_path):
 
     httpx = pytest.importorskip("httpx")
     asyncio.run(scenario())
+
+
+@requires_lab
+def test_dial_after_shutdown_says_the_node_is_shut_down():
+    async def scenario():
+        name = unique("pyclosedpeer")
+        async with joined(name), joined(unique("pyclosed")) as node:
+            await wait_for_peer(node, name)
+            await node.shutdown()
+            for target in (name, "no-such-node"):
+                with pytest.raises(latchet.LatchetError) as raised:
+                    await node.dial(target, 80)
+                assert raised.value.code == "cancelled"
+                assert "shut down" in raised.value.message
+                assert "Run the operation again" not in raised.value.hint
+
+    asyncio.run(scenario())

@@ -66,15 +66,38 @@ impl std::error::Error for Error {}
 // public `From` would make the runtime crates part of this crate's interface.
 impl Error {
     pub(crate) fn from_core(error: ErrorObject) -> Self {
+        let mut hint = error.hint;
+        // The default hints are written for the command line tool, which can
+        // sign in and request access. A program using the library cannot.
+        if hint == error.code.hint() {
+            if let Some(own) = sdk_hint(error.code) {
+                hint = own.to_owned();
+            }
+        }
         Self {
             code: error.code,
             message: error.message,
-            hint: error.hint,
+            hint,
         }
     }
 
     pub(crate) fn from_session(error: core_session::SessionError) -> Self {
         Self::from_core(ErrorObject::from(error))
+    }
+}
+
+fn sdk_hint(code: ErrorCode) -> Option<&'static str> {
+    match code {
+        ErrorCode::JoinSecretRequired => Some(
+            "Pass a join key (or set LATCHET_JOIN), or use the state directory this node joined with before.",
+        ),
+        ErrorCode::JoinSecretExhausted => Some(
+            "If this node joined before, use the state directory it joined with; otherwise ask an administrator for a new join key.",
+        ),
+        ErrorCode::PolicyDenied => {
+            Some("Ask an administrator to allow this access in the network policy.")
+        }
+        _ => None,
     }
 }
 
@@ -814,5 +837,28 @@ impl RouteInfo {
                 .collect(),
             standby: route.standby.into_iter().map(NodeId::from_core).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_errors_do_not_send_the_caller_to_the_command_line_tool() {
+        for code in [
+            ErrorCode::JoinSecretRequired,
+            ErrorCode::JoinSecretExhausted,
+            ErrorCode::PolicyDenied,
+        ] {
+            let error = Error::from_code(code);
+            assert!(!error.hint.contains("latchet "), "{}", error.hint);
+        }
+        assert!(Error::from_code(ErrorCode::JoinSecretExhausted)
+            .hint
+            .contains("state directory"));
+        // A hint written for one particular failure is left alone.
+        let own = ErrorObject::new(ErrorCode::PolicyDenied, "denied").with_hint("Look here.");
+        assert_eq!(Error::from_core(own).hint, "Look here.");
     }
 }
